@@ -475,12 +475,21 @@ impl World {
             }
             // A child-transcript stop of an idle nested Subagent and a later root `send_message`
             // read without a poll in between cannot be ordered across the two transcripts (nor can
-            // a live stop know of an unread child kill ahead of a live root `send_message`).
+            // a live stop know of an unread child kill ahead of a live root `send_message`),
+            // unless a Parent stop of `who` intervened on Parent's own timeline.
             if !is_running {
+                let no_parent_stop_between = |from: usize, to: usize| {
+                    !self.acts[from + 1..to].iter().any(|act| {
+                        act.action.caller().unwrap_or(Parent) == Parent && act.action.stops(who)
+                    })
+                };
                 if !is_live
                     && by != Parent
                     && has(&self.acts[stop.index + 1..], Message(Parent, who), |sent| {
-                        self.one_read(stop, sent)
+                        let live_before_read =
+                            sent.live == LiveReport::Reported && sent.read_before < stop.end;
+                        (self.one_read(stop, sent) || live_before_read)
+                            && no_parent_stop_between(stop.index, sent.index)
                     })
                 {
                     defects.insert(Defect::UntellableOrder);
@@ -495,7 +504,10 @@ impl World {
                             && has(
                                 &before[child_stop.index + 1..],
                                 Message(Parent, who),
-                                |sent| sent.live == LiveReport::Reported,
+                                |sent| {
+                                    sent.live == LiveReport::Reported
+                                        && no_parent_stop_between(child_stop.index, sent.index)
+                                },
                             )
                     })
                 {

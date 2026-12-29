@@ -137,6 +137,13 @@ struct ChildPollState {
     /// transcript until then is from before the interrupt.
     #[serde(default)]
     interrupted_nested: BTreeSet<NativeSessionId>,
+    /// Number of live Turn interrupts that [`reach_interrupts`](Self::reach_interrupts) already
+    /// popped from [`unread_live`](Self::unread_live) before the parent transcript reached their
+    /// `TurnFinished(Interrupted)` or subsequent prompt/call boundary. Kept so their later
+    /// transcript stop events settle only [`interrupted_nested`](Self::interrupted_nested) rather
+    /// than re-cutting off post-interrupt Subagents.
+    #[serde(default)]
+    pending_popped_interrupts: usize,
     /// Nested Subagents that the session's own agent messaged, and that no stop has ended since.
     /// Kept until a stop ends them so transcript-only ancestor or starter kills can end their
     /// parent-messaged run.
@@ -255,13 +262,16 @@ impl PollScratch {
             if let Some(id) = &live.started {
                 self.note_resumed(id);
             }
-            if let Some(id) = live.call.recipient().map(NativeSessionId::new)
+            if let Some(id) = step.resumed().map(NativeSessionId::new)
                 && !is_cut_off_recipient(&id, parents, cut_off)
             {
                 self.note_resumed(&id);
             }
         } else if step.is_interrupt() {
             self.note_stop_all();
+        }
+        for id in &step.cleared_cut_off_nested {
+            self.note_resumed(id);
         }
     }
 
@@ -474,10 +484,14 @@ struct LiveStep {
     #[serde(default)]
     stopped_nested: BTreeSet<NativeSessionId>,
     /// Nested Subagents already started when this live stop happened (or discovered as pre-stop
-    /// before this step is reached), even if already idle. Removed if their own parent resumes
-    /// them after this stop while it is still unread.
+    /// before this step is reached, or cut off by a child-transcript kill at this frontier), even
+    /// if already idle. Preserved in chronological order rather than erased on later resumes.
     #[serde(default)]
     cut_off_nested: BTreeSet<NativeSessionId>,
+    /// Nested Subagents whose cut-off state was cleared by their own starter's transcript at or
+    /// after this step while an earlier stop remained in [`ChildPollState::unread_live`].
+    #[serde(default)]
+    cleared_cut_off_nested: BTreeSet<NativeSessionId>,
 }
 
 /// The Subagents that a live stop ended, as in [`LiveStep`].
@@ -496,6 +510,11 @@ struct LiveCall {
     /// The Subagent it started, if live output named it. agy 1.5.31 and 1.6.4 don't, so that the
     /// start is emitted when the transcript names it.
     started: Option<NativeSessionId>,
+    /// Whether this live `send_message` had its live run already ended (and reported if running)
+    /// by a child-transcript kill before the parent transcript flushed this step, so reaching it
+    /// must not start a run again.
+    #[serde(default)]
+    settled_by_child: bool,
 }
 
 impl LiveCall {
@@ -545,9 +564,13 @@ impl LiveStep {
             || has_ancestor(id, parents, |ancestor| self.stops(ancestor))
     }
 
-    /// The Subagent that this step messaged.
+    /// The Subagent that this step messaged, excluding calls whose live run was already ended by a
+    /// child-transcript kill before the parent transcript reached this step.
     fn resumed(&self) -> Option<&str> {
-        let live = self.call.as_ref().filter(|live| live.succeeded)?;
+        let live = self
+            .call
+            .as_ref()
+            .filter(|live| live.succeeded && !live.settled_by_child)?;
         live.call.recipient()
     }
 
@@ -571,6 +594,9 @@ impl LiveStep {
         parents: &BTreeMap<NativeSessionId, NativeSessionId>,
     ) {
         stopped.extend(self.stopped.iter().cloned());
+        for id in &self.cleared_cut_off_nested {
+            cut_off.remove(id);
+        }
         cut_off.extend(self.cut_off_nested.iter().cloned());
         if let Some(id) = self.resumed().map(NativeSessionId::new)
             && !is_cut_off_recipient(&id, parents, cut_off)
@@ -692,6 +718,7 @@ impl ChildPollState {
             stopped: stopped.direct,
             stopped_nested: stopped.nested,
             cut_off_nested: stopped.cut_off,
+            cleared_cut_off_nested: BTreeSet::new(),
         });
     }
 
@@ -715,6 +742,7 @@ impl ChildPollState {
             stopped: stopped.direct,
             stopped_nested: stopped.nested,
             cut_off_nested: stopped.cut_off,
+            cleared_cut_off_nested: BTreeSet::new(),
         });
     }
 
@@ -833,6 +861,9 @@ impl ChildPollState {
         let mut cut_off = self.cut_off_nested.clone();
         for idx in 0..self.unread_live.len() {
             let step = &self.unread_live[idx];
+            for id in &step.cleared_cut_off_nested {
+                cut_off.remove(id);
+            }
             cut_off.extend(step.cut_off_nested.iter().cloned());
             let rest = self.unread_live.iter().skip(idx + 1);
             cut_off.extend(self.unread_child_starts_cut_off_by(step, rest));
@@ -943,6 +974,10 @@ impl ChildPollState {
                 finished.push(stopped_event(&id));
             }
         }
+        for id in &step.cleared_cut_off_nested {
+            self.cut_off_nested.remove(id);
+            self.interrupted_nested.remove(id);
+        }
         let mut newly_cut_off: BTreeSet<NativeSessionId> = step.cut_off_nested.clone();
         newly_cut_off.extend(self.unread_child_starts_cut_off_by(&step, self.unread_live.iter()));
         if step.is_interrupt() {
@@ -953,14 +988,16 @@ impl ChildPollState {
             }
         }
         for id in &newly_cut_off {
-            self.running_subagents.remove(id);
+            if !self.unread_live.iter().any(|later| later.resumes(id)) {
+                self.running_subagents.remove(id);
+            }
         }
-        self.cut_off_nested.extend(newly_cut_off);
         step.apply_to(
             &mut self.stopped_subagents,
             &mut self.cut_off_nested,
             &self.subagent_parents,
         );
+        self.cut_off_nested.extend(newly_cut_off);
         if let Some(live) = step.call.as_ref().filter(|live| live.succeeded) {
             self.scratch.note_parent_stop(&live.call);
             if let Some(id) = &live.started {
@@ -971,6 +1008,9 @@ impl ChildPollState {
             self.scratch.note_stop_all();
             self.interrupted_subagents
                 .extend(step.stopped.iter().cloned());
+        }
+        for id in &step.cleared_cut_off_nested {
+            self.scratch.note_resumed(id);
         }
         if let Some(id) = step.resumed().map(NativeSessionId::new)
             && self.started_subagents.contains(&id)
@@ -999,14 +1039,16 @@ impl ChildPollState {
         call: &SubagentCall,
         status: ToolCallStatus,
         finished: &mut Vec<Event>,
+        killed_descendants: &mut Vec<NativeSessionId>,
     ) -> Option<LiveCall> {
         let position = self
             .unread_live
             .iter()
             .position(|live| live.reports(call, status))?;
         let live = self.reach_through(position, finished);
+        self.pending_popped_interrupts = 0;
         self.interrupted_subagents.clear();
-        self.interrupted_nested.clear();
+        self.settle_interrupted_nested(finished, killed_descendants);
         live
     }
 
@@ -1015,7 +1057,12 @@ impl ChildPollState {
     /// unread call reaches none. If agy records a steer only after a later call, passing that call
     /// has already removed the steer's step, so a steer with the same text as the next Turn's
     /// prompt matches that prompt's step and reaches the interrupt too early.
-    fn pass_prompt(&mut self, text: &str, finished: &mut Vec<Event>) {
+    fn pass_prompt(
+        &mut self,
+        text: &str,
+        finished: &mut Vec<Event>,
+        killed_descendants: &mut Vec<NativeSessionId>,
+    ) {
         let position = self
             .unread_live
             .iter()
@@ -1023,8 +1070,9 @@ impl ChildPollState {
             .position(|step| step.prompt.as_deref() == Some(text));
         if let Some(position) = position {
             self.reach_through(position, finished);
+            self.pending_popped_interrupts = 0;
             self.interrupted_subagents.clear();
-            self.interrupted_nested.clear();
+            self.settle_interrupted_nested(finished, killed_descendants);
         }
     }
 
@@ -1039,6 +1087,7 @@ impl ChildPollState {
             && self.unread_live[position].is_interrupt()
         {
             self.reach_through(position, finished);
+            self.pending_popped_interrupts += 1;
         }
     }
 
@@ -1078,22 +1127,35 @@ impl ChildPollState {
                     && has_ancestor(nested, parents, |ancestor| ancestor == id)
             })
             .collect();
+        let live_running: Vec<NativeSessionId> = self
+            .running_subagents
+            .iter()
+            .filter(|nested| {
+                !self.scratch.messaged_with_start.contains_key(*nested)
+                    && !starter_running.contains(*nested)
+                    && !ended_resumed.contains(*nested)
+                    && self.has_unread_live_resume(nested)
+                    && has_ancestor(nested, parents, |ancestor| ancestor == id)
+            })
+            .cloned()
+            .collect();
         for desc in &starter_running {
             self.stopped_nested_runs
                 .insert(desc.clone(), StoppedNestedRun::running_in_starter());
         }
-        for desc in &ended_resumed {
+        for desc in ended_resumed.iter().chain(&live_running) {
             self.stopped_nested_runs
                 .insert(desc.clone(), StoppedNestedRun::running_from_parent());
         }
         let mut descendants = starter_running;
         descendants.extend(ended_resumed);
+        descendants.extend(live_running);
         self.drop_stopped_nested(&descendants);
         let cut_off_targets: Vec<NativeSessionId> = iter::once(id.clone())
             .chain(self.started_descendants(id))
             .collect();
         for target_id in cut_off_targets {
-            self.record_cut_off(target_id, false);
+            self.record_child_cut_off(target_id);
         }
         for desc in descendants {
             stopped_in_poll.insert(desc.clone());
@@ -1158,7 +1220,13 @@ impl ChildPollState {
         // Live output emitted the stop of anything it knew to be running, so this is left only
         // for a stop it didn't report, such as when the process ended or live output skipped it.
         if !stopped_later && !resumed_later {
-            self.cut_off_descendants(&id);
+            if self.pending_popped_interrupts == 0 {
+                self.cut_off_descendants(&id);
+            } else {
+                let parents = &self.subagent_parents;
+                self.interrupted_nested
+                    .retain(|nested| !has_ancestor(nested, parents, |ancestor| ancestor == &id));
+            }
             let parents = &self.subagent_parents;
             let starter_running: Vec<NativeSessionId> = self
                 .running_nested
@@ -1191,7 +1259,7 @@ impl ChildPollState {
                 self.unread_live.iter().any(|live| live.ends(&id, parents));
             self.interrupted_nested
                 .retain(|nested| !has_ancestor(nested, parents, |ancestor| ancestor == &id));
-            if !has_unread_stop_for_id {
+            if self.pending_popped_interrupts == 0 && !has_unread_stop_for_id {
                 for desc in self.started_descendants(&id) {
                     if !self.scratch.unread_child_starts.contains(&desc) {
                         self.running_subagents.remove(&desc);
@@ -1224,40 +1292,14 @@ impl ChildPollState {
         }
     }
 
-    /// Handles a transcript-recorded Turn interrupt in the parent transcript, cutting off started
-    /// nested Subagents when no live interrupt is still pending in `unread_live` and settling any
-    /// pre-interrupt left-out `send_message` runs tracked in `interrupted_nested`.
-    fn handle_transcript_interrupt(
+    /// Settles any pre-interrupt left-out `send_message` runs tracked in
+    /// [`interrupted_nested`](Self::interrupted_nested) when the parent transcript crosses the
+    /// interrupt boundary (`TurnFinished(Interrupted)`, `pass_prompt`, or `pass_live_call`).
+    fn settle_interrupted_nested(
         &mut self,
         parent_finished: &mut Vec<Event>,
         killed_descendants: &mut Vec<NativeSessionId>,
     ) {
-        if !self.unread_live.iter().any(LiveStep::is_interrupt) {
-            let parents = &self.subagent_parents;
-            let to_cut_off: Vec<NativeSessionId> = self
-                .started_subagents
-                .iter()
-                .filter(|id| {
-                    if !is_nested(id, parents) {
-                        return false;
-                    }
-                    if !self.scratch.unread_child_starts.contains(*id) {
-                        return true;
-                    }
-                    let Some(top) = top_level_ancestor(id, parents) else {
-                        return false;
-                    };
-                    self.started_subagents.contains(top)
-                        && !self.scratch.unread_child_starts.contains(top)
-                        && !self.is_resumed_later(top, self.unread_live.iter())
-                })
-                .cloned()
-                .collect();
-            for id in to_cut_off {
-                self.running_subagents.remove(&id);
-                self.cut_off_nested.insert(id);
-            }
-        }
         let interrupted = std::mem::take(&mut self.interrupted_nested);
         let mut settled = Vec::new();
         for id in interrupted {
@@ -1282,6 +1324,110 @@ impl ChildPollState {
             }
         }
         self.queue_stopped_parent_descendants(settled, parent_finished, killed_descendants);
+    }
+
+    /// Handles a transcript-recorded Turn interrupt in the parent transcript. Consumes an
+    /// already-popped live interrupt (settling only `interrupted_nested` without re-cutting off
+    /// post-interrupt Subagents), pops a matching unread live interrupt in place, or stops and
+    /// cuts off active and idle nested Subagents for a genuinely transcript-only interrupt.
+    fn handle_transcript_interrupt(
+        &mut self,
+        parent_finished: &mut Vec<Event>,
+        killed_descendants: &mut Vec<NativeSessionId>,
+    ) {
+        if self.pending_popped_interrupts > 0 {
+            self.pending_popped_interrupts -= 1;
+            self.settle_interrupted_nested(parent_finished, killed_descendants);
+            return;
+        }
+        if let Some(position) = self
+            .unread_live
+            .iter()
+            .position(|step| step.prompt.is_none())
+            && self.unread_live[position].is_interrupt()
+        {
+            self.reach_through(position, parent_finished);
+            self.interrupted_subagents.clear();
+            self.settle_interrupted_nested(parent_finished, killed_descendants);
+            return;
+        }
+        if self.unread_live.iter().any(LiveStep::is_interrupt) {
+            self.settle_interrupted_nested(parent_finished, killed_descendants);
+            return;
+        }
+        self.scratch.note_stop_all();
+        let parents = &self.subagent_parents;
+        let to_cut_off: Vec<NativeSessionId> = self
+            .started_subagents
+            .iter()
+            .filter(|id| {
+                if !is_nested(id, parents) {
+                    return false;
+                }
+                if !self.scratch.unread_child_starts.contains(*id) {
+                    return true;
+                }
+                let Some(top) = top_level_ancestor(id, parents) else {
+                    return false;
+                };
+                self.started_subagents.contains(top)
+                    && !self.scratch.unread_child_starts.contains(top)
+                    && !self.is_resumed_later(top, self.unread_live.iter())
+            })
+            .cloned()
+            .collect();
+        let starter_running: Vec<NativeSessionId> =
+            self.running_nested.extract_if(.., |_| true).collect();
+        let ended_resumed: Vec<NativeSessionId> = self
+            .resumed_nested
+            .extract_if(.., |_| true)
+            .filter(|nested| {
+                self.transcript_running.contains(nested) && !starter_running.contains(nested)
+            })
+            .collect();
+        let mut settled = Vec::new();
+        for desc in starter_running {
+            if self.has_pending_live_stop(&desc) {
+                if !self.scratch.messaged_with_start.contains_key(&desc) {
+                    let told_steady = self.is_told_later(&desc);
+                    self.record_stopped_nested(
+                        desc,
+                        StoppedNestedRun::running_in_starter(),
+                        told_steady,
+                    );
+                }
+            } else {
+                if !self.scratch.messaged_with_start.contains_key(&desc) {
+                    self.stopped_nested_runs
+                        .insert(desc.clone(), StoppedNestedRun::running_in_starter());
+                }
+                settled.push(desc);
+            }
+        }
+        for desc in ended_resumed {
+            if self.has_pending_live_stop(&desc) {
+                if !self.scratch.messaged_with_start.contains_key(&desc) {
+                    let told_steady = self.is_told_later(&desc);
+                    self.record_stopped_nested(
+                        desc,
+                        StoppedNestedRun::running_from_parent(),
+                        told_steady,
+                    );
+                }
+            } else {
+                if !self.scratch.messaged_with_start.contains_key(&desc) {
+                    self.stopped_nested_runs
+                        .insert(desc.clone(), StoppedNestedRun::running_from_parent());
+                }
+                settled.push(desc);
+            }
+        }
+        self.queue_stopped_parent_descendants(settled, parent_finished, killed_descendants);
+        for id in to_cut_off {
+            self.running_subagents.remove(&id);
+            self.cut_off_nested.insert(id);
+        }
+        self.settle_interrupted_nested(parent_finished, killed_descendants);
     }
 
     /// Updates cut-off state when a child transcript reads `SubagentStarted` for `id` under
@@ -1373,31 +1519,129 @@ impl ChildPollState {
         }
     }
 
+    /// Records that a child transcript cut off `id` (either the killed child itself or a started
+    /// descendant). Never stamps earlier unread live stop steps that precede a starter-cleared
+    /// resume of `id` in `unread_live`.
+    fn record_child_cut_off(&mut self, id: NativeSessionId) {
+        let clear_idx = self.last_cleared_cut_off(&id);
+        let start = clear_idx.map_or(0, |idx| idx + 1);
+        let parents = &self.subagent_parents;
+        let has_later_live_stop = self
+            .unread_live
+            .iter()
+            .skip(start)
+            .any(|step| step.ends(&id, parents));
+        if has_later_live_stop {
+            for step in self.unread_live.iter_mut().skip(start) {
+                if step.ends(&id, parents) {
+                    step.cut_off_nested.insert(id.clone());
+                }
+            }
+            return;
+        }
+        self.running_subagents.remove(&id);
+        for step in self.unread_live.iter_mut().skip(start) {
+            if let Some(live) = step.call.as_mut()
+                && live.succeeded
+                && live.call.recipient() == Some(id.as_str())
+            {
+                live.settled_by_child = true;
+            }
+        }
+        if let Some(idx) = clear_idx {
+            for step in self.unread_live.iter_mut().take(idx + 1) {
+                step.cleared_cut_off_nested.remove(&id);
+            }
+            if let Some(back) = self.unread_live.back_mut() {
+                back.cut_off_nested.insert(id);
+            } else {
+                self.cut_off_nested.insert(id);
+            }
+        } else {
+            self.cut_off_nested.insert(id);
+        }
+    }
+
     /// Seeds `cut_off_nested` on [`ChildPollState`] and [`LiveStep`] when restoring a legacy v1
     /// `StateBlob` saved before `cut_off_nested` existed.
     fn migrate_legacy_cut_off(&mut self, payload: &Value) {
         if payload.get("cut_off_nested").is_some() {
             return;
         }
+        let parents = &self.subagent_parents;
+        let started_nested: Vec<NativeSessionId> = self
+            .started_subagents
+            .iter()
+            .filter(|id| is_nested(id, parents))
+            .cloned()
+            .collect();
         if let Some(raw_steps) = payload.get("unread_live").and_then(Value::as_array) {
-            for (step, raw) in self.unread_live.iter_mut().zip(raw_steps) {
-                if raw.get("cut_off_nested").is_none() {
-                    step.cut_off_nested
-                        .extend(step.stopped_nested.iter().cloned());
+            for idx in 0..self.unread_live.len().min(raw_steps.len()) {
+                if raw_steps[idx].get("cut_off_nested").is_some() {
+                    continue;
                 }
+                let mut seeded: BTreeSet<NativeSessionId> =
+                    self.unread_live[idx].stopped_nested.clone();
+                let is_stop_step = self.unread_live[idx].is_interrupt()
+                    || self.unread_live[idx]
+                        .call
+                        .as_ref()
+                        .is_some_and(|live| live.succeeded && live.call.stops().is_some());
+                if is_stop_step {
+                    for id in &started_nested {
+                        if self.unread_live[idx].ends(id, parents)
+                            && !self.running_nested.contains(id)
+                            && !self.running_subagents.contains(id)
+                            && !self
+                                .unread_live
+                                .iter()
+                                .skip(idx + 1)
+                                .any(|later| step_resumes_ancestor_of(later, id, parents))
+                        {
+                            seeded.insert(id.clone());
+                        }
+                    }
+                }
+                self.unread_live[idx].cut_off_nested.extend(seeded);
             }
         }
-        let legacy: Vec<NativeSessionId> = self
+        let by_starter: Vec<NativeSessionId> = self
+            .stopped_by_starter
+            .iter()
+            .filter(|id| is_nested(id, parents))
+            .cloned()
+            .collect();
+        for id in by_starter {
+            if self.has_pending_live_stop(&id) {
+                self.mark_pending_live_cut_off(&id);
+            }
+            self.cut_off_nested.insert(id);
+        }
+        let legacy_stopped: Vec<NativeSessionId> = self
             .stopped_nested
-            .union(&self.stopped_by_starter)
+            .iter()
             .filter(|id| is_nested(id, &self.subagent_parents))
             .cloned()
             .collect();
-        for id in legacy {
+        for id in legacy_stopped {
             if self.has_pending_live_stop(&id) {
                 self.mark_pending_live_cut_off(&id);
             } else {
                 self.cut_off_nested.insert(id);
+            }
+        }
+        for id in &started_nested {
+            if has_ancestor(id, &self.subagent_parents, |ancestor| {
+                self.stopped_subagents.contains(ancestor)
+            }) && !self.running_nested.contains(id)
+                && !self.running_subagents.contains(id)
+                && !self.resumed_nested.contains(id)
+                && !self
+                    .unread_live
+                    .iter()
+                    .any(|step| step_resumes_ancestor_of(step, id, &self.subagent_parents))
+            {
+                self.cut_off_nested.insert(id.clone());
             }
         }
     }
@@ -1428,14 +1672,44 @@ impl ChildPollState {
         is_cut_off_recipient(id, &self.subagent_parents, &self.cut_off_nested)
     }
 
-    /// Whether `id` is a nested Subagent cut off from root `send_message` at the live frontier.
+    /// Whether `id` is a nested Subagent cut off from root `send_message` at the live frontier,
+    /// replaying `unread_live` in chronological order.
     fn is_cut_off_live(&self, id: &NativeSessionId) -> bool {
-        is_nested(id, &self.subagent_parents)
-            && (self.cut_off_nested.contains(id)
-                || self
-                    .unread_live
-                    .iter()
-                    .any(|step| step.cut_off_nested.contains(id)))
+        if !is_nested(id, &self.subagent_parents) {
+            return false;
+        }
+        let mut cut_off = self.cut_off_nested.contains(id);
+        for step in &self.unread_live {
+            if step.cleared_cut_off_nested.contains(id) {
+                cut_off = false;
+            }
+            if step.cut_off_nested.contains(id) {
+                cut_off = true;
+            }
+        }
+        cut_off
+    }
+
+    /// Index of the latest unread live step that recorded a starter-cleared cut-off for `id`.
+    fn last_cleared_cut_off(&self, id: &NativeSessionId) -> Option<usize> {
+        self.unread_live
+            .iter()
+            .rposition(|step| step.cleared_cut_off_nested.contains(id))
+    }
+
+    /// Whether `unread_live` holds an unflushed valid live `send_message(id)` after the latest
+    /// stop ending `id`.
+    fn has_unread_live_resume(&self, id: &NativeSessionId) -> bool {
+        let mut resumed = false;
+        for step in &self.unread_live {
+            if step.ends(id, &self.subagent_parents) {
+                resumed = false;
+            }
+            if step.resumes(id) {
+                resumed = true;
+            }
+        }
+        resumed
     }
 
     /// Records `id` as cut off on every unread live stop that ends `id`.
@@ -1461,17 +1735,39 @@ impl ChildPollState {
     }
 
     /// Clears all nested-stop and cut-off tracking for `id` when its own parent starts or
-    /// resumes it.
+    /// resumes it. When `id` is cut off on the timeline before an unread ancestor resume in
+    /// `unread_live`, records the clear in chronological order on the first such ancestor-resume
+    /// step rather than erasing earlier or later stop steps' `cut_off_nested`.
     fn clear_nested_stop(&mut self, id: &NativeSessionId) {
         self.stopped_nested.remove(id);
         self.stopped_by_starter.remove(id);
         self.stopped_nested_runs.remove(id);
         self.answered_since_told.remove(id);
+        let parents = &self.subagent_parents;
+        if is_nested(id, parents) {
+            let mut cut_off = self.cut_off_nested.contains(id);
+            let mut attached = None;
+            for (idx, step) in self.unread_live.iter().enumerate() {
+                if step.cleared_cut_off_nested.contains(id) {
+                    cut_off = false;
+                }
+                if step.cut_off_nested.contains(id) || step.ends(id, parents) {
+                    cut_off = true;
+                }
+                if cut_off && step_resumes_ancestor_of(step, id, parents) {
+                    attached = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = attached {
+                let step = &mut self.unread_live[idx];
+                step.cut_off_nested.remove(id);
+                step.cleared_cut_off_nested.insert(id.clone());
+                return;
+            }
+        }
         self.cut_off_nested.remove(id);
         self.interrupted_nested.remove(id);
-        for step in &mut self.unread_live {
-            step.cut_off_nested.remove(id);
-        }
     }
 
     /// Whether an unread live step ends `id` (stops `id` or an ancestor, or told Steady it
@@ -1505,6 +1801,9 @@ impl ChildPollState {
         for step in &self.unread_live {
             if running && step.ends(id, &self.subagent_parents) {
                 return true;
+            }
+            if nested && step.cleared_cut_off_nested.contains(id) {
+                cut_off = false;
             }
             if nested && step.cut_off_nested.contains(id) {
                 cut_off = true;
@@ -1921,6 +2220,7 @@ impl AgyAdapter {
                                                 &call,
                                                 *status,
                                                 &mut parent_finished,
+                                                &mut killed_descendants,
                                             );
                                             if live_call.is_none()
                                                 && *status == ToolCallStatus::Completed
@@ -1949,7 +2249,25 @@ impl AgyAdapter {
                                                         .cloned()
                                                         .collect();
                                                     for id in matched_direct {
-                                                        next.cut_off_descendants(&id);
+                                                        if next.pending_popped_interrupts == 0
+                                                            || !next
+                                                                .unread_live
+                                                                .iter()
+                                                                .any(|live| live.resumes(&id))
+                                                        {
+                                                            next.cut_off_descendants(&id);
+                                                        } else {
+                                                            let parents = &next.subagent_parents;
+                                                            next.interrupted_nested.retain(
+                                                                |nested| {
+                                                                    !has_ancestor(
+                                                                        nested,
+                                                                        parents,
+                                                                        |ancestor| ancestor == &id,
+                                                                    )
+                                                                },
+                                                            );
+                                                        }
                                                         if !mapper_stopped_parent.contains(&id) {
                                                             next.stop_parent_subagent(
                                                                 id,
@@ -2060,6 +2378,7 @@ impl AgyAdapter {
                                         next.pass_prompt(
                                             &prompt_text(blocks),
                                             &mut parent_finished,
+                                            &mut killed_descendants,
                                         );
                                     }
                                     _ => {}
@@ -2224,7 +2543,11 @@ impl AgyAdapter {
                                             }
                                         }
                                     } else if !mapper_stopped.contains(&id) {
-                                        let was_running = next.transcript_running.contains(&id);
+                                        let has_unread_live_run =
+                                            next.running_subagents.contains(&id)
+                                                && next.has_unread_live_resume(&id);
+                                        let was_running = next.transcript_running.contains(&id)
+                                            || has_unread_live_run;
                                         next.running_nested.remove(&id);
                                         next.record_child_stop(
                                             &id,
@@ -2494,6 +2817,7 @@ impl AgyAdapter {
                 stopped: BTreeSet::new(),
                 stopped_nested: BTreeSet::new(),
                 cut_off_nested: BTreeSet::new(),
+                cleared_cut_off_nested: BTreeSet::new(),
             });
         }
         if let AdapterOutput::Event { ref mut event } = output
@@ -2577,6 +2901,7 @@ impl AgyAdapter {
                             call: pending.call,
                             succeeded,
                             started,
+                            settled_by_child: false,
                         };
                         self.child_poll.finish_live_call(live, &mut follow_up);
                     }
@@ -2713,6 +3038,23 @@ fn is_cut_off_recipient(
     cut_off: &BTreeSet<NativeSessionId>,
 ) -> bool {
     is_nested(id, parents) && cut_off.contains(id)
+}
+
+/// Whether `step` resumed or started an ancestor of `id`.
+fn step_resumes_ancestor_of(
+    step: &LiveStep,
+    id: &NativeSessionId,
+    parents: &BTreeMap<NativeSessionId, NativeSessionId>,
+) -> bool {
+    has_ancestor(id, parents, |ancestor| {
+        step.resumes(ancestor)
+            || step
+                .call
+                .as_ref()
+                .filter(|live| live.succeeded)
+                .and_then(|live| live.started.as_ref())
+                == Some(ancestor)
+    })
 }
 
 /// The direct child of the root session that `id` descends from, or `None` if `id` is not nested.
