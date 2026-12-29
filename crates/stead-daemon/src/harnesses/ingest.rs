@@ -13,6 +13,7 @@ use stead_harness::{
 };
 use stead_holder::paths::HolderId;
 use stead_holder::spool::{LinkId, Seq};
+use stead_protocol::quota::{QuotaSource, QuotaWindow};
 use stead_protocol::thread_log::{
     EntryBody, HandoffReason, HarnessAnchor, InterruptReason, ItemId, Patch, ThreadId, TurnOutcome,
 };
@@ -23,16 +24,19 @@ use crate::database::harness_sessions::SessionStart;
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
+use crate::database::quota::{self, HARNESS_STALE_AFTER_SECS};
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, harness_sessions, threads};
+use crate::database::turn_usage::{self, TurnUsageRow};
+use crate::database::{WriteTx, harness_sessions, threads, usage_limit_resumes};
 use crate::mapper::{
     self, MappedEntry, MappingState, ModeUpdate, ModelOptionsUpdate, ModelUpdate, RequestChange,
-    Resent, StateUpdates,
+    Resent, ScheduledResumeEvent, StateUpdates, TurnUsageUpdate,
 };
 use crate::model_options::{Report, SetBackBy, Settled, Situation};
+use crate::notifications::NotificationFact;
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
-use crate::{handoff, model_options, random};
+use crate::{handoff, model_options, random, usage_limits};
 
 /// A Claude Fork anchor translation map computed outside the SQLite write lock.
 pub struct ForkAnchorTranslation {
@@ -210,13 +214,35 @@ pub fn record_events(
     let mut state = harness_sessions::mapping(tx, thread_id)?;
     let state_before = threads::state(tx, thread_id)?;
     let mut is_record_changed = false;
+    let mut interrupt_cancelled_probe = false;
     let mut ids = Ids::new(now);
     for event in events {
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
-        let mut ended = mapped.entries.iter().filter_map(MappedEntry::turn_outcome);
-        if ended.any(|outcome| outcome == TurnOutcome::Completed) {
+        let mut has_completed = false;
+        let mut has_failed = false;
+        for outcome in mapped.entries.iter().filter_map(MappedEntry::turn_outcome) {
+            match outcome {
+                TurnOutcome::Completed => has_completed = true,
+                TurnOutcome::Failed => has_failed = true,
+                TurnOutcome::Interrupted { .. } => {}
+            }
+        }
+        if has_completed {
             threads::set_recoveries(tx, thread_id, 0)?;
+        }
+        if has_failed {
+            let reason = match &event.kind {
+                EventKind::TurnFinished {
+                    outcome: stead_harness::TurnOutcome::Failed { error },
+                } if !error.is_empty() => Some(error.clone()),
+                _ => None,
+            };
+            tx.notify(NotificationFact::ThreadFailed {
+                thread_id: thread_id.clone(),
+                reason,
+                at: now,
+            });
         }
         append(tx, thread_id, mapped.entries, now)?;
         is_record_changed |= mapped.session.is_some() || !mapped.updates.is_empty();
@@ -224,8 +250,16 @@ pub fn record_events(
             harness_sessions::report(tx, thread_id, &update)?;
         }
         let mut updates = mapped.updates;
+        interrupt_cancelled_probe |= updates.interrupt_cancelled_probe;
         let model_options = updates.model_options.take();
-        apply_updates(tx, thread_id, updates, now)?;
+        apply_updates(
+            tx,
+            thread_id,
+            updates,
+            state.has_uncancelled_scheduled_resume(),
+            profiles,
+            now,
+        )?;
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
         }
@@ -261,6 +295,16 @@ pub fn record_events(
                 now,
             )?;
         }
+    }
+    if interrupt_cancelled_probe
+        && state.is_in_scheduled_resume_turn()
+        && state.is_scheduled_resume_cancelled()
+    {
+        outbox::push(
+            tx,
+            thread_id,
+            &Command::interrupt(CommandId::new(ids.next().to_string())),
+        )?;
     }
     ids.check()?;
     save(tx, thread_id, &state)?;
@@ -334,6 +378,8 @@ fn apply_updates(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     updates: StateUpdates,
+    has_uncancelled_scheduled_resume: bool,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     for change in &updates.requests {
@@ -376,13 +422,172 @@ fn apply_updates(
     if updates.withdrawal_settled {
         tx.withdrawal_settled();
     }
+    if let Some(usage) = &updates.turn_usage {
+        record_turn_usage(tx, thread_id, usage, profiles, now)?;
+    }
+    if let Some(windows) = &updates.rate_limits {
+        record_harness_rate_limits(tx, thread_id, windows, profiles, now)?;
+    }
     if let Some(usage_limit) = &updates.usage_limit {
-        threads::set_resets_at(tx, thread_id, usage_limit.resets_at)?;
+        record_harness_usage_limit(
+            tx,
+            thread_id,
+            usage_limit.limit.as_deref(),
+            usage_limit.resets_at,
+            profiles,
+            now,
+        )?;
+        if usage_limit.updates_thread {
+            threads::set_resets_at(tx, thread_id, usage_limit.resets_at)?;
+            if !has_uncancelled_scheduled_resume {
+                usage_limit_resumes::clear(tx, thread_id)?;
+            }
+        }
+    }
+    if let Some(event) = updates.scheduled_resume {
+        match event {
+            ScheduledResumeEvent::Resumed => {
+                usage_limit_resumes::clear(tx, thread_id)?;
+                queue::release(tx, thread_id, now)?;
+                tx.notify(NotificationFact::ResumedAtReset {
+                    thread_id: thread_id.clone(),
+                    at: now,
+                });
+            }
+            ScheduledResumeEvent::UsageLimited { limit, resets_at } => {
+                usage_limits::on_scheduled_resume_refused(tx, thread_id, limit, resets_at, now)?;
+            }
+            ScheduledResumeEvent::Failed => {
+                usage_limit_resumes::clear(tx, thread_id)?;
+            }
+        }
     }
     if updates.owner_activity {
         threads::touch_activity(tx, thread_id, now)?;
     }
     Ok(())
+}
+
+/// Resolves `(profile_slug, harness_id, billing_account)` for the running (or current) process
+/// of `thread_id`.
+fn billing_identity(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+) -> rusqlite::Result<Option<(String, String, String)>> {
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(None);
+    };
+    let session = harness_sessions::current_optional(tx, thread_id)?;
+    let profile_slug = session
+        .as_ref()
+        .and_then(|s| s.process.as_ref())
+        .and_then(|p| p.runs_with.as_ref())
+        .map(|rw| rw.profile.clone())
+        .unwrap_or(thread.profile);
+    let profile = profiles.find(&profile_slug).ok();
+    let harness = session
+        .as_ref()
+        .and_then(|s| s.continuation_key.as_ref())
+        .map(|key| key.harness.clone())
+        .or_else(|| profile.as_ref().map(|p| p.harness.id.to_owned()))
+        .unwrap_or_default();
+    let billing_account = match &profile {
+        Some(profile) => profiles.billing_account(profile),
+        None => match session.as_ref().and_then(|s| s.continuation_key.as_ref()) {
+            Some(key) => format!("{}:{}", key.harness, key.home_dir.display()),
+            None => format!("{harness}:"),
+        },
+    };
+    Ok(Some((profile_slug, harness, billing_account)))
+}
+
+fn record_turn_usage(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    usage: &TurnUsageUpdate,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some((profile, harness, billing_account)) = billing_identity(tx, thread_id, profiles)?
+    else {
+        return Ok(());
+    };
+    let row = TurnUsageRow {
+        thread_id: thread_id.clone(),
+        turn_id: usage
+            .turn_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_default(),
+        ended_at: now,
+        harness,
+        profile,
+        billing_account,
+        model: usage.model.clone(),
+        speed: usage.speed.clone().unwrap_or_default(),
+        input_tokens: usage.input_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        output_tokens: usage.output_tokens,
+        cost_nanos: usage.cost.as_ref().map(|cost| cost.nanos),
+        cost_currency: usage.cost.as_ref().map(|cost| cost.currency.clone()),
+    };
+    turn_usage::record(tx, &row)
+}
+
+fn record_harness_rate_limits(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    windows: &[stead_harness::launch::UsageWindow],
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some((_, harness, billing_account)) = billing_identity(tx, thread_id, profiles)? else {
+        return Ok(());
+    };
+    let quota_windows: Vec<QuotaWindow> = windows
+        .iter()
+        .cloned()
+        .map(quota::window_from_harness)
+        .collect();
+    let reading = quota::QuotaReading {
+        account: billing_account,
+        source: QuotaSource::Harness { harness },
+        windows: quota_windows,
+        updated_at: now,
+        stale_after_secs: HARNESS_STALE_AFTER_SECS,
+    };
+    quota::merge_windows(tx, &reading, profiles, now)
+}
+
+fn record_harness_usage_limit(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    limit: Option<&str>,
+    resets_at: Option<Timestamp>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some((_, harness, billing_account)) = billing_identity(tx, thread_id, profiles)? else {
+        return Ok(());
+    };
+    let window = QuotaWindow {
+        name: limit
+            .unwrap_or(quota::FALLBACK_USAGE_LIMIT_WINDOW)
+            .to_owned(),
+        used: 100.0,
+        limit: 100.0,
+        resets_at,
+    };
+    let reading = quota::QuotaReading {
+        account: billing_account,
+        source: QuotaSource::Harness { harness },
+        windows: vec![window],
+        updated_at: now,
+        stale_after_secs: HARNESS_STALE_AFTER_SECS,
+    };
+    quota::merge_windows(tx, &reading, profiles, now)
 }
 
 /// Copies a Harness-reported mode update onto the Thread and `RunsWith` in the same transaction,
@@ -591,6 +796,13 @@ fn settle(
         // Nobody is left to say that it was read, and the user wants it back.
         outbox::remove(tx, command_id)?;
     }
+    if state.is_scheduled_resume_suppressed()
+        && let Some(command_id) = state.scheduled_resume_command()
+    {
+        // A cancelled or refused probe must not survive into the next process (and removing it
+        // first lets `outbox::settle` drop any orphaned trailing `Command::Interrupt`).
+        outbox::remove(tx, command_id)?;
+    }
     let current_session = harness_sessions::current(tx, thread_id)?;
     if current_session.pending_rewind.is_some() || threads::next_session(tx, thread_id)?.is_some() {
         outbox::remove_rewinds(tx, thread_id)?;
@@ -609,8 +821,26 @@ fn settle(
                 })
             )
         });
+    let failed_in_settle = mapped
+        .entries
+        .iter()
+        .any(|entry| entry.turn_outcome() == Some(TurnOutcome::Failed));
+    if failed_in_settle {
+        tx.notify(NotificationFact::ThreadFailed {
+            thread_id: thread_id.clone(),
+            reason: problem.map(str::to_owned),
+            at: now,
+        });
+    }
     append(tx, thread_id, mapped.entries, now)?;
-    apply_updates(tx, thread_id, mapped.updates, now)?;
+    apply_updates(
+        tx,
+        thread_id,
+        mapped.updates,
+        mapped.state.has_uncancelled_scheduled_resume(),
+        profiles,
+        now,
+    )?;
     save(tx, thread_id, &mapped.state)?;
     if matches!(current_session.start, Some(SessionStart::Fork { .. }))
         && !current_session.resumable
@@ -674,8 +904,12 @@ fn save(tx: &mut WriteTx<'_>, thread_id: &ThreadId, state: &MappingState) -> rus
     harness_sessions::set_mapping(tx, thread_id, state)?;
     threads::set_state(tx, thread_id, state.thread_state())?;
     // The limit comes before the end of the Turn, which can be in a later batch.
-    if !state.is_usage_limited() {
+    if !state.is_usage_limited() && !state.has_uncancelled_scheduled_resume() {
         threads::set_resets_at(tx, thread_id, None)?;
+    } else {
+        // A blocking Turn or open request may have just cleared while a scheduled timer exists;
+        // wake the monitor so any due timer fires without busy-polling while blocked.
+        usage_limits::wake_if_ready(tx, thread_id, state)?;
     }
     Ok(())
 }
@@ -760,9 +994,16 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_settings("")
+        }
+
+        fn with_settings(settings_toml: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("stead-ingest-{}", random::uuid().unwrap()));
             fs::create_dir_all(&dir).unwrap();
+            if !settings_toml.is_empty() {
+                fs::write(dir.join("steady.toml"), settings_toml).unwrap();
+            }
             let (path, note) = (dir.join("steady.db"), dir.join("progress"));
             let database = Database::open(&path, &note, MIGRATIONS, at(0), |_| ()).unwrap();
             let files = Arc::new(SettingsFiles::new(
@@ -1339,5 +1580,1207 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_or_refused_adapter_held_probe_is_not_resurrected_by_settle() {
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, Origin};
+
+        use crate::harnesses::replacement::{self, Replacement};
+        use crate::mapper::MappedEntry;
+
+        for (end, cancelled) in [
+            (ProcessEnd::Replaced, true),
+            (ProcessEnd::Exited, true),
+            (ProcessEnd::HolderLost, true),
+            (ProcessEnd::Incompatible, true),
+            (ProcessEnd::Exited, false),
+        ] {
+            let fixture = Fixture::new();
+            let probe_cmd = CommandId::new("cmd-probe-held");
+            let probe_item = ItemId::new("item-probe-held");
+
+            // Put Thread in waiting_for_reset with an armed schedule and an adapter-held probe
+            // (`given = 1, bytes IS NULL`).
+            fixture.write({
+                let probe_cmd = probe_cmd.clone();
+                let probe_item = probe_item.clone();
+                move |tx, thread_id, _| {
+                    usage_limit_resumes::set_scheduled(tx, thread_id, at(10_000), 0)?;
+                    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+                    let entry = MappedEntry {
+                        turn_id: None,
+                        body: EntryBody::Create {
+                            item: Item {
+                                id: probe_item.clone(),
+                                turn_id: None,
+                                scope: None,
+                                session_index: 0,
+                                anchor: None,
+                                origin: Origin::Live,
+                                rewound_by: None,
+                                resolution: None,
+                                kind: ItemKind::UserMessage {
+                                    text: "Resume".to_owned(),
+                                    attachments: Vec::new(),
+                                    withdrawn: false,
+                                    sender: None,
+                                },
+                            },
+                        },
+                    };
+                    mapping.begin_scheduled_resume(probe_cmd.clone(), probe_item, entry);
+                    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+                    outbox::push(
+                        tx,
+                        thread_id,
+                        &Command::prompt_text(probe_cmd.clone(), "Resume"),
+                    )?;
+                    outbox::give(tx, &[probe_cmd])
+                }
+            });
+
+            if cancelled {
+                // Cancel via `thread_fresh_session`: `take_back` fails because `given = 1`, so
+                // `probe.cancelled = true` and `Command::Interrupt` is pushed to `outbox`.
+                let fresh = fixture.write(|tx, thread_id, profiles| {
+                    requests::start_fresh_session(tx, thread_id, profiles, at(2_000))
+                });
+                assert_eq!(
+                    fresh,
+                    Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+                );
+                // `is_between_turns` sees the adapter-held probe in `outbox::unsent` -> `Now`.
+                let current = fixture.profiles.current();
+                let agenda = fixture
+                    .database
+                    .read(|c| replacement::agenda(c, &fixture.thread_id, &current))
+                    .unwrap();
+                assert_eq!(agenda.replacement, Replacement::Now);
+            } else {
+                // Simulate a refused probe whose outbox row is still held.
+                fixture.record(vec![EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: None,
+                }]);
+            }
+
+            // Settle the ended process: the suppressed probe MUST be removed before
+            // `outbox::settle`, dropping any orphaned `Command::Interrupt` as well.
+            fixture.write(move |tx, thread_id, profiles| {
+                settle(tx, thread_id, None, end, None, profiles, at(3_000))
+            });
+
+            assert_eq!(
+                fixture.queued(),
+                [],
+                "suppressed probe and interrupt must not survive settle for {end:?} (cancelled={cancelled})"
+            );
+            let unsent = fixture
+                .database
+                .read(|c| outbox::unsent(c, &fixture.thread_id))
+                .unwrap();
+            assert!(
+                unsent.is_empty(),
+                "outbox must be completely empty after settle: {unsent:?}"
+            );
+            let mapping = fixture
+                .database
+                .read(|c| harness_sessions::mapping(c, &fixture.thread_id))
+                .unwrap();
+            assert!(!mapping.has_scheduled_resume());
+            let (_, items) = fixture
+                .database
+                .read(|c| thread_log::snapshot(c, &fixture.thread_id))
+                .unwrap()
+                .unwrap();
+            assert!(
+                items
+                    .as_slice()
+                    .iter()
+                    .all(|item| !matches!(item.kind, ItemKind::UserMessage { .. })),
+                "suppressed probe must never write a UserMessage into the log"
+            );
+            if cancelled && end == ProcessEnd::Replaced {
+                let session = fixture
+                    .database
+                    .read(|c| harness_sessions::current(c, &fixture.thread_id))
+                    .unwrap();
+                assert_eq!(session.index, 1, "Fresh session should be active now");
+            }
+            if !cancelled {
+                // Refused probe settled through `settle_refused_probe` and armed retry 1.
+                let resume = fixture
+                    .database
+                    .read(|c| usage_limit_resumes::get(c, &fixture.thread_id))
+                    .unwrap();
+                assert!(matches!(
+                    resume,
+                    Some(stead_protocol::thread::UsageLimitResume::Scheduled { retry: 1, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_usage_limit_preserves_thread_reset_schedule_and_answering_request_omits_probe_turn_id()
+     {
+        use stead_protocol::thread::UsageLimitResume;
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, Origin};
+
+        use crate::mapper::MappedEntry;
+
+        let fixture = Fixture::new();
+        let reset_at = at(100_000);
+        fixture.record(vec![
+            turn_started(),
+            EventKind::UsageLimit {
+                limit: Some("five_hour".to_owned()),
+                resets_at: Some(stead_harness::Timestamp::from_unix_millis(
+                    reset_at.unix_millis(),
+                )),
+            },
+            turn_finished(),
+        ]);
+        fixture.write(move |tx, thread_id, _| {
+            usage_limit_resumes::set_scheduled(tx, thread_id, reset_at, 0)
+        });
+
+        // A scoped UsageLimit from a background Subagent must NOT wipe `usage_limit_resumes` or
+        // overwrite `threads.resets_at`.
+        let mut scoped_limit = Event::new(EventKind::UsageLimit {
+            limit: Some("subagent".to_owned()),
+            resets_at: None,
+        });
+        scoped_limit.scope = Some(SubagentScope::new("bg-sub"));
+        fixture.write(move |tx, thread_id, profiles| {
+            record_events(tx, thread_id, &[scoped_limit], false, profiles, at(2_100))
+        });
+        let schedule = fixture
+            .database
+            .read(|c| usage_limit_resumes::get(c, &fixture.thread_id))
+            .unwrap();
+        assert_eq!(
+            schedule,
+            Some(UsageLimitResume::Scheduled {
+                resume_at: reset_at,
+                retry: 0
+            })
+        );
+        assert_eq!(
+            fixture.record_in_index()["resets_at"],
+            "1970-01-01T00:01:40.000Z"
+        );
+
+        let mut scoped_question = Event::new(question("bg-q", true));
+        scoped_question.scope = Some(SubagentScope::new("bg-sub"));
+        fixture.write(move |tx, thread_id, profiles| {
+            record_events(
+                tx,
+                thread_id,
+                &[scoped_question],
+                false,
+                profiles,
+                at(2_150),
+            )
+        });
+
+        // Arm an uncommitted probe Turn, then answer the background Subagent's question: the
+        // `Patch::Resolve` entry must carry `turn_id: None`, never the uncommitted probe's id.
+        fixture.write(|tx, thread_id, _| {
+            let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+            let entry = MappedEntry {
+                turn_id: None,
+                body: EntryBody::Create {
+                    item: Item {
+                        id: ItemId::new("probe-item"),
+                        turn_id: None,
+                        scope: None,
+                        session_index: 0,
+                        anchor: None,
+                        origin: Origin::Live,
+                        rewound_by: None,
+                        resolution: None,
+                        kind: ItemKind::UserMessage {
+                            text: "Resume".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    },
+                },
+            };
+            mapping.begin_scheduled_resume(
+                CommandId::new("probe-cmd"),
+                ItemId::new("probe-item"),
+                entry,
+            );
+            harness_sessions::set_mapping(tx, thread_id, &mapping)
+        });
+        fixture.record(vec![turn_started()]);
+        let answer_outcome = fixture.answer("bg-q", picks(&["a", "b"], None));
+        assert_eq!(
+            answer_outcome,
+            Outcome::Result(ResponseBody::QuestionAnswered)
+        );
+        let log_entries = fixture
+            .database
+            .read(|c| thread_log::entries_after(c, &fixture.thread_id, 0, 100))
+            .unwrap();
+        let resolve_entry = log_entries
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.body,
+                    EntryBody::Patch {
+                        patch: stead_protocol::thread_log::Patch::Resolve { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("Patch::Resolve entry");
+        assert_eq!(
+            resolve_entry.turn_id, None,
+            "answering a background Subagent request during an uncommitted probe must not stamp phantom probe turn_id"
+        );
+    }
+
+    #[test]
+    fn background_work_with_adapter_held_probe_preserves_turn_and_enforces_guards() {
+        use stead_harness::WithdrawalOutcome;
+        use stead_protocol::request::FollowUp;
+        use stead_protocol::thread::{QueuedMessage, ThreadOptions, ThreadQueue};
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, Origin};
+
+        use crate::database::thread_queue;
+        use crate::mapper::MappedEntry;
+
+        let setup_bg_with_held_probe = |supports_steer: bool, with_alt_profile: bool| {
+            let fixture = if with_alt_profile {
+                Fixture::with_settings(
+                    "[profiles.alt]\nharness = \"claude\"\nhome = \"/tmp/stead-alt-profile\"\n",
+                )
+            } else {
+                Fixture::new()
+            };
+            let mut caps = Capabilities::empty();
+            caps.insert(Capability::WithdrawSteer);
+            if supports_steer {
+                caps.insert(Capability::Steer);
+            }
+            let holder_id = HolderId::new("01JFQ0000000000000000000BG").unwrap();
+            let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+            let probe_cmd = CommandId::new("cmd-probe-bg");
+            let probe_item = ItemId::new("item-probe-bg");
+            fixture.write({
+                let probe_cmd = probe_cmd.clone();
+                let probe_item = probe_item.clone();
+                move |tx, thread_id, profiles| {
+                    let holder = Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        pid: None,
+                        protocol_version: None,
+                        state: HolderState::Running,
+                        cursor: 0,
+                    };
+                    holders::insert(tx, &holder)?;
+                    let session_id = NativeSessionId::new("sess-bg");
+                    let adapter =
+                        HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(session_id.clone())));
+                    let thread = threads::get(tx, thread_id)?.unwrap();
+                    let claude = profiles.find("claude").unwrap();
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state: adapter.save_state().unwrap(),
+                        runs_with: Some(crate::harnesses::replacement::RunsWith::of(
+                            &thread, &claude,
+                        )),
+                        stale: false,
+                    };
+                    let key = profiles.continuation_key(&claude);
+                    harness_sessions::start_process(
+                        tx,
+                        thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )?;
+                    harness_sessions::report(
+                        tx,
+                        thread_id,
+                        &SessionUpdate {
+                            native_session_id: session_id,
+                            harness_version: None,
+                            capabilities: caps,
+                        },
+                    )?;
+                    usage_limit_resumes::set_scheduled(tx, thread_id, at(10_000), 0)?;
+                    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+                    let entry = MappedEntry {
+                        turn_id: None,
+                        body: EntryBody::Create {
+                            item: Item {
+                                id: probe_item.clone(),
+                                turn_id: None,
+                                scope: None,
+                                session_index: 0,
+                                anchor: None,
+                                origin: Origin::Live,
+                                rewound_by: None,
+                                resolution: None,
+                                kind: ItemKind::UserMessage {
+                                    text: "Resume".to_owned(),
+                                    attachments: Vec::new(),
+                                    withdrawn: false,
+                                    sender: None,
+                                },
+                            },
+                        },
+                    };
+                    mapping.begin_scheduled_resume(probe_cmd.clone(), probe_item, entry);
+                    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+                    outbox::push(
+                        tx,
+                        thread_id,
+                        &Command::prompt_text(probe_cmd.clone(), "Resume"),
+                    )?;
+                    outbox::give(tx, &[probe_cmd])
+                }
+            });
+            // Visible BackgroundWork Turn starts while the probe is held by the adapter.
+            fixture.record(vec![EventKind::TurnStarted {
+                cause: TurnCause::BackgroundWork { finished: vec![] },
+            }]);
+            (fixture, probe_cmd)
+        };
+
+        // 1. Non-interrupting `thread_send(Queue)`, `thread_send(Steer)`, and profile switch
+        //    `thread_set_options` must NOT push `Command::Interrupt` while `BackgroundWork` runs;
+        //    instead they withdraw the held probe and defer `Interrupt` until the probe opens a
+        //    Turn of its own.
+        for kind in ["queue", "steer", "profile_switch"] {
+            let (fixture, probe_cmd) = setup_bg_with_held_probe(true, kind == "profile_switch");
+            let outcome = match kind {
+                "queue" => fixture.write(|tx, tid, profiles| {
+                    requests::send(
+                        tx,
+                        tid,
+                        "Next task".to_owned(),
+                        Some(FollowUp::Queue),
+                        profiles,
+                        at(2_100),
+                    )
+                }),
+                "steer" => fixture.write(|tx, tid, profiles| {
+                    requests::send(
+                        tx,
+                        tid,
+                        "Steer text".to_owned(),
+                        Some(FollowUp::Steer),
+                        profiles,
+                        at(2_100),
+                    )
+                }),
+                "profile_switch" => fixture.write(|tx, tid, profiles| {
+                    requests::set_options(
+                        tx,
+                        tid,
+                        ThreadOptions {
+                            profile: Some("alt".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        profiles,
+                        at(2_100),
+                    )
+                }),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(outcome, Outcome::Result(_)),
+                "{kind} should succeed: {outcome:?}"
+            );
+            let queued = fixture.queued();
+            assert!(
+                queued.iter().all(|c| !matches!(c, CommandBody::Interrupt)),
+                "{kind} must NOT interrupt running BackgroundWork Turn: {queued:?}"
+            );
+            assert!(
+                queued.contains(&CommandBody::WithdrawSteer {
+                    steer: probe_cmd.clone(),
+                }),
+                "{kind} should ask adapter to withdraw held probe: {queued:?}"
+            );
+            // BackgroundWork finishes cleanly as Completed (never Failed).
+            fixture.record(vec![turn_finished()]);
+            let entries = fixture
+                .database
+                .read(|c| thread_log::entries_after(c, &fixture.thread_id, 0, 100))
+                .unwrap();
+            assert!(entries.iter().any(|e| matches!(
+                &e.body,
+                EntryBody::Create { item }
+                    if matches!(item.kind, ItemKind::TurnFinished { outcome: TurnOutcome::Completed })
+            )));
+
+            // If the cancelled probe wasn't withdrawn and later opens its own Turn, ingest pushes
+            // `Command::Interrupt` then.
+            fixture.record(vec![turn_started()]);
+            let after_probe_start = fixture.queued();
+            assert_eq!(
+                after_probe_start
+                    .iter()
+                    .filter(|c| matches!(c, CommandBody::Interrupt))
+                    .count(),
+                1,
+                "{kind}: cancelled probe opening TurnStarted should push one deferred Interrupt: {after_probe_start:?}"
+            );
+        }
+
+        // Same-batch TurnStarted + TurnFinished for a deferred cancelled probe must NOT leave a
+        // stale `Command::Interrupt` in outbox.
+        {
+            let (fixture, _) = setup_bg_with_held_probe(true, false);
+            fixture.write(|tx, tid, profiles| {
+                requests::send(
+                    tx,
+                    tid,
+                    "After batch".to_owned(),
+                    Some(FollowUp::Queue),
+                    profiles,
+                    at(2_100),
+                )
+            });
+            fixture.record(vec![turn_finished()]);
+            fixture.record(vec![turn_started(), turn_finished()]);
+            let queued = fixture.queued();
+            assert!(
+                queued.iter().all(|c| !matches!(c, CommandBody::Interrupt)),
+                "same-batch cancelled probe TurnStarted+TurnFinished must not leak Interrupt: {queued:?}"
+            );
+        }
+
+        // 2. `thread_stop` while BackgroundWork runs + adapter-held probe sends `WithdrawSteer`
+        //    and EXACTLY ONE `Command::Interrupt` (with `user_interrupted` set -> Interrupted(User)).
+        {
+            let (fixture, probe_cmd) = setup_bg_with_held_probe(true, false);
+            let stop_outcome =
+                fixture.write(|tx, tid, profiles| requests::stop(tx, tid, profiles, at(2_100)));
+            assert_eq!(
+                stop_outcome,
+                Outcome::Result(ResponseBody::ThreadStopRequested)
+            );
+            let queued = fixture.queued();
+            assert_eq!(
+                queued
+                    .iter()
+                    .filter(|c| matches!(c, CommandBody::Interrupt))
+                    .count(),
+                1,
+                "thread_stop must push exactly one Interrupt (no double interrupt): {queued:?}"
+            );
+            assert!(queued.contains(&CommandBody::WithdrawSteer { steer: probe_cmd }));
+            fixture.record(vec![EventKind::TurnFinished {
+                outcome: HarnessOutcome::Interrupted,
+            }]);
+            let entries = fixture
+                .database
+                .read(|c| thread_log::entries_after(c, &fixture.thread_id, 0, 100))
+                .unwrap();
+            assert!(entries.iter().any(|e| matches!(
+                &e.body,
+                EntryBody::Create { item }
+                    if matches!(
+                        item.kind,
+                        ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Interrupted {
+                                reason: InterruptReason::User
+                            }
+                        }
+                    )
+            )));
+        }
+
+        // 3. Once the probe is ALREADY cancelled (`!probe.in_turn`, BackgroundWork still running),
+        //    both `thread_interrupt_and_send` and `thread_queue_send_now` MUST still interrupt the
+        //    visible BackgroundWork Turn (with `user_interrupted`) and place the message at front.
+        {
+            let (fixture, _) = setup_bg_with_held_probe(true, false);
+            fixture.write(|tx, tid, _| usage_limits::cancel(tx, tid, false, at(2_100)));
+            assert!(
+                fixture
+                    .queued()
+                    .iter()
+                    .all(|c| !matches!(c, CommandBody::Interrupt))
+            );
+            let res = fixture.write(|tx, tid, profiles| {
+                requests::interrupt_and_send(tx, tid, "Urgent".to_owned(), profiles, at(2_200))
+            });
+            assert!(matches!(
+                res,
+                Outcome::Result(ResponseBody::ThreadSent { queued: true, .. })
+            ));
+            assert_eq!(
+                fixture
+                    .queued()
+                    .iter()
+                    .filter(|c| matches!(c, CommandBody::Interrupt))
+                    .count(),
+                1,
+                "interrupt_and_send must interrupt running BackgroundWork even when probe was already cancelled"
+            );
+            fixture.record(vec![EventKind::TurnFinished {
+                outcome: HarnessOutcome::Interrupted,
+            }]);
+            let entries = fixture
+                .database
+                .read(|c| thread_log::entries_after(c, &fixture.thread_id, 0, 100))
+                .unwrap();
+            assert!(entries.iter().any(|e| matches!(
+                &e.body,
+                EntryBody::Create { item }
+                    if matches!(
+                        item.kind,
+                        ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Interrupted {
+                                reason: InterruptReason::User
+                            }
+                        }
+                    )
+            )));
+        }
+        {
+            let (fixture, _) = setup_bg_with_held_probe(true, false);
+            let qid = ItemId::new("queued-1");
+            fixture.write({
+                let qid = qid.clone();
+                move |tx, tid, _| {
+                    usage_limits::cancel(tx, tid, false, at(2_100))?;
+                    thread_queue::set(
+                        tx,
+                        tid,
+                        &ThreadQueue {
+                            held: false,
+                            messages: vec![
+                                QueuedMessage {
+                                    id: ItemId::new("queued-0"),
+                                    text: "First".to_owned(),
+                                },
+                                QueuedMessage {
+                                    id: qid,
+                                    text: "Send now".to_owned(),
+                                },
+                            ],
+                        },
+                    )
+                }
+            });
+            let res = fixture.write({
+                let qid = qid.clone();
+                move |tx, tid, profiles| {
+                    requests::queue::send_now(tx, tid, &qid, profiles, at(2_200))
+                }
+            });
+            assert!(matches!(
+                res,
+                Outcome::Result(ResponseBody::ThreadSent {
+                    ref item_id,
+                    queued: true,
+                }) if *item_id == qid
+            ));
+            assert_eq!(
+                fixture
+                    .queued()
+                    .iter()
+                    .filter(|c| matches!(c, CommandBody::Interrupt))
+                    .count(),
+                1,
+                "queue::send_now must interrupt running BackgroundWork even when probe was already cancelled"
+            );
+            let queue = fixture
+                .database
+                .read(|c| thread_queue::get(c, &fixture.thread_id))
+                .unwrap();
+            assert_eq!(queue.messages[0].id, qid);
+        }
+
+        // 4. Blocking question on running BackgroundWork Turn alongside adapter-held probe:
+        //    - Steering-capable session (`Replacement::NotNeeded`): `send(Steer)` and `send_now`
+        //      refuse `QuestionPending` BEFORE mutating/cancelling probe; `send(Queue)` queues
+        //      without interrupting BackgroundWork.
+        //    - Non-steering session: `send_now` interrupts BackgroundWork (ending its question).
+        {
+            let (fixture, probe_cmd) = setup_bg_with_held_probe(true, false);
+            fixture.record(vec![question("bg-q", true)]);
+            let qid = ItemId::new("q-send-now");
+            fixture.write({
+                let qid = qid.clone();
+                move |tx, tid, _| {
+                    thread_queue::set(
+                        tx,
+                        tid,
+                        &ThreadQueue {
+                            held: false,
+                            messages: vec![QueuedMessage {
+                                id: qid,
+                                text: "Blocked by bg question".to_owned(),
+                            }],
+                        },
+                    )
+                }
+            });
+            let steer_res = fixture.write(|tx, tid, profiles| {
+                requests::send(
+                    tx,
+                    tid,
+                    "Steer".to_owned(),
+                    Some(FollowUp::Steer),
+                    profiles,
+                    at(2_200),
+                )
+            });
+            assert!(
+                matches!(steer_res, Outcome::Error(ref e) if e.code == ErrorCode::QuestionPending),
+                "send(Steer) on steering-capable BackgroundWork with blocking question must refuse QuestionPending: {steer_res:?}"
+            );
+            let send_now_res = fixture.write({
+                let qid = qid.clone();
+                move |tx, tid, profiles| {
+                    requests::queue::send_now(tx, tid, &qid, profiles, at(2_250))
+                }
+            });
+            assert!(
+                matches!(send_now_res, Outcome::Error(ref e) if e.code == ErrorCode::QuestionPending),
+                "send_now on steering-capable BackgroundWork with blocking question must refuse QuestionPending: {send_now_res:?}"
+            );
+            // Probe is still uncancelled and no WithdrawSteer/Interrupt was sent!
+            let mapping = fixture
+                .database
+                .read(|c| harness_sessions::mapping(c, &fixture.thread_id))
+                .unwrap();
+            assert!(mapping.has_uncancelled_scheduled_resume());
+            assert!(fixture.queued().is_empty());
+
+            // Explicit `FollowUp::Queue` still succeeds and withdraws the probe without interrupting.
+            let queue_res = fixture.write(|tx, tid, profiles| {
+                requests::send(
+                    tx,
+                    tid,
+                    "Queued behind question".to_owned(),
+                    Some(FollowUp::Queue),
+                    profiles,
+                    at(2_300),
+                )
+            });
+            assert!(matches!(
+                queue_res,
+                Outcome::Result(ResponseBody::ThreadSent { queued: true, .. })
+            ));
+            let queued = fixture.queued();
+            assert!(queued.iter().all(|c| !matches!(c, CommandBody::Interrupt)));
+            assert!(queued.contains(&CommandBody::WithdrawSteer {
+                steer: probe_cmd.clone(),
+            }));
+            // Withdrawal clears the probe cleanly while BackgroundWork stays alive.
+            fixture.record(vec![EventKind::SteerWithdrawalFinished {
+                steer: probe_cmd,
+                outcome: WithdrawalOutcome::Withdrawn,
+            }]);
+            let mapping = fixture
+                .database
+                .read(|c| harness_sessions::mapping(c, &fixture.thread_id))
+                .unwrap();
+            assert!(!mapping.has_scheduled_resume());
+            assert!(mapping.is_working_visible());
+        }
+        {
+            let (fixture, _) = setup_bg_with_held_probe(false, false);
+            fixture.record(vec![question("bg-q-nonsteer", true)]);
+            let qid = ItemId::new("q-nonsteer");
+            fixture.write({
+                let qid = qid.clone();
+                move |tx, tid, _| {
+                    thread_queue::set(
+                        tx,
+                        tid,
+                        &ThreadQueue {
+                            held: false,
+                            messages: vec![QueuedMessage {
+                                id: qid,
+                                text: "Interrupt non-steer".to_owned(),
+                            }],
+                        },
+                    )
+                }
+            });
+            let res = fixture.write({
+                let qid = qid.clone();
+                move |tx, tid, profiles| {
+                    requests::queue::send_now(tx, tid, &qid, profiles, at(2_200))
+                }
+            });
+            assert!(matches!(
+                res,
+                Outcome::Result(ResponseBody::ThreadSent {
+                    ref item_id,
+                    queued: true,
+                }) if *item_id == qid
+            ));
+            assert_eq!(
+                fixture
+                    .queued()
+                    .iter()
+                    .filter(|c| matches!(c, CommandBody::Interrupt))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn unscoped_background_work_usage_limit_updates_resets_at_with_probe_present() {
+        use stead_harness::WithdrawalOutcome;
+        use stead_protocol::thread::UsageLimitResume;
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, Origin};
+
+        use crate::mapper::MappedEntry;
+
+        let arm_probe = |fixture: &Fixture, old_reset: Timestamp, cancelled: bool| {
+            let probe_cmd = CommandId::new("cmd-probe-r3");
+            fixture.write({
+                let probe_cmd = probe_cmd.clone();
+                move |tx, tid, _| {
+                    threads::set_resets_at(tx, tid, Some(old_reset))?;
+                    usage_limit_resumes::set_scheduled(tx, tid, old_reset, 0)?;
+                    let mut mapping = harness_sessions::mapping(tx, tid)?;
+                    let entry = MappedEntry {
+                        turn_id: None,
+                        body: EntryBody::Create {
+                            item: Item {
+                                id: ItemId::new("item-probe-r3"),
+                                turn_id: None,
+                                scope: None,
+                                session_index: 0,
+                                anchor: None,
+                                origin: Origin::Live,
+                                rewound_by: None,
+                                resolution: None,
+                                kind: ItemKind::UserMessage {
+                                    text: "Resume".to_owned(),
+                                    attachments: Vec::new(),
+                                    withdrawn: false,
+                                    sender: None,
+                                },
+                            },
+                        },
+                    };
+                    mapping.begin_scheduled_resume(
+                        probe_cmd.clone(),
+                        ItemId::new("item-probe-r3"),
+                        entry,
+                    );
+                    if cancelled {
+                        mapping.cancel_scheduled_resume();
+                        mapping.clear_usage_limit();
+                        threads::set_resets_at(tx, tid, None)?;
+                        usage_limit_resumes::clear(tx, tid)?;
+                    }
+                    harness_sessions::set_mapping(tx, tid, &mapping)
+                }
+            });
+            probe_cmd
+        };
+
+        // Part A: Cancelled probe in `scheduled_resume` while unscoped `BackgroundWork` Turn hits
+        // `UsageLimit` with `T_new`: must persist `T_new` so `thread_resume_at_reset` succeeds.
+        {
+            let fixture = Fixture::new();
+            let probe_cmd = arm_probe(&fixture, at(50_000), true);
+            let t_new = at(200_000);
+            fixture.record(vec![
+                EventKind::TurnStarted {
+                    cause: TurnCause::BackgroundWork { finished: vec![] },
+                },
+                EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: Some(stead_harness::Timestamp::from_unix_millis(
+                        t_new.unix_millis(),
+                    )),
+                },
+                EventKind::TurnFinished {
+                    outcome: HarnessOutcome::Failed {
+                        error: "limit".to_owned(),
+                    },
+                },
+            ]);
+            let meta = fixture
+                .database
+                .read(|c| threads::metadata(c, &fixture.thread_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.resets_at, Some(t_new));
+            assert_eq!(meta.usage_limit_resume, None);
+            assert_eq!(fixture.record_in_index()["state"], "waiting_for_reset");
+            assert_eq!(fixture.record_in_index()["resets_at"], t_new.to_string());
+
+            let scheduled = fixture.write(|tx, tid, profiles| {
+                usage_limits::resume_at_reset(tx, tid, profiles, at(3_000))
+            });
+            assert_eq!(
+                scheduled,
+                Outcome::Result(ResponseBody::ThreadResumeScheduled { resume_at: t_new })
+            );
+
+            // Unwinding the old cancelled probe afterwards must preserve `resets_at = T_new`.
+            fixture.record(vec![EventKind::SteerWithdrawalFinished {
+                steer: probe_cmd,
+                outcome: WithdrawalOutcome::Withdrawn,
+            }]);
+            let meta_after = fixture
+                .database
+                .read(|c| threads::metadata(c, &fixture.thread_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta_after.resets_at, Some(t_new));
+        }
+
+        // Part B: Uncancelled probe in `scheduled_resume` while unscoped `BackgroundWork` Turn hits
+        // `UsageLimit` with `T_new`: updates `threads.resets_at` to `T_new` while preserving the
+        // existing `usage_limit_resumes` schedule for the armed probe.
+        {
+            let fixture = Fixture::new();
+            let t_old = at(50_000);
+            let t_new = at(250_000);
+            let _probe_cmd = arm_probe(&fixture, t_old, false);
+            fixture.record(vec![
+                EventKind::TurnStarted {
+                    cause: TurnCause::BackgroundWork { finished: vec![] },
+                },
+                EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: Some(stead_harness::Timestamp::from_unix_millis(
+                        t_new.unix_millis(),
+                    )),
+                },
+                EventKind::TurnFinished {
+                    outcome: HarnessOutcome::Failed {
+                        error: "limit".to_owned(),
+                    },
+                },
+            ]);
+            let meta = fixture
+                .database
+                .read(|c| threads::metadata(c, &fixture.thread_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.resets_at, Some(t_new));
+            assert_eq!(
+                meta.usage_limit_resume,
+                Some(UsageLimitResume::Scheduled {
+                    resume_at: t_old,
+                    retry: 0
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn stop_during_unwinding_probe_forgets_interrupted_turn_and_holds_stead_messages() {
+        use stead_protocol::thread_log::{
+            EntryBody, Item, ItemId, Origin, SteadReason, SteadReasonKind,
+        };
+
+        use crate::database::stead_messages as db_stead_messages;
+        use crate::database::thread_queue;
+        use crate::mapper::MappedEntry;
+        use crate::threads::stead_messages::{self, SteadMessage};
+
+        let fixture = Fixture::new();
+        fixture.write(|tx, tid, profiles| {
+            let mut mapping = harness_sessions::mapping(tx, tid)?;
+            let entry = MappedEntry {
+                turn_id: None,
+                body: EntryBody::Create {
+                    item: Item {
+                        id: ItemId::new("item-probe-stop"),
+                        turn_id: None,
+                        scope: None,
+                        session_index: 0,
+                        anchor: None,
+                        origin: Origin::Live,
+                        rewound_by: None,
+                        resolution: None,
+                        kind: ItemKind::UserMessage {
+                            text: "Resume".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    },
+                },
+            };
+            mapping.begin_scheduled_resume(
+                CommandId::new("cmd-probe-stop"),
+                ItemId::new("item-probe-stop"),
+                entry,
+            );
+            mapping.cancel_scheduled_resume();
+            mapping.clear_usage_limit();
+            harness_sessions::set_mapping(tx, tid, &mapping)?;
+            stead_messages::queue(
+                tx,
+                tid,
+                SteadMessage {
+                    text: "Continue interrupted turn".to_owned(),
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::InterruptedTurn,
+                        threads: Vec::new(),
+                    }],
+                },
+                profiles,
+                at(2_000),
+            )
+        });
+
+        let stop1 = fixture.write(|tx, tid, profiles| requests::stop(tx, tid, profiles, at(2_100)));
+        assert_eq!(stop1, Outcome::Result(ResponseBody::ThreadStopRequested));
+        let queue = fixture
+            .database
+            .read(|c| thread_queue::get(c, &fixture.thread_id))
+            .unwrap();
+        assert!(queue.held);
+        let waiting = fixture
+            .database
+            .read(|c| db_stead_messages::waiting(c, &fixture.thread_id))
+            .unwrap();
+        assert!(
+            waiting.is_empty(),
+            "stop during unwinding probe must forget InterruptedTurn Stead message: {waiting:?}"
+        );
+
+        let stop2 = fixture.write(|tx, tid, profiles| requests::stop(tx, tid, profiles, at(2_200)));
+        assert!(matches!(
+            stop2,
+            Outcome::Error(err) if err.code == ErrorCode::ThreadNotWorking
+        ));
+    }
+
+    #[test]
+    fn refused_probe_settling_during_background_work_preserves_completed_turn_outcome() {
+        use std::sync::{Arc, Mutex};
+
+        use stead_harness::{ContentBlock, WithdrawalOutcome};
+        use stead_protocol::thread::UsageLimitResume;
+        use stead_protocol::thread_log::{EntryBody, Item, ItemId, Origin};
+
+        use crate::mapper::MappedEntry;
+
+        for (label, settle_event) in [
+            (
+                "UserMessage",
+                EventKind::UserMessage {
+                    command_id: Some(CommandId::new("cmd-probe-bg")),
+                    content: vec![ContentBlock::text("Resume")],
+                },
+            ),
+            (
+                "SteerWithdrawalFinished",
+                EventKind::SteerWithdrawalFinished {
+                    steer: CommandId::new("cmd-probe-bg"),
+                    outcome: WithdrawalOutcome::Withdrawn,
+                },
+            ),
+            (
+                "MessageRefused",
+                EventKind::MessageRefused {
+                    command: Command::prompt_text(CommandId::new("cmd-probe-bg"), "Resume"),
+                },
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "stead-ingest-refused-bg-{}",
+                random::uuid().unwrap()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let notifications: Arc<Mutex<Vec<NotificationFact>>> = Arc::new(Mutex::new(Vec::new()));
+            let notif_cb = Arc::clone(&notifications);
+            let database = Database::open(
+                &dir.join("steady.db"),
+                &dir.join("progress"),
+                MIGRATIONS,
+                at(0),
+                move |changes| {
+                    notif_cb
+                        .lock()
+                        .unwrap()
+                        .extend(changes.notification_facts.iter().cloned());
+                },
+            )
+            .unwrap();
+            let files = Arc::new(SettingsFiles::new(
+                dir.join("steady.toml"),
+                dir.join("secrets.json"),
+                registry(),
+            ));
+            let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+            let profiles = ProfileSource {
+                settings: watcher.settings().clone(),
+                files,
+                variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+            };
+            let current = profiles.current();
+            let Outcome::Result(ResponseBody::ThreadCreated { thread }) = database
+                .write(move |tx| {
+                    requests::create(
+                        tx,
+                        requests::NewThread {
+                            cwd: "/".to_owned(),
+                            ..requests::NewThread::default()
+                        },
+                        None,
+                        &current,
+                        at(1_000),
+                    )
+                })
+                .unwrap()
+            else {
+                panic!("{label}: thread not created");
+            };
+            let thread_id = thread.id;
+            let t_reset = at(10_000);
+            database
+                .write({
+                    let thread_id = thread_id.clone();
+                    move |tx| {
+                        threads::set_recoveries(tx, &thread_id, 2)?;
+                        threads::set_resets_at(tx, &thread_id, Some(t_reset))?;
+                        usage_limit_resumes::set_scheduled(tx, &thread_id, t_reset, 0)?;
+                        let mut mapping = harness_sessions::mapping(tx, &thread_id)?;
+                        let entry = MappedEntry {
+                            turn_id: None,
+                            body: EntryBody::Create {
+                                item: Item {
+                                    id: ItemId::new("item-probe-bg"),
+                                    turn_id: None,
+                                    scope: None,
+                                    session_index: 0,
+                                    anchor: None,
+                                    origin: Origin::Live,
+                                    rewound_by: None,
+                                    resolution: None,
+                                    kind: ItemKind::UserMessage {
+                                        text: "Resume".to_owned(),
+                                        attachments: Vec::new(),
+                                        withdrawn: false,
+                                        sender: None,
+                                    },
+                                },
+                            },
+                        };
+                        mapping.begin_scheduled_resume(
+                            CommandId::new("cmd-probe-bg"),
+                            ItemId::new("item-probe-bg"),
+                            entry,
+                        );
+                        harness_sessions::set_mapping(tx, &thread_id, &mapping)
+                    }
+                })
+                .unwrap();
+
+            let events: Vec<Event> = vec![
+                Event::new(EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: None,
+                }),
+                Event::new(EventKind::TurnStarted {
+                    cause: TurnCause::BackgroundWork { finished: vec![] },
+                }),
+                Event::new(settle_event),
+                Event::new(EventKind::TurnFinished {
+                    outcome: HarnessOutcome::Completed,
+                }),
+            ];
+            let current = profiles.current();
+            database
+                .write({
+                    let thread_id = thread_id.clone();
+                    move |tx| record_events(tx, &thread_id, &events, false, &current, at(20_000))
+                })
+                .unwrap();
+
+            let log_entries = database
+                .read({
+                    let thread_id = thread_id.clone();
+                    move |c| thread_log::entries_after(c, &thread_id, 0, 100)
+                })
+                .unwrap();
+            let outcomes: Vec<TurnOutcome> = log_entries
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EntryBody::Create { item } => match &item.kind {
+                        ItemKind::TurnFinished { outcome } => Some(*outcome),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                outcomes,
+                vec![TurnOutcome::Completed],
+                "{label}: BackgroundWork Turn must persist Completed"
+            );
+
+            let recoveries = database
+                .read({
+                    let thread_id = thread_id.clone();
+                    move |c| threads::recoveries(c, &thread_id)
+                })
+                .unwrap();
+            assert_eq!(
+                recoveries, 0,
+                "{label}: completed BackgroundWork Turn must reset recoveries to 0"
+            );
+
+            let emitted = notifications.lock().unwrap().clone();
+            assert!(
+                !emitted
+                    .iter()
+                    .any(|f| matches!(f, NotificationFact::ThreadFailed { .. })),
+                "{label}: must not emit spurious ThreadFailed: {emitted:?}"
+            );
+
+            let meta = database
+                .read({
+                    let thread_id = thread_id.clone();
+                    move |c| threads::metadata(c, &thread_id)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                meta.resets_at,
+                Some(t_reset),
+                "{label}: resets_at must be preserved"
+            );
+            assert!(
+                matches!(
+                    meta.usage_limit_resume,
+                    Some(UsageLimitResume::Scheduled { retry: 1, .. })
+                ),
+                "{label}: probe refusal must schedule retry 1, got {:?}",
+                meta.usage_limit_resume
+            );
+
+            let (_, records) = database.read(environment_index::snapshot).unwrap();
+            let record = records.get(THREAD_RECORD_KIND, thread_id.as_str()).unwrap();
+            assert_eq!(
+                record["state"], "waiting_for_reset",
+                "{label}: Thread must return to waiting_for_reset"
+            );
+
+            drop(watcher);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use super::{ClaudeAdapter, wire};
 use crate::event::{Anchor, Cost, EventKind, SubagentScope};
+use crate::launch::UsageWindow;
 use crate::time::Timestamp;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -125,12 +126,53 @@ impl ClaudeAdapter {
         }
     }
 
-    /// Takes the answer to the question what the session has cost. An answer that can't be read
-    /// isn't passed on, because the rest of it is about the account.
-    pub(super) fn record_cost_so_far(&mut self, answer: &Value) {
+    /// Takes the answer to `get_usage`: the session's cost so far and any rate-limit windows
+    /// reported for the account (unless `rate_limits_available` is explicitly `false`). An answer
+    /// that can't be read isn't passed on, because the rest of it is about the account.
+    pub(super) fn record_usage_answer(&mut self, answer: &Value) {
         if let Some(total) = answer["session"]["total_cost_usd"].as_f64() {
             self.usage.record_total(total);
         }
+        if answer.get("rate_limits_available").and_then(Value::as_bool) != Some(false) {
+            let windows = parse_get_usage_rate_limits(&answer["rate_limits"]);
+            if !windows.is_empty() {
+                self.emit(None, None, EventKind::RateLimits { windows });
+            }
+        }
+    }
+
+    /// Reports a rate-limit window from a Claude `rate_limit_event` line when it carries
+    /// utilization (a `0.0..=1.0` fraction) or a `rejected` status for a named limit.
+    pub(super) fn report_rate_limit_event(&mut self, info: &wire::RateLimitInfo) {
+        let Some(name) = info
+            .rate_limit_type
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        else {
+            return;
+        };
+        let used_percent = match info.utilization {
+            Some(fraction) if fraction.is_finite() && fraction >= 0.0 => {
+                Some(percent_u8(fraction * 100.0))
+            }
+            None if info.status.as_deref() == Some("rejected") => Some(100),
+            _ => None,
+        };
+        let Some(used_percent) = used_percent else {
+            return;
+        };
+        let resets_at = info.resets_at.and_then(unix_seconds_to_timestamp);
+        self.emit(
+            None,
+            None,
+            EventKind::RateLimits {
+                windows: vec![UsageWindow {
+                    name: name.to_owned(),
+                    used_percent,
+                    resets_at,
+                }],
+            },
+        );
     }
 
     /// Starts counting again for a new conversation.
@@ -211,4 +253,100 @@ impl ClaudeAdapter {
         };
         self.emit(scope, anchor, limit);
     }
+}
+
+/// Converts a finite non-negative percentage into `0..=100`.
+fn percent_u8(percent: f64) -> u8 {
+    let clamped = percent.round().clamp(0.0, 100.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0.0..=100.0"
+    )]
+    let value = clamped as u8;
+    value
+}
+
+/// Converts Unix seconds (integer or float) into a [`Timestamp`].
+fn unix_seconds_to_timestamp(seconds: f64) -> Option<Timestamp> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let millis = (seconds * 1000.0).round();
+    if !millis.is_finite() || millis < (i64::MIN as f64) || millis >= (i64::MAX as f64) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "checked against i64 range above"
+    )]
+    Some(Timestamp::from_unix_millis(millis as i64))
+}
+
+/// Extracts [`UsageWindow`]s from `get_usage`'s `rate_limits` object (where `utilization` is
+/// already a `0..=100` percentage and `resets_at` is an RFC 3339 string).
+fn parse_get_usage_rate_limits(rate_limits: &Value) -> Vec<UsageWindow> {
+    let Some(map) = rate_limits.as_object() else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for name in [
+        "five_hour",
+        "seven_day",
+        "seven_day_oauth_apps",
+        "seven_day_opus",
+        "seven_day_sonnet",
+    ] {
+        if let Some(entry) = map.get(name)
+            && let Some(used) = entry["utilization"]
+                .as_f64()
+                .filter(|u| u.is_finite() && *u >= 0.0)
+        {
+            let resets_at = entry["resets_at"]
+                .as_str()
+                .and_then(Timestamp::from_rfc3339);
+            windows.push(UsageWindow {
+                name: name.to_owned(),
+                used_percent: percent_u8(used),
+                resets_at,
+            });
+        }
+    }
+    if let Some(scoped) = map.get("model_scoped").and_then(Value::as_array) {
+        for entry in scoped {
+            let Some(name) = entry["display_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(used) = entry["utilization"]
+                .as_f64()
+                .filter(|u| u.is_finite() && *u >= 0.0)
+            else {
+                continue;
+            };
+            let resets_at = entry["resets_at"]
+                .as_str()
+                .and_then(Timestamp::from_rfc3339);
+            windows.push(UsageWindow {
+                name: name.to_owned(),
+                used_percent: percent_u8(used),
+                resets_at,
+            });
+        }
+    }
+    if let Some(extra) = map.get("extra_usage")
+        && extra["is_enabled"].as_bool() == Some(true)
+        && let Some(used) = extra["utilization"]
+            .as_f64()
+            .filter(|u| u.is_finite() && *u >= 0.0)
+    {
+        windows.push(UsageWindow {
+            name: "extra_usage".to_owned(),
+            used_percent: percent_u8(used),
+            resets_at: None,
+        });
+    }
+    windows
 }

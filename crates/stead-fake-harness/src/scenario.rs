@@ -843,6 +843,34 @@ pub enum Action {
     Subagent(SubagentSpec),
     /// Sets per-Turn token/cost usage reported for the current Turn.
     TurnUsage(TurnUsageSpec),
+    /// Emits a Claude `assistant` refusal message carrying `api_error: "usage_limit_reached"`
+    /// and `api_error_params.rate_limit_info`.
+    UsageLimit {
+        /// Limit name (such as `"five_hour"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        /// Reset time in Unix seconds, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_secs: Option<i64>,
+        /// Refusal text shown in the assistant block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Emits a Claude `rate_limit_event` frame carrying `rate_limit_info`.
+    RateLimitEvent {
+        /// Rate-limit status (defaults to `"allowed"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        /// Limit window type (such as `"five_hour"` or `"seven_day"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_limit_type: Option<String>,
+        /// Utilization fraction in `0.0..=1.0`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utilization: Option<f64>,
+        /// Reset time in Unix seconds, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_secs: Option<i64>,
+    },
     /// Consumes queued mid-Turn steering messages at this point in the Turn.
     ConsumeSteers,
     /// Emits an ACP `plan` (v1) or `plan_update` (v2) notification.
@@ -1012,6 +1040,29 @@ impl Action {
     pub fn exit(code: i32) -> Self {
         Self::Exit { code }
     }
+
+    /// Creates a [`Action::UsageLimit`] action emitting a Claude usage-limit refusal.
+    pub fn usage_limit(limit: Option<impl Into<String>>, resets_at_secs: Option<i64>) -> Self {
+        Self::UsageLimit {
+            limit: limit.map(Into::into),
+            resets_at_secs,
+            message: None,
+        }
+    }
+
+    /// Creates a [`Action::RateLimitEvent`] action emitting a Claude rate-limit window update.
+    pub fn rate_limit_event(
+        rate_limit_type: impl Into<String>,
+        utilization: f64,
+        resets_at_secs: Option<i64>,
+    ) -> Self {
+        Self::RateLimitEvent {
+            status: Some("allowed".to_owned()),
+            rate_limit_type: Some(rate_limit_type.into()),
+            utilization: Some(utilization),
+            resets_at_secs,
+        }
+    }
 }
 
 /// Scripted response sequence for one user-initiated Turn.
@@ -1092,6 +1143,9 @@ pub struct Scenario {
     /// the ones of `""`. Without any, the fake harness never mentions options, as Claude does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_options: BTreeMap<String, Vec<ModelOptionSpec>>,
+    /// Optional `rate_limits` object returned by Claude's `get_usage` control response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_rate_limits: Option<Value>,
     /// Whether to emit Claude's `system` `subtype: "init"` frame at Turn start.
     #[serde(default = "default_true")]
     pub emit_system_init: bool,
@@ -1144,6 +1198,7 @@ impl Default for Scenario {
             model: default_claude_model(),
             initialize: InitializeSpec::default(),
             model_options: BTreeMap::new(),
+            claude_rate_limits: None,
             emit_system_init: true,
             include_partial_messages: None,
             replay_user_messages: None,

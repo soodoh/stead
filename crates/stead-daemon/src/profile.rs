@@ -174,6 +174,12 @@ impl Profiles {
         self.settings.profiles().contains_key(slug)
     }
 
+    /// Whether `profile` is enabled and either configured in `steady.toml` or offered on PATH.
+    pub fn is_active(&self, profile: &HarnessProfile) -> bool {
+        profile.settings.enabled
+            && (self.is_configured(&profile.slug) || self.offered(&profile.slug).is_ok())
+    }
+
     /// The user's home directory, to launch what belongs to no Thread in, or the root directory
     /// without one.
     pub fn user_home(&self) -> PathBuf {

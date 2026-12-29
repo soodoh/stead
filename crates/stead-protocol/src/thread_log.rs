@@ -638,6 +638,8 @@ pub enum SteadReasonKind {
     InterruptedTurn,
     /// Background work was lost along with the Harness's process.
     LostBackgroundWork,
+    /// The Thread resumed after pausing on a usage limit.
+    UsageLimitReset,
     /// A reason that only a newer build knows, by its name.
     #[serde(untagged)]
     Unknown(String),

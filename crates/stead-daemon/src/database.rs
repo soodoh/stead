@@ -42,13 +42,18 @@ pub mod open_items;
 pub mod open_requests;
 pub mod outbox;
 pub mod projects;
+pub mod quota;
 pub mod stead_messages;
 pub mod terminals;
 pub mod thread_log;
 pub mod thread_queue;
 pub mod threads;
+pub mod turn_usage;
 pub mod untested_notices;
+pub mod usage_limit_resumes;
 pub mod worktrees;
+
+use crate::notifications::NotificationFact;
 
 use identity::{Identity, Progress};
 pub use migrations::MIGRATIONS;
@@ -135,6 +140,12 @@ pub struct Changes {
     pub worktrees: bool,
     /// Whether it became known what came of taking a message back.
     pub withdrawals_settled: bool,
+    /// Whether a Thread's usage-limit resume schedule changed.
+    pub usage_limits_changed: bool,
+    /// Whether stored quota readings changed.
+    pub quota_changed: bool,
+    /// Notification facts produced by this transaction, dispatched after commit.
+    pub notification_facts: Vec<NotificationFact>,
 }
 
 impl Changes {
@@ -197,6 +208,21 @@ impl WriteTx<'_> {
     /// of it, once this transaction commits.
     pub fn withdrawal_settled(&mut self) {
         self.changes.withdrawals_settled = true;
+    }
+
+    /// Wakes the usage-limit resume timer monitor once this transaction commits.
+    pub fn usage_limits_changed(&mut self) {
+        self.changes.usage_limits_changed = true;
+    }
+
+    /// Wakes the quota monitor (for staleness tracking) once this transaction commits.
+    pub fn quota_changed(&mut self) {
+        self.changes.quota_changed = true;
+    }
+
+    /// Enqueues a [`NotificationFact`] to dispatch once this transaction commits.
+    pub fn notify(&mut self, fact: NotificationFact) {
+        self.changes.notification_facts.push(fact);
     }
 }
 

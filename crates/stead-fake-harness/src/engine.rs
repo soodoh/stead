@@ -717,7 +717,13 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 let request = &entry.raw["request"];
                 let response = match subtype {
                     "get_usage" => {
-                        json!({"session": {"total_cost_usd": self.cumulative_cost_usd}})
+                        let mut body =
+                            json!({"session": {"total_cost_usd": self.cumulative_cost_usd}});
+                        if let Some(rate_limits) = &self.scenario.claude_rate_limits {
+                            body["rate_limits_available"] = Value::Bool(true);
+                            body["rate_limits"] = rate_limits.clone();
+                        }
+                        body
                     }
                     "get_settings" => {
                         let model = self.model.as_ref().unwrap_or(&self.scenario.model);
@@ -1388,6 +1394,78 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         self.persist_state()?;
                     }
                     self.turn_usage = Some(spec.clone());
+                }
+                Action::UsageLimit {
+                    limit,
+                    resets_at_secs,
+                    message,
+                } => {
+                    if let Some(open) = open_message.take() {
+                        self.close_assistant_message(&open.message_id, Some("end_turn"))?;
+                    }
+                    let text = message.as_deref().unwrap_or("You've hit your usage limit");
+                    let msg_id = self.next_message_id();
+                    let uuid = self.next_uuid();
+                    let model = self.active_model().to_owned();
+                    let mut info = json!({
+                        "status": "rejected",
+                        "overageStatus": "rejected",
+                        "isUsingOverage": false,
+                    });
+                    if let Some(limit) = limit {
+                        info["rateLimitType"] = Value::String(limit.clone());
+                    }
+                    if let Some(resets_at) = resets_at_secs {
+                        info["resetsAt"] = json!(resets_at);
+                    }
+                    let mut frame = json!({
+                        "type": "assistant",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model,
+                            "content": [{ "type": "text", "text": text }],
+                            "stop_reason": null,
+                            "stop_sequence": null,
+                            "usage": { "input_tokens": 0, "output_tokens": 0 }
+                        },
+                        "parent_tool_use_id": self.parent_tool_use_id(),
+                        "session_id": self.session_id,
+                        "uuid": uuid,
+                        "error": "rate_limit",
+                        "api_error": "usage_limit_reached",
+                        "api_error_params": { "rate_limit_info": info },
+                    });
+                    if let Some(agent_id) = self.active_agent_id() {
+                        frame["agent_id"] = Value::String(agent_id.to_owned());
+                    }
+                    self.write_stdout_json(&frame)?;
+                    self.last_text = Some(text.to_owned());
+                }
+                Action::RateLimitEvent {
+                    status,
+                    rate_limit_type,
+                    utilization,
+                    resets_at_secs,
+                } => {
+                    let mut info = json!({
+                        "status": status.as_deref().unwrap_or("allowed"),
+                    });
+                    if let Some(kind) = rate_limit_type {
+                        info["rateLimitType"] = Value::String(kind.clone());
+                    }
+                    if let Some(utilization) = utilization {
+                        info["utilization"] = json!(utilization);
+                    }
+                    if let Some(resets_at) = resets_at_secs {
+                        info["resetsAt"] = json!(resets_at);
+                    }
+                    self.write_stdout_json(&json!({
+                        "type": "rate_limit_event",
+                        "rate_limit_info": info,
+                        "session_id": self.session_id,
+                    }))?;
                 }
                 Action::ConsumeSteers => {
                     self.consume_steers()?;

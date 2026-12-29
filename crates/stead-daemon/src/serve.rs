@@ -29,9 +29,11 @@ use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::mcp::McpServer;
+use crate::notifications::{self, NotificationSink};
 use crate::paths::{Paths, effective_uid};
 use crate::profile::{self, ProfileSource, Variables};
 use crate::projects::{self, ProjectContext};
+use crate::quota;
 use crate::session::{Requests, SteadyRequests};
 use crate::settings::files::SettingsFiles;
 use crate::settings::sections::Log;
@@ -42,6 +44,7 @@ use crate::terminals::{self, Terminals, TerminalsRuntime};
 use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
+use crate::usage_limits;
 use crate::view_activity::ViewActivityTracker;
 use crate::web::{BoundAddress, WebListener};
 use crate::worktrees::{self, Worktrees};
@@ -105,6 +108,10 @@ pub struct Options {
     pub github_api: String,
     /// Steady's caller-bound MCP server.
     pub mcp: Arc<McpServer>,
+    /// Receives notification facts emitted by Steady after each commit.
+    pub on_notification_fact: NotificationSink,
+    /// How often to run `agy usage` probes while an `agy` profile is enabled.
+    pub agy_usage_interval: Duration,
 }
 
 impl Default for Options {
@@ -121,6 +128,8 @@ impl Default for Options {
             status_intervals: git_status::StatusIntervals::default(),
             github_api: github::API.to_owned(),
             mcp: Arc::new(McpServer::v1()),
+            on_notification_fact: notifications::log_sink(),
+            agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
         }
     }
 }
@@ -284,10 +293,13 @@ struct StartedHandles {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the forge monitor, the git status monitor, settings' watcher, the
-    // Projects monitor, the Worktrees supervisor, the Harnesses and the Terminals stop before the
-    // database closes, and that before the lock is released.
+    // Fields drop in order, so the forge monitor, the quota monitor, the usage-limit monitor,
+    // the git status monitor, settings' watcher, the Projects monitor, the Worktrees supervisor,
+    // the Harnesses and the Terminals stop before the database closes, and that before the lock
+    // is released.
     forge: Option<forge::monitor::Monitor>,
+    quota: Option<quota::Monitor>,
+    usage_limits: Option<usage_limits::Monitor>,
     git_status: Option<git_status::Monitor>,
     projects: Option<projects::Monitor>,
     clones: Arc<projects::Clones>,
@@ -315,6 +327,12 @@ struct Steady {
     forge_notifier: forge::monitor::Notifier,
     /// Taken by the forge monitor when it starts.
     forge_notifications: Option<forge::monitor::Notifications>,
+    usage_limits_notifier: usage_limits::Notifier,
+    /// Taken by the usage-limit monitor when it starts.
+    usage_limits_notifications: Option<usage_limits::Notifications>,
+    quota_notifier: quota::Notifier,
+    /// Taken by the quota monitor when it starts.
+    quota_notifications: Option<quota::Notifications>,
     connections: OpenConnections,
     withdrawals: Arc<Withdrawals>,
     paths: Paths,
@@ -337,10 +355,14 @@ impl Steady {
         let (git_status_notifier, git_status_notifications) = git_status::notifier();
         let (forge_notifier, forge_notifications) = forge::monitor::notifier();
         let (worktrees_notifier, worktrees_notifications) = worktrees::notifier();
+        let (usage_limits_notifier, usage_limits_notifications) = usage_limits::notifier();
+        let (quota_notifier, quota_notifications) = quota::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
+            quota: None,
+            usage_limits: None,
             git_status: None,
             projects: None,
             clones: Arc::default(),
@@ -363,6 +385,10 @@ impl Steady {
             git_status_notifications: Some(git_status_notifications),
             forge_notifier,
             forge_notifications: Some(forge_notifications),
+            usage_limits_notifier,
+            usage_limits_notifications: Some(usage_limits_notifications),
+            quota_notifier,
+            quota_notifications: Some(quota_notifications),
             connections: OpenConnections::default(),
             withdrawals: Arc::default(),
             paths,
@@ -393,6 +419,9 @@ impl Recovery for Steady {
         let git_status_notifier = self.git_status_notifier.clone();
         let forge_notifier = self.forge_notifier.clone();
         let worktrees_notifier = self.worktrees_notifier.clone();
+        let usage_limits_notifier = self.usage_limits_notifier.clone();
+        let quota_notifier = self.quota_notifier.clone();
+        let on_notification_fact = Arc::clone(&self.options.on_notification_fact);
         let settings_files = Arc::clone(&self.settings_files);
         let withdrawals = Arc::clone(&self.withdrawals);
         let database = Database::open(
@@ -403,6 +432,9 @@ impl Recovery for Steady {
             move |changes: &Changes| {
                 if let Some(paths) = &changes.project_paths {
                     settings_files.set_projects(paths.clone());
+                }
+                for fact in &changes.notification_facts {
+                    on_notification_fact(fact.clone());
                 }
                 connections.logs_changed(&changes.logs);
                 if changes.index {
@@ -426,6 +458,12 @@ impl Recovery for Steady {
                 }
                 if changes.withdrawals_settled {
                     withdrawals.settled();
+                }
+                if changes.usage_limits_changed {
+                    usage_limits_notifier.changed();
+                }
+                if changes.quota_changed {
+                    quota_notifier.changed();
                 }
             },
         )
@@ -570,9 +608,37 @@ impl Recovery for Steady {
             .write(move |tx| {
                 crate::threads::index::publish_all(tx, &profiles, now)?;
                 crate::database::open_requests::publish_all(tx, now)?;
-                crate::database::open_items::publish_all(tx, now)
+                crate::database::open_items::publish_all(tx, now)?;
+                crate::database::quota::publish_all(tx, &profiles, now)
             })
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        let usage_limits_notifications = self
+            .usage_limits_notifications
+            .take()
+            .expect("the phase runs once");
+        self.usage_limits = Some(usage_limits::Monitor::start(
+            Arc::clone(database),
+            Arc::clone(&self.options.clock),
+            self.profiles(),
+            &self.usage_limits_notifier,
+            usage_limits_notifications,
+        )?);
+        let quota_notifications = self
+            .quota_notifications
+            .take()
+            .expect("the phase runs once");
+        self.quota = Some(quota::Monitor::start(
+            quota::Context {
+                database: Arc::clone(database),
+                clock: Arc::clone(&self.options.clock),
+                profiles: self.profiles(),
+                upgrader: Arc::clone(&self.upgrader),
+                agy_usage_interval: self.options.agy_usage_interval,
+            },
+            &self.quota_notifier,
+            quota_notifications,
+        )?);
+        Ok(())
     }
 
     fn accept(&mut self) -> io::Result<()> {

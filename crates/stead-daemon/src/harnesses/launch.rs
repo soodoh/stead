@@ -680,7 +680,7 @@ static HOME_FILE_LOCK: Mutex<()> = Mutex::new(());
 ///
 /// For JSON files whose target already exists, object fields are deep-merged so unrelated user
 /// preferences (such as themes or model defaults) are preserved.
-fn write_home_files(home_dir: &Path, files: &[HomeFile]) -> Result<(), LaunchError> {
+pub(crate) fn write_home_files(home_dir: &Path, files: &[HomeFile]) -> Result<(), LaunchError> {
     let _guard = HOME_FILE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

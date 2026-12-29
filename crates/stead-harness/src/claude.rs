@@ -652,12 +652,16 @@ impl ClaudeAdapter {
                 }
                 wire::LifecycleState::Other => {}
             },
+            wire::Message::RateLimitEvent { rate_limit_info } => {
+                if let Some(info) = rate_limit_info {
+                    self.report_rate_limit_event(&info);
+                }
+            }
             wire::Message::System(_)
             | wire::Message::ActiveGoal
             | wire::Message::AuthStatus
             | wire::Message::KeepAlive
             | wire::Message::PromptSuggestion
-            | wire::Message::RateLimitEvent
             | wire::Message::ToolProgress
             | wire::Message::ToolUseSummary => {}
         }
@@ -686,7 +690,7 @@ impl ClaudeAdapter {
             (Some(ControlRequest::GetUsage), answer) => {
                 // Without it only the first Turn's cost is unknown.
                 if let Ok(answer) = answer {
-                    self.record_cost_so_far(&answer);
+                    self.record_usage_answer(&answer);
                 }
                 return;
             }
