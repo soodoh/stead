@@ -1279,10 +1279,45 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         self.enclosing_replaying_pool(name)
     }
 
+    /// Lowest journaled `settled.order` among open settled Pools that are replaying or reacquiring
+    /// while a top-level (`onEnd`) host call is in flight.
+    ///
+    /// Events at or after this order wait so they cannot advance `last_delivered_order` past an
+    /// open unchanged Pool's `settled.order` before its host call finishes.
+    fn min_open_replaying_pool_order(&self) -> Option<u64> {
+        if self.open_top_level_host_calls == 0 {
+            return None;
+        }
+        self.pools
+            .iter()
+            .filter_map(|(name, state)| {
+                matches!(
+                    state,
+                    PoolState::Replaying { ended: false }
+                        | PoolState::Held { reacquiring: true }
+                        | PoolState::Waiting {
+                            reacquiring: true,
+                            ..
+                        }
+                )
+                .then(|| self.records.get(name).and_then(order))
+                .flatten()
+            })
+            .min()
+    }
+
+    fn pool_live_start_order(&self, name: &str, call: &CallRecord) -> u64 {
+        self.preserved_entered_order(name, call)
+            .unwrap_or(self.next_order)
+    }
+
     /// Whether starting retried call `name` in [`Self::next_retry`] or [`Self::next_recorded`]
     /// should wait for an enclosing replaying or ending Pool to finish closing via replay,
     /// [`Self::end_pool`], or an in-flight top-level (`onEnd`) host call.
     fn should_defer_retry(&self, name: &str) -> bool {
+        if self.blocked_by_top_level_host_call(name) {
+            return true;
+        }
         let Some(made) = self.made.get(name) else {
             return false;
         };
@@ -1294,13 +1329,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 | PoolState::Ending { .. },
             ) => true,
             Some(PoolState::Replaying { ended: false } | PoolState::Held { reacquiring: true }) => {
-                self.open_top_level_host_calls > 0
-                    || call_order.is_some_and(|call_order| {
-                        self.records
-                            .get(pool)
-                            .and_then(order)
-                            .is_some_and(|pool_order| pool_order < call_order)
-                    })
+                call_order.is_some_and(|call_order| {
+                    self.records
+                        .get(pool)
+                        .and_then(order)
+                        .is_some_and(|pool_order| pool_order < call_order)
+                })
             }
             _ => false,
         })
@@ -2057,9 +2091,31 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     /// Takes the next call in `self.called` that isn't waiting on an enclosing Pool acquisition or
     /// on an in-flight top-level (`onEnd`) host call that may finish an enclosing replaying or
     /// reacquiring Pool.
+    ///
+    /// Also skips already-settled non-retry calls and `PoolLiveStart` Pools deferred by
+    /// [`Self::min_open_replaying_pool_order`] so deferred recorded events are never executed live.
     fn next_runnable_call(&mut self) -> Option<String> {
+        let min_open_pool_order = self.min_open_replaying_pool_order();
         let index = self.called.iter().position(|name| {
-            !self.is_blocked_by_waiting_pool(name) && !self.blocked_by_top_level_host_call(name)
+            if self.is_blocked_by_waiting_pool(name) || self.blocked_by_top_level_host_call(name) {
+                return false;
+            }
+            if let Some(call) = self.records.get(name) {
+                let retry = failed(call, true);
+                if call.settled.is_some() && !retry {
+                    return false;
+                }
+                if min_open_pool_order.is_some_and(|min| {
+                    matches!(
+                        self.made.get(name).map(|m| m.spec),
+                        Some(CallSpec::Pool { .. })
+                    ) && (retry || call.entered_order.is_some())
+                        && self.pool_live_start_order(name, call) >= min
+                }) {
+                    return false;
+                }
+            }
+            true
         })?;
         self.called.remove(index)
     }
@@ -2110,8 +2166,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
             }
         }
 
+        let min_open_pool_order = self.min_open_replaying_pool_order();
         let mut best: Option<Candidate> = None;
         let mut consider = |candidate: Candidate| {
+            if min_open_pool_order.is_some_and(|min| candidate.order() >= min) {
+                return;
+            }
             if best.as_ref().is_none_or(|b| candidate.order() < b.order()) {
                 best = Some(candidate);
             }
@@ -2132,14 +2192,12 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     && !self.is_blocked_by_waiting_pool(name)
                     && (retry || call.entered_order.is_some())
                     && !(retry && self.should_defer_retry(name))
-                    // Also defer unsettled held inner Pools while an `onEnd` host call is open so
-                    // entering them cannot advance `last_delivered_order` past an enclosing
-                    // replaying Pool's `settled.order` before that host call finishes.
+                    // `min_open_pool_order` defers candidates at or after any open settled Pool's
+                    // `settled.order`; also defer enclosed unsettled held Pools whose earlier
+                    // `entered_order` would still run during an enclosing `onEnd` host call.
                     && !self.blocked_by_top_level_host_call(name)
                 {
-                    let order = self
-                        .preserved_entered_order(name, call)
-                        .unwrap_or(self.next_order);
+                    let order = self.pool_live_start_order(name, call);
                     consider(Candidate::PoolLiveStart(index, order));
                 }
                 continue;

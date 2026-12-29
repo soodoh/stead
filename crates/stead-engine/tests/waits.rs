@@ -8429,3 +8429,453 @@ export default workflow("example", {
     );
     assert!(!steady.printed().contains(&"r1:wrong_branch".to_owned()));
 }
+
+#[tokio::test]
+async fn on_end_unchanged_replay_keeps_open_pool_order_across_higher_order_events() {
+    // R1: while an `onEnd` top-level host call is open inside a replaying Pool (`outer`), none of
+    // the five `next_recorded` candidate variants (`Call`, `PoolReplayStart`, `PoolLiveStart`,
+    // `PoolAcquiredStart`, `PoolEnd`) may advance `last_delivered_order >= outer.settled.order`
+    // and force an unchanged Pool to re-settle and commit.
+
+    // 1) `Candidate::Call`: enclosed higher-order settled `step("late")` alongside `outer:direct`.
+    let steady = Steady::new();
+    let late_gate = ExecGate::default();
+    let wait_late = late_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_late = wait_late.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "r1:late" {
+                wait_late.wait().await;
+            } else if arg == "r1:boom" {
+                return Err(stead_engine::HostError::new("boom"));
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let call_folder = load(
+        r#"import { workflow, step, within, title, exec, s } from "stead";
+export default workflow("example", {
+    resumeAfter: [],
+    async onEnd() {
+        let seen = "";
+        let lateP: Promise<void> | undefined;
+        await within("outer", { limit: 1 }, async () => {
+            lateP = step("late", { returns: s.string() }, async () =>
+                (await exec("print", ["r1:late"])).stdout,
+            ).then((v) => {
+                seen = v;
+            });
+            await exec("print", ["outer:direct"]);
+        });
+        await title(`${Date.now()}:${seen}`);
+        await lateP;
+        await step("boom", { returns: s.string() }, async () =>
+            (await exec("print", ["r1:boom"])).stdout,
+        );
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+    let r1 = start_run(&steady, &call_folder, "r1", json!("r1")).await;
+    let t1 = steady.host.now();
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        assert!(steady.call(&r1, "outer").await.settled.is_some());
+        late_gate.open();
+        assert_eq!(d1.await, Ok(RunState::Held));
+    }
+    let outer_order = steady.call(&r1, "outer").await.settled.unwrap().order;
+    assert!(outer_order < steady.call(&r1, "late").await.settled.unwrap().order);
+
+    let direct_gate = ExecGate::default();
+    let wait_direct = direct_gate.clone();
+    let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let started_ref = Arc::clone(&started);
+    steady.host.script_exec(move |request| {
+        let wait_direct = wait_direct.clone();
+        let started_ref = Arc::clone(&started_ref);
+        async move {
+            let arg = request.args.join(" ");
+            started_ref.lock().unwrap().push(arg.clone());
+            if arg == "outer:direct" {
+                wait_direct.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    steady.engine.resume(&r1).await.unwrap();
+    {
+        let mut d2 = pin!(steady.engine.drive(&r1));
+        assert_waits(d2.as_mut());
+        assert!(!started.lock().unwrap().contains(&"r1:late".to_owned()));
+        direct_gate.open();
+        assert_eq!(d2.await, Ok(RunState::Completed));
+    }
+    assert_eq!(
+        steady.call(&r1, "outer").await.settled.unwrap().order,
+        outer_order,
+        "Candidate::Call advanced last_delivered_order past outer.settled.order"
+    );
+    let updates = metadata_updates(&steady, &r1).await;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].change, MetadataChange::Title(format!("{t1}:")));
+
+    // 2) `Candidate::PoolReplayStart`: enclosed higher-order settled `within("inner")`.
+    let steady = Steady::new();
+    let inner_hold = ExecGate::default();
+    let wait_inner_hold = inner_hold.clone();
+    steady.host.script_exec(move |request| {
+        let wait_inner_hold = wait_inner_hold.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "holder" {
+                wait_inner_hold.wait().await;
+            } else if arg == "r1:boom" {
+                return Err(stead_engine::HostError::new("boom"));
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let pool_replay_folder = load(
+        r#"import { workflow, step, within, exec, s } from "stead";
+export default workflow("example", {
+    resumeAfter: [],
+    async onEnd(payload: any) {
+        if (payload === "holder") {
+            await within("inner", { limit: 1 }, async () =>
+                await step("hold-inner", { returns: s.string() }, async () =>
+                    (await exec("print", ["holder"])).stdout,
+                ),
+            );
+            return;
+        }
+        let innerP: Promise<string> | undefined;
+        await within("outer", { limit: 1 }, async () => {
+            innerP = within("inner", { limit: 1 }, async () =>
+                await step("inner-s", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:inner"])).stdout,
+                ),
+            );
+            await exec("print", ["outer:direct"]);
+        });
+        await innerP;
+        await step("boom", { returns: s.string() }, async () =>
+            (await exec("print", ["r1:boom"])).stdout,
+        );
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+    let holder = start_run(&steady, &pool_replay_folder, "holder", json!("holder")).await;
+    let r1 = start_run(&steady, &pool_replay_folder, "r1", json!("r1")).await;
+    let mut d_holder = pin!(steady.engine.drive(&holder));
+    assert_waits(d_holder.as_mut());
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        assert!(steady.call(&r1, "outer").await.settled.is_some());
+        inner_hold.open();
+        assert_eq!(d_holder.await, Ok(RunState::Completed));
+        assert_eq!(d1.await, Ok(RunState::Held));
+    }
+    let outer_order = steady.call(&r1, "outer").await.settled.unwrap().order;
+    assert!(outer_order < steady.call(&r1, "inner").await.entered_order.unwrap());
+
+    let direct_gate = ExecGate::default();
+    let wait_direct = direct_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_direct = wait_direct.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "outer:direct" {
+                wait_direct.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    steady.engine.resume(&r1).await.unwrap();
+    {
+        let mut d2 = pin!(steady.engine.drive(&r1));
+        assert_waits(d2.as_mut());
+        direct_gate.open();
+        assert_eq!(d2.await, Ok(RunState::Completed));
+    }
+    assert_eq!(
+        steady.call(&r1, "outer").await.settled.unwrap().order,
+        outer_order,
+        "Candidate::PoolReplayStart advanced last_delivered_order past outer.settled.order"
+    );
+
+    // 3) `Candidate::PoolLiveStart`: non-enclosed sibling unsettled held Pool `p2`.
+    let mut steady = Steady::new();
+    let p2_hold = ExecGate::default();
+    let wait_p2_hold = p2_hold.clone();
+    steady.host.script_exec(move |request| {
+        let wait_p2_hold = wait_p2_hold.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "holder" {
+                wait_p2_hold.wait().await;
+            } else if arg == "p2:direct" {
+                std::future::pending::<()>().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let pool_live_folder = load(
+        r#"import { workflow, step, within, exec, s } from "stead";
+export default workflow("example", {
+    resumeAfter: [],
+    async onEnd(payload: any) {
+        if (payload === "holder") {
+            await within("p2", { limit: 1 }, async () =>
+                await step("hold-p2", { returns: s.string() }, async () =>
+                    (await exec("print", ["holder"])).stdout,
+                ),
+            );
+            return;
+        }
+        await Promise.all([
+            within("outer", { limit: 1 }, async () => {
+                await exec("print", ["outer:direct"]);
+            }),
+            within("p2", { limit: 1 }, async () => {
+                await exec("print", ["p2:direct"]);
+                await step("p2-work", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:p2"])).stdout,
+                );
+            }),
+        ]);
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+    let holder = start_run(&steady, &pool_live_folder, "holder", json!("holder")).await;
+    let r1 = start_run(&steady, &pool_live_folder, "r1", json!("r1")).await;
+    {
+        let mut d_holder = pin!(steady.engine.drive(&holder));
+        assert_waits(d_holder.as_mut());
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        assert!(steady.call(&r1, "outer").await.settled.is_some());
+        p2_hold.open();
+        assert_eq!(d_holder.await, Ok(RunState::Completed));
+        assert_waits(d1.as_mut());
+        assert!(steady.call(&r1, "p2").await.entered_order.is_some());
+    }
+    steady.restart();
+    let outer_order = steady.call(&r1, "outer").await.settled.unwrap().order;
+    assert!(outer_order < steady.call(&r1, "p2").await.entered_order.unwrap());
+
+    let direct_gate = ExecGate::default();
+    let wait_direct = direct_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_direct = wait_direct.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "outer:direct" {
+                wait_direct.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    {
+        let mut d2 = pin!(steady.engine.drive(&r1));
+        assert_waits(d2.as_mut());
+        direct_gate.open();
+        assert_eq!(d2.await, Ok(RunState::Completed));
+    }
+    assert_eq!(
+        steady.call(&r1, "outer").await.settled.unwrap().order,
+        outer_order,
+        "Candidate::PoolLiveStart (sibling) advanced last_delivered_order past outer.settled.order"
+    );
+
+    // 4) `Candidate::PoolAcquiredStart`: waiting sibling Pool `p2` queues before `outer:direct`
+    // starts, then acquires in `poll_waiting_pools` while `outer:direct` is still in flight.
+    let steady = Steady::new();
+    let p2_fail_gate = ExecGate::default();
+    let wait_p2_fail = p2_fail_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_p2_fail = wait_p2_fail.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "r1:p2" {
+                wait_p2_fail.wait().await;
+                return Err(stead_engine::HostError::new("p2 boom"));
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let pool_acq_folder = load(
+        r#"import { workflow, step, within, exec, s } from "stead";
+export default workflow("example", {
+    resumeAfter: [],
+    async onEnd(payload: any) {
+        if (payload === "holder2") {
+            await within("p2", { limit: 1 }, async () =>
+                await step("hold-p2", { returns: s.string() }, async () =>
+                    (await exec("print", ["holder2"])).stdout,
+                ),
+            );
+            return;
+        }
+        await Promise.all([
+            within("p2", { limit: 1 }, async () => {
+                await step("p2-work", { returns: s.string() }, async () =>
+                    (await exec("print", ["r1:p2"])).stdout,
+                );
+            }),
+            within("outer", { limit: 1 }, async () => {
+                await exec("print", ["outer:direct"]);
+            }),
+        ]);
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+    let r1 = start_run(&steady, &pool_acq_folder, "r1", json!("r1")).await;
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        assert!(steady.call(&r1, "outer").await.settled.is_some());
+        p2_fail_gate.open();
+        assert_eq!(d1.await, Ok(RunState::Held));
+    }
+    let p2_entered = steady.call(&r1, "p2").await.entered_order.unwrap();
+    let outer_order = steady.call(&r1, "outer").await.settled.unwrap().order;
+    let p2_settled = steady.call(&r1, "p2").await.settled.unwrap().order;
+    assert!(p2_entered < outer_order);
+    assert!(outer_order < p2_settled);
+
+    let holder2_gate = ExecGate::default();
+    let wait_holder2 = holder2_gate.clone();
+    let direct_gate = ExecGate::default();
+    let wait_direct = direct_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_holder2 = wait_holder2.clone();
+        let wait_direct = wait_direct.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "holder2" {
+                wait_holder2.wait().await;
+            } else if arg == "outer:direct" {
+                wait_direct.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let holder2 = start_run(&steady, &pool_acq_folder, "holder2", json!("holder2")).await;
+    let mut d_holder2 = pin!(steady.engine.drive(&holder2));
+    assert_waits(d_holder2.as_mut());
+    steady.engine.resume(&r1).await.unwrap();
+    {
+        let mut d2 = pin!(steady.engine.drive(&r1));
+        assert_waits(d2.as_mut());
+        // Release holder2 while outer:direct is still gated so p2 acquires in poll_waiting_pools.
+        holder2_gate.open();
+        assert_eq!(d_holder2.await, Ok(RunState::Completed));
+        assert_waits(d2.as_mut());
+        assert_eq!(
+            pool_places(&steady, "p2").await,
+            vec![PoolPlace {
+                pool: "p2".to_owned(),
+                run: r1.clone(),
+                call: "p2".to_owned(),
+                held: true,
+            }]
+        );
+        direct_gate.open();
+        assert_eq!(d2.await, Ok(RunState::Completed));
+    }
+    assert_eq!(
+        steady.call(&r1, "outer").await.settled.unwrap().order,
+        outer_order,
+        "Candidate::PoolAcquiredStart advanced last_delivered_order past outer.settled.order"
+    );
+
+    // 5) `Candidate::PoolEnd`: higher-order settled sibling Pool `outer2` finishes first while
+    // `outer1:direct` is still in flight.
+    let steady = Steady::new();
+    let outer2_gate = ExecGate::default();
+    let wait_outer2 = outer2_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_outer2 = wait_outer2.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "outer2:direct" {
+                wait_outer2.wait().await;
+            } else if arg == "r1:boom" {
+                return Err(stead_engine::HostError::new("boom"));
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    let pool_end_folder = load(
+        r#"import { workflow, step, within, exec, s } from "stead";
+export default workflow("example", {
+    resumeAfter: [],
+    async onEnd() {
+        await Promise.all([
+            within("outer1", { limit: 1 }, async () => {
+                await exec("print", ["outer1:direct"]);
+            }),
+            within("outer2", { limit: 1 }, async () => {
+                await exec("print", ["outer2:direct"]);
+            }),
+        ]);
+        await step("boom", { returns: s.string() }, async () =>
+            (await exec("print", ["r1:boom"])).stdout,
+        );
+    },
+}, async (payload: any) => payload);
+"#,
+    )
+    .await;
+    let r1 = start_run(&steady, &pool_end_folder, "r1", json!("r1")).await;
+    {
+        let mut d1 = pin!(steady.engine.drive(&r1));
+        assert_waits(d1.as_mut());
+        assert!(steady.call(&r1, "outer1").await.settled.is_some());
+        outer2_gate.open();
+        assert_eq!(d1.await, Ok(RunState::Held));
+    }
+    let outer1_order = steady.call(&r1, "outer1").await.settled.unwrap().order;
+    let outer2_order = steady.call(&r1, "outer2").await.settled.unwrap().order;
+    assert!(outer1_order < outer2_order);
+
+    let outer1_gate = ExecGate::default();
+    let wait_outer1 = outer1_gate.clone();
+    steady.host.script_exec(move |request| {
+        let wait_outer1 = wait_outer1.clone();
+        async move {
+            let arg = request.args.join(" ");
+            if arg == "outer1:direct" {
+                wait_outer1.wait().await;
+            }
+            Ok(common::printed(&arg))
+        }
+    });
+    steady.engine.resume(&r1).await.unwrap();
+    {
+        let mut d2 = pin!(steady.engine.drive(&r1));
+        assert_waits(d2.as_mut());
+        outer1_gate.open();
+        assert_eq!(d2.await, Ok(RunState::Completed));
+    }
+    assert_eq!(
+        steady.call(&r1, "outer1").await.settled.unwrap().order,
+        outer1_order,
+        "Candidate::PoolEnd advanced last_delivered_order past outer1.settled.order"
+    );
+    assert_eq!(
+        steady.call(&r1, "outer2").await.settled.unwrap().order,
+        outer2_order
+    );
+}
