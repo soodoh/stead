@@ -9322,9 +9322,12 @@ fn a_stop_keeps_the_unread_answer_of_a_deep_subagent() {
             "{case}"
         );
     }
+}
 
-    // Two consecutive live stops with an unread Run 1 answer before Stop 1 and a live parent
-    // `send_message(nested)` before Stop 2: Run 1's answer must not replace Stop 2's `Stopped`.
+/// Two consecutive live stops with an unread Run 1 answer before Stop 1 and a live parent
+/// `send_message(nested)` before Stop 2: Run 1's answer must not replace Stop 2's `Stopped`.
+#[test]
+fn two_consecutive_live_stops_keep_later_stopped_after_earlier_nested_answer() {
     let more_nested = json!({ "Recipient": "nested", "Message": "Run 2" });
     let temp = home::Home::empty();
     let (mut adapter, reader) = session_with_nested(&temp, true);
@@ -9360,10 +9363,14 @@ fn a_stop_keeps_the_unread_answer_of_a_deep_subagent() {
         ["nested completed: Run 1", "nested stopped"]
     );
     assert_nothing_runs(&mut adapter, &reader, &temp, "after two live stops");
+}
 
-    // Idle `nested` is messaged live by `parent`, answers `"Second"`, is killed while idle by
-    // `child`, and `parent` live-stops. Reading `child`'s transcript before `parent` flushes
-    // `send_message` + `stop` must preserve the negative balance so Poll 2 emits no second stop.
+/// Idle `nested` is messaged live by `parent`, answers `"Second"`, is killed while idle by
+/// `child`, and `parent` live-stops. Reading `child`'s transcript before `parent` flushes
+/// `send_message` + `stop` must preserve the negative balance so Poll 2 emits no second stop.
+#[test]
+fn starter_kill_after_answered_live_parent_message_emits_no_second_stop() {
+    let more_nested = json!({ "Recipient": "nested", "Message": "Run 2" });
     let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
     for stop in LiveStop::ALL {
         let case = format!("starter kill after answered live parent message, {stop:?}");
@@ -9403,13 +9410,14 @@ fn a_stop_keeps_the_unread_answer_of_a_deep_subagent() {
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
     }
+}
 
-    // One poll reads `nested`'s start, Run 1's answer, `parent`'s `send_message`(s), and
-    // `parent`'s stop (`messaged_with_start` ends with `begun > answered` and `nested` stopped).
-    // (1) A later poll reading a pre-stop `send_message` + starter stop report in `child`'s
-    // transcript must not produce a second `Stopped`.
-    // (2) When two parent runs remained unanswered (`balance = 2`), a later poll reading only
-    // Run 2's answer must still re-emit `nested stopped` for Run 3.
+/// One poll reads `nested`'s start, Run 1's answer, `parent`'s `send_message`(s), and `parent`'s
+/// stop (`messaged_with_start` ends with `begun > answered` and `nested` stopped).
+#[test]
+fn messaged_with_start_keeps_nested_stop_tracking_across_polls() {
+    let more_nested = json!({ "Recipient": "nested", "Message": "Run 2" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
     for stop in LiveStop::ALL {
         let case = format!("messaged_with_start followed by child stop report, {stop:?}");
         let temp = home::Home::empty();
@@ -9463,6 +9471,386 @@ fn a_stop_keeps_the_unread_answer_of_a_deep_subagent() {
             ["nested completed: Second", "nested stopped"],
             "{case}"
         );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
+}
+
+/// Like [`messaged_with_start_keeps_nested_stop_tracking_across_polls`], except the parent live
+/// stop (`kill` or `kill_all`, whose transcript steps have not flushed yet) stays in `unread_live`
+/// across Poll 1 and flushes in a later poll. (`Interrupt` has no transcript steps after a flushed
+/// `send_message`, so it reaches in Poll 1; an unread `Interrupt` behind an unflushed
+/// `send_message` is covered in
+/// [`live_send_before_unread_nested_start_keeps_tracking_across_live_stop`].)
+#[test]
+fn messaged_with_start_with_unflushed_live_stop_keeps_tracking_across_polls() {
+    let more_nested = json!({ "Recipient": "nested", "Message": "Run 2" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+
+    for stop in [LiveStop::Kill, LiveStop::KillAll] {
+        // 1 send + "First" in Poll 1, stop.steps() in Poll 2, starter send + kill in Poll 3 -> no
+        // duplicate `Stopped`.
+        let case = format!("unflushed live stop, 1 send then child kill, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_message(&temp, &["First"], true);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started", "nested completed: First"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("send_message", &more_nested, "Sent."),
+        );
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("manage_subagents", &kill_nested, "Killed."),
+        );
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 2 sends + "First" in Poll 1, stop.steps() in Poll 2, "Second" in Poll 3 -> Run 3 stays
+        // `Stopped`.
+        let case = format!("unflushed live stop, 2 sends then Second after stop, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_message(&temp, &["First"], true);
+        message_from_parent(&mut adapter, &temp, "nested");
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started", "nested completed: First"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "Second")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Second", "nested stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 2 sends + "First" in Poll 1, "Second" in Poll 2 before stop.steps() flushes in Poll 3 ->
+        // Run 3 still emits `nested stopped` in Poll 3.
+        let case = format!("unflushed live stop, 2 sends then Second before stop, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_message(&temp, &["First"], true);
+        message_from_parent(&mut adapter, &temp, "nested");
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started", "nested completed: First"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "Second")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Second"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 1 send + no "First" in Poll 1 (balance=2), stop.steps() in Poll 2, "First" in Poll 3 ->
+        // Run 2 stays `Stopped`.
+        let case = format!("unflushed live stop, 1 send no First in Poll 1, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_message(&temp, &[], true);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "First")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: First", "nested stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 1 send + no "First" in Poll 1, starter kill in Poll 2 before stop.steps() in Poll 3 ->
+        // `nested stopped` is emitted once in Poll 2 and not duplicated in Poll 3.
+        let case = format!("unflushed live stop, starter kill before stop steps, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_message(&temp, &[], true);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("manage_subagents", &kill_nested, "Killed."),
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 1 send + "First" in Poll 1, starter kill (without mapper SubagentFinished::Stopped) in
+        // Poll 2 before stop.steps() in Poll 3 -> emitted once in Poll 2, not duplicated in Poll 3.
+        let case =
+            format!("unflushed live stop, starter kill after First before stop steps, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_message(&temp, &["First"], true);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started", "nested completed: First"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("manage_subagents", &kill_nested, "Killed."),
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
+}
+
+/// 100%-live `send_message(nested)` and live stop arrive before `Start(nested)` is polled and
+/// before `parent` flushes them: Poll 1 reads `Start(nested)` + `"First"` via
+/// `register_messaged_starts`, Poll 2 reads `send_message`(s) + `stop.steps()`, and Poll 3 must
+/// neither duplicate `Stopped` nor drop a later run's `Stopped`.
+#[test]
+fn live_send_before_unread_nested_start_keeps_tracking_across_live_stop() {
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let send_steps = tool_steps("send_message", &more, "Sent.");
+
+    for stop in LiveStop::ALL {
+        // 1 unflushed live send: Poll 3 starter stop report must not emit a duplicate `Stopped`.
+        let case = format!("1 unflushed live send before Start(nested), {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_start(&temp, &["First"]);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send-1",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started", "nested completed: First"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &send_steps);
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &send_steps);
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("manage_subagents", &kill_nested, "Killed."),
+        );
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 2 unflushed live sends: Poll 3 reading Run 2's "Second" must keep Run 3's `Stopped`.
+        let case = format!("2 unflushed live sends before Start(nested), {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_start(&temp, &["First"]);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send-1",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send-2",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child started", "nested started", "nested completed: First"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &send_steps);
+        append_steps(&temp, "parent", &send_steps);
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "Second")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Second", "nested stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 1 unflushed live send already answered in Poll 1 ("First" + "Second", balance = -1):
+        // Poll 2 reading send + stop must not emit a spurious `nested stopped`.
+        let case = format!("1 unflushed live send already answered in Poll 1, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_unread_start(&temp, &["First", "Second"]);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send-1",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        assert_eq!(stop.feed(&mut adapter, "stop"), [""; 0], "{case}");
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "child started",
+                "nested started",
+                "nested completed: First",
+                "nested completed: Second",
+            ],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &send_steps);
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
+}
+
+/// Parent `send_message(nested)` call(s) on an idle `nested` are omitted from live output before a
+/// live stop: Poll 1 reads `send_message`(s) + `stop.steps()`, and a later poll reading either a
+/// starter stop report or an earlier run's answer must preserve nested-stop accounting.
+#[test]
+fn left_out_parent_send_message_before_live_stop_keeps_tracking_across_polls() {
+    let more = json!({ "Recipient": "nested", "Message": "More" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let send_steps = tool_steps("send_message", &more, "Sent.");
+
+    for stop in LiveStop::ALL {
+        // 1 left-out send: Poll 2 starter stop report must not produce a duplicate `Stopped`.
+        let case = format!("1 left-out send then live stop, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+        append_steps(&temp, "parent", &send_steps);
+        assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+        append_steps(&temp, "parent", &stop.steps());
+        feed_live_text(&mut adapter, "parent", 20);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &send_steps);
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("manage_subagents", &kill_nested, "Killed."),
+        );
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 2 left-out sends: Poll 2 reading Run 2's "Second" must keep Run 3's `Stopped`.
+        let case = format!("2 left-out sends then live stop, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+        append_steps(&temp, "parent", &send_steps);
+        append_steps(&temp, "parent", &send_steps);
+        assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+        append_steps(&temp, "parent", &stop.steps());
+        feed_live_text(&mut adapter, "parent", 20);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "Second")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Second", "nested stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // 1 left-out send flushed with "Second" in Poll 1 while live stop is still unflushed:
+        // Poll 1 emits "Second" and Poll 2 reading stop.steps() emits no spurious `nested stopped`.
+        let case = format!("1 left-out send answered before stop steps flush, {stop:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, false);
+        append_steps(&temp, "parent", &send_steps);
+        assert_eq!(stop.feed(&mut adapter, "stop"), ["child stopped"], "{case}");
+        feed_live_text(&mut adapter, "parent", 20);
+        append_steps(&temp, "child", &[message_step("nested", "Second")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Second"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &stop.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
     }
 }

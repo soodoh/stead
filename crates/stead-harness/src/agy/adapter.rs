@@ -157,8 +157,8 @@ struct ChildPollState {
     #[serde(default)]
     transcript_running: BTreeSet<NativeSessionId>,
     /// Subagents whose answer was emitted after Steady was told of a live stop that the parent
-    /// transcript has only after that answer. Steady shows the answer now, so if the stop also
-    /// ends a later run, it must be told again.
+    /// transcript has only after that answer, or nested Subagents tracked under an unread live
+    /// stop that Steady has not been told stopped yet.
     #[serde(default)]
     answered_since_told: BTreeSet<NativeSessionId>,
     /// Subagents that an interrupt stopped, until the parent transcript reaches a prompt or call
@@ -309,6 +309,13 @@ impl StoppedNestedRun {
         Self {
             balance: 1,
             is_awaited: true,
+        }
+    }
+
+    fn from_run_count(count: &RunCount) -> Self {
+        Self {
+            balance: count.begun as i64 - count.answered as i64,
+            is_awaited: count.is_awaited,
         }
     }
 
@@ -696,25 +703,32 @@ impl ChildPollState {
         // isn't for it.
         let nested = is_nested(&id, &self.subagent_parents);
         let mut keep_running = true;
-        if !self
-            .unread_live
-            .iter()
-            .any(|step| step.ends(&id, &self.subagent_parents))
-        {
+        if !self.has_pending_live_stop(&id) {
             // An earlier stop isn't for this run either.
             self.clear_nested_stop(&id);
             if nested {
                 self.resumed_nested.insert(id.clone());
             }
             self.running_subagents.insert(id.clone());
-        } else if nested
-            && self.stopped_nested.contains(&id)
-            && !self.scratch.messaged_with_start.contains_key(&id)
-        {
+        } else if nested && !self.scratch.messaged_with_start.contains_key(&id) {
+            let was_stopped = self.stopped_nested.contains(&id);
+            let was_running_nested = self.running_nested.remove(&id);
+            let fallback = if was_stopped || was_running_nested {
+                StoppedNestedRun::running_in_starter()
+            } else {
+                StoppedNestedRun {
+                    balance: i64::from(self.transcript_running.contains(&id)),
+                    is_awaited: false,
+                }
+            };
+            if !was_stopped && !self.is_told_later(&id) {
+                self.answered_since_told.insert(id.clone());
+            }
+            self.stopped_nested.insert(id.clone());
             let run = self
                 .stopped_nested_runs
                 .entry(id.clone())
-                .or_insert_with(StoppedNestedRun::running_in_starter);
+                .or_insert(fallback);
             run.begin_from_parent();
             // An earlier poll already read this run's answer from the starter's transcript.
             keep_running = run.balance > 0;
@@ -833,9 +847,12 @@ impl ChildPollState {
             .collect();
         sort_deepest_first(&mut ended, parents);
         for id in ended {
-            // Steady may know of this stop, or of one that live output reported for a later run.
-            let is_told = step.is_told(&id) || self.is_told_later(&id);
-            // An answer emitted since then replaced what Steady was told.
+            // Steady may know of this stop, or of one that live output reported for a later run,
+            // or of a nested stop already emitted while this step stayed in `unread_live`.
+            let is_told =
+                step.is_told(&id) || self.is_told_later(&id) || self.stopped_nested.contains(&id);
+            // An answer emitted since then replaced what Steady was told (or Steady was never
+            // told).
             if self.answered_since_told.remove(&id) || !is_told {
                 step.stopped.insert(id.clone());
                 finished.push(stopped_event(&id));
@@ -1019,10 +1036,53 @@ impl ChildPollState {
         self.answered_since_told.remove(id);
     }
 
-    /// Records a nested Subagent that ended `Stopped` with `run` pre-stop runs remaining.
-    fn finish_stopped_nested(&mut self, id: NativeSessionId, run: StoppedNestedRun) {
+    /// Whether an unread live step ends `id` (stops `id` or an ancestor, or told Steady it
+    /// stopped).
+    fn has_pending_live_stop(&self, id: &NativeSessionId) -> bool {
+        self.unread_live
+            .iter()
+            .any(|step| step.ends(id, &self.subagent_parents))
+    }
+
+    /// Whether an unread live stop will report `id` once the parent transcript reaches it (either
+    /// `id` is already in `transcript_running`, or an earlier unread live `send_message` will put
+    /// it there before the stop).
+    fn will_reach_live_stop(&self, id: &NativeSessionId) -> bool {
+        let mut running = self.transcript_running.contains(id);
+        for step in &self.unread_live {
+            if running && step.ends(id, &self.subagent_parents) {
+                return true;
+            }
+            if step.resumes(id) {
+                running = true;
+            }
+        }
+        false
+    }
+
+    /// Returns the persisted pre-stop run counter for a stopped nested Subagent, seeding with
+    /// one active starter run when loaded from a v1 blob without `stopped_nested_runs`.
+    fn stopped_nested_run_mut(&mut self, id: &NativeSessionId) -> &mut StoppedNestedRun {
+        self.stopped_nested_runs
+            .entry(id.clone())
+            .or_insert_with(StoppedNestedRun::running_in_starter)
+    }
+
+    /// Records a nested Subagent under an ancestor stop with `run` pre-stop runs remaining. When
+    /// `told_steady` is true, Steady currently shows `id` as `Stopped`; when false, Steady has
+    /// not been told `Stopped` yet (or an answer replaced `Stopped`).
+    fn record_stopped_nested(
+        &mut self,
+        id: NativeSessionId,
+        run: StoppedNestedRun,
+        told_steady: bool,
+    ) {
         self.stopped_nested_runs.insert(id.clone(), run);
-        self.answered_since_told.remove(&id);
+        if told_steady {
+            self.answered_since_told.remove(&id);
+        } else {
+            self.answered_since_told.insert(id.clone());
+        }
         self.stopped_nested.insert(id);
     }
 
@@ -1057,11 +1117,7 @@ impl ChildPollState {
                     && self.subagent_parents.get(*id) == Some(conversation)
                     && !killed_descendants.contains(*id)
                     && !stopped_by_parent.contains(*id)
-                    && !(self.transcript_running.contains(*id)
-                        && self
-                            .unread_live
-                            .iter()
-                            .any(|step| step.ends(id, &self.subagent_parents)))
+                    && !self.will_reach_live_stop(id)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1626,10 +1682,7 @@ impl AgyAdapter {
                                             .messaged_with_start
                                             .contains_key(&recipient)
                                     {
-                                        next.stopped_nested_runs
-                                            .entry(recipient)
-                                            .or_insert_with(StoppedNestedRun::running_in_starter)
-                                            .begin_in_starter();
+                                        next.stopped_nested_run_mut(&recipient).begin_in_starter();
                                     }
                                 } else {
                                     // A stop still in `unread_live` applies again once it is reached.
@@ -1665,12 +1718,13 @@ impl AgyAdapter {
                                             &mut stopped_in_poll,
                                             &mut stopped_by_child,
                                         );
-                                        if !mapper_stopped.contains(&id)
-                                            && has_unanswered
-                                            && !stopped_by_parent.contains(&id)
-                                            && next.answered_since_told.remove(&id)
-                                        {
-                                            child_finished.push(stopped_event(&id));
+                                        if !mapper_stopped.contains(&id) && has_unanswered {
+                                            let was_answered =
+                                                next.answered_since_told.contains(&id);
+                                            next.drop_stopped_nested(std::slice::from_ref(&id));
+                                            if !stopped_by_parent.contains(&id) && was_answered {
+                                                child_finished.push(stopped_event(&id));
+                                            }
                                         }
                                     } else if !mapper_stopped.contains(&id) {
                                         let was_running = next.transcript_running.contains(&id);
@@ -1750,19 +1804,14 @@ impl AgyAdapter {
                                 if let Some(count) = next.scratch.messaged_with_start.get_mut(&id) {
                                     count.answer();
                                 } else if next.stopped_nested.contains(&id) {
-                                    let run = next
-                                        .stopped_nested_runs
-                                        .entry(id.clone())
-                                        .or_insert_with(StoppedNestedRun::running_in_starter);
+                                    let run = next.stopped_nested_run_mut(&id);
                                     run.answer();
+                                    let finished_runs = run.balance <= 0;
                                     remove_from_vec(&mut killed_descendants, &id);
-                                    if run.balance <= 0 {
+                                    if finished_runs {
                                         next.transcript_running.remove(&id);
                                         if stopped_by_parent.remove(&id) {
-                                            for finished in &mut deferred_finished {
-                                                finished
-                                                    .retain(|event| *event != stopped_event(&id));
-                                            }
+                                            prune_stopped_event(&mut deferred_finished, &id);
                                         }
                                     }
                                     if !stopped_by_parent.contains(&id) {
@@ -1799,28 +1848,35 @@ impl AgyAdapter {
         let mut under_stopped = Vec::new();
         let mut messaged_stopped_runs = BTreeMap::new();
         for (id, count) in scratch.messaged_with_start {
+            let has_pending_live_stop = next.has_pending_live_stop(&id);
             if count.is_over() {
                 next.running_subagents.remove(&id);
                 next.transcript_running.remove(&id);
+                stopped_by_parent.remove(&id);
                 // A stopped Subagent sends nothing, so a stop came only after its last run.
-                for finished in &mut deferred_finished {
-                    finished.retain(|event| *event != stopped_event(&id));
+                prune_stopped_event(&mut deferred_finished, &id);
+                if count.answered > count.begun && has_pending_live_stop {
+                    next.record_stopped_nested(id, StoppedNestedRun::from_run_count(&count), false);
                 }
-            } else {
-                let run = StoppedNestedRun {
-                    balance: (count.begun - count.answered) as i64,
-                    is_awaited: count.is_awaited,
-                };
+            } else if !next.stopped_by_starter.contains(&id) {
+                let run = StoppedNestedRun::from_run_count(&count);
                 if stopped_by_parent.contains(&id) {
                     next.running_nested.remove(&id);
-                    next.finish_stopped_nested(id, run);
-                } else {
+                    next.record_stopped_nested(id, run, true);
+                } else if next.transcript_running.contains(&id)
+                    && next.is_under_stopped(&id, &stopped_by_child)
+                {
                     messaged_stopped_runs.insert(id.clone(), run);
-                    if next.transcript_running.contains(&id)
-                        && next.is_under_stopped(&id, &stopped_by_child)
-                    {
-                        under_stopped.push(id);
-                    }
+                    under_stopped.push(id);
+                } else if next.running_nested.contains(&id)
+                    && next.is_under_stopped(&id, &stopped_in_poll)
+                {
+                    messaged_stopped_runs.insert(id, run);
+                } else if has_pending_live_stop {
+                    next.running_nested.remove(&id);
+                    next.record_stopped_nested(id, run, false);
+                } else {
+                    messaged_stopped_runs.insert(id, run);
                 }
             }
         }
@@ -1859,7 +1915,7 @@ impl AgyAdapter {
             .collect();
         for id in told {
             let run = stopped_run_for(&id);
-            next.finish_stopped_nested(id, run);
+            next.record_stopped_nested(id, run, true);
         }
         if !stopped_in_poll.is_empty() {
             let mut more_descendants: Vec<NativeSessionId> =
@@ -2055,6 +2111,13 @@ fn stopped_event(subagent: &NativeSessionId) -> Event {
         outcome: SubagentOutcome::Stopped,
         result: None,
     })
+}
+
+fn prune_stopped_event(deferred_finished: &mut [Vec<Event>], subagent: &NativeSessionId) {
+    let target = stopped_event(subagent);
+    for finished in deferred_finished {
+        finished.retain(|event| *event != target);
+    }
 }
 
 /// The Subagents reported as stopped within one transcript step.
