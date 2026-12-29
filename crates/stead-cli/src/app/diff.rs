@@ -725,7 +725,7 @@ fn parse_git_diff_paths(rest: &str) -> (String, String) {
         if after_a.is_char_boundary(half)
             && after_a.is_char_boundary(half + 3)
             && &after_a[half..half + 3] == " b/"
-            && &after_a[..half] == &after_a[half + 3..]
+            && after_a[..half] == after_a[half + 3..]
         {
             let path = after_a[..half].to_owned();
             return (path.clone(), path);
