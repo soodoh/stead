@@ -7130,7 +7130,7 @@ async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
         engine.cancel(&r0, "cancel holder").await,
         Ok(RunState::Running)
     );
-    assert_eq!(host.inner.take_woken(), [r0.clone()]);
+    assert_eq!(host.inner.take_woken(), std::slice::from_ref(&r0));
 
     assert_eq!(
         pool_places_on(&host.inner, "p0").await,
@@ -7163,7 +7163,7 @@ async fn cancelling_pool_holder_keeps_place_until_stop_agents_finishes() {
     // Once stop_agents succeeds, r0 releases p0, wakes r1, and finishes cleanly.
     stop_gate.open();
     assert_eq!(d0.await, Ok(RunState::Cancelled));
-    assert_eq!(host.inner.take_woken(), [r1.clone()]);
+    assert_eq!(host.inner.take_woken(), std::slice::from_ref(&r1));
 
     assert_waits(d1.as_mut());
     assert_eq!(*started_execs.lock().unwrap(), ["r0", "r1"]);
@@ -7218,7 +7218,7 @@ async fn cancelling_pool_holder_with_broken_source_keeps_place_until_stop_agents
         engine.cancel(&r0, "cancel broken").await,
         Ok(RunState::Running)
     );
-    assert_eq!(host.inner.take_woken(), [r0.clone()]);
+    assert_eq!(host.inner.take_woken(), std::slice::from_ref(&r0));
     assert_waits(d0.as_mut());
     assert!(host.stop_started.get());
     assert_waits(d1.as_mut());
@@ -7226,7 +7226,7 @@ async fn cancelling_pool_holder_with_broken_source_keeps_place_until_stop_agents
 
     stop_gate.open();
     assert_eq!(d0.await, Ok(RunState::Paused));
-    assert_eq!(host.inner.take_woken(), [r1.clone()]);
+    assert_eq!(host.inner.take_woken(), std::slice::from_ref(&r1));
     assert_waits(d1.as_mut());
     assert_eq!(*started_execs.lock().unwrap(), ["r0", "r1"]);
 
@@ -7276,7 +7276,7 @@ async fn cancelling_pool_holder_with_on_end_clears_unentered_pools_and_wakes_wai
         engine.cancel(&r0, "cancel holder").await,
         Ok(RunState::Running)
     );
-    assert_eq!(host.inner.take_woken(), [r0.clone()]);
+    assert_eq!(host.inner.take_woken(), std::slice::from_ref(&r0));
     assert_waits(d1.as_mut());
     assert_eq!(*started_execs.lock().unwrap(), ["r0"]);
 
@@ -7289,7 +7289,7 @@ async fn cancelling_pool_holder_with_on_end_clears_unentered_pools_and_wakes_wai
     // wake r1 a second time via `release_dropped_held_pools`, and runs onEnd's own Pool cleanly.
     stop_gate.open();
     assert_eq!(d0.await, Ok(RunState::Cancelled));
-    assert_eq!(host.inner.take_woken(), [r1.clone()]);
+    assert_eq!(host.inner.take_woken(), std::slice::from_ref(&r1));
     assert_waits(d1.as_mut());
     assert_eq!(*started_execs.lock().unwrap(), ["r0", "cleanup", "r1"]);
 
