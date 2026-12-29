@@ -12,7 +12,8 @@ name = "steady"
 path = "src/main.rs"
 
 [features]
-# Knows the fake Harnesses that offer model options, for the tests. Nothing that is released has it.
+# Knows the fake Harnesses that offer model options and exposes test-only sync helpers, for the
+# tests. Nothing that is released has it.
 test-support = ["stead-harness/test-support"]
 
 [dependencies]
@@ -59,7 +60,7 @@ base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # Lexes this crate's sources, with line numbers, for the check in `database::migrations`.
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 stead-client = { path = "../stead-client" }
-# Runs the fake Harnesses that offer model options.
+# Runs the fake Harnesses that offer model options and enables test-only sync helpers.
 stead-daemon = { path = ".", features = ["test-support"] }
 stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` lets tests of the database and the session do without a feature's requests.
