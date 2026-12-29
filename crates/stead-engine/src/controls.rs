@@ -4,6 +4,10 @@ use crate::engine::{Engine, RunError};
 use crate::host::WorkflowHost;
 use crate::journal::{JournalStore, TimerTarget, VersionSource};
 use crate::load::LoadedFolder;
+use crate::queues::{
+    merge_wake, release_run_concurrency, release_run_pools, remove_run_call_timers,
+    try_acquire_concurrency,
+};
 use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
 use crate::version::VersionHash;
 
@@ -13,19 +17,19 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     ///
     /// If a Run of that Workflow has the key already, this returns that Run's id instead.
     pub async fn start(&self, new: NewRun) -> Result<RunId, RunError<H::JournalError>> {
-        let source = newest_source(&self.host.workflows(), &new.workflow)
+        let folder = self.host.workflows();
+        let target = newest_workflow(&folder, &new.workflow)
             .ok_or_else(|| RunError::UnknownWorkflow(new.workflow.clone()))?;
-        let asked = new.id.clone();
-        let run = new_run(new, &source, self.host.now());
-        let id = self
+        let run = new_run(new, &target.source, self.host.now());
+        let put = self
             .host
-            .transact(move |tx| put_new_run(tx, run, &source))
+            .transact(move |tx| put_new_run(tx, run, &target))
             .await
             .map_err(RunError::Journal)?;
-        if id == asked {
-            self.host.wake(&id);
+        if put.wake {
+            self.host.wake(&put.id);
         }
-        Ok(id)
+        Ok(put.id)
     }
 
     /// Has a paused or held Run go on now. It retries the calls that failed.
@@ -80,13 +84,14 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     pub async fn rerun(&self, id: &RunId, new: RunId) -> Result<(), RunError<H::JournalError>> {
         let folder = self.host.workflows();
         let now = self.host.now();
-        let (id, started) = (id.clone(), new.clone());
-        self.host
+        let id = id.clone();
+        let put = self
+            .host
             .transact(move |tx| {
                 let Some(old) = tx.run(&id)? else {
                     return Ok(Err(RunError::UnknownRun(id)));
                 };
-                let Some(source) = newest_source(&folder, &old.workflow) else {
+                let Some(target) = newest_workflow(&folder, &old.workflow) else {
                     return Ok(Err(RunError::UnknownWorkflow(old.workflow)));
                 };
                 let again = NewRun {
@@ -95,14 +100,16 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                     key: None,
                     payload: old.payload,
                 };
-                let mut run = new_run(again, &source, now);
+                let mut run = new_run(again, &target.source, now);
                 run.subject = old.subject;
-                put_new_run(tx, run, &source)?;
-                Ok(Ok(()))
+                let put = put_new_run(tx, run, &target)?;
+                Ok(Ok(put))
             })
             .await
             .map_err(RunError::Journal)??;
-        self.host.wake(&started);
+        if put.wake {
+            self.host.wake(&put.id);
+        }
         Ok(())
     }
 
@@ -121,14 +128,18 @@ impl<H: WorkflowHost + 'static> Engine<H> {
     ) -> Result<RunState, RunError<H::JournalError>> {
         let now = self.host.now();
         let reason = reason.into();
-        let state = self
+        let (state, wake) = self
             .change(id, move |tx, run, _| {
                 Ok(match cancel_run(tx, run, reason, now)? {
                     Cancel::TooLate(outcome) => Err(RunError::Ending(outcome)),
-                    Cancel::CleansUp | Cancel::Over => Ok(run.state),
+                    Cancel::CleansUp { wake } | Cancel::Over { wake } => Ok((run.state, wake)),
                 })
             })
             .await?;
+        for waiter in &wake {
+            self.live.interrupt(waiter);
+            self.host.wake(waiter);
+        }
         if state == RunState::Running {
             self.live.interrupt(id);
             self.host.wake(id);
@@ -184,15 +195,26 @@ pub(crate) fn mark_running<S: JournalStore>(tx: &mut S, run: &mut Run) -> Result
     Ok(())
 }
 
-/// The newest source of a Workflow, unless the folder no longer has it.
-pub(crate) fn newest_source(folder: &LoadedFolder, workflow: &str) -> Option<VersionSource> {
+/// The newest version source and concurrency cap of a Workflow in a [`LoadedFolder`].
+#[derive(Clone)]
+pub(crate) struct NewestWorkflow {
+    pub(crate) source: VersionSource,
+    pub(crate) concurrency: Option<u32>,
+}
+
+/// The newest source and concurrency cap of a Workflow, unless the folder no longer has it.
+pub(crate) fn newest_workflow(folder: &LoadedFolder, workflow: &str) -> Option<NewestWorkflow> {
+    let registered = folder.workflow(workflow)?;
     let entry = folder
-        .entry(&folder.workflow(workflow)?.entry_path)
+        .entry(&registered.entry_path)
         .expect("a registered Workflow's entry point is loaded");
-    Some(VersionSource {
-        version: entry.version.clone(),
-        entry_path: entry.path.clone(),
-        sources: entry.sources.clone(),
+    Some(NewestWorkflow {
+        source: VersionSource {
+            version: entry.version.clone(),
+            entry_path: entry.path.clone(),
+            sources: entry.sources.clone(),
+        },
+        concurrency: registered.definition.concurrency,
     })
 }
 
@@ -202,11 +224,11 @@ fn keep_newest<S: JournalStore>(
     folder: &LoadedFolder,
     workflow: &str,
 ) -> Result<Option<VersionHash>, S::Error> {
-    let Some(source) = newest_source(folder, workflow) else {
+    let Some(target) = newest_workflow(folder, workflow) else {
         return Ok(None);
     };
-    tx.put_version(&source)?;
-    Ok(Some(source.version))
+    tx.put_version(&target.source)?;
+    Ok(Some(target.source.version))
 }
 
 pub(crate) fn new_run(new: NewRun, source: &VersionSource, now: i64) -> Run {
@@ -232,28 +254,48 @@ pub(crate) fn new_run(new: NewRun, source: &VersionSource, now: i64) -> Run {
     }
 }
 
+/// The result of recording a new Run.
+pub(crate) struct PutRun {
+    /// The id of the Run (newly created, or the existing one with the same key).
+    pub(crate) id: RunId,
+    /// Whether this Run is newly created and ready to drive now (not queued on `concurrency`).
+    pub(crate) wake: bool,
+}
+
 /// Writes a new Run and returns its id, or returns the id of the Run that has its key already.
 pub(crate) fn put_new_run<S: JournalStore>(
     tx: &mut S,
-    run: Run,
-    source: &VersionSource,
-) -> Result<RunId, S::Error> {
+    mut run: Run,
+    target: &NewestWorkflow,
+) -> Result<PutRun, S::Error> {
     if let Some(key) = &run.key
         && let Some(existing) = tx.run_by_key(&run.workflow, key)?
     {
-        return Ok(existing.id);
+        return Ok(PutRun {
+            id: existing.id,
+            wake: false,
+        });
     }
-    tx.put_version(source)?;
+    let wake = if let Some(limit) = target.concurrency {
+        let outcome = try_acquire_concurrency(tx, &run.workflow, &run.id, limit)?;
+        if !outcome.acquired {
+            run.state = RunState::Waiting;
+        }
+        outcome.acquired
+    } else {
+        true
+    };
+    tx.put_version(&target.source)?;
     tx.put_run(&run)?;
-    Ok(run.id)
+    Ok(PutRun { id: run.id, wake })
 }
 
 /// What cancelling a Run did.
 pub(crate) enum Cancel {
     /// The Run has to be driven, which stops its agents and runs its `onEnd`.
-    CleansUp,
+    CleansUp { wake: Vec<RunId> },
     /// The Run is over.
-    Over,
+    Over { wake: Vec<RunId> },
     /// Nothing: its body has ended like this, and its `onEnd` is at work.
     TooLate(RunOutcome),
 }
@@ -278,20 +320,37 @@ pub(crate) fn cancel_run<S: JournalStore>(
         reason: Some(reason),
     });
     run.resumes = 0;
+    remove_run_call_timers(tx, &run.id, false)?;
+    let mut wake = release_run_pools(tx, &run.id, false)?;
     mark_running(tx, run)?;
     if over {
-        finish_run(run, now);
-        return Ok(Cancel::Over);
+        merge_wake(&mut wake, finish_run(tx, run, now)?);
+        return Ok(Cancel::Over { wake });
     }
+    merge_wake(
+        &mut wake,
+        release_run_concurrency(tx, &run.workflow, &run.id, true)?,
+    );
     run.stop_agents = true;
-    Ok(Cancel::CleansUp)
+    Ok(Cancel::CleansUp { wake })
 }
 
 /// Ends a Run whose body has ended and whose `onEnd` is done or given up.
-pub(crate) fn finish_run(run: &mut Run, now: i64) {
+pub(crate) fn finish_run<S: JournalStore>(
+    tx: &mut S,
+    run: &mut Run,
+    now: i64,
+) -> Result<Vec<RunId>, S::Error> {
+    remove_run_call_timers(tx, &run.id, false)?;
+    let mut wake = release_run_pools(tx, &run.id, false)?;
+    merge_wake(
+        &mut wake,
+        release_run_concurrency(tx, &run.workflow, &run.id, false)?,
+    );
     if let Some(end) = &run.end {
         run.state = end.outcome.into();
     }
     run.finished_at = Some(now);
     run.upgrade_to = None;
+    Ok(wake)
 }

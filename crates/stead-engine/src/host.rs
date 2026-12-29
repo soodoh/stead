@@ -69,9 +69,10 @@ pub trait WorkflowHost {
     /// Makes an id for a Run that a workflow starts.
     fn new_run_id(&self) -> RunId;
 
-    /// Hears that a Run was started, resumed or cancelled, and so has to be driven. The change is
-    /// committed by then. Call [`Engine::drive`](crate::Engine::drive) for each of these, on the
-    /// engine that drives the Run already if there is one.
+    /// Hears that a Run is ready to drive — because it was started, resumed, cancelled, or freed
+    /// from a Pool or `concurrency` wait. The change is committed by then. Call
+    /// [`Engine::drive`](crate::Engine::drive) for each of these, on the engine that drives the Run
+    /// already if there is one.
     fn wake(&self, run: &RunId);
 
     /// Stops the agents that a cancelled Run has at work. Nothing the Run does starts one until
