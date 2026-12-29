@@ -8,11 +8,17 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, 
 use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::Timestamp;
+use stead_protocol::layout::ThreadLayout;
+use stead_protocol::open_items::OpenItemsRecord;
+use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
     DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, Outcome, RequestBody, RequestError,
     ResponseBody,
 };
-use stead_protocol::terminal::{TerminalId, TerminalOnExit, TerminalOpenPlacement};
+use stead_protocol::terminal::{
+    ForegroundProgram, TerminalId, TerminalKind, TerminalOnExit, TerminalOpenPlacement,
+    TerminalRecord, TerminalSize, TerminalState,
+};
 use stead_protocol::thread_log::{
     CheckpointRef, Entry, EntryBody, Item, ItemId, ItemKind, Origin, ThreadId, TurnId, TurnOutcome,
 };
@@ -458,6 +464,56 @@ fn pressing_p_opens_patch_in_pager_one_shot_tab() {
         _ => None,
     });
 
+    let pager_id = TerminalId::new("term_pager");
+    steady.seed_terminal(
+        &pager_id,
+        TerminalSize::new(80, 24).unwrap(),
+        "diff --git a/src/lib.rs b/src/lib.rs\r\n-format!(\"hi {name}\")\r\n+format!(\"hello {name}\")\r\n(END)",
+    );
+    steady.upsert_index_record(
+        "terminal",
+        pager_id.as_str(),
+        serde_json::to_value(TerminalRecord {
+            id: pager_id.clone(),
+            project_id: Some(ProjectId::new("stead")),
+            thread_id: Some(ThreadId::new(THREAD_ID)),
+            kind: TerminalKind::Shell,
+            ephemeral: false,
+            on_exit: TerminalOnExit::Close,
+            title: None,
+            cwd: STEAD.to_owned(),
+            foreground_program: Some(ForegroundProgram {
+                name: "less".to_owned(),
+                is_shell: false,
+            }),
+            size: TerminalSize::new(80, 24).unwrap(),
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+        })
+        .unwrap(),
+    );
+    let mut open_items = OpenItemsRecord::empty(ProjectId::new("stead"));
+    let layout: ThreadLayout = serde_json::from_value(json!({
+        "version": 1,
+        "revision": 1,
+        "conversation_pane": null,
+        "tabs": [{
+            "id": "tab_pager",
+            "kind": "terminal",
+            "name": null,
+            "root": { "pane": pager_id.as_str() },
+        }],
+    }))
+    .unwrap();
+    open_items.layouts.insert(ThreadId::new(THREAD_ID), layout);
+    steady.upsert_index_record(
+        "open_items",
+        "stead",
+        serde_json::to_value(open_items).unwrap(),
+    );
+
     driver.key(KeyCode::Char('P'));
     driver.wait_for(|e| {
         matches!(
@@ -468,6 +524,7 @@ fn pressing_p_opens_patch_in_pager_one_shot_tab() {
             }
         )
     });
+    driver.wait_for(|e| matches!(e, ClientEvent::TerminalAttached { .. }));
     assert_app_snapshots!(driver, "pager_launched");
 }
 
@@ -512,6 +569,33 @@ fn f1_help_shows_diff_context_and_esc_closes_panel() {
         .filter(|r| matches!(r.body, RequestBody::TerminalOpen(_)))
         .count();
     assert_eq!(opens, 0);
+
+    // Clicking Turn 1, closing with Esc, and reopening via header toggle requests latest Turn (turn_2).
+    let turn_steady = a_steady_with_diff();
+    let mut turn_driver = open(&turn_steady);
+    turn_driver.save_config("[conversation]\nfinished = \"open\"\n");
+    click_text(&mut turn_driver, "Changes of this Turn");
+    turn_driver.wait_for(is_diff_response);
+    turn_driver.key(KeyCode::Esc);
+    click_text(&mut turn_driver, " diff ");
+    turn_driver.wait_for(is_diff_response);
+    assert_eq!(
+        diff_requests(&turn_steady),
+        vec![
+            (
+                DiffRange::Turn {
+                    turn_id: TurnId::new(TURN_1),
+                },
+                false,
+            ),
+            (
+                DiffRange::Turn {
+                    turn_id: TurnId::new(TURN_2),
+                },
+                false,
+            ),
+        ]
+    );
 }
 
 #[test]

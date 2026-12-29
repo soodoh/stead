@@ -37,6 +37,8 @@ pub struct DiffDraw<'a> {
     pub focused: bool,
     /// Key hints shown along the bottom row as `(key, label)`.
     pub hints: &'a [(String, &'static str)],
+    /// Right-aligned header hint shown when focused (e.g. `"Esc closes"`), if desired by caller.
+    pub close_hint: Option<&'a str>,
 }
 
 /// What a click inside the diff View hit.
@@ -68,7 +70,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, props: &DiffDraw<'_>) {
     }
 
     match &props.view.body {
-        DiffBody::Idle | DiffBody::Loading => {
+        DiffBody::Idle => {}
+        DiffBody::Loading => {
             if let Some(body) = sections.hunks {
                 frame.render_widget(Line::from("Loading diff…").dim(), body);
             }
@@ -101,12 +104,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, props: &DiffDraw<'_>) {
                 draw_rule(frame, props.view, rule_area);
             }
             if let Some(hunks_area) = sections.hunks {
-                let rendered = render_hunks(props.view, props.layout, hunks_area.width);
-                let max = rendered
-                    .lines
-                    .len()
-                    .saturating_sub(usize::from(hunks_area.height));
-                let scroll = props.view.scroll.min(max);
+                let (rendered, scroll) = visible_hunks(props.view, props.layout, hunks_area);
                 let lines: Vec<_> = rendered
                     .lines
                     .into_iter()
@@ -165,12 +163,7 @@ pub fn hit(props: &DiffDraw<'_>, area: Rect, at: Position) -> Option<DiffHit> {
     if let Some(hunks_area) = sections.hunks
         && hunks_area.contains(at)
     {
-        let rendered = render_hunks(props.view, props.layout, hunks_area.width);
-        let max = rendered
-            .lines
-            .len()
-            .saturating_sub(usize::from(hunks_area.height));
-        let scroll = props.view.scroll.min(max);
+        let (rendered, scroll) = visible_hunks(props.view, props.layout, hunks_area);
         let row_index = scroll + usize::from(at.y - hunks_area.y);
         if let Some(Some(file_index)) = rendered.lines.get(row_index).map(|row| row.header_of) {
             return Some(DiffHit::ToggleFile(file_index));
@@ -315,11 +308,12 @@ fn draw_header(frame: &mut Frame<'_>, props: &DiffDraw<'_>, area: Rect) {
             left.push(format!(" -{deletions}").fg(Color::Red));
         }
     }
-    let right = if props.focused {
-        vec!["Esc closes".dim()]
-    } else {
-        Vec::new()
-    };
+    let right = props
+        .close_hint
+        .filter(|_| props.focused)
+        .map(|hint| hint.to_owned().dim())
+        .into_iter()
+        .collect();
     frame.render_widget(spread(left, right, area.width), area);
 }
 
@@ -627,6 +621,38 @@ fn render_unified_hunk(
     }
 }
 
+fn visible_hunks(view: &DiffView, layout: DiffLayout, area: Rect) -> (RenderedHunks, usize) {
+    let rendered = render_hunks(view, layout, area.width);
+    let max = rendered
+        .lines
+        .len()
+        .saturating_sub(usize::from(area.height));
+    (rendered, view.scroll.min(max))
+}
+
+#[derive(Clone, Copy)]
+struct SplitFormat {
+    left_w: usize,
+    right_w: usize,
+    lineno_w: usize,
+    show_num: bool,
+}
+
+fn push_split_row(
+    out: &mut Vec<RenderedRow>,
+    left: Option<&DiffLine>,
+    right: Option<&DiffLine>,
+    fmt: SplitFormat,
+) {
+    let mut spans = split_cell(left, fmt.left_w, fmt, false);
+    spans.push("│".dim());
+    spans.extend(split_cell(right, fmt.right_w, fmt, true));
+    out.push(RenderedRow {
+        line: Line::from(spans),
+        header_of: None,
+    });
+}
+
 fn render_split_hunk(
     hunk_lines: &[DiffLine],
     lineno_w: usize,
@@ -636,19 +662,18 @@ fn render_split_hunk(
     let left_w = width.saturating_sub(1) / 2;
     let right_w = width.saturating_sub(1 + left_w);
     // Decide once from the narrower side so both halves show or omit line numbers together.
-    let show_num = left_w >= SPLIT_LINENO_MIN_WIDTH;
+    let fmt = SplitFormat {
+        left_w,
+        right_w,
+        lineno_w,
+        show_num: left_w >= SPLIT_LINENO_MIN_WIDTH,
+    };
     let mut i = 0;
     while i < hunk_lines.len() {
         match hunk_lines[i].kind {
             DiffLineKind::Context => {
                 let line = &hunk_lines[i];
-                let mut spans = split_cell(Some(line), left_w, lineno_w, show_num, false);
-                spans.push("│".dim());
-                spans.extend(split_cell(Some(line), right_w, lineno_w, show_num, true));
-                out.push(RenderedRow {
-                    line: Line::from(spans),
-                    header_of: None,
-                });
+                push_split_row(out, Some(line), Some(line), fmt);
                 i += 1;
             }
             DiffLineKind::NoNewline => {
@@ -671,21 +696,8 @@ fn render_split_hunk(
                 }
                 let removed = &hunk_lines[rem_start..add_start];
                 let added = &hunk_lines[add_start..i];
-                let rows = removed.len().max(added.len());
-                for row in 0..rows {
-                    let mut spans = split_cell(removed.get(row), left_w, lineno_w, show_num, false);
-                    spans.push("│".dim());
-                    spans.extend(split_cell(
-                        added.get(row),
-                        right_w,
-                        lineno_w,
-                        show_num,
-                        true,
-                    ));
-                    out.push(RenderedRow {
-                        line: Line::from(spans),
-                        header_of: None,
-                    });
+                for row in 0..removed.len().max(added.len()) {
+                    push_split_row(out, removed.get(row), added.get(row), fmt);
                 }
             }
             DiffLineKind::Added => {
@@ -694,13 +706,7 @@ fn render_split_hunk(
                     i += 1;
                 }
                 for line in &hunk_lines[add_start..i] {
-                    let mut spans = split_cell(None, left_w, lineno_w, show_num, false);
-                    spans.push("│".dim());
-                    spans.extend(split_cell(Some(line), right_w, lineno_w, show_num, true));
-                    out.push(RenderedRow {
-                        line: Line::from(spans),
-                        header_of: None,
-                    });
+                    push_split_row(out, None, Some(line), fmt);
                 }
             }
         }
@@ -710,8 +716,7 @@ fn render_split_hunk(
 fn split_cell(
     line: Option<&DiffLine>,
     width: usize,
-    lineno_w: usize,
-    show_num: bool,
+    fmt: SplitFormat,
     is_new: bool,
 ) -> Vec<Span<'static>> {
     let Some(line) = line else {
@@ -725,12 +730,13 @@ fn split_cell(
     };
     let mut spans = Vec::new();
     let mut used = 0usize;
-    if show_num {
+    if fmt.show_num {
         let lineno = if is_new {
             line.new_lineno
         } else {
             line.old_lineno
         };
+        let lineno_w = fmt.lineno_w;
         let num = lineno.map_or_else(|| " ".repeat(lineno_w), |n| format!("{n:>lineno_w$}"));
         let num_text = format!("{num} ");
         used += num_text.width();
@@ -815,6 +821,7 @@ diff --git a/Cargo.lock b/Cargo.lock
             layout: DiffLayout::Unified,
             focused: true,
             hints: &hints,
+            close_hint: Some("Esc closes"),
         };
         let screen = render_to_string(&unified, 60, 18);
         assert!(screen.contains("vs origin/main"), "{screen}");

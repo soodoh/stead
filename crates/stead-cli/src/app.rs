@@ -2080,7 +2080,9 @@ impl App {
             }
             Action::NextPageTab => return self.turn_page(1),
             Action::PreviousPageTab => return self.turn_page(-1),
-            Action::OpenDiffInPager => return self.open_diff_in_pager().into_iter().collect(),
+            Action::OpenDiffInPager => {
+                return self.open_current_diff_in_pager().into_iter().collect();
+            }
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),

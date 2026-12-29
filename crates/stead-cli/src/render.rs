@@ -439,6 +439,27 @@ pub(crate) fn diff_panel_area(view: &ViewState<'_>, size: Size) -> Option<Rect> 
     Shell::new(view, whole(size)).panel.map(panel_inner)
 }
 
+/// Maximum vertical scroll offset for the right diff panel on a screen of this size.
+pub(crate) fn diff_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
+    let Some(area) = diff_panel_area(view, size) else {
+        return 0;
+    };
+    with_panel_diff(view, |props| diff::max_scroll(props, area))
+}
+
+fn with_panel_diff<R>(view: &ViewState<'_>, f: impl FnOnce(&diff::DiffDraw<'_>) -> R) -> R {
+    let hints = crate::app::diff::panel_hints(view);
+    let close_hint = crate::app::diff::panel_close_hint(view);
+    let props = diff::DiffDraw {
+        view: view.diff,
+        layout: view.loaded.config.diff.layout,
+        focused: view.focus == Focus::Panel,
+        hints: &hints,
+        close_hint: close_hint.as_deref(),
+    };
+    f(&props)
+}
+
 fn panel_inner(area: Rect) -> Rect {
     let [_, inner] = Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     inner.inner(Margin::new(1, 0))
@@ -474,14 +495,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
         return is_back.then_some(Hit::CloseSheet);
     }
     if let Some(area) = shell.panel.filter(|area| area.contains(at)) {
-        let hints = crate::app::diff::panel_hints(view);
-        let props = diff::DiffDraw {
-            view: view.diff,
-            layout: view.loaded.config.diff.layout,
-            focused: view.focus == Focus::Panel,
-            hints: &hints,
-        };
-        let hit = diff::hit(&props, panel_inner(area), at).unwrap_or(diff::DiffHit::Hunks);
+        let hit = with_panel_diff(view, |props| diff::hit(props, panel_inner(area), at))
+            .unwrap_or(diff::DiffHit::Hunks);
         return Some(Hit::Diff(hit));
     }
     let main = shell.main.as_ref()?;
@@ -859,16 +874,10 @@ fn draw_placeholder(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 fn draw_panel(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let [edge, inner] =
         Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let has_focus = view.focus == Focus::Panel;
-    draw_vertical(frame, edge, has_focus);
-    let hints = crate::app::diff::panel_hints(view);
-    let props = diff::DiffDraw {
-        view: view.diff,
-        layout: view.loaded.config.diff.layout,
-        focused: has_focus,
-        hints: &hints,
-    };
-    diff::draw(frame, inner.inner(Margin::new(1, 0)), &props);
+    draw_vertical(frame, edge, view.focus == Focus::Panel);
+    with_panel_diff(view, |props| {
+        diff::draw(frame, inner.inner(Margin::new(1, 0)), props);
+    });
 }
 
 /// How a border is drawn.

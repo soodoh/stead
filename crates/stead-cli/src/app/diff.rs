@@ -162,6 +162,19 @@ pub struct DiffFile {
 }
 
 impl DiffFile {
+    fn new(path: String, old_path: Option<String>, status: FileStatus) -> Self {
+        Self {
+            path,
+            old_path,
+            status,
+            is_binary: false,
+            additions: 0,
+            deletions: 0,
+            header_lines: Vec::new(),
+            hunks: Vec::new(),
+        }
+    }
+
     /// Path label shown to the user, including the source path for renames and copies.
     pub fn display_path(&self) -> String {
         match &self.old_path {
@@ -309,13 +322,8 @@ impl DiffView {
         labeled_turns: Vec<DiffTurnLabel>,
         collapse_patterns: &[String],
     ) {
-        let files = parse_patch(&patch);
-        let matcher = CollapseMatcher::new(collapse_patterns);
-        self.collapsed = files
-            .iter()
-            .map(|file| (file.path.clone(), matcher.matches(file)))
-            .collect();
-        self.files = files;
+        self.files = parse_patch(&patch);
+        self.reapply_collapse(collapse_patterns);
         self.raw_patch = patch;
         self.truncated = truncated;
         self.base_ref = base_ref;
@@ -480,6 +488,8 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
     let mut current_hunk: Option<DiffHunk> = None;
     let mut old_line: usize = 0;
     let mut new_line: usize = 0;
+    let mut old_remaining: usize = 0;
+    let mut new_remaining: usize = 0;
     let mut has_diff_git = false;
 
     let flush_hunk = |file: &mut DiffFile, hunk: &mut Option<DiffHunk>| {
@@ -506,34 +516,25 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
             flush_file(&mut files, &mut current, &mut current_hunk);
             let (old_path, new_path) = parse_git_diff_paths(rest);
             has_diff_git = true;
-            current = Some(DiffFile {
-                path: new_path.clone(),
-                old_path: (old_path != new_path).then_some(old_path),
-                status: FileStatus::Modified,
-                is_binary: false,
-                additions: 0,
-                deletions: 0,
-                header_lines: Vec::new(),
-                hunks: Vec::new(),
-            });
+            current = Some(DiffFile::new(
+                new_path.clone(),
+                (old_path != new_path).then_some(old_path),
+                FileStatus::Modified,
+            ));
+            old_remaining = 0;
+            new_remaining = 0;
             continue;
         }
 
         if let Some(header) = line.strip_prefix("@@ ") {
-            let file = current.get_or_insert_with(|| DiffFile {
-                path: String::new(),
-                old_path: None,
-                status: FileStatus::Modified,
-                is_binary: false,
-                additions: 0,
-                deletions: 0,
-                header_lines: Vec::new(),
-                hunks: Vec::new(),
-            });
+            let file = current
+                .get_or_insert_with(|| DiffFile::new(String::new(), None, FileStatus::Modified));
             flush_hunk(file, &mut current_hunk);
-            let (o, n) = parse_hunk_header(header);
+            let (o, o_count, n, n_count) = parse_hunk_header(header);
             old_line = o;
+            old_remaining = o_count;
             new_line = n;
+            new_remaining = n_count;
             current_hunk = Some(DiffHunk {
                 header: line.to_owned(),
                 lines: Vec::new(),
@@ -541,24 +542,21 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
             continue;
         }
 
-        // Inside a hunk, treat lines according to their leading diff marker unless a new file
-        // header starts without `diff --git` (already handled for `diff --git` above).
+        // Inside a hunk, treat lines according to their leading diff marker unless a headerless
+        // diff has finished the current hunk's line counts and starts a new `--- ` file header.
         if let Some(hunk) = current_hunk.as_mut()
             && let Some(file) = current.as_mut()
         {
-            if !has_diff_git && line.starts_with("--- ") {
+            if !has_diff_git && old_remaining == 0 && new_remaining == 0 && line.starts_with("--- ")
+            {
                 flush_file(&mut files, &mut current, &mut current_hunk);
                 let old = parse_header_path(&line[4..]);
-                current = Some(DiffFile {
-                    path: String::new(),
-                    old_path: old,
-                    status: FileStatus::Modified,
-                    is_binary: false,
-                    additions: 0,
-                    deletions: 0,
-                    header_lines: Vec::new(),
-                    hunks: Vec::new(),
-                });
+                let status = if old.is_none() {
+                    FileStatus::Added
+                } else {
+                    FileStatus::Modified
+                };
+                current = Some(DiffFile::new(old.clone().unwrap_or_default(), old, status));
                 continue;
             }
             if let Some(text) = line.strip_prefix('+') {
@@ -570,6 +568,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                     text: text.to_owned(),
                 });
                 new_line += 1;
+                new_remaining = new_remaining.saturating_sub(1);
                 continue;
             }
             if let Some(text) = line.strip_prefix('-') {
@@ -581,6 +580,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                     text: text.to_owned(),
                 });
                 old_line += 1;
+                old_remaining = old_remaining.saturating_sub(1);
                 continue;
             }
             if let Some(text) = line.strip_prefix(' ') {
@@ -592,6 +592,8 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                 });
                 old_line += 1;
                 new_line += 1;
+                old_remaining = old_remaining.saturating_sub(1);
+                new_remaining = new_remaining.saturating_sub(1);
                 continue;
             }
             if line.starts_with('\\') {
@@ -616,6 +618,8 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
             });
             old_line += 1;
             new_line += 1;
+            old_remaining = old_remaining.saturating_sub(1);
+            new_remaining = new_remaining.saturating_sub(1);
             continue;
         }
 
@@ -628,16 +632,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
             } else {
                 FileStatus::Modified
             };
-            current = Some(DiffFile {
-                path: old.clone().unwrap_or_default(),
-                old_path: old,
-                status,
-                is_binary: false,
-                additions: 0,
-                deletions: 0,
-                header_lines: Vec::new(),
-                hunks: Vec::new(),
-            });
+            current = Some(DiffFile::new(old.clone().unwrap_or_default(), old, status));
             continue;
         }
 
@@ -818,18 +813,19 @@ fn take_quoted_token(input: &str) -> (String, &str) {
     (String::from_utf8_lossy(&bytes).into_owned(), "")
 }
 
-/// Extracts `(old_start, new_start)` from the text after `"@@ "`.
-fn parse_hunk_header(after_at: &str) -> (usize, usize) {
-    let parse_start = |part: Option<&str>| -> usize {
-        part.and_then(|s| s.get(1..))
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1)
+/// Extracts `(old_start, old_count, new_start, new_count)` from the text after `"@@ "`.
+fn parse_hunk_header(after_at: &str) -> (usize, usize, usize, usize) {
+    let parse_range = |part: Option<&str>| -> (usize, usize) {
+        let Some(spec) = part.and_then(|s| s.get(1..)) else {
+            return (1, 1);
+        };
+        let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
+        (start.parse().unwrap_or(1), count.parse().unwrap_or(1))
     };
     let mut parts = after_at.split_whitespace();
-    let old = parse_start(parts.next().filter(|s| s.starts_with('-')));
-    let new = parse_start(parts.next().filter(|s| s.starts_with('+')));
-    (old, new)
+    let (old, old_count) = parse_range(parts.next().filter(|s| s.starts_with('-')));
+    let (new, new_count) = parse_range(parts.next().filter(|s| s.starts_with('+')));
+    (old, old_count, new, new_count)
 }
 
 /// Key hints for the Thread diff panel, resolved from `Context::Diff`.
@@ -845,6 +841,12 @@ pub(crate) fn panel_hints(view: &super::ViewState<'_>) -> Vec<(String, &'static 
     .into_iter()
     .filter_map(|(action, label)| Some((key(action)?, label)))
     .collect()
+}
+
+/// Close hint for the Thread diff panel header, resolved from `Context::Diff`.
+pub(crate) fn panel_close_hint(view: &super::ViewState<'_>) -> Option<String> {
+    let key = view.loaded.keymap.key_for(Context::Diff, Action::Close)?;
+    Some(format!("{key} closes"))
 }
 
 impl App {
@@ -878,6 +880,7 @@ impl App {
     pub(super) fn close_diff_panel(&mut self) {
         self.panel = false;
         self.diff_request = None;
+        self.diff_turn_id = None;
         self.set_focus(self.region_of_tab());
     }
 
@@ -1003,11 +1006,8 @@ impl App {
                 }
             }
             DiffHit::File(idx) => {
-                if self.diff.select_file(idx) {
-                    self.jump_diff_to_selected();
-                } else {
-                    self.jump_diff_to_selected();
-                }
+                self.diff.select_file(idx);
+                self.jump_diff_to_selected();
             }
             DiffHit::ToggleFile(idx) => {
                 if self.diff.toggle_fold_file(idx) {
@@ -1021,14 +1021,30 @@ impl App {
         None
     }
 
-    pub(super) fn open_diff_in_pager(&mut self) -> Option<Effect> {
+    /// Opens `patch` in `$PAGER` as a one-shot Tab of the open Thread that closes on exit.
+    ///
+    /// Callable by both the conversation's diff panel and #132's Pull requests Code tab.
+    pub fn open_diff_in_pager(&mut self, patch: &str) -> Vec<Effect> {
+        let effect = self.launch_patch_in_pager(patch);
+        self.after_call(effect.into_iter().collect())
+    }
+
+    pub(super) fn open_current_diff_in_pager(&mut self) -> Option<Effect> {
         if !self.panel {
             return None;
         }
-        let Some(patch) = self.diff.patch() else {
+        let Some(patch) = self.diff.patch().map(str::to_owned) else {
             self.inform("There is no patch to open".to_owned());
             return None;
         };
+        self.launch_patch_in_pager(&patch)
+    }
+
+    fn launch_patch_in_pager(&mut self, patch: &str) -> Option<Effect> {
+        if patch.is_empty() {
+            self.inform("There is no patch to open".to_owned());
+            return None;
+        }
         if patch.len() > MAX_INPUT_FILE_LEN {
             self.fail("The patch is too large for $PAGER".to_owned());
             return None;
@@ -1058,18 +1074,7 @@ impl App {
     }
 
     fn diff_max_scroll(&self) -> usize {
-        let view = self.view();
-        let Some(area) = render::diff_panel_area(&view, self.size) else {
-            return 0;
-        };
-        let hints = panel_hints(&view);
-        let props = render::diff::DiffDraw {
-            view: &self.diff,
-            layout: self.loaded.config.diff.layout,
-            focused: self.focus == Focus::Panel,
-            hints: &hints,
-        };
-        render::diff::max_scroll(&props, area)
+        render::diff_max_scroll(&self.view(), self.size)
     }
 
     fn latest_turn_id(&self) -> Option<TurnId> {
@@ -1211,6 +1216,20 @@ diff --git a/foo b/bar.rs b/foo b/bar.rs
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "foo b/bar.rs");
         assert_eq!(files[0].old_path, None);
+
+        let dash_in_hunk = "\
+--- a/doc.md
++++ b/doc.md
+@@ -1,2 +1,2 @@
+--- old rule
++*** new rule
+ context
+";
+        let files = parse_patch(dash_in_hunk);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "doc.md");
+        assert_eq!(files[0].hunks[0].lines[0].kind, DiffLineKind::Removed);
+        assert_eq!(files[0].hunks[0].lines[0].text, "-- old rule");
     }
 
     #[test]
