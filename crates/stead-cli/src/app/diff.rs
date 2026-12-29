@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use stead_client::RequestId;
 use stead_protocol::request::{
     DiffRange, DiffTurnLabel, DiffTurnLabelKind, Outcome, RequestBody, ResponseBody,
 };
@@ -15,6 +16,7 @@ use stead_protocol::terminal::MAX_INPUT_FILE_LEN;
 use stead_protocol::thread_log::{ItemKind, TurnId};
 
 use super::launch::Launch;
+use super::terminal_popup::PopupPlace;
 use super::{App, Effect, Focus};
 use crate::config::Diff as DiffConfig;
 use crate::keymap::{Action, Context};
@@ -24,8 +26,17 @@ use crate::render::diff::DiffHit;
 /// File name suffix for the patch handed to `$PAGER` as its `{file}` input file.
 const PAGER_FILE: &str = "diff.patch";
 
-/// Lines scrolled by PageUp and PageDown inside the diff View.
-const DIFF_PAGE: isize = 10;
+/// Tracks the latest `ThreadDiff` request by [`RequestId`] so older responses are ignored even
+/// when a newer request has an identical [`RequestBody`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum DiffRequestState {
+    #[default]
+    None,
+    /// Emitted as `Effect::Request`, waiting for `App::requested` to assign its [`RequestId`].
+    Queued(RequestBody),
+    /// Sent to Steady under this [`RequestId`].
+    InFlight(RequestId),
+}
 
 /// The four diff ranges offered by the Thread diff panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -510,8 +521,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
             }
         };
 
-    for raw_line in patch.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in patch.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_file(&mut files, &mut current, &mut current_hunk);
             let (old_path, new_path) = parse_git_diff_paths(rest);
@@ -542,23 +552,29 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
             continue;
         }
 
-        // Inside a hunk, treat lines according to their leading diff marker unless a headerless
-        // diff has finished the current hunk's line counts and starts a new `--- ` file header.
+        // Start a headerless file before entering the hunk body once any previous hunk's counts
+        // are exhausted.
+        let at_hunk_end = current_hunk.is_none() || (old_remaining == 0 && new_remaining == 0);
+        if !has_diff_git
+            && at_hunk_end
+            && let Some(raw_path) = line.strip_prefix("--- ")
+        {
+            flush_file(&mut files, &mut current, &mut current_hunk);
+            let old = parse_header_path(raw_path);
+            let status = if old.is_none() {
+                FileStatus::Added
+            } else {
+                FileStatus::Modified
+            };
+            current = Some(DiffFile::new(old.clone().unwrap_or_default(), old, status));
+            old_remaining = 0;
+            new_remaining = 0;
+            continue;
+        }
+
         if let Some(hunk) = current_hunk.as_mut()
             && let Some(file) = current.as_mut()
         {
-            if !has_diff_git && old_remaining == 0 && new_remaining == 0 && line.starts_with("--- ")
-            {
-                flush_file(&mut files, &mut current, &mut current_hunk);
-                let old = parse_header_path(&line[4..]);
-                let status = if old.is_none() {
-                    FileStatus::Added
-                } else {
-                    FileStatus::Modified
-                };
-                current = Some(DiffFile::new(old.clone().unwrap_or_default(), old, status));
-                continue;
-            }
             if let Some(text) = line.strip_prefix('+') {
                 file.additions += 1;
                 hunk.lines.push(DiffLine {
@@ -567,7 +583,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                     new_lineno: Some(new_line),
                     text: text.to_owned(),
                 });
-                new_line += 1;
+                new_line = new_line.saturating_add(1);
                 new_remaining = new_remaining.saturating_sub(1);
                 continue;
             }
@@ -579,7 +595,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                     new_lineno: None,
                     text: text.to_owned(),
                 });
-                old_line += 1;
+                old_line = old_line.saturating_add(1);
                 old_remaining = old_remaining.saturating_sub(1);
                 continue;
             }
@@ -590,8 +606,8 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                     new_lineno: Some(new_line),
                     text: text.to_owned(),
                 });
-                old_line += 1;
-                new_line += 1;
+                old_line = old_line.saturating_add(1);
+                new_line = new_line.saturating_add(1);
                 old_remaining = old_remaining.saturating_sub(1);
                 new_remaining = new_remaining.saturating_sub(1);
                 continue;
@@ -605,8 +621,7 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                 });
                 continue;
             }
-            if line.is_empty() {
-                // Skip trailing empty segment after final `\n`.
+            if line.is_empty() && old_remaining == 0 && new_remaining == 0 {
                 continue;
             }
             // Fallback for stripped blank context or unexpected line inside a hunk.
@@ -616,23 +631,10 @@ pub fn parse_patch(patch: &str) -> Vec<DiffFile> {
                 new_lineno: Some(new_line),
                 text: line.to_owned(),
             });
-            old_line += 1;
-            new_line += 1;
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
             old_remaining = old_remaining.saturating_sub(1);
             new_remaining = new_remaining.saturating_sub(1);
-            continue;
-        }
-
-        // File-level headers before any hunk.
-        if !has_diff_git && let Some(raw_path) = line.strip_prefix("--- ") {
-            flush_file(&mut files, &mut current, &mut current_hunk);
-            let old = parse_header_path(raw_path);
-            let status = if old.is_none() {
-                FileStatus::Added
-            } else {
-                FileStatus::Modified
-            };
-            current = Some(DiffFile::new(old.clone().unwrap_or_default(), old, status));
             continue;
         }
 
@@ -854,19 +856,57 @@ impl App {
     pub(super) fn open_diff_turn(&mut self, turn_id: Option<TurnId>) -> Option<Effect> {
         self.panel = true;
         self.set_focus(Focus::Panel);
-        if turn_id.is_some() {
-            self.diff_turn_id = turn_id;
-        }
+        self.diff_turn_id = turn_id;
         self.request_diff_tab(DiffTab::Turn)
     }
 
     /// Opens the diff panel from the header toggle on the latest Turn when one exists, otherwise
-    /// on uncommitted changes.
+    /// on uncommitted changes. When the Thread log has not loaded yet, waits for it before
+    /// selecting `Turn` vs `Uncommitted`.
     pub(super) fn open_diff_panel(&mut self) -> Option<Effect> {
         self.panel = true;
         self.set_focus(Focus::Panel);
+        if self.diff_turn_id.is_none() && self.thread.as_ref().is_some_and(|t| !t.loaded) {
+            self.wait_for_diff_thread_log(DiffTab::Turn);
+            return None;
+        }
         let tab = self.default_diff_tab();
         self.request_diff_tab(tab)
+    }
+
+    /// Called after switching to a Thread while the diff panel may be open, preserving the active
+    /// tab and deferring `DiffTab::Turn` until `ThreadLogSnapshot` arrives.
+    pub(super) fn diff_thread_switched(&mut self, active_tab: DiffTab) -> Option<Effect> {
+        self.diff = DiffView::thread_panel();
+        self.diff_turn_id = None;
+        self.diff_request = DiffRequestState::None;
+        self.diff_awaiting_log = false;
+        if !self.panel {
+            return None;
+        }
+        self.diff.active_tab = active_tab.index();
+        if active_tab == DiffTab::Turn {
+            self.wait_for_diff_thread_log(DiffTab::Turn);
+            return None;
+        }
+        self.request_diff_tab(active_tab)
+    }
+
+    /// Issues the deferred diff request once `ThreadLogSnapshot` has populated `thread.items`.
+    pub(super) fn diff_thread_loaded(&mut self) -> Option<Effect> {
+        if !std::mem::take(&mut self.diff_awaiting_log) || !self.panel || self.thread.is_none() {
+            return None;
+        }
+        let tab = self.default_diff_tab();
+        self.request_diff_tab(tab)
+    }
+
+    fn wait_for_diff_thread_log(&mut self, tab: DiffTab) {
+        self.diff.active_tab = tab.index();
+        self.diff_request = DiffRequestState::None;
+        self.diff_awaiting_log = true;
+        self.diff.set_loading();
+        self.changed = true;
     }
 
     pub(super) fn default_diff_tab(&self) -> DiffTab {
@@ -879,7 +919,8 @@ impl App {
 
     pub(super) fn close_diff_panel(&mut self) {
         self.panel = false;
-        self.diff_request = None;
+        self.diff_request = DiffRequestState::None;
+        self.diff_awaiting_log = false;
         self.diff_turn_id = None;
         self.set_focus(self.region_of_tab());
     }
@@ -890,9 +931,10 @@ impl App {
     }
 
     pub(super) fn request_diff_tab(&mut self, tab: DiffTab) -> Option<Effect> {
+        self.diff_awaiting_log = false;
         self.diff.active_tab = tab.index();
         let Some(thread_id) = self.thread.as_ref().map(|t| t.id.clone()) else {
-            self.diff_request = None;
+            self.diff_request = DiffRequestState::None;
             self.diff.set_empty("Open a Thread to view its diff.");
             return None;
         };
@@ -900,7 +942,7 @@ impl App {
             DiffTab::Turn => {
                 let Some(turn_id) = self.diff_turn_id.clone().or_else(|| self.latest_turn_id())
                 else {
-                    self.diff_request = None;
+                    self.diff_request = DiffRequestState::None;
                     self.diff.set_empty("No Turn yet in this Thread.");
                     return None;
                 };
@@ -916,17 +958,23 @@ impl App {
             range,
             ignore_whitespace: self.loaded.config.diff.ignore_whitespace,
         };
-        self.diff_request = Some(request.clone());
+        self.diff_request = DiffRequestState::Queued(request.clone());
         self.diff.set_loading();
         self.changed = true;
         Some(Effect::Request(request))
     }
 
-    pub(super) fn diff_answered(&mut self, request: RequestBody, outcome: Outcome) {
-        if self.diff_request.as_ref() != Some(&request) {
+    pub(super) fn diff_requested(&mut self, id: RequestId, body: &RequestBody) {
+        if matches!(&self.diff_request, DiffRequestState::Queued(queued) if queued == body) {
+            self.diff_request = DiffRequestState::InFlight(id);
+        }
+    }
+
+    pub(super) fn diff_answered(&mut self, request_id: RequestId, outcome: Outcome) {
+        if !matches!(self.diff_request, DiffRequestState::InFlight(id) if id == request_id) {
             return;
         }
-        self.diff_request = None;
+        self.diff_request = DiffRequestState::None;
         match outcome {
             Outcome::Result(ResponseBody::ThreadDiff {
                 patch,
@@ -959,7 +1007,7 @@ impl App {
         if collapse_changed || layout_changed {
             self.clamp_diff_scroll();
         }
-        if whitespace_changed && self.panel && self.thread.is_some() {
+        if whitespace_changed && self.panel && self.thread.is_some() && !self.diff_awaiting_log {
             let tab = DiffTab::from_index(self.diff.active_tab).unwrap_or(DiffTab::Uncommitted);
             return self.request_diff_tab(tab);
         }
@@ -967,15 +1015,28 @@ impl App {
     }
 
     pub(super) fn move_in_diff(&mut self, action: Action) {
-        let changed = match action {
-            Action::SelectNext => self.diff.select_next_file(),
-            Action::SelectPrevious => self.diff.select_prev_file(),
-            Action::SelectFirst => self.diff.select_first_file(),
-            Action::SelectLast => self.diff.select_last_file(),
-            _ => false,
-        };
-        if changed {
-            self.jump_diff_to_selected();
+        match action {
+            Action::SelectNext => {
+                if self.diff.select_next_file() {
+                    self.jump_diff_to_selected();
+                }
+            }
+            Action::SelectPrevious => {
+                if self.diff.select_prev_file() {
+                    self.jump_diff_to_selected();
+                }
+            }
+            Action::SelectFirst => {
+                self.diff.select_first_file();
+                self.diff.scroll = 0;
+                self.changed = true;
+            }
+            Action::SelectLast => {
+                self.diff.select_last_file();
+                self.diff.scroll = self.diff_max_scroll();
+                self.changed = true;
+            }
+            _ => {}
         }
     }
 
@@ -993,8 +1054,9 @@ impl App {
     }
 
     pub(super) fn scroll_diff_page(&mut self, up: bool) {
-        let step = if up { -DIFF_PAGE } else { DIFF_PAGE };
-        self.scroll_diff(step);
+        let height = render::diff_hunks_height(&self.view(), self.size);
+        let step = isize::try_from(height.saturating_sub(1).max(1)).unwrap_or(isize::MAX);
+        self.scroll_diff(if up { -step } else { step });
     }
 
     pub(super) fn click_diff(&mut self, hit: DiffHit) -> Option<Effect> {
@@ -1021,36 +1083,42 @@ impl App {
         None
     }
 
-    /// Opens `patch` in `$PAGER` as a one-shot Tab of the open Thread that closes on exit.
-    ///
-    /// Callable by both the conversation's diff panel and #132's Pull requests Code tab.
+    /// Opens `patch` in `$PAGER`. Inside a Thread it launches a one-shot Tab that closes on exit;
+    /// outside a Thread (such as #132's Pull requests Code tab) it opens an ephemeral popup
+    /// Terminal that closes on exit.
     pub fn open_diff_in_pager(&mut self, patch: &str) -> Vec<Effect> {
-        let effect = self.launch_patch_in_pager(patch);
-        self.after_call(effect.into_iter().collect())
-    }
-
-    pub(super) fn open_current_diff_in_pager(&mut self) -> Option<Effect> {
-        if !self.panel {
-            return None;
-        }
-        let Some(patch) = self.diff.patch().map(str::to_owned) else {
-            self.inform("There is no patch to open".to_owned());
-            return None;
-        };
-        self.launch_patch_in_pager(&patch)
-    }
-
-    fn launch_patch_in_pager(&mut self, patch: &str) -> Option<Effect> {
         if patch.is_empty() {
             self.inform("There is no patch to open".to_owned());
-            return None;
+            return Vec::new();
         }
         if patch.len() > MAX_INPUT_FILE_LEN {
             self.fail("The patch is too large for $PAGER".to_owned());
-            return None;
+            return Vec::new();
+        }
+        if self.full_screen.is_some() {
+            return Vec::new();
+        }
+        if self.terminal_popup.is_some() {
+            self.say_a_popup_is_open();
+            return Vec::new();
         }
         let launch = Launch::pager([]).with_input_file(PAGER_FILE, patch.as_bytes().to_vec());
-        self.one_shot_tab(launch)
+        if self.thread.is_some() {
+            self.open_one_shot_tab(launch)
+        } else {
+            self.open_terminal_popup(launch, PopupPlace::Here)
+        }
+    }
+
+    pub(super) fn open_current_diff_in_pager(&mut self) -> Vec<Effect> {
+        if !self.panel {
+            return Vec::new();
+        }
+        let Some(patch) = self.diff.patch().map(str::to_owned) else {
+            self.inform("There is no patch to open".to_owned());
+            return Vec::new();
+        };
+        self.open_diff_in_pager(&patch)
     }
 
     fn jump_diff_to_selected(&mut self) {
@@ -1230,6 +1298,33 @@ diff --git a/foo b/bar.rs b/foo b/bar.rs
         assert_eq!(files[0].path, "doc.md");
         assert_eq!(files[0].hunks[0].lines[0].kind, DiffLineKind::Removed);
         assert_eq!(files[0].hunks[0].lines[0].text, "-- old rule");
+
+        let blank_context_and_overflow = "\
+--- a/f.txt
++++ b/f.txt
+@@ -1,3 +1,3 @@
+ a
+
+-b
++c
+--- a/g.txt
++++ b/g.txt
+@@ -18446744073709551615,2 +18446744073709551615,2 @@
+ x
+-y
++z
+";
+        let files = parse_patch(blank_context_and_overflow);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "f.txt");
+        assert_eq!(files[0].hunks[0].lines.len(), 4);
+        assert_eq!(files[0].hunks[0].lines[1].kind, DiffLineKind::Context);
+        assert_eq!(files[0].hunks[0].lines[1].text, "");
+        assert_eq!(files[0].hunks[0].lines[2].old_lineno, Some(3));
+        assert_eq!(files[0].hunks[0].lines[3].new_lineno, Some(3));
+        assert_eq!(files[1].path, "g.txt");
+        assert_eq!(files[1].hunks[0].lines[1].old_lineno, Some(usize::MAX));
+        assert_eq!(files[1].hunks[0].lines[2].new_lineno, Some(usize::MAX));
     }
 
     #[test]
@@ -1298,5 +1393,245 @@ diff --git a/src/bundle.js b/src/bundle.js
         assert_eq!(DiffTab::Turn.step(1), DiffTab::Thread);
         assert_eq!(DiffTab::Branch.step(1), DiffTab::Turn);
         assert_eq!(DiffTab::Turn.step(-1), DiffTab::Branch);
+    }
+
+    #[test]
+    fn open_diff_in_pager_uses_popup_outside_a_thread() {
+        use ratatui::layout::Size;
+        use stead_protocol::request::RequestBody;
+        use stead_protocol::terminal::TerminalOnExit;
+
+        use super::{App, Effect};
+        use crate::config::{ClientState, View};
+
+        let mut app = App::new("/work/stead".to_owned(), ClientState::default());
+        app.size = Size::new(120, 40);
+        app.view = Some(View::NeedsYou);
+        assert!(app.thread.is_none());
+
+        let effects = app.open_diff_in_pager("diff --git a/a b/a\n-old\n+new\n");
+        let open = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Request(RequestBody::TerminalOpen(open)) => Some(open),
+                _ => None,
+            })
+            .expect("should open an ephemeral popup terminal");
+        assert!(open.ephemeral);
+        assert!(open.thread_id.is_none());
+        assert_eq!(open.on_exit, TerminalOnExit::Close);
+        let cmd = open.command.as_deref().unwrap();
+        assert!(
+            cmd.contains("${PAGER:-less -R}") && cmd.contains("{file}"),
+            "{cmd}"
+        );
+        assert_eq!(
+            open.input_file.as_ref().unwrap().bytes,
+            b"diff --git a/a b/a\n-old\n+new\n"
+        );
+
+        // Second call while a popup is already open does not spawn a second terminal.
+        let second = app.open_diff_in_pager("diff --git a/b b/b\n-x\n+y\n");
+        assert!(
+            !second
+                .iter()
+                .any(|e| matches!(e, Effect::Request(RequestBody::TerminalOpen(_))))
+        );
+
+        // Guard also holds inside an open Thread when covered by a popup or full-screen Terminal.
+        app.thread = Some(crate::app::open_thread::OpenThread::new(
+            stead_protocol::thread_log::ThreadId::new("t1"),
+        ));
+        let in_thread_popup = app.open_diff_in_pager("diff --git a/c b/c\n-1\n+2\n");
+        assert!(
+            !in_thread_popup
+                .iter()
+                .any(|e| matches!(e, Effect::Request(RequestBody::TerminalOpen(_))))
+        );
+        app.terminal_popup = None;
+        let _ = app.open_full_screen_terminal(
+            stead_protocol::terminal::TerminalId::new("fs"),
+            "Sign in".to_owned(),
+        );
+        let in_thread_fs = app.open_diff_in_pager("diff --git a/d b/d\n-3\n+4\n");
+        assert!(
+            !in_thread_fs
+                .iter()
+                .any(|e| matches!(e, Effect::Request(RequestBody::TerminalOpen(_))))
+        );
+    }
+
+    #[test]
+    fn stale_response_with_identical_request_body_is_ignored_by_request_id() {
+        use stead_client::RequestId;
+        use stead_protocol::request::{Outcome, ResponseBody};
+        use stead_protocol::thread_log::ThreadId;
+
+        use super::{App, Effect};
+        use crate::app::open_thread::OpenThread;
+        use crate::config::ClientState;
+
+        let mut app = App::new("/work/stead".to_owned(), ClientState::default());
+        app.thread = Some(OpenThread::new(ThreadId::new("t1")));
+        app.panel = true;
+
+        let send = |app: &mut App, tab: DiffTab, raw_id: u64| -> RequestId {
+            let Some(Effect::Request(body)) = app.request_diff_tab(tab) else {
+                panic!("expected ThreadDiff request");
+            };
+            let id = RequestId(raw_id);
+            app.requested(id, body);
+            id
+        };
+
+        let id1 = send(&mut app, DiffTab::Uncommitted, 1);
+        let _id2 = send(&mut app, DiffTab::Branch, 2);
+        let id3 = send(&mut app, DiffTab::Uncommitted, 3);
+
+        // Response for #1 has the same RequestBody as #3, but must be dropped.
+        app.diff_answered(
+            id1,
+            Outcome::Result(ResponseBody::ThreadDiff {
+                patch: "diff --git a/stale.rs b/stale.rs\n--- a/stale.rs\n+++ b/stale.rs\n@@ -1 +1 @@\n-old\n+stale\n".to_owned(),
+                truncated: false,
+                base_ref: None,
+                labeled_turns: Vec::new(),
+            }),
+        );
+        assert_eq!(app.diff.body, DiffBody::Loading);
+
+        app.diff_answered(
+            id3,
+            Outcome::Result(ResponseBody::ThreadDiff {
+                patch: "diff --git a/fresh.rs b/fresh.rs\n--- a/fresh.rs\n+++ b/fresh.rs\n@@ -1 +1 @@\n-old\n+fresh\n".to_owned(),
+                truncated: false,
+                base_ref: None,
+                labeled_turns: Vec::new(),
+            }),
+        );
+        assert_eq!(app.diff.body, DiffBody::Loaded);
+        assert_eq!(app.diff.files[0].path, "fresh.rs");
+    }
+
+    #[test]
+    fn page_scroll_uses_viewport_height_line_scroll_and_gg_g_work_on_single_file() {
+        use ratatui::layout::Size;
+        use stead_protocol::request::{DiffTurnLabel, DiffTurnLabelKind};
+        use stead_protocol::thread_log::TurnId;
+
+        use super::App;
+        use crate::app::Focus;
+        use crate::config::ClientState;
+        use crate::keymap::Action;
+
+        let mut patch = String::new();
+        for f in 1..=3 {
+            patch.push_str(&format!(
+                "diff --git a/f{f}.rs b/f{f}.rs\n--- a/f{f}.rs\n+++ b/f{f}.rs\n@@ -1,6 +1,6 @@\n"
+            ));
+            for i in 1..=6 {
+                patch.push_str(&format!(" line_{f}_{i}\n"));
+            }
+        }
+        let mut app = App::new("/work/stead".to_owned(), ClientState::default());
+        app.size = Size::new(60, 20);
+        app.panel = true;
+        app.focus = Focus::Panel;
+        app.diff.set_patch(
+            patch,
+            false,
+            Some("origin/main".to_owned()),
+            vec![DiffTurnLabel {
+                turn_id: TurnId::new("t1"),
+                kind: DiffTurnLabelKind::Pulled,
+            }],
+            &[],
+        );
+        app.diff.truncated = true;
+
+        let view = app.view();
+        let hunks_h = crate::render::diff_hunks_height(&view, app.size);
+        assert!(hunks_h < 10, "expected short viewport, got {hunks_h}");
+
+        // PageDown steps by viewport height - 1 so no row is skipped.
+        app.scroll_diff_page(false);
+        assert_eq!(app.diff.scroll, hunks_h.saturating_sub(1).max(1));
+
+        // J/K keys route through plain_key to single-line hunk scrolling.
+        let before = app.diff.scroll;
+        let press = |c: char| {
+            crate::app::AppInput::Tty(ratatui::crossterm::event::Event::Key(
+                ratatui::crossterm::event::KeyEvent::new(
+                    ratatui::crossterm::event::KeyCode::Char(c),
+                    ratatui::crossterm::event::KeyModifiers::SHIFT,
+                ),
+            ))
+        };
+        let _ = app.handle(press('J'));
+        assert_eq!(app.diff.scroll, before + 1);
+        let _ = app.handle(press('K'));
+        assert_eq!(app.diff.scroll, before);
+
+        // Single-file diff: g g scrolls to 0 and G scrolls to max_scroll.
+        let mut single = String::from(
+            "diff --git a/one.rs b/one.rs\n--- a/one.rs\n+++ b/one.rs\n@@ -1,30 +1,30 @@\n",
+        );
+        for i in 1..=30 {
+            single.push_str(&format!(" line_{i}\n"));
+        }
+        app.diff.set_patch(single, false, None, Vec::new(), &[]);
+        let max = app.diff_max_scroll();
+        assert!(max > 0);
+        app.move_in_diff(Action::SelectLast);
+        assert_eq!(app.diff.scroll, max);
+        app.move_in_diff(Action::SelectFirst);
+        assert_eq!(app.diff.scroll, 0);
+    }
+
+    #[test]
+    fn open_diff_turn_none_clears_previous_turn_id() {
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread_log::{
+            CheckpointRef, Entry, EntryBody, Item, ItemId, ItemKind, Origin, ThreadId, TurnId,
+        };
+
+        use super::App;
+        use crate::app::open_thread::OpenThread;
+        use crate::config::ClientState;
+
+        let mut app = App::new("/work/stead".to_owned(), ClientState::default());
+        let mut thread = OpenThread::new(ThreadId::new("t1"));
+        let ts: Timestamp = "2026-12-24T12:00:00.000Z".parse().unwrap();
+        let make = |seq: u64, turn: &str, id: &str| Entry {
+            seq,
+            timestamp: ts,
+            turn_id: Some(TurnId::new(turn)),
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new(id),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::TurnDiff {
+                        start_ref: CheckpointRef::new("s"),
+                        end_ref: CheckpointRef::new("e"),
+                    },
+                },
+            },
+        };
+        thread.fold(&make(1, "turn_1", "i1"), None, false);
+        thread.fold(&make(2, "turn_2", "i2"), None, false);
+        thread.loaded = true;
+        app.thread = Some(thread);
+
+        let _ = app.open_diff_turn(Some(TurnId::new("turn_1")));
+        assert_eq!(app.diff_turn_id, Some(TurnId::new("turn_1")));
+
+        let _ = app.open_diff_turn(None);
+        assert_eq!(app.diff_turn_id, Some(TurnId::new("turn_2")));
     }
 }

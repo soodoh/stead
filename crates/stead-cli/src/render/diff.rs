@@ -184,6 +184,13 @@ pub fn file_start_line(
     rendered.file_starts.get(file_index).copied().unwrap_or(0)
 }
 
+/// Visible row count of the hunks viewport when drawn in `area`.
+pub fn hunks_height(props: &DiffDraw<'_>, area: Rect) -> usize {
+    Sections::new(props, area)
+        .hunks
+        .map_or(0, |hunks| usize::from(hunks.height))
+}
+
 /// Maximum valid vertical scroll offset for the hunks viewport when drawn in `area`.
 pub fn max_scroll(props: &DiffDraw<'_>, area: Rect) -> usize {
     if props.view.body != DiffBody::Loaded {

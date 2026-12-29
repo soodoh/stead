@@ -439,6 +439,14 @@ pub(crate) fn diff_panel_area(view: &ViewState<'_>, size: Size) -> Option<Rect> 
     Shell::new(view, whole(size)).panel.map(panel_inner)
 }
 
+/// Visible row count of the right diff panel's hunks viewport on a screen of this size.
+pub(crate) fn diff_hunks_height(view: &ViewState<'_>, size: Size) -> usize {
+    let Some(area) = diff_panel_area(view, size) else {
+        return 0;
+    };
+    with_panel_diff(view, |props| diff::hunks_height(props, area))
+}
+
 /// Maximum vertical scroll offset for the right diff panel on a screen of this size.
 pub(crate) fn diff_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
     let Some(area) = diff_panel_area(view, size) else {

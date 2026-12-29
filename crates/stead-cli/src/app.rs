@@ -72,6 +72,7 @@ use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use diff::DiffView;
+use diff::{DiffRequestState, DiffTab};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 pub use launch::Launch;
@@ -665,7 +666,8 @@ pub struct App {
     panel: bool,
     diff: DiffView,
     diff_turn_id: Option<TurnId>,
-    diff_request: Option<RequestBody>,
+    diff_request: DiffRequestState,
+    diff_awaiting_log: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
     composer: Composer,
     /// The composers of the Subagent Views, by their Thread and the item that started the
@@ -748,7 +750,8 @@ impl App {
             panel: false,
             diff: DiffView::thread_panel(),
             diff_turn_id: None,
-            diff_request: None,
+            diff_request: DiffRequestState::None,
+            diff_awaiting_log: false,
             composer: Composer::default(),
             subagent_composers: BTreeMap::new(),
             no_composer: Composer::default(),
@@ -1030,6 +1033,7 @@ impl App {
         if matches!(body, RequestBody::ThreadCreate { .. }) {
             self.awaited = Some(id);
         }
+        self.diff_requested(id, &body);
         self.unanswered.insert(id, body);
     }
 
@@ -1255,6 +1259,7 @@ impl App {
                     }
                     let mut effects: Vec<_> = self.load_missing_starts().into_iter().collect();
                     effects.extend(self.go_to_request());
+                    effects.extend(self.diff_thread_loaded());
                     return effects;
                 }
             }
@@ -1451,8 +1456,8 @@ impl App {
             (RequestBody::OpenItemsLayoutEdit { thread_id, .. }, outcome) => {
                 self.layout_answered(&thread_id, outcome)
             }
-            (request @ RequestBody::ThreadDiff { .. }, outcome) => {
-                self.diff_answered(request, outcome);
+            (RequestBody::ThreadDiff { .. }, outcome) => {
+                self.diff_answered(request_id, outcome);
                 Vec::new()
             }
             (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
@@ -1658,9 +1663,8 @@ impl App {
                 }
             }
             self.page_state = PageState::default();
-            self.diff_turn_id = None;
-            self.diff_request = None;
-            self.diff = DiffView::thread_panel();
+            let active_diff_tab =
+                DiffTab::from_index(self.diff.active_tab).unwrap_or(DiffTab::Turn);
             if let View::Thread { thread_id, .. } = &view {
                 if self.recent[0].as_ref() != Some(thread_id) {
                     self.recent = [Some(thread_id.clone()), self.recent[0].take()];
@@ -1670,8 +1674,14 @@ impl App {
                 }
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
+                effects.extend(self.diff_thread_switched(active_diff_tab));
+            } else {
+                self.diff_turn_id = None;
+                self.diff_request = DiffRequestState::None;
+                self.diff_awaiting_log = false;
+                self.diff = DiffView::thread_panel();
                 if self.panel {
-                    effects.extend(self.request_diff_tab(self.default_diff_tab()));
+                    self.diff.active_tab = active_diff_tab.index();
                 }
             }
             self.view = Some(view);
@@ -2081,7 +2091,7 @@ impl App {
             Action::NextPageTab => return self.turn_page(1),
             Action::PreviousPageTab => return self.turn_page(-1),
             Action::OpenDiffInPager => {
-                return self.open_current_diff_in_pager().into_iter().collect();
+                return self.open_current_diff_in_pager();
             }
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
@@ -2180,6 +2190,18 @@ impl App {
             KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
             KeyCode::PageUp if self.focus == Focus::Panel => return self.scroll_diff_page(true),
             KeyCode::PageDown if self.focus == Focus::Panel => return self.scroll_diff_page(false),
+            KeyCode::Char('J')
+                if self.focus == Focus::Panel
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                return self.scroll_diff(1);
+            }
+            KeyCode::Char('K')
+                if self.focus == Focus::Panel
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                return self.scroll_diff(-1);
+            }
             // In another Tab, the conversation doesn't show.
             KeyCode::PageUp | KeyCode::PageDown if self.tab_id().is_some() => return,
             KeyCode::PageUp => return self.scroll_up(page),

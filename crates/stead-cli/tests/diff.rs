@@ -599,6 +599,124 @@ fn f1_help_shows_diff_context_and_esc_closes_panel() {
 }
 
 #[test]
+fn switching_threads_preserves_diff_tab_and_waits_for_log_on_turn() {
+    let steady = a_steady_with_diff();
+    steady.upsert_index_record(
+        "thread",
+        "t2",
+        json!({
+            "cwd": STEAD,
+            "title": "Second thread",
+            "profile": "claude",
+            "harness": "claude",
+            "state": "idle",
+            "project_id": "stead",
+            "updated_at": "2026-12-24T11:50:00.000Z",
+        }),
+    );
+    steady.append_thread_log(
+        &ThreadId::new("t2"),
+        [entry(
+            1,
+            "t2_turn",
+            "j1",
+            ItemKind::TurnDiff {
+                start_ref: CheckpointRef::new("refs/stead/cp/t2/start"),
+                end_ref: CheckpointRef::new("refs/stead/cp/t2/end"),
+            },
+        )],
+    );
+    steady.upsert_index_record(
+        "thread",
+        "t3",
+        json!({
+            "cwd": STEAD,
+            "title": "Empty thread",
+            "profile": "claude",
+            "harness": "claude",
+            "state": "idle",
+            "project_id": "stead",
+            "updated_at": "2026-12-24T11:40:00.000Z",
+        }),
+    );
+    steady.append_thread_log(&ThreadId::new("t3"), []);
+
+    let mut driver = open(&steady);
+    click_text(&mut driver, " diff ");
+    driver.wait_for(is_diff_response);
+
+    // Switch to Branch, then switch to t2: Branch stays active.
+    driver.key(KeyCode::Char('H'));
+    driver.wait_for(is_diff_response);
+    click_text(&mut driver, "Second thread");
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadDiff {
+                    base_ref: Some(_),
+                    ..
+                }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "vs origin/main");
+
+    // Switch to Turn on t2 (clicking the panel focuses it), then switch back to t1: waits for log
+    // and requests t1's latest Turn.
+    click_text(&mut driver, " Turn ");
+    driver.wait_for(is_diff_response);
+    click_text(&mut driver, "Polish greeting");
+    driver.wait_for(|e| matches!(e, ClientEvent::ThreadLogSnapshot { .. }));
+    driver.wait_for(is_diff_response);
+    assert_shows(&driver, "Turn turn_2: pulled");
+
+    // Switch to empty thread t3 while on Turn: falls back to Uncommitted after its log loads.
+    click_text(&mut driver, "Empty thread");
+    driver.wait_for(|e| matches!(e, ClientEvent::ThreadLogSnapshot { .. }));
+    driver.wait_for(is_diff_response);
+    assert_shows(&driver, "README.md");
+
+    let by_thread: Vec<(String, DiffRange)> = steady
+        .requests()
+        .into_iter()
+        .filter_map(|req| match req.body {
+            RequestBody::ThreadDiff {
+                thread_id, range, ..
+            } => Some((thread_id.as_str().to_owned(), range)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        by_thread,
+        vec![
+            (
+                THREAD_ID.to_owned(),
+                DiffRange::Turn {
+                    turn_id: TurnId::new(TURN_2),
+                },
+            ),
+            (THREAD_ID.to_owned(), DiffRange::Branch { base: None }),
+            ("t2".to_owned(), DiffRange::Branch { base: None }),
+            (
+                "t2".to_owned(),
+                DiffRange::Turn {
+                    turn_id: TurnId::new("t2_turn"),
+                },
+            ),
+            (
+                THREAD_ID.to_owned(),
+                DiffRange::Turn {
+                    turn_id: TurnId::new(TURN_2),
+                },
+            ),
+            ("t3".to_owned(), DiffRange::Uncommitted),
+        ]
+    );
+}
+
+#[test]
 fn diff_panel_ignores_stale_responses() {
     let steady = a_steady_with_diff();
     let mut driver = open(&steady);
