@@ -488,10 +488,17 @@ fn is_first_after_stop(later: &[Record]) -> bool {
         .any(|(sender, text)| stops_everything(sender, text))
 }
 
+/// Whether a `system` message's text is agy's notice that it was started again, or that the user
+/// stopped everything (excluding Subagent idle reports whose response happens to mention that
+/// phrase).
+pub(super) fn is_stop_notice_text(text: &str) -> bool {
+    idle_report("system", text).is_none() && text.contains("All your subagents")
+}
+
 /// Whether a message is agy's notice that it was started again, or that the user stopped
 /// everything.
 fn stops_everything(sender: &str, text: &str) -> bool {
-    sender == "system" && idle_report(sender, text).is_none() && text.contains("All your subagents")
+    sender == "system" && is_stop_notice_text(text)
 }
 
 /// Whether a message's sender is a conversation rather than agy or a background task.

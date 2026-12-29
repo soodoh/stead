@@ -444,19 +444,10 @@ impl World {
             let is_running = stop.was_running[who as usize];
             if is_running
                 && let Some(wake) = self.last_run(who, stop)
-                && let Answer(sub) = wake.action
-                && let Some(prev_answer) = before[..wake.index]
-                    .iter()
-                    .rfind(|act| act.action == Answer(who))
-                && self.one_read(prev_answer, wake)
+                && wake.end <= read
+                && self.is_untellable_wake(who, wake)
             {
-                let ordered_by_parent_message = who == Child
-                    && before[prev_answer.index + 1..wake.index].iter().any(|act| {
-                        act.action == Message(Parent, sub) && !act.was_running[sub as usize]
-                    });
-                if !ordered_by_parent_message {
-                    defects.insert(Defect::UntellableOrder);
-                }
+                defects.insert(Defect::UntellableOrder);
             }
             // This transcript also has the starts, messages and answers of `who`, in order,
             // though `Message(Parent, who)` is still in the parent's transcript.
@@ -555,11 +546,50 @@ impl World {
         !reads.any(|read| (first.end..second.end).contains(read))
     }
 
+    /// Whether `wake` (`Answer(sub)`) woke `who` in the same poll that read `who`'s preceding
+    /// `Answer(who)`, without a root `Message(Parent, sub)` in `parent`'s transcript proving `sub`
+    /// answered after `who`. Must only be called once `self.reads` has reached `wake.end`.
+    fn is_untellable_wake(&self, who: Actor, wake: &Act) -> bool {
+        let Answer(sub) = wake.action else {
+            return false;
+        };
+        let Some(prev_answer) = self.acts[..wake.index]
+            .iter()
+            .rfind(|act| act.action == Answer(who))
+        else {
+            return false;
+        };
+        if !self.one_read(prev_answer, wake) {
+            return false;
+        }
+        let ordered_by_parent_message = who == Child
+            && self.acts[prev_answer.index + 1..wake.index]
+                .iter()
+                .any(|act| act.action == Message(Parent, sub) && !act.was_running[sub as usize]);
+        !ordered_by_parent_message
+    }
+
     /// Collects the defects that a poll runs into that read on from line `before`.
     fn defects_of_poll(&self, before: usize, defects: &mut BTreeSet<Defect>) {
         let read = self.read();
         let is_new = |act: &Act| act.end > before && act.end <= read;
         for act in &self.acts {
+            if let Answer(sub) = act.action
+                && is_new(act)
+                && sub.starter() != Parent
+            {
+                let who = sub.starter();
+                if self.acts[act.index + 1..].iter().any(|stop| {
+                    stop.action.stops(who)
+                        && stop.was_running[who as usize]
+                        && self
+                            .last_run(who, stop)
+                            .is_some_and(|wake| wake.index == act.index)
+                }) && self.is_untellable_wake(who, act)
+                {
+                    defects.insert(Defect::UntellableOrder);
+                }
+            }
             match (act.action, act.live) {
                 (_, LiveReport::Reported) if act.start >= read => {
                     self.defects_of_overtaking(act, defects);

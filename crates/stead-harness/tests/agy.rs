@@ -13562,6 +13562,22 @@ fn post_clear_live_stop_does_not_block_pre_clear_settling_or_leak_balance() {
     );
 }
 
+fn report_step(idle_report: bool, subagent: &str, text: &str) -> Value {
+    if idle_report {
+        idle_report_step(subagent, text)
+    } else {
+        message_step(subagent, text)
+    }
+}
+
+fn child_lifecycle_events(events: &[String]) -> Vec<&str> {
+    events
+        .iter()
+        .map(String::as_str)
+        .filter(|event| event.starts_with("child "))
+        .collect()
+}
+
 #[test]
 fn a_subagent_woken_by_its_own_subagents_report_is_shown_as_stopped() {
     for idle_report in [false, true] {
@@ -13573,12 +13589,7 @@ fn a_subagent_woken_by_its_own_subagents_report_is_shown_as_stopped() {
             } else {
                 session_with_nested(&temp, false)
             };
-            let child_done = if idle_report {
-                idle_report_step("child", "Bye")
-            } else {
-                message_step("child", "Bye")
-            };
-            append_steps(&temp, "parent", &[child_done]);
+            append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["child completed: Bye"],
@@ -13586,12 +13597,7 @@ fn a_subagent_woken_by_its_own_subagents_report_is_shown_as_stopped() {
             );
 
             message_from_parent(&mut adapter, &temp, "nested");
-            let nested_answer = if idle_report {
-                idle_report_step("nested", "New")
-            } else {
-                message_step("nested", "New")
-            };
-            append_steps(&temp, "child", &[nested_answer]);
+            append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: New"],
@@ -13600,12 +13606,11 @@ fn a_subagent_woken_by_its_own_subagents_report_is_shown_as_stopped() {
 
             // Live stop must report `child stopped` (ignore `nested stopped` from open #813).
             let stopped = stop.feed(&mut adapter, "stop");
-            let child_events: Vec<&str> = stopped
-                .iter()
-                .map(String::as_str)
-                .filter(|event| event.starts_with("child "))
-                .collect();
-            assert_eq!(child_events, ["child stopped"], "{case}");
+            assert_eq!(
+                child_lifecycle_events(&stopped),
+                ["child stopped"],
+                "{case}"
+            );
 
             append_steps(&temp, "parent", &stop.steps());
             assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
@@ -13616,28 +13621,20 @@ fn a_subagent_woken_by_its_own_subagents_report_is_shown_as_stopped() {
 
 #[test]
 fn direct_subagent_woken_by_running_child_stops_or_completes_for_both_report_forms() {
-    let report = |idle_report: bool, who: &str, text: &str| {
-        if idle_report {
-            idle_report_step(who, text)
-        } else {
-            message_step(who, text)
-        }
-    };
-
     for idle_report in [false, true] {
         // Case 1: Live stops (`Kill`, `KillAll`, `Interrupt`) emit exact `["child stopped"]`.
         for stop in LiveStop::ALL {
             let case = format!("live stop, idle_report={idle_report}, stop={stop:?}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, true);
-            append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+            append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["child completed: Bye"],
                 "{case}"
             );
 
-            append_steps(&temp, "child", &[report(idle_report, "nested", "New")]);
+            append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: New"],
@@ -13656,13 +13653,13 @@ fn direct_subagent_woken_by_running_child_stops_or_completes_for_both_report_for
             let case = format!("transcript stop, idle_report={idle_report}, stop={stop:?}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, true);
-            append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+            append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["child completed: Bye"],
                 "{case}"
             );
-            append_steps(&temp, "child", &[report(idle_report, "nested", "New")]);
+            append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: New"],
@@ -13684,19 +13681,23 @@ fn direct_subagent_woken_by_running_child_stops_or_completes_for_both_report_for
         let case = format!("woken completes, idle_report={idle_report}");
         let temp = home::Home::empty();
         let (mut adapter, reader) = session_with_nested(&temp, true);
-        append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+        append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["child completed: Bye"],
             "{case}"
         );
-        append_steps(&temp, "child", &[report(idle_report, "nested", "New")]);
+        append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: New"],
             "{case}"
         );
-        append_steps(&temp, "parent", &[report(idle_report, "child", "After")]);
+        append_steps(
+            &temp,
+            "parent",
+            &[report_step(idle_report, "child", "After")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["child completed: After"],
@@ -13708,13 +13709,6 @@ fn direct_subagent_woken_by_running_child_stops_or_completes_for_both_report_for
 
 #[test]
 fn nested_subagent_woken_by_deep_report_stops_and_wakes_chain_for_both_report_forms() {
-    let report = |idle_report: bool, who: &str, text: &str| {
-        if idle_report {
-            idle_report_step(who, text)
-        } else {
-            message_step(who, text)
-        }
-    };
     let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
     let kill_all = json!({ "Action": "kill_all" });
 
@@ -13725,19 +13719,31 @@ fn nested_subagent_woken_by_deep_report_stops_and_wakes_chain_for_both_report_fo
             let case = format!("nested live stop, idle_report={idle_report}, stop={stop:?}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_deep(&temp, true);
-            append_steps(&temp, "child", &[report(idle_report, "nested", "Nested 1")]);
+            append_steps(
+                &temp,
+                "child",
+                &[report_step(idle_report, "nested", "Nested 1")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: Nested 1"],
                 "{case}"
             );
-            append_steps(&temp, "parent", &[report(idle_report, "child", "Child 1")]);
+            append_steps(
+                &temp,
+                "parent",
+                &[report_step(idle_report, "child", "Child 1")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["child completed: Child 1"],
                 "{case}"
             );
-            append_steps(&temp, "nested", &[report(idle_report, "deep", "Deep 1")]);
+            append_steps(
+                &temp,
+                "nested",
+                &[report_step(idle_report, "deep", "Deep 1")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["deep completed: Deep 1"],
@@ -13760,13 +13766,21 @@ fn nested_subagent_woken_by_deep_report_stops_and_wakes_chain_for_both_report_fo
             let case = format!("child {name}, idle_report={idle_report}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_deep(&temp, true);
-            append_steps(&temp, "child", &[report(idle_report, "nested", "Nested 1")]);
+            append_steps(
+                &temp,
+                "child",
+                &[report_step(idle_report, "nested", "Nested 1")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: Nested 1"],
                 "{case}"
             );
-            append_steps(&temp, "nested", &[report(idle_report, "deep", "Deep 1")]);
+            append_steps(
+                &temp,
+                "nested",
+                &[report_step(idle_report, "deep", "Deep 1")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["deep completed: Deep 1"],
@@ -13797,25 +13811,41 @@ fn nested_subagent_woken_by_deep_report_stops_and_wakes_chain_for_both_report_fo
         let case = format!("chain wake, idle_report={idle_report}");
         let temp = home::Home::empty();
         let (mut adapter, reader) = session_with_deep(&temp, true);
-        append_steps(&temp, "child", &[report(idle_report, "nested", "Nested 1")]);
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Nested 1")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: Nested 1"],
             "{case}"
         );
-        append_steps(&temp, "parent", &[report(idle_report, "child", "Child 1")]);
+        append_steps(
+            &temp,
+            "parent",
+            &[report_step(idle_report, "child", "Child 1")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["child completed: Child 1"],
             "{case}"
         );
-        append_steps(&temp, "nested", &[report(idle_report, "deep", "Deep 1")]);
+        append_steps(
+            &temp,
+            "nested",
+            &[report_step(idle_report, "deep", "Deep 1")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["deep completed: Deep 1"],
             "{case}"
         );
-        append_steps(&temp, "child", &[report(idle_report, "nested", "Nested 2")]);
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Nested 2")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: Nested 2"],
@@ -13829,19 +13859,63 @@ fn nested_subagent_woken_by_deep_report_stops_and_wakes_chain_for_both_report_fo
         append_steps(&temp, "parent", &LiveStop::KillAll.steps());
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // Case 4: Chained wake BEFORE stop is polled in one poll (`deep` -> `nested` -> `child`
+        // all before `KillAll`): `child` is stopped, `nested` finished `Nested 2`, `deep` finished
+        // `Deep 1`.
+        let case = format!("chained wake before stop, idle_report={idle_report}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_deep(&temp, true);
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Nested 1")],
+        );
+        append_steps(
+            &temp,
+            "parent",
+            &[report_step(idle_report, "child", "Child 1")],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Nested 1", "child completed: Child 1"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "nested",
+            &[report_step(idle_report, "deep", "Deep 1")],
+        );
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Nested 2")],
+        );
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "stop"),
+            ["deep stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "deep completed: Deep 1",
+                "nested completed: Nested 2",
+                "child stopped",
+            ],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
     }
 }
 
 #[test]
 fn stop_before_unread_waking_report_and_stale_report_guards() {
-    let report = |idle_report: bool, who: &str, text: &str| {
-        if idle_report {
-            idle_report_step(who, text)
-        } else {
-            message_step(who, text)
-        }
-    };
     let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let more_child = json!({ "Recipient": "child", "Message": "Resume" });
+    let more_nested = json!({ "Recipient": "nested", "Message": "More" });
+    let send_nested = tool_steps("send_message", &more_nested, "Sent.");
 
     for idle_report in [false, true] {
         // Case 1: Stop arrives while `child` is idle and `nested`'s pre-stop answer is still
@@ -13850,7 +13924,7 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
             let case = format!("split stop before wake, idle_report={idle_report}, stop={stop:?}");
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, true);
-            append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+            append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["child completed: Bye"],
@@ -13865,7 +13939,11 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
             append_steps(&temp, "parent", &stop.steps());
             assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
 
-            append_steps(&temp, "child", &[report(idle_report, "nested", "Done")]);
+            append_steps(
+                &temp,
+                "child",
+                &[report_step(idle_report, "nested", "Done")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: Done", "child stopped"],
@@ -13883,7 +13961,7 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
             );
             let temp = home::Home::empty();
             let (mut adapter, reader) = session_with_nested(&temp, true);
-            append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+            append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["child completed: Bye"],
@@ -13894,7 +13972,11 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
                 ["nested stopped"],
                 "{case}"
             );
-            append_steps(&temp, "child", &[report(idle_report, "nested", "Done")]);
+            append_steps(
+                &temp,
+                "child",
+                &[report_step(idle_report, "nested", "Done")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: Done"],
@@ -13902,7 +13984,11 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
             );
 
             if child_answered_before_stop {
-                append_steps(&temp, "parent", &[report(idle_report, "child", "Bye 2")]);
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[report_step(idle_report, "child", "Bye 2")],
+                );
             }
             append_steps(&temp, "parent", &LiveStop::KillAll.steps());
             let expected: &[&str] = if child_answered_before_stop {
@@ -13929,7 +14015,11 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
             );
             append_steps(&temp, "parent", &stop.steps());
             assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
-            append_steps(&temp, "child", &[report(idle_report, "nested", "Stale")]);
+            append_steps(
+                &temp,
+                "child",
+                &[report_step(idle_report, "nested", "Stale")],
+            );
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
                 ["nested completed: Stale"],
@@ -13943,7 +14033,11 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
         let case = format!("child kill before deep wake, idle_report={idle_report}");
         let temp = home::Home::empty();
         let (mut adapter, reader) = session_with_deep(&temp, true);
-        append_steps(&temp, "child", &[report(idle_report, "nested", "Nested 1")]);
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Nested 1")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: Nested 1"],
@@ -13954,7 +14048,11 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
             "child",
             &tool_steps("manage_subagents", &kill_nested, "Killed."),
         );
-        append_steps(&temp, "nested", &[report(idle_report, "deep", "Deep 1")]);
+        append_steps(
+            &temp,
+            "nested",
+            &[report_step(idle_report, "deep", "Deep 1")],
+        );
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["deep completed: Deep 1", "nested stopped"],
@@ -13968,18 +14066,174 @@ fn stop_before_unread_waking_report_and_stale_report_guards() {
         append_steps(&temp, "parent", &LiveStop::KillAll.steps());
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // Case 5: Live `KillAll` replaces `child`'s Run 1 with early `child stopped`, Poll 2 reads
+        // `child`'s Run 1 answer (`answered_since_told`), Poll 3 reads `nested`'s waking answer
+        // while `KillAll` is still in `unread_live`, Poll 4 flushes `KillAll` -> emits `child
+        // stopped` for the woken run.
+        let case = format!("direct wake after replaced live stop, idle_report={idle_report}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "stop"),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: Bye"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Done")],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Done"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // Case 6: Nested equivalent — live `KillAll` emits `nested stopped`, Poll 2 reaches
+        // `KillAll` and reads `nested`'s pre-stop answer (`Nested 1`), Poll 3 reads `deep`'s
+        // pre-stop waking answer (`Deep 1`) -> emits `deep completed: Deep 1`, `nested stopped`.
+        let case = format!("nested wake after replaced live stop, idle_report={idle_report}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_deep(&temp, true);
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "stop"),
+            ["deep stopped", "nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Nested 1")],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Nested 1"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "nested",
+            &[report_step(idle_report, "deep", "Deep 1")],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["deep completed: Deep 1", "nested stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // Case 7: Split-poll `from_idle_starter_send` — `child` in `stopped_while_idle` from Turn
+        // 1's `Interrupt`, Turn 2 has live `Send(child)` + live `KillAll` (already emitted `child
+        // stopped`!) in `unread_live`, Poll 3 reads `child`'s `send_message(nested)` alone, Poll 4
+        // reads `nested`'s answer -> must NOT emit a duplicate `child stopped`.
+        let case = format!("split-poll from_idle_starter_send, idle_report={idle_report}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = if idle_report {
+            start_nested_idle_session(&temp)
+        } else {
+            session_with_nested(&temp, false)
+        };
+        append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: Bye"],
+            "{case}"
+        );
+        assert_eq!(
+            LiveStop::Interrupt.feed(&mut adapter, "stop-1"),
+            [""; 0],
+            "{case}"
+        );
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        send_prompt(&mut adapter, "p2", "Go on");
+        let _ = drain_events(&mut adapter);
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "resume-child",
+            "send_message",
+            &more_child,
+            "Sent.",
+        );
+        let _ = drain_events(&mut adapter);
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "stop-2"),
+            ["child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &send_nested);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "After")],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: After"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("send_message", &more_child, "Sent."),
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
     }
+
+    // Case 8: Legacy v1 blob saved before `stopped_while_idle` existed migrates cleanly on
+    // `restore_state` and still emits `child stopped` when `nested`'s pre-stop answer arrives.
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+    append_steps(&temp, "parent", &[idle_report_step("child", "Bye")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child completed: Bye"]
+    );
+    assert_eq!(
+        LiveStop::Interrupt.feed(&mut adapter, "stop"),
+        ["nested stopped"]
+    );
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    let mut blob = adapter.save_state().unwrap();
+    blob.payload
+        .as_object_mut()
+        .unwrap()
+        .remove("stopped_while_idle");
+    adapter = AgyAdapter::restore_state(&blob).unwrap();
+    append_steps(&temp, "child", &[idle_report_step("nested", "Done")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested completed: Done", "child stopped"]
+    );
+    assert_nothing_runs(&mut adapter, &reader, &temp, "legacy v1 stopped_while_idle");
 }
 
 #[test]
 fn same_poll_parent_and_child_answers_order_woken_state_correctly() {
-    let report = |idle_report: bool, who: &str, text: &str| {
-        if idle_report {
-            idle_report_step(who, text)
-        } else {
-            message_step(who, text)
-        }
-    };
+    let more_nested = json!({ "Recipient": "nested", "Message": "While running" });
 
     for idle_report in [false, true] {
         // Case 1: Normal same-poll completion (`nested` answers and `child` answers in one poll):
@@ -13987,8 +14241,12 @@ fn same_poll_parent_and_child_answers_order_woken_state_correctly() {
         let case = format!("normal same-poll completion, idle_report={idle_report}");
         let temp = home::Home::empty();
         let (mut adapter, reader) = session_with_nested(&temp, true);
-        append_steps(&temp, "child", &[report(idle_report, "nested", "Done")]);
-        append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Done")],
+        );
+        append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: Done", "child completed: Bye"],
@@ -14006,26 +14264,64 @@ fn same_poll_parent_and_child_answers_order_woken_state_correctly() {
         } else {
             session_with_nested(&temp, false)
         };
-        append_steps(&temp, "parent", &[report(idle_report, "child", "Bye")]);
+        append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
         message_from_parent(&mut adapter, &temp, "nested");
-        append_steps(&temp, "child", &[report(idle_report, "nested", "New")]);
+        append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             ["nested completed: New", "child completed: Bye"],
             "{case}"
         );
         let stopped = LiveStop::KillAll.feed(&mut adapter, "stop");
-        let child_events: Vec<&str> = stopped
-            .iter()
-            .map(String::as_str)
-            .filter(|event| event.starts_with("child "))
-            .collect();
-        assert_eq!(child_events, ["child stopped"], "{case}");
+        assert_eq!(
+            child_lifecycle_events(&stopped),
+            ["child stopped"],
+            "{case}"
+        );
         append_steps(&temp, "parent", &LiveStop::KillAll.steps());
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
 
-        // Case 3: Same poll reads `child` completing `Bye 1`, root `send_message` to idle `nested`,
+        // Case 3: Same poll reads `child` sending `send_message(nested)` while `nested` is ALREADY
+        // running, `nested` answering Run 1, `child` answering `Bye`, root messaging idle `nested`,
+        // and `nested` answering Run 2 (`New`): `child`'s extra `send_message` while `nested` was
+        // awaited must not overcount runs and swallow `New`'s wake.
+        let case = format!("same-poll child send while awaited, idle_report={idle_report}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("send_message", &more_nested, "Sent."),
+        );
+        append_steps(
+            &temp,
+            "child",
+            &[report_step(idle_report, "nested", "Done")],
+        );
+        append_steps(&temp, "parent", &[report_step(idle_report, "child", "Bye")]);
+        message_from_parent(&mut adapter, &temp, "nested");
+        append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            [
+                "nested completed: Done",
+                "nested completed: New",
+                "child completed: Bye",
+            ],
+            "{case}"
+        );
+        let stopped = LiveStop::KillAll.feed(&mut adapter, "stop");
+        assert_eq!(
+            child_lifecycle_events(&stopped),
+            ["child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+
+        // Case 4: Same poll reads `child` completing `Bye 1`, root `send_message` to idle `nested`,
         // `nested`'s answer `New`, AND `child`'s second answer `Bye 2` after `send_message`:
         // `child` finished `Bye 2` and ends idle.
         let case = format!("same-poll wake and second answer, idle_report={idle_report}");
@@ -14035,10 +14331,18 @@ fn same_poll_parent_and_child_answers_order_woken_state_correctly() {
         } else {
             session_with_nested(&temp, false)
         };
-        append_steps(&temp, "parent", &[report(idle_report, "child", "Bye 1")]);
+        append_steps(
+            &temp,
+            "parent",
+            &[report_step(idle_report, "child", "Bye 1")],
+        );
         message_from_parent(&mut adapter, &temp, "nested");
-        append_steps(&temp, "parent", &[report(idle_report, "child", "Bye 2")]);
-        append_steps(&temp, "child", &[report(idle_report, "nested", "New")]);
+        append_steps(
+            &temp,
+            "parent",
+            &[report_step(idle_report, "child", "Bye 2")],
+        );
+        append_steps(&temp, "child", &[report_step(idle_report, "nested", "New")]);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
             [
@@ -14049,12 +14353,7 @@ fn same_poll_parent_and_child_answers_order_woken_state_correctly() {
             "{case}"
         );
         let stopped = LiveStop::KillAll.feed(&mut adapter, "stop");
-        let child_events: Vec<&str> = stopped
-            .iter()
-            .map(String::as_str)
-            .filter(|event| event.starts_with("child "))
-            .collect();
-        assert_eq!(child_events, [""; 0], "{case}");
+        assert_eq!(child_lifecycle_events(&stopped), [""; 0], "{case}");
         append_steps(&temp, "parent", &LiveStop::KillAll.steps());
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
