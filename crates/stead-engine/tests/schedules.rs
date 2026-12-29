@@ -2323,6 +2323,7 @@ impl<'a> Runner<'a> {
                     workflow: "example".to_owned(),
                     key: Some(plan.id.clone()),
                     payload: json!({ "role": plan.role, "runIdx": *run }),
+                    subject: None,
                 };
                 self.engine.start(new).await.map_err(|err| {
                     Violation::new(

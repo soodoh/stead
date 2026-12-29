@@ -739,14 +739,17 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                         workflow: fire.workflow.clone(),
                         key: Some(fire.key),
                         payload: fire.payload,
+                        subject: None,
                     };
                     let run = new_run(new, &target.source, now);
-                    let put = put_new_run(tx, run, &target)?;
+                    let put = put_new_run(tx, run, &target)?.ok();
                     tx.put_timer(&Timer {
                         target: trigger_target(fire.workflow, fire.trigger),
                         due_at: fire.next_due_at,
                     })?;
-                    if put.id == run_id {
+                    if let Some(put) = put
+                        && put.id == run_id
+                    {
                         started.push((put.id, put.wake));
                     }
                 }

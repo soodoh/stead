@@ -1,7 +1,20 @@
 // What the `stead` types infer and refuse. Only `tsc` reads this file: a type that stops being
 // inferred fails `Expect`, and a call that stops being refused leaves its `@ts-expect-error`
 // unused.
-import { agent, ask, runs, s, start, step, stop, store, workflow } from "stead";
+import {
+	agent,
+	ask,
+	cancel,
+	DeletedKeyError,
+	type RunSummary,
+	runs,
+	s,
+	start,
+	step,
+	stop,
+	store,
+	workflow,
+} from "stead";
 
 type Equal<A, B> =
 	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -92,13 +105,48 @@ workflow("unknown-option", { version: 1 }, async () => {});
 
 export async function calls(maybe: string | undefined) {
 	await start(target, { issue: 1 }, { key: "1" });
+	await start(
+		target,
+		{ issue: 1 },
+		{ key: "1", subject: "https://github.com/soodoh/stead/issues/1" },
+	);
+	await start(target, { issue: 1 }, { key: "2", subject: { threadId: "t1" } });
 	// @ts-expect-error
 	await start(target, { issue: "1" }, { key: "1" });
 	// @ts-expect-error
 	await start(target, { issue: 1 }, {});
-	await runs({ workflow: target, status: "held" });
+	const listed = await runs({
+		workflow: target,
+		status: "held",
+		keyPrefix: "1",
+		tag: "a",
+		subject: { threadId: "t1" },
+		limit: 50,
+		before: "run-1",
+	});
+	type Listed = Expect<Equal<typeof listed, RunSummary[]>>;
+	await runs({ workflow: "target", status: "skipped" });
+	await runs();
 	// @ts-expect-error
 	await runs({ status: "failed" });
+	await cancel("run-1", "superseded");
+	// @ts-expect-error
+	new DeletedKeyError("msg");
+	try {
+		await start(target, { issue: 1 }, { key: "deleted" });
+	} catch (err) {
+		if (err instanceof DeletedKeyError) {
+			type DeletedCode = Expect<Equal<typeof err.code, "deleted_key">>;
+			type DeletedWorkflow = Expect<Equal<typeof err.workflow, string>>;
+			type DeletedKey = Expect<Equal<typeof err.key, string>>;
+			const deletedChecks: [DeletedCode, DeletedWorkflow, DeletedKey] = [
+				true,
+				true,
+				true,
+			];
+			void deletedChecks;
+		}
+	}
 
 	const value = await step("count", { returns: s.number() }, () => 1);
 	type StepValue = Expect<Equal<typeof value, number>>;
@@ -142,8 +190,16 @@ export async function calls(maybe: string | undefined) {
 	const entry = store.entry("passes", s.number());
 	const passes = await entry.get();
 	type Passes = Expect<Equal<typeof passes, number | undefined>>;
+	const updated = await entry.update((current) => (current ?? 0) + 1);
+	type Updated = Expect<Equal<typeof updated, number>>;
+	// @ts-expect-error
+	await entry.update(() => "one");
 	// @ts-expect-error
 	await entry.set("one");
+	const prefixed = await store.entries("passes/", s.number());
+	type Prefixed = Expect<
+		Equal<typeof prefixed, { key: string; value: number }[]>
+	>;
 
 	// `stop` never returns, so what follows it is narrowed.
 	if (maybe === undefined) {
@@ -151,12 +207,15 @@ export async function calls(maybe: string | undefined) {
 	}
 	const narrowed: string = maybe;
 
-	const checks: [StepValue, Text, Typed, Choice, Passes] = [
-		true,
-		true,
-		true,
-		true,
-		true,
-	];
+	const checks: [
+		Listed,
+		StepValue,
+		Text,
+		Typed,
+		Choice,
+		Passes,
+		Updated,
+		Prefixed,
+	] = [true, true, true, true, true, true, true, true];
 	return [checks, narrowed];
 }
