@@ -516,7 +516,11 @@ fn everything_the_program_wrote_arrives_before_its_exit() {
     client.attach();
     holder.touch("go");
     assert_eq!(client.exit().1, ExitStatus::Code(0));
-    assert!(client.text().ends_with("line 1998.\nline 1999."));
+    assert!(
+        client.text().ends_with("line 1998.\nline 1999."),
+        "missing last lines before exit. Screen:\n{}",
+        client.text()
+    );
 }
 
 #[test]
