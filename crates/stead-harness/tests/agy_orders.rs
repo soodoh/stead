@@ -263,9 +263,6 @@ defects! {
     /// Found and reported there too: the adapter takes a message from the session's own agent to a
     /// stopped nested Subagent for the start of a run.
     MessageToStopped,
-    /// <https://github.com/soodoh/stead/issues/830>: a stop drops the answer of a nested Subagent that
-    /// Stead reads only after the stop, also if only a transcript tells of the stop.
-    NestedAnswerAfterStop,
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
@@ -466,9 +463,6 @@ impl World {
             let starter = who.starter();
             let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
             if !is_direct_child_of_caller {
-                if is_read(Start(who)) && is_unread(Answer(who)) {
-                    defects.insert(Defect::NestedAnswerAfterStop);
-                }
                 let is_starter_known = self.last_run(starter, stop).is_some_and(|run| {
                     is_read(Start(starter)) && (run.end <= read || run.live == LiveReport::Reported)
                 });
@@ -563,9 +557,6 @@ impl World {
             let is_started = has(before, Start(who), |act| act.end <= read);
             let is_unread = |action| has(before, action, |act| act.end > read);
             let is_interrupt = stop.action == Interrupt;
-            if is_started && is_unread(Answer(who)) && who != Child {
-                defects.insert(Defect::NestedAnswerAfterStop);
-            }
             // The adapter is done with an interrupt when it finds no unread call before it.
             let is_run_left_out = before.iter().any(|act| {
                 act.end > read
