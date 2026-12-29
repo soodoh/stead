@@ -95,6 +95,11 @@ fn agy() -> String {
                 open_requests: &[],
                 held_commands: &[],
             },
+            Frozen {
+                file: "v1-nested-stop.json",
+                open_requests: &[],
+                held_commands: &[],
+            },
         ],
         migrate: |_| {},
     })

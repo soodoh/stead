@@ -1,0 +1,155 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "agy",
+	"state_version": 1,
+	"payload": {
+		"inner": {
+			"flavor": "agy",
+			"fell_back_from_agy": false,
+			"cwd": "/work",
+			"first_access": null,
+			"session_id": "00000000-0000-4000-8000-000000000020",
+			"fork": null,
+			"phase": { "type": "ready" },
+			"connection": {
+				"lines": { "text": "", "rest": [] },
+				"requests_sent": 4,
+				"pending": {}
+			},
+			"agent": {
+				"name": "Antigravity ACP Server",
+				"version": "1.6.4",
+				"reopens": "resume",
+				"takes": { "image": true, "audio": false, "embedded_context": false },
+				"forks": true,
+				"renames": false,
+				"takes_instructions": false,
+				"takes_agy_instructions": false
+			},
+			"protocol": "v1",
+			"waiting": [],
+			"early": [],
+			"in_flight": [],
+			"open_prompts": [],
+			"deferred_turn_outcome": null,
+			"harness_turn_active": false,
+			"is_cancelled": true,
+			"reported": [],
+			"unmatched": [],
+			"turn_active": false,
+			"session_saved": true,
+			"interrupted": false,
+			"ending": null,
+			"transcript": {
+				"messages": [],
+				"open": null,
+				"unnamed": 0,
+				"calls": [],
+				"finished_calls": ["c-invoke"],
+				"terminals": []
+			},
+			"meter": {
+				"reported": null,
+				"session_cost": null,
+				"cost_before": null,
+				"is_unused": false,
+				"cost_reported": false,
+				"model": null
+			},
+			"context_used": null,
+			"context_size": null,
+			"requests": [],
+			"requests_opened": 0,
+			"process_id": "c-prompt",
+			"config": {
+				"mode": { "option_id": null, "current": "default" },
+				"modes": ["default", "accept-edits", "plan"],
+				"requested_mode": null,
+				"normal_mode": "default",
+				"access_after_plan": null,
+				"model": null,
+				"effort": null,
+				"reported_mode": ["supervised", false],
+				"reported_model": null
+			},
+			"cursors": { "timeline": [], "cursors": [], "keeps_all": false },
+			"plans": { "plans": [] },
+			"subagents": { "children": {} },
+			"background": null,
+			"commands": [],
+			"title": null,
+			"capabilities": [
+				"streaming",
+				"reasoning",
+				"interrupt",
+				"resume",
+				"path_attachments",
+				"native_attachments",
+				"steer",
+				"approvals",
+				"questions",
+				"supervised_access",
+				"auto_accept_edits_access",
+				"plan_mode",
+				"stop_ends_background_work",
+				"fork"
+			],
+			"outputs": []
+		},
+		"version_notice": { "checked": true },
+		"subagent_cursors": {
+			"00000000-0000-4000-8000-000000000021": {
+				"kind": "agy_step_index",
+				"value": "4"
+			}
+		},
+		"parent_cursor": { "kind": "agy_step_index", "value": "2" },
+		"highest_parent_step": 2,
+		"active_subagents": [
+			"00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000023"
+		],
+		"started_subagents": [
+			"00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000023"
+		],
+		"running_subagents": [],
+		"running_nested": [],
+		"subagent_parents": {
+			"00000000-0000-4000-8000-000000000021": "00000000-0000-4000-8000-000000000020",
+			"00000000-0000-4000-8000-000000000022": "00000000-0000-4000-8000-000000000021",
+			"00000000-0000-4000-8000-000000000023": "00000000-0000-4000-8000-000000000021"
+		},
+		"suppress_nested_completed": [
+			"00000000-0000-4000-8000-000000000022",
+			"00000000-0000-4000-8000-000000000023"
+		],
+		"stopped_by_starter": ["00000000-0000-4000-8000-000000000023"],
+		"stopped_nested_runs": {
+			"00000000-0000-4000-8000-000000000022": {
+				"balance": 1,
+				"is_awaited": true
+			}
+		},
+		"resumed_nested": [],
+		"unread_live": [
+			{
+				"call": null,
+				"prompt": null,
+				"stopped": ["00000000-0000-4000-8000-000000000021"],
+				"stopped_nested": ["00000000-0000-4000-8000-000000000022"]
+			}
+		],
+		"live_step": null,
+		"stopped_subagents": [],
+		"transcript_running": ["00000000-0000-4000-8000-000000000021"],
+		"answered_since_told": [],
+		"interrupted_subagents": [],
+		"child_transcript_send_calls": {},
+		"child_transcript_stop_calls": {},
+		"pending_calls": {},
+		"buffered": []
+	}
+}
