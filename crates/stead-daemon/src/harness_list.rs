@@ -253,6 +253,9 @@ impl Probe {
             .args(&spec.args)
             .current_dir(&spec.cwd)
             .stdin(Stdio::null());
+        for name in crate::MULTIPLEXER_ENV_VARS {
+            command.env_remove(name);
+        }
         for name in ["HOME", "PATH"] {
             if let Some(value) = variables(name).filter(|value| !value.is_empty()) {
                 command.env(name, value);

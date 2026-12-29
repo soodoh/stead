@@ -541,3 +541,48 @@ fn a_sign_in_that_cannot_start_says_why() {
         HarnessBinary::Missing { .. }
     ));
 }
+
+#[test]
+fn a_version_probe_does_not_inherit_multiplexer_environment_variables() {
+    let mut scratch = common::process::Scratch::new();
+    let seen = scratch.root.join("probe-env");
+    let pi = scratch.bin().join("pi");
+    write_script(
+        &pi,
+        &format!(
+            "printf 'TMUX=%s\\nTMUX_PANE=%s\\nZELLIJ=%s\\nZELLIJ_SESSION_NAME=%s\\nZELLIJ_PANE_ID=%s\\nHERDR_ENV=%s\\nHERDR_PANE_ID=%s\\nHERDR_SOCKET_PATH=%s\\nSTY=%s\\n' \
+             \"${{TMUX-unset}}\" \"${{TMUX_PANE-unset}}\" \"${{ZELLIJ-unset}}\" \
+             \"${{ZELLIJ_SESSION_NAME-unset}}\" \"${{ZELLIJ_PANE_ID-unset}}\" \
+             \"${{HERDR_ENV-unset}}\" \"${{HERDR_PANE_ID-unset}}\" \
+             \"${{HERDR_SOCKET_PATH-unset}}\" \"${{STY-unset}}\" > '{}'\n\
+             echo 1.10.0",
+            seen.display()
+        ),
+    );
+    let child = scratch
+        .steady(&["serve"])
+        .env("PATH", scratch.bin())
+        .env("TMUX", "/tmp/tmux-1000/default,123,0")
+        .env("TMUX_PANE", "%1")
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "main")
+        .env("ZELLIJ_PANE_ID", "7")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-1")
+        .env("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+        .env("STY", "12345.pts-0.host")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn steady serve");
+    scratch.serve = Some(child);
+    scratch.wait_until_accepting();
+
+    let client = scratch.connect();
+    let pi_info = listed(&client, "pi");
+    assert_eq!(pi_info["binary"]["version"], "1.10.0");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "TMUX=unset\nTMUX_PANE=unset\nZELLIJ=unset\nZELLIJ_SESSION_NAME=unset\nZELLIJ_PANE_ID=unset\nHERDR_ENV=unset\nHERDR_PANE_ID=unset\nHERDR_SOCKET_PATH=unset\nSTY=unset\n"
+    );
+}
