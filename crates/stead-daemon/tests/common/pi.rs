@@ -69,8 +69,8 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
 
     /// The text of each prompt it was sent, over all its processes, the refused ones too.
     ///
-    /// Waits until the stdin log exists and ends with a newline before parsing it. It doesn't
-    /// wait for messages that haven't been sent yet.
+    /// Waits until the stdin log has at least one whole line and ends with a newline before
+    /// parsing it. It doesn't wait for messages that haven't been sent yet.
     pub fn prompts(&self) -> Vec<String> {
         let entries = read_complete_stdin_log(&self.dir.join("stdin.jsonl")).unwrap();
         entries

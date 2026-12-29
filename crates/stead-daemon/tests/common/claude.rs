@@ -96,9 +96,9 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     /// subtype, with what it sets. The three requests that follow every `initialize` are checked
     /// and left out.
     ///
-    /// Waits until the stdin log exists and ends with a newline before parsing it, so a line that
-    /// is still being written finishes first. It doesn't wait for messages that haven't been sent
-    /// yet.
+    /// Waits until the stdin log has at least one whole line and ends with a newline before
+    /// parsing it, so a line that is still being written finishes first. It doesn't wait for
+    /// messages that haven't been sent yet.
     pub fn received(&self) -> Vec<String> {
         let mut entries = read_complete_stdin_log(&self.dir.join("stdin.jsonl"))
             .unwrap()
@@ -138,8 +138,8 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     }
 }
 
-/// Waits until the stdin log at `path` exists and ends with a newline, then parses the bytes it
-/// read.
+/// Waits until the stdin log at `path` has at least one whole line and ends with a newline, then
+/// parses the bytes it read.
 ///
 /// Parsing the snapshot that passed the newline check avoids a race with another line being
 /// appended between checking and reading. A complete line that isn't valid JSON still fails with

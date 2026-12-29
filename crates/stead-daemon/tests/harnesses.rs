@@ -6,6 +6,7 @@ mod common;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -874,6 +875,22 @@ fn threads_run_side_by_side() {
     }
 }
 
+/// Writes `complete` followed by an unfinished `head`, then appends `tail` from another thread.
+fn finish_line_later(
+    stdin_log: &Path,
+    complete: &str,
+    head: &str,
+    tail: &'static str,
+) -> thread::JoinHandle<()> {
+    fs::write(stdin_log, format!("{complete}{head}")).unwrap();
+    let path = stdin_log.to_owned();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(tail.as_bytes()).unwrap();
+    })
+}
+
 #[test]
 fn received_waits_for_a_half_written_last_line() {
     let home = Home::new();
@@ -894,13 +911,7 @@ fn received_waits_for_a_half_written_last_line() {
         r#" there","raw":{"type":"user","message":{"content":"Hi there"}}}"#,
         "\n",
     );
-    fs::write(&stdin_log, format!("{complete}{head}")).unwrap();
-
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        let mut file = OpenOptions::new().append(true).open(&stdin_log).unwrap();
-        file.write_all(tail.as_bytes()).unwrap();
-    });
+    let writer = finish_line_later(&stdin_log, complete, head, tail);
 
     assert_eq!(claude.received(), ["initialize", "Hi there"]);
     writer.join().unwrap();
@@ -920,13 +931,7 @@ fn prompts_waits_for_a_half_written_last_line() {
         r#"ond","control_subtype":"prompt","raw":{"type":"prompt","message":"Second"}}"#,
         "\n",
     );
-    fs::write(&stdin_log, format!("{complete}{head}")).unwrap();
-
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        let mut file = OpenOptions::new().append(true).open(&stdin_log).unwrap();
-        file.write_all(tail.as_bytes()).unwrap();
-    });
+    let writer = finish_line_later(&stdin_log, complete, head, tail);
 
     assert_eq!(pi.prompts(), ["First", "Second"]);
     writer.join().unwrap();
