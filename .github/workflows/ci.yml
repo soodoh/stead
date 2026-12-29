@@ -84,6 +84,8 @@ jobs:
             crates/stead-client/tests/ssh_bridge.rs
             crates/stead-client/tests/unix_socket.rs
             crates/stead-client/tests/websocket.rs
+            crates/stead-daemon/src/checkpoints
+            crates/stead-daemon/src/checkpoints.rs
             crates/stead-daemon/src/connections
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
@@ -119,6 +121,7 @@ jobs:
             crates/stead-daemon/src/worktrees.rs
             crates/stead-daemon/tests/approvals_and_subagents.rs
             crates/stead-daemon/tests/catch_up.rs
+            crates/stead-daemon/tests/checkpoints.rs
             crates/stead-daemon/tests/client_api.rs
             crates/stead-daemon/tests/common/github.rs
             crates/stead-daemon/tests/common/mod.rs

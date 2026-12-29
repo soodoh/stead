@@ -695,7 +695,10 @@ fn spawn_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> io::Resu
     command.spawn()
 }
 
-fn output_guarded(command: &mut Command, upgrader: Option<&Upgrader>) -> io::Result<Output> {
+pub(crate) fn output_guarded(
+    command: &mut Command,
+    upgrader: Option<&Upgrader>,
+) -> io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = spawn_guarded(command, upgrader)?;
     child.wait_with_output()

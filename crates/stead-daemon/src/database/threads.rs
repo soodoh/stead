@@ -543,6 +543,36 @@ pub fn delegation_depth(connection: &Connection, thread_id: &ThreadId) -> rusqli
     Ok(depth)
 }
 
+/// Every live (non-archived) Thread other than `exclude`, with its `cwd` and optional Worktree id.
+pub fn live_other_workspaces(
+    connection: &Connection,
+    exclude: &ThreadId,
+) -> rusqlite::Result<Vec<(ThreadId, String, Option<i64>)>> {
+    connection
+        .prepare_cached(
+            "SELECT id, cwd, worktree_id FROM threads
+             WHERE id <> ?1 AND archived_at IS NULL
+             ORDER BY position",
+        )?
+        .query_map([exclude.as_str()], |row| {
+            Ok((
+                ThreadId::new(row.get::<_, String>(0)?),
+                row.get(1)?,
+                row.get(2)?,
+            ))
+        })?
+        .collect()
+}
+
+/// The `worktree_id` of `thread_id`, if it belongs to a Steady Worktree.
+pub fn worktree_id(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Option<i64>> {
+    connection
+        .prepare_cached("SELECT worktree_id FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+        .optional()
+        .map(Option::flatten)
+}
+
 /// Permanently deletes a Thread together with its log, queue, open requests, Needs you items,
 /// outbox, Harness sessions, links and any `thread` record in the Environment index. Its holders
 /// stay in the registry until the Harness supervisor, which this tells, has ended them. Returns
