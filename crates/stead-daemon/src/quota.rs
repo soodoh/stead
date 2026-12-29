@@ -250,9 +250,8 @@ impl State {
                 *prev_key != key || now < *last || after(*last, agy_interval) <= now
             });
             if due {
-                self.poll_agy_account(account, &chosen, agy_interval);
-                let polled_at = (self.context.clock)();
-                self.agy_polled.insert(account.clone(), (key, polled_at));
+                self.poll_agy_account(account, &chosen, agy_interval, now);
+                self.agy_polled.insert(account.clone(), (key, now));
             }
         }
 
@@ -274,9 +273,8 @@ impl State {
                     *prev_key != key || now < *last || after(*last, interval) <= now
                 });
             if due {
-                self.poll_http_source(source_id, source, interval);
-                let polled_at = (self.context.clock)();
-                self.http_polled.insert(source_id.clone(), (key, polled_at));
+                self.poll_http_source(source_id, source, interval, now);
+                self.http_polled.insert(source_id.clone(), (key, now));
             }
         }
 
@@ -321,7 +319,13 @@ impl State {
         next
     }
 
-    fn poll_agy_account(&self, account: &str, profile: &HarnessProfile, interval: Duration) {
+    fn poll_agy_account(
+        &self,
+        account: &str,
+        profile: &HarnessProfile,
+        interval: Duration,
+        polled_at: Timestamp,
+    ) {
         let profiles = self.context.profiles.current();
         let mut launch = match profiles.resolve(profile) {
             Ok(launch) => launch,
@@ -446,26 +450,31 @@ impl State {
         if self.is_stopping.load(Ordering::SeqCst) {
             return;
         }
-        let now = (self.context.clock)();
         let stale_after_secs = interval.as_secs().max(1).saturating_mul(2);
         let reading = QuotaReading {
             account: account.to_owned(),
             source: QuotaSource::AgyUsage,
             windows,
-            updated_at: now,
+            updated_at: polled_at,
             stale_after_secs,
         };
         let current_profiles = self.context.profiles.current();
         if let Err(error) = self
             .context
             .database
-            .write(move |tx| db_quota::replace_reading(tx, &reading, &current_profiles, now))
+            .write(move |tx| db_quota::replace_reading(tx, &reading, &current_profiles, polled_at))
         {
             tracing::error!(%error, account, "cannot record agy usage quota");
         }
     }
 
-    fn poll_http_source(&self, source_id: &str, source: &UsageSource, interval: Duration) {
+    fn poll_http_source(
+        &self,
+        source_id: &str,
+        source: &UsageSource,
+        interval: Duration,
+        polled_at: Timestamp,
+    ) {
         let secrets = self.context.profiles.files.secrets();
         let mut resolved_headers = Vec::with_capacity(source.headers.len());
         for (name, value) in &source.headers {
@@ -537,7 +546,6 @@ impl State {
         if self.is_stopping.load(Ordering::SeqCst) {
             return;
         }
-        let now = (self.context.clock)();
         let stale_after_secs = interval.as_secs().max(1).saturating_mul(2);
         let source_id = source_id.to_owned();
         let current_profiles = self.context.profiles.current();
@@ -546,10 +554,10 @@ impl State {
                 tx,
                 &source_id,
                 accounts,
-                now,
+                polled_at,
                 stale_after_secs,
                 &current_profiles,
-                now,
+                polled_at,
             )
         }) {
             tracing::error!(%error, "cannot record HTTP source quota");
