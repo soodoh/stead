@@ -602,8 +602,7 @@ export class ClientSession {
 	 */
 	reconnectNow(): void {
 		if (this.state.kind === "waiting_to_reconnect") {
-			this.state = { kind: "connecting" };
-			this.outputs.push({ kind: "connect" });
+			this.tick(this.state.atMs);
 		}
 	}
 

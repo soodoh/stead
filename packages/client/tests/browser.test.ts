@@ -182,7 +182,7 @@ class FakeWebSocket implements WebSocketLike {
 		}
 	}
 
-	closeFromServer(): void {
+	closeFromSteady(): void {
 		this.readyState = "closed";
 		for (const listener of [...this.closeListeners]) {
 			listener();
@@ -215,6 +215,14 @@ function makeFakeSockets(): {
 	};
 }
 
+function socketAt(sockets: FakeWebSocket[], index: number): FakeWebSocket {
+	const socket = sockets[index];
+	if (socket === undefined) {
+		throw new Error(`expected socket at index ${index}`);
+	}
+	return socket;
+}
+
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 	const copy = new ArrayBuffer(bytes.byteLength);
 	new Uint8Array(copy).set(bytes);
@@ -233,10 +241,7 @@ describe("createBrowserWebSocketTransport", () => {
 			dial,
 		});
 
-		const socket = sockets[0];
-		if (socket === undefined) {
-			throw new Error("expected a WebSocket to be created");
-		}
+		const socket = socketAt(sockets, 0);
 		expect(socket.url).toBe("wss://steady.example/ws");
 		expect(socket.binaryType).toBe("arraybuffer");
 
@@ -333,10 +338,7 @@ describe("createBrowserWebSocketTransport", () => {
 			onMessage() {},
 			onClose() {},
 		});
-		const socket = sockets[0];
-		if (socket === undefined) {
-			throw new Error("expected a WebSocket to be created");
-		}
+		const socket = socketAt(sockets, 0);
 		expect(connection.bufferedAmount).toBe(0);
 		socket.bufferedAmount = 4096;
 		expect(connection.bufferedAmount).toBe(4096);
@@ -358,10 +360,7 @@ describe("createBrowserWebSocketTransport", () => {
 			onMessage: (message) => messages.push(message),
 			onClose: () => events.push("close"),
 		});
-		const socket = sockets[0];
-		if (socket === undefined) {
-			throw new Error("expected a WebSocket to be created");
-		}
+		const socket = socketAt(sockets, 0);
 		expect(socket.readyState).toBe("connecting");
 		connection.close();
 		connection.close();
@@ -371,12 +370,12 @@ describe("createBrowserWebSocketTransport", () => {
 		// Late events after close are ignored.
 		socket.open();
 		socket.receiveText("{}");
-		socket.closeFromServer();
+		socket.closeFromSteady();
 		expect(events).toEqual([]);
 		expect(messages).toEqual([]);
 	});
 
-	test("reports server close once and detaches listeners", () => {
+	test("reports Steady close once and detaches listeners", () => {
 		const { sockets, options } = makeFakeSockets();
 		const dial = createBrowserWebSocketTransport(
 			"wss://steady.example/ws",
@@ -390,13 +389,10 @@ describe("createBrowserWebSocketTransport", () => {
 				closes++;
 			},
 		});
-		const socket = sockets[0];
-		if (socket === undefined) {
-			throw new Error("expected a WebSocket to be created");
-		}
+		const socket = socketAt(sockets, 0);
 		socket.open();
-		socket.closeFromServer();
-		socket.closeFromServer();
+		socket.closeFromSteady();
+		socket.closeFromSteady();
 		expect(closes).toBe(1);
 		expect(socket.listenerCount()).toBe(0);
 	});
@@ -432,10 +428,7 @@ describe("attachBrowserReconnectListeners", () => {
 			window: fakeWindow,
 		});
 
-		const first = sockets[0];
-		if (first === undefined) {
-			throw new Error("expected first socket");
-		}
+		const first = socketAt(sockets, 0);
 		shakeHands(first);
 		expect((await client.events.next()).value).toEqual({
 			type: "connected",
@@ -489,7 +482,7 @@ describe("attachBrowserReconnectListeners", () => {
 		expect(firstReq.client_request_id).toMatch(UUID_V7_PATTERN);
 
 		// Disconnect: visibilitychange to hidden does not reconnect.
-		first.closeFromServer();
+		first.closeFromSteady();
 		expect((await client.events.next()).value).toEqual({
 			type: "disconnected",
 		});
@@ -499,10 +492,7 @@ describe("attachBrowserReconnectListeners", () => {
 		// visibilitychange to visible reconnects immediately and resumes without duplicates.
 		fakeDocument.setVisibility("visible");
 		expect(sockets).toHaveLength(2);
-		const second = sockets[1];
-		if (second === undefined) {
-			throw new Error("expected second socket");
-		}
+		const second = socketAt(sockets, 1);
 		shakeHands(second);
 		expect((await client.events.next()).value).toEqual({
 			type: "connected",
@@ -565,16 +555,13 @@ describe("attachBrowserReconnectListeners", () => {
 		expect(client.threadLog(subId)?.items).toMatchObject([{ text: "Hello" }]);
 
 		// Disconnect again: online reconnects immediately and re-sends the unanswered request.
-		second.closeFromServer();
+		second.closeFromSteady();
 		expect((await client.events.next()).value).toEqual({
 			type: "disconnected",
 		});
 		fakeWindow.emitOnline();
 		expect(sockets).toHaveLength(3);
-		const third = sockets[2];
-		if (third === undefined) {
-			throw new Error("expected third socket");
-		}
+		const third = socketAt(sockets, 2);
 		shakeHands(third);
 		expect((await client.events.next()).value).toEqual({
 			type: "connected",
@@ -602,7 +589,7 @@ describe("attachBrowserReconnectListeners", () => {
 		detach();
 		expect(fakeDocument.listenerCount()).toBe(0);
 		expect(fakeWindow.listenerCount()).toBe(0);
-		third.closeFromServer();
+		third.closeFromSteady();
 		fakeDocument.setVisibility("visible");
 		fakeWindow.emitOnline();
 		expect(sockets).toHaveLength(3);

@@ -95,18 +95,23 @@ export function createBrowserWebSocketTransport(
 				callbacks.onMessage(new Uint8Array(data));
 			}
 		};
-		const handleClose = () => {
-			if (closed) {
-				return;
-			}
-			closed = true;
-			detach();
-			callbacks.onClose();
-		};
 		const detach = () => {
 			socket.removeEventListener("open", handleOpen);
 			socket.removeEventListener("message", handleMessage);
 			socket.removeEventListener("close", handleClose);
+		};
+		const markClosed = (): boolean => {
+			if (closed) {
+				return false;
+			}
+			closed = true;
+			detach();
+			return true;
+		};
+		const handleClose = () => {
+			if (markClosed()) {
+				callbacks.onClose();
+			}
 		};
 
 		socket.addEventListener("open", handleOpen);
@@ -124,12 +129,9 @@ export function createBrowserWebSocketTransport(
 				}
 			},
 			close() {
-				if (closed) {
-					return;
+				if (markClosed()) {
+					socket.close();
 				}
-				closed = true;
-				detach();
-				socket.close();
 			},
 			get bufferedAmount() {
 				return socket.bufferedAmount;
