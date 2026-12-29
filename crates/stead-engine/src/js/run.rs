@@ -18,7 +18,16 @@ use crate::definition::DefinitionError;
 use crate::duration::parse_duration;
 use crate::host::ExecRequest;
 use crate::journal::{CallKind, CallOutcome, ClockSource, MetadataChange};
-use crate::run::{RunEnd, RunId, RunOutcome};
+use crate::run::{RunEnd, RunId, RunOutcome, RunSubject, RunsFilter};
+use crate::writes::EntryVersion;
+
+/// Why a host call failed, sent back to the Run's JS code.
+pub(crate) enum HostCallError {
+    /// A plain `Error` with this message.
+    Message(String),
+    /// A Run of `workflow` with `key` was deleted, so `start()` rejects with `DeletedKeyError`.
+    DeletedKey { workflow: String, key: String },
+}
 
 /// Something for a Run's code to react to.
 pub(crate) enum Event {
@@ -48,7 +57,7 @@ pub(crate) enum Event {
     /// Ends a host call.
     SettleHostCall {
         id: u32,
-        result: Result<Option<JsonValue>, String>,
+        result: Result<Option<JsonValue>, HostCallError>,
     },
 }
 
@@ -160,9 +169,26 @@ pub(crate) enum HostCall {
     ReadEntry {
         key: String,
     },
+    /// Reads a Store entry with its optimistic concurrency version for `update()`.
+    ReadEntryVersioned {
+        key: String,
+    },
+    /// Lists Store entries matching a literal prefix.
+    ReadEntries {
+        prefix: String,
+    },
     SetEntry {
         key: String,
         value: JsonValue,
+    },
+    /// Writes a Store entry with optimistic concurrency verification for `update()`.
+    UpdateEntry {
+        key: String,
+        value: JsonValue,
+        #[serde(default)]
+        expected: Option<EntryVersion>,
+        #[serde(rename = "localVersion")]
+        local_version: usize,
     },
     RemoveEntry {
         key: String,
@@ -172,6 +198,13 @@ pub(crate) enum HostCall {
         workflow: String,
         key: String,
         payload: JsonValue,
+        #[serde(default)]
+        subject: Option<RunSubject>,
+    },
+    /// Lists Run summaries matching `filter`.
+    Runs {
+        #[serde(default)]
+        filter: RunsFilter,
     },
     Cancel {
         run: RunId,
@@ -325,7 +358,21 @@ impl<H: ModuleHost + 'static> JsRun<H> {
                 Event::SettleHostCall { id, result } => match result {
                     Ok(value) => function("resolveHostCall")?
                         .call((id, value.map(|value| value.to_string()))),
-                    Err(message) => function("rejectHostCall")?.call((id, message)),
+                    Err(HostCallError::Message(message)) => {
+                        function("rejectHostCall")?.call((id, message, Option::<String>::None))
+                    }
+                    Err(HostCallError::DeletedKey { workflow, key }) => {
+                        let message = format!(
+                            "cannot start workflow '{workflow}' with key '{key}': a Run with that key was deleted"
+                        );
+                        let detail = json!({
+                            "code": "deleted_key",
+                            "workflow": workflow,
+                            "key": key,
+                        })
+                        .to_string();
+                        function("rejectHostCall")?.call((id, message, Some(detail)))
+                    }
                 },
             };
             eval.catch::<()>(called)?;

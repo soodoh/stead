@@ -1,14 +1,17 @@
 //! What is done to a Run from outside it: starting, resuming, moving, rerunning and cancelling.
 
+use serde_json::Value;
+
 use crate::engine::{Engine, RunError};
 use crate::host::WorkflowHost;
-use crate::journal::{JournalStore, TimerTarget, VersionSource};
+use crate::journal::{DeletedKeyReceipt, JournalStore, TimerTarget, VersionSource};
 use crate::load::LoadedFolder;
 use crate::queues::{
     merge_wake, release_run_concurrency, release_run_pools, remove_run_call_timers,
     try_acquire_concurrency,
 };
-use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
+use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState, RunSummary, RunsFilter};
+use crate::schema::{Mismatch, validate};
 use crate::version::VersionHash;
 
 impl<H: WorkflowHost + 'static> Engine<H> {
@@ -25,7 +28,8 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             .host
             .transact(move |tx| put_new_run(tx, run, &target))
             .await
-            .map_err(RunError::Journal)?;
+            .map_err(RunError::Journal)?
+            .map_err(RunError::from)?;
         if put.wake {
             self.host.wake(&put.id);
         }
@@ -99,11 +103,13 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                     workflow: old.workflow,
                     key: None,
                     payload: old.payload,
+                    subject: old.subject,
                 };
-                let mut run = new_run(again, &target.source, now);
-                run.subject = old.subject;
-                let put = put_new_run(tx, run, &target)?;
-                Ok(Ok(put))
+                let run = new_run(again, &target.source, now);
+                match put_new_run(tx, run, &target)? {
+                    Ok(put) => Ok(Ok(put)),
+                    Err(rejection) => Ok(Err(rejection.into())),
+                }
             })
             .await
             .map_err(RunError::Journal)??;
@@ -145,6 +151,48 @@ impl<H: WorkflowHost + 'static> Engine<H> {
             self.host.wake(id);
         }
         Ok(state)
+    }
+
+    /// Lists Run summaries matching `filter`, newest first by start time.
+    pub async fn runs(
+        &self,
+        filter: RunsFilter,
+    ) -> Result<Vec<RunSummary>, RunError<H::JournalError>> {
+        let runs = self
+            .host
+            .transact(move |tx| tx.list_runs(&filter))
+            .await
+            .map_err(RunError::Journal)?;
+        Ok(runs.iter().map(RunSummary::from_run).collect())
+    }
+
+    /// Deletes a finished Run. If the Run had a key, a [`DeletedKeyReceipt`] for its
+    /// `(workflow, key)` is recorded in the same transaction so a later `start` with that key fails
+    /// with [`RunError::DeletedKey`] instead of recreating the work.
+    pub async fn delete_run(&self, id: &RunId) -> Result<(), RunError<H::JournalError>> {
+        let now = self.host.now();
+        let id = id.clone();
+        self.host
+            .transact(move |tx| {
+                let Some(run) = tx.run(&id)? else {
+                    return Ok(Err(RunError::UnknownRun(id)));
+                };
+                if !run.state.is_finished() {
+                    return Ok(Err(RunError::WrongState(run.state)));
+                }
+                if let Some(key) = run.key {
+                    tx.put_deleted_key_receipt(&DeletedKeyReceipt {
+                        workflow: run.workflow,
+                        key,
+                        run_id: run.id,
+                        deleted_at: now,
+                    })?;
+                }
+                tx.remove_run(&id)?;
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(RunError::Journal)?
     }
 
     /// Changes a Run that isn't over.
@@ -195,14 +243,17 @@ pub(crate) fn mark_running<S: JournalStore>(tx: &mut S, run: &mut Run) -> Result
     Ok(())
 }
 
-/// The newest version source and concurrency cap of a Workflow in a [`LoadedFolder`].
+/// The newest version source, concurrency cap, and payload schema of a Workflow in a
+/// [`LoadedFolder`].
 #[derive(Clone)]
 pub(crate) struct NewestWorkflow {
     pub(crate) source: VersionSource,
     pub(crate) concurrency: Option<u32>,
+    pub(crate) payload: Option<Value>,
 }
 
-/// The newest source and concurrency cap of a Workflow, unless the folder no longer has it.
+/// The newest source, concurrency cap, and payload schema of a Workflow, unless the folder no
+/// longer has it.
 pub(crate) fn newest_workflow(folder: &LoadedFolder, workflow: &str) -> Option<NewestWorkflow> {
     let registered = folder.workflow(workflow)?;
     let entry = folder
@@ -215,6 +266,7 @@ pub(crate) fn newest_workflow(folder: &LoadedFolder, workflow: &str) -> Option<N
             sources: entry.sources.clone(),
         },
         concurrency: registered.definition.concurrency,
+        payload: registered.definition.payload.clone(),
     })
 }
 
@@ -241,7 +293,7 @@ pub(crate) fn new_run(new: NewRun, source: &VersionSource, now: i64) -> Run {
         payload: new.payload,
         title: None,
         tags: Vec::new(),
-        subject: None,
+        subject: new.subject,
         state: RunState::Running,
         end: None,
         stop_agents: false,
@@ -262,19 +314,85 @@ pub(crate) struct PutRun {
     pub(crate) wake: bool,
 }
 
+/// Why [`put_new_run`] refused to start a new Run.
+pub(crate) enum StartRejection {
+    DeletedKey {
+        workflow: String,
+        key: String,
+    },
+    InvalidPayload {
+        workflow: String,
+        mismatches: Vec<Mismatch>,
+    },
+}
+
+impl<E> From<StartRejection> for RunError<E> {
+    fn from(rejection: StartRejection) -> Self {
+        match rejection {
+            StartRejection::DeletedKey { workflow, key } => Self::DeletedKey { workflow, key },
+            StartRejection::InvalidPayload {
+                workflow,
+                mismatches,
+            } => Self::InvalidPayload {
+                workflow,
+                mismatches,
+            },
+        }
+    }
+}
+
+/// Checks a payload against an optional Workflow payload JSON Schema.
+pub(crate) fn validate_payload(
+    schema: Option<&Value>,
+    payload: &Value,
+) -> Result<(), Vec<Mismatch>> {
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    match validate(schema, payload) {
+        Ok(mismatches) if mismatches.is_empty() => Ok(()),
+        Ok(mismatches) => Err(mismatches),
+        Err(err) => Err(vec![Mismatch {
+            path: err.location,
+            message: err.reason,
+        }]),
+    }
+}
+
+/// Formats a payload schema mismatch list for error messages.
+pub(crate) fn format_payload_error(workflow: &str, mismatches: &[Mismatch]) -> String {
+    let list: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
+    format!(
+        "payload for workflow '{workflow}' doesn't fit its schema: {}",
+        list.join("; ")
+    )
+}
+
 /// Writes a new Run and returns its id, or returns the id of the Run that has its key already.
 pub(crate) fn put_new_run<S: JournalStore>(
     tx: &mut S,
     mut run: Run,
     target: &NewestWorkflow,
-) -> Result<PutRun, S::Error> {
-    if let Some(key) = &run.key
-        && let Some(existing) = tx.run_by_key(&run.workflow, key)?
-    {
-        return Ok(PutRun {
-            id: existing.id,
-            wake: false,
-        });
+) -> Result<Result<PutRun, StartRejection>, S::Error> {
+    if let Some(key) = &run.key {
+        if let Some(existing) = tx.run_by_key(&run.workflow, key)? {
+            return Ok(Ok(PutRun {
+                id: existing.id,
+                wake: false,
+            }));
+        }
+        if tx.deleted_key_receipt(&run.workflow, key)?.is_some() {
+            return Ok(Err(StartRejection::DeletedKey {
+                workflow: run.workflow,
+                key: key.clone(),
+            }));
+        }
+    }
+    if let Err(mismatches) = validate_payload(target.payload.as_ref(), &run.payload) {
+        return Ok(Err(StartRejection::InvalidPayload {
+            workflow: run.workflow,
+            mismatches,
+        }));
     }
     let wake = if let Some(limit) = target.concurrency {
         let outcome = try_acquire_concurrency(tx, &run.workflow, &run.id, limit)?;
@@ -287,7 +405,7 @@ pub(crate) fn put_new_run<S: JournalStore>(
     };
     tx.put_version(&target.source)?;
     tx.put_run(&run)?;
-    Ok(PutRun { id: run.id, wake })
+    Ok(Ok(PutRun { id: run.id, wake }))
 }
 
 /// What cancelling a Run did.

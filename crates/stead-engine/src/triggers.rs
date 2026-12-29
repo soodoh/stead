@@ -9,7 +9,7 @@ use jiff::civil::{Date, Time, Weekday as JiffWeekday};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use serde_json::{Value, json};
 
-use crate::controls::{new_run, newest_workflow, put_new_run};
+use crate::controls::{StartRejection, new_run, newest_workflow, put_new_run};
 use crate::definition::TriggerSpec;
 use crate::duration::parse_duration;
 use crate::engine::{Engine, RunError};
@@ -739,21 +739,28 @@ impl<H: WorkflowHost + 'static> Engine<H> {
                         workflow: fire.workflow.clone(),
                         key: Some(fire.key),
                         payload: fire.payload,
+                        subject: None,
                     };
                     let run = new_run(new, &target.source, now);
-                    let put = put_new_run(tx, run, &target)?;
+                    let put = match put_new_run(tx, run, &target)? {
+                        Ok(put) => Some(put),
+                        Err(StartRejection::DeletedKey { .. }) => None,
+                        Err(rejection) => return Ok(Err(RunError::from(rejection))),
+                    };
                     tx.put_timer(&Timer {
                         target: trigger_target(fire.workflow, fire.trigger),
                         due_at: fire.next_due_at,
                     })?;
-                    if put.id == run_id {
+                    if let Some(put) = put
+                        && put.id == run_id
+                    {
                         started.push((put.id, put.wake));
                     }
                 }
-                Ok(started)
+                Ok(Ok(started))
             })
             .await
-            .map_err(RunError::Journal)?;
+            .map_err(RunError::Journal)??;
 
         let mut ids = Vec::with_capacity(started.len());
         for (id, wake) in started {

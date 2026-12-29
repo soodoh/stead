@@ -14,7 +14,10 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
 
 use crate::console::{ConsoleCapture, ConsoleLevel, ConsoleLog};
-use crate::controls::{NewestWorkflow, finish_run, mark_running, new_run, newest_workflow};
+use crate::controls::{
+    NewestWorkflow, finish_run, format_payload_error, mark_running, new_run, newest_workflow,
+    validate_payload,
+};
 use crate::duration::after;
 use crate::host::{HostError, WorkflowHost};
 use crate::journal::{
@@ -23,7 +26,8 @@ use crate::journal::{
     VersionSource,
 };
 use crate::js::{
-    CallSpec, EngineError, Event, HostCall, JsError, JsRun, Request, RunObserver, Thrown,
+    CallSpec, EngineError, Event, HostCall, HostCallError, JsError, JsRun, Request, RunObserver,
+    Thrown,
 };
 use crate::live::{Interrupt, LiveRuns};
 use crate::load::PinnedModules;
@@ -31,10 +35,14 @@ use crate::queues::{
     merge_wake, release_pool_place, release_run_concurrency, release_run_pools,
     remove_run_call_timers, try_acquire_concurrency, try_acquire_pool,
 };
-use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState};
+use crate::run::{NewRun, Run, RunEnd, RunId, RunOutcome, RunState, RunSummary};
+use crate::schema::Mismatch;
 use crate::triggers::TriggerError;
 use crate::version::VersionHash;
-use crate::writes::{StepWrite, apply, started, written_entry};
+use crate::writes::{
+    EntryVersion, StepWrite, apply, list_runs_with_writes, list_store_entries_with_writes, started,
+    written_entry, written_entry_count,
+};
 
 /// Runs Workflows on a [`WorkflowHost`].
 pub struct Engine<H> {
@@ -63,6 +71,20 @@ pub enum RunError<E> {
     Ending(RunOutcome),
     /// The Run has a live context already.
     Live(RunId),
+    /// A Run of this Workflow with this key was deleted, so the key can't be started again.
+    DeletedKey {
+        /// The Workflow's name.
+        workflow: String,
+        /// The key that belonged to a deleted Run.
+        key: String,
+    },
+    /// The payload did not fit the Workflow's `payload` schema.
+    InvalidPayload {
+        /// The Workflow's name.
+        workflow: String,
+        /// Every mismatch reported by the schema validator.
+        mismatches: Vec<Mismatch>,
+    },
     /// A Workflow declared or kept a Trigger rule that could not be parsed or evaluated.
     InvalidTrigger {
         /// The Workflow's name.
@@ -92,6 +114,14 @@ impl<E: fmt::Display> fmt::Display for RunError<E> {
                 )
             }
             Self::Live(id) => write!(f, "Run '{id}' is running already"),
+            Self::DeletedKey { workflow, key } => write!(
+                f,
+                "cannot start workflow '{workflow}' with key '{key}': a Run with that key was deleted"
+            ),
+            Self::InvalidPayload {
+                workflow,
+                mismatches,
+            } => f.write_str(&format_payload_error(workflow, mismatches)),
             Self::InvalidTrigger {
                 workflow,
                 index,
@@ -362,6 +392,8 @@ enum Waited<E> {
 enum CallFailure<E> {
     /// The workflow gets this one.
     Host(HostError),
+    /// A Run with `(workflow, key)` was deleted, leaving a receipt.
+    DeletedKey { workflow: String, key: String },
     /// The database failed.
     Journal(E),
 }
@@ -1137,7 +1169,10 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     }
                     let result = match result {
                         Ok(answer) => self.take_answer(step, answer).await?,
-                        Err(CallFailure::Host(err)) => Err(err.message),
+                        Err(CallFailure::Host(err)) => Err(HostCallError::Message(err.message)),
+                        Err(CallFailure::DeletedKey { workflow, key }) => {
+                            Err(HostCallError::DeletedKey { workflow, key })
+                        }
                         Err(CallFailure::Journal(err)) => {
                             return Err(Halt::Broken(RunError::Journal(err)));
                         }
@@ -2387,9 +2422,98 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                     Ok(Answer::Value(entry.map(|entry| entry.value)))
                 })
             }
+            HostCall::ReadEntryVersioned { key } => {
+                let writes = self.writes_of(step);
+                let local_version = written_entry_count(writes, &key);
+                if let Some(written) = written_entry(writes, &key) {
+                    let payload = match written {
+                        Some(value) => json!({
+                            "found": true,
+                            "value": value,
+                            "expected": Value::Null,
+                            "localVersion": local_version,
+                        }),
+                        None => json!({
+                            "found": false,
+                            "expected": Value::Null,
+                            "localVersion": local_version,
+                        }),
+                    };
+                    return Ok(Box::pin(ready(Ok(Answer::Value(Some(payload))))));
+                }
+                Box::pin(async move {
+                    let (entry, revision) = host
+                        .transact(move |tx| Ok((tx.store_entry(&key)?, tx.store_revision(&key)?)))
+                        .await
+                        .map_err(CallFailure::Journal)?;
+                    let expected = EntryVersion {
+                        exists: entry.is_some(),
+                        revision,
+                    };
+                    let payload = match entry {
+                        Some(entry) => json!({
+                            "found": true,
+                            "value": entry.value,
+                            "expected": expected,
+                            "localVersion": local_version,
+                        }),
+                        None => json!({
+                            "found": false,
+                            "expected": expected,
+                            "localVersion": local_version,
+                        }),
+                    };
+                    Ok(Answer::Value(Some(payload)))
+                })
+            }
+            HostCall::ReadEntries { prefix } => {
+                let writes = self.writes_of(step).to_vec();
+                Box::pin(async move {
+                    let entries = host
+                        .transact(move |tx| list_store_entries_with_writes(tx, &prefix, &writes))
+                        .await
+                        .map_err(CallFailure::Journal)?;
+                    let list: Vec<Value> = entries
+                        .into_iter()
+                        .map(|(key, value)| json!({ "key": key, "value": value }))
+                        .collect();
+                    Ok(Answer::Value(Some(Value::Array(list))))
+                })
+            }
             HostCall::SetEntry { key, value } => {
-                self.write(step, StepWrite::SetEntry { key, value }).await?;
+                self.write(
+                    step,
+                    StepWrite::SetEntry {
+                        key,
+                        value,
+                        expected: None,
+                    },
+                )
+                .await?;
                 Box::pin(ready(Ok(Answer::Value(None))))
+            }
+            HostCall::UpdateEntry {
+                key,
+                value,
+                expected,
+                local_version,
+            } => {
+                if step.is_some()
+                    && written_entry_count(self.writes_of(step), &key) != local_version
+                {
+                    return Ok(Box::pin(ready(Ok(Answer::Value(Some(json!(false)))))));
+                }
+                let committed = self
+                    .write(
+                        step,
+                        StepWrite::SetEntry {
+                            key,
+                            value,
+                            expected,
+                        },
+                    )
+                    .await?;
+                Box::pin(ready(Ok(Answer::Value(Some(json!(committed))))))
             }
             HostCall::RemoveEntry { key } => {
                 self.write(step, StepWrite::RemoveEntry { key }).await?;
@@ -2399,25 +2523,68 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 workflow,
                 key,
                 payload,
+                subject,
             } => {
                 let folder = host.workflows();
                 let Some(target) = newest_workflow(&folder, &workflow) else {
                     return Ok(refuse(format!("there is no workflow named '{workflow}'")));
                 };
+                if let Some(existing) = started(self.writes_of(step)).find(|other| {
+                    other.workflow == workflow && other.key.as_deref() == Some(key.as_str())
+                }) {
+                    return Ok(Box::pin(ready(Ok(Answer::Value(Some(json!(existing.id)))))));
+                }
                 let new = NewRun {
                     id: host.new_run_id(),
                     workflow,
                     key: Some(key),
                     payload,
+                    subject,
                 };
                 let run = Box::new(new_run(new, &target.source, host.now()));
                 Box::pin(async move {
-                    let existing = run_with_key_of(&*host, &run).await;
-                    Ok(Answer::Start {
-                        existing: existing.map_err(CallFailure::Journal)?,
-                        run,
-                        target: Box::new(target),
-                    })
+                    match key_status(&*host, &run)
+                        .await
+                        .map_err(CallFailure::Journal)?
+                    {
+                        KeyStatus::Existing(id) => Ok(Answer::Start {
+                            existing: Some(id),
+                            run,
+                            target: Box::new(target),
+                        }),
+                        KeyStatus::Deleted => Err(CallFailure::DeletedKey {
+                            workflow: run.workflow,
+                            key: run.key.expect("start() always supplies a key"),
+                        }),
+                        KeyStatus::Free => {
+                            if let Err(mismatches) =
+                                validate_payload(target.payload.as_ref(), &run.payload)
+                            {
+                                let message = format_payload_error(&run.workflow, &mismatches);
+                                return Err(CallFailure::Host(HostError::new(message)));
+                            }
+                            Ok(Answer::Start {
+                                existing: None,
+                                run,
+                                target: Box::new(target),
+                            })
+                        }
+                    }
+                })
+            }
+            HostCall::Runs { filter } => {
+                let writes = self.writes_of(step).to_vec();
+                let now = host.now();
+                Box::pin(async move {
+                    let runs = host
+                        .transact(move |tx| list_runs_with_writes(tx, &filter, &writes, now))
+                        .await
+                        .map_err(CallFailure::Journal)?;
+                    let summaries: Vec<RunSummary> =
+                        runs.iter().map(RunSummary::from_run).collect();
+                    let value =
+                        serde_json::to_value(summaries).expect("RunSummary is plain JSON data");
+                    Ok(Answer::Value(Some(value)))
                 })
             }
             HostCall::Cancel { run, reason } => {
@@ -2448,7 +2615,7 @@ impl<H: WorkflowHost + 'static> Drive<H> {
         &mut self,
         step: Option<String>,
         answer: Answer,
-    ) -> Result<Result<Option<Value>, String>, Halt<H::JournalError>> {
+    ) -> Result<Result<Option<Value>, HostCallError>, Halt<H::JournalError>> {
         let step = step.as_deref();
         match answer {
             Answer::Value(value) => Ok(Ok(value)),
@@ -2478,10 +2645,18 @@ impl<H: WorkflowHost + 'static> Drive<H> {
                 if self.write(step, start).await? {
                     return Ok(Ok(Some(json!(run.id))));
                 }
-                // Another Run took the key in the meantime.
-                let existing = run_with_key_of(&*self.host, &run).await;
-                let existing = existing.map_err(|err| Halt::Broken(RunError::Journal(err)))?;
-                Ok(Ok(existing.map(|id| json!(id))))
+                // Another Run took or deleted the key in the meantime.
+                match key_status(&*self.host, &run)
+                    .await
+                    .map_err(|err| Halt::Broken(RunError::Journal(err)))?
+                {
+                    KeyStatus::Existing(id) => Ok(Ok(Some(json!(id)))),
+                    KeyStatus::Deleted => Ok(Err(HostCallError::DeletedKey {
+                        workflow: run.workflow,
+                        key: run.key.expect("start() always supplies a key"),
+                    })),
+                    KeyStatus::Free => Ok(Ok(None)),
+                }
             }
         }
     }
@@ -2721,17 +2896,29 @@ impl<H: WorkflowHost + 'static> Drive<H> {
     }
 }
 
-/// The id of the Run that already has the key of a new one.
-async fn run_with_key_of<H: WorkflowHost>(
-    host: &H,
-    new: &Run,
-) -> Result<Option<RunId>, H::JournalError> {
+/// Whether a `(workflow, key)` pair is free, held by an existing Run, or retired by a deleted
+/// Run's receipt.
+enum KeyStatus {
+    Free,
+    Existing(RunId),
+    Deleted,
+}
+
+async fn key_status<H: WorkflowHost>(host: &H, new: &Run) -> Result<KeyStatus, H::JournalError> {
     let (workflow, key) = (new.workflow.clone(), new.key.clone());
-    let run = host.transact(move |tx| match key {
-        Some(key) => tx.run_by_key(&workflow, &key),
-        None => Ok(None),
-    });
-    Ok(run.await?.map(|run| run.id))
+    host.transact(move |tx| {
+        let Some(key) = key else {
+            return Ok(KeyStatus::Free);
+        };
+        if let Some(existing) = tx.run_by_key(&workflow, &key)? {
+            return Ok(KeyStatus::Existing(existing.id));
+        }
+        if tx.deleted_key_receipt(&workflow, &key)?.is_some() {
+            return Ok(KeyStatus::Deleted);
+        }
+        Ok(KeyStatus::Free)
+    })
+    .await
 }
 
 /// Keeps what a Run's code reads and writes between commits: clock values until the next one, and
