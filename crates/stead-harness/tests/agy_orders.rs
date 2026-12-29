@@ -473,33 +473,34 @@ impl World {
             {
                 defects.insert(Defect::MessagedNestedAnswer);
             }
-            // A child-transcript stop and a later root `send_message` read without a poll in
-            // between cannot be ordered across the two transcripts (nor can a live stop know of an
-            // unread child kill ahead of a live root `send_message`).
-            if !is_live
-                && by != Parent
-                && has(&self.acts[stop.index + 1..], Message(Parent, who), |sent| {
-                    self.one_read(stop, sent)
-                })
-            {
-                defects.insert(Defect::UntellableOrder);
-            }
-            if is_live
-                && is_read(Start(who))
-                && before.iter().any(|child_stop| {
-                    child_stop.action.caller().is_some_and(|by| by != Parent)
-                        && child_stop.action.stops(who)
-                        && child_stop.end > read
-                        && has(
-                            &before[child_stop.index + 1..],
-                            Message(Parent, who),
-                            |sent| sent.live == LiveReport::Reported,
-                        )
-                })
-            {
-                defects.insert(Defect::UntellableOrder);
-            }
+            // A child-transcript stop of an idle nested Subagent and a later root `send_message`
+            // read without a poll in between cannot be ordered across the two transcripts (nor can
+            // a live stop know of an unread child kill ahead of a live root `send_message`).
             if !is_running {
+                if !is_live
+                    && by != Parent
+                    && has(&self.acts[stop.index + 1..], Message(Parent, who), |sent| {
+                        self.one_read(stop, sent)
+                    })
+                {
+                    defects.insert(Defect::UntellableOrder);
+                }
+                if is_live
+                    && is_read(Start(who))
+                    && before.iter().any(|child_stop| {
+                        child_stop.action.caller().is_some_and(|by| by != Parent)
+                            && child_stop.action.stops(who)
+                            && !child_stop.was_running[who as usize]
+                            && child_stop.end > read
+                            && has(
+                                &before[child_stop.index + 1..],
+                                Message(Parent, who),
+                                |sent| sent.live == LiveReport::Reported,
+                            )
+                    })
+                {
+                    defects.insert(Defect::UntellableOrder);
+                }
                 if let Some(answer) = answers().next_back() {
                     // The session's own agent messaged it in the run that its last answer ended.
                     let earlier = &before[..answer.index];
