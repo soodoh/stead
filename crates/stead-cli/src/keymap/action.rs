@@ -101,6 +101,7 @@ actions! {
     Open "open" "Open or choose",
     Fold "fold" "Fold, or unfold a group",
     Close "close" "Close",
+    OpenDiffInPager "open_diff_in_pager" "Open the diff in $PAGER",
     EditInEditor "edit_in_editor" "Edit in $EDITOR",
     ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
     Find "find" "Find in the Thread",

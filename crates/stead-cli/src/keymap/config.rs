@@ -39,6 +39,8 @@ pub struct KeysConfig {
     pub composer: ComposerBindings,
     /// Keys for a page, such as Needs you or Usage.
     pub page: PageBindings,
+    /// Keys for the diff View.
+    pub diff: Bindings,
     /// Keys for a popup, and for a page's search field.
     pub popup: Bindings,
     /// Keys for a focused Terminal. Its program gets every other key.
@@ -224,7 +226,7 @@ impl JsonSchema for Remap {
 impl KeysConfig {
     /// Every context's table. The one of every page comes before each page's own, which goes over
     /// it.
-    pub(super) fn tables(&self) -> [(Context, &Bindings); 16] {
+    pub(super) fn tables(&self) -> [(Context, &Bindings); 17] {
         let (composer, page) = (&self.composer, &self.page);
         [
             (Context::Global, &self.global),
@@ -239,6 +241,7 @@ impl KeysConfig {
             (Context::OnPage(Page::Issues), &page.issues),
             (Context::OnPage(Page::Usage), &page.usage),
             (Context::Settings, &page.settings),
+            (Context::Diff, &self.diff),
             (Context::Popup, &self.popup),
             (Context::Terminal, &self.terminal),
             (Context::EndedTerminal, &self.ended_terminal),

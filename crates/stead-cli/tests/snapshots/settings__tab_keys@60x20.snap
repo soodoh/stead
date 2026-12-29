@@ -5,7 +5,7 @@ source: crates/stead-cli/tests/settings.rs
 "────────────────────────────────────────────────────────────"
 "┃ ‹ Harness profiles   Conversation   Appearance   Keys  …› "
 "┃                                                           "
-"┃   ▾ keys                                              21  "
+"┃   ▾ keys                                              22  "
 "┃ ›     preset                               vim · default  "
 "┃       The bindings to start from.                         "
 "┃       ○ config.toml  not set                              "

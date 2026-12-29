@@ -2,10 +2,8 @@
 source: crates/stead-cli/tests/shell.rs
 ---
 "┃ Diff                                           Esc closes "
-"┃                                                           "
-"┃ Diffs aren't built yet.                                   "
-"┃                                                           "
-"┃                                                           "
+"┃  Turn   Thread   Uncommitted   Branch                     "
+"┃ Loading diff…                                             "
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
@@ -20,4 +18,6 @@ source: crates/stead-cli/tests/shell.rs
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
+"┃                                                           "
+"┃ j file  z fold  Tab range  P pager                        "
 " stead  ● local  3/5   1 󰍪                     ◆ 2  F1 keys "
