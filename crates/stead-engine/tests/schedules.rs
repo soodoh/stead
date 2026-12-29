@@ -1403,7 +1403,8 @@ struct ExecState {
     pending: BTreeMap<u64, PendingExec>,
     /// All active live execs: `exec_id -> (run_idx, call_tag)`.
     active_exec_runs: BTreeMap<u64, (usize, String)>,
-    /// Active top-level `onEnd` direct host calls (outside awaited Pools): `exec_id -> run_idx`.
+    /// Active `onEnd` direct host calls (`step: None` / `open_top_level_host_calls` in
+    /// `engine.rs:2228-2233`): `exec_id -> run_idx`.
     active_on_end_direct_execs: BTreeMap<u64, usize>,
     /// Active live execs per awaited Pool: `pool -> (exec_id -> run_idx)`.
     active_awaited_pool_execs: BTreeMap<PoolId, BTreeMap<u64, usize>>,
@@ -1421,6 +1422,18 @@ struct ExecState {
     /// `onEnd` direct host call holding a Pool ahead of a peer (R3-1).
     restarted_once: bool,
     observed_features: BTreeSet<ObservedFeature>,
+}
+
+struct LiveExecInfo<'a> {
+    exec_id: u64,
+    run_idx: usize,
+    call_tag: String,
+    is_top_level_on_end_direct: bool,
+    tracked_awaited_pools: &'a [PoolId],
+    version_cap: Option<u32>,
+    retrying_failed: u32,
+    witness_r31: bool,
+    ownership_err: Option<String>,
 }
 
 impl ExecState {
@@ -1454,19 +1467,18 @@ impl ExecState {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn register_live_exec(
-        &mut self,
-        exec_id: u64,
-        run_idx: usize,
-        call_tag: String,
-        is_top_level_on_end_direct: bool,
-        tracked_awaited_pools: &[PoolId],
-        version_cap: Option<u32>,
-        retrying_failed: u32,
-        witness_r31: bool,
-        ownership_err: Option<String>,
-    ) {
+    fn register_live_exec(&mut self, info: LiveExecInfo<'_>) {
+        let LiveExecInfo {
+            exec_id,
+            run_idx,
+            call_tag,
+            is_top_level_on_end_direct,
+            tracked_awaited_pools,
+            version_cap,
+            retrying_failed,
+            witness_r31,
+            ownership_err,
+        } = info;
         if retrying_failed > 0 {
             self.saw_step_retry_attempt = true;
         }
@@ -1577,19 +1589,63 @@ impl Drop for ActiveExecGuard {
     }
 }
 
+/// Awaited control-flow prerequisites that must have completed before a given uncaught close
+/// trigger is reached in a Role's sequential/nested AST.
+#[derive(Debug, Default, Clone)]
+struct ClosePrereqs {
+    /// Lexically enclosing awaited `within` Pools that must already have been entered (and not
+    /// currently waiting `!held` in `run_pool_places`).
+    enclosing_pools: BTreeSet<String>,
+    /// Lexically preceding awaited durable calls (`Step`, `StepTry`, `Sleep`, `Within`, or prior
+    /// `AwaitHandle`) that must have settled (`Done` or `Failed { retry: false }`) and not still
+    /// occupy a `PoolPlace`.
+    calls: BTreeSet<String>,
+    /// Lexically preceding `DirectExec` tags (including inside preceding awaited/caught `within`
+    /// blocks) that must not currently be in flight.
+    direct_execs: BTreeSet<String>,
+}
+
+/// Trigger condition for a call or statement that immediately closes a Role's body/onEnd
+/// (`closed = true` in `engine.rs:966`), used to detect `closed = true && open_host_calls > 0`.
+#[derive(Debug, Clone)]
+enum UncaughtCloseTrigger {
+    /// An uncaught `Op::Step` (`StepKind::Step`, `AwaitMode::Awaited`), `Op::Within`
+    /// (`AwaitMode::Awaited`), or `Op::AwaitHandle` (`caught: false`, non-`StepTry`) outside
+    /// `Caught`/`Unawaited` scopes.
+    Call { name: String, prereqs: ClosePrereqs },
+    /// An uncaught `Op::Throw` (outside `Caught`/`Unawaited`) or `Op::EndBody` (outside
+    /// `Unawaited`), closing the body once all lexically preceding awaited ops have completed.
+    Always { prereqs: ClosePrereqs },
+    /// `Op::ThrowIfFlagUnset` outside `Caught`/`Unawaited`, closing the body once its preceding
+    /// awaited ops have completed and `flag_step` did not settle `Done`.
+    ThrowIfFlagUnset {
+        flag_step: String,
+        prereqs: ClosePrereqs,
+    },
+}
+
+/// Precomputed AST metadata for one `(VersionHash, role, on_end)` program.
+#[derive(Debug, Default)]
+struct RoleAstInfo {
+    /// Pools declared in this AST, used to detect leaked dropped Pools.
+    pools: BTreeSet<PoolId>,
+    /// Call names lexically inside each `within(pool)` body.
+    pool_inner_calls: BTreeMap<PoolId, BTreeSet<String>>,
+    /// Call names spawned with `AwaitMode::Unawaited` (or inside an unawaited `within`).
+    unawaited_calls: BTreeSet<String>,
+    /// Uncaught failure / early-end triggers that set `closed = true` while another host call may
+    /// still be open.
+    uncaught_closes: Vec<UncaughtCloseTrigger>,
+    /// Steps with `late_throw_on_marker: true` that arm a non-durable in-memory JS microtask
+    /// (`lateGate.then(() => throw)`) once settled with a `"late"` marker.
+    late_throw_steps: BTreeSet<String>,
+}
+
 struct CompiledScenario {
     folders: Vec<LoadedFolder>,
     version_concurrency_by_hash: BTreeMap<VersionHash, Option<u32>>,
-    /// Pools declared in each `(version, role, on_end)` AST, used to detect leaked dropped Pools.
-    version_role_pools: BTreeMap<(VersionHash, String, bool), BTreeSet<PoolId>>,
-    /// Call names lexically inside each `within(pool)` body in `(version, role, on_end, pool)`.
-    version_pool_inner_calls: BTreeMap<(VersionHash, String, bool, PoolId), BTreeSet<String>>,
-    /// Call names spawned with `AwaitMode::Unawaited` (or inside an unawaited `within`) per
-    /// `(version, role, on_end)`.
-    version_unawaited_calls: BTreeMap<(VersionHash, String, bool), BTreeSet<String>>,
-    /// Call names whose failure is uncaught (cannot be swallowed by `try/catch` in the role body),
-    /// used to detect when a Run is in `closed = true && open_host_calls > 0` shutdown wait.
-    version_uncaught_calls: BTreeMap<(VersionHash, String, bool), BTreeSet<String>>,
+    /// Per-`(version, role, on_end)` precomputed AST metadata.
+    role_ast: BTreeMap<(VersionHash, String, bool), RoleAstInfo>,
 }
 
 fn collect_call_names(ops: &[Op], out: &mut BTreeSet<String>) {
@@ -1612,77 +1668,182 @@ fn collect_call_names(ops: &[Op], out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_step_try_names(ops: &[Op], out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::Step {
+                name,
+                kind: StepKind::StepTry,
+                ..
+            } => {
+                out.insert(name.clone());
+            }
+            Op::Within { body, .. } => collect_step_try_names(body, out),
+            Op::Parallel { branches } => {
+                for branch in branches {
+                    collect_step_try_names(branch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_awaited_direct_exec_tags(ops: &[Op], out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::DirectExec { tag, .. } => {
+                out.insert(tag.clone());
+            }
+            Op::Within { mode, body, .. } => {
+                if !matches!(mode, AwaitMode::Unawaited { .. }) {
+                    collect_awaited_direct_exec_tags(body, out);
+                }
+            }
+            Op::Parallel { branches } => {
+                for branch in branches {
+                    collect_awaited_direct_exec_tags(branch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn collect_role_ast_info(
     ops: &[Op],
     inside_unawaited_within: bool,
     inside_caught: bool,
-    pools: &mut BTreeSet<PoolId>,
-    pool_bodies: &mut BTreeMap<PoolId, BTreeSet<String>>,
-    unawaited: &mut BTreeSet<String>,
-    uncaught: &mut BTreeSet<String>,
+    step_try_names: &BTreeSet<String>,
+    prereqs: &mut ClosePrereqs,
+    info: &mut RoleAstInfo,
 ) {
     for op in ops {
         match op {
             Op::Step {
-                name, kind, mode, ..
+                name,
+                kind,
+                mode,
+                late_throw_on_marker,
+                ..
             } => {
-                if inside_unawaited_within || matches!(mode, AwaitMode::Unawaited { .. }) {
-                    unawaited.insert(name.clone());
+                if *late_throw_on_marker {
+                    info.late_throw_steps.insert(name.clone());
                 }
+                if inside_unawaited_within || matches!(mode, AwaitMode::Unawaited { .. }) {
+                    info.unawaited_calls.insert(name.clone());
+                }
+                // Only awaited `step` calls outside `Caught`/`Unawaited` scopes immediately close
+                // the body on failure (`step.try` never throws, and detached/unawaited rejections
+                // are only harvested once `at_rest` in `engine.rs:1061-1067`).
                 if !inside_caught
+                    && !inside_unawaited_within
                     && *kind == StepKind::Step
-                    && matches!(
-                        mode,
-                        AwaitMode::Awaited | AwaitMode::Unawaited { detached: true }
-                    )
+                    && matches!(mode, AwaitMode::Awaited)
                 {
-                    uncaught.insert(name.clone());
+                    info.uncaught_closes.push(UncaughtCloseTrigger::Call {
+                        name: name.clone(),
+                        prereqs: prereqs.clone(),
+                    });
+                }
+                if matches!(mode, AwaitMode::Awaited | AwaitMode::Caught) {
+                    prereqs.calls.insert(name.clone());
                 }
             }
+            Op::Sleep { name, .. } => {
+                prereqs.calls.insert(name.clone());
+            }
+            Op::DirectExec { tag, .. } => {
+                prereqs.direct_execs.insert(tag.clone());
+            }
             Op::AwaitHandle { handle, caught, .. } => {
-                if !inside_caught && !*caught {
-                    uncaught.insert(handle.clone());
+                if !inside_caught
+                    && !inside_unawaited_within
+                    && !*caught
+                    && !step_try_names.contains(handle)
+                {
+                    info.uncaught_closes.push(UncaughtCloseTrigger::Call {
+                        name: handle.clone(),
+                        prereqs: prereqs.clone(),
+                    });
                 }
+                prereqs.calls.insert(handle.clone());
             }
             Op::Within {
                 pool, mode, body, ..
             } => {
-                pools.insert(*pool);
-                let inner_names = pool_bodies.entry(*pool).or_default();
+                info.pools.insert(*pool);
+                let inner_names = info.pool_inner_calls.entry(*pool).or_default();
                 collect_call_names(body, inner_names);
                 let child_unawaited =
                     inside_unawaited_within || matches!(mode, AwaitMode::Unawaited { .. });
                 if child_unawaited {
-                    unawaited.insert(pool.name().to_owned());
+                    info.unawaited_calls.insert(pool.name().to_owned());
                 }
                 let child_caught = inside_caught || matches!(mode, AwaitMode::Caught);
-                if !child_caught && matches!(mode, AwaitMode::Awaited) {
-                    uncaught.insert(pool.name().to_owned());
+                if !child_caught && !child_unawaited && matches!(mode, AwaitMode::Awaited) {
+                    info.uncaught_closes.push(UncaughtCloseTrigger::Call {
+                        name: pool.name().to_owned(),
+                        prereqs: prereqs.clone(),
+                    });
+                }
+                let mut child_prereqs = prereqs.clone();
+                if matches!(mode, AwaitMode::Awaited | AwaitMode::Caught) {
+                    child_prereqs.enclosing_pools.insert(pool.name().to_owned());
                 }
                 collect_role_ast_info(
                     body,
                     child_unawaited,
                     child_caught,
-                    pools,
-                    pool_bodies,
-                    unawaited,
-                    uncaught,
+                    step_try_names,
+                    &mut child_prereqs,
+                    info,
                 );
+                if matches!(mode, AwaitMode::Awaited | AwaitMode::Caught) {
+                    prereqs.calls.insert(pool.name().to_owned());
+                    collect_awaited_direct_exec_tags(body, &mut prereqs.direct_execs);
+                }
             }
             Op::Parallel { branches } => {
+                let base_prereqs = prereqs.clone();
                 for branch in branches {
+                    let mut branch_prereqs = base_prereqs.clone();
                     collect_role_ast_info(
                         branch,
                         inside_unawaited_within,
                         inside_caught,
-                        pools,
-                        pool_bodies,
-                        unawaited,
-                        uncaught,
+                        step_try_names,
+                        &mut branch_prereqs,
+                        info,
                     );
+                    prereqs.calls.extend(branch_prereqs.calls);
+                    prereqs.direct_execs.extend(branch_prereqs.direct_execs);
                 }
             }
-            _ => {}
+            Op::Throw(_) => {
+                if !inside_caught && !inside_unawaited_within {
+                    info.uncaught_closes.push(UncaughtCloseTrigger::Always {
+                        prereqs: prereqs.clone(),
+                    });
+                }
+            }
+            Op::ThrowIfFlagUnset { flag_step, .. } => {
+                if !inside_caught && !inside_unawaited_within {
+                    info.uncaught_closes
+                        .push(UncaughtCloseTrigger::ThrowIfFlagUnset {
+                            flag_step: flag_step.clone(),
+                            prereqs: prereqs.clone(),
+                        });
+                }
+            }
+            Op::EndBody { .. } => {
+                if !inside_unawaited_within {
+                    info.uncaught_closes.push(UncaughtCloseTrigger::Always {
+                        prereqs: prereqs.clone(),
+                    });
+                }
+            }
+            Op::SetTitle(_) | Op::SetTags(_) | Op::SetSubject(_) => {}
         }
     }
 }
@@ -1693,10 +1854,7 @@ async fn compile_scenario(
 ) -> CompiledScenario {
     let mut folders = Vec::with_capacity(scenario.versions.len());
     let mut version_concurrency_by_hash = BTreeMap::new();
-    let mut version_role_pools = BTreeMap::new();
-    let mut version_pool_inner_calls = BTreeMap::new();
-    let mut version_unawaited_calls = BTreeMap::new();
-    let mut version_uncaught_calls = BTreeMap::new();
+    let mut role_ast = BTreeMap::new();
     for version in &scenario.versions {
         let ts = version.emit_ts();
         let folder = if let Some(cached) = cache.get(&ts) {
@@ -1711,28 +1869,21 @@ async fn compile_scenario(
         version_concurrency_by_hash.insert(ver_hash.clone(), version.concurrency);
         for (role, prog) in &version.roles {
             for (on_end, ops) in [(false, Some(&prog.body)), (true, prog.on_end.as_ref())] {
-                let mut pools = BTreeSet::new();
-                let mut pool_bodies = BTreeMap::new();
-                let mut unawaited = BTreeSet::new();
-                let mut uncaught = BTreeSet::new();
+                let mut info = RoleAstInfo::default();
                 if let Some(ops) = ops {
+                    let mut step_try_names = BTreeSet::new();
+                    collect_step_try_names(ops, &mut step_try_names);
+                    let mut prereqs = ClosePrereqs::default();
                     collect_role_ast_info(
                         ops,
                         false,
                         false,
-                        &mut pools,
-                        &mut pool_bodies,
-                        &mut unawaited,
-                        &mut uncaught,
+                        &step_try_names,
+                        &mut prereqs,
+                        &mut info,
                     );
                 }
-                version_role_pools.insert((ver_hash.clone(), role.clone(), on_end), pools);
-                version_unawaited_calls.insert((ver_hash.clone(), role.clone(), on_end), unawaited);
-                version_uncaught_calls.insert((ver_hash.clone(), role.clone(), on_end), uncaught);
-                for (pid, names) in pool_bodies {
-                    version_pool_inner_calls
-                        .insert((ver_hash.clone(), role.clone(), on_end, pid), names);
-                }
+                role_ast.insert((ver_hash.clone(), role.clone(), on_end), info);
             }
         }
         folders.push(folder);
@@ -1740,10 +1891,7 @@ async fn compile_scenario(
     CompiledScenario {
         folders,
         version_concurrency_by_hash,
-        version_role_pools,
-        version_pool_inner_calls,
-        version_unawaited_calls,
-        version_uncaught_calls,
+        role_ast,
     }
 }
 
@@ -1754,11 +1902,13 @@ struct RunOutcomeReport {
     /// Monotonic step coordinates (`0..`) across explicit `ops` AND `drain` rounds where all active
     /// drives are resting with no pending wakes, due timers, or unapplied `upgrade_to`.
     equivalence_cuts: Vec<usize>,
-    /// True when an explicit `ScheduleOp::Restart` happened while a Run had already committed an
-    /// uncaught failure and was only draining an in-flight unawaited host call (`engine.rs:1045`).
-    /// Crashing there kills the in-flight unawaited host call before commit whereas uninterrupted
-    /// execution lets it commit before pausing, so strict order/trace equality does not apply.
-    restarted_during_unawaited_shutdown: bool,
+    /// Run indices where an explicit `ScheduleOp::Restart` happened while that Run had already
+    /// closed its body (`closed = true`) and was only draining an in-flight unawaited host call
+    /// (`engine.rs:1045`). Crashing there kills the in-flight unawaited host call before commit
+    /// whereas uninterrupted execution lets it commit before pausing, so strict order/trace
+    /// equality does not apply to those affected Runs (unaffected peer Runs still require full
+    /// causal `RunSnapshot` equality up to shared-clock `Date.now()` timestamps).
+    restarted_during_unawaited_shutdown: BTreeSet<usize>,
 }
 
 /// Per-Run journal history tracked by [`Runner`] to witness state-machine transitions directly
@@ -1810,7 +1960,7 @@ struct Runner<'a> {
     /// cut points work uniformly across both phases.
     step_seq: usize,
     equivalence_cuts: Vec<usize>,
-    restarted_during_unawaited_shutdown: bool,
+    restarted_during_unawaited_shutdown: BTreeSet<usize>,
 }
 
 impl<'a> Runner<'a> {
@@ -1865,7 +2015,7 @@ impl<'a> Runner<'a> {
             witness: WitnessTracker::default(),
             step_seq: 0,
             equivalence_cuts: Vec::new(),
-            restarted_during_unawaited_shutdown: false,
+            restarted_during_unawaited_shutdown: BTreeSet::new(),
         }
     }
 
@@ -1914,22 +2064,28 @@ impl<'a> Runner<'a> {
         })
     }
 
-    async fn has_uncaught_failure_shutdown(&self) -> bool {
-        let pending_runs: BTreeSet<usize> = self
-            .exec_state
-            .borrow()
-            .pending
-            .values()
-            .map(|p| p.gate.run)
-            .collect();
+    async fn runs_in_uncaught_failure_shutdown(&self) -> BTreeSet<usize> {
+        let (pending_runs, active_exec_tags_by_run): (
+            BTreeSet<usize>,
+            BTreeMap<usize, BTreeSet<String>>,
+        ) = {
+            let st = self.exec_state.borrow();
+            let pending_runs = st.pending.values().map(|p| p.gate.run).collect();
+            let mut active = BTreeMap::<usize, BTreeSet<String>>::new();
+            for &(r, ref tag) in st.active_exec_runs.values() {
+                active.entry(r).or_default().insert(tag.clone());
+            }
+            (pending_runs, active)
+        };
+        let mut shutdown_runs = BTreeSet::new();
         for idx in pending_runs {
             if !self.live_drives.contains_key(&idx) {
                 continue;
             }
             let id = self.run_ids[idx].clone();
-            let (run_opt, calls) = self
+            let (run_opt, calls, places) = self
                 .host
-                .transact(move |tx| Ok((tx.run(&id)?, tx.calls(&id)?)))
+                .transact(move |tx| Ok((tx.run(&id)?, tx.calls(&id)?, tx.run_pool_places(&id)?)))
                 .await
                 .unwrap();
             let Some(run) = run_opt else {
@@ -1938,25 +2094,68 @@ impl<'a> Runner<'a> {
             if run.state != RunState::Running {
                 continue;
             }
+            let on_end = run.end.is_some();
             let role = &self.scenario.runs[idx].role;
-            let uncaught = self.compiled.version_uncaught_calls.get(&(
-                run.version.clone(),
-                role.clone(),
-                run.end.is_some(),
-            ));
-            let has_committed_uncaught_failure = calls.iter().any(|c| {
-                c.on_end == run.end.is_some()
-                    && uncaught.is_some_and(|set| set.contains(&c.name))
-                    && matches!(
-                        c.settled.as_ref().map(|s| &s.outcome),
-                        Some(CallOutcome::Failed { retry: false, .. })
-                    )
+            let Some(ast) =
+                self.compiled
+                    .role_ast
+                    .get(&(run.version.clone(), role.clone(), on_end))
+            else {
+                continue;
+            };
+            let active_tags = active_exec_tags_by_run.get(&idx);
+            let prereqs_met = |prereqs: &ClosePrereqs| -> bool {
+                prereqs.enclosing_pools.iter().all(|pool| {
+                    calls
+                        .iter()
+                        .any(|c| c.on_end == on_end && c.name == *pool && c.entered_order.is_some())
+                        && !places.iter().any(|p| p.pool == *pool && !p.held)
+                }) && prereqs.calls.iter().all(|name| {
+                    calls.iter().any(|c| {
+                        c.on_end == on_end
+                            && c.name == *name
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(
+                                    CallOutcome::Done { .. }
+                                        | CallOutcome::Failed { retry: false, .. }
+                                )
+                            )
+                    }) && !places.iter().any(|p| p.pool == *name)
+                }) && prereqs
+                    .direct_execs
+                    .iter()
+                    .all(|tag| !active_tags.is_some_and(|tags| tags.contains(tag)))
+            };
+            let is_closed = ast.uncaught_closes.iter().any(|trigger| match trigger {
+                UncaughtCloseTrigger::Call { name, prereqs } => {
+                    calls.iter().any(|c| {
+                        c.on_end == on_end
+                            && c.name == *name
+                            && c.kind != CallKind::StepTry
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(CallOutcome::Failed { retry: false, .. })
+                            )
+                    }) && prereqs_met(prereqs)
+                }
+                UncaughtCloseTrigger::Always { prereqs } => prereqs_met(prereqs),
+                UncaughtCloseTrigger::ThrowIfFlagUnset { flag_step, prereqs } => {
+                    !calls.iter().any(|c| {
+                        c.on_end == on_end
+                            && c.name == *flag_step
+                            && matches!(
+                                c.settled.as_ref().map(|s| &s.outcome),
+                                Some(CallOutcome::Done { .. })
+                            )
+                    }) && prereqs_met(prereqs)
+                }
             });
-            if has_committed_uncaught_failure {
-                return true;
+            if is_closed {
+                shutdown_runs.insert(idx);
             }
         }
-        false
+        shutdown_runs
     }
 
     async fn maybe_inject_restarts(
@@ -1977,6 +2176,53 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
+    /// True while any active `Running` drive has an already-settled `late_throw_on_marker` Step
+    /// whose `"late"` marker armed a non-durable in-memory `lateGate.then(() => throw)` closure
+    /// that has not yet been released by `releaseLate()`. Crashing during that window discards the
+    /// leaked microtask because replay skips already-settled `Done` Step bodies.
+    async fn has_armed_in_memory_late_throw(&self) -> bool {
+        for &idx in self.live_drives.keys() {
+            let id = self.run_ids[idx].clone();
+            let (run_opt, calls) = self
+                .host
+                .transact(move |tx| Ok((tx.run(&id)?, tx.calls(&id)?)))
+                .await
+                .unwrap();
+            let Some(run) = run_opt else {
+                continue;
+            };
+            if run.state != RunState::Running {
+                continue;
+            }
+            let on_end = run.end.is_some();
+            let role = &self.scenario.runs[idx].role;
+            let Some(ast) =
+                self.compiled
+                    .role_ast
+                    .get(&(run.version.clone(), role.clone(), on_end))
+            else {
+                continue;
+            };
+            if ast.late_throw_steps.is_empty() {
+                continue;
+            }
+            let armed = calls.iter().any(|c| {
+                c.on_end == on_end
+                    && ast.late_throw_steps.contains(&c.name)
+                    && matches!(
+                        c.settled.as_ref().map(|s| &s.outcome),
+                        Some(CallOutcome::Done {
+                            value: Some(Value::String(s))
+                        }) if s.contains("late")
+                    )
+            });
+            if armed {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn is_equivalence_cut_point(&self) -> bool {
         if self.live_drives.is_empty() {
             return false;
@@ -1986,7 +2232,9 @@ impl<'a> Runner<'a> {
                 return false;
             }
         }
-        if self.has_uncaught_failure_shutdown().await {
+        if !self.runs_in_uncaught_failure_shutdown().await.is_empty()
+            || self.has_armed_in_memory_late_throw().await
+        {
             return false;
         }
         let now = self.host.now();
@@ -2224,9 +2472,8 @@ impl<'a> Runner<'a> {
     }
 
     async fn perform_restart(&mut self, reverse_reattach: bool) -> Result<(), Violation> {
-        if self.has_uncaught_failure_shutdown().await {
-            self.restarted_during_unawaited_shutdown = true;
-        }
+        self.restarted_during_unawaited_shutdown
+            .extend(self.runs_in_uncaught_failure_shutdown().await);
         self.snapshot_pre_restart_witnesses().await;
         // Capture `(run_idx, was_polled)` BEFORE `drop_live_engine` / `ensure_drive` resets
         // `has_polled`, so every previously driven Run genuinely replays back to rest!
@@ -2284,6 +2531,11 @@ impl<'a> Runner<'a> {
                 return Ok(false);
             }
         }
+        // Drain any host wakes queued prior to polling (such as the wake emitted by
+        // `Engine::start`/`resume`/`resume_latest`/`upgrade`/`cancel`) into `waker_flag` BEFORE
+        // polling `run_idx`, so the wake meant to schedule THIS poll is consumed by
+        // `waker_flag.take()` instead of remaining stale after `run_idx` parks at rest.
+        self.drain_host_wakes();
         // When `activate_due_resumes` attached a drive for a due `TimerTarget::Resume`, the
         // journaled Run stays `Paused` until `Loaded::begin` transitions it on this first poll.
         // Advance `resume_epoch` here (never before polling) so a `Restart` or explicit `Resume`
@@ -2777,9 +3029,9 @@ impl<'a> Runner<'a> {
                 let role = &self.scenario.runs[idx].role;
                 let pool_dropped = self
                     .compiled
-                    .version_role_pools
+                    .role_ast
                     .get(&(run.version.clone(), role.clone(), run.end.is_some()))
-                    .is_some_and(|allowed| !allowed.contains(&pid));
+                    .is_some_and(|ast| !ast.pools.contains(&pid));
                 let peer_acquired = pools[&pid].iter().any(|p| p.run != run.id && p.held)
                     || waiting_peers.iter().any(|&peer_idx| {
                         runs[peer_idx].1.iter().any(|c| {
@@ -2940,11 +3192,11 @@ impl<'a> Runner<'a> {
                 if let Some(outer_order) = peer_held_done_pool_order {
                     let has_other_held_pool = places.iter().any(|p| p.held);
                     let role = &self.scenario.runs[idx].role;
-                    let unawaited_set = self.compiled.version_unawaited_calls.get(&(
-                        run.version.clone(),
-                        role.clone(),
-                        run.end.is_some(),
-                    ));
+                    let unawaited_set = self
+                        .compiled
+                        .role_ast
+                        .get(&(run.version.clone(), role.clone(), run.end.is_some()))
+                        .map(|ast| &ast.unawaited_calls);
                     if has_other_held_pool {
                         let has_retried_unawaited_exec = active_exec_tags[idx].iter().any(|tag| {
                             unawaited_set.is_some_and(|set| set.contains(tag))
@@ -3042,12 +3294,11 @@ impl<'a> Runner<'a> {
                     && matches!(settled.outcome, CallOutcome::Done { .. })
                     && let Some(pid) = PoolId::from_name(&p.name)
                 {
-                    let inner_names = self.compiled.version_pool_inner_calls.get(&(
-                        run.version.clone(),
-                        role.clone(),
-                        p.on_end,
-                        pid,
-                    ));
+                    let inner_names = self
+                        .compiled
+                        .role_ast
+                        .get(&(run.version.clone(), role.clone(), p.on_end))
+                        .and_then(|ast| ast.pool_inner_calls.get(&pid));
                     let is_external = |name: &str| {
                         name != p.name && inner_names.is_none_or(|set| !set.contains(name))
                     };
@@ -3165,9 +3416,9 @@ impl<'a> Runner<'a> {
                 self.coverage.nested_pools_held += 1;
             }
             // Mid-run dropped-Pool leak check (Invariant 3 / B4/R2-1b): once a Run has been polled
-            // to rest on a version without an unapplied `upgrade_to` and has no in-flight top-level
-            // `onEnd` direct host call (R3-1), it must not keep holding a Pool absent from its
-            // current WorkflowVersion AST.
+            // to rest on a version without an unapplied `upgrade_to` and has no in-flight `onEnd`
+            // direct host call (`open_top_level_host_calls > 0` in `engine.rs:2228-2233`, R3-1), it
+            // must not keep holding a Pool absent from its current WorkflowVersion AST.
             let polled_and_resting = self.has_polled[idx]
                 && self
                     .live_drives
@@ -3186,14 +3437,14 @@ impl<'a> Runner<'a> {
                     .any(|&r| r == idx);
                 if !has_live_on_end_direct {
                     let role = &self.scenario.runs[idx].role;
-                    if let Some(allowed) = self.compiled.version_role_pools.get(&(
+                    if let Some(ast) = self.compiled.role_ast.get(&(
                         run.version.clone(),
                         role.clone(),
                         run.end.is_some(),
                     )) {
                         for place in &held_places {
                             if let Some(pid) = PoolId::from_name(&place.pool)
-                                && !allowed.contains(&pid)
+                                && !ast.pools.contains(&pid)
                             {
                                 return Err(Violation::new(
                                     ViolationKind::Leak,
@@ -3506,8 +3757,10 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 .await
                 .unwrap();
 
+            // Matches `engine.rs:2228-2233` (`open_top_level_host_calls` counts every direct host
+            // call with `step: None`, including inside `within` in `onEnd`).
             let is_top_level_on_end_direct =
-                phase == ExecPhase::OnEnd && exec_kind == ExecKind::Direct && awaited_pools.is_empty();
+                phase == ExecPhase::OnEnd && exec_kind == ExecKind::Direct;
             let tracked_awaited_pools = if must_hold_awaited {
                 awaited_pools
             } else {
@@ -3522,17 +3775,17 @@ fn install_exec_script(host: &Rc<MemoryHost>, state: Rc<RefCell<ExecState>>) {
                 is_top_level_on_end_direct,
             };
 
-            state.borrow_mut().register_live_exec(
+            state.borrow_mut().register_live_exec(LiveExecInfo {
                 exec_id,
                 run_idx,
-                call_tag.clone(),
+                call_tag: call_tag.clone(),
                 is_top_level_on_end_direct,
-                &tracked_awaited_pools,
+                tracked_awaited_pools: &tracked_awaited_pools,
                 version_cap,
                 retrying_failed,
                 witness_r31,
                 ownership_err,
-            );
+            });
 
             let gate = GateKey::new(run_idx, call_tag.clone());
             std::future::poll_fn(|cx| {
@@ -3599,6 +3852,89 @@ fn map_equivalence_err(context: &str, v: Violation) -> Violation {
     )
 }
 
+fn normalize_title_clock(title: &str) -> String {
+    title
+        .split(':')
+        .map(|seg| {
+            if seg.len() >= 12 && seg.bytes().all(|b| b.is_ascii_digit()) {
+                "<ts>"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn normalize_metadata_clock(meta: &MetadataSnapshot) -> MetadataSnapshot {
+    let mut normalized = meta.clone();
+    if let MetadataChange::Title(ref title) = normalized.change {
+        normalized.change = MetadataChange::Title(normalize_title_clock(title));
+    }
+    normalized
+}
+
+/// Compares two [`RunSnapshot`]s for full causal/journal equality while tolerating only raw
+/// wall-clock `Date.now()` value shifts (in `clock_reads` values and embedded epoch-ms timestamps
+/// in `title` / `MetadataChange::Title`).
+fn run_matches_up_to_clock(expected: &RunSnapshot, actual: &RunSnapshot) -> bool {
+    expected.state == actual.state
+        && expected.end == actual.end
+        && expected.result == actual.result
+        && expected.error_name == actual.error_name
+        && expected.error_message == actual.error_message
+        && expected.title.as_deref().map(normalize_title_clock)
+            == actual.title.as_deref().map(normalize_title_clock)
+        && expected.tags == actual.tags
+        && expected.subject == actual.subject
+        && expected.calls == actual.calls
+        && expected.metadata_updates.len() == actual.metadata_updates.len()
+        && expected
+            .metadata_updates
+            .iter()
+            .zip(&actual.metadata_updates)
+            .all(|(e, a)| normalize_metadata_clock(e) == normalize_metadata_clock(a))
+        && expected.clock_reads.len() == actual.clock_reads.len()
+        && expected.clock_reads.keys().eq(actual.clock_reads.keys())
+}
+
+fn check_store_and_run_set<'a>(
+    context: &str,
+    expected: &'a JournalSnapshot,
+    actual: &'a JournalSnapshot,
+) -> Result<Vec<(&'a String, &'a RunSnapshot, &'a RunSnapshot)>, Violation> {
+    if expected.store != actual.store {
+        return Err(Violation::new(
+            ViolationKind::RestartEquivalence,
+            format!(
+                "RESTART EQUIVALENCE (Invariant 4) {context} store mismatch:\n  expected: {:?}\n  actual:   {:?}",
+                expected.store, actual.store
+            ),
+        ));
+    }
+    if expected.runs.len() != actual.runs.len() {
+        return Err(Violation::new(
+            ViolationKind::RestartEquivalence,
+            format!(
+                "RESTART EQUIVALENCE (Invariant 4) {context} Run set mismatch:\n  expected: {:?}\n  actual:   {:?}",
+                expected.runs.keys().collect::<Vec<_>>(),
+                actual.runs.keys().collect::<Vec<_>>()
+            ),
+        ));
+    }
+    let mut pairs = Vec::with_capacity(expected.runs.len());
+    for (id, exp_run) in &expected.runs {
+        let Some(act_run) = actual.runs.get(id) else {
+            return Err(Violation::new(
+                ViolationKind::RestartEquivalence,
+                format!("RESTART EQUIVALENCE (Invariant 4) {context} snapshot missing Run '{id}'"),
+            ));
+        };
+        pairs.push((id, exp_run, act_run));
+    }
+    Ok(pairs)
+}
+
 async fn run_and_verify(
     scenario: &Scenario,
     cache: &mut BTreeMap<String, LoadedFolder>,
@@ -3625,42 +3961,55 @@ async fn run_and_verify(
             .run_all(&[], 0)
             .await
             .map_err(|v| map_equivalence_err("uninterrupted reference failed", v))?;
-        if baseline.restarted_during_unawaited_shutdown {
-            // An explicit Restart killed an in-flight unawaited host call after an uncaught body
-            // failure had already committed (`engine.rs:1045`), so relative order/trace between
-            // that unawaited call and the failed call legitimately differs; still verify final
-            // settled outcomes and store match!
-            if uninterrupted.snapshot.store != baseline.snapshot.store
-                || uninterrupted.snapshot.runs.len() != baseline.snapshot.runs.len()
-            {
-                return Err(Violation::new(
-                    ViolationKind::RestartEquivalence,
-                    format!(
-                        "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted store/run-set mismatch:\n  uninterrupted: {:?}\n  restarted:     {:?}",
-                        uninterrupted.snapshot, baseline.snapshot
-                    ),
-                ));
-            }
-            for (id, u_run) in &uninterrupted.snapshot.runs {
-                let Some(b_run) = baseline.snapshot.runs.get(id) else {
+        if !baseline.restarted_during_unawaited_shutdown.is_empty() {
+            // An explicit Restart killed an in-flight unawaited host call after an affected Run's
+            // body had already closed (`engine.rs:1045`), so relative order/trace between that
+            // unawaited call and the closing call legitimately differs on affected Runs only.
+            // Keep full causal `RunSnapshot` equality (up to shared-clock `Date.now()` values) for
+            // unaffected peer Runs, and on affected Runs still verify `state`, `end`, `error_name`,
+            // `error_message`, and settled call outcomes.
+            let affected_ids: BTreeSet<&str> = baseline
+                .restarted_during_unawaited_shutdown
+                .iter()
+                .map(|&idx| scenario.runs[idx].id.as_str())
+                .collect();
+            for (id, u_run, b_run) in check_store_and_run_set(
+                "uninterrupted vs restarted",
+                &uninterrupted.snapshot,
+                &baseline.snapshot,
+            )? {
+                if affected_ids.contains(id.as_str()) {
+                    let outcomes_match = u_run.calls.len() == b_run.calls.len()
+                        && u_run.calls.iter().all(|(name, uc)| {
+                            b_run.calls.get(name).is_some_and(|bc| {
+                                uc.kind == bc.kind
+                                    && uc.on_end == bc.on_end
+                                    && uc.outcome == bc.outcome
+                            })
+                        });
+                    if u_run.state != b_run.state
+                        || u_run.end != b_run.end
+                        || u_run.error_name != b_run.error_name
+                        || u_run.error_message != b_run.error_message
+                        || !outcomes_match
+                    {
+                        return Err(Violation::new(
+                            ViolationKind::RestartEquivalence,
+                            format!(
+                                "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted settled outcome mismatch on Run '{id}':\n  uninterrupted: {u_run:?}\n  restarted:     {b_run:?}"
+                            ),
+                        ));
+                    }
+                } else if !run_matches_up_to_clock(u_run, b_run) {
+                    // An unaffected peer Run shares the host clock (`AdvanceNextTimer` may fire on
+                    // the affected Run's earlier `Resume` timer) and shared Pools, so wall-clock
+                    // `Date.now()` values can shift while every causal field (`state`, `end`,
+                    // `result`, `error_name`, `error_message`, `tags`, `subject`, full `calls`,
+                    // metadata structure, and `ClockKey`s) must still match identically.
                     return Err(Violation::new(
                         ViolationKind::RestartEquivalence,
                         format!(
-                            "RESTART EQUIVALENCE (Invariant 4) restarted snapshot missing Run '{id}'"
-                        ),
-                    ));
-                };
-                let outcomes_match = u_run.calls.len() == b_run.calls.len()
-                    && u_run.calls.iter().all(|(name, uc)| {
-                        b_run.calls.get(name).is_some_and(|bc| {
-                            uc.kind == bc.kind && uc.on_end == bc.on_end && uc.outcome == bc.outcome
-                        })
-                    });
-                if u_run.state != b_run.state || u_run.end != b_run.end || !outcomes_match {
-                    return Err(Violation::new(
-                        ViolationKind::RestartEquivalence,
-                        format!(
-                            "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted settled outcome mismatch on Run '{id}':\n  uninterrupted: {u_run:?}\n  restarted:     {b_run:?}"
+                            "RESTART EQUIVALENCE (Invariant 4) uninterrupted vs restarted snapshot mismatch on unaffected Run '{id}':\n  uninterrupted: {u_run:?}\n  restarted:     {b_run:?}"
                         ),
                     ));
                 }
@@ -3746,42 +4095,12 @@ async fn run_and_verify(
                 .map_err(|v| {
                     map_equivalence_err(&format!("failed on clock-shifted cut {cut}"), v)
                 })?;
-            if baseline.snapshot.store != shifted.snapshot.store {
-                return Err(Violation::new(
-                    ViolationKind::RestartEquivalence,
-                    format!(
-                        "RESTART EQUIVALENCE (Invariant 4) clock-shifted store mismatch at cut {cut}:\n  baseline: {:?}\n  shifted:  {:?}",
-                        baseline.snapshot.store, shifted.snapshot.store
-                    ),
-                ));
-            }
-            if baseline.snapshot.runs.len() != shifted.snapshot.runs.len() {
-                return Err(Violation::new(
-                    ViolationKind::RestartEquivalence,
-                    format!(
-                        "RESTART EQUIVALENCE (Invariant 4) clock-shifted Run set mismatch at cut {cut}:\n  baseline: {:?}\n  shifted:  {:?}",
-                        baseline.snapshot.runs.keys().collect::<Vec<_>>(),
-                        shifted.snapshot.runs.keys().collect::<Vec<_>>()
-                    ),
-                ));
-            }
-            for (id, base_run) in &baseline.snapshot.runs {
-                let Some(shift_run) = shifted.snapshot.runs.get(id) else {
-                    return Err(Violation::new(
-                        ViolationKind::RestartEquivalence,
-                        format!(
-                            "RESTART EQUIVALENCE (Invariant 4) clock-shifted snapshot missing Run '{id}' at cut {cut}"
-                        ),
-                    ));
-                };
-                if base_run.state != shift_run.state
-                    || base_run.end != shift_run.end
-                    || base_run.result != shift_run.result
-                    || base_run.error_name != shift_run.error_name
-                    || base_run.error_message != shift_run.error_message
-                    || base_run.calls != shift_run.calls
-                    || base_run.metadata_updates.len() != shift_run.metadata_updates.len()
-                {
+            for (id, base_run, shift_run) in check_store_and_run_set(
+                &format!("clock-shifted at cut {cut}"),
+                &baseline.snapshot,
+                &shifted.snapshot,
+            )? {
+                if !run_matches_up_to_clock(base_run, shift_run) {
                     return Err(Violation::new(
                         ViolationKind::RestartEquivalence,
                         format!(
@@ -3854,6 +4173,15 @@ async fn play_suite(scenarios: &[Scenario], eq_mode: EquivalenceMode) -> Runtime
                         report.coverage.restart_equivalence_cuts > 0,
                         "schedule {:#018x} had resting cuts but checked 0 restart-equivalence cuts",
                         scenario.seed
+                    );
+                }
+                if matches!(eq_mode, EquivalenceMode::AllPrefixes) {
+                    assert!(
+                        report.equivalence_cuts.len() >= 2,
+                        "AllPrefixes schedule {:#018x} had only {} resting cut(s) {:?}; expected >= 2 so multi-cut runs",
+                        scenario.seed,
+                        report.equivalence_cuts.len(),
+                        report.equivalence_cuts
                     );
                 }
                 total.merge(&report.coverage);
@@ -6408,4 +6736,175 @@ async fn minimizer_shrinks_real_failing_schedule_and_formats_seed() {
     let text = minimized.format_readable();
     assert!(text.contains("0x00000000deadbeef"), "{text}");
     assert!(text.contains("ops ("), "{text}");
+}
+
+/// Regression check for `runs_in_uncaught_failure_shutdown` and per-Run shutdown tracking:
+/// ensures healthy resting cuts are never dropped by failing `StepTry` handles, detached steps,
+/// unawaited `within` inner failures, or not-yet-reached `AwaitHandle`s, and that explicit
+/// restarts during unawaited shutdown relax only the affected Run.
+#[tokio::test]
+async fn uncaught_shutdown_detection_preserves_healthy_cuts() {
+    let mut cache = BTreeMap::new();
+
+    // 1. Suite 6 bucket 2 (`StepTry` via `await_h("try_s")`): must preserve both body cuts
+    //    (op 1 nested Pools at seq 2, op 3 settled-outer/unawaited-inner at seq 4) and onEnd (seq 6).
+    let bucket2 = gen_all_prefix_equivalence_scenario(0x747d_d514_3692_3325, 2);
+    let report = run_and_verify(&bucket2, &mut cache, EquivalenceMode::AllPrefixes)
+        .await
+        .expect("Suite 6 bucket 2 must pass AllPrefixes");
+    assert!(
+        report.equivalence_cuts.contains(&2)
+            && report.equivalence_cuts.contains(&4)
+            && report.equivalence_cuts.contains(&6),
+        "expected Suite 6 bucket 2 body + onEnd cuts [2, 4, 6], got {:?}",
+        report.equivalence_cuts
+    );
+
+    // 2. Detached failing step and failing inner step of `within_unawaited` while another step is
+    //    gated must NOT mark the Run as in closed shutdown or drop resting cuts.
+    let detached_and_unawaited_within = Scenario {
+        seed: 0x8750_c001,
+        suite: "shutdown_regression",
+        versions: vec![WorkflowVersion::new(
+            "v0",
+            None,
+            vec![],
+            [(
+                "r0".to_owned(),
+                RoleProgram::body_only(vec![
+                    unawaited_step("det", StepKind::Step, true),
+                    within_unawaited(PoolId::P1, false, vec![seen_step("in_u")]),
+                    seen_step("gated_ok"),
+                    Op::AwaitHandle {
+                        handle: PoolId::P1.name().to_owned(),
+                        caught: true,
+                        sets_seen: false,
+                    },
+                ]),
+            )],
+        )],
+        runs: run_plans(
+            1,
+            [(
+                0,
+                BTreeMap::from([
+                    ("det".to_owned(), fail_epoch(0)),
+                    ("in_u".to_owned(), fail_epoch(0)),
+                ]),
+            )],
+        ),
+        initial_gates: BTreeSet::from([GateKey::new(0, "gated_ok")]),
+        ops: vec![
+            ScheduleOp::StartRun { run: 0 },
+            ScheduleOp::PollRun { run: 0 },
+            ScheduleOp::Restart {
+                reverse_reattach: false,
+            },
+            ScheduleOp::ReleaseExec(GateKey::new(0, "gated_ok")),
+            ScheduleOp::PollRun { run: 0 },
+            ScheduleOp::Resume { run: 0 },
+            ScheduleOp::PollRun { run: 0 },
+        ],
+        allow_held_end: false,
+        compare_without_restarts: true,
+    };
+    let report = run_and_verify(
+        &detached_and_unawaited_within,
+        &mut cache,
+        EquivalenceMode::Sampled,
+    )
+    .await
+    .expect("detached / unawaited-within healthy cuts must pass");
+    assert!(
+        report.equivalence_cuts.contains(&2),
+        "expected resting cut at seq 2 before gated_ok settles, got {:?}",
+        report.equivalence_cuts
+    );
+    assert!(
+        report.restarted_during_unawaited_shutdown.is_empty(),
+        "detached / unawaited-within failures must not flip restarted_during_unawaited_shutdown: {:?}",
+        report.restarted_during_unawaited_shutdown
+    );
+
+    // 3. Unreached `AwaitHandle { caught: false }` (Suite 2 bucket 4 & Suite 5 bucket 3):
+    //    must preserve body cuts while earlier awaited ops (`a`, `sibling`, `a2`) are still gated.
+    let suite2_b4 = gen_unawaited_reacquisition_scenario(0x8750_c002, 4);
+    let report = run_and_verify(&suite2_b4, &mut cache, EquivalenceMode::Sampled)
+        .await
+        .expect("Suite 2 bucket 4 must pass");
+    assert!(
+        report.equivalence_cuts.contains(&2),
+        "expected Suite 2 bucket 4 cut at seq 2 while `a` is gated, got {:?}",
+        report.equivalence_cuts
+    );
+    let suite5_b3 = gen_retried_pool_order_scenario(0x8750_c003, 3);
+    let report = run_and_verify(&suite5_b3, &mut cache, EquivalenceMode::Sampled)
+        .await
+        .expect("Suite 5 bucket 3 must pass");
+    assert!(
+        report.equivalence_cuts.contains(&2)
+            && report.equivalence_cuts.contains(&4)
+            && report.equivalence_cuts.contains(&6),
+        "expected Suite 5 bucket 3 cuts [2, 4, 6] while `a`/`sibling`/`a2` are gated, got {:?}",
+        report.equivalence_cuts
+    );
+
+    // 4. Per-Run shutdown tracking: only the Run actually closed with a pending unawaited call
+    //    (r0) is recorded in `restarted_during_unawaited_shutdown`; unaffected peer (r1) is not.
+    let per_run_shutdown = Scenario {
+        seed: 0x8750_c004,
+        suite: "shutdown_regression",
+        versions: vec![WorkflowVersion::new(
+            "v0",
+            None,
+            vec![],
+            [
+                (
+                    "r0".to_owned(),
+                    RoleProgram::body_only(vec![
+                        unawaited_step("bg", StepKind::Step, false),
+                        seen_step("boom"),
+                        Op::AwaitHandle {
+                            handle: "bg".to_owned(),
+                            caught: true,
+                            sets_seen: true,
+                        },
+                    ]),
+                ),
+                (
+                    "r1".to_owned(),
+                    RoleProgram::body_only(vec![seen_step("peer_a"), seen_step("peer_b")]),
+                ),
+            ],
+        )],
+        runs: run_plans(
+            2,
+            [(0, BTreeMap::from([("boom".to_owned(), fail_epoch(0))]))],
+        ),
+        initial_gates: BTreeSet::from([GateKey::new(0, "bg"), GateKey::new(1, "peer_a")]),
+        ops: vec![
+            ScheduleOp::StartRun { run: 0 },
+            ScheduleOp::PollRun { run: 0 },
+            ScheduleOp::StartRun { run: 1 },
+            ScheduleOp::PollRun { run: 1 },
+            ScheduleOp::Restart {
+                reverse_reattach: false,
+            },
+            ScheduleOp::ReleaseExec(GateKey::new(1, "peer_a")),
+            ScheduleOp::ReleaseExec(GateKey::new(0, "bg")),
+            ScheduleOp::PollAll { reverse: false },
+            ScheduleOp::Resume { run: 0 },
+            ScheduleOp::PollAll { reverse: false },
+        ],
+        allow_held_end: false,
+        compare_without_restarts: true,
+    };
+    let report = run_and_verify(&per_run_shutdown, &mut cache, EquivalenceMode::Sampled)
+        .await
+        .expect("per-Run unawaited shutdown scenario must pass");
+    assert_eq!(
+        report.restarted_during_unawaited_shutdown,
+        BTreeSet::from([0]),
+        "only r0 should be marked as restarted during unawaited shutdown"
+    );
 }
