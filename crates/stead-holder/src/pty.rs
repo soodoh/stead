@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,9 +47,9 @@ const FOREGROUND_INTERVAL: Duration = Duration::from_secs(1);
 const COMPRESSION_DELAY: Duration = Duration::from_secs(2);
 
 /// A PTY and its size.
-pub(crate) struct Pty {
+pub(crate) struct Pty<M = File> {
     /// The holder's end, which never blocks.
-    master: File,
+    master: M,
     /// The program's end. The holder keeps it open too, so that the PTY stays usable when the
     /// program closes its own.
     slave: OwnedFd,
@@ -109,7 +109,9 @@ impl Pty {
         }
         Ok(())
     }
+}
 
+impl<M: AsRawFd> Pty<M> {
     fn resize(&mut self, size: PtySize) {
         self.size = size;
         let winsize = winsize(size);
@@ -184,7 +186,9 @@ pub(crate) fn start(
                 foreground_checked: None,
                 last_output: None,
                 compression_due: None,
-                running: Some(progress),
+                on_stop: Some(Box::new(move || {
+                    let _ = progress.send(());
+                })),
             }
             .run();
         })?;
@@ -196,9 +200,9 @@ pub(crate) fn start(
     })
 }
 
-struct TerminalThread {
+struct TerminalThread<M = File> {
     shared: Arc<Shared>,
-    pty: Pty,
+    pty: Pty<M>,
     wakeup_rx: OwnedFd,
     emulator: Emulator,
     /// What is being written to the program.
@@ -216,9 +220,9 @@ struct TerminalThread {
     last_output: Option<Instant>,
     /// When to compress the scrollback.
     compression_due: Option<Instant>,
-    /// Told when everything the program wrote is handled. `None` after that, or once the PTY is
-    /// gone.
-    running: Option<Sender<()>>,
+    /// Called once everything the program wrote is handled, or once the PTY is gone, to let the
+    /// exit be recorded. `None` after that.
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Input for the program, partly written.
@@ -229,14 +233,14 @@ struct Writing {
     written: usize,
 }
 
-impl TerminalThread {
+impl<M: Read + Write + AsRawFd> TerminalThread<M> {
     fn run(mut self) {
         let mut buf = vec![0; READ_BUF_LEN];
         loop {
             let Step::Ready(work) = self.shared.lock_state().terminal_work() else {
                 return;
             };
-            if !work.child_running && self.running.is_some() {
+            if !work.child_running && self.on_stop.is_some() {
                 self.finish(&mut buf);
             }
             self.work(work);
@@ -296,7 +300,7 @@ impl TerminalThread {
             self.writing = self.next_input();
         }
         // poll skips a negative descriptor.
-        let pty_fd = match self.running {
+        let pty_fd = match self.on_stop {
             Some(_) => self.pty.master.as_raw_fd(),
             None => -1,
         };
@@ -346,93 +350,6 @@ impl TerminalThread {
         } == bytes.len() as isize
         {}
     }
-
-    /// Handles the output there is, up to a buffer full. Returns how much that was.
-    fn read_output(&mut self, buf: &mut [u8]) -> usize {
-        let mut len = 0;
-        // Linux gives a few KB at a time.
-        while len < buf.len() {
-            match self.pty.master.read(&mut buf[len..]) {
-                Ok(read @ 1..) => len += read,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                // The PTY is gone. macOS does that once the session's leader has ended.
-                Ok(0) | Err(_) => {
-                    self.stop_running();
-                    break;
-                }
-            }
-        }
-        if len > 0 {
-            self.output(&buf[..len]);
-        }
-        len
-    }
-
-    fn output(&mut self, bytes: &[u8]) {
-        self.emulator.feed(bytes);
-        self.take_replies();
-        let mut reports = Vec::new();
-        for event in self.emulator.take_events() {
-            match event {
-                Event::Title(title) => reports.push(TerminalReport::Title(title)),
-                Event::WorkingDirectory(directory) => {
-                    self.program_directory = named_directory(&directory);
-                    if let Some(directory) = self.program_directory.clone() {
-                        reports.push(TerminalReport::WorkingDirectory(directory));
-                    }
-                }
-                Event::Bell => {
-                    self.bells += 1;
-                    reports.push(TerminalReport::Bell { count: self.bells });
-                }
-                // The Views see it in the output.
-                Event::ClipboardWrite { .. } => {}
-            }
-        }
-        self.shared.update(|state| {
-            state.terminal_output(bytes);
-            for report in reports {
-                state.terminal_report(report);
-            }
-        });
-
-        let now = Instant::now();
-        self.last_output = Some(now);
-        self.compression_due = Some(now + COMPRESSION_DELAY);
-        if self.running.is_some() && self.foreground_due.is_none() {
-            let soon = now + FOREGROUND_DELAY;
-            let allowed = self.foreground_checked.map(|at| at + FOREGROUND_INTERVAL);
-            self.foreground_due = Some(allowed.map_or(soon, |allowed| allowed.max(soon)));
-        }
-    }
-
-    fn take_replies(&mut self) {
-        let replies = self.emulator.take_replies();
-        if self.replies.len() + replies.len() <= MAX_WAITING_REPLIES {
-            self.replies.extend_from_slice(&replies);
-        }
-    }
-
-    /// What to write to the program next: the answers it waits for, then Steady's input.
-    fn next_input(&mut self) -> Option<Writing> {
-        self.running.as_ref()?;
-        let (command_id, bytes) = if self.replies.is_empty() {
-            let Step::Ready(Input { command_id, bytes }) = self.shared.lock_state().next_input()
-            else {
-                return None;
-            };
-            (Some(command_id), bytes)
-        } else {
-            (None, mem::take(&mut self.replies))
-        };
-        Some(Writing {
-            command_id,
-            bytes,
-            written: 0,
-        })
-    }
-
     /// Writes as much input as the PTY takes.
     fn write_input(&mut self) {
         while let Some(writing) = &mut self.writing {
@@ -459,23 +376,13 @@ impl TerminalThread {
     /// Handles what the program wrote before it ended.
     fn finish(&mut self, buf: &mut [u8]) {
         let mut handled = 0;
-        while handled < MAX_LAST_OUTPUT && self.running.is_some() {
+        while handled < MAX_LAST_OUTPUT && self.on_stop.is_some() {
             match self.read_output(buf) {
                 0 => break,
                 read => handled += read,
             }
         }
         self.stop_running();
-    }
-
-    /// Leaves the PTY alone from now on, and lets the exit be recorded.
-    fn stop_running(&mut self) {
-        self.writing = None;
-        self.foreground_due = None;
-        if let Some(running) = self.running.take() {
-            self.shared.update(HolderState::input_closed);
-            let _ = running.send(());
-        }
     }
 
     fn do_what_is_due(&mut self) {
@@ -514,6 +421,110 @@ impl TerminalThread {
                 state.terminal_report(TerminalReport::WorkingDirectory(directory));
             }
         });
+    }
+}
+
+impl<M: Read> TerminalThread<M> {
+    /// Handles the output there is, up to a buffer full. Returns how much that was.
+    fn read_output(&mut self, buf: &mut [u8]) -> usize {
+        let mut len = 0;
+        let mut ended = false;
+        // Linux gives a few KB at a time.
+        while len < buf.len() {
+            match self.pty.master.read(&mut buf[len..]) {
+                Ok(read @ 1..) => len += read,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                // The PTY is gone. macOS does that once the session's leader has ended.
+                Ok(0) | Err(_) => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if len > 0 {
+            self.output(&buf[..len]);
+        }
+        if ended {
+            self.stop_running();
+        }
+        len
+    }
+}
+
+impl<M> TerminalThread<M> {
+    fn output(&mut self, bytes: &[u8]) {
+        self.emulator.feed(bytes);
+        self.take_replies();
+        let mut reports = Vec::new();
+        for event in self.emulator.take_events() {
+            match event {
+                Event::Title(title) => reports.push(TerminalReport::Title(title)),
+                Event::WorkingDirectory(directory) => {
+                    self.program_directory = named_directory(&directory);
+                    if let Some(directory) = self.program_directory.clone() {
+                        reports.push(TerminalReport::WorkingDirectory(directory));
+                    }
+                }
+                Event::Bell => {
+                    self.bells += 1;
+                    reports.push(TerminalReport::Bell { count: self.bells });
+                }
+                // The Views see it in the output.
+                Event::ClipboardWrite { .. } => {}
+            }
+        }
+        self.shared.update(|state| {
+            state.terminal_output(bytes);
+            for report in reports {
+                state.terminal_report(report);
+            }
+        });
+
+        let now = Instant::now();
+        self.last_output = Some(now);
+        self.compression_due = Some(now + COMPRESSION_DELAY);
+        if self.on_stop.is_some() && self.foreground_due.is_none() {
+            let soon = now + FOREGROUND_DELAY;
+            let allowed = self.foreground_checked.map(|at| at + FOREGROUND_INTERVAL);
+            self.foreground_due = Some(allowed.map_or(soon, |allowed| allowed.max(soon)));
+        }
+    }
+
+    fn take_replies(&mut self) {
+        let replies = self.emulator.take_replies();
+        if self.replies.len() + replies.len() <= MAX_WAITING_REPLIES {
+            self.replies.extend_from_slice(&replies);
+        }
+    }
+
+    /// What to write to the program next: the answers it waits for, then Steady's input.
+    fn next_input(&mut self) -> Option<Writing> {
+        self.on_stop.as_ref()?;
+        let (command_id, bytes) = if self.replies.is_empty() {
+            let Step::Ready(Input { command_id, bytes }) = self.shared.lock_state().next_input()
+            else {
+                return None;
+            };
+            (Some(command_id), bytes)
+        } else {
+            (None, mem::take(&mut self.replies))
+        };
+        Some(Writing {
+            command_id,
+            bytes,
+            written: 0,
+        })
+    }
+
+    /// Leaves the PTY alone from now on, and lets the exit be recorded.
+    fn stop_running(&mut self) {
+        self.writing = None;
+        self.foreground_due = None;
+        if let Some(on_stop) = self.on_stop.take() {
+            self.shared.update(HolderState::input_closed);
+            on_stop();
+        }
     }
 }
 
@@ -565,9 +576,130 @@ fn percent_decode(text: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
-    use super::named_directory;
+    use stead_vt::Emulator;
+
+    use super::{Pty, READ_BUF_LEN, TerminalThread, named_directory};
+    use crate::pipe::Shared;
+    use crate::protocol::{ClientMessage, HolderMessage, PtySize};
+    use crate::spool::{ExitStatus, Record, Spool, SpooledRecord};
+    use crate::state::Step;
+    use crate::support::TempDir;
+
+    struct ScriptedMaster(VecDeque<io::Result<Vec<u8>>>);
+
+    impl Read for ScriptedMaster {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let chunk = self
+                .0
+                .pop_front()
+                .expect("unexpected extra read after end of script")?;
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn output_is_handled_before_the_end_of_the_pty_allows_the_exit() {
+        for (name, end) in [
+            ("eof", Ok(Vec::new())),
+            ("eio", Err(io::Error::from_raw_os_error(libc::EIO))),
+        ] {
+            let dir = TempDir::new("pty-output-before-exit");
+            let spool = Spool::create(dir.path().join("h.spool")).unwrap();
+            let shared = Arc::new(Shared::with_terminal_for_test(spool).unwrap());
+            let size = PtySize::new(80, 24).unwrap();
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let conn = shared.update(|state| {
+                let (conn, _) = state.steady_connected(stream).unwrap();
+                state.steady_message(conn, ClientMessage::ReadFrom { cursor: 0 });
+                state.steady_message(conn, ClientMessage::Attach { request: 1 });
+                let Step::Ready(work) = state.terminal_work() else {
+                    panic!("expected terminal work");
+                };
+                assert!(work.snapshot);
+                state.snapshot_taken(size, false, Vec::new());
+                let Step::Ready(initial) = state.next_for_steady(conn) else {
+                    panic!("expected initial snapshot");
+                };
+                assert!(matches!(
+                    initial.as_slice(),
+                    [HolderMessage::Snapshot { resync: true, .. }]
+                ));
+                conn
+            });
+
+            let seen = Arc::new(Mutex::new(None));
+            let on_stop_shared = Arc::clone(&shared);
+            let on_stop_seen = Arc::clone(&seen);
+            let on_stop = Box::new(move || {
+                let messages = on_stop_shared.update(|state| {
+                    state.exited(ExitStatus::Code(0));
+                    match state.next_for_steady(conn) {
+                        Step::Ready(messages) => messages,
+                        other => panic!("expected messages after exit, got {other:?}"),
+                    }
+                });
+                *on_stop_seen.lock().unwrap() = Some(messages);
+            });
+
+            let mut terminal = TerminalThread {
+                shared,
+                pty: Pty {
+                    master: ScriptedMaster(VecDeque::from([
+                        Ok(b"last ".to_vec()),
+                        Ok(b"output".to_vec()),
+                        end,
+                    ])),
+                    slave: File::open("/dev/null").unwrap().into(),
+                    size,
+                },
+                wakeup_rx: File::open("/dev/null").unwrap().into(),
+                emulator: Emulator::new(size.columns.get(), size.rows.get()).unwrap(),
+                writing: None,
+                replies: Vec::new(),
+                program_directory: None,
+                bells: 0,
+                foreground_due: None,
+                foreground_checked: None,
+                last_output: None,
+                compression_due: None,
+                on_stop: Some(on_stop),
+            };
+
+            let mut buf = vec![0; READ_BUF_LEN];
+            assert_eq!(
+                terminal.read_output(&mut buf),
+                b"last output".len(),
+                "{name}"
+            );
+            assert!(terminal.on_stop.is_none(), "{name}");
+            assert_eq!(terminal.foreground_due, None, "{name}");
+
+            let messages = seen.lock().unwrap().take().expect("stop_running ran");
+            assert_eq!(
+                messages,
+                [
+                    HolderMessage::TerminalOutput {
+                        bytes: b"last output".to_vec(),
+                    },
+                    HolderMessage::Record(SpooledRecord {
+                        seq: 1,
+                        record: Record::Exit {
+                            status: ExitStatus::Code(0),
+                        },
+                    }),
+                ],
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn the_directory_a_program_names_is_decoded() {
