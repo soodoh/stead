@@ -45,7 +45,12 @@
 				"open": null,
 				"unnamed": 0,
 				"calls": [],
-				"finished_calls": ["c-invoke", "c-resume-child", "c-send-nested"],
+				"finished_calls": [
+					"c-invoke",
+					"c-resume-child",
+					"c-send-nested",
+					"c-send-nested-ignored"
+				],
 				"terminals": []
 			},
 			"meter": {
@@ -144,6 +149,7 @@
 			"00000000-0000-4000-8000-000000000034"
 		],
 		"pending_popped_interrupts": 1,
+		"popped_interrupt_awaiting_boundary": true,
 		"resumed_nested": [],
 		"unread_live": [
 			{
@@ -152,7 +158,8 @@
 				"stopped": [],
 				"stopped_nested": [],
 				"cut_off_nested": [],
-				"cleared_cut_off_nested": []
+				"cleared_cut_off_nested": [],
+				"seen_by_poll": true
 			},
 			{
 				"call": {
@@ -166,13 +173,15 @@
 					},
 					"succeeded": true,
 					"started": null,
-					"settled_by_child": false
+					"settled_by_child": false,
+					"ignored_cut_off": false
 				},
 				"prompt": null,
 				"stopped": [],
 				"stopped_nested": [],
 				"cut_off_nested": [],
-				"cleared_cut_off_nested": ["00000000-0000-4000-8000-000000000032"]
+				"cleared_cut_off_nested": ["00000000-0000-4000-8000-000000000032"],
+				"seen_by_poll": true
 			},
 			{
 				"call": {
@@ -186,13 +195,37 @@
 					},
 					"succeeded": true,
 					"started": null,
-					"settled_by_child": true
+					"settled_by_child": true,
+					"ignored_cut_off": false
 				},
 				"prompt": null,
 				"stopped": [],
 				"stopped_nested": [],
 				"cut_off_nested": ["00000000-0000-4000-8000-000000000034"],
-				"cleared_cut_off_nested": []
+				"cleared_cut_off_nested": [],
+				"seen_by_poll": true
+			},
+			{
+				"call": {
+					"call_id": "c-send-nested-ignored",
+					"call": {
+						"tool": "send_message",
+						"input": {
+							"Recipient": "00000000-0000-4000-8000-000000000033",
+							"Message": "Ignored"
+						}
+					},
+					"succeeded": true,
+					"started": null,
+					"settled_by_child": false,
+					"ignored_cut_off": true
+				},
+				"prompt": null,
+				"stopped": [],
+				"stopped_nested": [],
+				"cut_off_nested": [],
+				"cleared_cut_off_nested": [],
+				"seen_by_poll": true
 			}
 		],
 		"live_step": null,

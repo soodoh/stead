@@ -254,9 +254,12 @@ defects! {
     /// earlier answer, the new run counts as finished instead.
     MessagedNestedAnswer,
     /// One poll reads a nested Subagent's start, a message to it from the session's own agent
-    /// while it still worked, and its answer (accepted in #813); or a child-transcript kill of a
+    /// while it still worked, and its answer (accepted in #813); a child-transcript kill of a
     /// nested Subagent and a later message to it from the session's own agent occur without a poll
-    /// reading the child kill in between, which looks identical to messaging it before the kill.
+    /// reading the child kill in between, which looks identical to messaging it before the kill;
+    /// or a poll runs while a live root message to a cut-off nested Subagent is already reported
+    /// and the earlier starter message that cleared its cut-off is still unwritten, which looks
+    /// identical to sending the root message before the starter resumed it.
     UntellableOrder,
     /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
     /// adapter doesn't see that a Subagent works again when one that it started answers it.
@@ -553,6 +556,25 @@ impl World {
                     self.defects_of_stop(act, before, false, defects);
                 }
                 _ => {}
+            }
+            if let Message(Parent, who @ (Nested | Deep)) = act.action
+                && act.live == LiveReport::Reported
+                && act.start >= read
+            {
+                let earlier = &self.acts[..act.index];
+                if let Some(stop_idx) = earlier.iter().rposition(|it| it.action.stops(who))
+                    && has(&earlier[..stop_idx], Start(who), |start| start.end <= read)
+                    && (earlier[stop_idx].live == LiveReport::Reported
+                        || earlier[stop_idx].end <= read)
+                    && earlier[stop_idx + 1..]
+                        .iter()
+                        .any(|it| it.action == Message(who.starter(), who) && it.end > read)
+                    && !earlier[stop_idx + 1..]
+                        .iter()
+                        .any(|it| it.action == Message(who.starter(), who) && it.end <= read)
+                {
+                    defects.insert(Defect::UntellableOrder);
+                }
             }
             if act.live == LiveReport::Reported
                 && act.end > before
