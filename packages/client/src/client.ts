@@ -264,6 +264,32 @@ export class Client {
 		return this.threadLogs.getSubscription(subscriptionId);
 	}
 
+	/**
+	 * Reconnects immediately when waiting in backoff (for example when a page returns to the
+	 * foreground or regains connectivity). If the live connection has been silent past
+	 * `DEAD_AFTER_MS` before its keepalive timer fired (and is not draining an upload), drops
+	 * it and reconnects right away. Does nothing while connected and healthy, rejected, or
+	 * closed.
+	 */
+	reconnectNow(): void {
+		const live = this.live;
+		if (live !== null) {
+			if (this.clock.now() - live.heardAt < DEAD_AFTER_MS) {
+				return;
+			}
+			this.noteDrain(live);
+			if (this.clock.now() - live.heardAt < DEAD_AFTER_MS) {
+				return;
+			}
+			// A suspended page can wake before its throttled keepalive timer notices the
+			// socket went silent past DEAD_AFTER_MS.
+			this.closeLive();
+			this.reportLoss(live.opened);
+		}
+		this.session.reconnectNow();
+		this.flushOutputs();
+	}
+
 	/** Closes the active connection, stops reconnecting, and ends the event stream. */
 	close(): void {
 		this.clearTickTimer();

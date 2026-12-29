@@ -825,6 +825,72 @@ describe("ClientSession (sans-IO core)", () => {
 		expect(state?.items.length).toBe(COUNT);
 		expect(state?.cursor).toEqual({ epoch: EPOCH, seq: COUNT });
 	});
+
+	test("reconnectNow skips backoff only while waiting to reconnect", () => {
+		const config = localClientConfig(BUILD, "web");
+		const options = { backoff: { initialMs: 100, maxMs: 500, jitter: 0 } };
+
+		// idle: no-op
+		const session = new ClientSession(config, options);
+		session.reconnectNow();
+		expect(session.drainOutputs()).toEqual([]);
+
+		// connecting: no-op
+		session.start();
+		session.drainOutputs();
+		session.reconnectNow();
+		expect(session.drainOutputs()).toEqual([]);
+
+		// awaiting_server_hello: no-op
+		session.transportConnected();
+		session.reconnectNow();
+		expect(session.drainOutputs()).toEqual([]);
+
+		// awaiting_welcome: no-op
+		session.handleFrame(serverHello());
+		session.drainOutputs();
+		session.reconnectNow();
+		expect(session.drainOutputs()).toEqual([]);
+
+		// open: no-op
+		session.handleFrame(control({ type: "welcome" }));
+		session.drainOutputs();
+		session.reconnectNow();
+		expect(session.drainOutputs()).toEqual([]);
+
+		// waiting_to_reconnect: connects immediately, keeping backoff for the next failure
+		session.transportDisconnected(1_000);
+		expect(session.drainOutputs()).toEqual([
+			{ kind: "event", event: { type: "disconnected" } },
+			{ kind: "schedule_tick", atMs: 1_100 },
+		]);
+		session.reconnectNow();
+		expect(session.nextTickAt()).toBeUndefined();
+		expect(session.drainOutputs()).toEqual([{ kind: "connect" }]);
+
+		session.transportConnectFailed(1_020);
+		expect(session.drainOutputs()).toEqual([
+			{ kind: "schedule_tick", atMs: 1_220 },
+		]);
+
+		// closed: no-op
+		session.close();
+		session.drainOutputs();
+		session.reconnectNow();
+		expect(session.drainOutputs()).toEqual([]);
+
+		// rejected: no-op
+		const rejected = new ClientSession(config, options);
+		rejected.start();
+		rejected.transportConnected();
+		rejected.handleFrame(serverHello());
+		rejected.handleFrame(
+			control({ type: "rejected", reason: { type: "auth_failed" } }),
+		);
+		rejected.drainOutputs();
+		rejected.reconnectNow();
+		expect(rejected.drainOutputs()).toEqual([]);
+	});
 });
 
 describe("ClientSession tail windows", () => {

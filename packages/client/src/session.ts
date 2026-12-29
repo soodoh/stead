@@ -595,6 +595,18 @@ export class ClientSession {
 		}
 	}
 
+	/**
+	 * Skips the remaining backoff wait and starts connecting immediately when waiting to
+	 * reconnect. Keeps the backoff schedule so repeated failures still back off until
+	 * welcome. Does nothing in any other state.
+	 */
+	reconnectNow(): void {
+		if (this.state.kind === "waiting_to_reconnect") {
+			this.state = { kind: "connecting" };
+			this.outputs.push({ kind: "connect" });
+		}
+	}
+
 	/** Feeds one decoded frame from Steady. */
 	handleFrame(frame: Frame): void {
 		if (frame.kind === "stream") {
