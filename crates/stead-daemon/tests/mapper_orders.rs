@@ -7,10 +7,10 @@
 //! states, and option layouts across models, plus fixed-seed arbitrary interleavings and
 //! unsolicited Harness events.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
-use stead_daemon::mapper::{AskedOption, MappingState, ModelUpdate, map_event};
+use stead_daemon::mapper::{AskedOption, MappingState, ModelOptionsUpdate, ModelUpdate, map_event};
 use stead_daemon::model_options::{self, Chosen, SetBackBy, Situation};
 use stead_harness::{
     CommandBody, Event, EventKind, ModelOption, ModelOptionValue, ReportedModelOption,
@@ -49,6 +49,14 @@ impl Model {
             self.asked_name()
         }
     }
+
+    fn next(self) -> Self {
+        match self {
+            Self::M0 => Self::M1,
+            Self::M1 => Self::M2,
+            Self::M2 => Self::M0,
+        }
+    }
 }
 
 /// Which options each of the three models offers and their default values.
@@ -58,8 +66,8 @@ enum OptionLayout {
     Same,
     /// `M0` lacks `deep`, `M1` offers both, `M2` lacks `fast`.
     Disjoint,
-    /// All three offer `fast` and `deep`, but with different per-model defaults (`M1` has `deep`
-    /// on by default; `M2` has `fast` off by default).
+    /// All three offer `fast` and `deep`, with per-model defaults (`M1` starts with `deep` on;
+    /// `M2` starts with `fast` off).
     DifferentDefaults,
 }
 
@@ -127,6 +135,12 @@ impl Cmd {
     }
 
     fn body(self, effort_value: &str) -> CommandBody {
+        if let Some((option, value)) = self.option_change() {
+            return CommandBody::SetModelOption {
+                option: option.to_owned(),
+                value: ModelOptionValue::Switch(value),
+            };
+        }
         match self {
             Self::SetModel(model) => CommandBody::SetModel {
                 model: model.asked_name().to_owned(),
@@ -134,20 +148,19 @@ impl Cmd {
             Self::SetEffort => CommandBody::SetEffort {
                 effort: effort_value.to_owned(),
             },
-            Self::ClearFast => CommandBody::SetModelOption {
-                option: "fast".to_owned(),
-                value: ModelOptionValue::Switch(false),
-            },
-            Self::EnableFast => CommandBody::SetModelOption {
-                option: "fast".to_owned(),
-                value: ModelOptionValue::Switch(true),
-            },
-            Self::EnableDeep => CommandBody::SetModelOption {
-                option: "deep".to_owned(),
-                value: ModelOptionValue::Switch(true),
-            },
+            Self::ClearFast | Self::EnableFast | Self::EnableDeep => unreachable!(),
         }
     }
+}
+
+/// One prepared command together with its effort string, outcome, and queued `AskedOption`.
+#[derive(Debug, Clone)]
+struct PreparedCommand {
+    index: usize,
+    cmd: Cmd,
+    effort_value: String,
+    carry_out: bool,
+    asked: Option<AskedOption>,
 }
 
 /// How the simulated Harness pipelines command reads and event emissions.
@@ -155,15 +168,15 @@ impl Cmd {
 enum Schedule {
     /// Reads and answers each command one at a time, in order.
     OneByOne,
-    /// Reads ahead across `SetModel` / `SetEffort` (and compatible options) before emitting the
-    /// first answer, so an earlier answer already carries a later model and its options.
+    /// Reads ahead across commands (within the event contract) before emitting the first answer,
+    /// so an earlier answer already carries a later model and its options.
     ReadAhead,
     /// Reads ahead and emits pending option answers before pending `SetModel` / `SetEffort`
-    /// answers (matching `FakeAdapter`, where `set_model_option` completes before `get_settings`).
+    /// answers (matching adapters where option changes complete before `get_settings`).
     OptionsBeforeModels,
     /// Reads two commands before answering the first, then alternates read and emit.
     WindowTwo,
-    /// Chooses arbitrarily among all legal read / emit / unsolicited steps using a fixed seed.
+    /// Chooses arbitrarily among all legal read and emit steps using a fixed seed.
     Seeded(u64),
 }
 
@@ -174,6 +187,26 @@ impl Schedule {
         Self::OptionsBeforeModels,
         Self::WindowTwo,
     ];
+}
+
+/// One transition in the seeded arbitrary-interleaving scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeededStep {
+    Read,
+    EmitModel,
+    EmitOption,
+}
+
+/// One transition in the seeded dynamic-arrival + unsolicited-event scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterleavedStep {
+    Queue,
+    Read,
+    EmitModel,
+    EmitOption,
+    UnsolicitedModel,
+    UnsolicitedEffort,
+    UnsolicitedOption,
 }
 
 /// How the process started before the command sequence was queued.
@@ -192,10 +225,9 @@ enum StartMode {
 #[derive(Debug, Clone)]
 struct Emitted {
     kind: EventKind,
-    /// If this event answers a `SetModelOption` command, its 0-based index in the command list
-    /// and the `AskedOption` it answered.
-    answers_option: Option<(usize, AskedOption)>,
-    /// Whether this event answers a refused option change.
+    /// If this event answers a `SetModelOption` command, the `AskedOption` it answered.
+    answers_option: Option<AskedOption>,
+    /// If this event answers a refused option change, that option's id.
     refused_option: Option<String>,
     /// Whether this event is the `ModelOptionsChanged` report that follows a `SetModel`'s
     /// `ModelChanged`.
@@ -244,6 +276,8 @@ struct SimHarness {
     /// Option values set by carried-out `SetModelOption` commands, applied to any model that
     /// offers that option (matching `stead-fake-harness`).
     overrides: BTreeMap<&'static str, bool>,
+    /// Optional extra option (`loud`) flipped only by unsolicited Harness changes.
+    extra_loud: Option<bool>,
     pending_model: VecDeque<PendingModelAnswer>,
     pending_options: VecDeque<PendingOptionAnswer>,
     /// Whether the Harness has emitted its initial `ModelOptionsChanged`.
@@ -258,18 +292,29 @@ impl SimHarness {
             model: Model::M0,
             effort: "low".to_owned(),
             overrides: BTreeMap::new(),
+            extra_loud: None,
             pending_model: VecDeque::new(),
             pending_options: VecDeque::new(),
             sent_initial_options,
         }
     }
 
+    fn with_extra_loud(mut self) -> Self {
+        self.extra_loud = Some(false);
+        self
+    }
+
     fn current_pairs(&self) -> Vec<(&'static str, bool)> {
-        self.layout
+        let mut pairs: Vec<_> = self
+            .layout
             .defaults(self.model)
             .into_iter()
             .map(|(id, default)| (id, self.overrides.get(id).copied().unwrap_or(default)))
-            .collect()
+            .collect();
+        if let Some(loud) = self.extra_loud {
+            pairs.push(("loud", loud));
+        }
+        pairs
     }
 
     fn current_options(&self) -> Vec<ReportedModelOption> {
@@ -292,79 +337,81 @@ impl SimHarness {
         }
     }
 
-    /// Whether reading `next_cmd` now would violate the `ModelOptionsChanged` contract rule that
-    /// a refused option report on the same model must not change only other options.
-    fn reading_would_violate_refusal_contract(
-        &self,
-        next_cmd: Cmd,
-        next_carry_out: bool,
-        steady_awaits_model: bool,
-    ) -> bool {
+    fn has_pending_model(&self) -> bool {
+        !self.pending_model.is_empty()
+    }
+
+    fn has_pending_options(&self) -> bool {
+        !self.pending_options.is_empty()
+    }
+
+    fn in_flight(&self) -> usize {
+        self.pending_model.len() + self.pending_options.len()
+    }
+
+    /// Whether reading `next` now would violate the `ModelOptionsChanged` contract rule that,
+    /// while no `SetModel` is unanswered, a report answering a `SetModelOption` must not change
+    /// only other options while leaving the answered option as it was.
+    fn can_read(&self, next: &PreparedCommand, steady_awaits_model: bool) -> bool {
         if steady_awaits_model {
-            return false;
+            return true;
         }
-        let Some((next_opt, next_val)) = next_cmd.option_change() else {
-            return false;
+        let Some((next_opt, next_val)) = next.cmd.option_change() else {
+            return true;
         };
-        if !next_carry_out {
-            return false;
+        if !next.carry_out {
+            return true;
         }
         let next_changes_state = self
             .current_pairs()
             .into_iter()
             .any(|(id, val)| id == next_opt && val != next_val);
         if !next_changes_state {
-            return false;
+            return true;
         }
-        self.pending_options
+        !self
+            .pending_options
             .iter()
             .any(|p| p.refused || p.asked.option != next_opt)
     }
 
-    fn apply(
-        &mut self,
-        cmd_index: usize,
-        cmd: Cmd,
-        effort_value: &str,
-        carry_out: bool,
-        asked_option: Option<AskedOption>,
-    ) {
-        match cmd {
+    fn apply(&mut self, prepared: &PreparedCommand) {
+        match prepared.cmd {
             Cmd::SetModel(target) => {
-                if carry_out {
+                if prepared.carry_out {
                     self.model = target;
                 }
                 self.pending_model.push_back(PendingModelAnswer {
-                    cmd_index,
+                    cmd_index: prepared.index,
                     is_model: true,
                 });
             }
             Cmd::SetEffort => {
-                if carry_out {
-                    self.effort = effort_value.to_owned();
+                if prepared.carry_out {
+                    self.effort.clone_from(&prepared.effort_value);
                 }
                 self.pending_model.push_back(PendingModelAnswer {
-                    cmd_index,
+                    cmd_index: prepared.index,
                     is_model: false,
                 });
             }
             Cmd::ClearFast | Cmd::EnableFast | Cmd::EnableDeep => {
-                let (id, target_val) = cmd.option_change().unwrap();
+                let (id, target_val) = prepared.cmd.option_change().unwrap();
                 let current = self
                     .current_pairs()
                     .into_iter()
                     .find(|&(opt, _)| opt == id)
                     .map(|(_, val)| val);
                 let refused = match current {
-                    Some(_) if carry_out => {
+                    Some(_) if prepared.carry_out => {
                         self.overrides.insert(id, target_val);
                         false
                     }
                     _ => true,
                 };
                 self.pending_options.push_back(PendingOptionAnswer {
-                    cmd_index,
-                    asked: asked_option.unwrap(),
+                    cmd_index: prepared.index,
+                    asked: prepared.asked.clone().unwrap(),
                     refused,
                 });
             }
@@ -382,10 +429,10 @@ impl SimHarness {
         }
     }
 
-    fn emit_next_model(&mut self, out: &mut Vec<Emitted>) -> bool {
-        let Some(next) = self.pending_model.pop_front() else {
-            return false;
-        };
+    /// Emits the next pending `SetModel` (both `ModelChanged` and its model report) or `SetEffort`
+    /// (`ModelChanged` only), returning `Some(is_model)` if one was pending.
+    fn emit_next_model(&mut self, out: &mut Vec<Emitted>) -> Option<bool> {
+        let next = self.pending_model.pop_front()?;
         let label = if next.is_model {
             "SetModel"
         } else {
@@ -410,7 +457,19 @@ impl SimHarness {
                 ),
             });
         }
-        true
+        Some(next.is_model)
+    }
+
+    /// Emits only the `ModelChanged` part of the next pending model/effort answer, returning
+    /// `(cmd_index, is_model)` so callers that interleave command arrivals between `ModelChanged`
+    /// and its model report can emit the model report separately via [`emit_model_report`].
+    fn emit_next_model_changed(&mut self) -> Option<(usize, bool, EventKind)> {
+        let next = self.pending_model.pop_front()?;
+        Some((next.cmd_index, next.is_model, self.model_changed_event()))
+    }
+
+    fn emit_model_report(&self) -> EventKind {
+        self.options_changed_event()
     }
 
     fn emit_next_option(&mut self, out: &mut Vec<Emitted>) -> bool {
@@ -419,7 +478,7 @@ impl SimHarness {
         };
         out.push(Emitted {
             kind: self.options_changed_event(),
-            answers_option: Some((next.cmd_index, next.asked.clone())),
+            answers_option: Some(next.asked.clone()),
             refused_option: next.refused.then(|| next.asked.option.clone()),
             is_model_report: false,
             why: format!(
@@ -431,6 +490,32 @@ impl SimHarness {
             ),
         });
         true
+    }
+
+    fn pop_next_option_event(&mut self) -> Option<Emitted> {
+        let mut buf = Vec::with_capacity(1);
+        self.emit_next_option(&mut buf).then(|| buf.pop().unwrap())
+    }
+
+    /// Performs an unsolicited switch to another model and returns its `ModelChanged` event.
+    fn switch_model_unsolicited(&mut self) -> EventKind {
+        self.model = self.model.next();
+        self.model_changed_event()
+    }
+
+    /// Performs an unsolicited effort-only change on the current model and returns its
+    /// `ModelChanged` event.
+    fn change_effort_unsolicited(&mut self, effort: String) -> EventKind {
+        self.effort = effort;
+        self.model_changed_event()
+    }
+
+    /// Flips the unrelated `loud` option and returns the resulting unsolicited
+    /// `ModelOptionsChanged` event.
+    fn flip_extra_loud(&mut self) -> EventKind {
+        let loud = self.extra_loud.as_mut().expect("extra_loud enabled");
+        *loud = !*loud;
+        self.options_changed_event()
     }
 }
 
@@ -472,6 +557,173 @@ fn feed(
     (mapped.state, mapped.updates)
 }
 
+/// Steady's side of a simulated run: mapping state, Thread option choices, and live per-option
+/// refusal truth tracked alongside the simulated Harness.
+struct SteadySide {
+    layout: OptionLayout,
+    state: MappingState,
+    chosen: Chosen,
+    runs_with: Chosen,
+    effort_seq: usize,
+    refused_now: BTreeSet<String>,
+    any_fast_refused: bool,
+    fast_overridden: bool,
+}
+
+impl SteadySide {
+    fn new(layout: OptionLayout, starts_with_chosen_fast: bool) -> Self {
+        let mut chosen = BTreeMap::new();
+        let mut runs_with = BTreeMap::new();
+        if starts_with_chosen_fast {
+            chosen.insert("fast".to_owned(), WireValue::Switch(true));
+            runs_with.insert("fast".to_owned(), WireValue::Switch(true));
+        }
+        Self {
+            layout,
+            state: MappingState::new(0),
+            chosen,
+            runs_with,
+            effort_seq: 0,
+            refused_now: BTreeSet::new(),
+            any_fast_refused: false,
+            fast_overridden: false,
+        }
+    }
+
+    fn feed(&mut self, kind: EventKind) -> stead_daemon::mapper::StateUpdates {
+        let state = std::mem::take(&mut self.state);
+        let (next, updates) = feed(state, kind);
+        self.state = next;
+        updates
+    }
+
+    fn next_effort(&mut self, prefix: &str) -> String {
+        self.effort_seq += 1;
+        format!("{prefix}{}", self.effort_seq)
+    }
+
+    /// Queues one command into Steady and returns its [`PreparedCommand`].
+    fn queue_command(
+        &mut self,
+        index: usize,
+        cmd: Cmd,
+        carry_out: bool,
+        clear_fast_as_set_back: bool,
+    ) -> PreparedCommand {
+        let effort_value = if cmd == Cmd::SetEffort {
+            self.next_effort("effort-")
+        } else {
+            String::new()
+        };
+        let asked = if let Some((opt, val)) = cmd.option_change() {
+            if cmd == Cmd::ClearFast {
+                self.chosen.remove(opt);
+                self.runs_with.remove(opt);
+            } else {
+                self.chosen.insert(opt.to_owned(), WireValue::Switch(val));
+                self.runs_with
+                    .insert(opt.to_owned(), WireValue::Switch(val));
+            }
+            let instead_of = (cmd == Cmd::ClearFast && clear_fast_as_set_back)
+                .then_some(ModelOptionValue::Switch(true));
+            let asked = AskedOption {
+                option: opt.to_owned(),
+                value: ModelOptionValue::Switch(val),
+                instead_of,
+            };
+            if cmd == Cmd::ClearFast && clear_fast_as_set_back {
+                self.state.options_mut().ask(asked.clone());
+            } else {
+                self.state.expect_change(&cmd.body(&effort_value));
+            }
+            Some(asked)
+        } else {
+            self.state.expect_change(&cmd.body(&effort_value));
+            None
+        };
+        PreparedCommand {
+            index,
+            cmd,
+            effort_value,
+            carry_out,
+            asked,
+        }
+    }
+
+    /// Updates live per-option refusal truth when the simulated Harness answers an option command.
+    fn record_option_answer(&mut self, asked: &AskedOption, refused_option: Option<&str>) {
+        if let Some(opt) = refused_option {
+            self.refused_now.insert(opt.to_owned());
+            if opt == "fast" {
+                self.any_fast_refused = true;
+            }
+        } else {
+            self.refused_now.remove(&asked.option);
+            if asked.option == "fast" {
+                self.fast_overridden = true;
+            }
+        }
+    }
+
+    /// Settles `update` against `chosen`/`runs_with` and verifies that Steady reports an option as
+    /// refused only when the simulated Harness actually refused it.
+    fn settle_and_verify(
+        &mut self,
+        update: &mut ModelOptionsUpdate,
+        answered_here: Option<&AskedOption>,
+        refused_here: Option<&str>,
+        context: impl FnOnce() -> String,
+    ) {
+        let model_name = self.state.reported_model().map(str::to_owned);
+        let situation = Situation {
+            harness: "Sim",
+            model: model_name.as_deref(),
+            set_back_by: SetBackBy::Command,
+            chosen: &mut self.chosen,
+            runs_with: &mut self.runs_with,
+        };
+        let settled = model_options::settle(update, self.state.options_mut(), situation);
+        for (_, notice) in &settled.notices {
+            let is_speed_refusal = notice.contains("didn't set the speed option");
+            let is_option_refusal = notice.contains("didn't apply it");
+            if !(is_speed_refusal || is_option_refusal) {
+                continue;
+            }
+            let refused_id = if notice.contains("`fast`") {
+                "fast"
+            } else if notice.contains("`deep`") {
+                "deep"
+            } else {
+                panic!("unexpected refusal notice {notice:?}\n{}", context());
+            };
+            if is_speed_refusal {
+                assert_eq!(
+                    refused_here,
+                    Some(refused_id),
+                    "Steady reported speed `{refused_id}` as refused ({notice:?}), but this event did not refuse it\n{}",
+                    context()
+                );
+            } else if answered_here.is_some_and(|asked| asked.option == refused_id) {
+                assert_eq!(
+                    refused_here,
+                    Some(refused_id),
+                    "Steady reported `{refused_id}` as refused ({notice:?}) on a carried-out answer\n{}",
+                    context()
+                );
+            } else {
+                let default_mismatch = self.layout == OptionLayout::DifferentDefaults
+                    && refused_id == "fast"
+                    && !self.fast_overridden;
+                assert!(
+                    self.refused_now.contains(refused_id) || default_mismatch,
+                    "Steady reported `{refused_id}` as refused ({notice:?}), but Harness is not refusing it\n{}",
+                    context()
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ScenarioConfig {
     layout: OptionLayout,
@@ -511,96 +763,52 @@ fn format_trace(config: &ScenarioConfig, events: &[Emitted], up_to: usize) -> St
 }
 
 /// Runs one generated sequence through `SimHarness`, `map_event`, and `model_options::settle`,
-/// checking all acceptance-criteria invariants after every event and after the last answer.
+/// checking that Steady matches the Harness's answered options after every event, never falsely
+/// reports a refusal, holds prompts while model reports are due, and leaves nothing pending or
+/// held after the last answer.
 fn run_scenario(config: &ScenarioConfig) {
-    let mut state = MappingState::new(0);
+    let mut steady = SteadySide::new(
+        config.layout,
+        !config.clear_fast_as_set_back && !config.starts_with_refused_fast,
+    );
     let mut harness = SimHarness::new(
         config.layout,
         config.aliased,
         !matches!(config.start, StartMode::CommandsBeforeFirstReport { .. }),
     );
 
-    let mut chosen: Chosen = BTreeMap::new();
-    let mut runs_with: Chosen = BTreeMap::new();
-    if !config.clear_fast_as_set_back && !config.starts_with_refused_fast {
-        chosen.insert("fast".to_owned(), WireValue::Switch(true));
-        runs_with.insert("fast".to_owned(), WireValue::Switch(true));
-    }
-
     match config.start {
         StartMode::ModelAndOptions => {
-            (state, _) = feed(state, harness.model_changed_event());
-            (state, _) = feed(state, harness.options_changed_event());
+            steady.feed(harness.model_changed_event());
+            steady.feed(harness.options_changed_event());
         }
         StartMode::OptionsOnly => {
-            (state, _) = feed(state, harness.options_changed_event());
+            steady.feed(harness.options_changed_event());
         }
         StartMode::CommandsBeforeFirstReport { awaits_report } => {
-            state.options_mut().launched(BTreeMap::new(), awaits_report);
+            steady
+                .state
+                .options_mut()
+                .launched(BTreeMap::new(), awaits_report);
         }
     }
 
     if config.starts_with_refused_fast {
-        state
+        steady
+            .state
             .options_mut()
             .refused
             .insert("fast".to_owned(), ModelOptionValue::Switch(true));
     }
 
-    let mut effort_seq = 0usize;
-    let mut prepared: Vec<(usize, Cmd, String, bool, Option<AskedOption>)> = Vec::new();
-    for (idx, &(cmd, carry_out)) in config.commands.iter().enumerate() {
-        let effort_value = if cmd == Cmd::SetEffort {
-            effort_seq += 1;
-            format!("effort-{effort_seq}")
-        } else {
-            String::new()
-        };
-        let asked_opt = match cmd {
-            Cmd::ClearFast => {
-                chosen.remove("fast");
-                runs_with.remove("fast");
-                let asked = AskedOption {
-                    option: "fast".to_owned(),
-                    value: ModelOptionValue::Switch(false),
-                    instead_of: config
-                        .clear_fast_as_set_back
-                        .then_some(ModelOptionValue::Switch(true)),
-                };
-                if config.clear_fast_as_set_back {
-                    state.options_mut().ask(asked.clone());
-                } else {
-                    state.expect_change(&cmd.body(&effort_value));
-                }
-                Some(asked)
-            }
-            Cmd::EnableFast => {
-                chosen.insert("fast".to_owned(), WireValue::Switch(true));
-                runs_with.insert("fast".to_owned(), WireValue::Switch(true));
-                state.expect_change(&cmd.body(&effort_value));
-                Some(AskedOption {
-                    option: "fast".to_owned(),
-                    value: ModelOptionValue::Switch(true),
-                    instead_of: None,
-                })
-            }
-            Cmd::EnableDeep => {
-                chosen.insert("deep".to_owned(), WireValue::Switch(true));
-                runs_with.insert("deep".to_owned(), WireValue::Switch(true));
-                state.expect_change(&cmd.body(&effort_value));
-                Some(AskedOption {
-                    option: "deep".to_owned(),
-                    value: ModelOptionValue::Switch(true),
-                    instead_of: None,
-                })
-            }
-            Cmd::SetModel(_) | Cmd::SetEffort => {
-                state.expect_change(&cmd.body(&effort_value));
-                None
-            }
-        };
-        prepared.push((idx, cmd, effort_value, carry_out, asked_opt));
-    }
+    let prepared: Vec<PreparedCommand> = config
+        .commands
+        .iter()
+        .enumerate()
+        .map(|(idx, &(cmd, carry_out))| {
+            steady.queue_command(idx, cmd, carry_out, config.clear_fast_as_set_back)
+        })
+        .collect();
 
     let mut events = Vec::new();
     if !harness.sent_initial_options {
@@ -616,12 +824,12 @@ fn run_scenario(config: &ScenarioConfig) {
 
     match config.schedule {
         Schedule::OneByOne => {
-            for (idx, cmd, effort_value, carry_out, asked_opt) in &prepared {
-                harness.apply(*idx, *cmd, effort_value, *carry_out, asked_opt.clone());
-                if cmd.is_model_or_effort() {
-                    harness.emit_next_model(&mut events);
+            for item in &prepared {
+                harness.apply(item);
+                if item.cmd.is_model_or_effort() {
+                    assert!(harness.emit_next_model(&mut events).is_some());
                 } else {
-                    harness.emit_next_option(&mut events);
+                    assert!(harness.emit_next_option(&mut events));
                 }
             }
         }
@@ -632,43 +840,30 @@ fn run_scenario(config: &ScenarioConfig) {
                 Schedule::WindowTwo => 2,
                 _ => prepared.len(),
             };
-            while next_read < prepared.len()
-                || !harness.pending_model.is_empty()
-                || !harness.pending_options.is_empty()
-            {
-                let in_flight = harness.pending_model.len() + harness.pending_options.len();
+            while next_read < prepared.len() || harness.in_flight() > 0 {
                 let steady_awaits_model = models_emitted < total_models_in_seq;
-                if next_read < prepared.len() && in_flight < window {
-                    let (idx, cmd, effort_value, carry_out, asked_opt) = &prepared[next_read];
-                    if !harness.reading_would_violate_refusal_contract(
-                        *cmd,
-                        *carry_out,
-                        steady_awaits_model,
-                    ) {
-                        harness.apply(*idx, *cmd, effort_value, *carry_out, asked_opt.clone());
-                        model_or_option_order.push_back(cmd.is_model_or_effort());
-                        next_read += 1;
-                        continue;
-                    }
+                if next_read < prepared.len()
+                    && harness.in_flight() < window
+                    && harness.can_read(&prepared[next_read], steady_awaits_model)
+                {
+                    let item = &prepared[next_read];
+                    harness.apply(item);
+                    model_or_option_order.push_back(item.cmd.is_model_or_effort());
+                    next_read += 1;
+                    continue;
                 }
                 match config.schedule {
                     Schedule::OptionsBeforeModels => {
-                        if !harness.emit_next_option(&mut events) {
-                            let was_model =
-                                harness.pending_model.front().is_some_and(|p| p.is_model);
-                            assert!(harness.emit_next_model(&mut events));
-                            if was_model {
-                                models_emitted += 1;
-                            }
+                        if !harness.emit_next_option(&mut events)
+                            && harness.emit_next_model(&mut events).unwrap()
+                        {
+                            models_emitted += 1;
                         }
                     }
                     Schedule::ReadAhead | Schedule::WindowTwo => {
                         let next_is_model = model_or_option_order.pop_front().unwrap();
                         if next_is_model {
-                            let was_model =
-                                harness.pending_model.front().is_some_and(|p| p.is_model);
-                            assert!(harness.emit_next_model(&mut events));
-                            if was_model {
+                            if harness.emit_next_model(&mut events).unwrap() {
                                 models_emitted += 1;
                             }
                         } else {
@@ -682,45 +877,33 @@ fn run_scenario(config: &ScenarioConfig) {
         Schedule::Seeded(seed) => {
             let mut rng = Rng(seed);
             let mut next_read = 0usize;
-            while next_read < prepared.len()
-                || !harness.pending_model.is_empty()
-                || !harness.pending_options.is_empty()
-            {
+            while next_read < prepared.len() || harness.in_flight() > 0 {
                 let steady_awaits_model = models_emitted < total_models_in_seq;
                 let mut choices = Vec::with_capacity(3);
-                if next_read < prepared.len() {
-                    let (_, cmd, _, carry_out, _) = &prepared[next_read];
-                    if !harness.reading_would_violate_refusal_contract(
-                        *cmd,
-                        *carry_out,
-                        steady_awaits_model,
-                    ) {
-                        choices.push(0u8);
-                    }
+                if next_read < prepared.len()
+                    && harness.can_read(&prepared[next_read], steady_awaits_model)
+                {
+                    choices.push(SeededStep::Read);
                 }
-                if !harness.pending_model.is_empty() {
-                    choices.push(1u8);
+                if harness.has_pending_model() {
+                    choices.push(SeededStep::EmitModel);
                 }
-                if !harness.pending_options.is_empty() {
-                    choices.push(2u8);
+                if harness.has_pending_options() {
+                    choices.push(SeededStep::EmitOption);
                 }
                 match choices[rng.pick(choices.len())] {
-                    0 => {
-                        let (idx, cmd, effort_value, carry_out, asked_opt) = &prepared[next_read];
-                        harness.apply(*idx, *cmd, effort_value, *carry_out, asked_opt.clone());
+                    SeededStep::Read => {
+                        harness.apply(&prepared[next_read]);
                         next_read += 1;
                     }
-                    1 => {
-                        let was_model = harness.pending_model.front().is_some_and(|p| p.is_model);
-                        assert!(harness.emit_next_model(&mut events));
-                        if was_model {
+                    SeededStep::EmitModel => {
+                        if harness.emit_next_model(&mut events).unwrap() {
                             models_emitted += 1;
                         }
                     }
-                    2 => {
+                    SeededStep::EmitOption => {
                         assert!(harness.emit_next_option(&mut events));
                     }
-                    _ => unreachable!(),
                 }
             }
         }
@@ -728,20 +911,18 @@ fn run_scenario(config: &ScenarioConfig) {
 
     let mut harness_answered_opts: Vec<AskedOption> = Vec::new();
     let mut steady_answered_opts: Vec<AskedOption> = Vec::new();
-    let mut harness_refused_opts: Vec<String> = Vec::new();
     let mut model_reports_remaining = total_models_in_seq;
 
     for (ev_idx, ev) in events.iter().enumerate() {
-        let pending_before = state.options().pending().to_vec();
-        let (next_state, updates) = feed(state, ev.kind.clone());
-        state = next_state;
-        let pending_after = state.options().pending().to_vec();
+        let pending_before = steady.state.options().pending().to_vec();
+        let updates = steady.feed(ev.kind.clone());
+        let pending_after = steady.state.options().pending().to_vec();
         if ev.is_model_report {
             model_reports_remaining -= 1;
         }
 
-        // Criterion 1: After each event, the option changes that Steady counts as answered are
-        // the ones that the simulated Harness has answered.
+        // Steady must drain exactly the option change(s) the simulated Harness answered on this
+        // event, from the front of the pending queue.
         let drained_count = pending_before
             .len()
             .checked_sub(pending_after.len())
@@ -760,14 +941,11 @@ fn run_scenario(config: &ScenarioConfig) {
         let steady_drained: Vec<AskedOption> = pending_before[..drained_count].to_vec();
         steady_answered_opts.extend(steady_drained.iter().cloned());
 
-        let expected_here: Vec<AskedOption> = ev
-            .answers_option
-            .as_ref()
-            .map(|(_, asked)| vec![asked.clone()])
-            .unwrap_or_default();
+        let expected_here: Vec<AskedOption> = ev.answers_option.iter().cloned().collect();
         harness_answered_opts.extend(expected_here.iter().cloned());
-        if let Some(opt) = &ev.refused_option {
-            harness_refused_opts.push(opt.clone());
+
+        if let Some(asked) = &ev.answers_option {
+            steady.record_option_answer(asked, ev.refused_option.as_deref());
         }
 
         assert_eq!(
@@ -785,9 +963,9 @@ fn run_scenario(config: &ScenarioConfig) {
 
         // Once the process has reported options, prompts must stay held until every pending
         // SetModel's model report has arrived.
-        if state.options().has_report() && model_reports_remaining > 0 {
+        if steady.state.options().has_report() && model_reports_remaining > 0 {
             assert!(
-                state.options().holds_prompts(),
+                steady.state.options().holds_prompts(),
                 "prompts were not held while {model_reports_remaining} model report(s) remained due at event #{ev_idx}\n{}",
                 format_trace(config, &events, ev_idx)
             );
@@ -800,82 +978,39 @@ fn run_scenario(config: &ScenarioConfig) {
                 "ModelOptionsUpdate.answered mismatch on event #{ev_idx}\n{}",
                 format_trace(config, &events, ev_idx)
             );
-            // Criterion 3: An option is reported as refused only if the simulated Harness refused
-            // it.
-            let model_name = state.reported_model().map(str::to_owned);
-            let situation = Situation {
-                harness: "Sim",
-                model: model_name.as_deref(),
-                set_back_by: SetBackBy::Command,
-                chosen: &mut chosen,
-                runs_with: &mut runs_with,
-            };
-            let settled = model_options::settle(&mut update, state.options_mut(), situation);
-            for (_, notice) in &settled.notices {
-                let is_speed_refusal = notice.contains("didn't set the speed option");
-                let is_option_refusal = notice.contains("didn't apply it");
-                if is_speed_refusal || is_option_refusal {
-                    let refused_id = if notice.contains("`fast`") {
-                        "fast"
-                    } else if notice.contains("`deep`") {
-                        "deep"
-                    } else {
-                        panic!(
-                            "unexpected refusal notice {notice:?}\n{}",
-                            format_trace(config, &events, ev_idx)
-                        );
-                    };
-                    if is_speed_refusal {
-                        assert!(
-                            harness_refused_opts.iter().any(|r| r == refused_id),
-                            "Steady reported speed `{refused_id}` as refused ({notice:?}), but Harness never refused it\n{}",
-                            format_trace(config, &events, ev_idx)
-                        );
-                    } else {
-                        let default_mismatch_on_model_switch = config.layout
-                            == OptionLayout::DifferentDefaults
-                            && refused_id == "fast"
-                            && ev.answers_option.is_none();
-                        if !default_mismatch_on_model_switch {
-                            assert!(
-                                harness_refused_opts.iter().any(|r| r == refused_id),
-                                "Steady reported `{refused_id}` as refused ({notice:?}), but Harness never refused it\n{}",
-                                format_trace(config, &events, ev_idx)
-                            );
-                        }
-                    }
-                }
-            }
+            steady.settle_and_verify(
+                &mut update,
+                ev.answers_option.as_ref(),
+                ev.refused_option.as_deref(),
+                || format_trace(config, &events, ev_idx),
+            );
         }
     }
 
-    // Criterion 2: After the last answer, nothing is pending and no prompt or steer is held.
+    // After the last answer, nothing is pending and no prompt or steer is held.
     let last = events.len().saturating_sub(1);
     assert!(
-        state.options().pending().is_empty(),
+        steady.state.options().pending().is_empty(),
         "options still pending after last answer: {:?}\n{}",
-        state.options().pending(),
+        steady.state.options().pending(),
         format_trace(config, &events, last)
     );
     assert!(
-        !state.options().holds_prompts(),
+        !steady.state.options().holds_prompts(),
         "prompts still held after last answer\n{}",
         format_trace(config, &events, last)
     );
     assert!(
-        !state.options().holds_steers(),
+        !steady.state.options().holds_steers(),
         "steers still held after last answer\n{}",
         format_trace(config, &events, last)
     );
 
-    // If the process started with a refused speed on M0 and moved to another model (without any
-    // new refusal of `fast`), `refused` must have been cleared for the new model.
-    if config.starts_with_refused_fast
-        && harness.model != Model::M0
-        && !harness_refused_opts.iter().any(|r| r == "fast")
-    {
+    // A refused speed remembered for M0 must be cleared once the process switches to another model
+    // (unless `fast` was refused again).
+    if config.starts_with_refused_fast && harness.model != Model::M0 && !steady.any_fast_refused {
         assert!(
-            state.options().refused.is_empty(),
+            steady.state.options().refused.is_empty(),
             "refused speed from M0 was not cleared after switching to {:?}\n{}",
             harness.model,
             format_trace(config, &events, last)
@@ -884,13 +1019,13 @@ fn run_scenario(config: &ScenarioConfig) {
 
     // Probe that no SetModel or SetEffort remains pending in `MappingState`.
     let (_, probe_updates) = feed(
-        state.clone(),
+        steady.state.clone(),
         EventKind::ModelChanged {
             model: "probe-model".to_owned(),
             effort: Some("probe-effort".to_owned()),
         },
     );
-    let expected_probe = if state.reported_model().is_some() {
+    let expected_probe = if steady.state.reported_model().is_some() {
         Some(ModelUpdate {
             model: Some("probe-model".to_owned()),
             effort: Some(Some("probe-effort".to_owned())),
@@ -909,7 +1044,7 @@ fn run_scenario(config: &ScenarioConfig) {
     let probe_opts = EventKind::ModelOptionsChanged {
         options: vec![reported_switch("probe-opt", true)],
     };
-    let (_, opt_probe_updates) = feed(state, probe_opts);
+    let (_, opt_probe_updates) = feed(steady.state, probe_opts);
     let opt_probe = opt_probe_updates.model_options.unwrap_or_else(|| {
         panic!(
             "stale awaits_model suppressed probe ModelOptionsChanged\n{}",
@@ -938,59 +1073,63 @@ fn enumerate_commands(alphabet: &[Cmd], len: usize, out: &mut Vec<Vec<Cmd>>) {
     rec(alphabet, len, &mut Vec::new(), out);
 }
 
+/// Runs every sequence in `seqs` across every carry-out/refuse bitmask using `base` as template.
+fn run_all_masks(seqs: &[Vec<Cmd>], base: &ScenarioConfig) {
+    for seq in seqs {
+        let masks = 1usize << seq.len();
+        for mask in 0..masks {
+            let commands = seq
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, (mask & (1 << i)) != 0))
+                .collect();
+            run_scenario(&ScenarioConfig {
+                commands,
+                ..base.clone()
+            });
+        }
+    }
+}
+
 fn run_four_command_layout(layout: OptionLayout) {
     let mut seqs = Vec::new();
     enumerate_commands(&Cmd::CORE, 4, &mut seqs);
-    let masks = 1usize << 4;
     for schedule in Schedule::DETERMINISTIC {
-        for seq in &seqs {
-            for mask in 0..masks {
-                let commands = seq
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &c)| (c, (mask & (1 << i)) != 0))
-                    .collect();
-                run_scenario(&ScenarioConfig {
-                    layout,
-                    aliased: false,
-                    start: StartMode::ModelAndOptions,
-                    schedule,
-                    commands,
-                    clear_fast_as_set_back: false,
-                    starts_with_refused_fast: false,
-                });
-            }
-        }
+        run_all_masks(
+            &seqs,
+            &ScenarioConfig {
+                layout,
+                aliased: false,
+                start: StartMode::ModelAndOptions,
+                schedule,
+                commands: Vec::new(),
+                clear_fast_as_set_back: false,
+                starts_with_refused_fast: false,
+            },
+        );
     }
 }
 
 #[test]
 fn every_sequence_up_to_three_commands_matches_simulated_harness() {
+    let mut seqs = Vec::new();
     for len in 1..=3 {
-        let mut seqs = Vec::new();
         enumerate_commands(&Cmd::ALL, len, &mut seqs);
-        let masks = 1usize << len;
-        for layout in OptionLayout::ALL {
-            for schedule in Schedule::DETERMINISTIC {
-                for seq in &seqs {
-                    for mask in 0..masks {
-                        let commands = seq
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &c)| (c, (mask & (1 << i)) != 0))
-                            .collect();
-                        run_scenario(&ScenarioConfig {
-                            layout,
-                            aliased: false,
-                            start: StartMode::ModelAndOptions,
-                            schedule,
-                            commands,
-                            clear_fast_as_set_back: false,
-                            starts_with_refused_fast: false,
-                        });
-                    }
-                }
-            }
+    }
+    for layout in OptionLayout::ALL {
+        for schedule in Schedule::DETERMINISTIC {
+            run_all_masks(
+                &seqs,
+                &ScenarioConfig {
+                    layout,
+                    aliased: false,
+                    start: StartMode::ModelAndOptions,
+                    schedule,
+                    commands: Vec::new(),
+                    clear_fast_as_set_back: false,
+                    starts_with_refused_fast: false,
+                },
+            );
         }
     }
 }
@@ -1017,7 +1156,6 @@ fn startup_modes_aliases_set_backs_and_refused_speeds_match_simulated_harness() 
         enumerate_commands(&Cmd::CORE, len, &mut seqs);
     }
 
-    // Exercise all startup modes across all layouts and core schedules.
     for start in [
         StartMode::OptionsOnly,
         StartMode::CommandsBeforeFirstReport {
@@ -1033,31 +1171,24 @@ fn startup_modes_aliases_set_backs_and_refused_speeds_match_simulated_harness() 
                 Schedule::ReadAhead,
                 Schedule::OptionsBeforeModels,
             ] {
-                for seq in &seqs {
-                    let len = seq.len();
-                    for mask in 0..(1usize << len) {
-                        let commands = seq
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &c)| (c, (mask & (1 << i)) != 0))
-                            .collect();
-                        run_scenario(&ScenarioConfig {
-                            layout,
-                            aliased: false,
-                            start,
-                            schedule,
-                            commands,
-                            clear_fast_as_set_back: false,
-                            starts_with_refused_fast: false,
-                        });
-                    }
-                }
+                run_all_masks(
+                    &seqs,
+                    &ScenarioConfig {
+                        layout,
+                        aliased: false,
+                        start,
+                        schedule,
+                        commands: Vec::new(),
+                        clear_fast_as_set_back: false,
+                        starts_with_refused_fast: false,
+                    },
+                );
             }
         }
     }
 
-    // Exercise model aliases, speed set-backs, and pre-existing refused speeds (including
-    // `OptionsOnly`, which covers #807 review 3 case (2)).
+    // Cover model aliases, speed set-backs, and pre-existing refused speeds (including when the
+    // process has not yet emitted a `ModelChanged` before switching models).
     for (start, aliased, clear_fast_as_set_back, starts_with_refused_fast) in [
         (StartMode::ModelAndOptions, true, false, false),
         (StartMode::ModelAndOptions, false, true, false),
@@ -1066,25 +1197,18 @@ fn startup_modes_aliases_set_backs_and_refused_speeds_match_simulated_harness() 
     ] {
         for layout in OptionLayout::ALL {
             for schedule in [Schedule::ReadAhead, Schedule::OptionsBeforeModels] {
-                for seq in &seqs {
-                    let len = seq.len();
-                    for mask in 0..(1usize << len) {
-                        let commands = seq
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &c)| (c, (mask & (1 << i)) != 0))
-                            .collect();
-                        run_scenario(&ScenarioConfig {
-                            layout,
-                            aliased,
-                            start,
-                            schedule,
-                            commands,
-                            clear_fast_as_set_back,
-                            starts_with_refused_fast,
-                        });
-                    }
-                }
+                run_all_masks(
+                    &seqs,
+                    &ScenarioConfig {
+                        layout,
+                        aliased,
+                        start,
+                        schedule,
+                        commands: Vec::new(),
+                        clear_fast_as_set_back,
+                        starts_with_refused_fast,
+                    },
+                );
             }
         }
     }
@@ -1131,9 +1255,9 @@ fn seeded_arbitrary_interleavings_of_four_commands_match_simulated_harness() {
 
 #[test]
 fn unsolicited_other_option_change_does_not_answer_pending_option_changes() {
-    // Regression check for `answers()`: while `[fast=false, deep=true]` (or `[fast=true,
-    // deep=true]` where `fast` is already `true`) are pending, an unsolicited report changing only
-    // another option must count as the Harness's own (0 answers), not answer `fast` or `deep`.
+    // While `[fast=false, deep=true]` (or `[fast=true, deep=true]` where `fast` is already `true`)
+    // are pending and no model change is unanswered, an unsolicited report changing only other
+    // options counts as the Harness's own (0 answers), leaving pending changes untouched.
     for (first_cmd, first_val) in [(Cmd::ClearFast, false), (Cmd::EnableFast, true)] {
         let (state, _) = feed(
             MappingState::new(0),
@@ -1155,7 +1279,6 @@ fn unsolicited_other_option_change_does_not_answer_pending_option_changes() {
         state.expect_change(&first_cmd.body(""));
         state.expect_change(&Cmd::EnableDeep.body(""));
 
-        // Harness toggles `loud` (and `deep` when testing `ClearFast`) by itself before answering.
         let unsolicited_deep = first_cmd == Cmd::ClearFast;
         let (state, updates) = feed(
             state,
@@ -1173,7 +1296,6 @@ fn unsolicited_other_option_change_does_not_answer_pending_option_changes() {
         assert_eq!(state.options().pending().len(), 2, "{first_cmd:?}");
         assert_eq!(state.options().holds_prompts(), !first_val, "{first_cmd:?}");
 
-        // Now the Harness answers the first command and `deep=true` in order.
         let (state, updates) = feed(
             state,
             EventKind::ModelOptionsChanged {
@@ -1209,30 +1331,19 @@ fn unsolicited_other_option_change_does_not_answer_pending_option_changes() {
 
 #[test]
 fn seeded_interleaved_command_arrivals_and_unsolicited_events_match_simulated_harness() {
-    // Interleaves Steady queuing commands dynamically (including between a `ModelChanged` and its
-    // model-report `ModelOptionsChanged`), Harness reading/emitting answers, unsolicited model
-    // switches (with their immediately following model report per R4-1/R4-2), and unsolicited
-    // changes to an unrelated option `loud`.
+    // Interleaves dynamic command arrivals (including between a `ModelChanged` and its model
+    // report), Harness reads and emissions, unsolicited model switches (with their immediately
+    // following model report), unsolicited effort-only changes, and unsolicited flips of an
+    // unrelated option `loud`, verifying answered options, prompt holds, and refusal notices.
     let mut rng = Rng(0x1e57_0823_0000_0001);
     for case in 0..4_000u64 {
         let layout = OptionLayout::ALL[rng.pick(OptionLayout::ALL.len())];
         let aliased = (rng.next_u64() & 1) == 1;
-        let mut state = MappingState::new(0);
-        let mut harness = SimHarness::new(layout, aliased, true);
-        let mut loud = false;
-        let opts_with_loud = |harness: &SimHarness, loud: bool| {
-            let mut opts = harness.current_options();
-            opts.push(reported_switch("loud", loud));
-            opts
-        };
+        let mut steady = SteadySide::new(layout, true);
+        let mut harness = SimHarness::new(layout, aliased, true).with_extra_loud();
 
-        (state, _) = feed(state, harness.model_changed_event());
-        (state, _) = feed(
-            state,
-            EventKind::ModelOptionsChanged {
-                options: opts_with_loud(&harness, loud),
-            },
-        );
+        steady.feed(harness.model_changed_event());
+        steady.feed(harness.options_changed_event());
 
         let len = 1 + rng.pick(4);
         let mut planned: Vec<(Cmd, bool)> = Vec::with_capacity(len);
@@ -1244,292 +1355,245 @@ fn seeded_interleaved_command_arrivals_and_unsolicited_events_match_simulated_ha
 
         let mut queued = 0usize;
         let mut read = 0usize;
-        let mut effort_seq = 0usize;
         let mut pending_model_in_steady = 0usize;
         let mut pending_effort_in_steady = 0usize;
-        let mut prepared: Vec<(usize, Cmd, String, bool, Option<AskedOption>)> = Vec::new();
+        let mut prepared: Vec<PreparedCommand> = Vec::new();
         let mut trace = Vec::new();
         let mut unsolicited_left = 2usize;
 
-        while queued < len
-            || read < queued
-            || !harness.pending_model.is_empty()
-            || !harness.pending_options.is_empty()
-        {
-            let mut actions = Vec::with_capacity(5);
+        let enqueue_next = |queued: &mut usize,
+                            pending_model_in_steady: &mut usize,
+                            pending_effort_in_steady: &mut usize,
+                            steady: &mut SteadySide,
+                            prepared: &mut Vec<PreparedCommand>,
+                            trace: &mut Vec<String>,
+                            tag: &str| {
+            let (cmd, carry_out) = planned[*queued];
+            let item = steady.queue_command(*queued, cmd, carry_out, false);
+            match cmd {
+                Cmd::SetModel(_) => *pending_model_in_steady += 1,
+                Cmd::SetEffort => *pending_effort_in_steady += 1,
+                _ => {}
+            }
+            trace.push(format!(
+                "{tag} [{}] {cmd:?} ({})",
+                *queued,
+                if carry_out { "carry_out" } else { "refuse" }
+            ));
+            prepared.push(item);
+            *queued += 1;
+        };
+
+        while queued < len || read < queued || harness.in_flight() > 0 {
+            let mut actions = Vec::with_capacity(7);
             if queued < len {
-                actions.push(0u8); // Steady queues next command
+                actions.push(InterleavedStep::Queue);
             }
-            if read < queued {
-                let (_, cmd, _, carry_out, _) = &prepared[read];
-                if !harness.reading_would_violate_refusal_contract(
-                    *cmd,
-                    *carry_out,
-                    pending_model_in_steady > 0,
-                ) {
-                    actions.push(1u8); // Harness reads next queued command
-                }
+            if read < queued && harness.can_read(&prepared[read], pending_model_in_steady > 0) {
+                actions.push(InterleavedStep::Read);
             }
-            if !harness.pending_model.is_empty() {
-                actions.push(2u8); // Harness emits next ModelChanged (+ report if SetModel)
+            if harness.has_pending_model() {
+                actions.push(InterleavedStep::EmitModel);
             }
-            if !harness.pending_options.is_empty() {
-                actions.push(3u8); // Harness emits next option ModelOptionsChanged
+            if harness.has_pending_options() {
+                actions.push(InterleavedStep::EmitOption);
             }
             if unsolicited_left > 0
                 && pending_model_in_steady == 0
                 && pending_effort_in_steady == 0
-                && harness.pending_model.is_empty()
+                && !harness.has_pending_model()
             {
-                actions.push(4u8); // Unsolicited ModelChanged (other model) + model report (R4-1)
-                actions.push(6u8); // Unsolicited effort-only ModelChanged (same model, no report)
+                actions.push(InterleavedStep::UnsolicitedModel);
+                actions.push(InterleavedStep::UnsolicitedEffort);
             }
             if unsolicited_left > 0
                 && pending_model_in_steady == 0
-                && harness.pending_options.is_empty()
+                && !harness.has_pending_options()
             {
-                actions.push(5u8); // Unsolicited `loud` flip (when is_current and no applied option awaits emission)
+                actions.push(InterleavedStep::UnsolicitedOption);
             }
 
             match actions[rng.pick(actions.len())] {
-                0 => {
-                    let (cmd, carry_out) = planned[queued];
-                    let effort_value = if cmd == Cmd::SetEffort {
-                        effort_seq += 1;
-                        format!("e{effort_seq}")
-                    } else {
-                        String::new()
-                    };
-                    state.expect_change(&cmd.body(&effort_value));
-                    let asked = cmd.option_change().map(|(opt, val)| AskedOption {
-                        option: opt.to_owned(),
-                        value: ModelOptionValue::Switch(val),
-                        instead_of: None,
-                    });
-                    match cmd {
-                        Cmd::SetModel(_) => pending_model_in_steady += 1,
-                        Cmd::SetEffort => pending_effort_in_steady += 1,
-                        _ => {}
-                    }
-                    trace.push(format!(
-                        "queue [{queued}] {cmd:?} ({})",
-                        if carry_out { "carry_out" } else { "refuse" }
-                    ));
-                    prepared.push((queued, cmd, effort_value, carry_out, asked));
-                    queued += 1;
-                }
-                1 => {
-                    let (idx, cmd, effort_value, carry_out, asked) = &prepared[read];
-                    harness.apply(*idx, *cmd, effort_value, *carry_out, asked.clone());
-                    trace.push(format!("harness read [{idx}] {cmd:?}"));
+                InterleavedStep::Queue => enqueue_next(
+                    &mut queued,
+                    &mut pending_model_in_steady,
+                    &mut pending_effort_in_steady,
+                    &mut steady,
+                    &mut prepared,
+                    &mut trace,
+                    "queue",
+                ),
+                InterleavedStep::Read => {
+                    let item = &prepared[read];
+                    harness.apply(item);
+                    trace.push(format!("harness read [{}] {:?}", item.index, item.cmd));
                     read += 1;
                 }
-                2 => {
-                    let next = harness.pending_model.pop_front().unwrap();
-                    let ev_model = harness.model_changed_event();
-                    let pending_before = state.options().pending().to_vec();
-                    let (next_state, _) = feed(state, ev_model.clone());
-                    state = next_state;
-                    trace.push(format!("event {ev_model:?} (cmd #{})", next.cmd_index));
+                InterleavedStep::EmitModel => {
+                    let (cmd_index, is_model, ev_model) =
+                        harness.emit_next_model_changed().unwrap();
+                    let pending_before = steady.state.options().pending().to_vec();
+                    steady.feed(ev_model.clone());
+                    trace.push(format!("event {ev_model:?} (cmd #{cmd_index})"));
                     assert_eq!(
-                        state.options().pending(),
+                        steady.state.options().pending(),
                         pending_before.as_slice(),
                         "case {case}: ModelChanged drained pending options\n{trace:#?}"
                     );
-                    if next.is_model {
+                    if is_model {
                         pending_model_in_steady -= 1;
                         assert!(
-                            state.options().holds_prompts(),
+                            steady.state.options().holds_prompts(),
                             "case {case}: prompts not held between SetModel's ModelChanged and report\n{trace:#?}"
                         );
-                        // Optionally let Steady queue a command between ModelChanged and its
-                        // immediately following model report!
                         if queued < len && (rng.next_u64() & 1) == 1 {
-                            let (cmd, carry_out) = planned[queued];
-                            let effort_value = if cmd == Cmd::SetEffort {
-                                effort_seq += 1;
-                                format!("e{effort_seq}")
-                            } else {
-                                String::new()
-                            };
-                            state.expect_change(&cmd.body(&effort_value));
-                            let asked = cmd.option_change().map(|(opt, val)| AskedOption {
-                                option: opt.to_owned(),
-                                value: ModelOptionValue::Switch(val),
-                                instead_of: None,
-                            });
-                            match cmd {
-                                Cmd::SetModel(_) => pending_model_in_steady += 1,
-                                Cmd::SetEffort => pending_effort_in_steady += 1,
-                                _ => {}
-                            }
-                            trace.push(format!("queue-mid [{queued}] {cmd:?}"));
-                            prepared.push((queued, cmd, effort_value, carry_out, asked));
-                            queued += 1;
+                            enqueue_next(
+                                &mut queued,
+                                &mut pending_model_in_steady,
+                                &mut pending_effort_in_steady,
+                                &mut steady,
+                                &mut prepared,
+                                &mut trace,
+                                "queue-mid",
+                            );
                         }
-                        let pending_before_rep = state.options().pending().to_vec();
-                        let ev_rep = EventKind::ModelOptionsChanged {
-                            options: opts_with_loud(&harness, loud),
-                        };
-                        let (next_state, updates) = feed(state, ev_rep.clone());
-                        state = next_state;
-                        trace.push(format!(
-                            "event {ev_rep:?} (model report cmd #{})",
-                            next.cmd_index
-                        ));
+                        let pending_before_rep = steady.state.options().pending().to_vec();
+                        let ev_rep = harness.emit_model_report();
+                        let updates = steady.feed(ev_rep.clone());
+                        trace.push(format!("event {ev_rep:?} (model report cmd #{cmd_index})"));
                         assert_eq!(
-                            state.options().pending(),
+                            steady.state.options().pending(),
                             pending_before_rep.as_slice(),
                             "case {case}: model report drained pending options\n{trace:#?}"
                         );
-                        if let Some(update) = updates.model_options {
+                        if let Some(mut update) = updates.model_options {
                             assert!(
                                 update.answered.is_empty(),
                                 "case {case}: model report claimed answered\n{trace:#?}"
                             );
+                            steady.settle_and_verify(&mut update, None, None, || {
+                                format!("case {case}\n{trace:#?}")
+                            });
                         }
                     } else {
                         pending_effort_in_steady -= 1;
                     }
                 }
-                3 => {
-                    let next = harness.pending_options.pop_front().unwrap();
-                    let pending_before = state.options().pending().to_vec();
-                    let ev = EventKind::ModelOptionsChanged {
-                        options: opts_with_loud(&harness, loud),
-                    };
-                    let (next_state, updates) = feed(state, ev.clone());
-                    state = next_state;
-                    trace.push(format!(
-                        "event {ev:?} (option cmd #{}, refused={})",
-                        next.cmd_index, next.refused
-                    ));
+                InterleavedStep::EmitOption => {
+                    let ev = harness.pop_next_option_event().unwrap();
+                    let asked = ev.answers_option.clone().unwrap();
+                    let pending_before = steady.state.options().pending().to_vec();
+                    let updates = steady.feed(ev.kind.clone());
+                    trace.push(format!("event {:?} ({})", ev.kind, ev.why));
+                    steady.record_option_answer(&asked, ev.refused_option.as_deref());
                     assert_eq!(
-                        state.options().pending(),
+                        steady.state.options().pending(),
                         &pending_before[1..],
                         "case {case}: option answer drained wrong count\n{trace:#?}"
                     );
                     assert_eq!(
-                        pending_before[0], next.asked,
+                        pending_before[0], asked,
                         "case {case}: drained option mismatch\n{trace:#?}"
                     );
-                    if let Some(update) = updates.model_options {
+                    if let Some(mut update) = updates.model_options {
                         assert_eq!(
                             update.answered,
-                            vec![next.asked],
+                            vec![asked.clone()],
                             "case {case}: update.answered mismatch\n{trace:#?}"
+                        );
+                        steady.settle_and_verify(
+                            &mut update,
+                            Some(&asked),
+                            ev.refused_option.as_deref(),
+                            || format!("case {case}\n{trace:#?}"),
                         );
                     }
                 }
-                4 => {
+                InterleavedStep::UnsolicitedModel => {
                     unsolicited_left -= 1;
-                    harness.model = match harness.model {
-                        Model::M0 => Model::M1,
-                        Model::M1 => Model::M2,
-                        Model::M2 => Model::M0,
-                    };
-                    let pending_before = state.options().pending().to_vec();
-                    let ev_model = harness.model_changed_event();
-                    let (next_state, _) = feed(state, ev_model.clone());
-                    state = next_state;
+                    let pending_before = steady.state.options().pending().to_vec();
+                    let ev_model = harness.switch_model_unsolicited();
+                    steady.feed(ev_model.clone());
                     trace.push(format!("unsolicited {ev_model:?}"));
-                    assert_eq!(state.options().pending(), pending_before.as_slice());
+                    assert_eq!(steady.state.options().pending(), pending_before.as_slice());
                     assert!(
-                        state.options().holds_prompts(),
+                        steady.state.options().holds_prompts(),
                         "case {case}: prompts not held after unsolicited model switch\n{trace:#?}"
                     );
-                    // Optionally let Steady queue a command between unsolicited ModelChanged and
-                    // its immediately following model report.
                     if queued < len && (rng.next_u64() & 1) == 1 {
-                        let (cmd, carry_out) = planned[queued];
-                        let effort_value = if cmd == Cmd::SetEffort {
-                            effort_seq += 1;
-                            format!("e{effort_seq}")
-                        } else {
-                            String::new()
-                        };
-                        state.expect_change(&cmd.body(&effort_value));
-                        let asked = cmd.option_change().map(|(opt, val)| AskedOption {
-                            option: opt.to_owned(),
-                            value: ModelOptionValue::Switch(val),
-                            instead_of: None,
-                        });
-                        match cmd {
-                            Cmd::SetModel(_) => pending_model_in_steady += 1,
-                            Cmd::SetEffort => pending_effort_in_steady += 1,
-                            _ => {}
-                        }
-                        trace.push(format!("queue-mid-unsolicited [{queued}] {cmd:?}"));
-                        prepared.push((queued, cmd, effort_value, carry_out, asked));
-                        queued += 1;
+                        enqueue_next(
+                            &mut queued,
+                            &mut pending_model_in_steady,
+                            &mut pending_effort_in_steady,
+                            &mut steady,
+                            &mut prepared,
+                            &mut trace,
+                            "queue-mid-unsolicited",
+                        );
                     }
-                    let pending_before_rep = state.options().pending().to_vec();
-                    let ev_rep = EventKind::ModelOptionsChanged {
-                        options: opts_with_loud(&harness, loud),
-                    };
-                    let (next_state, updates) = feed(state, ev_rep.clone());
-                    state = next_state;
+                    let pending_before_rep = steady.state.options().pending().to_vec();
+                    let ev_rep = harness.emit_model_report();
+                    let updates = steady.feed(ev_rep.clone());
                     trace.push(format!("unsolicited model report {ev_rep:?}"));
                     assert_eq!(
-                        state.options().pending(),
+                        steady.state.options().pending(),
                         pending_before_rep.as_slice(),
                         "case {case}: unsolicited model report drained pending options\n{trace:#?}"
                     );
-                    if let Some(update) = updates.model_options {
+                    if let Some(mut update) = updates.model_options {
                         assert!(update.is_answer && update.answered.is_empty());
+                        steady.settle_and_verify(&mut update, None, None, || {
+                            format!("case {case}\n{trace:#?}")
+                        });
                     }
                 }
-                5 => {
+                InterleavedStep::UnsolicitedOption => {
                     unsolicited_left -= 1;
-                    loud = !loud;
-                    let pending_before = state.options().pending().to_vec();
-                    let ev = EventKind::ModelOptionsChanged {
-                        options: opts_with_loud(&harness, loud),
-                    };
-                    let (next_state, updates) = feed(state, ev.clone());
-                    state = next_state;
-                    trace.push(format!("unsolicited loud={loud} {ev:?}"));
+                    let pending_before = steady.state.options().pending().to_vec();
+                    let ev = harness.flip_extra_loud();
+                    let updates = steady.feed(ev.clone());
+                    trace.push(format!("unsolicited {ev:?}"));
                     assert_eq!(
-                        state.options().pending(),
+                        steady.state.options().pending(),
                         pending_before.as_slice(),
                         "case {case}: unsolicited loud flip drained pending options\n{trace:#?}"
                     );
-                    let update = updates.model_options.unwrap();
+                    let mut update = updates.model_options.unwrap();
                     assert!(
                         !update.is_answer && update.answered.is_empty(),
                         "case {case}: unsolicited loud flip counted as answer\n{trace:#?}"
                     );
+                    steady.settle_and_verify(&mut update, None, None, || {
+                        format!("case {case}\n{trace:#?}")
+                    });
                 }
-                6 => {
+                InterleavedStep::UnsolicitedEffort => {
                     unsolicited_left -= 1;
-                    effort_seq += 1;
-                    harness.effort = format!("own-e{effort_seq}");
-                    let pending_before = state.options().pending().to_vec();
-                    let holds_before = state.options().holds_prompts();
-                    let ev_model = harness.model_changed_event();
-                    let (next_state, updates) = feed(state, ev_model.clone());
-                    state = next_state;
+                    let new_effort = steady.next_effort("own-e");
+                    let pending_before = steady.state.options().pending().to_vec();
+                    let holds_before = steady.state.options().holds_prompts();
+                    let ev_model = harness.change_effort_unsolicited(new_effort.clone());
+                    let updates = steady.feed(ev_model.clone());
                     trace.push(format!("unsolicited effort {ev_model:?}"));
-                    assert_eq!(state.options().pending(), pending_before.as_slice());
-                    assert_eq!(state.options().holds_prompts(), holds_before);
+                    assert_eq!(steady.state.options().pending(), pending_before.as_slice());
+                    assert_eq!(steady.state.options().holds_prompts(), holds_before);
                     assert_eq!(
                         updates.model,
                         Some(ModelUpdate {
                             model: None,
-                            effort: Some(Some(harness.effort.clone())),
+                            effort: Some(Some(new_effort)),
                         })
                     );
                 }
-                _ => unreachable!(),
             }
         }
 
         assert!(
-            state.options().pending().is_empty(),
+            steady.state.options().pending().is_empty(),
             "case {case}: options still pending\n{trace:#?}"
         );
         assert!(
-            !state.options().holds_prompts() && !state.options().holds_steers(),
+            !steady.state.options().holds_prompts() && !steady.state.options().holds_steers(),
             "case {case}: prompt/steer still held\n{trace:#?}"
         );
     }
@@ -1537,10 +1601,10 @@ fn seeded_interleaved_command_arrivals_and_unsolicited_events_match_simulated_ha
 
 #[test]
 fn unsolicited_model_change_followed_by_model_report_holds_prompts_and_preserves_pending_options() {
-    // Covers #807 R4-1 under the tightened contract: when the Harness switches to another model
-    // by itself, a `ModelOptionsChanged` follows right after `ModelChanged`, even when the
-    // options are unchanged. Until that report arrives, prompts wait; the report answers no
-    // pending option change; and a subsequent option refusal or carry-out is answered normally.
+    // When the Harness switches to another model by itself (no `SetModel` or `SetEffort` pending),
+    // the contract requires a `ModelOptionsChanged` right after `ModelChanged`, even when options
+    // are unchanged. Until that report arrives, prompts wait; the report answers no pending option
+    // change; and a subsequent option refusal or carry-out is answered normally.
     for (queue_before_switch, carry_out) in
         [(false, false), (false, true), (true, false), (true, true)]
     {
@@ -1561,7 +1625,6 @@ fn unsolicited_model_change_followed_by_model_report_holds_prompts_and_preserves
             state.expect_change(&Cmd::ClearFast.body(""));
         }
 
-        // Unsolicited model switch to `m1` (same options as `m0`).
         let (state, updates) = feed(
             state,
             EventKind::ModelChanged {
@@ -1581,7 +1644,6 @@ fn unsolicited_model_change_followed_by_model_report_holds_prompts_and_preserves
             "prompts must wait for m1's options report (queue_before_switch={queue_before_switch})"
         );
 
-        // `m1`'s options report (unchanged options) arrives before any option answer.
         let (mut state, updates) = feed(
             state,
             EventKind::ModelOptionsChanged {
@@ -1602,7 +1664,6 @@ fn unsolicited_model_change_followed_by_model_report_holds_prompts_and_preserves
             assert!(state.options().holds_prompts());
         }
 
-        // Answer to `ClearFast` (carried out or refused).
         let (state, updates) = feed(
             state,
             EventKind::ModelOptionsChanged {
@@ -1616,4 +1677,63 @@ fn unsolicited_model_change_followed_by_model_report_holds_prompts_and_preserves
         assert!(state.options().pending().is_empty());
         assert!(!state.options().holds_prompts());
     }
+}
+
+#[test]
+fn effort_answer_naming_another_model_without_pending_set_model_does_not_stall_or_drop_options() {
+    // If an adapter puts the Harness's own model switch inside the answer to a `SetEffort` (with
+    // no `SetModel` pending) and omits a repeated `ModelOptionsChanged` because options didn't
+    // change, Steady clears `refused` for the new model without stalling prompts or losing the
+    // next `SetModelOption` answer.
+    let (state, _) = feed(
+        MappingState::new(0),
+        EventKind::ModelChanged {
+            model: "m0".to_owned(),
+            effort: Some("low".to_owned()),
+        },
+    );
+    let (mut state, _) = feed(
+        state,
+        EventKind::ModelOptionsChanged {
+            options: vec![reported_switch("fast", true)],
+        },
+    );
+    state
+        .options_mut()
+        .refused
+        .insert("fast".to_owned(), ModelOptionValue::Switch(true));
+    state.expect_change(&Cmd::SetEffort.body("high"));
+
+    let (mut state, updates) = feed(
+        state,
+        EventKind::ModelChanged {
+            model: "m1".to_owned(),
+            effort: Some("high".to_owned()),
+        },
+    );
+    assert_eq!(
+        updates.model,
+        Some(ModelUpdate {
+            model: Some("m1".to_owned()),
+            effort: None,
+        })
+    );
+    assert!(state.options().refused.is_empty());
+    assert!(!state.options().holds_prompts());
+
+    // A subsequent option refusal still counts as answered.
+    state.expect_change(&Cmd::ClearFast.body(""));
+    assert!(state.options().holds_prompts());
+    let (state, updates) = feed(
+        state,
+        EventKind::ModelOptionsChanged {
+            options: vec![reported_switch("fast", true)],
+        },
+    );
+    let update = updates.model_options.unwrap();
+    assert!(update.is_answer);
+    assert_eq!(update.answered.len(), 1);
+    assert_eq!(update.answered[0].option, "fast");
+    assert!(state.options().pending().is_empty());
+    assert!(!state.options().holds_prompts());
 }

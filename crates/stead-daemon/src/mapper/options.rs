@@ -55,6 +55,17 @@ pub struct OptionsState {
     pub is_replaced_for_speed: bool,
 }
 
+/// What kind of `ModelChanged` event the Harness just sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelChangeKind {
+    /// Answers a queued `SetModel` command (a `ModelOptionsChanged` follows right after it).
+    SetModel,
+    /// Answers a queued `SetEffort` command (no unchanged `ModelOptionsChanged` follows it).
+    SetEffort,
+    /// Unsolicited change by the Harness (no `SetModel` or `SetEffort` was pending).
+    Unsolicited,
+}
+
 /// An option that Steady asked the Harness to set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskedOption {
@@ -114,21 +125,46 @@ impl OptionsState {
         self.awaits_report |= self.has_report;
     }
 
-    /// Records that the Harness has said which model is in force, and whether that `is_other` than
-    /// the last one. If a change of model `was_asked` for, `answers_model` says whether this is the
-    /// answer to one.
+    /// Records that the Harness has said which model is in force, whether that `is_other` than
+    /// the last one, what `kind` of `ModelChanged` it is, and whether a `SetModel` `awaits_model`.
     ///
     /// The options of another model can't be compared with the last one's. But the answer to an
     /// earlier change can name the next model already, and what the Harness reports then can still
     /// answer a change of an option. So what is known is kept until a change of model is answered.
-    pub fn model_named(&mut self, is_other: bool, was_asked: bool, answers_model: bool) {
-        self.is_model_report_next |= answers_model;
-        self.awaits_report |= answers_model;
+    pub(super) fn model_named(
+        &mut self,
+        is_other: bool,
+        kind: ModelChangeKind,
+        awaits_model: bool,
+    ) {
         self.is_next_model_named |= is_other;
-        if (answers_model || !was_asked) && std::mem::take(&mut self.is_next_model_named) {
-            self.reported = None;
-            self.refused.clear();
-            self.awaits_report = true;
+        match kind {
+            ModelChangeKind::SetModel => {
+                self.is_model_report_next = true;
+                self.awaits_report = true;
+                if std::mem::take(&mut self.is_next_model_named) {
+                    self.reported = None;
+                    self.refused.clear();
+                }
+            }
+            ModelChangeKind::SetEffort => {
+                // No unchanged options report follows a change of effort. When no change of model
+                // is pending, clear `refused` for the new model while keeping `reported` so a
+                // later option answer isn't dropped if the options stayed the same.
+                if !awaits_model && std::mem::take(&mut self.is_next_model_named) {
+                    self.refused.clear();
+                }
+            }
+            ModelChangeKind::Unsolicited => {
+                // When the Harness switches to another model by itself, the contract requires a
+                // `ModelOptionsChanged` right after this `ModelChanged`, even if the options stay
+                // the same.
+                if std::mem::take(&mut self.is_next_model_named) {
+                    self.reported = None;
+                    self.refused.clear();
+                    self.awaits_report = true;
+                }
+            }
         }
     }
 

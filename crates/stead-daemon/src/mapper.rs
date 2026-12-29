@@ -45,6 +45,7 @@ use stead_protocol::thread_log::{
 };
 use stead_protocol::{Timestamp, Ulid};
 
+use self::options::ModelChangeKind;
 pub use self::options::{AskedOption, ModelOptionsUpdate, OptionsState};
 use crate::harnesses::adapter::wire_access_level;
 use crate::threads::stead_messages::OPENING;
@@ -2000,8 +2001,14 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             // it is: a refused model leaves the last one, and an alias has another name.
             let is_model = |asked: &AskedModel| matches!(asked, AskedModel::Model(_));
             let awaits_model = asked.iter().any(is_model);
-            let answers_model = !asked.is_empty() && is_model(&asked.remove(0));
-            options.model_named(is_other, awaits_model, answers_model);
+            let kind = if asked.is_empty() {
+                ModelChangeKind::Unsolicited
+            } else if is_model(&asked.remove(0)) {
+                ModelChangeKind::SetModel
+            } else {
+                ModelChangeKind::SetEffort
+            };
+            options.model_named(is_other, kind, awaits_model);
         } else if is_first {
             // It can be how the process started, unless it says what was asked for last.
             let (mut is_model, mut is_effort) = (false, false);

@@ -731,14 +731,15 @@ pub enum EventKind {
     ///
     /// It comes at the start of a session, and again after every
     /// [`SetModelOption`](crate::command::CommandBody::SetModelOption) that was carried out or
-    /// refused. After a [`ModelChanged`](Self::ModelChanged) that answers a change of model, or
-    /// names another model than the last `ModelChanged` (also when the Harness changed the model
-    /// by itself), one comes right after it, before any other `ModelChanged` or
-    /// `ModelOptionsChanged`, also if the model or the options are the same. A report before that
-    /// `ModelChanged` can answer a change of an option, and can be about the last model or the
-    /// next one already; while a change of model is unanswered, Steady takes any report before its
-    /// `ModelChanged` as answering a pending option change if there is one, and changes nothing
-    /// about the Thread for it.
+    /// refused. After a [`ModelChanged`](Self::ModelChanged) that answers a change of model, or an
+    /// unsolicited `ModelChanged` (when no `SetModel` or `SetEffort` is unanswered) that names
+    /// another model than the last `ModelChanged`, one comes right after it, before any other
+    /// `ModelChanged` or `ModelOptionsChanged`, also if the model or the options are the same. A
+    /// report before a pending `SetModel`'s `ModelChanged` can answer a change of an option, and
+    /// can be about the last model or the next one already. Steady changes nothing about the
+    /// Thread for it, and while a `SetModel` is unanswered an adapter must not send an unsolicited
+    /// `ModelOptionsChanged` (hold it back until the new model's report), since Steady takes any
+    /// report before that `ModelChanged` as answering a pending option change if there is one.
     ///
     /// Steady starts no Turn while one of these is due, since it could run at a speed that the Thread
     /// didn't choose. So all of them must come, or the Thread waits until its process ends:
@@ -747,12 +748,13 @@ pub enum EventKind {
     ///   [declares](crate::adapter::Adapter::model_options) a speed. From any Harness, it comes before
     ///   the answer to the first `SetModel` or `SetEffort`;
     /// - from a Harness that has made one, another right after each `ModelChanged` that answers a
-    ///   change of model (also when that was refused) or names another model than the last
-    ///   `ModelChanged` (also when the Harness changed the model by itself), before any other
-    ///   `ModelChanged` or `ModelOptionsChanged`;
-    /// - one for each change of an option. When that was refused, or already in force, the report
-    ///   is the last one again, but for that option. One that changes only others counts as the
-    ///   Harness's own.
+    ///   change of model (also when that was refused), and right after an unsolicited `ModelChanged`
+    ///   (no `SetModel` or `SetEffort` unanswered) that names another model than the last
+    ///   `ModelChanged`, before any other `ModelChanged` or `ModelOptionsChanged`;
+    /// - one for each change of an option. While no change of model is unanswered, a report that
+    ///   answers one must not change only other options while leaving that option as it was (as
+    ///   when a change was refused, was already in force, or was undone by a later command before
+    ///   being reported): one that changes only others counts as the Harness's own.
     ///
     /// Nothing in a report says what it answers, so an adapter must not send any other that repeats
     /// the last one, such as after a change of effort, or a second one for the same change. Steady
