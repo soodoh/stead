@@ -5,7 +5,8 @@
  *
  * pi's RPC wire doesn't name its version or the entries it adds to a session, and has no way to
  * rewind. So in RPC mode this reports the first two and provides the third. pi has no tool to ask
- * the user with either, so in RPC mode the agent also gets one from here.
+ * the user with either, so in RPC mode the agent also gets one from here. It also handles
+ * Anthropic fast mode (`--stead-fast`), reporting model support and each reply's real speed.
  *
  * `src/pi/wire.rs` reads what this writes in RPC mode, so change them together.
  */
@@ -13,6 +14,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
+	type ModelInfo,
 	type SessionEntry,
 	type SessionManager,
 	type ToolDefinition,
@@ -22,10 +24,19 @@ import {
 /** What one RPC status line says. */
 type Report =
 	| { type: "session"; id: string; version: string }
+	| { type: "fast_mode"; available: boolean; enabled: boolean }
+	| { type: "speed"; speed: string }
 	| { type: "entry"; id: string; role: string; timestamp: number };
 
 /** The status key and custom entry type that are Stead's. */
 const KEY = "stead";
+/** The CLI flag Steady passes at launch when fast mode is on. */
+const FAST_FLAG = "stead-fast";
+/** Anthropic models that support fast mode directly through the Messages API. */
+const FAST_MODELS: ReadonlySet<string> = new Set([
+	"claude-fable-5-2",
+	"claude-opus-5-5",
+]);
 
 /** The tool that asks the user. Another extension can have one of the same name. */
 const QUESTION_TOOL_NAME = "ask_user_question";
@@ -54,20 +65,98 @@ interface Answer {
 export default function stead(pi: ExtensionAPI): void {
 	/** The entries that were reported or were there before. */
 	const known = new Set<string>();
+	let fastEnabled = false;
+	let replySpeed: string | undefined;
+
+	pi.registerFlag(FAST_FLAG, {
+		description: "Enable Anthropic fast mode (used by Stead)",
+		type: "boolean",
+		default: false,
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		for (const entry of ctx.sessionManager.getEntries()) {
 			known.add(entry.id);
 		}
 		if (ctx.mode === "rpc") {
+			fastEnabled = pi.getFlag(FAST_FLAG) === true;
+			replySpeed = undefined;
 			const id = ctx.sessionManager.getSessionId();
 			report(ctx, { type: "session", id, version: VERSION });
+			report(ctx, {
+				type: "fast_mode",
+				available: hasFastMode(ctx.model),
+				enabled: fastEnabled,
+			});
 			// Of the tools with one name, pi takes the one whose extension comes first, and Stead
 			// launches pi with this one before any other. It is registered only now, because pi says
 			// only now which mode it is in, and refuses to start if two extensions register the same
 			// name while they load.
 			pi.registerTool(QUESTION_TOOL);
 			activateQuestionTool(pi);
+		}
+	});
+
+	pi.on("model_select", (event, ctx) => {
+		if (ctx.mode !== "rpc") {
+			return;
+		}
+		const model =
+			isRecord(event) && "model" in event
+				? (event.model as ModelInfo | undefined)
+				: ctx.model;
+		report(ctx, {
+			type: "fast_mode",
+			available: hasFastMode(model),
+			enabled: fastEnabled,
+		});
+	});
+
+	pi.on("before_provider_request", (event, ctx) => {
+		if (ctx.mode !== "rpc") {
+			return undefined;
+		}
+		replySpeed = undefined;
+		if (!fastEnabled || !hasFastMode(ctx.model)) {
+			return undefined;
+		}
+		if (!isRecord(event) || !isRecord(event.payload)) {
+			return undefined;
+		}
+		return { ...event.payload, speed: "fast" };
+	});
+
+	pi.on("provider_stream_event", (event, ctx) => {
+		if (ctx.mode !== "rpc" || !isRecord(event)) {
+			return;
+		}
+		if (
+			event.provider !== "anthropic" ||
+			event.api !== "anthropic-messages" ||
+			!isRecord(event.data)
+		) {
+			replySpeed = undefined;
+			return;
+		}
+		if (event.data.type === "message_start") {
+			replySpeed = readUsageSpeed(event.data);
+		} else if (event.data.type === "message_delta") {
+			const speed = readUsageSpeed(event.data);
+			if (speed !== undefined) {
+				replySpeed = speed;
+			}
+		}
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		if (ctx.mode !== "rpc" || !isRecord(event)) {
+			return;
+		}
+		if (isRecord(event.message) && event.message.role === "assistant") {
+			if (replySpeed !== undefined) {
+				report(ctx, { type: "speed", speed: replySpeed });
+			}
+			replySpeed = undefined;
 		}
 	});
 
@@ -107,6 +196,33 @@ export default function stead(pi: ExtensionAPI): void {
 
 function report(ctx: ExtensionContext, line: Report): void {
 	ctx.ui.setStatus(KEY, JSON.stringify(line));
+}
+
+function hasFastMode(model: ModelInfo | undefined): boolean {
+	return (
+		model?.provider === "anthropic" &&
+		model.api === "anthropic-messages" &&
+		FAST_MODELS.has(model.id)
+	);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readUsageSpeed(data: Record<string, unknown>): string | undefined {
+	let usage: unknown;
+	if (data.type === "message_start" && isRecord(data.message)) {
+		usage = data.message.usage;
+	} else if (data.type === "message_delta") {
+		usage = data.usage;
+	}
+	if (!isRecord(usage)) {
+		return undefined;
+	}
+	return typeof usage.speed === "string" && usage.speed.length > 0
+		? usage.speed
+		: undefined;
 }
 
 /** Reports the messages that were added to the current branch since the last time. */

@@ -122,6 +122,12 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
             "type": "session",
             "id": self.session_id,
             "version": self.scenario.pi.version,
+        }))?;
+        // PiAdapter waits for the first ModelOptionsChanged before sending a Turn's first prompt.
+        self.emit_stead_status(json!({
+            "type": "fast_mode",
+            "available": false,
+            "enabled": false,
         }))
     }
 

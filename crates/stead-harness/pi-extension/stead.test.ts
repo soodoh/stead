@@ -3,6 +3,7 @@ import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
+	ModelInfo,
 	SessionEntry,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -59,6 +60,18 @@ interface Dialog {
 
 type Handler = Parameters<ExtensionAPI["on"]>[1];
 
+interface FlagSpec {
+	description?: string;
+	type: "boolean";
+	default?: boolean;
+}
+
+interface StartOptions {
+	active?: string[];
+	model?: ModelInfo;
+	flags?: Record<string, boolean | string | undefined>;
+}
+
 /**
  * pi with only this extension, in a session. `active` are the tools that are active when the
  * extension has loaded.
@@ -66,17 +79,26 @@ type Handler = Parameters<ExtensionAPI["on"]>[1];
 function start(
 	session: Session,
 	mode: ExtensionContext["mode"],
-	active: string[] = ["read"],
+	activeOrOptions: string[] | StartOptions = ["read"],
 ) {
-	const handlers = new Map<string, Handler>();
+	const options: StartOptions = Array.isArray(activeOrOptions)
+		? { active: activeOrOptions }
+		: activeOrOptions;
+	let active = options.active ?? ["read"];
+	const handlers = new Map<string, Handler[]>();
+	const flags = new Map<string, FlagSpec>();
+	const flagValues = new Map<string, boolean | string | undefined>(
+		Object.entries(options.flags ?? {}),
+	);
 	const tools = new Map<string, ToolDefinition<never>>();
 	let toolsAtTarget: string[] | undefined;
 	/** The dialogs that wait for an answer. */
 	const dialogs: Dialog[] = [];
 	let rewind: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 	const reports: unknown[] = [];
-	const ctx = {
+	const ctx: ExtensionCommandContext = {
 		mode,
+		model: options.model,
 		sessionManager: session,
 		ui: {
 			setStatus(key: string, text: string | undefined) {
@@ -97,9 +119,15 @@ function start(
 			await emit("session_tree");
 			return { cancelled: false };
 		},
-	} satisfies ExtensionCommandContext;
+	};
 	stead({
-		on: (event, handler) => handlers.set(event, handler),
+		on(event, handler) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+		},
+		registerFlag: (name, spec) => flags.set(name, spec),
+		getFlag: (name) => flagValues.get(name),
 		registerCommand(name, command) {
 			expect(name).toBe("stead-rewind");
 			rewind = command.handler;
@@ -110,9 +138,21 @@ function start(
 			active = names;
 		},
 	});
-	const emit = async (event: string) => {
-		await handlers.get(event)?.({}, ctx);
+	const emit = async (event: string, payload: unknown = {}) => {
+		for (const handler of handlers.get(event) ?? []) {
+			await handler(payload, ctx);
+		}
 		return reports.splice(0);
+	};
+	const emitResult = async (event: string, payload: unknown = {}) => {
+		let last: unknown;
+		for (const handler of handlers.get(event) ?? []) {
+			const result = await handler(payload, ctx);
+			if (result !== undefined) {
+				last = result;
+			}
+		}
+		return last;
 	};
 	/** Has the model ask, and returns the dialog that this opens and the result of the call. */
 	const ask = (input: unknown, signal?: AbortSignal) => {
@@ -135,7 +175,15 @@ function start(
 	};
 	return {
 		ctx,
+		flags,
+		setFlag(name: string, value: boolean | string | undefined) {
+			flagValues.set(name, value);
+		},
+		setModel(model: ModelInfo | undefined) {
+			ctx.model = model;
+		},
 		emit,
+		emitResult,
 		setToolsAtTarget(names: string[]) {
 			toolsAtTarget = names;
 		},
@@ -152,6 +200,7 @@ test("RPC mode reports the session and then each new entry once", async () => {
 	const pi = start(session, "rpc");
 	expect(await pi.emit("session_start")).toEqual([
 		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: false, enabled: false },
 	]);
 	expect(await pi.emit("message_start")).toEqual([]);
 	session.add("assistant");
@@ -387,4 +436,327 @@ test("a call whose Turn is stopped fails, however pi learns of it", async () => 
 	const aborted = (await running()).ask({ questions }, abort.signal);
 	abort.abort();
 	await expect(aborted.result).rejects.toThrow(stopped);
+});
+
+// --- Fast mode ----------------------------------------------------------------------------
+
+const FABLE: ModelInfo = {
+	provider: "anthropic",
+	api: "anthropic-messages",
+	id: "claude-fable-5-2",
+};
+const OPUS: ModelInfo = {
+	provider: "anthropic",
+	api: "anthropic-messages",
+	id: "claude-opus-5-5",
+};
+const OTHER_MODELS: { label: string; model: ModelInfo | undefined }[] = [
+	{ label: "undefined", model: undefined },
+	{
+		label: "anthropic non-fast model",
+		model: {
+			provider: "anthropic",
+			api: "anthropic-messages",
+			id: "claude-sonnet-4-6",
+		},
+	},
+	{
+		label: "anthropic wrong api",
+		model: {
+			provider: "anthropic",
+			api: "openai-completions",
+			id: "claude-opus-5-5",
+		},
+	},
+	{
+		label: "openai",
+		model: {
+			provider: "openai",
+			api: "openai-responses",
+			id: "gpt-5",
+		},
+	},
+	{
+		label: "cliproxyapi reusing opus id",
+		model: {
+			provider: "cliproxyapi",
+			api: "anthropic-messages",
+			id: "claude-opus-5-5",
+		},
+	},
+	{
+		label: "cliproxyapi reusing fable id",
+		model: {
+			provider: "cliproxyapi",
+			api: "anthropic-messages",
+			id: "claude-fable-5-2",
+		},
+	},
+	{
+		label: "virtual model",
+		model: {
+			provider: "anthropic",
+			api: "pi-virtual",
+			id: "claude-opus-5-5",
+		},
+	},
+	{
+		label: "virtual router model",
+		model: {
+			provider: "stead-router",
+			api: "pi-virtual",
+			id: "auto",
+		},
+	},
+];
+
+test("registers stead-fast flag and re-reads it at every session_start", async () => {
+	const pi = start(new Session("s1"), "rpc", {
+		model: OPUS,
+		flags: { "stead-fast": true },
+	});
+	expect(pi.flags.get("stead-fast")).toEqual({
+		description: "Enable Anthropic fast mode (used by Stead)",
+		type: "boolean",
+		default: false,
+	});
+	expect(await pi.emit("session_start")).toEqual([
+		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: true, enabled: true },
+	]);
+	// A Fresh session fires session_start again and keeps the flag.
+	expect(await pi.emit("session_start")).toEqual([
+		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: true, enabled: true },
+	]);
+	// Changing the flag is picked up on the next session_start.
+	pi.setFlag("stead-fast", false);
+	expect(await pi.emit("session_start")).toEqual([
+		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: true, enabled: false },
+	]);
+	expect(
+		await pi.emitResult("before_provider_request", {
+			type: "before_provider_request",
+			payload: { model: OPUS.id, max_tokens: 100 },
+		}),
+	).toBeUndefined();
+});
+
+test("before_provider_request adds speed: fast only for direct Anthropic fast models when flagged", async () => {
+	for (const model of [FABLE, OPUS]) {
+		const pi = start(new Session("s1"), "rpc", {
+			model,
+			flags: { "stead-fast": true },
+		});
+		await pi.emit("session_start");
+		const original = { model: model.id, max_tokens: 512, stream: true };
+		const transformed = await pi.emitResult("before_provider_request", {
+			type: "before_provider_request",
+			payload: original,
+		});
+		expect(transformed).toEqual({
+			model: model.id,
+			max_tokens: 512,
+			stream: true,
+			speed: "fast",
+		});
+		expect(original).not.toHaveProperty("speed");
+
+		for (const payload of [null, undefined, "raw", [1, 2]]) {
+			expect(
+				await pi.emitResult("before_provider_request", {
+					type: "before_provider_request",
+					payload,
+				}),
+			).toBeUndefined();
+		}
+	}
+
+	// Flag off leaves payload untouched.
+	const off = start(new Session("s1"), "rpc", {
+		model: FABLE,
+		flags: { "stead-fast": false },
+	});
+	await off.emit("session_start");
+	expect(
+		await off.emitResult("before_provider_request", {
+			type: "before_provider_request",
+			payload: { model: FABLE.id },
+		}),
+	).toBeUndefined();
+
+	// Non-eligible models and gateways get nothing even when flagged.
+	for (const { label, model } of OTHER_MODELS) {
+		const pi = start(new Session("s1"), "rpc", {
+			model,
+			flags: { "stead-fast": true },
+		});
+		const reports = await pi.emit("session_start");
+		expect(reports, label).toEqual([
+			{ type: "session", id: "s1", version: "1.10.0" },
+			{ type: "fast_mode", available: false, enabled: true },
+		]);
+		expect(
+			await pi.emitResult("before_provider_request", {
+				type: "before_provider_request",
+				payload: { model: model?.id ?? "x" },
+			}),
+			label,
+		).toBeUndefined();
+	}
+});
+
+test("model_select reports fast mode availability from the selected model", async () => {
+	const pi = start(new Session("s1"), "rpc", {
+		model: FABLE,
+		flags: { "stead-fast": true },
+	});
+	await pi.emit("session_start");
+	for (const { label, model } of OTHER_MODELS) {
+		const reports = await pi.emit("model_select", {
+			type: "model_select",
+			model,
+		});
+		expect(reports, label).toEqual([
+			{ type: "fast_mode", available: false, enabled: true },
+		]);
+	}
+	expect(
+		await pi.emit("model_select", { type: "model_select", model: OPUS }),
+	).toEqual([{ type: "fast_mode", available: true, enabled: true }]);
+});
+
+test("reports each reply's real speed from Anthropic usage.speed", async () => {
+	const pi = start(new Session("s1"), "rpc", { model: OPUS });
+	await pi.emit("session_start");
+
+	// Speed from message_start only.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: { speed: "fast" } } },
+	});
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_delta", usage: { output_tokens: 10 } },
+	});
+	expect(
+		await pi.emit("message_end", { message: { role: "assistant" } }),
+	).toEqual([{ type: "speed", speed: "fast" }]);
+
+	// Speed from message_delta overrides message_start.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: { speed: "fast" } } },
+	});
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_delta", usage: { speed: "standard" } },
+	});
+	expect(
+		await pi.emit("message_end", { message: { role: "assistant" } }),
+	).toEqual([{ type: "speed", speed: "standard" }]);
+
+	// Does not leak into the next reply when usage.speed is absent.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: {} } },
+	});
+	expect(
+		await pi.emit("message_end", { message: { role: "assistant" } }),
+	).toEqual([]);
+
+	// Non-Anthropic providers and gateways are ignored.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "cliproxyapi",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: { speed: "fast" } } },
+	});
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "openai",
+		api: "openai-responses",
+		model: "gpt-5",
+		data: { type: "message_start", message: { usage: { speed: "fast" } } },
+	});
+	expect(
+		await pi.emit("message_end", { message: { role: "assistant" } }),
+	).toEqual([]);
+
+	// Non-assistant messages do not emit or consume speed.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: { speed: "fast" } } },
+	});
+	expect(await pi.emit("message_end", { message: { role: "user" } })).toEqual(
+		[],
+	);
+	expect(
+		await pi.emit("message_end", { message: { role: "assistant" } }),
+	).toEqual([{ type: "speed", speed: "fast" }]);
+
+	// A new before_provider_request clears stale speed from an aborted stream.
+	await pi.emit("provider_stream_event", {
+		type: "provider_stream_event",
+		provider: "anthropic",
+		api: "anthropic-messages",
+		model: OPUS.id,
+		data: { type: "message_start", message: { usage: { speed: "fast" } } },
+	});
+	await pi.emitResult("before_provider_request", {
+		type: "before_provider_request",
+		payload: { model: OPUS.id },
+	});
+	expect(
+		await pi.emit("message_end", { message: { role: "assistant" } }),
+	).toEqual([]);
+});
+
+test("other modes leave fast mode reporting and requests alone", async () => {
+	for (const mode of ["tui", "json", "print"] as const) {
+		const pi = start(new Session("s1"), mode, {
+			model: OPUS,
+			flags: { "stead-fast": true },
+		});
+		expect(await pi.emit("session_start")).toEqual([]);
+		expect(
+			await pi.emit("model_select", { type: "model_select", model: FABLE }),
+		).toEqual([]);
+		expect(
+			await pi.emitResult("before_provider_request", {
+				type: "before_provider_request",
+				payload: { model: OPUS.id },
+			}),
+		).toBeUndefined();
+		await pi.emit("provider_stream_event", {
+			type: "provider_stream_event",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			model: OPUS.id,
+			data: { type: "message_start", message: { usage: { speed: "fast" } } },
+		});
+		expect(
+			await pi.emit("message_end", { message: { role: "assistant" } }),
+		).toEqual([]);
+	}
 });

@@ -18,6 +18,9 @@ use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
     OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
+use stead_harness::model_option::{
+    DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
+};
 use stead_harness::pi::PiAdapter;
 use stead_harness::request::{AnswerError, OptionId, QuestionAnswer, QuestionId, RequestId};
 
@@ -3274,4 +3277,396 @@ fn a_refused_message_that_the_user_took_back_or_interrupted_is_not_sent_again() 
         Some(&event(finished(TurnOutcome::Interrupted).kind)),
         "{events:?}"
     );
+}
+
+// --- Fast mode ----------------------------------------------------------------------------
+
+fn fast_option() -> ModelOption {
+    ModelOption {
+        id: "fast".to_owned(),
+        name: "Fast mode".to_owned(),
+        description: "Faster replies that cost more per token. Turning it on during a Thread also \
+                      pays again for the conversation so far. Compaction runs at standard speed."
+            .to_owned(),
+        category: Some(SPEED_CATEGORY.to_owned()),
+        choices: Vec::new(),
+    }
+}
+
+fn fast_mode_report(available: bool, enabled: bool) -> Value {
+    report(&json!({"type": "fast_mode", "available": available, "enabled": enabled}))
+}
+
+fn speed_report(speed: &str) -> Value {
+    report(&json!({"type": "speed", "speed": speed}))
+}
+
+fn assistant_end_for(
+    timestamp: i64,
+    provider: &str,
+    model: &str,
+    stop_reason: &str,
+    cost_total: f64,
+    error_message: Option<&str>,
+) -> Value {
+    let mut msg = json!({
+        "role": "assistant",
+        "content": [],
+        "provider": provider,
+        "model": model,
+        "usage": {
+            "input": 10, "output": 5, "cacheRead": 100, "cacheWrite": 2,
+            "cost": {"total": cost_total},
+        },
+        "stopReason": stop_reason,
+        "timestamp": timestamp,
+    });
+    if let Some(error) = error_message {
+        msg["errorMessage"] = json!(error);
+    }
+    message("message_end", &msg)
+}
+
+#[test]
+fn fast_mode_is_declared_as_a_launch_only_speed_option() {
+    let adapter = PiAdapter::new(new_session());
+    assert!(adapter.launch_settings().model_options);
+    assert!(
+        !adapter
+            .static_capabilities()
+            .supports(Capability::SetModelOption)
+    );
+    assert_eq!(
+        adapter.model_options(),
+        DeclaredModelOptions::Known(vec![fast_option()])
+    );
+
+    let mut on = request(new_session());
+    on.model_options
+        .insert("fast".to_owned(), ModelOptionValue::Switch(true));
+    let on_args = adapter.headless_launch_spec(&on).unwrap().args;
+    assert!(
+        on_args.iter().any(|arg| arg == "--stead-fast"),
+        "{on_args:?}"
+    );
+
+    let mut off = request(new_session());
+    off.model_options
+        .insert("fast".to_owned(), ModelOptionValue::Switch(false));
+    let off_args = adapter.headless_launch_spec(&off).unwrap().args;
+    assert!(
+        !off_args.iter().any(|arg| arg == "--stead-fast"),
+        "{off_args:?}"
+    );
+
+    for (key, value) in [
+        ("other", ModelOptionValue::Switch(true)),
+        ("fast", ModelOptionValue::Choice("fast".to_owned())),
+    ] {
+        let mut bad = request(new_session());
+        bad.model_options.insert(key.to_owned(), value);
+        assert!(matches!(
+            adapter.headless_launch_spec(&bad),
+            Err(LaunchError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn fast_mode_reports_after_session_started_and_updates_on_change() {
+    // Report arriving before get_state response is emitted after SessionStarted.
+    let mut adapter = PiAdapter::new(new_session());
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[
+            session_report(SESSION, "1.10.0"),
+            fast_mode_report(true, true),
+            state(&json!({})),
+        ],
+    );
+    let emitted = events(&mut adapter);
+    assert_eq!(emitted.len(), 2, "{emitted:?}");
+    assert!(matches!(emitted[0].kind, EventKind::SessionStarted { .. }));
+    assert_eq!(
+        emitted[1],
+        event(EventKind::ModelOptionsChanged {
+            options: vec![ReportedModelOption {
+                option: fast_option(),
+                value: ModelOptionValue::Switch(true),
+                held_back: None,
+            }],
+        })
+    );
+
+    // Switching to a model without fast mode emits an empty list.
+    feed(&mut adapter, &[fast_mode_report(false, true)]);
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::ModelOptionsChanged { options: vec![] })]
+    );
+
+    // First report with no fast mode still emits an empty ModelOptionsChanged.
+    let mut unavailable = PiAdapter::new(new_session());
+    let _ = unavailable.drain_outputs();
+    feed(
+        &mut unavailable,
+        &[
+            session_report(SESSION, "1.10.0"),
+            fast_mode_report(false, false),
+            state(&json!({})),
+        ],
+    );
+    let emitted = events(&mut unavailable);
+    assert_eq!(
+        emitted.last(),
+        Some(&event(EventKind::ModelOptionsChanged { options: vec![] }))
+    );
+}
+
+#[test]
+fn turn_usage_tracks_speed_and_doubles_fast_reply_cost_for_both_models() {
+    for model in ["claude-fable-5-2", "claude-opus-5-5"] {
+        // Pure fast Turn doubles cost and reports speed: "fast".
+        let mut adapter = started();
+        feed(&mut adapter, &[fast_mode_report(true, true)]);
+        let _ = adapter.drain_outputs();
+        send(&mut adapter, "cmd-1", prompt("go"));
+        feed(
+            &mut adapter,
+            &[
+                disposition("cmd-1", "started"),
+                agent_start(),
+                speed_report("fast"),
+                assistant_end_for(2, "anthropic", model, "stop", 0.25, None),
+                settled(false),
+            ],
+        );
+        assert_eq!(
+            events(&mut adapter),
+            [
+                event(EventKind::TurnStarted {
+                    cause: TurnCause::Message
+                }),
+                event(echo(Some("cmd-1"), "go")),
+                event(EventKind::TurnUsage {
+                    input_tokens: 10,
+                    cache_read_tokens: 100,
+                    cache_write_tokens: 2,
+                    output_tokens: 5,
+                    model: format!("anthropic/{model}"),
+                    cost: Some(Cost {
+                        nanos: 500_000_000,
+                        currency: "USD".to_owned(),
+                    }),
+                    speed: Some("fast".to_owned()),
+                }),
+                finished(TurnOutcome::Completed),
+            ],
+            "{model}"
+        );
+
+        // Mixed Turn doubles only the fast reply, leaves standard and compaction at 1x,
+        // and reports speed: "mixed".
+        let mut adapter = started();
+        feed(&mut adapter, &[fast_mode_report(true, true)]);
+        let _ = adapter.drain_outputs();
+        send(&mut adapter, "cmd-1", prompt("go"));
+        let compaction = json!({
+            "type": "compaction_end",
+            "reason": "threshold",
+            "result": {"usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.10}}},
+        });
+        feed(
+            &mut adapter,
+            &[
+                disposition("cmd-1", "started"),
+                agent_start(),
+                speed_report("fast"),
+                assistant_end_for(2, "anthropic", model, "toolUse", 0.25, None),
+                compaction,
+                speed_report("standard"),
+                assistant_end_for(3, "anthropic", model, "stop", 0.25, None),
+                settled(false),
+            ],
+        );
+        let emitted = events(&mut adapter);
+        let usage = emitted.iter().find_map(|event| match &event.kind {
+            EventKind::TurnUsage { cost, speed, .. } => Some((cost.clone(), speed.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            usage,
+            Some((
+                Some(Cost {
+                    // 0.25 * 2 (fast) + 0.10 (compaction) + 0.25 (standard) = 0.85
+                    nanos: 850_000_000,
+                    currency: "USD".to_owned(),
+                }),
+                Some("mixed".to_owned()),
+            )),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn fast_mode_is_held_back_when_a_reply_runs_at_standard_speed_until_one_runs_fast() {
+    let mut adapter = started();
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    let _ = adapter.drain_outputs();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    feed(
+        &mut adapter,
+        &[
+            disposition("cmd-1", "started"),
+            agent_start(),
+            speed_report("standard"),
+            assistant_end_for(2, "anthropic", "claude-opus-5-5", "stop", 0.25, None),
+            settled(false),
+        ],
+    );
+    let emitted = events(&mut adapter);
+    let held_back = event(EventKind::ModelOptionsChanged {
+        options: vec![ReportedModelOption {
+            option: fast_option(),
+            value: ModelOptionValue::Switch(false),
+            held_back: Some("the reply ran at standard speed".to_owned()),
+        }],
+    });
+    assert!(emitted.contains(&held_back), "{emitted:?}");
+    let usage = emitted.iter().find_map(|event| match &event.kind {
+        EventKind::TurnUsage { cost, speed, .. } => Some((cost.clone(), speed.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        usage,
+        Some((
+            Some(Cost {
+                nanos: 250_000_000,
+                currency: "USD".to_owned(),
+            }),
+            Some("standard".to_owned()),
+        ))
+    );
+
+    // Another standard reply does not repeat ModelOptionsChanged.
+    let mut adapter = restart(&adapter);
+    send(&mut adapter, "cmd-2", prompt("again"));
+    feed(
+        &mut adapter,
+        &[
+            disposition("cmd-2", "started"),
+            agent_start(),
+            speed_report("standard"),
+            assistant_end_for(3, "anthropic", "claude-opus-5-5", "stop", 0.25, None),
+            settled(false),
+        ],
+    );
+    let repeated = events(&mut adapter);
+    assert!(
+        !repeated
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. })),
+        "{repeated:?}"
+    );
+
+    // A fast reply clears held_back.
+    send(&mut adapter, "cmd-3", prompt("now"));
+    feed(
+        &mut adapter,
+        &[
+            disposition("cmd-3", "started"),
+            agent_start(),
+            speed_report("fast"),
+            assistant_end_for(4, "anthropic", "claude-opus-5-5", "stop", 0.25, None),
+            settled(false),
+        ],
+    );
+    let cleared = event(EventKind::ModelOptionsChanged {
+        options: vec![ReportedModelOption {
+            option: fast_option(),
+            value: ModelOptionValue::Switch(true),
+            held_back: None,
+        }],
+    });
+    assert!(events(&mut adapter).contains(&cleared));
+}
+
+#[test]
+fn anthropic_refusal_with_fast_mode_on_adds_guidance_without_retrying() {
+    let mut adapter = started();
+    feed(&mut adapter, &[fast_mode_report(true, true)]);
+    let _ = adapter.drain_outputs();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    feed(
+        &mut adapter,
+        &[
+            disposition("cmd-1", "started"),
+            agent_start(),
+            assistant_end_for(
+                2,
+                "anthropic",
+                "claude-opus-5-5",
+                "error",
+                0.0,
+                Some("Fast mode requires extra usage."),
+            ),
+            settled(false),
+        ],
+    );
+    let (emitted, written) = drain(&mut adapter);
+    assert!(written.is_empty(), "must never retry: {written:?}");
+    assert_eq!(
+        emitted.last(),
+        Some(&failed(
+            "Fast mode requires extra usage.\nFast mode was on. Turn it off to continue at standard speed."
+        ))
+    );
+
+    // When fast mode is off, the error is unchanged.
+    let mut off = started();
+    feed(&mut off, &[fast_mode_report(true, false)]);
+    let _ = off.drain_outputs();
+    send(&mut off, "cmd-1", prompt("go"));
+    feed(
+        &mut off,
+        &[
+            disposition("cmd-1", "started"),
+            agent_start(),
+            assistant_end_for(
+                2,
+                "anthropic",
+                "claude-opus-5-5",
+                "error",
+                0.0,
+                Some("overloaded"),
+            ),
+            settled(false),
+        ],
+    );
+    assert_eq!(events(&mut off).last(), Some(&failed("overloaded")));
+
+    // When fast mode is flagged but the current model doesn't support it, the error is unchanged.
+    let mut unavailable = started();
+    feed(&mut unavailable, &[fast_mode_report(false, true)]);
+    let _ = unavailable.drain_outputs();
+    send(&mut unavailable, "cmd-1", prompt("go"));
+    feed(
+        &mut unavailable,
+        &[
+            disposition("cmd-1", "started"),
+            agent_start(),
+            assistant_end_for(
+                2,
+                "anthropic",
+                "claude-sonnet-4-6",
+                "error",
+                0.0,
+                Some("overloaded"),
+            ),
+            settled(false),
+        ],
+    );
+    assert_eq!(events(&mut unavailable).last(), Some(&failed("overloaded")));
 }

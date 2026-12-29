@@ -13,6 +13,8 @@ use crate::request::{Question, QuestionAnswer};
 
 /// The status key the Stead pi extension reports under.
 pub(super) const REPORT_KEY: &str = "stead";
+/// The model option id for Anthropic fast mode.
+pub(super) const FAST_ID: &str = "fast";
 /// The extension's Rewind command.
 const REWIND_COMMAND: &str = "stead-rewind";
 /// The title of the `input` dialog in which the extension's question tool asks everything at once.
@@ -281,6 +283,10 @@ pub(super) enum ToolReply<'a> {
 pub(super) enum Report {
     /// pi started in a session or moved to it.
     Session { id: String, version: String },
+    /// Whether the current model supports fast mode and whether Stead launched with it on.
+    FastMode { available: bool, enabled: bool },
+    /// The real speed Anthropic reported in `usage.speed` for the reply that is ending.
+    Speed { speed: String },
     /// The message with this role and timestamp became an entry of the session.
     Entry {
         id: String,

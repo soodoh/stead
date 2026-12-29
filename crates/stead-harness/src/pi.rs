@@ -9,6 +9,10 @@
 //! version, the session pi is in and the id of each message's session entry, none of which pi's
 //! own wire has, and it carries out a Rewind. pi refuses to start when it can't load it.
 //!
+//! It also handles Anthropic fast mode at launch (`--stead-fast`), reporting model support and
+//! each reply's real speed from Anthropic's `usage.speed`, doubling fast reply costs in
+//! [`EventKind::TurnUsage`], and leaving pi's session file untouched.
+//!
 //! It also gives the agent `ask_user_question`, because pi has no tool to ask the user with. One
 //! call asks all its questions in one `input` dialog, as JSON, so that it is one request here. In
 //! RPC mode it takes the place of another extension's tool of that name. pi's own TUI doesn't get
@@ -87,6 +91,9 @@ use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, OneShotLaunchRequest,
     OutputError, ProbeLaunchRequest, SignInLaunchRequest,
+};
+use crate::model_option::{
+    DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
 };
 use crate::request::{QuestionAnswer, RequestId};
 use crate::retry::Retry;
@@ -180,6 +187,40 @@ pub struct PiAdapter {
     /// Whether [`AdapterOutput::RequestExit`] has already been emitted for this process.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exit_requested: bool,
+    /// Whether the current model supports fast mode, as the extension last reported.
+    #[serde(default)]
+    fast_available: bool,
+    /// Whether the extension was launched with `--stead-fast`, as it last reported.
+    #[serde(default)]
+    fast_enabled: bool,
+    /// Whether a `fast_mode` report arrived before `get_state` answered.
+    #[serde(default)]
+    fast_report_pending: bool,
+    /// Why `fast` is held back at standard speed while a reply ran at standard speed.
+    #[serde(default)]
+    fast_held_back: Option<String>,
+    /// The real speed Anthropic reported for the assistant message that is ending.
+    #[serde(default)]
+    pending_reply_speed: Option<String>,
+}
+
+const FAST_NAME: &str = "Fast mode";
+const FAST_DESCRIPTION: &str = "Faster replies that cost more per token. Turning it on during a \
+                                Thread also pays again for the conversation so far. Compaction \
+                                runs at standard speed.";
+const FAST_HELD_BACK: &str = "the reply ran at standard speed";
+const FAST_ERROR_NOTE: &str = "Fast mode was on. Turn it off to continue at standard speed.";
+/// pi prices fast replies at the standard rate, which is half of Anthropic's fast-mode rate.
+const FAST_COST_FACTOR: u64 = 2;
+
+fn fast_option() -> ModelOption {
+    ModelOption {
+        id: wire::FAST_ID.to_owned(),
+        name: FAST_NAME.to_owned(),
+        description: FAST_DESCRIPTION.to_owned(),
+        category: Some(SPEED_CATEGORY.to_owned()),
+        choices: Vec::new(),
+    }
 }
 
 /// Something pi does that makes it refuse messages.
@@ -386,10 +427,19 @@ struct UsageTotal {
     cache_write_tokens: u64,
     output_tokens: u64,
     cost_nanos: u64,
+    #[serde(default)]
+    speed: Option<String>,
 }
 
 impl UsageTotal {
-    fn add(&mut self, usage: Option<Value>) {
+    fn add(&mut self, usage: Option<Value>, speed: Option<&str>) {
+        if let Some(speed) = speed {
+            self.speed = match self.speed.take() {
+                None => Some(speed.to_owned()),
+                Some(prev) if prev == speed => Some(prev),
+                Some(_) => Some("mixed".to_owned()),
+            };
+        }
         let Some(usage) = usage.and_then(|usage| wire::Usage::deserialize(usage).ok()) else {
             return;
         };
@@ -397,7 +447,12 @@ impl UsageTotal {
         self.cache_read_tokens += usage.cache_read;
         self.cache_write_tokens += usage.cache_write;
         self.output_tokens += usage.output;
-        self.cost_nanos += Cost::from_amount(usage.cost.total, "USD").map_or(0, |cost| cost.nanos);
+        let cost_nanos = Cost::from_amount(usage.cost.total, "USD").map_or(0, |cost| cost.nanos);
+        self.cost_nanos += if speed == Some("fast") {
+            cost_nanos.saturating_mul(FAST_COST_FACTOR)
+        } else {
+            cost_nanos
+        };
     }
 
     /// The event that reports it, if a model answered.
@@ -422,7 +477,7 @@ impl UsageTotal {
                 nanos: self.cost_nanos,
                 currency: "USD".to_owned(),
             }),
-            speed: None,
+            speed: self.speed,
         })
     }
 }
@@ -508,6 +563,11 @@ impl PiAdapter {
             session_saved: false,
             refusal: None,
             exit_requested: false,
+            fast_available: false,
+            fast_enabled: false,
+            fast_report_pending: false,
+            fast_held_back: None,
+            pending_reply_speed: None,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -670,7 +730,7 @@ impl PiAdapter {
                     // One that was asked for belongs to no Turn, and is answered with the same
                     // error.
                     let usage = result.and_then(|mut result| Some(result.get_mut("usage")?.take()));
-                    self.usage.add(usage);
+                    self.usage.add(usage, None);
                     if let Some(error) = error_message {
                         self.notice(NoticeLevel::Warning, error);
                     }
@@ -981,12 +1041,41 @@ impl PiAdapter {
             };
             self.emit(None, switched);
         }
+        if std::mem::take(&mut self.fast_report_pending) {
+            self.emit_fast_mode();
+        }
+    }
+
+    fn emit_fast_mode(&mut self) {
+        let options = if self.fast_available {
+            vec![ReportedModelOption {
+                option: fast_option(),
+                value: ModelOptionValue::Switch(self.fast_enabled && self.fast_held_back.is_none()),
+                held_back: self
+                    .fast_enabled
+                    .then(|| self.fast_held_back.clone())
+                    .flatten(),
+            }]
+        } else {
+            Vec::new()
+        };
+        self.emit(None, EventKind::ModelOptionsChanged { options });
+    }
+
+    fn set_fast_held_back(&mut self, reason: Option<String>) {
+        if self.fast_held_back != reason {
+            self.fast_held_back = reason;
+            if self.session_started && self.fast_available {
+                self.emit_fast_mode();
+            }
+        }
     }
 
     fn handle_report(&mut self, report: wire::Report) {
         match report {
             wire::Report::Session { id, version } => {
                 self.harness_version = Some(version);
+                self.pending_reply_speed = None;
                 let to = NativeSessionId::new(id);
                 let from = self.session_id.replace(to.clone());
                 let Some(from) = from.filter(|from| *from != to) else {
@@ -1000,6 +1089,18 @@ impl PiAdapter {
                 self.calls_anchor = None;
                 self.session_saved = self.turn.is_some();
                 self.emit(None, EventKind::SessionSwitched { from, to, cause });
+            }
+            wire::Report::FastMode { available, enabled } => {
+                self.fast_available = available;
+                self.fast_enabled = enabled;
+                if self.session_started {
+                    self.emit_fast_mode();
+                } else {
+                    self.fast_report_pending = true;
+                }
+            }
+            wire::Report::Speed { speed } => {
+                self.pending_reply_speed = Some(speed);
             }
             wire::Report::Entry {
                 id,
@@ -1188,6 +1289,7 @@ impl PiAdapter {
     }
 
     fn end_turn(&mut self, outcome: TurnOutcome) {
+        self.pending_reply_speed = None;
         let anchor = self.last_entry.take();
         self.fail_open_calls(anchor.as_ref());
         if self.turn.take().is_none() {
@@ -1366,7 +1468,7 @@ impl PiAdapter {
                 });
             }
             wire::Message::Assistant(message) => self.finish_assistant_message(message),
-            wire::Message::ToolResult { usage } => self.usage.add(usage),
+            wire::Message::ToolResult { usage } => self.usage.add(usage, None),
             wire::Message::BashExecution
             | wire::Message::BranchSummary
             | wire::Message::CompactionSummary
@@ -1377,15 +1479,28 @@ impl PiAdapter {
 
     fn finish_assistant_message(&mut self, message: wire::AssistantMessage) {
         self.ensure_real_turn();
-        self.usage.add(message.usage);
+        let speed = self.pending_reply_speed.take();
+        self.usage.add(message.usage, speed.as_deref());
         self.usage.model = Some(format!("{}/{}", message.provider, message.model));
+        if self.fast_enabled && self.fast_available {
+            match speed.as_deref() {
+                Some("standard") => self.set_fast_held_back(Some(FAST_HELD_BACK.to_owned())),
+                Some("fast") => self.set_fast_held_back(None),
+                _ => {}
+            }
+        }
         self.turn = Some(match message.stop_reason {
             Some(StopReason::Aborted) => LastStop::Aborted,
-            Some(StopReason::Error) => LastStop::Error(
-                message
+            Some(StopReason::Error) => {
+                let mut error = message
                     .error_message
-                    .unwrap_or_else(|| "the model failed".to_owned()),
-            ),
+                    .unwrap_or_else(|| "the model failed".to_owned());
+                if self.fast_enabled && self.fast_available && message.provider == "anthropic" {
+                    error.push('\n');
+                    error.push_str(FAST_ERROR_NOTE);
+                }
+                LastStop::Error(error)
+            }
             Some(StopReason::Other) | None => LastStop::Normal,
         });
         self.calls_anchor = None;
@@ -1832,8 +1947,12 @@ impl Adapter for PiAdapter {
         LaunchSettings {
             model: true,
             effort: true,
-            model_options: false,
+            model_options: true,
         }
+    }
+
+    fn model_options(&self) -> DeclaredModelOptions {
+        DeclaredModelOptions::Known(vec![fast_option()])
     }
 
     fn tested_versions(&self) -> TestedVersionRange {

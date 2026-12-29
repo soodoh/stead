@@ -1,0 +1,61 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "pi",
+	"state_version": 1,
+	"payload": {
+		"launched": {
+			"type": "new",
+			"session_id": "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11"
+		},
+		"session_id": "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11",
+		"session_started": true,
+		"harness_version": "1.10.0",
+		"version_notice": {
+			"checked": true
+		},
+		"lines": {
+			"text": "",
+			"rest": []
+		},
+		"requests_sent": 1,
+		"requests": {},
+		"entry_requests": {},
+		"prompts": [],
+		"steering": [],
+		"follow_up": [],
+		"next_messages": [],
+		"exclusive": null,
+		"deferred": [],
+		"turn": "no_answer",
+		"usage": {
+			"model": "anthropic/claude-opus-5-5",
+			"input_tokens": 10,
+			"cache_read_tokens": 100,
+			"cache_write_tokens": 2,
+			"output_tokens": 5,
+			"cost_nanos": 500000000,
+			"speed": "mixed"
+		},
+		"interrupting": false,
+		"message": null,
+		"held": null,
+		"calls_anchor": null,
+		"last_entry": null,
+		"open_calls": {},
+		"dialogs": [],
+		"outputs": [],
+		"withdrawals": [],
+		"returned": [],
+		"is_taking": false,
+		"interrupted": [],
+		"due_abort": null,
+		"answer_deadline": null,
+		"session_saved": true,
+		"refusal": null,
+		"fast_available": true,
+		"fast_enabled": true,
+		"fast_report_pending": false,
+		"fast_held_back": "the reply ran at standard speed",
+		"pending_reply_speed": "standard"
+	}
+}
