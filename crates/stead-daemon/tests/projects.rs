@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -401,6 +402,7 @@ fn next_project_change(client: &Client) -> IndexChange {
     }
 }
 
+#[track_caller]
 fn add_project(client: &Client, path: &Path, title: Option<&str>) -> Project {
     match result(
         client,
@@ -414,6 +416,7 @@ fn add_project(client: &Client, path: &Path, title: Option<&str>) -> Project {
     }
 }
 
+#[track_caller]
 fn list_projects(client: &Client) -> Vec<Project> {
     match result(client, RequestBody::ProjectList) {
         ResponseBody::ProjectList { projects } => projects,
@@ -780,14 +783,36 @@ fn project_clone_supports_url_and_owner_repo_into_clone_dir() {
 }
 
 /// Has git in `user_home` reach any SSH remote on this machine instead, once `gate` exists.
-fn gate_ssh_clones(user_home: &Path, gate: &Path) {
+/// Returns the path where the stand-in appends its invocations and stderr.
+fn gate_ssh_clones(user_home: &Path, gate: &Path) -> PathBuf {
     fs::create_dir_all(user_home).unwrap();
     let ssh = user_home.join("ssh");
+    let log = user_home.join("ssh.log");
     fs::write(
         &ssh,
         format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nshift\neval \"$@\"\n",
-            gate.display()
+            "#!/bin/sh\n\
+             log='{log}'\n\
+             gate='{gate}'\n\
+             state=shut\n\
+             if [ -e \"$gate\" ]; then state=open; fi\n\
+             printf 'ssh start pid=%s gate=%s args=%s\\n' \"$$\" \"$state\" \"$*\" >>\"$log\"\n\
+             while [ ! -e \"$gate\" ]; do sleep 0.01; done\n\
+             printf 'ssh gate-open pid=%s\\n' \"$$\" >>\"$log\"\n\
+             shift\n\
+             err=\"$log.$$.err\"\n\
+             eval \"$@\" 2>\"$err\"\n\
+             status=$?\n\
+             cat \"$err\" >&2\n\
+             if [ -s \"$err\" ]; then\n\
+                 cat \"$err\" >>\"$log\"\n\
+                 printf '\\n' >>\"$log\"\n\
+             fi\n\
+             rm -f \"$err\"\n\
+             printf 'ssh exit pid=%s status=%s\\n' \"$$\" \"$status\" >>\"$log\"\n\
+             exit \"$status\"\n",
+            log = log.display(),
+            gate = gate.display(),
         ),
     )
     .unwrap();
@@ -800,6 +825,70 @@ fn gate_ssh_clones(user_home: &Path, gate: &Path) {
         ),
     )
     .unwrap();
+    log
+}
+
+fn read_diagnostic_file(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "<absent>".to_owned(),
+        Err(error) => format!("<unreadable: {error}>"),
+    }
+}
+
+struct CloneDiagnostics<'a> {
+    wait: &'a Cell<Option<&'static str>>,
+    gate: &'a Path,
+    ssh_log: &'a Path,
+}
+
+impl Drop for CloneDiagnostics<'_> {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        let gate_state = match self.gate.try_exists() {
+            Ok(true) => "open".to_owned(),
+            Ok(false) => "shut".to_owned(),
+            Err(error) => format!("unknown ({error})"),
+        };
+        if let Some(wait) = self.wait.get() {
+            eprintln!("clone diagnostic: wait={wait}");
+        }
+        eprintln!(
+            "clone diagnostic: gate {} is {gate_state}",
+            self.gate.display()
+        );
+        eprintln!(
+            "clone diagnostic: ssh log {}:\n{}",
+            self.ssh_log.display(),
+            read_diagnostic_file(self.ssh_log)
+        );
+        if let Some(dir) = self.ssh_log.parent()
+            && let Some(prefix) = self.ssh_log.file_name().and_then(|name| name.to_str())
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            let mut err_logs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with(&format!("{prefix}.")) && name.ends_with(".err")
+                        })
+                })
+                .collect();
+            err_logs.sort();
+            for path in err_logs {
+                eprintln!(
+                    "clone diagnostic: in-flight ssh stderr {}:\n{}",
+                    path.display(),
+                    read_diagnostic_file(&path)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -809,9 +898,16 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
     let gate = repos.path("gate");
 
     let home = Home::new();
-    gate_ssh_clones(&home.paths().config.parent().unwrap().join("user"), &gate);
+    let ssh_log = gate_ssh_clones(&home.paths().config.parent().unwrap().join("user"), &gate);
     let _steady = home.start(options(&home));
+    let wait = Cell::new(Some("connect client"));
+    let _diagnostics = CloneDiagnostics {
+        wait: &wait,
+        gate: &gate,
+        ssh_log: &ssh_log,
+    };
     let (client, _) = home.connect();
+    wait.set(None);
     let body = RequestBody::ProjectClone {
         source: format!("elsewhere:{}", origin.display()),
         destination: Some(repos.path("cloned").to_str().unwrap().to_owned()),
@@ -824,21 +920,39 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
     let cloning = client.request_with_client_request_id(body.clone(), Some(id));
 
     // The connection that asked for it still answers, and so do others.
-    assert_eq!(list_projects(&client), []);
+    wait.set(Some("initial list_projects(client) while gate shut"));
+    let initial = list_projects(&client);
+    wait.set(None);
+    assert_eq!(initial, []);
+    wait.set(Some("connect other"));
     let (other, _) = home.connect();
+    wait.set(Some("add_project(other, origin) while gate shut"));
     let added = add_project(&other, &origin, None);
-    assert_eq!(list_projects(&client), std::slice::from_ref(&added));
+    wait.set(Some(
+        "list_projects(client) after add_project while gate shut",
+    ));
+    let after_add = list_projects(&client);
+    wait.set(None);
+    assert_eq!(after_add, std::slice::from_ref(&added));
 
     // A repeat after a lost connection waits for the same clone.
     let repeated = other.request_with_client_request_id(body, Some(id));
     fs::write(&gate, "").unwrap();
+    wait.set(Some("outcome(client, cloning) after gate opened"));
     let cloned = outcome(&client, cloning);
+    wait.set(None);
     let Outcome::Result(ResponseBody::ProjectCloned { project }) = &cloned else {
         panic!("expected ProjectCloned, got {cloned:?}");
     };
     assert_eq!(project.path, repos.path("cloned").to_str().unwrap());
-    assert_eq!(outcome(&other, repeated), cloned);
-    assert_eq!(list_projects(&client), [added, project.clone()]);
+    wait.set(Some("outcome(other, repeated) after gate opened"));
+    let repeated_outcome = outcome(&other, repeated);
+    wait.set(None);
+    assert_eq!(repeated_outcome, cloned);
+    wait.set(Some("final list_projects(client) after clone"));
+    let final_projects = list_projects(&client);
+    wait.set(None);
+    assert_eq!(final_projects, [added, project.clone()]);
     let mut names: Vec<_> = fs::read_dir(&repos.root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
