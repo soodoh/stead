@@ -186,7 +186,7 @@ pub(crate) fn start(
                 foreground_checked: None,
                 last_output: None,
                 compression_due: None,
-                running: Some(Box::new(move || {
+                on_stop: Some(Box::new(move || {
                     let _ = progress.send(());
                 })),
             }
@@ -222,7 +222,7 @@ struct TerminalThread<M = File> {
     compression_due: Option<Instant>,
     /// Called once everything the program wrote is handled, or once the PTY is gone, to let the
     /// exit be recorded. `None` after that.
-    running: Option<Box<dyn FnOnce() + Send>>,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Input for the program, partly written.
@@ -240,7 +240,7 @@ impl<M: Read + Write + AsRawFd> TerminalThread<M> {
             let Step::Ready(work) = self.shared.lock_state().terminal_work() else {
                 return;
             };
-            if !work.child_running && self.running.is_some() {
+            if !work.child_running && self.on_stop.is_some() {
                 self.finish(&mut buf);
             }
             self.work(work);
@@ -300,7 +300,7 @@ impl<M: Read + Write + AsRawFd> TerminalThread<M> {
             self.writing = self.next_input();
         }
         // poll skips a negative descriptor.
-        let pty_fd = match self.running {
+        let pty_fd = match self.on_stop {
             Some(_) => self.pty.master.as_raw_fd(),
             None => -1,
         };
@@ -349,6 +349,78 @@ impl<M: Read + Write + AsRawFd> TerminalThread<M> {
             )
         } == bytes.len() as isize
         {}
+    }
+    /// Writes as much input as the PTY takes.
+    fn write_input(&mut self) {
+        while let Some(writing) = &mut self.writing {
+            let rest = &writing.bytes[writing.written..];
+            if rest.is_empty() {
+                if let Some(command_id) = writing.command_id.take() {
+                    self.shared.update(|state| state.input_written(command_id));
+                }
+                self.writing = self.next_input();
+                continue;
+            }
+            match self.pty.master.write(rest) {
+                Ok(written @ 1..) => writing.written += written,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Ok(0) | Err(_) => {
+                    self.writing = None;
+                    self.shared.update(HolderState::input_closed);
+                }
+            }
+        }
+    }
+
+    /// Handles what the program wrote before it ended.
+    fn finish(&mut self, buf: &mut [u8]) {
+        let mut handled = 0;
+        while handled < MAX_LAST_OUTPUT && self.on_stop.is_some() {
+            match self.read_output(buf) {
+                0 => break,
+                read => handled += read,
+            }
+        }
+        self.stop_running();
+    }
+
+    fn do_what_is_due(&mut self) {
+        let now = Instant::now();
+        if self.foreground_due.is_some_and(|due| due <= now) {
+            // Output that came just now may announce a program that hasn't started yet.
+            let too_soon = |at| now.duration_since(at) < FOREGROUND_DELAY;
+            let again = self.last_output.is_some_and(too_soon);
+            self.foreground_due = again.then_some(now + FOREGROUND_INTERVAL);
+            self.foreground_checked = Some(now);
+            self.report_foreground();
+        }
+        // One step at a time, so that output never waits for more than one.
+        if self.compression_due.is_some_and(|due| due <= now)
+            && !self.emulator.compress_step().unwrap_or(false)
+        {
+            self.compression_due = None;
+        }
+    }
+
+    fn report_foreground(&self) {
+        // SAFETY: tcgetpgrp takes no pointers.
+        let group = unsafe { libc::tcgetpgrp(self.pty.master.as_raw_fd()) };
+        if group <= 0 {
+            return;
+        }
+        let Some(process) = process::in_group(group) else {
+            return;
+        };
+        self.shared.update(|state| {
+            state.terminal_report(TerminalReport::ForegroundProgram {
+                name: process.name,
+                is_shell: group == self.shared.child_pid,
+            });
+            if let (None, Some(directory)) = (&self.program_directory, process.directory) {
+                state.terminal_report(TerminalReport::WorkingDirectory(directory));
+            }
+        });
     }
 }
 
@@ -412,7 +484,7 @@ impl<M> TerminalThread<M> {
         let now = Instant::now();
         self.last_output = Some(now);
         self.compression_due = Some(now + COMPRESSION_DELAY);
-        if self.running.is_some() && self.foreground_due.is_none() {
+        if self.on_stop.is_some() && self.foreground_due.is_none() {
             let soon = now + FOREGROUND_DELAY;
             let allowed = self.foreground_checked.map(|at| at + FOREGROUND_INTERVAL);
             self.foreground_due = Some(allowed.map_or(soon, |allowed| allowed.max(soon)));
@@ -428,7 +500,7 @@ impl<M> TerminalThread<M> {
 
     /// What to write to the program next: the answers it waits for, then Steady's input.
     fn next_input(&mut self) -> Option<Writing> {
-        self.running.as_ref()?;
+        self.on_stop.as_ref()?;
         let (command_id, bytes) = if self.replies.is_empty() {
             let Step::Ready(Input { command_id, bytes }) = self.shared.lock_state().next_input()
             else {
@@ -444,94 +516,15 @@ impl<M> TerminalThread<M> {
             written: 0,
         })
     }
-}
 
-impl<M: Read + Write + AsRawFd> TerminalThread<M> {
-    /// Writes as much input as the PTY takes.
-    fn write_input(&mut self) {
-        while let Some(writing) = &mut self.writing {
-            let rest = &writing.bytes[writing.written..];
-            if rest.is_empty() {
-                if let Some(command_id) = writing.command_id.take() {
-                    self.shared.update(|state| state.input_written(command_id));
-                }
-                self.writing = self.next_input();
-                continue;
-            }
-            match self.pty.master.write(rest) {
-                Ok(written @ 1..) => writing.written += written,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
-                Ok(0) | Err(_) => {
-                    self.writing = None;
-                    self.shared.update(HolderState::input_closed);
-                }
-            }
-        }
-    }
-
-    /// Handles what the program wrote before it ended.
-    fn finish(&mut self, buf: &mut [u8]) {
-        let mut handled = 0;
-        while handled < MAX_LAST_OUTPUT && self.running.is_some() {
-            match self.read_output(buf) {
-                0 => break,
-                read => handled += read,
-            }
-        }
-        self.stop_running();
-    }
-}
-
-impl<M> TerminalThread<M> {
     /// Leaves the PTY alone from now on, and lets the exit be recorded.
     fn stop_running(&mut self) {
         self.writing = None;
         self.foreground_due = None;
-        if let Some(stopped) = self.running.take() {
+        if let Some(on_stop) = self.on_stop.take() {
             self.shared.update(HolderState::input_closed);
-            stopped();
+            on_stop();
         }
-    }
-}
-
-impl<M: Read + Write + AsRawFd> TerminalThread<M> {
-    fn do_what_is_due(&mut self) {
-        let now = Instant::now();
-        if self.foreground_due.is_some_and(|due| due <= now) {
-            // Output that came just now may announce a program that hasn't started yet.
-            let too_soon = |at| now.duration_since(at) < FOREGROUND_DELAY;
-            let again = self.last_output.is_some_and(too_soon);
-            self.foreground_due = again.then_some(now + FOREGROUND_INTERVAL);
-            self.foreground_checked = Some(now);
-            self.report_foreground();
-        }
-        // One step at a time, so that output never waits for more than one.
-        if self.compression_due.is_some_and(|due| due <= now)
-            && !self.emulator.compress_step().unwrap_or(false)
-        {
-            self.compression_due = None;
-        }
-    }
-
-    fn report_foreground(&self) {
-        // SAFETY: tcgetpgrp takes no pointers.
-        let group = unsafe { libc::tcgetpgrp(self.pty.master.as_raw_fd()) };
-        if group <= 0 {
-            return;
-        }
-        let Some(process) = process::in_group(group) else {
-            return;
-        };
-        self.shared.update(|state| {
-            state.terminal_report(TerminalReport::ForegroundProgram {
-                name: process.name,
-                is_shell: group == self.shared.child_pid,
-            });
-            if let (None, Some(directory)) = (&self.program_directory, process.directory) {
-                state.terminal_report(TerminalReport::WorkingDirectory(directory));
-            }
-        });
     }
 }
 
@@ -645,7 +638,7 @@ mod tests {
             let seen = Arc::new(Mutex::new(None));
             let on_stop_shared = Arc::clone(&shared);
             let on_stop_seen = Arc::clone(&seen);
-            let running = Box::new(move || {
+            let on_stop = Box::new(move || {
                 let messages = on_stop_shared.update(|state| {
                     state.exited(ExitStatus::Code(0));
                     match state.next_for_steady(conn) {
@@ -677,7 +670,7 @@ mod tests {
                 foreground_checked: None,
                 last_output: None,
                 compression_due: None,
-                running: Some(running),
+                on_stop: Some(on_stop),
             };
 
             let mut buf = vec![0; READ_BUF_LEN];
@@ -686,7 +679,7 @@ mod tests {
                 b"last output".len(),
                 "{name}"
             );
-            assert!(terminal.running.is_none(), "{name}");
+            assert!(terminal.on_stop.is_none(), "{name}");
             assert_eq!(terminal.foreground_due, None, "{name}");
 
             let messages = seen.lock().unwrap().take().expect("stop_running ran");
