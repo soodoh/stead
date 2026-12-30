@@ -89,6 +89,7 @@ export type FixtureStep =
 	| { step: "replace_environment_index"; epoch: string; changes: unknown[] }
 	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
 	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
+	| { step: "notification_clicked"; click: unknown }
 	| { step: "client_event"; event: unknown }
 	| {
 			step: "client_thread_log";
@@ -116,6 +117,7 @@ const KNOWN_STEPS = new Set([
 	"replace_environment_index",
 	"terminal_output",
 	"other_view_resizes",
+	"notification_clicked",
 	"client_event",
 	"client_thread_log",
 	"action",
@@ -433,7 +435,8 @@ export function playScriptAgainstClient(
 				case "prune_environment_index":
 				case "replace_environment_index":
 				case "terminal_output":
-				case "other_view_resizes": {
+				case "other_view_resizes":
+				case "notification_clicked": {
 					// Steps that only concern the server side are ignored in client mode.
 					break;
 				}

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::handshake::{Hello, RejectReason, ServerHello};
+use crate::notification::NotificationClicked;
 use crate::request::{Request, Response};
 use crate::stream::{
     EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
@@ -47,6 +48,9 @@ pub enum ControlFrame {
     EnvironmentIndexChange(EnvironmentIndexChange),
     /// A View of a Terminal starts over from a fresh snapshot. See [`stream`](crate::stream).
     TerminalResync(TerminalResync),
+    /// The user clicked one of Steady's notifications, and this client is to show what it was
+    /// about. See [`notification`](crate::notification).
+    NotificationClicked(NotificationClicked),
     /// Sent just before a peer closes the connection because the other side broke the
     /// protocol, for example with a frame over [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN).
     /// This is how a length-prefixed connection "closes with a reason"; a WebSocket

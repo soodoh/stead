@@ -4,8 +4,9 @@
 //!
 //! Auto-archive never touches pinned or `waiting_on_user` Threads, and waits (rather than
 //! skipping permanently) while a Thread is working, has open requests, has a non-ephemeral Terminal
-//! running a foreground program, has reported Background work (`NotReported` counts as none), or
-//! has unfinished Delegated threads.
+//! running a foreground program, has reported Background work (`NotReported` counts as none), has
+//! unfinished Delegated threads, or has a Turn whose [end](crate::notifications::turns) the user is
+//! still to be told of.
 
 use std::io;
 use std::sync::Arc;
@@ -29,9 +30,10 @@ use crate::database::stead_messages as db_stead_messages;
 use crate::database::threads::ThreadMetadata;
 use crate::database::{
     Database, WriteTx, links, projects, terminals as db_terminals, thread_queue, threads,
-    usage_limit_resumes,
+    turn_ends, usage_limit_resumes,
 };
 use crate::mapper::MappingState;
+use crate::notifications::turns;
 use crate::profile::{ProfileSource, Profiles};
 use crate::settings::Settings;
 use crate::settings::sections::Archive;
@@ -532,6 +534,7 @@ fn archive_thread(
     }
     // After `end_all`, so any unread Stead message that `end_never_sent` put back is dropped too.
     db_stead_messages::clear_waiting(tx, thread_id)?;
+    turns::archived(tx, thread_id)?;
     if mode == ArchiveMode::Manual {
         stop_delegated_below(tx, thread_id, profiles, now)?;
     }
@@ -555,6 +558,7 @@ fn stop_delegated_below(
             queue::hold(tx, &delegated, now)?;
         }
         db_stead_messages::clear_waiting(tx, &delegated)?;
+        turns::forget(tx, &delegated)?;
         if stopped {
             index::publish(tx, &delegated, profiles, now)?;
         }
@@ -596,6 +600,10 @@ fn can_auto_archive(connection: &Connection, meta: &ThreadMetadata) -> rusqlite:
         meta.thread.state,
         meta.usage_limit_resume.as_ref(),
     )? {
+        return Ok(false);
+    }
+    // The user is still to be told that its Turn finished.
+    if turn_ends::get(connection, thread_id)?.turn_id.is_some() {
         return Ok(false);
     }
     if db_terminals::thread_has_running_program(connection, thread_id)? {

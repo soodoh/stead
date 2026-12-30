@@ -50,6 +50,7 @@ pub mod terminals;
 pub mod thread_log;
 pub mod thread_queue;
 pub mod threads;
+pub mod turn_ends;
 pub mod turn_usage;
 pub mod untested_notices;
 pub mod usage_limit_resumes;
