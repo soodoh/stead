@@ -972,6 +972,11 @@ mod tests {
         assert!(!plain_envs.contains_key("HOME"));
         assert!(!plain_envs.contains_key("PATH"));
 
+        // Non-empty HOME/PATH values from `variables` are forwarded when `spec.env` omits them.
+        let vars_envs = env_map(&direct_command(&plain, None, &vars).expect("vars"));
+        assert_eq!(vars_envs.get("HOME"), Some(&Some("/user/home".into())));
+        assert_eq!(vars_envs.get("PATH"), Some(&Some("/vars/bin".into())));
+
         // Running with `spawn` (which inherits stdin unless set to null) proves stdin is EOF
         // and the configured environment reaches the child process.
         let status = command.spawn().expect("spawn sh").wait().expect("wait sh");
@@ -1127,7 +1132,8 @@ mod tests {
             if ch == '\'' || (!prev_was_ident && ch == 'b' && chars.get(i + 1) == Some(&'\'')) {
                 let quote = if ch == 'b' { i + 1 } else { i };
                 if chars.get(quote + 1) == Some(&'\\') {
-                    i = quote + 2;
+                    // Start at the opening backslash so `\\` and `\'` consume both characters.
+                    i = quote + 1;
                     while i < chars.len() {
                         if chars[i] == '\\' {
                             i += 2;
@@ -1254,11 +1260,19 @@ mod tests {
         while i < tokens.len() {
             if !header_checked && paren_depth == 0 && bracket_depth == 0 {
                 match &tokens[i] {
+                    ScanToken::Ident(kw) if kw == "pub" => {
+                        i += 1;
+                        if matches!(tokens.get(i), Some(ScanToken::Punct('('))) {
+                            i = matching_delim(tokens, i, '(', ')') + 1;
+                        }
+                        continue;
+                    }
                     ScanToken::Ident(kw)
-                        if matches!(
-                            kw.as_str(),
-                            "pub" | "crate" | "super" | "self" | "async" | "unsafe" | "default"
-                        ) => {}
+                        if matches!(kw.as_str(), "async" | "unsafe" | "default") =>
+                    {
+                        i += 1;
+                        continue;
+                    }
                     ScanToken::Ident(kw)
                         if matches!(
                             kw.as_str(),
@@ -1598,6 +1612,13 @@ mod tests {
             "#[cfg(all(any(test, feature = \"bench\"), unix))] fn f(s: &LaunchSpec) { let _ = std::process::Command::new(&s.binary); }",
             // `#[cfg(test)]` field inside a struct must not swallow following production code.
             "struct S { #[cfg(test)] flag: bool, real: u8 } fn f(s: &LaunchSpec) { let _ = std::process::Command::new(&s.binary); }",
+            // `#[cfg(test)] pub(crate)` field inside a struct must not swallow following production code.
+            "struct S { #[cfg(test)] pub(crate) flag: bool, real: u8 } fn f(s: &LaunchSpec) { let _ = std::process::Command::new(&s.binary); }",
+            // Escaped backslash/quote char and byte literals must not swallow a later bypass.
+            "fn f(s: &LaunchSpec) { let _ = '\\\\'; let _ = std::process::Command::new(&s.binary); }",
+            "fn f(s: &LaunchSpec) { let _ = b'\\\\'; let _ = std::process::Command::new(&s.binary); }",
+            "fn f(s: &LaunchSpec) { let _ = ['\\'','a']; let _ = std::process::Command::new(&s.binary); }",
+            "fn f(s: &LaunchSpec) { let _ = [b'\\'',b'a']; let _ = std::process::Command::new(&s.binary); }",
         ] {
             assert!(
                 direct_launch_spec_command_violation(bad).is_some(),
@@ -1617,6 +1638,15 @@ mod tests {
             // `#[cfg(test)]` code (including `[u8; 4]`, `all(test, not(windows))`, raw C-strings,
             // comments, and raw strings) is ignored.
             "fn f() { /* std::process::Command::new(&spec.binary) */ let _ = cr#\"}\" \"std::process::Command::new(&spec.binary)\"#; let _ = r#\"}\" \"std::process::Command::new(&spec.binary)\"#; let r#use = 1; let _ = r#use; } #[cfg(all(test, not(windows)))] fn t(_buf: [u8; 4]) { let _ = std::process::Command::new(&spec.binary); } #[cfg(test)] mod tests { use std::process::Command; fn t() { let _ = Command::new(&spec.binary); } }",
+            // `#[cfg(test)]` items with restricted visibility (`pub(crate)`, `pub(super)`,
+            // `pub(self)`, `pub(in ...)`) and commas in headers must stay fully stripped.
+            "#[cfg(test)] pub(crate) fn helper<A, B>() -> Result<(), ()> { let _ = std::process::Command::new(&spec.binary); Ok(()) }",
+            "#[cfg(test)] pub(super) fn helper<A, B>() -> Result<(), ()> { let _ = std::process::Command::new(&spec.binary); Ok(()) }",
+            "#[cfg(test)] pub(self) fn helper<A, B>() -> Result<(), ()> { let _ = std::process::Command::new(&spec.binary); Ok(()) }",
+            "#[cfg(test)] pub(in crate::harnesses) fn helper<A, B>() -> Result<(), ()> { let _ = std::process::Command::new(&spec.binary); Ok(()) }",
+            "#[cfg(test)] pub(crate) use foo::{bar, baz}; fn ok() {}",
+            // Escaped single quotes inside arrays do not desync tokenization around subsequent strings.
+            "fn ok() { let _ = ['\\'','a']; let _ = [b'\\'',b'a']; let _ = \"std::process::Command::new(&spec.binary)\"; }",
         ] {
             assert_eq!(
                 direct_launch_spec_command_violation(ok),
