@@ -7,11 +7,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use stead_protocol::ControlFrame;
 use stead_protocol::Timestamp;
+use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, KeptWorktree, PrunedPullRef,
-    PrunedWorktree, RequestBody, ResponseBody, RewindMode, WithdrawalOutcome, WorktreeKeepReason,
+    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, KeptWorktree,
+    MAX_ATTACHMENT_LEN, MAX_ATTACHMENT_NAME_LEN, PrunedPullRef, PrunedWorktree, Request,
+    RequestBody, ResponseBody, RewindMode, WithdrawalOutcome, WorktreeKeepReason,
 };
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
@@ -19,8 +22,8 @@ use stead_protocol::thread::{
     ThreadParent, ThreadQueue, ThreadState, UsageLimitResume, WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
-    ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, RewindId,
-    SubagentId, ThreadId, TurnId,
+    ApprovalOptionId, ChoiceId, ContentRef, HarnessRequestId, ImageDimensions, ItemId,
+    PromptAnswer, PromptId, RewindId, StoredAttachment, SubagentId, ThreadId, TurnId,
 };
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
@@ -220,6 +223,7 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
             thread_id: ThreadId::new(THREAD_ID),
             text: "Hello".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
         json!({ "type": "thread_send", "thread_id": THREAD_ID, "text": "Hello" }),
     );
@@ -229,6 +233,7 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
                 thread_id: ThreadId::new(THREAD_ID),
                 text: "Hello".to_owned(),
                 follow_up: Some(follow_up),
+                attachments: Vec::new(),
             },
             json!({
                 "type": "thread_send",
@@ -245,6 +250,120 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
         json!({ "type": "thread_interrupt", "thread_id": THREAD_ID }),
     );
     assert_golden(RequestBody::ThreadList, json!({ "type": "thread_list" }));
+}
+
+fn screenshot() -> StoredAttachment {
+    StoredAttachment {
+        content_ref: ContentRef::new("01KCRT0000BLOB000000000001"),
+        name: "screenshot.png".to_owned(),
+        media_type: "image/png".to_owned(),
+        size: 348_160,
+        dimensions: Some(ImageDimensions {
+            width: 1512,
+            height: 982,
+        }),
+    }
+}
+
+fn screenshot_json() -> Value {
+    json!({
+        "content_ref": "01KCRT0000BLOB000000000001",
+        "name": "screenshot.png",
+        "media_type": "image/png",
+        "size": 348_160,
+        "dimensions": { "width": 1512, "height": 982 },
+    })
+}
+
+#[test]
+fn an_uploaded_file_is_described_and_then_named_by_its_reference() {
+    let upload = RequestBody::AttachmentUpload {
+        name: "notes.txt".to_owned(),
+        bytes: b"hi\n".to_vec(),
+    };
+    assert!(upload.mutates());
+    assert_golden(
+        upload,
+        json!({ "type": "attachment_upload", "name": "notes.txt", "bytes": "aGkK" }),
+    );
+    assert_golden(
+        ResponseBody::AttachmentUploaded {
+            attachment: screenshot(),
+        },
+        json!({ "type": "attachment_uploaded", "attachment": screenshot_json() }),
+    );
+    let content_ref = ContentRef::new("01KCRT0000BLOB000000000001");
+    let path = RequestBody::AttachmentPath {
+        content_ref: content_ref.clone(),
+    };
+    assert!(!path.mutates());
+    assert_golden(
+        path,
+        json!({ "type": "attachment_path", "content_ref": "01KCRT0000BLOB000000000001" }),
+    );
+    assert_golden(
+        ResponseBody::AttachmentPath {
+            path: "/data/a.png".to_owned(),
+        },
+        json!({ "type": "attachment_path", "path": "/data/a.png" }),
+    );
+
+    let thread_id = ThreadId::new(THREAD_ID);
+    let refs = json!(["01KCRT0000BLOB000000000001"]);
+    for (body, golden) in [
+        (
+            RequestBody::ThreadSend {
+                thread_id: thread_id.clone(),
+                text: "[Image 1]".to_owned(),
+                follow_up: None,
+                attachments: vec![content_ref.clone()],
+            },
+            json!({ "type": "thread_send", "text": "[Image 1]" }),
+        ),
+        (
+            RequestBody::ThreadInterruptAndSend {
+                thread_id: thread_id.clone(),
+                text: "[Image 1]".to_owned(),
+                attachments: vec![content_ref.clone()],
+            },
+            json!({ "type": "thread_interrupt_and_send", "text": "[Image 1]" }),
+        ),
+        (
+            RequestBody::ThreadSetDraft {
+                thread_id: thread_id.clone(),
+                text: Some("[Image 1]".to_owned()),
+                attachments: vec![content_ref.clone()],
+            },
+            json!({ "type": "thread_set_draft", "text": "[Image 1]" }),
+        ),
+        (
+            RequestBody::ThreadQueueEdit {
+                thread_id,
+                item_id: ItemId::new(ITEM_ID),
+                text: "[Image 1]".to_owned(),
+                attachments: Some(vec![content_ref]),
+            },
+            json!({ "type": "thread_queue_edit", "item_id": ITEM_ID, "text": "[Image 1]" }),
+        ),
+    ] {
+        let mut golden = golden;
+        golden["thread_id"] = json!(THREAD_ID);
+        golden["attachments"] = refs.clone();
+        assert_golden(body, golden);
+    }
+}
+
+#[test]
+fn the_largest_file_fits_in_one_frame() {
+    let frame = ControlFrame::Request(Request {
+        id: 1,
+        client_request_id: None,
+        body: RequestBody::AttachmentUpload {
+            name: "\u{1}".repeat(MAX_ATTACHMENT_NAME_LEN),
+            bytes: vec![0; MAX_ATTACHMENT_LEN],
+        },
+    });
+    assert!(serde_json::to_string(&frame).unwrap().len() < MAX_FRAME_LEN);
 }
 
 #[test]
@@ -283,7 +402,16 @@ fn a_queued_message_is_named_by_the_item_it_becomes() {
     let queued = QueuedMessage {
         id: ItemId::new(ITEM_ID),
         text: "Then the docs".to_owned(),
+        attachments: Vec::new(),
     };
+    let with_file = QueuedMessage {
+        attachments: vec![screenshot()],
+        ..queued.clone()
+    };
+    assert_golden(
+        with_file,
+        json!({ "id": ITEM_ID, "text": "Then the docs", "attachments": [screenshot_json()] }),
+    );
     let queue = |held| ThreadQueue {
         messages: vec![queued.clone()],
         held,
@@ -365,6 +493,7 @@ fn only_thread_list_is_a_plain_request() {
             thread_id: thread_id.clone(),
             text: "Hello".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
         RequestBody::ThreadInterrupt {
             thread_id: thread_id.clone(),
@@ -372,6 +501,7 @@ fn only_thread_list_is_a_plain_request() {
         RequestBody::ThreadInterruptAndSend {
             thread_id: thread_id.clone(),
             text: "Hello".to_owned(),
+            attachments: Vec::new(),
         },
         RequestBody::ThreadStop {
             thread_id: thread_id.clone(),
@@ -384,6 +514,7 @@ fn only_thread_list_is_a_plain_request() {
             thread_id: thread_id.clone(),
             item_id: ItemId::new(ITEM_ID),
             text: "Hello".to_owned(),
+            attachments: None,
         },
         RequestBody::ThreadQueueCancel {
             thread_id: thread_id.clone(),
@@ -1073,6 +1204,7 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread_id.clone(),
                 text: Some("Next thought".to_owned()),
+                attachments: Vec::new(),
             },
             json!({ "type": "thread_set_draft", "thread_id": THREAD_ID, "text": "Next thought" }),
         ),
@@ -1080,6 +1212,7 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread_id.clone(),
                 text: None,
+                attachments: Vec::new(),
             },
             json!({ "type": "thread_set_draft", "thread_id": THREAD_ID }),
         ),

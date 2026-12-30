@@ -13,11 +13,12 @@ use stead_protocol::thread::{BackgroundWork, BackgroundWorkId, BackgroundWorkKin
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOption, ApprovalOptionId, ApprovalOptionKind,
     Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId, Entry, EntryBody, HandoffReason,
-    HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
-    ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch,
-    PromptAnswer, PromptDefault, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt,
-    Resolution, RewindId, SteadReason, SteadReasonKind, SubagentId, ThreadId, ThreadRelation, Todo,
-    TodoStatus, ToolCallId, ToolKind, TurnCause, TurnId, TurnOutcome,
+    HarnessAnchor, HarnessRequestId, HarnessSubagentId, ImageDimensions, InterruptReason, Item,
+    ItemId, ItemKind, ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug,
+    ProfileSwitch, PromptAnswer, PromptDefault, PromptId, QuestionAnswer, QuestionChoice,
+    QuestionPrompt, Resolution, RewindId, SteadReason, SteadReasonKind, StoredAttachment,
+    SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause,
+    TurnId, TurnOutcome,
 };
 
 fn golden_text(name: &str) -> String {
@@ -210,9 +211,23 @@ fn user_message() {
                 Attachment::Path {
                     path: "/home/dev/Projects/stead/screenshot.png".to_owned(),
                 },
-                Attachment::Content {
+                Attachment::Content(StoredAttachment {
                     content_ref: ContentRef::new("01KCRT0000BLOB000000000001"),
-                },
+                    name: "screenshot.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    size: 348_160,
+                    dimensions: Some(ImageDimensions {
+                        width: 1512,
+                        height: 982,
+                    }),
+                }),
+                Attachment::Content(StoredAttachment {
+                    content_ref: ContentRef::new("01KCRT0000BLOB000000000002"),
+                    name: "report.pdf".to_owned(),
+                    media_type: "application/pdf".to_owned(),
+                    size: 51_200,
+                    dimensions: None,
+                }),
             ],
             withdrawn: false,
             sender: None,

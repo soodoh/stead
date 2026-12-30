@@ -94,6 +94,7 @@ fn send_request(thread_id: &ThreadId, text: &str) -> RequestBody {
         thread_id: thread_id.clone(),
         text: text.to_owned(),
         follow_up: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -500,6 +501,7 @@ fn an_interrupt_follows_the_message_it_interrupts() {
     let instead = RequestBody::ThreadInterruptAndSend {
         thread_id,
         text: "Goodbye".to_owned(),
+        attachments: Vec::new(),
     };
     result(&client, instead);
     assert_eq!(

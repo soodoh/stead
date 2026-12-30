@@ -46,7 +46,7 @@ pub(super) fn bubble(
     rows.extend(attachments.iter().map(|attachment| {
         let name = match attachment {
             Attachment::Path { path } => path.as_str(),
-            Attachment::Content { content_ref } => content_ref.as_str(),
+            Attachment::Content(stored) => stored.name.as_str(),
         };
         cut(&format!("attached: {name}"), Style::new().dim(), room)
     }));

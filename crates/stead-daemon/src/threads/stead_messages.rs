@@ -65,6 +65,7 @@ pub(super) fn take(
     Ok(Message {
         id,
         text,
+        attachments: Vec::new(),
         sender: Some(MessageSender::Stead { reasons }),
     })
 }

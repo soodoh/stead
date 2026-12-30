@@ -52,6 +52,7 @@ use super::ingest::{
 };
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, incompatible, launch};
+use crate::attachments;
 use crate::checkpoints::git as checkpoint_git;
 use crate::database::checkpoints::{self as db_checkpoints, PendingStart};
 use crate::database::harness_sessions::SessionStart;
@@ -586,8 +587,9 @@ impl Runner {
             }
             let Agenda {
                 replacement,
-                commands,
+                mut commands,
             } = agenda;
+            let waits_for_adapter = hold_back_files(&process.adapter, &mut commands);
             let is_due = process.is_due((self.context.clock)());
             let agy_interval = agy_poll_interval(
                 agy_reader.is_some(),
@@ -654,6 +656,9 @@ impl Runner {
             );
             if let Some(poll_wait) = agy_poll.wait_duration(agy_interval, Instant::now()) {
                 wait = Some(wait.map_or(poll_wait, |current| current.min(poll_wait)));
+            }
+            if waits_for_adapter && process.adapter.knows_native_attachments() {
+                wait = Some(Duration::ZERO);
             }
             arrived = self.arrivals(process.cursor, wait);
         }
@@ -730,6 +735,8 @@ impl Runner {
                 handoff::add_digest(connection, &self.thread_id, &mut commands)
             })?;
         }
+        // Only the copies that the adapter gets have the files in them, not the outbox.
+        attachments::embed(&process.adapter, &mut commands);
         let mut batch = process.digest(records, commands, now, agy)?;
         if let Some(before) = state_before
             && batch.events.is_empty()
@@ -1702,6 +1709,19 @@ fn forward(mut reader: HolderReader, wakes: &SyncSender<Wake>) {
         }
     }
     let _ = wakes.send(Wake::Disconnected);
+}
+
+/// Leaves the first message with an image or a PDF, and everything after it, in the outbox until the
+/// adapter knows whether the Harness takes such files. Returns whether there was one.
+fn hold_back_files(adapter: &HarnessAdapter, commands: &mut Vec<Command>) -> bool {
+    if adapter.knows_native_attachments() {
+        return false;
+    }
+    let Some(first) = commands.iter().position(attachments::may_embed) else {
+        return false;
+    };
+    commands.truncate(first);
+    true
 }
 
 fn send(writer: &HolderWriter, input: &Input) {

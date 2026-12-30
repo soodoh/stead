@@ -7,14 +7,16 @@
 
 pub mod digest;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use stead_harness::{Command, CommandBody, ContentBlock};
 use stead_protocol::Timestamp;
-use stead_protocol::thread_log::{HandoffReason, ItemId, ItemKind, ThreadId};
+use stead_protocol::thread_log::{Attachment, HandoffReason, Item, ItemId, ItemKind, ThreadId};
 
 use self::digest::Digest;
+use crate::database::attachments as db_attachments;
 use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
 use crate::database::{WriteTx, thread_log, threads};
 use crate::threads::add_item;
@@ -198,7 +200,31 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
     let known = slice
         .iter()
         .filter(|item| item.session_index >= since && !is_waiting(item));
-    Ok(digest::build(known, digest::BUDGET))
+    let known = known.map(|item| with_paths(connection, item));
+    let known = known.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(digest::build(known.iter().map(Cow::as_ref), digest::BUDGET))
+}
+
+/// `item` with the paths of the files that Steady stores for it, for the agent to read them.
+fn with_paths<'a>(connection: &Connection, item: &'a Item) -> rusqlite::Result<Cow<'a, Item>> {
+    let is_stored = |attachment: &Attachment| matches!(attachment, Attachment::Content(_));
+    if !matches!(&item.kind, ItemKind::UserMessage { attachments, .. }
+        if attachments.iter().any(is_stored))
+    {
+        return Ok(Cow::Borrowed(item));
+    }
+    let mut item = item.clone();
+    if let ItemKind::UserMessage { attachments, .. } = &mut item.kind {
+        for attachment in attachments {
+            if let Attachment::Content(stored) = attachment
+                && let Some(path) = db_attachments::path(connection, &stored.content_ref)?
+            {
+                let path = path.to_string_lossy().into_owned();
+                *attachment = Attachment::Path { path };
+            }
+        }
+    }
+    Ok(Cow::Owned(item))
 }
 
 #[cfg(test)]

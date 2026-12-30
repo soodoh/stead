@@ -62,11 +62,7 @@ export type Attachment = { "type": "path",
 /**
  * The file's path on the Environment.
  */
-path: string, } | { "type": "content", 
-/**
- * Which content.
- */
-content_ref: ContentRef, };
+path: string, } | { "type": "content" } & StoredAttachment;
 
 /**
  * The auth block of a [`Hello`].
@@ -340,7 +336,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
 
 /**
  * One fuzzy file-path match returned by [`RequestBody::FileSearch`].
@@ -558,6 +554,20 @@ client_kind: ClientKind,
  * How the client proves who it is.
  */
 auth: Auth, };
+
+/**
+ * How large an image is, in pixels as they are stored, before any rotation that its metadata asks
+ * for.
+ */
+export type ImageDimensions = { 
+/**
+ * How wide it is.
+ */
+width: number, 
+/**
+ * How high it is.
+ */
+height: number, };
 
 /**
  * A change to one record of the Environment index.
@@ -1466,7 +1476,11 @@ id: ItemId,
 /**
  * The message text.
  */
-text: string, };
+text: string, 
+/**
+ * The files sent with it, in the order that the text refers to them.
+ */
+attachments?: Array<StoredAttachment> | null, };
 
 /**
  * Per-billing-account quota published to the Environment index under [`QUOTA_RECORD_KIND`].
@@ -1732,7 +1746,29 @@ text: string,
  * What becomes of it while the Thread works. Without this, `threads.follow_up` in
  * Steady's settings says so.
  */
-follow_up?: FollowUp | null, } | { "type": "thread_interrupt", 
+follow_up?: FollowUp | null, 
+/**
+ * The files sent with it, at most [`MAX_MESSAGE_ATTACHMENTS`], in the order that the text
+ * refers to them. Each was [uploaded](Self::AttachmentUpload) before. The agent gets the
+ * text as it is, and then the files in this order.
+ */
+attachments?: Array<ContentRef>, } | { "type": "attachment_upload", 
+/**
+ * The file's name: not blank, without a directory or control characters, and at most
+ * [`MAX_ATTACHMENT_NAME_LEN`] long.
+ */
+name: string, 
+/**
+ * What is in the file, carried on the wire as canonical standard RFC 4648 base64 (with `=`
+ * padding). More than [`MAX_ATTACHMENT_LEN`] bytes are refused with
+ * [`ErrorCode::AttachmentTooLarge`]. A client checks that itself first, because a much
+ * larger file fits in no frame.
+ */
+bytes: string, } | { "type": "attachment_path", 
+/**
+ * The file.
+ */
+content_ref: ContentRef, } | { "type": "thread_interrupt", 
 /**
  * The Thread.
  */
@@ -1744,7 +1780,11 @@ thread_id: ThreadId,
 /**
  * The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
  */
-text: string, } | { "type": "thread_stop", 
+text: string, 
+/**
+ * The files sent with it, as in a [`ThreadSend`](Self::ThreadSend).
+ */
+attachments?: Array<ContentRef>, } | { "type": "thread_stop", 
 /**
  * The Thread.
  */
@@ -1768,7 +1808,12 @@ item_id: ItemId,
 /**
  * Its new text: not blank, and at most [`MAX_MESSAGE_LEN`] long.
  */
-text: string, } | { "type": "thread_queue_cancel", 
+text: string, 
+/**
+ * The files sent with it, as in a [`ThreadSend`](Self::ThreadSend). Without this, it keeps
+ * the ones it has.
+ */
+attachments?: Array<ContentRef> | null, } | { "type": "thread_queue_cancel", 
 /**
  * The Thread.
  */
@@ -1885,7 +1930,12 @@ thread_id: ThreadId,
 /**
  * The unsent composer text, at most [`MAX_MESSAGE_LEN`] bytes long, or `None` to clear.
  */
-text?: string | null, } | { "type": "thread_rename", 
+text?: string | null, 
+/**
+ * The Draft's files, as in a [`ThreadSend`](Self::ThreadSend). They take the place of the
+ * ones it had.
+ */
+attachments?: Array<ContentRef>, } | { "type": "thread_rename", 
 /**
  * The Thread.
  */
@@ -2215,7 +2265,17 @@ item_id: ItemId,
 /**
  * Whether Steady holds the message in the Thread's queue.
  */
-queued?: boolean | null, } | { "type": "thread_interrupt_requested" } | { "type": "thread_stop_requested" } | { "type": "thread_message_withdrawn", 
+queued?: boolean | null, } | { "type": "attachment_uploaded", 
+/**
+ * The file. Its [`content_ref`](StoredAttachment::content_ref) is what a request refers to
+ * it by.
+ */
+attachment: StoredAttachment, } | { "type": "attachment_path", 
+/**
+ * The file's absolute path on the Environment. Its name isn't the Attachment's. Nothing may
+ * write to it, since other messages can use the same file.
+ */
+path: string, } | { "type": "thread_interrupt_requested" } | { "type": "thread_stop_requested" } | { "type": "thread_message_withdrawn", 
 /**
  * Whether that was in time.
  */
@@ -2528,6 +2588,33 @@ threads?: Array<ThreadId> | null, };
  * [`SteadReasonKind::Unknown`], which keeps it.
  */
 export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | "usage_limit_reset" | string;
+
+/**
+ * A file sent with a message, as Steady stores it. It says enough to show the file without having
+ * it.
+ */
+export type StoredAttachment = { 
+/**
+ * Which file. It names the file in a request.
+ */
+content_ref: ContentRef, 
+/**
+ * The file's name, without a directory.
+ */
+name: string, 
+/**
+ * What the file holds, as Steady tells from its content, such as `image/png` or
+ * `application/pdf`. It is `application/octet-stream` when Steady can't tell.
+ */
+media_type: string, 
+/**
+ * The file's size in bytes.
+ */
+size: number, 
+/**
+ * How large an image is, when Steady can tell.
+ */
+dimensions?: ImageDimensions | null, };
 
 /**
  * What a client subscribes to.

@@ -964,6 +964,7 @@ fn what_is_typed_while_a_thread_is_created_is_for_that_thread() {
     let old = RequestBody::ThreadSetDraft {
         thread_id: ThreadId::new("fix"),
         text: Some("Old".to_owned()),
+        attachments: Vec::new(),
     };
     assert_eq!(asked(&steady), [old, create(STEAD)]);
 }

@@ -20,10 +20,11 @@ use stead_protocol::Timestamp;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{Outcome, ResponseBody};
 use stead_protocol::thread::{ThreadState, UsageLimitResume};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{ContentRef, ThreadId};
 
 use super::index::created_at_from_id;
 use super::{index, queue, stop, unknown_thread};
+use crate::attachments;
 use crate::connections::Clock;
 use crate::database::harness_sessions::{self, HarnessSession};
 use crate::database::stead_messages as db_stead_messages;
@@ -301,14 +302,19 @@ pub fn set_draft(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: Option<String>,
+    files: &[ContentRef],
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
+    let files = match attachments::find(tx, files)? {
+        Ok(files) => files,
+        Err(refusal) => return Ok(refusal),
+    };
     let draft = text.filter(|text| !text.is_empty());
-    threads::set_draft(tx, thread_id, draft.as_deref())?;
+    threads::set_draft(tx, thread_id, draft.as_deref(), &files, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadDraftSet))
 }

@@ -454,12 +454,20 @@ pub trait Adapter: Sized {
     /// Encodes a file's contents as an attachment that goes into a prompt itself, or returns
     /// `None` for a media type that the Harness only takes as a path.
     ///
-    /// The adapter reads no files, so the caller does. An adapter can declare
-    /// [`Capability::NativeAttachments`](crate::capabilities::Capability::NativeAttachments)
-    /// for blocks made elsewhere and encode none itself, as pi's does so far.
+    /// The adapter reads no files, so the caller does. Until the adapter
+    /// [knows](Self::knows_native_attachments) what the session takes, the answer can be `None` for
+    /// a media type that the Harness takes after all.
     fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
         let _ = (media_type, contents);
         None
+    }
+
+    /// Whether [`native_attachment`](Self::native_attachment) can tell yet what the session takes.
+    ///
+    /// Where the Harness says so itself, that is once it has. A caller with a file for a message
+    /// keeps the message until then. It must come without anything being sent first.
+    fn knows_native_attachments(&self) -> bool {
+        true
     }
 
     /// The approval requests and questions still waiting for an answer, oldest first, as the

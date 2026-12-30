@@ -12,7 +12,7 @@ use stead_protocol::thread::{
     AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, THREAD_RECORD_KIND,
     ThreadParent, ThreadState, UsageLimitResume,
 };
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::database::{WriteTx, environment_index, harness_sessions, thread_log, threads};
@@ -51,6 +51,9 @@ pub struct ThreadIndexRecord {
     /// Unsent composer text synced across Devices, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// The files of that Draft, in the order that its text refers to them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub draft_attachments: Vec<StoredAttachment>,
     /// The Thread log seq up to which the user has read, shared across Devices.
     pub read_seq: u64,
     /// The seq of the last entry currently in the Thread's log (0 when empty).
@@ -167,6 +170,7 @@ pub fn publish(
         archived: meta.archived_at.is_some(),
         empty,
         draft: meta.draft,
+        draft_attachments: meta.draft_attachments,
         read_seq: meta.read_seq,
         head_seq,
         capabilities,

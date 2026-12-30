@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemId, ItemKind, Items, ThreadId, TurnId, fold,
+    Attachment, ContentRef, Entry, EntryBody, Item, ItemId, ItemKind, Items, ThreadId, TurnId, fold,
 };
 
-use super::{WriteTx, json, search};
+use super::{WriteTx, attachments, json, search};
 
 /// An entry that has no seq yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,8 +43,25 @@ pub fn append(
             json::encode(&entry)?
         ])?;
     search::index_entry(tx, thread_id, &entry)?;
+    if let EntryBody::Create { item } = &entry.body {
+        attachments::add_to_log(tx, thread_id, &stored_in(item))?;
+    }
     tx.changes.logs.insert(thread_id.clone());
     Ok(entry)
+}
+
+/// The files that Steady stores for `item`.
+fn stored_in(item: &Item) -> Vec<&ContentRef> {
+    let ItemKind::UserMessage { attachments, .. } = &item.kind else {
+        return Vec::new();
+    };
+    let stored = attachments
+        .iter()
+        .filter_map(|attachment| match attachment {
+            Attachment::Content(stored) => Some(&stored.content_ref),
+            Attachment::Path { .. } => None,
+        });
+    stored.collect()
 }
 
 /// Has the item `item_id` of a Thread's log, which has no Turn yet, belong to the Harness session

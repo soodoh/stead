@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::Timestamp;
 use crate::project::ProjectId;
 use crate::string_id::string_id;
-use crate::thread_log::{ItemId, ThreadId};
+use crate::thread_log::{ItemId, StoredAttachment, ThreadId};
 
 /// The Environment index record kind for Threads.
 pub const THREAD_RECORD_KIND: &str = "thread";
@@ -157,6 +157,10 @@ pub struct QueuedMessage {
     pub id: ItemId,
     /// The message text.
     pub text: String,
+    /// The files sent with it, in the order that the text refers to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<StoredAttachment>>"))]
+    pub attachments: Vec<StoredAttachment>,
 }
 
 /// One thing a Harness keeps running after the Turn that started it moved on or ended.

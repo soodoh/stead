@@ -1067,7 +1067,16 @@ function genItem(rng: Rng): Item {
 				attachments.push(
 					rng.bool()
 						? { type: "path", path: rng.text() }
-						: { type: "content", content_ref: rng.text() },
+						: {
+								type: "content",
+								content_ref: rng.text(),
+								name: rng.text(),
+								media_type: "image/png",
+								size: rng.int(0, 99),
+								...(rng.bool()
+									? { dimensions: { width: rng.int(1, 9), height: 2 } }
+									: {}),
+							},
 				);
 			}
 			return makeItem(

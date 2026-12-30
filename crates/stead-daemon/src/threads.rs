@@ -39,7 +39,7 @@ use crate::database::{WriteTx, harness_sessions, outbox, projects as db_projects
 use crate::harnesses::adapter::HarnessAdapter;
 use crate::mapper::MappingState;
 use crate::profile::Profiles;
-use crate::{handoff, random};
+use crate::{attachments, handoff, random};
 
 mod fork;
 pub mod index;
@@ -93,18 +93,27 @@ pub fn check(
             .as_deref()
             .and_then(|it| check_text(it, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle)),
         RequestBody::ThreadSetDraft {
-            text: Some(text), ..
-        } => (text.len() > MAX_MESSAGE_LEN).then(|| RequestError {
-            code: ErrorCode::InvalidMessage,
-            message: format!("a draft can't be longer than {MAX_MESSAGE_LEN} bytes"),
-        }),
-        RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
-        RequestBody::ThreadSend { text, .. }
-        | RequestBody::ThreadInterruptAndSend { text, .. }
-        | RequestBody::ThreadQueueEdit { text, .. }
-        | RequestBody::SubagentSteer { text, .. } => {
-            check_text(text, MAX_MESSAGE_LEN, "message", ErrorCode::InvalidMessage)
+            text, attachments, ..
+        } => {
+            let len = text.as_ref().map_or(0, String::len);
+            let too_long = (len > MAX_MESSAGE_LEN).then(|| RequestError {
+                code: ErrorCode::InvalidMessage,
+                message: format!("a draft can't be longer than {MAX_MESSAGE_LEN} bytes"),
+            });
+            too_long.or_else(|| attachments::check_refs(attachments))
         }
+        RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
+        RequestBody::ThreadSend {
+            text, attachments, ..
+        }
+        | RequestBody::ThreadInterruptAndSend {
+            text, attachments, ..
+        } => check_message(text).or_else(|| attachments::check_refs(attachments)),
+        RequestBody::ThreadQueueEdit {
+            text, attachments, ..
+        } => check_message(text)
+            .or_else(|| attachments::check_refs(attachments.as_deref().unwrap_or_default())),
+        RequestBody::SubagentSteer { text, .. } => check_message(text),
         RequestBody::ApprovalAnswer { message, .. } => message
             .as_deref()
             .filter(|text| text.len() > MAX_MESSAGE_LEN)
@@ -125,6 +134,10 @@ pub fn check(
         }
         _ => None,
     }
+}
+
+fn check_message(text: &str) -> Option<RequestError> {
+    check_text(text, MAX_MESSAGE_LEN, "message", ErrorCode::InvalidMessage)
 }
 
 /// Why `text` can't be the `what` of something, if it can't.

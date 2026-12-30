@@ -648,21 +648,49 @@ pub enum SteadReasonKind {
     Unknown(String),
 }
 
+/// A file sent with a message, as Steady stores it. It says enough to show the file without having
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct StoredAttachment {
+    /// Which file. It names the file in a request.
+    pub content_ref: ContentRef,
+    /// The file's name, without a directory.
+    pub name: String,
+    /// What the file holds, as Steady tells from its content, such as `image/png` or
+    /// `application/pdf`. It is `application/octet-stream` when Steady can't tell.
+    pub media_type: String,
+    /// The file's size in bytes.
+    pub size: u64,
+    /// How large an image is, when Steady can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<ImageDimensions>,
+}
+
+/// How large an image is, in pixels as they are stored, before any rotation that its metadata asks
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ImageDimensions {
+    /// How wide it is.
+    pub width: u32,
+    /// How high it is.
+    pub height: u32,
+}
+
 /// A file sent with a user message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Attachment {
-    /// A file on the Thread's Environment.
+    /// A file on the Thread's Environment that a Harness session refers to, and Steady doesn't
+    /// store.
     Path {
         /// The file's path on the Environment.
         path: String,
     },
-    /// Content Steady stores.
-    Content {
-        /// Which content.
-        content_ref: ContentRef,
-    },
+    /// A file that Steady stores.
+    Content(StoredAttachment),
 }
 
 /// What sort of tool a tool call used.

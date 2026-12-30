@@ -396,10 +396,12 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "view_activity":
 		case "view_close":
 		case "usage_report":
+		case "attachment_path":
 		case "unsupported":
 			return false;
 		case "thread_create":
 		case "thread_send":
+		case "attachment_upload":
 		case "thread_interrupt_and_send":
 		case "thread_message_withdraw":
 		case "thread_queue_cancel":

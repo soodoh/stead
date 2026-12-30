@@ -943,6 +943,38 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX turn_ends_pending ON turn_ends (turn_id) WHERE turn_id IS NOT NULL;
 ",
+    "
+    -- The files that Steady stores (#481). Those with the same content are one `file`, in a
+    -- directory beside the database.
+    CREATE TABLE attachments (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        file TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        -- For an image, if they are known.
+        width INTEGER,
+        height INTEGER,
+        -- Since when nothing has used it, or NULL while something does.
+        unused_since INTEGER,
+        UNIQUE (sha256, name)
+    ) STRICT;
+    CREATE INDEX attachments_unused ON attachments (unused_since) WHERE unused_since IS NOT NULL;
+
+    -- What of a Thread uses each: its `log`, its `draft` or its `queue`.
+    CREATE TABLE attachment_uses (
+        attachment_id TEXT NOT NULL REFERENCES attachments (id),
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        used_by TEXT NOT NULL,
+        PRIMARY KEY (attachment_id, thread_id, used_by)
+    ) STRICT;
+    CREATE INDEX attachment_uses_by_thread ON attachment_uses (thread_id, used_by);
+
+    -- The files of a Draft and of a queued message, as they are on the wire.
+    ALTER TABLE threads ADD COLUMN draft_attachments TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE thread_queue ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

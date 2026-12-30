@@ -40,6 +40,7 @@
 //! document's types derive `schemars::JsonSchema`.
 #![deny(missing_docs)]
 
+mod base64_bytes;
 pub mod client;
 pub mod codec;
 mod control;

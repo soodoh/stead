@@ -2428,6 +2428,7 @@ mod tests {
                         tx,
                         tid,
                         "Next task".to_owned(),
+                        &[],
                         Some(FollowUp::Queue),
                         profiles,
                         at(2_100),
@@ -2438,6 +2439,7 @@ mod tests {
                         tx,
                         tid,
                         "Steer text".to_owned(),
+                        &[],
                         Some(FollowUp::Steer),
                         profiles,
                         at(2_100),
@@ -2507,6 +2509,7 @@ mod tests {
                     tx,
                     tid,
                     "After batch".to_owned(),
+                    &[],
                     Some(FollowUp::Queue),
                     profiles,
                     at(2_100),
@@ -2575,7 +2578,7 @@ mod tests {
                     .all(|c| !matches!(c, CommandBody::Interrupt))
             );
             let res = fixture.write(|tx, tid, profiles| {
-                requests::interrupt_and_send(tx, tid, "Urgent".to_owned(), profiles, at(2_200))
+                requests::interrupt_and_send(tx, tid, "Urgent".to_owned(), &[], profiles, at(2_200))
             });
             assert!(matches!(
                 res,
@@ -2626,10 +2629,12 @@ mod tests {
                                 QueuedMessage {
                                     id: ItemId::new("queued-0"),
                                     text: "First".to_owned(),
+                                    attachments: Vec::new(),
                                 },
                                 QueuedMessage {
                                     id: qid,
                                     text: "Send now".to_owned(),
+                                    attachments: Vec::new(),
                                 },
                             ],
                         },
@@ -2685,6 +2690,7 @@ mod tests {
                             messages: vec![QueuedMessage {
                                 id: qid,
                                 text: "Blocked by bg question".to_owned(),
+                                attachments: Vec::new(),
                             }],
                         },
                     )
@@ -2695,6 +2701,7 @@ mod tests {
                     tx,
                     tid,
                     "Steer".to_owned(),
+                    &[],
                     Some(FollowUp::Steer),
                     profiles,
                     at(2_200),
@@ -2728,6 +2735,7 @@ mod tests {
                     tx,
                     tid,
                     "Queued behind question".to_owned(),
+                    &[],
                     Some(FollowUp::Queue),
                     profiles,
                     at(2_300),
@@ -2769,6 +2777,7 @@ mod tests {
                             messages: vec![QueuedMessage {
                                 id: qid,
                                 text: "Interrupt non-steer".to_owned(),
+                                attachments: Vec::new(),
                             }],
                         },
                     )
@@ -3991,6 +4000,7 @@ mod tests {
                 tx,
                 thread_id,
                 "Queued while question open".to_owned(),
+                &[],
                 Some(FollowUp::Queue),
                 profiles,
                 at(2_500),

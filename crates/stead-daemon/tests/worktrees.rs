@@ -745,6 +745,7 @@ fn messages_that_a_setup_holds_back_can_be_withdrawn_and_stopped() {
         thread_id: thread.id.clone(),
         text: "Second".to_owned(),
         follow_up: None,
+        attachments: Vec::new(),
     });
     let Outcome::Result(ResponseBody::ThreadSent {
         item_id: second,

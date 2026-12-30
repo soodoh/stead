@@ -222,6 +222,7 @@ impl Follower {
             thread_id: self.thread_id.clone(),
             text: text.to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         });
         match outcome(&self.client, request) {
             Outcome::Result(ResponseBody::ThreadSent { item_id, .. }) => item_id,
@@ -235,6 +236,7 @@ impl Follower {
             thread_id: self.thread_id.clone(),
             text: text.to_owned(),
             follow_up: Some(FollowUp::Queue),
+            attachments: Vec::new(),
         });
         match outcome(&self.client, request) {
             Outcome::Result(ResponseBody::ThreadSent {

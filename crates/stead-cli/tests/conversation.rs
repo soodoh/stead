@@ -76,7 +76,13 @@ fn messages_show_as_bubbles_and_markdown() {
     );
     hello["item"]["attachments"] = json!([
         { "type": "path", "path": "/work/stead/build.log" },
-        { "type": "content", "content_ref": "screenshot.png" },
+        {
+            "type": "content",
+            "content_ref": "01KCRT0000BLOB000000000001",
+            "name": "screenshot.png",
+            "media_type": "image/png",
+            "size": 348_160,
+        },
     ]);
     let reply = "# The build\n\nIt fails in **`stead-cli`**, see [the run](https://ci.dev/runs/42):\n\n\
                  ```rust\nlet x: u32 = \"no\"; // here\n```\n\n\
@@ -758,6 +764,7 @@ fn a_proposed_plan_can_be_implemented() {
     let draft = RequestBody::ThreadSetDraft {
         thread_id: ThreadId::new(THREAD),
         text: Some("Later".to_owned()),
+        attachments: Vec::new(),
     };
     assert_eq!(asked(&steady)[1..], [draft.clone(), implement.clone()]);
     assert_shows(&driver, "› Later");

@@ -10,11 +10,11 @@ use stead_protocol::thread::{BackgroundWork, BackgroundWorkId, BackgroundWorkKin
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOption, ApprovalOptionId, ApprovalOptionKind,
     Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId, Entry, EntryBody, HandoffReason,
-    HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
-    ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug, ProfileSwitch,
-    PromptAnswer, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution, RewindId,
-    SteadReason, SteadReasonKind, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus,
-    ToolCallId, ToolKind, TurnCause, TurnId, TurnOutcome, fold,
+    HarnessAnchor, HarnessRequestId, HarnessSubagentId, ImageDimensions, InterruptReason, Item,
+    ItemId, ItemKind, ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug,
+    ProfileSwitch, PromptAnswer, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt,
+    Resolution, RewindId, SteadReason, SteadReasonKind, StoredAttachment, SubagentId, ThreadId,
+    ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause, TurnId, TurnOutcome, fold,
 };
 
 fn item(id: &str, kind: ItemKind) -> Item {
@@ -809,9 +809,7 @@ fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
             prop::collection::vec(
                 prop_oneof![
                     text().prop_map(|path| Attachment::Path { path }),
-                    text().prop_map(|id| Attachment::Content {
-                        content_ref: ContentRef::new(id)
-                    }),
+                    stored_attachment().prop_map(Attachment::Content),
                 ],
                 0..3,
             ),
@@ -850,6 +848,20 @@ fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
                 status,
             }),
     ]
+}
+
+fn stored_attachment() -> impl Strategy<Value = StoredAttachment> {
+    let dimensions = (1..9_u32, 1..9_u32);
+    let dimensions = dimensions.prop_map(|(width, height)| ImageDimensions { width, height });
+    (text(), text(), 0..99_u64, prop::option::of(dimensions)).prop_map(
+        |(id, name, size, dimensions)| StoredAttachment {
+            content_ref: ContentRef::new(id),
+            name,
+            media_type: "image/png".to_owned(),
+            size,
+            dimensions,
+        },
+    )
 }
 
 fn sender() -> impl Strategy<Value = MessageSender> {

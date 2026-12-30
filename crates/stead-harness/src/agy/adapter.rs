@@ -5929,6 +5929,10 @@ impl Adapter for AgyAdapter {
         self.inner.native_attachment(media_type, contents)
     }
 
+    fn knows_native_attachments(&self) -> bool {
+        self.inner.knows_native_attachments()
+    }
+
     fn open_requests(&self) -> Vec<Event> {
         self.inner.open_requests()
     }

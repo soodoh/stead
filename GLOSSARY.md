@@ -115,7 +115,7 @@ A pull request that a **Thread** exists to deliver or review, so the Thread is a
 _Avoid_: linked pull request (when you mean an owned one)
 
 **Draft**:
-Text written in a **Thread**'s composer but not yet sent, kept per Thread. A new Thread with no message yet is an empty draft.
+Text written in a **Thread**'s composer but not yet sent, with its **Attachments**, kept per Thread. A new Thread with no message yet is an empty draft.
 _Avoid_: unsent message, pending prompt
 
 **Pending message**:
