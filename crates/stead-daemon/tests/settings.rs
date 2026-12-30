@@ -13,7 +13,7 @@ use stead_daemon::settings::sections::{
     AgyAuth, AnsiColor, Archive, DefaultModel, EnvironmentIdentity, FollowUp, Git, Harness,
     KeepAwake, Listen, Log, LogLevel, NewWorkspace, NotificationKind, Notifications, OptionValue,
     Profile, ProfileUsage, ProjectClones, ProjectRoots, Refine, SecretReference, SecretValue, Span,
-    Terminal, TextGeneration, Threads, Titles, Usage, Web, WebhookFormat, Worktree,
+    Terminal, TextGeneration, Threads, Titles, Usage, Web, WebhookFormat, Workflows, Worktree,
 };
 use stead_daemon::settings::{Registry, Section, Settings, SettingsError, registry};
 use stead_harness::AccessLevel;
@@ -76,6 +76,19 @@ fn an_empty_file_gives_every_default() {
     assert!(notifications.thread_failed && notifications.run_failed);
     assert!(!notifications.resumed_at_reset && !notifications.run_finished);
     assert!(notifications.webhook.is_none());
+    let workflows = settings.get::<Workflows>();
+    assert!(!workflows.enabled);
+    assert!(workflows.typecheck);
+    assert_eq!(workflows.tsc, None);
+    assert_eq!(
+        workflows.resume_after,
+        [
+            Span::from_secs(5 * 60),
+            Span::from_secs(10 * 60),
+            Span::from_secs(30 * 60),
+            Span::from_secs(60 * 60),
+        ]
+    );
     assert!(settings.profiles().is_empty());
 }
 
@@ -197,6 +210,12 @@ fn the_settings_of_the_environment_are_read() {
         format = "ntfy"
         headers = { Authorization = { env = "NTFY_TOKEN" }, X-Tag = "stead" }
         delay = "2m"
+
+        [workflows]
+        enabled = true
+        typecheck = false
+        tsc = "/opt/ts/bin/tsc"
+        resume_after = ["30s", "2m", "60m"]
         "#,
     );
     assert_eq!(warnings(&settings), [""; 0]);
@@ -238,6 +257,45 @@ fn the_settings_of_the_environment_are_read() {
     assert_eq!(webhook.kinds, kinds);
     assert_eq!(webhook.delay, Some(Span::from_secs(120)));
     assert!(!webhook.include_snippet);
+
+    let workflows = settings.get::<Workflows>();
+    assert!(workflows.enabled);
+    assert!(!workflows.typecheck);
+    assert_eq!(workflows.tsc.as_deref(), Some("/opt/ts/bin/tsc"));
+    assert_eq!(
+        workflows.resume_after,
+        [
+            Span::from_secs(30),
+            Span::from_secs(2 * 60),
+            Span::from_secs(60 * 60),
+        ]
+    );
+}
+
+#[test]
+fn workflows_settings_accept_empty_resume_after_and_reject_project_overrides() {
+    let settings = load_with_projects(
+        r#"
+        [workflows]
+        resume_after = []
+
+        [projects."/code/stead".workflows]
+        enabled = true
+        "#,
+        &["/code/stead"],
+    );
+    assert_eq!(
+        warnings(&settings),
+        [
+            "`projects.\"/code/stead\".workflows.enabled` is ignored, because a Project can't override it"
+        ]
+    );
+    assert_eq!(settings.get::<Workflows>().resume_after, []);
+    assert!(!settings.for_project::<Workflows>("/code/stead").enabled);
+
+    let error = refused("[workflows]\nresume_after = [\"5m\", \"soon\"]");
+    assert_eq!(error.line, Some(2));
+    assert!(error.message.contains("`soon` is not a length of time"));
 }
 
 /// `{ secret = "<name>" }`.
@@ -343,8 +401,11 @@ fn unknown_keys_are_warned_of_and_do_nothing_else() {
         [listen]
         port = 7333
 
-        [workflows]
+        [future_feature]
         enabled = true
+
+        [workflows]
+        unknown_flag = true
 
         [[projects.roots]]
         path = "/code"
@@ -371,7 +432,8 @@ fn unknown_keys_are_warned_of_and_do_nothing_else() {
         "worktree.branch-prefix",
         "threads.default_model.efort",
         "listen.port",
-        "workflows",
+        "future_feature",
+        "workflows.unknown_flag",
         "projects.roots.0.dept",
         "projects.stead",
         r#"projects."/code/stead".icon"#,
@@ -610,12 +672,12 @@ fn a_mistake_in_a_long_value_is_cut_short() {
 /// Settings of another feature, in a table of their own.
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(default)]
-struct Workflows {
+struct ExtraFeature {
     enabled: bool,
 }
 
-impl Section for Workflows {
-    const TABLE: Option<&'static str> = Some("workflows");
+impl Section for ExtraFeature {
+    const TABLE: Option<&'static str> = Some("extra_feature");
 }
 
 /// Settings of another feature, in a table that [`Web`] is in too.
@@ -635,7 +697,7 @@ fn other_features_add_sections_even_to_a_table_that_is_there() {
     let registry = Registry::builder()
         .section::<Web>()
         .section::<Push>()
-        .section::<Workflows>()
+        .section::<ExtraFeature>()
         .build();
     let text = r#"
         [web]
@@ -643,13 +705,13 @@ fn other_features_add_sections_even_to_a_table_that_is_there() {
         allowed_origins = ["https://stead.example"]
         port = 80
 
-        [workflows]
+        [extra_feature]
         enabled = true
     "#;
     let settings = registry.load(text, &BTreeSet::new()).unwrap();
     assert_eq!(warnings(&settings), ["unknown setting `web.port`"]);
     assert_eq!(settings.get::<Web>().allowed_origins.len(), 1);
-    assert!(settings.get::<Push>().push && settings.get::<Workflows>().enabled);
+    assert!(settings.get::<Push>().push && settings.get::<ExtraFeature>().enabled);
     assert_eq!(settings.get::<Push>().subject, None);
 
     let tables = &registry.schema()["properties"];
@@ -663,7 +725,7 @@ fn other_features_add_sections_even_to_a_table_that_is_there() {
         keys,
         ["allowed_origins", "dir", "enabled", "push", "subject"]
     );
-    let enabled = &tables["workflows"]["properties"]["enabled"];
+    let enabled = &tables["extra_feature"]["properties"]["enabled"];
     assert_eq!(enabled["default"], json!(false));
 }
 
