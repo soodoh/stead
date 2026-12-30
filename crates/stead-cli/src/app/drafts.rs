@@ -89,7 +89,10 @@ impl Saving {
             match asked.state {
                 AskedState::Sent | AskedState::Retrying => break,
                 AskedState::Uncertain => {}
-                AskedState::Answered if asked.text == draft => asked.state = AskedState::Uncertain,
+                AskedState::Answered if asked.text == draft => {
+                    asked.state = AskedState::Uncertain;
+                    self.since_answer = Duration::ZERO;
+                }
                 AskedState::Answered => break,
             }
         }
@@ -185,6 +188,9 @@ impl App {
     /// Lets time pass, after which the records that haven't come of texts that may have been saved
     /// before aren't waited for any more: the ones there are count.
     pub(super) fn tick_drafts(&mut self, passed: Duration) {
+        if self.connection != ConnectionState::Connected {
+            return;
+        }
         let mut late = Vec::new();
         for (id, saving) in &mut self.saving {
             saving.since_answer = saving.since_answer.saturating_add(passed);
@@ -202,10 +208,12 @@ impl App {
     /// Takes note that the connection is lost, after which Steady is asked again for everything it
     /// hasn't answered.
     pub(super) fn drafts_cut_off(&mut self) {
-        let asked = self.saving.values_mut().flat_map(|it| &mut it.asked);
-        for asked in asked {
-            if asked.state == AskedState::Sent {
-                asked.state = AskedState::Retrying;
+        for saving in self.saving.values_mut() {
+            saving.since_answer = Duration::ZERO;
+            for asked in &mut saving.asked {
+                if asked.state == AskedState::Sent {
+                    asked.state = AskedState::Retrying;
+                }
             }
         }
     }
@@ -276,7 +284,15 @@ impl App {
                 .iter()
                 .position(|it| it.is_answered() && it.text == draft)
             {
-                saving.asked.drain(..=own);
+                // Only drain when the head itself matches; behind an uncertain prefix, keep earlier
+                // entries intact so queued records still match in order, and mark an answered match
+                // uncertain so a deduped prefix plus follow-up save still settle together.
+                if own == 0 {
+                    saving.asked.remove(0);
+                } else if saving.asked[own].state == AskedState::Answered {
+                    saving.asked[own].state = AskedState::Uncertain;
+                }
+                saving.since_answer = Duration::ZERO;
                 saving.forget_unchanged(draft);
                 return;
             }

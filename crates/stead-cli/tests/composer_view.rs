@@ -1009,6 +1009,171 @@ fn a_retried_save_waits_for_its_record_before_taking_an_earlier_remote_change() 
 }
 
 #[test]
+fn an_uncertain_save_does_not_expire_while_disconnected_and_resets_its_wait_on_reconnect() {
+    for stale in ["", "remote"] {
+        for change_arrives in [true, false] {
+            let steady = a_steady();
+            accept_all(&steady);
+            let mut driver = open(&steady);
+            type_text(&mut driver, "hello");
+            driver.tick_at(1000);
+            assert_asked(&steady, &[set_draft(THREAD, "hello")]);
+            // First disconnect leaves the save uncertain once its answer arrives.
+            connect_again(&mut driver);
+            driver.wait_for(is_response);
+            if !stale.is_empty() {
+                change_here(&mut driver, stale);
+                assert_eq!(
+                    first_row(&driver),
+                    "hello",
+                    "stale={stale:?} change_arrives={change_arrives}"
+                );
+            }
+            // Almost the whole RECORD_AFTER window passes before the connection drops again.
+            driver.tick_at(1400);
+            assert_eq!(first_row(&driver), "hello");
+            driver.client_event(ClientEvent::Disconnected);
+            // Staying disconnected past RECORD_AFTER must not overwrite the composer with the
+            // stale index record.
+            driver.tick_at(2000);
+            assert_eq!(
+                first_row(&driver),
+                "hello",
+                "stale={stale:?} change_arrives={change_arrives}"
+            );
+            driver.tick_at(2500);
+            assert_eq!(
+                first_row(&driver),
+                "hello",
+                "stale={stale:?} change_arrives={change_arrives}"
+            );
+            let environment_id = ENVIRONMENT_ID.parse().unwrap();
+            driver.client_event(ClientEvent::Connected { environment_id });
+            // Reconnecting gets a full RECORD_AFTER window rather than the 100 ms left from before.
+            driver.tick_at(2900);
+            assert_eq!(
+                first_row(&driver),
+                "hello",
+                "stale={stale:?} change_arrives={change_arrives}"
+            );
+            if change_arrives {
+                change_here(&mut driver, "hello");
+                driver.tick_at(3500);
+                assert_eq!(
+                    first_row(&driver),
+                    "hello",
+                    "stale={stale:?} change_arrives={change_arrives}"
+                );
+            } else {
+                driver.tick_at(3000);
+                assert_eq!(
+                    first_row(&driver),
+                    stale,
+                    "stale={stale:?} change_arrives={change_arrives}"
+                );
+            }
+            change_here(&mut driver, "from the laptop");
+            assert_eq!(
+                first_row(&driver),
+                "from the laptop",
+                "stale={stale:?} change_arrives={change_arrives}"
+            );
+            assert_asked(&steady, &[set_draft(THREAD, "hello")]);
+        }
+    }
+}
+
+#[test]
+fn a_remote_change_behind_an_uncertain_prefix_does_not_drain_it_or_deadlock() {
+    for cleared_before_disconnect in [true, false] {
+        for prefix_applied_fresh in [true, false] {
+            let steady = a_steady();
+            accept_all(&steady);
+            put_thread(&steady, THREAD, Some("old"));
+            let mut driver = open(&steady);
+            type_text(&mut driver, "!");
+            driver.tick_at(1000);
+            if cleared_before_disconnect {
+                driver.key(KeyCode::Esc);
+                type_text(&mut driver, "cc");
+                assert_asked(&steady, &[set_draft(THREAD, "old!"), set_draft(THREAD, "")]);
+                connect_again(&mut driver);
+                driver.wait_for(is_response);
+                driver.wait_for(is_response);
+            } else {
+                assert_asked(&steady, &[set_draft(THREAD, "old!")]);
+                connect_again(&mut driver);
+                driver.wait_for(is_response);
+                driver.key(KeyCode::Esc);
+                type_text(&mut driver, "cc");
+                assert_asked(&steady, &[set_draft(THREAD, "old!"), set_draft(THREAD, "")]);
+                driver.wait_for(is_response);
+            }
+            // Advance past or near RECORD_AFTER before the matching change arrives to verify that
+            // matching behind the uncertain prefix resets the wait timer.
+            let before_remote = if cleared_before_disconnect {
+                1400
+            } else {
+                1600
+            };
+            driver.tick_at(before_remote);
+            assert_eq!(first_row(&driver), "");
+            // Another Device cleared to "" before our queued records arrived (or our "" arrived
+            // after a deduped "old!").
+            change_here(&mut driver, "");
+            assert_eq!(first_row(&driver), "");
+            driver.tick_at(before_remote + 200);
+            assert_eq!(first_row(&driver), "");
+            if prefix_applied_fresh {
+                // Our freshly committed "old!" and "" must still match in order without
+                // resurrecting "old!".
+                change_here(&mut driver, "old!");
+                assert_eq!(
+                    first_row(&driver),
+                    "",
+                    "cleared_before_disconnect={cleared_before_disconnect}"
+                );
+                change_here(&mut driver, "");
+                assert_eq!(
+                    first_row(&driver),
+                    "",
+                    "cleared_before_disconnect={cleared_before_disconnect}"
+                );
+                change_here(&mut driver, "from the laptop");
+                assert_eq!(
+                    first_row(&driver),
+                    "from the laptop",
+                    "cleared_before_disconnect={cleared_before_disconnect}"
+                );
+            } else {
+                // When the uncertain prefix was deduped so no more own changes arrive, the saves
+                // still settle together after RECORD_AFTER and let remote changes through.
+                change_here(&mut driver, "from the laptop");
+                assert_eq!(
+                    first_row(&driver),
+                    "",
+                    "cleared_before_disconnect={cleared_before_disconnect}"
+                );
+                driver.tick_at(before_remote + 499);
+                assert_eq!(
+                    first_row(&driver),
+                    "",
+                    "cleared_before_disconnect={cleared_before_disconnect}"
+                );
+                driver.tick_at(before_remote + 500);
+                assert_eq!(
+                    first_row(&driver),
+                    "from the laptop",
+                    "cleared_before_disconnect={cleared_before_disconnect}"
+                );
+            }
+            driver.tick_at(4000);
+            assert_asked(&steady, &[set_draft(THREAD, "old!"), set_draft(THREAD, "")]);
+        }
+    }
+}
+
+#[test]
 fn a_draft_cleared_elsewhere_is_gone_while_an_empty_message_is_recalled() {
     let steady = a_steady();
     accept_all(&steady);

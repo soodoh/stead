@@ -288,6 +288,13 @@ pub(crate) fn run(
                     }
                 };
                 is_fed = true;
+                // Advance the clock while still disconnected so time spent offline or suspended
+                // isn't charged to post-reconnect timers once Connected arrives.
+                if matches!(event.event, ClientEvent::Connected { .. })
+                    && let Some(exit) = feed(&mut app, tick(), outside)
+                {
+                    return Ok(exit);
+                }
                 if let Some(exit) = feed(&mut app, AppInput::Environment(event), outside) {
                     return Ok(exit);
                 }
