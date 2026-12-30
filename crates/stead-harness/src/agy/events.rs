@@ -1,6 +1,6 @@
 //! Turns a conversation's records into Harness events.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +17,21 @@ use crate::time::Timestamp;
 
 /// Notice text emitted for a `Checkpoint` (conversation compaction) record.
 pub(super) const COMPACTED_NOTICE: &str = "Antigravity compacted the conversation.";
+
+/// Per-read notes returned by [`Mapper::into_adapter_notes`] for [`super::AgyAdapter`].
+#[derive(Default)]
+pub(super) struct AdapterNotes {
+    pub suppressed_idle: BTreeSet<NativeSessionId>,
+    pub handled_prompt_stops: BTreeSet<Anchor>,
+    /// Count of succeeded `send_message` calls per recipient in records at or before `after`.
+    pub prior_sent_messages: BTreeMap<NativeSessionId, usize>,
+    /// Count of incoming conversation `SYSTEM_MESSAGE` records per sender in records at or before
+    /// `after` (for Subagent conversations).
+    pub prior_received_messages: BTreeMap<NativeSessionId, usize>,
+    /// Sender conversation of each new (`is_new`) incoming conversation `SYSTEM_MESSAGE` step
+    /// (for Subagent conversations), keyed by step anchor.
+    pub incoming_message_senders: BTreeMap<Anchor, NativeSessionId>,
+}
 
 /// Maps the records of one conversation, in order.
 ///
@@ -43,12 +58,8 @@ pub(super) struct Mapper<'a> {
     /// is allowed through because another conversation woke or resumed them without an intervening
     /// `send_message` in this transcript.
     allow_idle_for: BTreeSet<SubagentScope>,
-    /// Subagents whose new (`is_new`) `sender=system` idle report was suppressed by
-    /// `completed_by_message` during this read.
-    suppressed_idle: BTreeSet<NativeSessionId>,
-    /// Step anchors of new (`is_new`) stop notices whose preceding `UserInput` already closed the
-    /// interrupted Turn (`stop_handled_by_prompt == true`).
-    handled_prompt_stops: BTreeSet<Anchor>,
+    /// Per-read notes returned by [`Self::into_adapter_notes`].
+    notes: AdapterNotes,
     /// Whether the preceding `UserInput` already ended the previous Turn using trailing stop
     /// notice(s) in the current run of `SystemMessage` records.
     stop_handled_by_prompt: bool,
@@ -86,8 +97,7 @@ impl<'a> Mapper<'a> {
             running: BTreeSet::new(),
             completed_by_message: BTreeSet::new(),
             allow_idle_for: BTreeSet::new(),
-            suppressed_idle: BTreeSet::new(),
-            handled_prompt_stops: BTreeSet::new(),
+            notes: AdapterNotes::default(),
             stop_handled_by_prompt: false,
             usage: Usage::default(),
             anchor: None,
@@ -104,8 +114,8 @@ impl<'a> Mapper<'a> {
         self
     }
 
-    pub fn into_adapter_notes(self) -> (BTreeSet<NativeSessionId>, BTreeSet<Anchor>) {
-        (self.suppressed_idle, self.handled_prompt_stops)
+    pub fn into_adapter_notes(self) -> AdapterNotes {
+        self.notes
     }
 
     /// Returns the events of the next record, which `later` follow. `is_new` is true for records
@@ -127,7 +137,7 @@ impl<'a> Mapper<'a> {
                 self.user_message(user_request(&record.content));
             }
             RecordKind::PlannerResponse => self.planner_response(&record),
-            RecordKind::Generic => self.tool_result(record),
+            RecordKind::Generic => self.tool_result(record, is_new),
             RecordKind::SystemMessage => self.system_message(&record, is_new),
             RecordKind::Checkpoint => {
                 self.add_usage(&record);
@@ -203,7 +213,7 @@ impl<'a> Mapper<'a> {
     }
 
     /// The result of the call whose position fits, because the transcript has no call ids.
-    fn tool_result(&mut self, record: Record) {
+    fn tool_result(&mut self, record: Record, is_new: bool) {
         let Some(OpenCall { call, .. }) = self
             .open_calls
             .pop_front_if(|call| call.step == record.step_index)
@@ -244,7 +254,16 @@ impl<'a> Mapper<'a> {
             match call.name.as_str() {
                 "invoke_subagent" => self.start_subagent(call_id, &call.args, text),
                 "manage_subagents" => self.manage_subagents(&call.args),
-                "send_message" => self.resume_subagent(&call.args),
+                "send_message" => {
+                    if !is_new && let Some(recipient) = call.args["Recipient"].as_str() {
+                        *self
+                            .notes
+                            .prior_sent_messages
+                            .entry(NativeSessionId::new(recipient))
+                            .or_default() += 1;
+                    }
+                    self.resume_subagent(&call.args);
+                }
                 _ => {}
             }
         }
@@ -361,11 +380,26 @@ impl<'a> Mapper<'a> {
             {
                 self.complete_subagent(subagent, response);
             } else if is_new {
-                self.suppressed_idle
+                self.notes
+                    .suppressed_idle
                     .insert(NativeSessionId::new(subagent.as_str()));
             }
         } else if self.scope.is_some() && is_conversation(sender) {
             // The conversation that started this one, giving it its task.
+            let sender_id = NativeSessionId::new(sender);
+            if is_new {
+                if let Some(anchor) = self.anchor.clone() {
+                    self.notes
+                        .incoming_message_senders
+                        .insert(anchor, sender_id);
+                }
+            } else {
+                *self
+                    .notes
+                    .prior_received_messages
+                    .entry(sender_id)
+                    .or_default() += 1;
+            }
             self.user_message(text);
         } else {
             let is_stop = stops_everything(sender, text);
@@ -376,7 +410,7 @@ impl<'a> Mapper<'a> {
             if is_stop {
                 if self.stop_handled_by_prompt {
                     if is_new && let Some(anchor) = self.anchor.clone() {
-                        self.handled_prompt_stops.insert(anchor);
+                        self.notes.handled_prompt_stops.insert(anchor);
                     }
                 } else {
                     self.finish_turn(TurnOutcome::Interrupted);

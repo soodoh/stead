@@ -84,8 +84,7 @@ const RUNNING_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// Result of [`AgyReader::read_for_adapter`].
 struct AdapterRead {
     events: Vec<SessionEvent>,
-    suppressed_idle: BTreeSet<NativeSessionId>,
-    handled_prompt_stops: BTreeSet<Anchor>,
+    notes: events::AdapterNotes,
 }
 
 /// Reads the conversations in one agy data directory.
@@ -242,11 +241,9 @@ impl AgyReader {
                 events.extend(mapped);
             }
         }
-        let (suppressed_idle, handled_prompt_stops) = mapper.into_adapter_notes();
         Ok(AdapterRead {
             events,
-            suppressed_idle,
-            handled_prompt_stops,
+            notes: mapper.into_adapter_notes(),
         })
     }
 }
