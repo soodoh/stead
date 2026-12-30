@@ -28,7 +28,7 @@ description = "Install the bun dependencies from the lockfile"
 run = "bun install --frozen-lockfile"
 
 [tasks.test]
-description = "Run Rust tests, e.g. `mise run test -- -p stead-daemon`"
+description = "Run Rust tests, e.g. `mise run test -- -p stead-daemon` or `mise run test -- -p stead-daemon --test quota`"
 run = "bun scripts/test.ts"
 
 [tasks.ghostty-src]
