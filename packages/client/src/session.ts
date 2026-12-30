@@ -385,6 +385,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "project_resolve":
 		case "view_activity":
 		case "view_close":
+		case "usage_report":
 		case "unsupported":
 			return false;
 		case "thread_create":
@@ -406,6 +407,13 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_resume_now":
 		case "thread_resume_at_reset":
 		case "thread_mark_read":
+		case "thread_pin":
+		case "thread_unpin":
+		case "thread_archive":
+		case "thread_unarchive":
+		case "thread_delete":
+		case "thread_set_draft":
+		case "thread_rename":
 		case "thread_link":
 		case "subagent_stop":
 		case "subagent_background":

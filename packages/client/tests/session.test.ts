@@ -360,6 +360,15 @@ describe("ClientSession (sans-IO core)", () => {
 		expect(
 			isMutatingRequest({ type: "project_resolve", cwd: "/code/stead" }),
 		).toBe(false);
+		expect(
+			isMutatingRequest({
+				type: "usage_report",
+				start: "2026-03-08T05:00:00.000Z",
+				end: "2026-03-09T04:00:00.000Z",
+				bucket: "hour",
+				time_zone: "America/New_York",
+			}),
+		).toBe(false);
 		const project_id = "01KCRT0000PROJECT000000001";
 		for (const body of [
 			{ type: "project_add", path: "/code/stead" },
@@ -438,6 +447,16 @@ describe("ClientSession (sans-IO core)", () => {
 				thread_id,
 				work_id: "bg-1",
 			},
+			{ type: "thread_pin", thread_id },
+			{ type: "thread_unpin", thread_id },
+			{ type: "thread_archive", thread_id },
+			{ type: "thread_unarchive", thread_id },
+			{ type: "thread_delete", thread_id },
+			{ type: "thread_delete", thread_id, remove_worktree: true },
+			{ type: "thread_set_draft", thread_id, text: "draft" },
+			{ type: "thread_set_draft", thread_id },
+			{ type: "thread_rename", thread_id, title: "title" },
+			{ type: "thread_rename", thread_id },
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}

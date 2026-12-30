@@ -41,6 +41,7 @@ use crate::settings::watch::Watcher;
 use crate::settings::{self, status};
 use crate::startup::{self, Recovery};
 use crate::terminals::{self, Terminals, TerminalsRuntime};
+use crate::threads::lifecycle::{self, DeletedThreadSink};
 use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
@@ -110,8 +111,12 @@ pub struct Options {
     pub mcp: Arc<McpServer>,
     /// Receives notification facts emitted by Steady after each commit.
     pub on_notification_fact: NotificationSink,
+    /// Receives deleted Thread metadata emitted after each deletion commit.
+    pub on_thread_deleted: DeletedThreadSink,
     /// How often to run `agy usage` probes while an `agy` profile is enabled.
     pub agy_usage_interval: Duration,
+    /// Maximum wait before re-reading Steady's clock while an auto-archive deadline is armed.
+    pub archive_tick: Duration,
 }
 
 impl Default for Options {
@@ -129,7 +134,9 @@ impl Default for Options {
             github_api: github::API.to_owned(),
             mcp: Arc::new(McpServer::v1()),
             on_notification_fact: notifications::log_sink(),
+            on_thread_deleted: lifecycle::log_deleted_sink(),
             agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
+            archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
         }
     }
 }
@@ -299,6 +306,7 @@ struct Steady {
     // is released.
     forge: Option<forge::monitor::Monitor>,
     quota: Option<quota::Monitor>,
+    archive: Option<lifecycle::Monitor>,
     usage_limits: Option<usage_limits::Monitor>,
     git_status: Option<git_status::Monitor>,
     projects: Option<projects::Monitor>,
@@ -330,6 +338,9 @@ struct Steady {
     usage_limits_notifier: usage_limits::Notifier,
     /// Taken by the usage-limit monitor when it starts.
     usage_limits_notifications: Option<usage_limits::Notifications>,
+    archive_notifier: lifecycle::Notifier,
+    /// Taken by the auto-archive monitor when it starts.
+    archive_notifications: Option<lifecycle::Notifications>,
     quota_notifier: quota::Notifier,
     /// Taken by the quota monitor when it starts.
     quota_notifications: Option<quota::Notifications>,
@@ -356,12 +367,14 @@ impl Steady {
         let (forge_notifier, forge_notifications) = forge::monitor::notifier();
         let (worktrees_notifier, worktrees_notifications) = worktrees::notifier();
         let (usage_limits_notifier, usage_limits_notifications) = usage_limits::notifier();
+        let (archive_notifier, archive_notifications) = lifecycle::notifier();
         let (quota_notifier, quota_notifications) = quota::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
             quota: None,
+            archive: None,
             usage_limits: None,
             git_status: None,
             projects: None,
@@ -387,6 +400,8 @@ impl Steady {
             forge_notifications: Some(forge_notifications),
             usage_limits_notifier,
             usage_limits_notifications: Some(usage_limits_notifications),
+            archive_notifier,
+            archive_notifications: Some(archive_notifications),
             quota_notifier,
             quota_notifications: Some(quota_notifications),
             connections: OpenConnections::default(),
@@ -420,8 +435,10 @@ impl Recovery for Steady {
         let forge_notifier = self.forge_notifier.clone();
         let worktrees_notifier = self.worktrees_notifier.clone();
         let usage_limits_notifier = self.usage_limits_notifier.clone();
+        let archive_notifier = self.archive_notifier.clone();
         let quota_notifier = self.quota_notifier.clone();
         let on_notification_fact = Arc::clone(&self.options.on_notification_fact);
+        let on_thread_deleted = Arc::clone(&self.options.on_thread_deleted);
         let settings_files = Arc::clone(&self.settings_files);
         let withdrawals = Arc::clone(&self.withdrawals);
         let database = Database::open(
@@ -435,6 +452,9 @@ impl Recovery for Steady {
                 }
                 for fact in &changes.notification_facts {
                     on_notification_fact(fact.clone());
+                }
+                for deleted in &changes.deleted_thread_events {
+                    on_thread_deleted(deleted.clone());
                 }
                 connections.logs_changed(&changes.logs);
                 if changes.index {
@@ -461,6 +481,9 @@ impl Recovery for Steady {
                 }
                 if changes.usage_limits_changed {
                     usage_limits_notifier.changed();
+                }
+                if changes.recheck_archive {
+                    archive_notifier.changed();
                 }
                 if changes.quota_changed {
                     quota_notifier.changed();
@@ -622,6 +645,21 @@ impl Recovery for Steady {
             self.profiles(),
             &self.usage_limits_notifier,
             usage_limits_notifications,
+        )?);
+        let archive_notifications = self
+            .archive_notifications
+            .take()
+            .expect("the phase runs once");
+        self.archive = Some(lifecycle::Monitor::start(
+            lifecycle::Context {
+                database: Arc::clone(database),
+                clock: Arc::clone(&self.options.clock),
+                settings: self.profiles().settings,
+                profiles: self.profiles(),
+                tick: self.options.archive_tick,
+            },
+            &self.archive_notifier,
+            archive_notifications,
         )?);
         let quota_notifications = self
             .quota_notifications

@@ -21,6 +21,7 @@
 //! [`forge`] holds the pull requests and issues a Thread is linked to,
 //! [`harness`] holds the Harnesses that Steady knows and their profiles,
 //! [`quota`] holds per-billing-account quota records,
+//! [`usage_report`] holds the Cost & tokens usage report request and response,
 //! [`open_items`] holds a Project's open Threads, open Terminals, and per-Thread layouts,
 //! [`thread`] holds a Thread's metadata, [`terminal`] holds what names and measures a Terminal,
 //! and [`server`] holds the server session, the sans-IO state machine that Steady core runs for
@@ -59,6 +60,7 @@ mod string_id;
 pub mod terminal;
 pub mod thread;
 pub mod thread_log;
+pub mod usage_report;
 mod wire;
 
 pub use control::ControlFrame;

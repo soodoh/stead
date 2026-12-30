@@ -684,6 +684,15 @@ pub const MIGRATIONS: &[&str] = &[
         reflog_count INTEGER NOT NULL DEFAULT 0
     ) STRICT;
 ",
+    "
+    -- Thread lifecycle fields (#199): Pin, synced Draft text, when a Pin or owner message last
+    -- cancelled any pending PR-close auto-archive (closing the race before the forge monitor sees
+    -- the merge), and a durable flag for #84's end-of-step archive hook.
+    ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE threads ADD COLUMN draft TEXT;
+    ALTER TABLE threads ADD COLUMN pr_close_cancelled_at INTEGER;
+    ALTER TABLE threads ADD COLUMN pending_step_archive INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

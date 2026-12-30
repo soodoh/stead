@@ -401,23 +401,24 @@ fn apply_conversation_rewind(
                 profiles,
             )
         };
+        let archived = threads::is_archived(tx, thread_id)?;
         match native {
             Some(NativeRewind::Claude(anchor)) => {
                 // Keep `last_anchor` at the disk tip so external catch-up stays quiet until
                 // another program actually writes past it.
                 harness_sessions::set_pending_rewind(tx, thread_id, Some(&anchor))?;
-                if current_session.process.is_some() {
+                if current_session.process.is_some() && !archived {
                     let command =
                         Command::new(fresh_command_id(now)?, CommandBody::RewindTo { anchor });
                     outbox::push(tx, thread_id, &command)?;
                 }
             }
-            Some(NativeRewind::Command(anchor)) => {
+            Some(NativeRewind::Command(anchor)) if !archived => {
                 let command =
                     Command::new(fresh_command_id(now)?, CommandBody::RewindTo { anchor });
                 outbox::push(tx, thread_id, &command)?;
             }
-            None => {
+            Some(NativeRewind::Command(_)) | None => {
                 harness_sessions::set_pending_rewind(tx, thread_id, None)?;
                 leave_session(
                     tx,
@@ -584,10 +585,12 @@ mod tests {
                 format!(
                     "[profiles.prof_a]\nharness = \"claude\"\nhome = \"{}\"\n\n\
                      [profiles.prof_b]\nharness = \"claude\"\nhome = \"{}\"\n\n\
-                     [profiles.prof_c]\nharness = \"claude\"\nhome = \"{}\"\n",
+                     [profiles.prof_c]\nharness = \"claude\"\nhome = \"{}\"\n\n\
+                     [profiles.pi_prof]\nharness = \"pi\"\nhome = \"{}\"\n",
                     dir.join("home-a").display(),
                     dir.join("home-b").display(),
                     dir.join("home-c").display(),
+                    dir.join("home-pi").display(),
                 ),
             )
             .unwrap();
@@ -1138,6 +1141,347 @@ mod tests {
             Some(SessionStart::Handoff {
                 reason: HandoffReason::ProfileSwitch,
             })
+        );
+    }
+
+    fn create_anchored_entry(
+        now: Timestamp,
+        turn_id: Option<&str>,
+        id: &str,
+        session_index: u32,
+        anchor: &str,
+        kind: ItemKind,
+    ) -> NewEntry {
+        NewEntry {
+            timestamp: now,
+            turn_id: turn_id.map(TurnId::new),
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new(id),
+                    turn_id: None,
+                    scope: None,
+                    session_index,
+                    anchor: Some(stead_protocol::thread_log::HarnessAnchor::new(anchor)),
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn rewind_on_stopping_archived_pi_thread_falls_back_to_handoff_without_outbox_command() {
+        let fixture = Fixture::new();
+        let created = fixture
+            .database
+            .write({
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    requests::create(
+                        tx,
+                        NewThread {
+                            cwd: "/".to_owned(),
+                            options: ThreadOptions {
+                                profile: Some("pi_prof".to_owned()),
+                                ..ThreadOptions::default()
+                            },
+                            ..NewThread::default()
+                        },
+                        None,
+                        &profiles,
+                        at(1_000),
+                    )
+                }
+            })
+            .unwrap();
+        let Outcome::Result(ResponseBody::ThreadCreated { thread }) = created else {
+            panic!("expected ThreadCreated, got {created:?}");
+        };
+        let thread_id = thread.id;
+        let holder_id = HolderId::new("01JFQ0000000000000000000P1").unwrap();
+        let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+
+        fixture
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    let thread = threads::get(tx, &thread_id)?.unwrap();
+                    let profile = profiles.find(&thread.profile).unwrap();
+                    let session_id = NativeSessionId::new("pi-sess-0");
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            pid: None,
+                            protocol_version: None,
+                            state: HolderState::Running,
+                            cursor: 0,
+                        },
+                    )?;
+                    let adapter = HarnessAdapter::Pi(Box::new(stead_harness::PiAdapter::new(
+                        stead_harness::launch::HeadlessSession::Resume {
+                            session_id: session_id.clone(),
+                        },
+                    )));
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state: adapter.save_state().unwrap(),
+                        runs_with: Some(RunsWith::of(&thread, &profile)),
+                        stale: false,
+                    };
+                    let key = profiles.continuation_key(&profile);
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )?;
+                    harness_sessions::set_resumable(tx, &thread_id)?;
+                    for entry in [
+                        create_anchored_entry(
+                            at(1_100),
+                            Some("t1"),
+                            "t1-u",
+                            0,
+                            "e1-u",
+                            ItemKind::UserMessage {
+                                text: "First".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        ),
+                        create_anchored_entry(
+                            at(1_200),
+                            Some("t1"),
+                            "t1-a",
+                            0,
+                            "e1-a",
+                            ItemKind::AssistantMessage {
+                                text: "Reply 1".to_owned(),
+                            },
+                        ),
+                        create_anchored_entry(
+                            at(1_300),
+                            Some("t2"),
+                            "t2-u",
+                            0,
+                            "e2-u",
+                            ItemKind::UserMessage {
+                                text: "Second".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        ),
+                        create_anchored_entry(
+                            at(1_400),
+                            Some("t2"),
+                            "t2-a",
+                            0,
+                            "e2-a",
+                            ItemKind::AssistantMessage {
+                                text: "Reply 2".to_owned(),
+                            },
+                        ),
+                    ] {
+                        thread_log::append(tx, &thread_id, entry)?;
+                    }
+                    // Archive while the live Pi process is still stopping (`process.is_some()`).
+                    let archived =
+                        super::super::lifecycle::archive(tx, &thread_id, &profiles, at(2_000))?;
+                    assert_eq!(archived, Outcome::Result(ResponseBody::ThreadArchived));
+                    assert!(threads::is_archived(tx, &thread_id)?);
+                    assert!(harness_sessions::mapping(tx, &thread_id)?.is_stopping());
+                    assert!(harness_sessions::current(tx, &thread_id)?.process.is_some());
+
+                    // Rewinding during the teardown window must fall back to a Rewind Handoff
+                    // and never push `RewindTo` to the outbox.
+                    let outcome = rewind(
+                        tx,
+                        &thread_id,
+                        &ItemId::new("t1-a"),
+                        RewindMode::ConversationOnly,
+                        &profiles,
+                        at(2_100),
+                    )?;
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Result(ResponseBody::ThreadRewound { .. })
+                    ));
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        assert!(
+            fixture
+                .database
+                .read(|c| outbox::unsent(c, &thread_id))
+                .unwrap()
+                .is_empty(),
+            "archived stopping Pi Thread must not queue RewindTo in outbox"
+        );
+        assert!(
+            !fixture
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap()
+        );
+        assert_eq!(
+            fixture
+                .database
+                .read(|c| threads::next_session(c, &thread_id))
+                .unwrap(),
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+
+        // Once the stopping holder exits, Session 1 begins as a Rewind Handoff with no process or
+        // queued commands.
+        fixture
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                move |tx| {
+                    harness_sessions::end_process(tx, &thread_id)?;
+                    handoff::start_next_session(tx, &thread_id, at(2_500))
+                }
+            })
+            .unwrap();
+        let session = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &thread_id))
+            .unwrap();
+        assert_eq!(session.index, 1);
+        assert_eq!(
+            session.start,
+            Some(SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            })
+        );
+        assert!(session.process.is_none());
+        assert!(
+            fixture
+                .database
+                .read(|c| outbox::unsent(c, &thread_id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !fixture
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn rewind_on_stopping_archived_claude_thread_sets_pending_rewind_without_outbox_command() {
+        let fixture = Fixture::new();
+        fixture.seed_turn_one_with_process();
+        let thread_id = fixture.thread_id.clone();
+
+        fixture
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = fixture.profiles.current();
+                move |tx| {
+                    for entry in [
+                        create_anchored_entry(
+                            at(1_500),
+                            Some("t2"),
+                            "t2-u",
+                            0,
+                            "claude-u2",
+                            ItemKind::UserMessage {
+                                text: "Second".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        ),
+                        create_anchored_entry(
+                            at(1_600),
+                            Some("t2"),
+                            "t2-a",
+                            0,
+                            "claude-a2",
+                            ItemKind::AssistantMessage {
+                                text: "Reply 2".to_owned(),
+                            },
+                        ),
+                        create_anchored_entry(
+                            at(1_700),
+                            Some("t3"),
+                            "t3-u",
+                            0,
+                            "claude-u3",
+                            ItemKind::UserMessage {
+                                text: "Third".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        ),
+                    ] {
+                        thread_log::append(tx, &thread_id, entry)?;
+                    }
+                    let archived =
+                        super::super::lifecycle::archive(tx, &thread_id, &profiles, at(2_000))?;
+                    assert_eq!(archived, Outcome::Result(ResponseBody::ThreadArchived));
+                    assert!(threads::is_archived(tx, &thread_id)?);
+                    assert!(harness_sessions::mapping(tx, &thread_id)?.is_stopping());
+                    assert!(harness_sessions::current(tx, &thread_id)?.process.is_some());
+
+                    let outcome = rewind(
+                        tx,
+                        &thread_id,
+                        &ItemId::new("t2-a"),
+                        RewindMode::ConversationOnly,
+                        &profiles,
+                        at(2_100),
+                    )?;
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Result(ResponseBody::ThreadRewound { .. })
+                    ));
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let session = fixture
+            .database
+            .read(|c| harness_sessions::current(c, &thread_id))
+            .unwrap();
+        assert_eq!(
+            session.pending_rewind,
+            Some(Anchor::claude_uuid("claude-a2"))
+        );
+        assert!(
+            fixture
+                .database
+                .read(|c| outbox::unsent(c, &thread_id))
+                .unwrap()
+                .is_empty(),
+            "archived stopping Claude Thread must not queue RewindTo in outbox"
+        );
+        assert!(
+            !fixture
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap()
         );
     }
 }

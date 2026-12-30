@@ -55,6 +55,7 @@ pub mod usage_limit_resumes;
 pub mod worktrees;
 
 use crate::notifications::NotificationFact;
+use crate::threads::lifecycle::DeletedThread;
 
 use identity::{Identity, Progress};
 pub use migrations::MIGRATIONS;
@@ -145,6 +146,10 @@ pub struct Changes {
     pub usage_limits_changed: bool,
     /// Whether stored quota readings changed.
     pub quota_changed: bool,
+    /// Whether the auto-archive monitor should re-check pending or due archives.
+    pub recheck_archive: bool,
+    /// Deleted Thread metadata emitted for cleanup hooks (search rows, optional Worktree removal).
+    pub deleted_thread_events: Vec<DeletedThread>,
     /// Notification facts produced by this transaction, dispatched after commit.
     pub notification_facts: Vec<NotificationFact>,
 }
@@ -219,6 +224,16 @@ impl WriteTx<'_> {
     /// Wakes the quota monitor (for staleness tracking) once this transaction commits.
     pub fn quota_changed(&mut self) {
         self.changes.quota_changed = true;
+    }
+
+    /// Wakes the auto-archive monitor once this transaction commits.
+    pub fn recheck_archive(&mut self) {
+        self.changes.recheck_archive = true;
+    }
+
+    /// Records a [`DeletedThread`] event for post-commit cleanup hooks.
+    pub fn thread_deleted_event(&mut self, deleted: DeletedThread) {
+        self.changes.deleted_thread_events.push(deleted);
     }
 
     /// Enqueues a [`NotificationFact`] to dispatch once this transaction commits.

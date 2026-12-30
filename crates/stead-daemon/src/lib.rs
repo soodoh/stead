@@ -31,6 +31,7 @@
 //! - [`startup`]: the ordered recovery start;
 //! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`usage_limits`]: usage-limit resume requests, durable reset timers and retries;
+//! - [`usage_report`]: Cost & tokens aggregation over per-Turn usage records;
 //! - [`model_options`]: which model options a Harness has, and what they can be set to;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
 //! - [`mcp`]: Steady's caller-bound MCP server, tool registry, call policy and link frames;
@@ -74,6 +75,7 @@ pub mod terminals;
 pub mod threads;
 pub mod upgrade;
 pub mod usage_limits;
+pub mod usage_report;
 pub mod view_activity;
 pub mod web;
 pub mod worktrees;

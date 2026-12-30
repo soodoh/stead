@@ -1026,3 +1026,90 @@ fn thread_diff_requests_responses_and_errors_match_the_wire() {
         assert_golden(code, json!(name));
     }
 }
+
+#[test]
+fn thread_lifecycle_requests_and_responses_match_the_wire() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    for (request, golden) in [
+        (
+            RequestBody::ThreadPin {
+                thread_id: thread_id.clone(),
+            },
+            json!({ "type": "thread_pin", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadUnpin {
+                thread_id: thread_id.clone(),
+            },
+            json!({ "type": "thread_unpin", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadArchive {
+                thread_id: thread_id.clone(),
+            },
+            json!({ "type": "thread_archive", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadUnarchive {
+                thread_id: thread_id.clone(),
+            },
+            json!({ "type": "thread_unarchive", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadDelete {
+                thread_id: thread_id.clone(),
+                remove_worktree: false,
+            },
+            json!({ "type": "thread_delete", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadDelete {
+                thread_id: thread_id.clone(),
+                remove_worktree: true,
+            },
+            json!({ "type": "thread_delete", "thread_id": THREAD_ID, "remove_worktree": true }),
+        ),
+        (
+            RequestBody::ThreadSetDraft {
+                thread_id: thread_id.clone(),
+                text: Some("Next thought".to_owned()),
+            },
+            json!({ "type": "thread_set_draft", "thread_id": THREAD_ID, "text": "Next thought" }),
+        ),
+        (
+            RequestBody::ThreadSetDraft {
+                thread_id: thread_id.clone(),
+                text: None,
+            },
+            json!({ "type": "thread_set_draft", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadRename {
+                thread_id: thread_id.clone(),
+                title: Some("Fix lifecycle".to_owned()),
+            },
+            json!({ "type": "thread_rename", "thread_id": THREAD_ID, "title": "Fix lifecycle" }),
+        ),
+        (
+            RequestBody::ThreadRename {
+                thread_id,
+                title: None,
+            },
+            json!({ "type": "thread_rename", "thread_id": THREAD_ID }),
+        ),
+    ] {
+        assert!(request.mutates(), "{request:?}");
+        assert_golden(request, golden);
+    }
+    for (response, name) in [
+        (ResponseBody::ThreadPinned, "thread_pinned"),
+        (ResponseBody::ThreadUnpinned, "thread_unpinned"),
+        (ResponseBody::ThreadArchived, "thread_archived"),
+        (ResponseBody::ThreadUnarchived, "thread_unarchived"),
+        (ResponseBody::ThreadDeleted, "thread_deleted"),
+        (ResponseBody::ThreadDraftSet, "thread_draft_set"),
+        (ResponseBody::ThreadRenamed, "thread_renamed"),
+    ] {
+        assert_golden(response, json!({ "type": name }));
+    }
+}

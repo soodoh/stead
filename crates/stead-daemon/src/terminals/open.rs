@@ -149,15 +149,16 @@ fn resolve_open_owner_and_cwd(
 
     let thread = match &wire.thread_id {
         Some(thread_id) => {
-            let Some(thread) = context
+            let Some(meta) = context
                 .database
-                .read(|conn| db_threads::get(conn, thread_id))?
+                .read(|conn| db_threads::metadata(conn, thread_id))?
             else {
                 return Ok(Err(RequestError {
                     code: ErrorCode::UnknownThread,
                     message: "there is no such Thread".to_owned(),
                 }));
             };
+            let thread = meta.thread;
             if let Some(project) = &explicit_project
                 && thread.project_id.as_ref() != Some(&project.id)
             {
@@ -165,6 +166,11 @@ fn resolve_open_owner_and_cwd(
                     code: ErrorCode::UnknownThread,
                     message: "the Thread does not belong to this Project".to_owned(),
                 }));
+            }
+            if meta.archived_at.is_some() {
+                return Ok(Err(super::spawn_failed(
+                    super::ARCHIVED_THREAD_REFUSAL.to_owned(),
+                )));
             }
             Some(thread)
         }

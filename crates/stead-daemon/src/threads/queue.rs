@@ -13,7 +13,7 @@ use stead_protocol::thread::{QueuedMessage, ThreadQueue};
 use stead_protocol::thread_log::{ItemId, ItemKind, MessageSender, ThreadId};
 
 use super::messages::{self, Delivery, Message, Path};
-use super::{fresh_id, index, refuse, stead_messages, unknown_thread};
+use super::{fresh_id, index, lifecycle, refuse, stead_messages, unknown_thread};
 use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, thread_log, thread_queue, threads};
 use crate::mapper::MappingState;
@@ -84,7 +84,7 @@ fn insert_queued(
         return Ok(queue_full());
     }
     save(tx, thread_id, &queue, now)?;
-    threads::touch_activity(tx, thread_id, now)?;
+    lifecycle::on_owner_message(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadSent {
         item_id,
@@ -188,7 +188,7 @@ pub fn send_now(
         queue.messages.insert(0, chosen);
         queue.held = false;
         save(tx, thread_id, &queue, now)?;
-        threads::touch_activity(tx, thread_id, now)?;
+        lifecycle::on_owner_message(tx, thread_id, now)?;
         index::publish(tx, thread_id, profiles, now)?;
         return Ok(Outcome::Result(ResponseBody::ThreadSent {
             item_id: id,
@@ -222,6 +222,9 @@ pub fn advance(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     if mapping.is_working() || mapping.has_scheduled_resume() || mapping.has_blocking_request() {
+        return Ok(());
+    }
+    if threads::is_archived(tx, thread_id)? {
         return Ok(());
     }
     let is_from_user = thread_queue::has_messages(tx, thread_id)?;
@@ -274,10 +277,15 @@ pub fn put_back(
     if items.is_empty() {
         return Ok(());
     }
+    let archived = threads::is_archived(tx, thread_id)?;
     let mut queue = thread_queue::get(tx, thread_id)?;
     for item_id in last_sent_first(tx, thread_id, items)? {
         let item = thread_log::item(tx, thread_id, &item_id)?;
         match item.map(|item| item.kind) {
+            Some(ItemKind::UserMessage {
+                sender: Some(MessageSender::Stead { .. }),
+                ..
+            }) if archived => db_stead_messages::drop_item(tx, thread_id, &item_id)?,
             Some(ItemKind::UserMessage {
                 sender: Some(MessageSender::Stead { .. }),
                 ..

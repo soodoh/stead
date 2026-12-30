@@ -39,7 +39,7 @@ use crate::notifications::NotificationFact;
 use crate::profile::{ProfileSource, Profiles};
 use crate::threads::messages::{self, Delivery, Message};
 use crate::threads::stead_messages::{self, OPENING, SteadMessage};
-use crate::threads::{self as thread_requests, index, queue};
+use crate::threads::{self as thread_requests, index, lifecycle, queue};
 
 /// Fixed retry delays (2, 5, then 15 minutes) when a scheduled resume hits the usage limit again
 /// without a future reset time.
@@ -189,6 +189,7 @@ pub fn resume_now(
         ));
     }
 
+    lifecycle::on_owner_message(tx, thread_id, now)?;
     usage_limit_resumes::clear(tx, thread_id)?;
     let mut promoted = false;
     if let Some(cmd_id) = mapping.scheduled_resume_command().cloned() {
@@ -267,7 +268,6 @@ pub fn resume_now(
         queue::release(tx, thread_id, now)?;
     }
 
-    threads::touch_activity(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadResumed))
 }
@@ -306,12 +306,17 @@ pub fn resume_at_reset(
         ));
     };
     if let Some(UsageLimitResume::Scheduled { resume_at, .. }) = meta.usage_limit_resume {
+        if lifecycle::reactivate_if_archived(tx, thread_id, now)? {
+            index::publish(tx, thread_id, profiles, now)?;
+        }
         return Ok(Outcome::Result(ResponseBody::ThreadResumeScheduled {
             resume_at,
         }));
     }
+    if !lifecycle::reactivate_if_archived(tx, thread_id, now)? {
+        lifecycle::on_owner_message(tx, thread_id, now)?;
+    }
     usage_limit_resumes::set_scheduled(tx, thread_id, resets_at, 0)?;
-    threads::touch_activity(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadResumeScheduled {
         resume_at: resets_at,
@@ -385,6 +390,9 @@ pub fn cancel(
     if had_uncancelled_probe || clear_waiting_for_reset {
         harness_sessions::set_mapping(tx, thread_id, &mapping)?;
         threads::set_state(tx, thread_id, mapping.thread_state())?;
+    }
+    if had_scheduled || had_uncancelled_probe || clear_waiting_for_reset {
+        tx.recheck_archive();
     }
 
     Ok(had_scheduled || had_uncancelled_probe)
@@ -481,6 +489,11 @@ fn fire_one(
     }
     if threads::state(tx, thread_id)?.is_none() {
         usage_limit_resumes::clear(tx, thread_id)?;
+        return Ok(());
+    }
+    if threads::is_archived(tx, thread_id)? {
+        usage_limit_resumes::clear(tx, thread_id)?;
+        index::publish(tx, thread_id, profiles, now)?;
         return Ok(());
     }
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;

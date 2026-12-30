@@ -144,10 +144,14 @@ pub fn record(
     if !had_links && links.is_empty() {
         return Ok(());
     }
+    let closed_before = pull_requests_closed_at(tx, thread_id)?;
     for (reference, item) in news.items {
         if let Some(link) = links.iter().find(|link| link.reference == reference) {
             set_item(tx, thread_id, link, item, archives_on_close)?;
         }
+    }
+    if closed_before.is_none() && pull_requests_closed_at(tx, thread_id)?.is_some() {
+        tx.recheck_archive();
     }
     publish(tx, thread_id, now)
 }

@@ -104,6 +104,25 @@ pub fn by_thread(
         .collect()
 }
 
+/// Every `turn_usage` row whose `ended_at` falls in `[start, end)`, oldest first.
+pub fn in_range(
+    connection: &Connection,
+    start: Timestamp,
+    end: Timestamp,
+) -> rusqlite::Result<Vec<TurnUsageRow>> {
+    connection
+        .prepare_cached(
+            "SELECT thread_id, turn_id, ended_at, harness, profile, billing_account, model, speed,
+                    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+                    cost_nanos, cost_currency
+             FROM turn_usage
+             WHERE ended_at >= ?1 AND ended_at < ?2
+             ORDER BY ended_at, id",
+        )?
+        .query_map(params![start.unix_millis(), end.unix_millis()], decode)?
+        .collect()
+}
+
 /// Every `turn_usage` row in the database, oldest first.
 pub fn all(connection: &Connection) -> rusqlite::Result<Vec<TurnUsageRow>> {
     connection
