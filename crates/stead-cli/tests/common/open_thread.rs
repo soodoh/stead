@@ -38,6 +38,7 @@ pub fn answer(steady: &FakeSteady, threads: Vec<Thread>) {
                 queued: false,
             },
             RequestBody::ThreadInterrupt { .. } => ResponseBody::ThreadInterruptRequested,
+            RequestBody::ThreadSetDraft { .. } => ResponseBody::ThreadDraftSet,
             _ => return None,
         };
         Some(Outcome::Result(result))

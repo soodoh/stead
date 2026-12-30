@@ -442,6 +442,7 @@ fn nothing_folds_while_the_user_reads_back() {
     assert_shows(&driver, "test case_8 ... ok");
 
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     press(&mut driver, "G");
     assert_hides(&driver, "more below");
     assert_shows(&driver, "Worked for 15s · 1 Subagent · 53s in all ›");
@@ -474,6 +475,7 @@ fn what_opens_while_the_user_reads_back_does_not_fold_either() {
     driver.resize(SIZES[2]);
     driver.key(KeyCode::PageUp);
     // Find opens the Subagent in place.
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     press(&mut driver, "/ls");
     driver.key(KeyCode::Enter);
@@ -627,6 +629,7 @@ fn the_cursor_moves_between_blocks_and_scrolls_long_ones_first() {
     ]);
     let mut driver = open(&steady);
     driver.resize(SIZES[2]);
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     assert_eq!(cursor(&driver), "i The last");
     press(&mut driver, "k");

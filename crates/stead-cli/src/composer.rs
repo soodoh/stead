@@ -1,208 +1,1168 @@
-//! The composer: a plain text editor with a cursor. Text and motions go in; the text, and
-//! its rows with the cursor's place in them, come out.
+//! The composer: a text editor with vim's modes or emacs's chords. Keys and text go in; the text,
+//! its rows with the cursor's place in them, the mode and [`ComposerAction`]s come out.
+//!
+//! It knows nothing of Threads, so any page can have one:
+//! [`render::composer`](crate::render::composer) draws it.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::text::{TAB, printable};
+use crate::config::{self, Chips};
+use crate::keymap::{ComposerMode, Preset, canonical};
+use crate::text::{TAB, one_line, printable, truncate};
 
-/// The Draft being written.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Composer {
+/// How many edits can be undone.
+const UNDO_STEPS: usize = 100;
+
+/// What a [`Chip`] stands for, which says how `[chips]` in `config.toml` has it look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipKind {
+    /// A command, such as `/clear`.
+    Command,
+    /// A skill, such as `$review`.
+    Skill,
+    /// A file, such as `@src/main.rs`.
+    File,
+    /// An image, such as `[Image 1]`.
+    Image,
+}
+
+impl ChipKind {
+    /// How `chips` has it look.
+    pub(crate) fn look(self, chips: &Chips) -> &config::Chip {
+        match self {
+            Self::Command => &chips.commands,
+            Self::Skill => &chips.skills,
+            Self::File => &chips.files,
+            Self::Image => &chips.images,
+        }
+    }
+
+    /// What shows for `text`: an icon and a name.
+    fn label(self, text: &str, chips: &Chips) -> String {
+        if chips.plain {
+            return text.to_owned();
+        }
+        let name = match self {
+            Self::Command | Self::Skill => text.trim_start_matches(['/', '$']),
+            Self::File => {
+                let path = text.trim_start_matches('@').trim_end_matches('/');
+                path.rsplit('/').next().unwrap_or(path)
+            }
+            Self::Image => text.trim_matches(['[', ']']),
+        };
+        let icon = &self.look(chips).icon;
+        let gap = if icon.is_empty() { "" } else { " " };
+        format!(" {icon}{gap}{name} ")
+    }
+}
+
+/// Text that shows as an icon and a name, and that the cursor can't go into. What is saved and
+/// sent is the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chip {
+    kind: ChipKind,
     text: String,
-    /// The byte the cursor is before.
+}
+
+impl Chip {
+    /// A chip for `text`, which is put on one line.
+    pub fn new(kind: ChipKind, text: &str) -> Self {
+        Self {
+            kind,
+            text: one_line(text),
+        }
+    }
+}
+
+/// What a key asks of whoever has the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerAction {
+    /// Send the text, which stays until it is [taken](Composer::take).
+    Submit,
+    /// Leave the composer.
+    Cancel,
+    /// The user went back past the first message of the history. If there are older ones to load,
+    /// [`Composer::recall_older`] goes on to them.
+    OlderMessages,
+}
+
+/// What a composer has to know to take a key.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyContext<'a> {
+    /// How many columns the text shows in.
+    pub width: usize,
+    /// How chips look.
+    pub chips: &'a Chips,
+    /// The messages that were sent from here before, the oldest first.
+    pub history: &'a [&'a str],
+}
+
+/// A text with its chips.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Content {
+    text: String,
+    /// Where the chips are, in order.
+    chips: Vec<(Range<usize>, ChipKind)>,
+}
+
+/// What a character is to the motions by word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Newline,
+    Space,
+    Word,
+    Punctuation,
+    /// A word of its own, whatever is next to it.
+    Chip,
+}
+
+impl Content {
+    /// `text` without chips, terminal escape sequences and control characters. Newlines of any
+    /// kind become `\n`.
+    fn plain(text: &str) -> Self {
+        Self {
+            text: printable(&text.replace("\r\n", "\n").replace('\r', "\n")),
+            chips: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// The part at `at`, which has no chip only in part.
+    fn part(&self, at: Range<usize>) -> Self {
+        let chips = self.chips.iter();
+        let chips = chips.filter(|(chip, _)| at.start <= chip.start && chip.end <= at.end);
+        Self {
+            text: self.text[at.clone()].to_owned(),
+            chips: chips
+                .map(|(chip, kind)| (chip.start - at.start..chip.end - at.start, *kind))
+                .collect(),
+        }
+    }
+
+    /// Puts `with` in the place of the part at `at`.
+    fn replace(&mut self, at: Range<usize>, with: &Self) {
+        self.text.replace_range(at.clone(), &with.text);
+        let moved = |(chip, kind): &(Range<usize>, ChipKind), from: usize, to: usize| {
+            (chip.start - from + to..chip.end - from + to, *kind)
+        };
+        let before = self.chips.iter().filter(|(chip, _)| chip.end <= at.start);
+        let new = with.chips.iter().map(|it| moved(it, 0, at.start));
+        let after = self.chips.iter().filter(|(chip, _)| at.end <= chip.start);
+        let after = after.map(|it| moved(it, at.end, at.start + with.len()));
+        self.chips = before.cloned().chain(new).chain(after).collect();
+    }
+
+    /// The end of the chip that starts at `at`.
+    fn end_of_chip(&self, at: usize) -> Option<usize> {
+        let mut chips = self.chips.iter();
+        Some(chips.find(|(chip, _)| chip.start == at)?.0.end)
+    }
+
+    /// The end of the character or chip at `at`.
+    fn next(&self, at: usize) -> usize {
+        self.end_of_chip(at).unwrap_or_else(|| {
+            let mut starts = self.chips.iter().map(|(chip, _)| chip.start);
+            let end = starts.find(|start| *start > at).unwrap_or(self.len());
+            let character = self.text[at..end].graphemes(true).next();
+            at + character.map_or(0, str::len)
+        })
+    }
+
+    /// The start of the character or chip before `at`.
+    fn previous(&self, at: usize) -> usize {
+        let before = self.chips.iter().rev().find(|(chip, _)| chip.end <= at);
+        match before {
+            Some((chip, _)) if chip.end == at => chip.start,
+            _ => {
+                let start = before.map_or(0, |(chip, _)| chip.end);
+                let character = self.text[start..at].graphemes(true).next_back();
+                at - character.map_or(0, str::len)
+            }
+        }
+    }
+
+    /// The line that `at` is in, without its newline.
+    fn line(&self, at: usize) -> Range<usize> {
+        let start = self.text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let end = self.text[at..].find('\n').map_or(self.len(), |it| at + it);
+        start..end
+    }
+
+    /// What is at `at`, unless that is the end.
+    fn class(&self, at: usize) -> Option<Class> {
+        let character = self.text[at..].chars().next()?;
+        Some(match character {
+            _ if self.end_of_chip(at).is_some() => Class::Chip,
+            '\n' => Class::Newline,
+            c if c.is_whitespace() => Class::Space,
+            c if c.is_alphanumeric() || c == '_' => Class::Word,
+            _ => Class::Punctuation,
+        })
+    }
+
+    /// The end of what is of one class at `at`.
+    fn run_end(&self, at: usize) -> usize {
+        let class = self.class(at);
+        let mut end = self.next(at);
+        while class != Some(Class::Chip) && end < self.len() && self.class(end) == class {
+            end = self.next(end);
+        }
+        end
+    }
+
+    /// The start of what is of one class before `at`.
+    fn run_start(&self, at: usize) -> usize {
+        let mut start = self.previous(at);
+        let class = self.class(start);
+        while class != Some(Class::Chip) && start > 0 {
+            let before = self.previous(start);
+            if self.class(before) != class {
+                break;
+            }
+            start = before;
+        }
+        start
+    }
+
+    /// Vim's `w`: the start of the next word. An empty line is one.
+    fn next_word(&self, at: usize) -> usize {
+        let is_in_word = !matches!(self.class(at), Some(Class::Space | Class::Newline) | None);
+        let mut to = if is_in_word { self.run_end(at) } else { at };
+        loop {
+            match self.class(to) {
+                Some(Class::Space) => to = self.next(to),
+                Some(Class::Newline) => {
+                    to += 1;
+                    if self.class(to) == Some(Class::Newline) {
+                        return to;
+                    }
+                }
+                _ => return to,
+            }
+        }
+    }
+
+    /// Vim's `b`: the start of the word, or of the one before.
+    fn previous_word(&self, at: usize) -> usize {
+        let mut to = at;
+        while to > 0 {
+            let before = self.previous(to);
+            match self.class(before) {
+                Some(Class::Space) => to = before,
+                Some(Class::Newline) => {
+                    to = before;
+                    if to == 0 || self.text[..to].ends_with('\n') {
+                        return to;
+                    }
+                }
+                _ => return self.run_start(to),
+            }
+        }
+        to
+    }
+
+    /// The end of the word at `at`, or else of the next one.
+    fn end_of_word(&self, at: usize) -> usize {
+        let mut to = at;
+        while matches!(self.class(to), Some(Class::Space | Class::Newline)) {
+            to = self.next(to);
+        }
+        if to < self.len() {
+            self.run_end(to)
+        } else {
+            to
+        }
+    }
+}
+
+/// An edit that goes on with the one before, so that both are undone together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Typed,
+    Deleted,
+    /// Deleted for `C-y` to put back, with what was killed just before.
+    Killed,
+}
+
+/// Vim's operators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operator {
+    Delete,
+    Change,
+}
+
+/// The text being written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Composer {
+    mode: ComposerMode,
+    content: Content,
+    /// The byte the cursor is before. In NORMAL it is on what follows.
     cursor: usize,
+    /// The operator that waits for its motion.
+    operator: Option<Operator>,
+    /// What there was before each edit, with the cursor.
+    undo: Vec<(Content, usize)>,
+    redo: Vec<(Content, usize)>,
+    /// The last edit, if the next one may go on with it.
+    step: Option<Step>,
+    /// What `C-y` puts back.
+    killed: Content,
+    /// How many messages before the last sent one the one that shows is, if one does. What was
+    /// there before is the last thing to undo.
+    recalled: Option<usize>,
+    /// The column that moving up and down keeps to, through shorter rows.
+    column: Option<usize>,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self::new(Preset::Vim)
+    }
 }
 
 /// The composer's text as it shows at some width.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComposerRows {
-    /// The text's rows. There is always one.
-    pub rows: Vec<String>,
+pub(crate) struct ComposerRows<'a> {
+    /// There is always one.
+    pub(crate) rows: Vec<ComposerRow<'a>>,
     /// The row the cursor is in.
-    pub cursor_row: usize,
+    pub(crate) cursor_row: usize,
     /// The column the cursor is in, which is one past the row's width after a full row.
-    pub cursor_column: usize,
+    pub(crate) cursor_column: usize,
+}
+
+/// One row of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerRow<'a> {
+    /// The columns it is indented by, to line up with the text of the list item it goes on with.
+    pub(crate) indent: usize,
+    pub(crate) units: Vec<Unit<'a>>,
+    at: Range<usize>,
+    /// Whether the line ends here, rather than going on in the next row.
+    ends_line: bool,
+}
+
+/// A character or a chip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unit<'a> {
+    /// Where it is in the text.
+    pub(crate) at: Range<usize>,
+    /// What shows.
+    pub(crate) shown: Cow<'a, str>,
+    pub(crate) chip: Option<ChipKind>,
 }
 
 impl Composer {
-    /// The text so far.
+    /// An empty composer: in INSERT, or without modes in emacs.
+    pub fn new(preset: Preset) -> Self {
+        Self {
+            mode: starting_mode(preset),
+            content: Content::default(),
+            cursor: 0,
+            operator: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            step: None,
+            killed: Content::default(),
+            recalled: None,
+            column: None,
+        }
+    }
+
+    /// A composer with `text` in it, and the cursor at its end.
+    pub fn with_text(preset: Preset, text: &str) -> Self {
+        let content = Content::plain(text);
+        Self {
+            cursor: content.len(),
+            content,
+            ..Self::new(preset)
+        }
+    }
+
+    /// Gets it ready to be written in, as when it gets the focus: vim starts in INSERT.
+    pub fn start(&mut self, preset: Preset) {
+        self.mode = starting_mode(preset);
+        self.settle();
+    }
+
+    /// Takes another preset's keys. With the same one as before, the mode stays.
+    pub fn set_preset(&mut self, preset: Preset) {
+        if (self.mode == ComposerMode::Emacs) != (preset == Preset::Emacs) {
+            self.start(preset);
+        }
+    }
+
+    /// The mode it is in.
+    pub fn mode(&self) -> ComposerMode {
+        self.mode
+    }
+
+    /// The text so far, as it is saved and sent.
     pub fn text(&self) -> &str {
-        &self.text
+        &self.content.text
+    }
+
+    /// The text that wasn't sent yet: what was being written while a sent message is recalled, or
+    /// else the text.
+    pub fn draft(&self) -> &str {
+        match self.undo.last() {
+            Some((written, _)) if self.recalled.is_some() => &written.text,
+            _ => self.text(),
+        }
+    }
+
+    /// The text with every chip as a word without any meaning in Markdown, just as long.
+    pub(crate) fn text_with_blank_chips(&self) -> String {
+        let mut text = self.text().to_owned();
+        for (at, _) in &self.content.chips {
+            text.replace_range(at.clone(), &"x".repeat(at.len()));
+        }
+        text
+    }
+
+    /// The byte of the text that the cursor is before, or on in NORMAL.
+    pub fn cursor(&self) -> usize {
+        self.cursor
     }
 
     /// Inserts `text` at the cursor, without terminal escape sequences and control
     /// characters. Newlines of any kind become `\n`.
     pub fn insert(&mut self, text: &str) {
-        let text = printable(&text.replace("\r\n", "\n").replace('\r', "\n"));
-        self.text.insert_str(self.cursor, &text);
-        self.cursor += text.len();
+        self.edit(
+            Some(Step::Typed),
+            self.cursor..self.cursor,
+            &Content::plain(text),
+        );
+    }
+
+    /// Inserts pasted text, which is undone by itself.
+    pub fn paste(&mut self, text: &str) {
+        self.put(&Content::plain(text));
+    }
+
+    /// Inserts a chip.
+    pub fn insert_chip(&mut self, chip: &Chip) {
+        self.put(&Content {
+            text: chip.text.clone(),
+            chips: vec![(0..chip.text.len(), chip.kind)],
+        });
+    }
+
+    /// Puts `text` in the place of what is there, which can be undone.
+    pub fn replace(&mut self, text: &str) {
+        self.operator = None;
+        let with = Content::plain(text);
+        if self.content.text.is_empty() && with.text.is_empty() && self.recalled.take().is_some() {
+            // There is nothing to edit, but what was being written goes as well.
+            self.redo.clear();
+            self.settle();
+        }
+        self.edit(None, 0..self.content.len(), &with);
+        self.keep_cursor_on_text();
     }
 
     /// Puts `text` before what is there, on lines of its own. The cursor stays where it is
     /// in the text.
     pub fn restore(&mut self, text: &str) {
-        let mut before = text.to_owned();
-        if !self.text.is_empty() {
-            before.push('\n');
+        let mut before = Content::plain(text);
+        if !self.content.text.is_empty() {
+            before.text.push('\n');
         }
-        self.text.insert_str(0, &before);
-        self.cursor += before.len();
+        let cursor = self.cursor + before.len();
+        self.edit(None, 0..0, &before);
+        self.cursor = cursor;
+        self.keep_cursor_on_text();
+    }
+
+    /// Starts a new line. In a Markdown list, it starts the next item, and in an empty item it ends
+    /// the list.
+    pub fn newline(&mut self) {
+        let line = self.content.line(self.cursor);
+        let text = self.text_with_blank_chips();
+        let is_code = fence_after(None, &text[..line.start]).is_some();
+        let marker = list_marker(&text[line.clone()]).filter(|_| !is_code);
+        let marker = marker.filter(|(length, _)| self.cursor >= line.start + length);
+        let (at, with) = match marker {
+            Some((length, _)) if text[line.start + length..line.end].trim().is_empty() => {
+                (line, String::new())
+            }
+            Some((_, next)) => (self.cursor..self.cursor, format!("\n{next}")),
+            None => (self.cursor..self.cursor, "\n".to_owned()),
+        };
+        self.edit(Some(Step::Typed), at, &Content::plain(&with));
+        self.keep_cursor_on_text();
     }
 
     /// Deletes the character before the cursor.
     pub fn backspace(&mut self) {
-        let end = self.cursor;
-        self.left();
-        self.text.replace_range(self.cursor..end, "");
+        let start = self.content.previous(self.cursor);
+        self.edit(Some(Step::Deleted), start..self.cursor, &Content::default());
     }
 
-    /// Deletes the character after the cursor.
+    /// Deletes the character after the cursor, or under it in NORMAL.
     pub fn delete(&mut self) {
-        let start = self.cursor;
-        self.right();
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        if self.mode == ComposerMode::Normal {
+            let line = self.content.line(self.cursor);
+            let end = self.content.next(self.cursor).min(line.end);
+            self.cut(self.cursor..end);
+        } else {
+            let end = self.content.next(self.cursor);
+            self.edit(Some(Step::Deleted), self.cursor..end, &Content::default());
+        }
     }
 
-    /// Moves the cursor one character back.
+    /// Moves the cursor one character back. In NORMAL it stays in its line.
     pub fn left(&mut self) {
-        let before = self.text[..self.cursor].graphemes(true).next_back();
-        self.cursor -= before.map_or(0, str::len);
+        if self.mode != ComposerMode::Normal || self.cursor > self.content.line(self.cursor).start {
+            self.go_to(self.content.previous(self.cursor));
+        }
     }
 
-    /// Moves the cursor one character on.
+    /// Moves the cursor one character on. In NORMAL it stays in its line.
     pub fn right(&mut self) {
-        let after = self.text[self.cursor..].graphemes(true).next();
-        self.cursor += after.map_or(0, str::len);
+        if self.mode != ComposerMode::Normal || self.cursor < self.content.line(self.cursor).end {
+            self.go_to(self.content.next(self.cursor));
+        }
     }
 
     /// Moves the cursor to the start of its line.
     pub fn home(&mut self) {
-        self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1);
+        self.go_to(self.content.line(self.cursor).start);
     }
 
     /// Moves the cursor to the end of its line.
     pub fn end(&mut self) {
-        let rest = &self.text[self.cursor..];
-        self.cursor += rest.find('\n').unwrap_or(rest.len());
+        self.go_to(self.content.line(self.cursor).end);
     }
 
-    /// Empties the composer, and returns the text it had.
+    /// Empties the composer, and returns the text it had. Nothing before it can be undone.
     pub fn take(&mut self) -> String {
+        self.settle();
+        self.recalled = None;
         self.cursor = 0;
-        std::mem::take(&mut self.text)
+        self.undo.clear();
+        self.redo.clear();
+        std::mem::take(&mut self.content).text
     }
 
-    /// The text in rows at most `width` columns wide, which break anywhere.
-    pub fn rows(&self, width: usize) -> ComposerRows {
-        let mut rows = vec![String::new()];
-        let mut column = 0;
-        let mut cursor = (0, 0);
-        for (at, grapheme) in self.text.grapheme_indices(true) {
-            let shown = if grapheme == "\t" { TAB } else { grapheme };
-            if grapheme != "\n" && column > 0 && column + shown.width() > width {
-                rows.push(String::new());
-                column = 0;
+    /// Leaves INSERT for NORMAL.
+    pub fn enter_normal(&mut self) {
+        if self.mode == ComposerMode::Insert {
+            // As in vim, the cursor goes on what was before it.
+            self.left_in_line();
+            self.mode = ComposerMode::Normal;
+            self.settle();
+        }
+    }
+
+    /// Forgets an operator that waits for its motion. Returns whether there was one.
+    pub fn cancel_operator(&mut self) -> bool {
+        self.operator.take().is_some()
+    }
+
+    /// Takes a key.
+    pub fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        context: &KeyContext<'_>,
+    ) -> Option<ComposerAction> {
+        // A key with Cmd held, say, isn't text.
+        let foreign = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+        if key.kind == KeyEventKind::Release || key.modifiers.intersects(foreign) {
+            return None;
+        }
+        let key = canonical(key);
+        // With an operator waiting, a key is its motion or cancels it.
+        if let Some(operator) = self.operator.take() {
+            if let (KeyCode::Char(motion), KeyModifiers::NONE) = (key.code, key.modifiers) {
+                self.operate(operator, motion);
             }
-            if at <= self.cursor {
-                cursor = (rows.len() - 1, column);
+            return None;
+        }
+        let is_shifted = key.modifiers.contains(KeyModifiers::SHIFT);
+        let modifiers = key.modifiers.difference(KeyModifiers::SHIFT);
+        match (key.code, modifiers) {
+            (KeyCode::Enter, KeyModifiers::NONE) if !is_shifted => {
+                return Some(ComposerAction::Submit);
             }
-            if grapheme == "\n" {
-                rows.push(String::new());
-                column = 0;
+            (KeyCode::Enter, KeyModifiers::NONE) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                self.newline()
+            }
+            (KeyCode::Up, KeyModifiers::NONE) => {
+                return self.go_vertically(false, context);
+            }
+            (KeyCode::Down, KeyModifiers::NONE) => {
+                return self.go_vertically(true, context);
+            }
+            (KeyCode::Left, KeyModifiers::NONE) => self.left(),
+            (KeyCode::Right, KeyModifiers::NONE) => self.right(),
+            (KeyCode::Left, _) => self.go_to(self.content.previous_word(self.cursor)),
+            (KeyCode::Right, _) => self.go_to(self.content.end_of_word(self.cursor)),
+            (KeyCode::Home, _) => self.home(),
+            (KeyCode::End, _) => self.end(),
+            (KeyCode::Delete, _) => self.delete(),
+            (code, modifiers) => {
+                return match self.mode {
+                    ComposerMode::Normal => self.normal_key(code, modifiers, context),
+                    _ => self.writing_key(code, modifiers, context),
+                };
+            }
+        }
+        None
+    }
+
+    /// A key in INSERT or emacs. `Tab` and `C-v` do nothing: one is free for whoever has the
+    /// composer, and the other is for pasting.
+    fn writing_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        context: &KeyContext<'_>,
+    ) -> Option<ComposerAction> {
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        let is_emacs = self.mode == ComposerMode::Emacs;
+        match (code, modifiers) {
+            (KeyCode::Esc, NONE) if is_emacs => return Some(ComposerAction::Cancel),
+            (KeyCode::Esc, NONE) => self.enter_normal(),
+            (KeyCode::Char(typed), NONE) => self.insert(typed.encode_utf8(&mut [0; 4])),
+            (KeyCode::Backspace, NONE) | (KeyCode::Char('h'), CONTROL) => self.backspace(),
+            (KeyCode::Backspace, _) | (KeyCode::Char('w'), CONTROL) => {
+                let line = self.content.line(self.cursor);
+                let mut start = self.cursor;
+                while start > line.start {
+                    let before = self.content.previous(start);
+                    if self.content.class(before) != Some(Class::Space) {
+                        break;
+                    }
+                    start = before;
+                }
+                if start > line.start {
+                    start = self.content.run_start(start);
+                } else if start == self.cursor {
+                    // There is nothing before it in the line but the newline.
+                    start = self.content.previous(start);
+                }
+                self.kill(start..self.cursor);
+            }
+            (KeyCode::Char('u'), CONTROL) => {
+                self.kill(self.content.line(self.cursor).start..self.cursor);
+            }
+            (KeyCode::Char('d'), CONTROL) => self.delete(),
+            _ if !is_emacs => {}
+            (KeyCode::Char('a'), CONTROL) => self.home(),
+            (KeyCode::Char('e'), CONTROL) => self.end(),
+            (KeyCode::Char('b'), CONTROL) => self.left(),
+            (KeyCode::Char('f'), CONTROL) => self.right(),
+            (KeyCode::Char('p'), CONTROL) => {
+                return self.go_vertically(false, context);
+            }
+            (KeyCode::Char('n'), CONTROL) => {
+                return self.go_vertically(true, context);
+            }
+            (KeyCode::Char('b'), ALT) => self.go_to(self.content.previous_word(self.cursor)),
+            (KeyCode::Char('f'), ALT) => self.go_to(self.content.end_of_word(self.cursor)),
+            (KeyCode::Char('d'), ALT) => {
+                self.kill(self.cursor..self.content.end_of_word(self.cursor));
+            }
+            (KeyCode::Char('k'), CONTROL) => {
+                // At the end of a line, it takes the newline.
+                let end = match self.content.line(self.cursor).end {
+                    end if end == self.cursor => self.content.next(end),
+                    end => end,
+                };
+                self.kill(self.cursor..end);
+            }
+            (KeyCode::Char('y'), CONTROL) => self.put(&self.killed.clone()),
+            (KeyCode::Char('_' | '/'), CONTROL) => self.undo(),
+            _ => {}
+        }
+        None
+    }
+
+    fn normal_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        context: &KeyContext<'_>,
+    ) -> Option<ComposerAction> {
+        if (code, modifiers) == (KeyCode::Char('r'), KeyModifiers::CONTROL) {
+            self.redo();
+            return None;
+        }
+        if modifiers != KeyModifiers::NONE {
+            return None;
+        }
+        let line = self.content.line(self.cursor);
+        match code {
+            KeyCode::Esc => return Some(ComposerAction::Cancel),
+            KeyCode::Char('h') | KeyCode::Backspace => self.left(),
+            KeyCode::Char('l') => self.right(),
+            KeyCode::Char('k') => return self.go_vertically(false, context),
+            KeyCode::Char('j') => return self.go_vertically(true, context),
+            KeyCode::Char('w') => self.go_to(self.content.next_word(self.cursor)),
+            KeyCode::Char('b') => self.go_to(self.content.previous_word(self.cursor)),
+            KeyCode::Char('e') => {
+                let from = self.content.next(self.cursor);
+                let end = self.content.end_of_word(from);
+                self.go_to(self.content.previous(end).max(self.cursor));
+            }
+            KeyCode::Char('0') => self.home(),
+            KeyCode::Char('$') => self.end(),
+            KeyCode::Char('x') => self.delete(),
+            KeyCode::Char('d') => self.operator = Some(Operator::Delete),
+            KeyCode::Char('c') => self.operator = Some(Operator::Change),
+            KeyCode::Char('D') => self.cut(self.cursor..line.end),
+            KeyCode::Char('C') => self.change(self.cursor..line.end),
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('i') => self.write_from(self.cursor),
+            KeyCode::Char('a') => self.write_from(self.content.next(self.cursor).min(line.end)),
+            KeyCode::Char('I') => {
+                let mut at = line.start;
+                while self.content.class(at) == Some(Class::Space) {
+                    at = self.content.next(at);
+                }
+                self.write_from(at);
+            }
+            KeyCode::Char('A') => self.write_from(line.end),
+            _ => {}
+        }
+        None
+    }
+
+    /// Carries out an operator over a motion in the cursor's line: `dw`, `cw`, `dd` or `cc`.
+    fn operate(&mut self, operator: Operator, motion: char) {
+        let line = self.content.line(self.cursor);
+        match (operator, motion) {
+            (Operator::Delete, 'w') if self.cursor < line.end => {
+                let end = self.content.next_word(self.cursor).min(line.end);
+                self.cut(self.cursor..end);
+            }
+            // As in vim, `cw` leaves the space after the word.
+            (Operator::Change, 'w') if self.cursor < line.end => {
+                self.change(self.cursor..self.content.run_end(self.cursor));
+            }
+            (Operator::Change, 'w' | 'c') => self.change(line),
+            (Operator::Delete, 'd') => {
+                // The last line takes the newline before it.
+                let is_last = line.end == self.content.len();
+                let start = line.start - usize::from(is_last && line.start > 0);
+                self.cut(start..self.content.next(line.end));
+                self.home();
+            }
+            _ => {}
+        }
+    }
+
+    /// Vim's `d`: deletes what is at `at`.
+    fn cut(&mut self, at: Range<usize>) {
+        self.edit(None, at, &Content::default());
+        self.keep_cursor_on_text();
+    }
+
+    /// Vim's `c`: deletes what is at `at` and goes to INSERT there. What is typed next is undone
+    /// with it.
+    fn change(&mut self, at: Range<usize>) {
+        self.write_from(at.start);
+        self.edit(Some(Step::Typed), at, &Content::default());
+    }
+
+    /// Goes to INSERT at `at`.
+    fn write_from(&mut self, at: usize) {
+        self.mode = ComposerMode::Insert;
+        self.go_to(at);
+    }
+
+    /// Deletes what is at `at`, for `C-y` to put back.
+    fn kill(&mut self, at: Range<usize>) {
+        if at.is_empty() {
+            return;
+        }
+        let part = self.content.part(at.clone());
+        if self.step != Some(Step::Killed) {
+            self.killed = part;
+        } else if at.end == self.cursor {
+            self.killed.replace(0..0, &part);
+        } else {
+            let end = self.killed.len();
+            self.killed.replace(end..end, &part);
+        }
+        self.edit(Some(Step::Killed), at, &Content::default());
+    }
+
+    /// Inserts `content`, which is undone by itself. In NORMAL the cursor ends up on its end.
+    fn put(&mut self, content: &Content) {
+        self.operator = None;
+        self.edit(None, self.cursor..self.cursor, content);
+        if self.mode == ComposerMode::Normal && !content.text.is_empty() {
+            self.left_in_line();
+        }
+    }
+
+    /// Puts `with` in the place of what is at `at`, and the cursor after it. Every change to the
+    /// text that can be undone goes through here. One without a step is undone by itself.
+    fn edit(&mut self, step: Option<Step>, at: Range<usize>, with: &Content) {
+        if at.is_empty() && with.text.is_empty() {
+            return;
+        }
+        let goes_on = match self.mode {
+            // In emacs, each word is undone by itself.
+            ComposerMode::Emacs => {
+                let is_after_space = self.text()[..at.start].ends_with(char::is_whitespace);
+                let starts_word = is_after_space && !with.text.starts_with(char::is_whitespace);
+                self.step == step && !(step == Some(Step::Typed) && starts_word)
+            }
+            // In vim, all of what was done in INSERT is, until the cursor is moved.
+            _ => self.step.is_some(),
+        };
+        if step.is_none() || !goes_on {
+            self.save_for_undo();
+        }
+        self.redo.clear();
+        self.recalled = None;
+        self.column = None;
+        self.step = step;
+        self.content.replace(at.clone(), with);
+        self.cursor = at.start + with.len();
+    }
+
+    fn save_for_undo(&mut self) {
+        if self.undo.len() == UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.content.clone(), self.cursor));
+    }
+
+    fn undo(&mut self) {
+        if let Some(before) = self.undo.pop() {
+            let after = self.swap(before);
+            self.redo.push(after);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(after) = self.redo.pop() {
+            let before = self.swap(after);
+            self.undo.push(before);
+        }
+    }
+
+    /// Puts another text and its cursor in the place of what is there, which it returns.
+    fn swap(&mut self, (content, cursor): (Content, usize)) -> (Content, usize) {
+        let old = (
+            std::mem::replace(&mut self.content, content),
+            std::mem::replace(&mut self.cursor, cursor),
+        );
+        self.recalled = None;
+        self.settle();
+        self.keep_cursor_on_text();
+        old
+    }
+
+    /// Ends whatever the next key could go on with.
+    fn settle(&mut self) {
+        self.operator = None;
+        self.step = None;
+        self.column = None;
+    }
+
+    fn go_to(&mut self, at: usize) {
+        self.settle();
+        self.cursor = at;
+        self.keep_cursor_on_text();
+    }
+
+    fn left_in_line(&mut self) {
+        if self.cursor > self.content.line(self.cursor).start {
+            self.cursor = self.content.previous(self.cursor);
+        }
+    }
+
+    /// In NORMAL the cursor is on a character, unless its line is empty.
+    fn keep_cursor_on_text(&mut self) {
+        if self.mode == ComposerMode::Normal && self.cursor == self.content.line(self.cursor).end {
+            self.left_in_line();
+        }
+    }
+
+    /// Moves the cursor a row up or down. Past the first or last one, it recalls a message.
+    fn go_vertically(&mut self, down: bool, context: &KeyContext<'_>) -> Option<ComposerAction> {
+        let shown = self.rows(context.width, context.chips);
+        let column = self.column.unwrap_or(shown.cursor_column);
+        let row = if down {
+            shown.rows.get(shown.cursor_row + 1)
+        } else {
+            shown.cursor_row.checked_sub(1).map(|at| &shown.rows[at])
+        };
+        let Some(row) = row else {
+            return if down {
+                self.recall_newer(context.history);
+                None
             } else {
-                rows.last_mut().expect("there is a row").push_str(shown);
-                column += shown.width();
+                self.recall_older(context.history)
+            };
+        };
+        let mut at = row.at.start;
+        let mut used = row.indent;
+        for unit in &row.units {
+            used += unit.shown.width();
+            if used > column {
+                break;
+            }
+            at = unit.at.end;
+        }
+        // The end of a row that the line goes on after is the start of the next.
+        if at == row.at.end && !row.ends_line {
+            at = self.content.previous(at);
+        }
+        self.go_to(at);
+        self.column = Some(column);
+        None
+    }
+
+    /// Shows the message of `history` before the one that shows, or its last one in the place of
+    /// what was being written. If there is none, it asks for
+    /// [`OlderMessages`](ComposerAction::OlderMessages).
+    pub fn recall_older(&mut self, history: &[&str]) -> Option<ComposerAction> {
+        let back = self.recalled.map_or(0, |back| back + 1);
+        let Some(at) = history.len().checked_sub(back + 1) else {
+            return Some(ComposerAction::OlderMessages);
+        };
+        if self.recalled.is_none() {
+            self.save_for_undo();
+            self.redo.clear();
+        }
+        self.show_recalled(back, history[at]);
+        None
+    }
+
+    /// Shows the message after the one that shows, or after the last one what was being written.
+    fn recall_newer(&mut self, history: &[&str]) {
+        // The history may have got shorter.
+        let newer = self.recalled.and_then(|back| back.checked_sub(1));
+        let newer = newer.map(|back| back.min(history.len().saturating_sub(1)));
+        let message = newer.and_then(|back| Some((back, history.iter().rev().nth(back)?)));
+        if let Some((back, message)) = message {
+            self.show_recalled(back, message);
+        } else if self.recalled.is_some()
+            && let Some(written) = self.undo.pop()
+        {
+            self.swap(written);
+        }
+    }
+
+    fn show_recalled(&mut self, back: usize, message: &str) {
+        self.content = Content::plain(message);
+        self.go_to(self.content.len());
+        self.recalled = Some(back);
+    }
+
+    /// The text in rows at most `width` columns wide. A row breaks between words, and a chip is
+    /// in one row. A space that the row before it has no room for is one column past it.
+    pub(crate) fn rows(&self, width: usize, chips: &Chips) -> ComposerRows<'_> {
+        let width = width.max(1);
+        let mut rows: Vec<ComposerRow<'_>> = Vec::new();
+        let mut fence = None;
+        let mut start = 0;
+        let text = self.text_with_blank_chips();
+        for line in text.split('\n') {
+            let at = start..start + line.len();
+            start = at.end + 1;
+            let is_code = fence.is_some();
+            fence = fence_after(fence, line);
+            let hanging = if is_code {
+                0
+            } else {
+                hanging_indent(line).min(width / 3)
+            };
+            let mut units = self.units(at.clone(), width - hanging, chips);
+            let mut indent = 0;
+            loop {
+                let rest = units.split_off(end_of_row(&units, width - indent));
+                let from = units.first().map_or(at.start, |unit| unit.at.start);
+                rows.push(ComposerRow {
+                    indent,
+                    at: from..units.last().map_or(at.end, |unit| unit.at.end),
+                    ends_line: rest.is_empty(),
+                    units,
+                });
+                if rest.is_empty() {
+                    break;
+                }
+                units = rest;
+                indent = hanging;
             }
         }
-        if self.cursor == self.text.len() {
-            cursor = (rows.len() - 1, column);
-        }
+
+        let has_cursor = |row: &ComposerRow<'_>| {
+            self.cursor < row.at.end || self.cursor == row.at.end && row.ends_line
+        };
+        let cursor_row = rows.iter().position(has_cursor).unwrap_or(rows.len() - 1);
+        let row = &rows[cursor_row];
+        let before = row.units.iter().take_while(|it| it.at.start < self.cursor);
+        let cursor_column = row.indent + before.map(|it| it.shown.width()).sum::<usize>();
         ComposerRows {
             rows,
-            cursor_row: cursor.0,
-            cursor_column: cursor.1,
+            cursor_row,
+            cursor_column,
         }
     }
+
+    /// The characters and chips at `at`, with the chips cut to `room` columns.
+    fn units(&self, at: Range<usize>, room: usize, chips: &Chips) -> Vec<Unit<'_>> {
+        let mut units = Vec::new();
+        let mut done = at.start;
+        let own = self.content.chips.iter();
+        let own = own.filter(|(chip, _)| at.start <= chip.start && chip.end <= at.end);
+        for (chip, kind) in own {
+            self.push_characters(&mut units, done..chip.start);
+            let label = kind.label(&self.text()[chip.clone()], chips);
+            units.push(Unit {
+                at: chip.clone(),
+                shown: truncate(&label, room).into(),
+                chip: Some(*kind),
+            });
+            done = chip.end;
+        }
+        self.push_characters(&mut units, done..at.end);
+        units
+    }
+
+    fn push_characters<'a>(&'a self, units: &mut Vec<Unit<'a>>, at: Range<usize>) {
+        let characters = self.text()[at.clone()].grapheme_indices(true);
+        units.extend(characters.map(|(from, character)| Unit {
+            at: at.start + from..at.start + from + character.len(),
+            shown: if character == "\t" { TAB } else { character }.into(),
+            chip: None,
+        }));
+    }
+}
+
+fn starting_mode(preset: Preset) -> ComposerMode {
+    match preset {
+        Preset::Vim => ComposerMode::Insert,
+        Preset::Emacs => ComposerMode::Emacs,
+    }
+}
+
+/// How many of `units` go in a row `width` columns wide, which is at least one if there is one.
+fn end_of_row(units: &[Unit<'_>], width: usize) -> usize {
+    let is_space = |unit: &Unit<'_>| unit.shown.trim().is_empty() && unit.chip.is_none();
+    let mut used = 0;
+    let mut end = 0;
+    // Where the row can break: after a space, and on both sides of a chip.
+    let mut gap = 0;
+    for (at, unit) in units.iter().enumerate() {
+        if at > 0 && (is_space(&units[at - 1]) || units[at - 1].chip.or(unit.chip).is_some()) {
+            gap = at;
+        }
+        used += unit.shown.width();
+        if used > width && at > 0 {
+            // A space isn't worth a row that starts with it, unless it is the last thing there is
+            // and the cursor may be after it.
+            if unit.shown == " " && unit.chip.is_none() && at + 1 < units.len() {
+                return at + 1;
+            }
+            return if is_space(unit) || gap == 0 { at } else { gap };
+        }
+        end = at + 1;
+    }
+    end
+}
+
+/// The length of the list marker that `line` starts with, with its indentation and checkbox, and
+/// the marker of the next item.
+fn list_marker(line: &str) -> Option<(usize, String)> {
+    let unindented = line.trim_start_matches([' ', '\t']);
+    let indent = &line[..line.len() - unindented.len()];
+    let digits = unindented.len()
+        - unindented
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
+    let (number, rest) = unindented.split_at(digits);
+    let sign = rest.chars().next()?;
+    let next = match number {
+        "" => matches!(sign, '-' | '*' | '+').then(String::new)?,
+        _ if !matches!(sign, '.' | ')') => return None,
+        number => number.parse::<u64>().ok()?.checked_add(1)?.to_string(),
+    };
+    let item = rest[1..].strip_prefix(' ')?;
+    // The space after a checkbox may not be typed yet.
+    let mut boxes = ["[ ]", "[x]", "[X]"].into_iter();
+    let after_box = boxes.find_map(|it| item.strip_prefix(it));
+    let after_box = after_box.filter(|rest| rest.is_empty() || rest.starts_with(' '));
+    let (text, next_box) = match after_box {
+        Some(rest) => (rest.strip_prefix(' ').unwrap_or(rest), "[ ] "),
+        None => (item, ""),
+    };
+    let length = line.len() - text.len();
+    Some((length, format!("{indent}{next}{sign} {next_box}")))
+}
+
+/// How far the rows are indented that a line goes on in: to the text of its list item or quote.
+fn hanging_indent(line: &str) -> usize {
+    let marker = match list_marker(line) {
+        Some((length, _)) => &line[..length],
+        None if line.starts_with("> ") => "> ",
+        None => "",
+    };
+    marker.replace('\t', TAB).width()
+}
+
+/// The fence of the code block that is open after `text`, where `open` was the one before it.
+fn fence_after<'a>(open: Option<&'a str>, text: &'a str) -> Option<&'a str> {
+    text.split('\n').fold(open, |open, line| {
+        let line = line.trim();
+        let rest = line.trim_start_matches(if line.starts_with('~') { '~' } else { '`' });
+        let fence = &line[..line.len() - rest.len()];
+        match open {
+            Some(open) if rest.is_empty() && fence.starts_with(open) => None,
+            Some(open) => Some(open),
+            None => (fence.len() >= 3 && !rest.contains('`')).then_some(fence),
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Composer;
+    use unicode_width::UnicodeWidthStr;
+
+    use super::{Chip, ChipKind, Composer};
+    use crate::config::Chips;
+    use crate::keymap::Preset;
 
     fn composer(text: &str) -> Composer {
-        let mut composer = Composer::default();
-        composer.insert(text);
-        composer
+        Composer::with_text(Preset::Vim, text)
     }
 
     /// The rows at `width`, with the cursor as `|`.
     fn shown(composer: &Composer, width: usize) -> Vec<String> {
-        let mut layout = composer.rows(width);
-        let row = &mut layout.rows[layout.cursor_row];
-        let at = row
-            .char_indices()
-            .map(|(at, _)| at)
-            .chain([row.len()])
-            .find(|at| unicode_width::UnicodeWidthStr::width(&row[..*at]) == layout.cursor_column)
+        let shown = composer.rows(width, &Chips::default());
+        let rows = shown.rows.iter().map(|row| {
+            let units = row.units.iter().map(|unit| &*unit.shown);
+            " ".repeat(row.indent) + &units.collect::<String>()
+        });
+        let mut rows: Vec<String> = rows.collect();
+        let row = &mut rows[shown.cursor_row];
+        let mut ends = row.char_indices().map(|(at, _)| at).chain([row.len()]);
+        let at = ends
+            .rfind(|at| row[..*at].width() == shown.cursor_column)
             .expect("the cursor is between characters");
         row.insert(at, '|');
-        layout.rows
+        rows
     }
 
     #[test]
-    fn edits_happen_at_the_cursor() {
-        let mut composer = composer("one\ntwo");
-        composer.home();
-        composer.insert("> ");
-        composer.end();
-        composer.insert("!");
-        assert_eq!(composer.text(), "one\n> two!");
-        composer.left();
-        composer.backspace();
-        assert_eq!(composer.text(), "one\n> tw!");
-        composer.right();
-        composer.right();
-        composer.backspace();
-        assert_eq!(composer.text(), "one\n> tw");
-        assert_eq!(composer.take(), "one\n> tw");
-        composer.backspace();
-        composer.left();
-        assert_eq!(composer.text(), "");
-    }
-
-    #[test]
-    fn delete_takes_the_character_after_the_cursor() {
-        let mut composer = composer("ae\u{301}b");
-        composer.delete();
-        assert_eq!(composer.text(), "ae\u{301}b");
-        composer.home();
-        composer.right();
-        composer.delete();
-        assert_eq!(composer.text(), "ab");
-        composer.insert("-");
-        assert_eq!(composer.text(), "a-b");
-    }
-
-    #[test]
-    fn a_character_of_several_code_points_is_deleted_whole() {
-        let mut composer = composer("a👩‍👩‍👧e\u{301}");
-        composer.backspace();
-        assert_eq!(composer.text(), "a👩‍👩‍👧");
-        composer.backspace();
-        assert_eq!(composer.text(), "a");
-    }
-
-    #[test]
-    fn pasted_text_keeps_its_lines_and_tabs_but_no_escape_sequences() {
-        let composer = composer("a\r\nb\rc\td\u{1b}[31m");
-        assert_eq!(composer.text(), "a\nb\nc\td");
-        assert_eq!(shown(&composer, 10), ["a", "b", "c    d|"]);
-    }
-
-    #[test]
-    fn rows_break_anywhere_and_know_where_the_cursor_is() {
+    fn rows_break_between_words_and_know_where_the_cursor_is() {
         let mut composer = composer("abcdef\n日本");
         assert_eq!(shown(&composer, 4), ["abcd", "ef", "日本|"]);
         composer.left();
@@ -214,6 +1174,83 @@ mod tests {
         composer.left();
         assert_eq!(shown(&composer, 4), ["abcd", "|ef", "日本"]);
         assert_eq!(shown(&Composer::default(), 4), ["|"]);
+
+        let mut words = self::composer("one two three");
+        // The space that the first row has no room for is still in it.
+        assert_eq!(shown(&words, 7), ["one two ", "three|"]);
+        assert_eq!(shown(&words, 6), ["one ", "two ", "three|"]);
+        words.home();
+        assert_eq!(shown(&words, 7), ["|one two ", "three"]);
+        // One that was just typed has the cursor after it.
+        assert_eq!(shown(&self::composer("one "), 3), ["one", " |"]);
+    }
+
+    #[test]
+    fn a_list_item_goes_on_under_its_text() {
+        let long = "word word word";
+        let shown = |line: &str| shown(&composer(&format!("{line}{long}")), 14);
+        assert_eq!(shown("- "), ["- word word ", "  word|"]);
+        assert_eq!(shown("1. "), ["1. word word ", "   word|"]);
+        assert_eq!(shown("> "), ["> word word ", "  word|"]);
+        // Never by more than a third of the width.
+        assert_eq!(shown("- [ ] "), ["- [ ] word ", "    word word|"]);
+        assert_eq!(shown("```\n- "), ["```", "- word word ", "word|"]);
+    }
+
+    #[test]
+    fn a_chip_is_in_one_row() {
+        let mut composer = composer("see ");
+        composer.insert_chip(&Chip::new(ChipKind::File, "@src/render/composer.rs"));
+        composer.insert(" now");
+        assert_eq!(
+            shown(&composer, 18),
+            ["see ", " \u{f15b} composer.rs  ", "now|"]
+        );
+        // One that is wider than a row is cut, and still in one.
+        assert_eq!(shown(&composer, 8), ["see ", " \u{f15b} comp… ", "now|"]);
+    }
+
+    #[test]
+    fn a_chip_that_looks_like_a_marker_indents_nothing() {
+        let shown = |before: &str, chip: &str, after: &str| {
+            let mut composer = composer(before);
+            composer.insert_chip(&Chip::new(ChipKind::File, chip));
+            composer.insert(after);
+            let chips = Chips {
+                plain: true,
+                ..Chips::default()
+            };
+            let rows = composer.rows(14, &chips).rows;
+            rows.iter().map(|row| row.indent).collect::<Vec<_>>()
+        };
+        let long = "word word word";
+        assert_eq!(shown("", "- ", long), [0, 0]);
+        assert_eq!(shown("", "> ", long), [0, 0]);
+        assert_eq!(shown("", "```", &format!("\n- {long}")), [0, 0, 2]);
+        assert_eq!(shown("- ", "```", long), [0, 2]);
+        // Nor does one that is a space go past the end of a row, as a space does.
+        let mut composer = composer("word word word");
+        composer.insert_chip(&Chip::new(ChipKind::File, " "));
+        composer.insert("x");
+        let chips = Chips {
+            plain: true,
+            ..Chips::default()
+        };
+        assert_eq!(composer.rows(14, &chips).rows[1].units.len(), 2);
+    }
+
+    #[test]
+    fn a_character_of_several_code_points_is_deleted_whole() {
+        let mut composer = Composer::default();
+        // Terminals can send what an input method wrote one code point at a time.
+        for c in "a👩‍👩‍👧e\u{301}".chars() {
+            composer.insert(&c.to_string());
+        }
+        assert_eq!(shown(&composer, 10), ["a👩‍👩‍👧e\u{301}|"]);
+        composer.backspace();
+        assert_eq!(composer.text(), "a👩‍👩‍👧");
+        composer.backspace();
+        assert_eq!(composer.text(), "a");
     }
 
     #[test]

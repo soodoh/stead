@@ -210,6 +210,7 @@ fn find_goes_to_what_is_still_to_come_of_a_thought() {
     driver.tick_at(33);
     assert_hides(&driver, "needle");
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     type_text(&mut driver, "/needle");
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "1 of 1");
@@ -308,6 +309,7 @@ fn text_that_streams_in_does_not_move_what_the_user_reads_back() {
         driver.tick_at(step * 66);
         assert_eq!(top(&driver), before, "{step}");
     }
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     type_text(&mut driver, "G");
     assert_shows(&driver, "More of it.");
@@ -496,6 +498,7 @@ fn plus_and_minus_change_how_many_lines_of_output_show() {
     driver.save_config("# mine\n[diff]\nlayout = 'split'\n");
 
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     type_text(&mut driver, "+");
     assert_shows(&driver, "6 lines of output");
     assert_eq!(output_rows(&driver)[1], "line 04");
@@ -534,6 +537,7 @@ fn a_config_that_is_refused_stays_as_it_is() {
         append_output("t1", &lines(9)),
     ];
     log.stream(&mut driver, bodies);
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     driver.save_config("conversation.motion = 'wild'");
     type_text(&mut driver, "+");
@@ -756,6 +760,7 @@ fn the_cursor_on_the_last_block_goes_back_to_the_end() {
         )
     });
     log.stream(&mut driver, replies);
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     type_text(&mut driver, "kkkkkkkkkkkk");
     assert_hides(&driver, "Working");

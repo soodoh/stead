@@ -30,6 +30,7 @@ fn in_pane(steady: &FakeSteady) -> Driver {
     driver.wait_for(|event| matches!(event, ClientEvent::TerminalAttached { .. }));
     // Over the conversation and the sidebar.
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     for _ in 0..2 {
         driver.key(control('w'));
         driver.key(KeyCode::Char('w'));
@@ -327,6 +328,7 @@ fn the_first_label_is_nearest_the_cursor_that_shows() {
     assert_eq!(driver.copied().pop().unwrap(), "/the/last");
 
     // The conversation's is on the first line of its last block.
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     quick_select(&mut driver);
     // The sidebar takes a part of the width, which the rows were laid out for.
