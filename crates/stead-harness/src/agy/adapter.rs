@@ -155,10 +155,12 @@ struct ChildPollState {
     #[serde(default)]
     popped_interrupt_awaiting_boundary: bool,
     /// Nested Subagents whose own starter already cleared their cut-off state in a child
-    /// transcript while their ancestor resume was still in flight in `pending_calls` or left out
-    /// of live output ahead of unflushed `unread_live` steps. Keeps `cut_off_nested` intact until
-    /// that ancestor resume finishes live or is reached in the parent transcript, while allowing
-    /// new post-clear live sends to proceed.
+    /// transcript while no ancestor was running or completed in the parent transcript during that
+    /// poll (including in-flight `pending_calls`, left-out ancestor resumes, or lagged child
+    /// transcripts). Keeps `cut_off_nested` intact until the ancestor resume finishes live, is
+    /// reached in the parent transcript, or is superseded by a direct nested send or subsequent
+    /// stop with no outstanding ancestor resume, while allowing new post-clear live sends to
+    /// proceed.
     #[serde(default)]
     pending_cleared_cut_off_nested: BTreeSet<NativeSessionId>,
     /// In-flight ancestor `send_message` calls (keyed by their `ToolCallId` in `pending_calls`)
@@ -1211,16 +1213,21 @@ impl ChildPollState {
         }
         let pre_popped_interrupt = self.interrupted_nested.contains(&id);
         let mut keep_running = true;
-        if pre_popped_interrupt || !self.has_pending_live_stop_before_clear(&id) {
+        if !nested && self.has_popped_interrupt() && self.interrupted_subagents.contains(&id) {
+            // Preserve `answered_since_told` for a direct Subagent whose pre-interrupt answer
+            // replaced a popped live interrupt's `Stopped` ahead of a later left-out run in the
+            // same interrupted Turn (including while `popped_interrupt_awaiting_boundary` is set
+            // or a later Turn already queued a live stop).
+            let has_later_live_stop = self.has_pending_live_stop(&id);
+            if !has_later_live_stop && !superseded_by_later_clear {
+                self.running_subagents.insert(id.clone());
+            }
+        } else if pre_popped_interrupt || !self.has_pending_live_stop_before_clear(&id) {
             let has_later_live_stop = self.has_pending_live_stop(&id);
             if pre_popped_interrupt || has_later_live_stop {
                 if !self.has_later_clear_and_stop(&id) {
                     self.answered_since_told.remove(&id);
                 }
-            } else if !nested && self.has_ready_popped_interrupt() {
-                // Preserve `answered_since_told` for a direct Subagent whose pre-interrupt answer
-                // replaced a popped live interrupt's `Stopped` ahead of a later left-out run in
-                // the same interrupted Turn.
             } else {
                 self.clear_stopped_nested_tracking(&id);
             }
@@ -1403,12 +1410,21 @@ impl ChildPollState {
 
     /// Does what `step`, just taken from [`unread_live`](Self::unread_live), did to the runs that
     /// the transcript has reached. Adds the stops that Steady doesn't know of, or no longer shows,
-    /// to `finished`.
+    /// to `finished`. When `popping_interrupt` is `false` (the parent transcript has reached or
+    /// crossed `step`, rather than [`reach_interrupts`](Self::reach_interrupts) popping an unread
+    /// interrupt ahead of the transcript), drops any stale `pending_cleared_cut_off_nested`
+    /// entries recorded in `step.re_cut_off_pending_clear` before running stop accounting.
     fn reach_live_step(
         &mut self,
         mut step: LiveStep,
         finished: &mut Vec<Event>,
+        popping_interrupt: bool,
     ) -> Option<LiveCall> {
+        if !popping_interrupt {
+            for id in &step.re_cut_off_pending_clear {
+                self.drop_pending_cleared_cut_off(id);
+            }
+        }
         let parents = &self.subagent_parents;
         let mut ended: Vec<NativeSessionId> = self
             .transcript_running
@@ -1450,7 +1466,8 @@ impl ChildPollState {
                 let nested_stopped_with_run = self.has_active_stopped_nested_run(&id);
                 if step.is_told(&id) && !answered_since {
                     self.stopped_while_idle.remove(&id);
-                } else if (!self.stopped_subagents.contains(&id) || answered_since)
+                } else if (!self.stopped_subagents.contains(&id)
+                    || ((nested || step.is_told(&id)) && answered_since))
                     && !nested_stopped_with_run
                     && !self.is_told_later_before_clear(&id)
                     && !self.is_cleared_later(&id)
@@ -1465,11 +1482,6 @@ impl ChildPollState {
                 | self.remove_pending_cleared_cut_off(id);
             self.cut_off_awaiting_ancestor_resume.remove(id);
             self.finish_cleared_cut_off(id, was_cut_off && !step.cut_off_nested.contains(id));
-        }
-        if !step.is_interrupt() {
-            for id in &step.re_cut_off_pending_clear {
-                self.remove_pending_cleared_cut_off(id);
-            }
         }
         let mut newly_cut_off: BTreeSet<NativeSessionId> = step.cut_off_nested.clone();
         newly_cut_off.extend(self.unread_child_starts_cut_off_by(&step, self.unread_live.iter()));
@@ -1530,18 +1542,26 @@ impl ChildPollState {
     }
 
     /// Reaches the live steps up to the one at `position`, and returns that one's call.
-    fn reach_through(&mut self, position: usize, finished: &mut Vec<Event>) -> Option<LiveCall> {
+    fn reach_through(
+        &mut self,
+        position: usize,
+        finished: &mut Vec<Event>,
+        popping_interrupt: bool,
+    ) -> Option<LiveCall> {
         let mut call = None;
         for _ in 0..=position {
             let step = self.unread_live.pop_front()?;
-            call = self.reach_live_step(step, finished);
+            call = self.reach_live_step(step, finished, popping_interrupt);
         }
         call
     }
 
     /// Crosses a post-interrupt boundary at `position` in [`unread_live`](Self::unread_live):
-    /// settles pre-interrupt left-out nested runs before reaching `position`, clears any popped
-    /// interrupt state, and settles any remaining `interrupted_nested` runs afterward.
+    /// settles pre-interrupt left-out nested runs, clears any popped interrupt state and stale
+    /// `re_cut_off_pending_clear` deferrals before reaching `position`, reaches `position`
+    /// (dropping any unpopped interrupt's `re_cut_off_pending_clear` in chronological order), and
+    /// clears any newly reached interrupt state and settles remaining `interrupted_nested` runs
+    /// afterward.
     fn reach_boundary_through(
         &mut self,
         position: usize,
@@ -1549,9 +1569,12 @@ impl ChildPollState {
         killed_descendants: &mut Vec<NativeSessionId>,
     ) -> Option<LiveCall> {
         self.settle_interrupted_nested(finished, killed_descendants);
-        let live = self.reach_through(position, finished);
-        self.popped_interrupts.clear();
+        for popped in std::mem::take(&mut self.popped_interrupts) {
+            self.clear_re_cut_off_pending_clear(&popped.re_cut_off_pending_clear);
+        }
         self.popped_interrupt_awaiting_boundary = false;
+        self.clear_interrupted_subagents();
+        let live = self.reach_through(position, finished, false);
         self.clear_interrupted_subagents();
         self.settle_interrupted_nested(finished, killed_descendants);
         live
@@ -1574,12 +1597,17 @@ impl ChildPollState {
         self.reach_boundary_through(position, finished, killed_descendants)
     }
 
-    /// Moves past the live step of a prompt that the parent transcript holds, which reaches the
-    /// interrupts of the Turns before the prompt's, and returns whether passing it crossed an
-    /// interrupt boundary. A prompt that matches no step before the next unread call reaches none.
-    /// If agy records a steer only after a later call, passing that call has already removed the
-    /// steer's step, so a steer with the same text as the next Turn's prompt matches that prompt's
-    /// step and reaches the interrupt too early.
+    /// Moves past the live step of a prompt that the parent transcript holds, reaching any
+    /// interrupts of earlier Turns before that prompt and returning whether passing it crossed an
+    /// interrupt boundary. First matches prompts recorded in `popped_interrupts[*].preceding_prompts`
+    /// without crossing later interrupts. Otherwise matches `unread_live` before the next unread
+    /// call only when no unpassed `preceding_prompts` entry remains ahead in
+    /// `pending_parent_prompts`, blocking a match that would cross an unhandled interrupt while
+    /// another transcript occurrence of `text` remains ahead (`remaining_transcript_matches > 0`),
+    /// and otherwise blocking when `remaining_transcript_matches >= leading_live_matches` (so a
+    /// delayed steer matching a later prompt does not steal it, while repeated prompts after an
+    /// already-handled interrupt still match in order). `just_handled_interrupt` is `true` when
+    /// this prompt's own step just consumed the interrupt via `handle_transcript_interrupt`.
     fn pass_prompt(
         &mut self,
         text: &str,
@@ -1602,7 +1630,10 @@ impl ChildPollState {
         if let Some((idx, pos)) = matched_popped {
             if idx > 0 {
                 self.settle_interrupted_nested(finished, killed_descendants);
-                self.popped_interrupts.drain(..idx);
+                let drained: Vec<PoppedInterrupt> = self.popped_interrupts.drain(..idx).collect();
+                for popped in drained {
+                    self.clear_re_cut_off_pending_clear(&popped.re_cut_off_pending_clear);
+                }
                 crossed_interrupt = true;
             }
             if let Some(front) = self.popped_interrupts.front_mut() {
@@ -1628,14 +1659,15 @@ impl ChildPollState {
                     .take_while(|step| step.call.is_none())
                     .position(|step| step.prompt.as_deref() == Some(text))
             {
-                let crosses_interrupt = !self.popped_interrupts.is_empty()
-                    || (self.popped_interrupt_awaiting_boundary && !just_handled_interrupt)
+                let crosses_unhandled_interrupt = !self.popped_interrupts.is_empty()
                     || self
                         .unread_live
                         .iter()
                         .take(position)
                         .any(LiveStep::is_interrupt);
-                let blocked_by_later_prompt = if crosses_interrupt {
+                let crosses_interrupt = crosses_unhandled_interrupt
+                    || (self.popped_interrupt_awaiting_boundary && !just_handled_interrupt);
+                let blocked_by_later_prompt = if crosses_unhandled_interrupt {
                     remaining_transcript_matches > 0
                 } else {
                     let leading_live_matches = self
@@ -1682,7 +1714,7 @@ impl ChildPollState {
                 .collect();
             let re_cut_off_pending_clear =
                 self.unread_live[position].re_cut_off_pending_clear.clone();
-            self.reach_through(position, finished);
+            self.reach_through(position, finished, true);
             self.popped_interrupts.push_back(PoppedInterrupt {
                 preceding_prompts,
                 re_cut_off_pending_clear,
@@ -1711,11 +1743,15 @@ impl ChildPollState {
     }
 
     /// Clears `interrupted_subagents` at a post-interrupt boundary and drops any direct-Subagent
-    /// idle-report exemption that belonged to the ended pre-interrupt window.
+    /// idle-report exemption (and `answered_since_told` when no later unread live stop tells
+    /// Steady about `id`) that belonged to the ended pre-interrupt window.
     fn clear_interrupted_subagents(&mut self) {
         for id in std::mem::take(&mut self.interrupted_subagents) {
             if !is_nested(&id, &self.subagent_parents) {
                 self.woken_for_idle_report.remove(&id);
+                if !self.is_told_later(&id) {
+                    self.answered_since_told.remove(&id);
+                }
             }
         }
     }
@@ -2147,7 +2183,9 @@ impl ChildPollState {
             return;
         }
         if self.has_ready_popped_interrupt() {
-            self.popped_interrupts.pop_front();
+            if let Some(popped) = self.popped_interrupts.pop_front() {
+                self.clear_re_cut_off_pending_clear(&popped.re_cut_off_pending_clear);
+            }
             self.popped_interrupt_awaiting_boundary = true;
             self.settle_interrupted_nested(parent_finished, killed_descendants);
             if stops_subagents {
@@ -2179,7 +2217,7 @@ impl ChildPollState {
             && leading_prompts_precede_transcript(position)
         {
             self.settle_interrupted_nested(parent_finished, killed_descendants);
-            self.reach_through(position, parent_finished);
+            self.reach_through(position, parent_finished, false);
             self.popped_interrupt_awaiting_boundary = true;
             self.settle_interrupted_nested(parent_finished, killed_descendants);
             return;
@@ -2217,6 +2255,13 @@ impl ChildPollState {
             })
             .cloned()
             .collect();
+        for id in &to_cut_off {
+            if self.pending_cleared_cut_off_nested.contains(id)
+                && !self.has_pending_ancestor_clear(id)
+            {
+                self.drop_pending_cleared_cut_off(id);
+            }
+        }
         let starter_running: Vec<NativeSessionId> = self
             .running_nested
             .iter()
@@ -2405,11 +2450,75 @@ impl ChildPollState {
     }
 
     /// Notes that `ancestor` was resumed or started in the parent transcript, clearing the
-    /// awaiting-ancestor-resume marker for its cut-off nested descendants.
+    /// awaiting-ancestor-resume marker for all of its cut-off nested descendants.
     fn clear_cut_off_awaiting_under(&mut self, ancestor: &NativeSessionId) {
         let parents = &self.subagent_parents;
         self.cut_off_awaiting_ancestor_resume
             .retain(|nested| !has_ancestor(nested, parents, |by| by == ancestor));
+    }
+
+    /// Notes that `ancestor` was woken by a child answer, clearing the awaiting-ancestor-resume
+    /// marker for cut-off nested descendants that do not already hold an earlier deferred clear in
+    /// `pending_cleared_cut_off_nested` (which still awaits an unflushed parent-transcript resume).
+    fn clear_cut_off_awaiting_under_after_wake(&mut self, ancestor: &NativeSessionId) {
+        let parents = &self.subagent_parents;
+        self.cut_off_awaiting_ancestor_resume.retain(|nested| {
+            self.pending_cleared_cut_off_nested.contains(nested)
+                || !has_ancestor(nested, parents, |by| by == ancestor)
+        });
+    }
+
+    /// Whether a deferred clear in `pending_cleared_cut_off_nested` for `id` still has an
+    /// awaited, in-flight, or upcoming parent-transcript ancestor resume ahead (rather than
+    /// belonging to a lagged child transcript whose ancestor resume already flushed in an earlier
+    /// poll).
+    fn has_pending_ancestor_clear(&self, id: &NativeSessionId) -> bool {
+        let parents = &self.subagent_parents;
+        self.cut_off_awaiting_ancestor_resume.contains(id)
+            || self
+                .in_flight_cleared_cut_off
+                .values()
+                .any(|ids| ids.contains(id))
+            || (self.running_nested.contains(id)
+                && self
+                    .scratch
+                    .pending_parent_sends
+                    .iter()
+                    .any(|(recipient, count)| {
+                        *count > 0 && has_ancestor(id, parents, |by| by == recipient)
+                    }))
+    }
+
+    /// Removes stale `re_cut_off_pending_clear` markers for `id` from `popped_interrupts` and
+    /// `unread_live[..live_count]` once a newer starter resume of `id` is attached to an unread,
+    /// in-flight, or deferred left-out ancestor send.
+    fn strip_stale_re_cut_off_markers(&mut self, id: &NativeSessionId, live_count: usize) {
+        for popped in &mut self.popped_interrupts {
+            popped.re_cut_off_pending_clear.remove(id);
+        }
+        for step in self.unread_live.iter_mut().take(live_count) {
+            step.re_cut_off_pending_clear.remove(id);
+        }
+    }
+
+    /// Drops deferred cut-off clears that a live interrupt re-cut off once the parent transcript
+    /// reaches or crosses that interrupt without an earlier left-out ancestor resume.
+    fn clear_re_cut_off_pending_clear<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a NativeSessionId>,
+    ) {
+        for id in ids {
+            if self.drop_pending_cleared_cut_off(id) {
+                self.insert_cut_off_nested(id.clone());
+                self.fold_unawaited_nested_into_stop(id, self.has_active_stopped_nested_run(id));
+                if !self.has_active_stopped_nested_run(id)
+                    && !self.is_told_later_before_clear(id)
+                    && !self.is_cleared_later(id)
+                {
+                    self.stopped_while_idle.insert(id.clone());
+                }
+            }
+        }
     }
 
     /// Removes `id` from `in_flight_cleared_cut_off` values and drops empty entries.
@@ -2425,6 +2534,19 @@ impl ChildPollState {
     fn remove_pending_cleared_cut_off(&mut self, id: &NativeSessionId) -> bool {
         self.prune_in_flight_cleared(id);
         self.pending_cleared_cut_off_nested.remove(id)
+    }
+
+    /// Drops a deferred cut-off clear for `id` on a stop (without transferring it to a live
+    /// step), syncing `stopped_nested_runs[id].post_clear` to whether any later clear remains.
+    fn drop_pending_cleared_cut_off(&mut self, id: &NativeSessionId) -> bool {
+        let removed = self.remove_pending_cleared_cut_off(id);
+        if removed {
+            let is_cleared_later = self.is_cleared_later(id);
+            if let Some(run) = self.stopped_nested_runs.get_mut(id) {
+                run.post_clear &= is_cleared_later;
+            }
+        }
+        removed
     }
 
     /// Propagates a deferred pending clear (plus any in-flight binding or post-clear re-cut-off
@@ -2507,12 +2629,14 @@ impl ChildPollState {
 
     /// Records that a child transcript cut off `id` (either the killed child itself or a started
     /// descendant). Never stamps earlier unread live stop steps that precede a starter-cleared
-    /// resume of `id` in `unread_live`, and preserves a pending left-out ancestor clear when no
-    /// running run was already settled in this poll.
+    /// resume of `id` in `unread_live`, and preserves a pending left-out ancestor clear only when
+    /// no running run was already settled in this poll and an ancestor resume is still pending.
     fn record_child_cut_off(&mut self, id: NativeSessionId, already_settled_running: bool) {
         let was_pending_clear = self.pending_cleared_cut_off_nested.contains(&id);
-        if already_settled_running || !was_pending_clear {
-            self.remove_pending_cleared_cut_off(&id);
+        let keep_pending_clear =
+            was_pending_clear && !already_settled_running && self.has_pending_ancestor_clear(&id);
+        if !keep_pending_clear {
+            self.drop_pending_cleared_cut_off(&id);
         }
         let clear_idx = self.last_cleared_cut_off(&id);
         let start = clear_idx.map_or(0, |idx| idx + 1);
@@ -2526,7 +2650,7 @@ impl ChildPollState {
             for step in self.unread_live.iter_mut().skip(start) {
                 if step.ends(&id, parents) {
                     step.cut_off_nested.insert(id.clone());
-                    if was_pending_clear && !already_settled_running {
+                    if keep_pending_clear {
                         step.re_cut_off_pending_clear.insert(id.clone());
                     }
                 }
@@ -2534,7 +2658,7 @@ impl ChildPollState {
             return;
         }
         self.running_subagents.remove(&id);
-        if was_pending_clear && !already_settled_running {
+        if keep_pending_clear {
             self.pending_clear_child_killed.insert(id);
             return;
         }
@@ -2549,6 +2673,10 @@ impl ChildPollState {
         if let Some(idx) = clear_idx {
             for step in self.unread_live.iter_mut().take(idx + 1) {
                 step.cleared_cut_off_nested.remove(&id);
+            }
+            let is_cleared_later = self.is_cleared_later(&id);
+            if let Some(run) = self.stopped_nested_runs.get_mut(&id) {
+                run.post_clear &= is_cleared_later;
             }
             if let Some(back) = self.unread_live.back_mut() {
                 back.cut_off_nested.insert(id);
@@ -2729,10 +2857,16 @@ impl ChildPollState {
     }
 
     /// Marks every started nested descendant of `ancestor` as cut off from root `send_message`,
-    /// even if already idle, and clears any pending pre-interrupt exemption on them.
+    /// even if already idle, clears any pending pre-interrupt exemption on them, and drops any
+    /// stale `pending_cleared_cut_off_nested` entry that no longer awaits an ancestor resume.
     fn cut_off_descendants(&mut self, ancestor: &NativeSessionId) {
         for desc in self.started_descendants(ancestor) {
             self.interrupted_nested.remove(&desc);
+            if self.pending_cleared_cut_off_nested.contains(&desc)
+                && !self.has_pending_ancestor_clear(&desc)
+            {
+                self.drop_pending_cleared_cut_off(&desc);
+            }
             if !self.is_cleared_later(&desc) {
                 self.running_subagents.remove(&desc);
             }
@@ -2865,9 +2999,16 @@ impl ChildPollState {
         if !self.is_cleared_later(starter) {
             return false;
         }
-        let clear_idx = self
-            .last_cleared_cut_off(starter)
-            .unwrap_or(self.unread_live.len());
+        let clear_idx = self.last_cleared_cut_off(starter).unwrap_or_else(|| {
+            if self.pending_cleared_cut_off_nested.contains(starter) {
+                self.unread_live
+                    .iter()
+                    .position(|step| step.re_cut_off_pending_clear.contains(starter))
+                    .unwrap_or(self.unread_live.len())
+            } else {
+                self.unread_live.len()
+            }
+        });
         let cut_off_before_clear = self.cut_off_nested.contains(child)
             || self.stopped_by_starter.contains(child)
             || self.unread_live.iter().take(clear_idx).any(|step| {
@@ -2879,7 +3020,7 @@ impl ChildPollState {
     /// Marks direct children of `starter` that are already cut off or stopped (and not currently
     /// active or cleared for a newer Turn) as stale for waking `starter`, so lagged reports from
     /// before `starter`'s resume cannot wake or stop `starter` in its newer Turn. Returns whether
-    /// any child was marked stale.
+    /// any child was newly inserted into `stale_for_starter_wake`.
     fn mark_stopped_children_stale_for_wake(
         &mut self,
         starter: &NativeSessionId,
@@ -2903,15 +3044,18 @@ impl ChildPollState {
             })
             .map(|(child, _)| child.clone())
             .collect();
-        let marked = !stale_children.is_empty();
-        self.stale_for_starter_wake.extend(stale_children);
-        marked
+        let mut newly_marked = false;
+        for child in stale_children {
+            newly_marked |= self.stale_for_starter_wake.insert(child);
+        }
+        newly_marked
     }
 
     /// Resets stale pre-clear nested-stop accounting when a `cleared_cut_off_nested` (or deferred
     /// left-out ancestor-resume) boundary is reached. Preserves entries marked `post_clear` (which
     /// belong to the post-clear Turn) and, for pre-clear or legacy entries, keeps `stopped_nested`
-    /// and any negative post-clear run balance whenever a later unread live stop covers `id`.
+    /// only when a later unread live stop already told Steady about `id` or covers a negative
+    /// post-clear run balance.
     fn reset_cleared_nested_stop(&mut self, id: &NativeSessionId) {
         if !self.has_unread_live_resume(id) {
             self.running_subagents.remove(id);
@@ -3025,11 +3169,13 @@ impl ChildPollState {
     }
 
     /// Flushes a deferred cut-off clear for `id` right before a parent `send_message(id)` runs
-    /// when its ancestor resume already flushed in an earlier poll (no ancestor resume or
-    /// blocking stop remains ahead in `unread_live`, `pending_parent_sends`, `in_flight_sends`,
-    /// `popped_interrupts`, or `cut_off_awaiting_ancestor_resume`).
+    /// when its ancestor resume already flushed in an earlier poll (no child kill in
+    /// `pending_clear_child_killed`, no in-flight clear in `in_flight_cleared_cut_off`, and no
+    /// ancestor resume or blocking stop remaining ahead in `unread_live`, `pending_parent_sends`,
+    /// `in_flight_sends`, `popped_interrupts`, or `cut_off_awaiting_ancestor_resume`).
     fn maybe_flush_pending_clear_for_send(&mut self, id: &NativeSessionId) {
         if !self.pending_cleared_cut_off_nested.contains(id)
+            || self.pending_clear_child_killed.contains(id)
             || self.popped_interrupt_awaiting_boundary
             || self.cut_off_awaiting_ancestor_resume.contains(id)
             || self
@@ -3148,9 +3294,9 @@ impl ChildPollState {
     /// `unread_live`, records the clear in chronological order on the first such ancestor-resume
     /// step after the latest `seen_by_poll` stop step that cuts off or ends `id`, rather than
     /// erasing earlier or later stop steps' `cut_off_nested`. When the ancestor resume is still in
-    /// flight in `pending_calls` or left out of live output ahead of unflushed steps, records `id`
-    /// in [`pending_cleared_cut_off_nested`](Self::pending_cleared_cut_off_nested) so earlier
-    /// undelivered sends in `unread_live` are not resurrected.
+    /// flight in `pending_calls` or no ancestor ran/completed in the parent transcript during this
+    /// poll (so a left-out ancestor resume may still be ahead of an undelivered send in `parent`),
+    /// records `id` in [`pending_cleared_cut_off_nested`](Self::pending_cleared_cut_off_nested).
     fn clear_nested_stop(&mut self, id: &NativeSessionId, is_new_start: bool) {
         let was_stopped_or_cut_off = is_new_start
             || self.stopped_nested.contains(id)
@@ -3229,6 +3375,7 @@ impl ChildPollState {
                 let step = &mut self.unread_live[idx];
                 step.cut_off_nested.remove(id);
                 step.cleared_cut_off_nested.insert(id.clone());
+                self.strip_stale_re_cut_off_markers(id, idx);
                 self.remove_pending_cleared_cut_off(id);
                 self.pending_clear_child_killed.remove(id);
                 return;
@@ -3238,6 +3385,7 @@ impl ChildPollState {
             }
             let should_defer = ancestor_in_pending_calls || ancestor_not_running;
             if should_defer && (cut_off.contains(id) || (is_new_start && has_popped_interrupt)) {
+                self.strip_stale_re_cut_off_markers(id, self.unread_live.len());
                 self.pending_cleared_cut_off_nested.insert(id.clone());
                 self.pending_clear_child_killed.remove(id);
                 for call_id in in_flight_ancestor_calls {
@@ -3687,7 +3835,9 @@ impl ChildPollState {
                 let needs_pending_stop = (!self.is_told_later_before_clear(conversation)
                     && !self.stopped_subagents.contains(conversation)
                     && !self.stopped_nested.contains(conversation))
-                    || (self.answered_since_told.contains(conversation) && !has_active_nested_stop);
+                    || ((nested || self.is_told_later_before_clear(conversation))
+                        && self.answered_since_told.contains(conversation)
+                        && !has_active_nested_stop);
                 if needs_pending_stop {
                     if nested {
                         self.woken_for_idle_report.insert(conversation.clone());
@@ -3821,14 +3971,14 @@ impl ChildPollState {
                 self.running_nested.insert(conversation.clone());
             }
             self.woken_for_idle_report.insert(conversation.clone());
-            self.clear_cut_off_awaiting_under(conversation);
+            self.clear_cut_off_awaiting_under_after_wake(conversation);
         } else if !has_popped_interrupt {
             if !self.take_unawaited_direct_answer(conversation) {
                 self.running_subagents.insert(conversation.clone());
                 self.transcript_running.insert(conversation.clone());
             }
             self.woken_for_idle_report.insert(conversation.clone());
-            self.clear_cut_off_awaiting_under(conversation);
+            self.clear_cut_off_awaiting_under_after_wake(conversation);
         } else {
             self.woken_for_idle_report.insert(conversation.clone());
         }
@@ -4380,7 +4530,9 @@ impl AgyAdapter {
                                             {
                                                 continue;
                                             }
-                                            if next.is_told_later(&id) {
+                                            if next.is_told_later(&id)
+                                                || next.interrupted_subagents.contains(&id)
+                                            {
                                                 next.answered_since_told.insert(id.clone());
                                             }
                                             if next.transcript_running.remove(&id) {
@@ -4543,9 +4695,15 @@ impl AgyAdapter {
                             &mut parent_finished,
                             &mut killed_descendants,
                         );
+                        let re_cut_off: Vec<NativeSessionId> = next
+                            .popped_interrupts
+                            .iter_mut()
+                            .flat_map(|popped| std::mem::take(&mut popped.re_cut_off_pending_clear))
+                            .collect();
+                        next.clear_re_cut_off_pending_clear(&re_cut_off);
                         if let Some(last) = next.unread_live.len().checked_sub(1) {
                             // No transcript step is left to wait for.
-                            next.reach_through(last, &mut parent_finished);
+                            next.reach_through(last, &mut parent_finished, false);
                         }
                         next.settle_interrupted_nested(
                             &mut parent_finished,
@@ -4703,6 +4861,7 @@ impl AgyAdapter {
                                             next.clear_direct_unawaited_debt(&sender);
                                         }
                                         next.clear_nested_stop(&recipient, false);
+                                        next.propagate_starter_clear_to_child(&sender, &recipient);
                                         next.stopped_subagents.remove(&recipient);
                                         stopped_in_poll.remove(&recipient);
                                         stopped_by_parent.remove(&recipient);
@@ -4950,6 +5109,9 @@ impl AgyAdapter {
                                             );
                                         if is_pre_stop_pending
                                             || next.stopped_while_idle.contains(&id)
+                                            || next.popped_interrupts.iter().any(|popped| {
+                                                popped.re_cut_off_pending_clear.contains(&id)
+                                            })
                                         {
                                             stopped_in_poll.insert(id.clone());
                                             let post_clear = next.is_cleared_later(&id);
