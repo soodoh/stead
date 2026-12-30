@@ -346,8 +346,8 @@ fn a_message_that_steady_refuses_comes_back_and_is_no_sent_one() {
     type_text(&mut driver, "one");
     driver.key(KeyCode::Enter);
     // The user goes on in another Thread meanwhile, and in this one on another Device.
-    put_thread(&steady, THREAD, Some("two"));
     driver.key(alt('J'));
+    change_here(&mut driver, "two");
     let is_refusal = |event: &ClientEvent| {
         let ClientEvent::Response { outcome, .. } = event else {
             return false;
@@ -487,6 +487,7 @@ fn a_draft_changed_elsewhere_shows_unless_it_was_changed_here_too() {
     type_text(&mut driver, "from here");
     driver.tick_at(1000);
     assert_asked(&steady, &[set_draft(THREAD, "from here")]);
+    driver.wait_for(is_response);
     change(&mut driver, THREAD, "from here");
     driver.key(KeyCode::Left);
     change(&mut driver, THREAD, "from the laptop");
