@@ -1466,6 +1466,7 @@ fn one_shot_and_usage_probe_specs_and_parsers() {
     )
     .unwrap();
     let mut profile = LaunchProfile {
+        home_dir: Some("/home/dev/.gemini".into()),
         api_key: Some("k-secret".to_owned()),
         auth_method: Some(AgyAuth::ApiKey),
         ..LaunchProfile::default()
@@ -1494,7 +1495,6 @@ fn one_shot_and_usage_probe_specs_and_parsers() {
             .args
             .contains(&"--disable-slash-commands".to_owned())
     );
-    assert!(one_shot.args.contains(&"--settings".to_owned()));
 
     assert_eq!(
         adapter.parse_one_shot(br#"{"status":"SUCCESS","response":"  Short Title \n"}"#),
@@ -1527,7 +1527,6 @@ fn one_shot_and_usage_probe_specs_and_parsers() {
         Err(OutputError::Malformed(_))
     ));
 
-    profile.home_dir = Some("/home/dev/.gemini".into());
     // `agy` refuses to start with a flag that only `agy acp` has.
     profile.extra_args = vec!["--include-default-customizations".to_owned()];
     let usage_spec = adapter
@@ -1658,10 +1657,10 @@ fn one_shot_runs_in_the_profiles_home_without_the_acp_arguments() {
             // `agy -p` refuses to start with a flag that only `agy acp` has.
             extra_args: vec!["--include-default-customizations".to_owned()],
             home_dir: Some("/home/dev/.gemini-work".into()),
-            auth_method: Some(AgyAuth::Personal),
             ..LaunchProfile::default()
         },
     };
+    let home = ["--gemini_dir", "/home/dev/.gemini-work"];
     let prompt_args = [
         "-p=Summarize this",
         "--output-format",
@@ -1670,16 +1669,40 @@ fn one_shot_runs_in_the_profiles_home_without_the_acp_arguments() {
         "gemini-3.1-flash-lite",
         "--disable-slash-commands",
     ];
-    let settings = ["--settings", r#"{"auth":{"type":"oauth-personal"}}"#];
 
-    let spec = adapter.one_shot_launch_spec(&request).unwrap();
-    let home = ["--gemini_dir", "/home/dev/.gemini-work"];
-    assert_eq!(spec.args, [&home[..], &settings, &prompt_args].concat());
+    // `agy` 1.6.4 refuses `auth` in `--settings`, so every mode's settings go in the home.
+    for (auth_method, auth_type) in [
+        (AgyAuth::Personal, "oauth-personal"),
+        (AgyAuth::ApiKey, "gemini-api-key"),
+        (AgyAuth::AgentPlatform, "agent-platform"),
+    ] {
+        request.profile.auth_method = Some(auth_method);
+        let spec = adapter.one_shot_launch_spec(&request).unwrap();
+        assert_eq!(spec.args, [&home[..], &prompt_args].concat());
+        let [file] = &spec.home_files[..] else {
+            panic!("expected agy's settings, got {:?}", spec.home_files);
+        };
+        assert_eq!(
+            file.relative_path,
+            Path::new("antigravity-cli/settings.json")
+        );
+        assert_eq!(file.mode, Some(0o600));
+        let json: Value = serde_json::from_slice(&file.contents).unwrap();
+        assert_eq!(json["auth"]["type"], auth_type);
+    }
 
-    // Inline settings need no home.
+    // The settings are a file in the home, so a profile that has some needs one.
     request.profile.home_dir = None;
+    assert!(matches!(
+        adapter.one_shot_launch_spec(&request),
+        Err(LaunchError::InvalidRequest(_))
+    ));
+
+    // A profile that sets nothing needs no home.
+    request.profile.auth_method = None;
     let spec = adapter.one_shot_launch_spec(&request).unwrap();
-    assert_eq!(spec.args, [&settings[..], &prompt_args].concat());
+    assert_eq!(spec.args, prompt_args);
+    assert!(spec.home_files.is_empty(), "{:?}", spec.home_files);
 }
 
 #[test]

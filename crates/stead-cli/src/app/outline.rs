@@ -6,6 +6,7 @@
 //! folds itself. Keys and clicks move the selection, and come to an [`Outcome`] when the page has
 //! something to do.
 
+use ratatui::style::Color;
 use ratatui::text::Span;
 
 pub use super::filter_bar::FilterBar;
@@ -21,6 +22,8 @@ pub struct Outline {
     pub filter_bar: FilterBar,
     /// The groups of the open tab.
     pub groups: Vec<Group>,
+    /// What a tab of figures shows in place of groups.
+    pub figures: Option<Figures>,
     /// What it says when there are no groups.
     pub empty: String,
     /// The keys that fold and unfold a group, for the bottom line while one is selected.
@@ -33,6 +36,56 @@ pub struct Outline {
     /// Whether the screen is narrow. The tabs' names are the short ones then, and the detail
     /// isn't under its row but in a [`Sheet`].
     pub is_narrow: bool,
+}
+
+/// What a tab shows that has figures rather than rows. It scrolls as a whole.
+#[derive(Clone, Debug, Default)]
+pub struct Figures {
+    /// Its parts, from the top, with an empty line between two.
+    pub blocks: Vec<Block>,
+    /// How many lines it is scrolled down, as far as there are that many.
+    pub scroll: usize,
+}
+
+/// One part of [`Figures`].
+#[derive(Clone, Debug)]
+pub enum Block {
+    /// Lines of text, each wrapped, and whether it stands out.
+    Text(Vec<(String, Emphasis)>),
+    /// A line for each share of a whole, with a bar as long as it is large.
+    Shares(Vec<Portion>),
+    /// Labels, each with its figure.
+    Stats(Vec<(String, String)>),
+    /// A title over one bar of a whole, split into its portions, with a legend.
+    Whole(String, Vec<Portion>),
+}
+
+/// How much a line of text stands out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emphasis {
+    /// Ordinary text.
+    Plain,
+    /// The most important one.
+    Strong,
+    /// An aside.
+    Dim,
+}
+
+/// A portion of a whole.
+#[derive(Clone, Debug)]
+pub struct Portion {
+    /// What it is called.
+    pub name: String,
+    /// What its bar is drawn with.
+    pub glyph: char,
+    /// The bar's color, if it has one of its own.
+    pub color: Option<Color>,
+    /// How large it is, in the whole's unit.
+    pub value: u64,
+    /// Its size as text.
+    pub figure: String,
+    /// Its share of the whole as text.
+    pub percent: String,
 }
 
 /// What a tab is called.

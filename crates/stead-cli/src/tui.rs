@@ -171,6 +171,12 @@ fn copy_for_program(write: &ClipboardWrite) -> CopyToClipboard<&[u8]> {
     }
 }
 
+/// The IANA name of the time zone that this machine is in, or UTC where it has none to give.
+fn time_zone() -> String {
+    let zone = jiff::tz::TimeZone::system();
+    zone.iana_name().unwrap_or("UTC").to_owned()
+}
+
 fn tick() -> AppInput {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -196,7 +202,9 @@ pub(crate) fn run(
     let client_state = ClientStateFile::new(files.client_state);
     // What can't be read is as good as forgotten. If it can't be written either, the app says so.
     let home = std::env::var("HOME").ok();
-    let mut app = App::new(cwd, client_state.load().unwrap_or_default()).with_home(home);
+    let mut app = App::new(cwd, client_state.load().unwrap_or_default())
+        .with_home(home)
+        .with_time_zone(time_zone());
 
     let opener = Opener::default();
     let outside = Outside {

@@ -160,6 +160,11 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (PAGES, "F", Action::FilterPage),
     (PAGES, "o", Action::OpenLink),
     (PAGES, "Esc", Action::Close),
+    (
+        &[Context::OnPage(Page::Usage)],
+        "t",
+        Action::ToggleUsageUnit,
+    ),
     (&[Context::Settings], "o", Action::OverrideSetting),
     (&[Context::Settings], "x", Action::ClearSetting),
     (&[Context::Settings], "a", Action::AddProfile),
