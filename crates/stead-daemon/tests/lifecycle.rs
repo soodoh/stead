@@ -120,8 +120,7 @@ impl Internal {
             ok(client, RequestBody::TestIncrement),
             ResponseBody::TestIncremented { count: 0 }
         );
-        let value = result.lock().unwrap().take().unwrap();
-        value
+        result.lock().unwrap().take().unwrap()
     }
 }
 
