@@ -3330,7 +3330,21 @@ fn worktree_cleanup_recomputes_setup_failed_state_fails_closed_on_head_error_and
         &["clone", "-q", "--bare", utf8(&world.repo), utf8(&upstream)],
     );
     git(&world.repo, &["remote", "add", "upstream", utf8(&upstream)]);
+    // Git 2.48+ creates `refs/remotes/upstream/HEAD` automatically on fetch unless disabled.
+    git(
+        &world.repo,
+        &["config", "remote.upstream.followRemoteHEAD", "never"],
+    );
     git(&world.repo, &["fetch", "-q", "upstream"]);
+    git(
+        &world.repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            "-d",
+            "refs/remotes/upstream/HEAD",
+        ],
+    );
     let (steady, client) = world.start_with_project();
     let project_id = steady
         .database()
@@ -3373,6 +3387,15 @@ fn worktree_cleanup_recomputes_setup_failed_state_fails_closed_on_head_error_and
         ],
     );
     git(&world.repo, &["fetch", "-q", "upstream"]);
+    git(
+        &world.repo,
+        &[
+            "update-ref",
+            "--no-deref",
+            "-d",
+            "refs/remotes/upstream/HEAD",
+        ],
+    );
     assert!(
         !has_ref(&world.repo, "refs/remotes/upstream/HEAD"),
         "upstream/HEAD should be absent to exercise fallback"
