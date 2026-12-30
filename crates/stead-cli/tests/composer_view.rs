@@ -799,6 +799,8 @@ fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
             driver.wait_for(is_response);
         }
         change_here(&mut driver, "from the phone");
+        assert_eq!(first_row(&driver), *saves.last().unwrap(), "{saves:?}");
+        driver.tick_at(1000 * i64::try_from(saves.len()).unwrap() + 500);
         assert_eq!(first_row(&driver), "from the phone", "{saves:?}");
         driver.tick_at(9000);
         assert_asked(&steady, &expected);
@@ -816,8 +818,193 @@ fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
     driver.key(KeyCode::Backspace);
     driver.wait_for(is_response);
     change_here(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "");
+    driver.tick_at(1500);
     assert_eq!(first_row(&driver), "from the phone");
     assert_asked(&steady, &[set_draft(THREAD, "a"), set_draft(THREAD, "")]);
+}
+
+#[test]
+fn a_remote_change_does_not_drain_unanswered_or_later_saves() {
+    for answered_first in [false, true] {
+        let steady = a_steady();
+        accept_all(&steady);
+        put_thread(&steady, THREAD, Some("old"));
+        let mut driver = open(&steady);
+        type_text(&mut driver, "!");
+        driver.tick_at(1000);
+        driver.key(KeyCode::Esc);
+        type_text(&mut driver, "cc");
+        let expected = [set_draft(THREAD, "old!"), set_draft(THREAD, "")];
+        assert_asked(&steady, &expected);
+        if answered_first {
+            driver.wait_for(is_response);
+            driver.wait_for(is_response);
+        }
+        // Another Device cleared the Draft before our first save's record arrived.
+        change_here(&mut driver, "");
+        if !answered_first {
+            driver.wait_for(is_response);
+            driver.wait_for(is_response);
+        }
+        // The record of our first save must not resurrect the deleted text.
+        change_here(&mut driver, "old!");
+        assert_eq!(first_row(&driver), "", "answered_first={answered_first}");
+        change_here(&mut driver, "");
+        assert_eq!(first_row(&driver), "", "answered_first={answered_first}");
+        change_here(&mut driver, "from the laptop");
+        assert_eq!(
+            first_row(&driver),
+            "from the laptop",
+            "answered_first={answered_first}"
+        );
+        driver.tick_at(3000);
+        assert_asked(&steady, &expected);
+    }
+}
+
+#[test]
+fn a_remote_change_matching_a_save_does_not_misattribute_later_answers() {
+    // Third save refused after another Device saved "b" ahead of all three answers.
+    let steady = a_steady();
+    let mut seen_b = 0usize;
+    steady.respond_with(move |body, _| {
+        let RequestBody::ThreadSetDraft { text, .. } = body else {
+            return None;
+        };
+        if text.as_deref() == Some("b") {
+            seen_b += 1;
+            if seen_b == 2 {
+                return Some(Outcome::Error(RequestError {
+                    code: ErrorCode::InvalidMessage,
+                    message: "too long".to_owned(),
+                }));
+            }
+        }
+        Some(Outcome::Result(ResponseBody::ThreadDraftSet))
+    });
+    let mut driver = open(&steady);
+    type_text(&mut driver, "b");
+    driver.tick_at(1000);
+    type_text(&mut driver, "c");
+    driver.tick_at(2000);
+    driver.key(KeyCode::Backspace);
+    driver.tick_at(3000);
+    let expected = ["b", "bc", "b"].map(|text| set_draft(THREAD, text));
+    assert_asked(&steady, &expected);
+    change_here(&mut driver, "b");
+    for _ in 0..3 {
+        driver.wait_for(is_response);
+    }
+    change_here(&mut driver, "bc");
+    // The refused third save must not remain stuck in `saving.asked`.
+    type_text(&mut driver, "c");
+    driver.tick_at(4000);
+    assert_asked(&steady, &expected);
+    change_here(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "from the phone");
+
+    // Disconnect before the third save is answered, with a Snapshot that only has the second.
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "b");
+    driver.tick_at(1000);
+    type_text(&mut driver, "c");
+    driver.tick_at(2000);
+    driver.key(KeyCode::Backspace);
+    driver.tick_at(3000);
+    assert_asked(&steady, &expected);
+    change_here(&mut driver, "b");
+    driver.wait_for(is_response);
+    driver.wait_for(is_response);
+    connect_again(&mut driver);
+    start_index_over(&mut driver, "bc");
+    assert_eq!(first_row(&driver), "b");
+    driver.wait_for(is_response);
+    change_here(&mut driver, "b");
+    assert_eq!(first_row(&driver), "b");
+    change_here(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "from the phone");
+    driver.tick_at(5000);
+    assert_asked(&steady, &expected);
+}
+
+#[test]
+fn a_retried_save_followed_by_a_clear_does_not_resurrect_stale_text() {
+    for cleared_before_disconnect in [true, false] {
+        let steady = a_steady();
+        accept_all(&steady);
+        let mut driver = open(&steady);
+        type_text(&mut driver, "a");
+        driver.tick_at(1000);
+        if cleared_before_disconnect {
+            driver.key(KeyCode::Backspace);
+            assert_asked(&steady, &[set_draft(THREAD, "a"), set_draft(THREAD, "")]);
+        } else {
+            assert_asked(&steady, &[set_draft(THREAD, "a")]);
+        }
+        connect_again(&mut driver);
+        start_index_over(&mut driver, "");
+        driver.wait_for(is_response);
+        if !cleared_before_disconnect {
+            driver.key(KeyCode::Backspace);
+        }
+        driver.wait_for(is_response);
+        // Steady applied both fresh: the first record must not refill the cleared composer.
+        change_here(&mut driver, "a");
+        assert_eq!(
+            first_row(&driver),
+            "",
+            "cleared_before_disconnect={cleared_before_disconnect}"
+        );
+        change_here(&mut driver, "");
+        assert_eq!(
+            first_row(&driver),
+            "",
+            "cleared_before_disconnect={cleared_before_disconnect}"
+        );
+        change_here(&mut driver, "from the laptop");
+        assert_eq!(
+            first_row(&driver),
+            "from the laptop",
+            "cleared_before_disconnect={cleared_before_disconnect}"
+        );
+        driver.tick_at(3000);
+        assert_asked(&steady, &[set_draft(THREAD, "a"), set_draft(THREAD, "")]);
+    }
+}
+
+#[test]
+fn a_retried_save_waits_for_its_record_before_taking_an_earlier_remote_change() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "my");
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "a mine");
+    driver.tick_at(1000);
+    assert_asked(&steady, &[set_draft(THREAD, "my mine")]);
+    connect_again(&mut driver);
+    // Steady handled our retried save after another Device's change, so its response arrives
+    // before the remote change and our own change.
+    driver.wait_for(is_response);
+    change_here(&mut driver, "from the laptop");
+    assert_eq!(first_row(&driver), "my mine");
+    change_here(&mut driver, "my mine");
+    assert_eq!(first_row(&driver), "my mine");
+    // Undo was not polluted by a transient replacement with the remote text.
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "u");
+    assert_eq!(first_row(&driver), "my");
+    driver.key(control('r'));
+    assert_eq!(first_row(&driver), "my mine");
+    driver.tick_at(2000);
+    assert_eq!(first_row(&driver), "my mine");
+    change_here(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "from the phone");
+    driver.tick_at(4000);
+    assert_asked(&steady, &[set_draft(THREAD, "my mine")]);
 }
 
 #[test]

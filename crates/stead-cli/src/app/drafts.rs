@@ -37,17 +37,33 @@ pub(super) struct Saving {
 #[derive(Debug)]
 struct Asked {
     text: String,
-    /// Whether it has said that it saved it. The record comes after that.
-    answered: bool,
-    /// Whether the connection was lost before it had, so that it was asked again on the next. It
-    /// may have saved the text the first time, and then maybe no record comes any more.
-    again: bool,
+    state: AskedState,
+}
+
+/// How far Steady is with one saved text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AskedState {
+    /// Sent on this connection; Steady hasn't answered yet.
+    Sent,
+    /// Sent before the connection was lost; Steady will be asked again and may have saved it the
+    /// first time.
+    Retrying,
+    /// Steady answered that it saved it; its record is still expected.
+    Answered,
+    /// Steady answered, but no record may come: either it was retried after a disconnect, or it
+    /// matched the record behind another uncertain save.
+    Uncertain,
 }
 
 impl Asked {
+    /// Whether Steady has answered that it saved the text.
+    fn is_answered(&self) -> bool {
+        matches!(self.state, AskedState::Answered | AskedState::Uncertain)
+    }
+
     /// Whether the record of the text may be waited for in vain.
     fn is_uncertain(&self) -> bool {
-        self.answered && self.again
+        self.state == AskedState::Uncertain
     }
 }
 
@@ -55,16 +71,28 @@ impl Saving {
     /// The first text like this that Steady hasn't answered.
     fn unanswered(&self, text: &str) -> Option<usize> {
         let mut asked = self.asked.iter();
-        asked.position(|it| !it.answered && it.text == text)
+        asked.position(|it| !it.is_answered() && it.text == text)
     }
 
-    /// Forgets the texts up to the last one that the record, which has `draft`, already had. No
-    /// other comes of saving that.
+    /// Forgets leading answered texts that already match the record's `draft`, since no change
+    /// comes of saving them. An answered match behind an uncertain prefix is marked uncertain
+    /// instead, so freshly applied retried saves still match their changes while deduped saves and
+    /// follow-up no-ops settle together after [`RECORD_AFTER`].
     fn forget_unchanged(&mut self, draft: &str) {
-        let is_past = |it: &&Asked| it.answered && (it.again || it.text == draft);
-        let past = self.asked.iter().take_while(is_past).count();
-        let same = self.asked[..past].iter().rposition(|it| it.text == draft);
-        self.asked.drain(..same.map_or(0, |at| at + 1));
+        let same = self
+            .asked
+            .iter()
+            .take_while(|it| it.is_answered() && it.text == draft)
+            .count();
+        self.asked.drain(..same);
+        for asked in &mut self.asked {
+            match asked.state {
+                AskedState::Sent | AskedState::Retrying => break,
+                AskedState::Uncertain => {}
+                AskedState::Answered if asked.text == draft => asked.state = AskedState::Uncertain,
+                AskedState::Answered => break,
+            }
+        }
     }
 
     /// Gives up on the records of these texts if they may all be waited for in vain. Returns the
@@ -125,8 +153,7 @@ impl App {
             let saving = self.saving.entry(thread_id.clone()).or_default();
             saving.asked.push(Asked {
                 text: draft.clone(),
-                answered: false,
-                again: false,
+                state: AskedState::Sent,
             });
             saving.refused = None;
             Effect::Request(RequestBody::ThreadSetDraft {
@@ -147,7 +174,10 @@ impl App {
         let Some(at) = saving.unanswered(text) else {
             return;
         };
-        saving.asked[at].answered = true;
+        saving.asked[at].state = match saving.asked[at].state {
+            AskedState::Retrying => AskedState::Uncertain,
+            AskedState::Sent | AskedState::Answered | AskedState::Uncertain => AskedState::Answered,
+        };
         saving.since_answer = Duration::ZERO;
         saving.forget_unchanged(self.index.draft(id).unwrap_or_default());
     }
@@ -173,8 +203,10 @@ impl App {
     /// hasn't answered.
     pub(super) fn drafts_cut_off(&mut self) {
         let asked = self.saving.values_mut().flat_map(|it| &mut it.asked);
-        for asked in asked.filter(|it| !it.answered) {
-            asked.again = true;
+        for asked in asked {
+            if asked.state == AskedState::Sent {
+                asked.state = AskedState::Retrying;
+            }
         }
     }
 
@@ -208,7 +240,7 @@ impl App {
         let before = ids.map(|id| {
             // The records that come have in them all that Steady has answered.
             let asked = self.saving.get(&id).map(|it| it.asked.iter());
-            let answered = asked.and_then(|mut it| it.rfind(|it| it.answered));
+            let answered = asked.and_then(|mut it| it.rfind(|it| it.is_answered()));
             let draft = match answered {
                 Some(asked) => &asked.text,
                 None => self.index.draft(&id).unwrap_or_default(),
@@ -219,7 +251,7 @@ impl App {
         let before: Vec<_> = before.collect();
         change(self);
         for saving in self.saving.values_mut() {
-            saving.asked.retain(|it| !it.answered);
+            saving.asked.retain(|it| !it.is_answered());
         }
         for (id, before) in before {
             self.take_draft(&id, &before);
@@ -233,21 +265,26 @@ impl App {
             _ => return,
         };
         // The records of what was saved from here come after the answers, and in order.
-        let mut before = before.to_owned();
         if let Some(saving) = self.saving.get_mut(id) {
-            if let Some(own) = saving.asked.iter().position(|asked| asked.text == draft) {
+            let limit = saving
+                .asked
+                .iter()
+                .take_while(|it| it.is_uncertain())
+                .count();
+            let end = (limit + 1).min(saving.asked.len());
+            if let Some(own) = saving.asked[..end]
+                .iter()
+                .position(|it| it.is_answered() && it.text == draft)
+            {
                 saving.asked.drain(..=own);
                 saving.forget_unchanged(draft);
                 return;
             }
             if !saving.asked.is_empty() {
-                match saving.give_up() {
-                    Some(last) => before = last,
-                    None => return,
-                }
+                return;
             }
         }
-        self.show_draft(id, &before);
+        self.show_draft(id, before);
     }
 
     /// Puts the Draft of a Thread's record in its composer, if that still has the one `before` it.
