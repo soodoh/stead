@@ -89,18 +89,33 @@ pub fn put_back(
     Ok(())
 }
 
+/// Drops the messages that went out as `item_id` (used when an archived Thread rejects a requeue).
+pub fn drop_item(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM stead_messages WHERE thread_id = ?1 AND item_id = ?2")?
+        .execute([thread_id.as_str(), item_id.as_str()])?;
+    Ok(())
+}
+
 /// Drops the messages with a reason of this kind. One that was sent can't come back to wait any more.
 pub fn forget(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     kind: &SteadReasonKind,
 ) -> rusqlite::Result<()> {
-    tx.prepare_cached(
-        "DELETE FROM stead_messages WHERE thread_id = ?1 AND EXISTS (
-             SELECT 1 FROM json_each(reasons) WHERE value ->> '$.type' = json_extract(?2, '$')
-         )",
-    )?
-    .execute([thread_id.as_str(), &json::encode(kind)?])?;
+    let dropped = tx
+        .prepare_cached(
+            "DELETE FROM stead_messages WHERE thread_id = ?1 AND EXISTS (
+                 SELECT 1 FROM json_each(reasons) WHERE value ->> '$.type' = json_extract(?2, '$')
+             )",
+        )?
+        .execute([thread_id.as_str(), &json::encode(kind)?])?;
+    if dropped > 0 {
+        tx.recheck_archive();
+    }
     Ok(())
 }
 
@@ -109,5 +124,19 @@ pub fn withdraw(tx: &mut WriteTx<'_>, id: SteadMessageId) -> rusqlite::Result<bo
     let dropped = tx
         .prepare_cached("DELETE FROM stead_messages WHERE id = ?1 AND item_id IS NULL")?
         .execute([id.0])?;
+    if dropped > 0 {
+        tx.recheck_archive();
+    }
     Ok(dropped > 0)
+}
+
+/// Drops every message waiting to go out for a Thread (such as when archiving by hand).
+pub fn clear_waiting(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    let dropped = tx
+        .prepare_cached("DELETE FROM stead_messages WHERE thread_id = ?1 AND item_id IS NULL")?
+        .execute([thread_id.as_str()])?;
+    if dropped > 0 {
+        tx.recheck_archive();
+    }
+    Ok(())
 }

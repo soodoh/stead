@@ -27,10 +27,11 @@ use stead_protocol::terminal::{
 };
 
 use crate::connections::{ConnectionId, ViewSink};
-use crate::database::WriteTx;
 use crate::database::holders::{self, Holder, HolderState};
 use crate::database::terminals::{self as db_terminals, StoredTerminal};
+use crate::database::{WriteTx, environment_index};
 use crate::random;
+use stead_protocol::terminal::TERMINAL_RECORD_KIND;
 
 use super::open::remove_file_if_present;
 use super::parked::ParkedViews;
@@ -1045,8 +1046,10 @@ impl PtyRunner {
         let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
         let removed = self.context.database.write(move |tx| {
             if record.ephemeral {
-                db_terminals::publish_record(tx, &record, now)?;
-                db_terminals::delete_index_record(tx, &record.id, now)?;
+                if environment_index::get(tx, TERMINAL_RECORD_KIND, record.id.as_str())?.is_some() {
+                    db_terminals::publish_record(tx, &record, now)?;
+                    db_terminals::delete_index_record(tx, &record.id, now)?;
+                }
             } else if db_terminals::get(tx, &record.id)?.is_some() {
                 db_terminals::publish_record(tx, &record, now)?;
                 db_terminals::delete(tx, &record.id, now)?;
@@ -1327,7 +1330,7 @@ impl PtyRunner {
             if let Err(error) = self
                 .context
                 .database
-                .write(move |tx| db_terminals::publish_record(tx, &record, now))
+                .write(move |tx| publish_ephemeral_if_present(tx, &record, now))
             {
                 tracing::warn!(terminal_id = %self.record.id, %error, "cannot publish ephemeral Terminal record");
             }
@@ -1359,9 +1362,20 @@ impl PtyRunner {
             let _ = self
                 .context
                 .database
-                .write(move |tx| db_terminals::publish_record(tx, &record, now));
+                .write(move |tx| publish_ephemeral_if_present(tx, &record, now));
         }
     }
+}
+
+fn publish_ephemeral_if_present(
+    tx: &mut WriteTx<'_>,
+    record: &TerminalRecord,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    if environment_index::get(tx, TERMINAL_RECORD_KIND, record.id.as_str())?.is_some() {
+        db_terminals::publish_record(tx, record, now)?;
+    }
+    Ok(())
 }
 
 enum LoopAction {
@@ -1593,4 +1607,78 @@ pub(super) fn terminal_environment(
         env.insert("STEAD_THREAD".to_owned(), thread_id.to_owned());
     }
     (remove, env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{Database, MIGRATIONS};
+    use stead_protocol::project::ProjectId;
+
+    #[test]
+    fn publish_ephemeral_if_present_never_resurrects_deleted_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "stead-runner-ephemeral-{}",
+            random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(1_000).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let now = Timestamp::from_unix_millis(2_000).unwrap();
+        let mut record = TerminalRecord {
+            id: TerminalId::new("term-eph-1"),
+            project_id: Some(ProjectId::new("proj-1")),
+            thread_id: None,
+            kind: TerminalKind::Shell,
+            title: Some("popup".to_owned()),
+            cwd: "/tmp".to_owned(),
+            foreground_program: None,
+            size: TerminalSize::new(80, 24).unwrap(),
+            state: TerminalState::Running,
+            ephemeral: true,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+            on_exit: TerminalOnExit::Close,
+        };
+        let initial = record.clone();
+        db.write(move |tx| db_terminals::publish_record(tx, &initial, now))
+            .unwrap();
+
+        // While present, updates publish normally.
+        record.output_count = 1;
+        let updated = record.clone();
+        db.write(move |tx| publish_ephemeral_if_present(tx, &updated, now))
+            .unwrap();
+        let stored = db
+            .read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, "term-eph-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["output_count"], 1);
+
+        // After deletion, output updates and exits must not resurrect the record.
+        db.write(move |tx| {
+            db_terminals::delete_index_record(tx, &TerminalId::new("term-eph-1"), now)
+        })
+        .unwrap();
+        record.output_count = 2;
+        record.state = TerminalState::Ended {
+            reason: TerminalEndReason::Exited { code: 0 },
+        };
+        let after_delete = record.clone();
+        db.write(move |tx| publish_ephemeral_if_present(tx, &after_delete, now))
+            .unwrap();
+        assert!(
+            db.read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, "term-eph-1"))
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

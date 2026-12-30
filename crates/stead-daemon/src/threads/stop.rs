@@ -101,7 +101,7 @@ fn hold_pending_after_probe(
 
 /// Ends everything that a Thread does, along with its Harness's process. The messages that the
 /// agent hasn't read are over too, but one that is sent from now on goes to the next process.
-fn end_all(
+pub(super) fn end_all(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     profiles: &Profiles,

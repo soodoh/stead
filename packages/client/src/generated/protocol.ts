@@ -1688,7 +1688,47 @@ thread_id: ThreadId,
 /**
  * The seq of the last entry that was read.
  */
-seq: number, } | { "type": "thread_link", 
+seq: number, } | { "type": "thread_pin", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_unpin", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_archive", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_unarchive", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_delete", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Whether to request optional removal of the Thread's Worktree in the cleanup hook.
+ */
+remove_worktree?: boolean | null, } | { "type": "thread_set_draft", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The unsent composer text, at most [`MAX_MESSAGE_LEN`] bytes long, or `None` to clear.
+ */
+text?: string | null, } | { "type": "thread_rename", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * Its new title: not blank and at most [`MAX_TITLE_LEN`] bytes long, or `None` to clear.
+ */
+title?: string | null, } | { "type": "thread_link", 
 /**
  * The Thread.
  */
@@ -2020,7 +2060,7 @@ labeled_turns?: Array<DiffTurnLabel> | null, } | { "type": "thread_setup_retried
 /**
  * When Steady will try to resume the Thread.
  */
-resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *

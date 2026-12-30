@@ -72,6 +72,7 @@ pub fn set_refused(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Resu
     )?
     .execute(params![thread_id.as_str(), STATUS_REFUSED])?;
     tx.usage_limits_changed();
+    tx.recheck_archive();
     Ok(())
 }
 
@@ -82,6 +83,7 @@ pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<boo
         .execute([thread_id.as_str()])?;
     if deleted > 0 {
         tx.usage_limits_changed();
+        tx.recheck_archive();
     }
     Ok(deleted > 0)
 }

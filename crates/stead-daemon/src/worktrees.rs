@@ -39,7 +39,7 @@ use crate::projects::{Clones, git as project_git};
 use crate::random;
 use crate::settings::Settings;
 use crate::settings::sections::{self, NewWorkspace};
-use crate::terminals::{SpawnWorktreeSetup, Terminals};
+use crate::terminals::{ARCHIVED_THREAD_REFUSAL, SpawnWorktreeSetup, Terminals};
 use crate::threads::{self, index, refuse};
 use crate::upgrade::Upgrader;
 
@@ -874,9 +874,12 @@ impl Work {
         }
         let (project, thread_id) = context.database.read(|connection| {
             let project = db_projects::by_path(connection, &worktree.repo)?;
-            // Only an open Thread has Tabs.
+            // Only an open, unarchived Thread has setup Tabs.
             let thread_id = match (&project, &worktree.setup_thread_id) {
-                (Some(project), Some(thread_id)) => {
+                (Some(project), Some(thread_id))
+                    if db_threads::metadata(connection, thread_id)?
+                        .is_some_and(|meta| meta.archived_at.is_none()) =>
+                {
                     open_items::thread_layout(connection, &project.id, thread_id)?
                         .map(|_| thread_id.clone())
                 }
@@ -888,17 +891,46 @@ impl Work {
             let reason = "its Project was removed".to_owned();
             return self.settle(worktree, Err(reason));
         };
-        let spawned = self.terminals.spawn_worktree_setup(SpawnWorktreeSetup {
-            project_id: project.id,
-            thread_id,
+        let mut spawned = self.terminals.spawn_worktree_setup(SpawnWorktreeSetup {
+            project_id: project.id.clone(),
+            thread_id: thread_id.clone(),
             worktree_id: Some(worktree.id),
             cwd: PathBuf::from(&worktree.path),
-            command,
+            command: command.clone(),
             on_exit: TerminalOnExit::Keep,
             tab_name: Some(SETUP_TAB.to_owned()),
             size: None,
             on_ended: None,
         });
+        // If `setup_thread_id` was archived or deleted concurrently while spawning, retry without
+        // attaching to a Thread (only while the Worktree is still in `SetupDue`) so a shared
+        // Worktree does not spuriously fail setup or leak a duplicate setup Terminal.
+        let thread_unavailable = matches!(
+            &spawned,
+            Err(err)
+                if err.code == ErrorCode::UnknownThread
+                    || (err.code == ErrorCode::TerminalSpawnFailed
+                        && err.message == ARCHIVED_THREAD_REFUSAL)
+        );
+        if thread_unavailable
+            && thread_id.is_some()
+            && context.database.read(|connection| {
+                Ok(db_worktrees::get(connection, worktree.id)?
+                    .is_some_and(|wt| wt.stage == Stage::SetupDue))
+            })?
+        {
+            spawned = self.terminals.spawn_worktree_setup(SpawnWorktreeSetup {
+                project_id: project.id,
+                thread_id: None,
+                worktree_id: Some(worktree.id),
+                cwd: PathBuf::from(&worktree.path),
+                command,
+                on_exit: TerminalOnExit::Keep,
+                tab_name: Some(SETUP_TAB.to_owned()),
+                size: None,
+                on_ended: None,
+            });
+        }
         match spawned {
             Ok(_) => Ok(()),
             Err(error) => self.settle(worktree, Err(error.message)),

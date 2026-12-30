@@ -42,8 +42,19 @@ pub struct ThreadIndexRecord {
     /// The Thread it was forked from or delegated by, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ThreadId>,
+    /// Whether the Thread is pinned to the top of its list.
+    pub pinned: bool,
+    /// Whether the Thread is archived.
+    pub archived: bool,
     /// Whether no message or Turn has happened in it yet.
     pub empty: bool,
+    /// Unsent composer text synced across Devices, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// The Thread log seq up to which the user has read, shared across Devices.
+    pub read_seq: u64,
+    /// The seq of the last entry currently in the Thread's log (0 when empty).
+    pub head_seq: u64,
     /// Live capabilities of the running Harness session (empty when no process runs), using the
     /// serde names of `stead_harness::Capability`.
     pub capabilities: Vec<String>,
@@ -91,6 +102,7 @@ pub fn publish(
     };
     let session = harness_sessions::current_optional(tx, thread_id)?;
     let empty = !thread_log::has_conversation(tx, thread_id)?;
+    let head_seq = thread_log::last_seq(tx, thread_id)?.unwrap_or(0);
     let thread = meta.thread;
     let profile = profiles.find(&thread.profile).ok();
     let report = session.as_ref().and_then(|s| s.model_options.as_ref());
@@ -147,7 +159,12 @@ pub fn publish(
         background_work,
         project_id: thread.project_id,
         parent_id,
+        pinned: meta.pinned,
+        archived: meta.archived_at.is_some(),
         empty,
+        draft: meta.draft,
+        read_seq: meta.read_seq,
+        head_seq,
         capabilities,
         model: thread.model,
         effort: thread.effort,

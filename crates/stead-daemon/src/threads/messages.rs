@@ -10,7 +10,7 @@ use stead_protocol::thread_log::{
 
 use super::stead_messages::forget_interrupted_turn;
 use super::{
-    add_item_as, fresh_command_id, fresh_id, index, next_message_session, queue, refuse,
+    add_item_as, fresh_command_id, fresh_id, index, lifecycle, next_message_session, queue, refuse,
     unknown_thread,
 };
 use crate::database::thread_log::{self, NewEntry};
@@ -230,7 +230,7 @@ pub(super) fn deliver(
     let item_id = message.id.clone();
     write_and_send(tx, thread_id, message, delivery, now)?;
     queue::release(tx, thread_id, now)?;
-    threads::touch_activity(tx, thread_id, now)?;
+    lifecycle::on_owner_message(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadSent {
         item_id,

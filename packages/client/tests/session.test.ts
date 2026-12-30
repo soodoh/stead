@@ -438,6 +438,16 @@ describe("ClientSession (sans-IO core)", () => {
 				thread_id,
 				work_id: "bg-1",
 			},
+			{ type: "thread_pin", thread_id },
+			{ type: "thread_unpin", thread_id },
+			{ type: "thread_archive", thread_id },
+			{ type: "thread_unarchive", thread_id },
+			{ type: "thread_delete", thread_id },
+			{ type: "thread_delete", thread_id, remove_worktree: true },
+			{ type: "thread_set_draft", thread_id, text: "draft" },
+			{ type: "thread_set_draft", thread_id },
+			{ type: "thread_rename", thread_id, title: "title" },
+			{ type: "thread_rename", thread_id },
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}

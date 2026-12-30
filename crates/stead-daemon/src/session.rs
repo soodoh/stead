@@ -175,7 +175,29 @@ impl Requests for SteadyRequests {
                 threads::queue::send_now(tx, &thread_id, &item_id, profiles, now)
             }
             RequestBody::ThreadMarkRead { thread_id, seq } => {
-                threads::mark_read(tx, &thread_id, seq)
+                threads::mark_read(tx, &thread_id, seq, profiles, now)
+            }
+            RequestBody::ThreadPin { thread_id } => {
+                threads::lifecycle::pin(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadUnpin { thread_id } => {
+                threads::lifecycle::unpin(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadArchive { thread_id } => {
+                threads::lifecycle::archive(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadUnarchive { thread_id } => {
+                threads::lifecycle::unarchive(tx, &thread_id, profiles, now)
+            }
+            RequestBody::ThreadDelete {
+                thread_id,
+                remove_worktree,
+            } => threads::lifecycle::delete(tx, &thread_id, remove_worktree, profiles, now),
+            RequestBody::ThreadSetDraft { thread_id, text } => {
+                threads::lifecycle::set_draft(tx, &thread_id, text, profiles, now)
+            }
+            RequestBody::ThreadRename { thread_id, title } => {
+                threads::lifecycle::rename(tx, &thread_id, title, profiles, now)
             }
             RequestBody::ThreadLink { thread_id, url } => forge::link(tx, &thread_id, &url, now),
             RequestBody::ApprovalAnswer {
