@@ -7,8 +7,8 @@
 //! enumerated or drawn from a fixed seed, so each run plays the same histories.
 //!
 //! A failure prints its history as a call of [`play`], to paste into a test here. A history that
-//! runs into a known defect isn't played: the rules that record a [`Defect`] find it. To fix one,
-//! remove what records it and make the tests pass.
+//! runs into a known defect isn't played: each [`Rule`] finds some of those of one [`Defect`].
+//! To fix one, remove its rules and make the tests pass.
 //!
 //! The model does what agy 1.6.4 was seen to do with nested Subagents (#822):
 //!
@@ -37,6 +37,7 @@ mod home;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
+use std::num::NonZero;
 use std::ops::{Index, IndexMut};
 use std::path::Path;
 
@@ -270,21 +271,9 @@ impl Truth {
     }
 }
 
-macro_rules! defects {
-    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
-        /// A known defect or untellable order that makes some histories fail.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum Defect {
-            $( $(#[$meta])* $variant, )+
-        }
-
-        impl Defect {
-            const ALL: &[Self] = &[$(Self::$variant),+];
-        }
-    };
-}
-
-defects! {
+/// A known defect or untellable order that makes some histories fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Defect {
     /// <https://github.com/soodoh/stead/issues/813>: a nested Subagent that the session's own agent
     /// messaged still counts as running after it answered. If one poll reads the message and an
     /// earlier answer, the new run counts as finished instead.
@@ -300,11 +289,9 @@ defects! {
     ///   between them, or a kill read before the preceding root message that started the run), or
     ///   any unread non-live stop of an idle nested Subagent is followed by a live root message
     ///   and a live stop before a poll reads the stop;
-    /// - a poll runs while a live root message to a cut-off nested Subagent is already reported
-    ///   and the earlier starter message that cleared its cut-off is still unwritten;
-    /// - a poll reads a post-interrupt child-transcript `Start`, `Message`, or `Answer` wake while
-    ///   the transcripts and live output still match a pre-interrupt order: (1) `Nested` flushes
-    ///   `Start(Deep)`, `Message(Nested, Deep)`, or `Answer(Deep)` while `Child` has not yet
+    /// - a poll reads a post-interrupt child-transcript `Start` or `Message` while the
+    ///   transcripts and live output still match a pre-interrupt order: (1) `Nested` flushes
+    ///   `Start(Deep)` or `Message(Nested, Deep)` while `Child` has not yet
     ///   flushed `Message(Child, Nested)` (and either `Child` has not flushed post-interrupt
     ///   `sender=parent` or `Parent` has not flushed the interrupt boundary) and the `Interrupt`
     ///   is known, so all four transcripts match `Message(Child, Nested)` and `Nested`'s record
@@ -312,9 +299,7 @@ defects! {
     ///   `Message(Child, Nested)` after a live `Interrupt` whose `CANCELED` and `USER_INPUT`
     ///   records are both still unread on `Parent` and a `Message(Parent, Child)` that is neither
     ///   live-reported nor read on `Parent`, so `Parent` and `Child` match `Message(Parent,
-    ///   Child)` and `Child`'s call happening before the live `Interrupt`; or a poll reads a
-    ///   post-stop `Answer` before an earlier non-live stop of that running Subagent has been
-    ///   read;
+    ///   Child)` and `Child`'s call happening before the live `Interrupt`;
     /// - a single run ended by a nested Subagent's answer received both a root `send_message` and
     ///   a starter `send_message` that was still unread before an ancestor stop (indistinguishable
     ///   from two runs where the root message arrived after the answer);
@@ -340,7 +325,7 @@ defects! {
     CanceledLeavesDirectRunning,
     /// A transcript-only `Interrupt` (no live `Interrupt`) whose `CANCELED` or `STOPPED_NOTICE`
     /// record is read in a poll *after* an earlier poll already read a post-interrupt
-    /// child-transcript `Start`, `Message`, or `Answer` wake causes
+    /// child-transcript `Start` or `Message` causes
     /// `AgyAdapter::apply_transcript_only_interrupt` to stop and cut off that later run (falsely
     /// emitting `Stopped` while it runs or on a same-poll answer waking an idle starter, cutting
     /// it off from a later `Message(Parent, target)` if it already answered, or merging a
@@ -363,6 +348,55 @@ defects! {
     /// `has_pending_live_stop` and `stopped_while_idle`), so a later poll reading a pre-stop wake
     /// from its own Subagent drops `Stopped` at `adapter.rs:3199`.
     UnreadStartStoppedWhileIdle,
+}
+
+macro_rules! rules {
+    ($($rule:ident => $defect:ident,)+) => {
+        /// One condition under which a history runs into a [`Defect`]. Each tags exactly one
+        /// `defects.insert` site, so that `every_defect_reproduces_a_failure` checks each site.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Rule {
+            $($rule,)+
+        }
+
+        impl Rule {
+            const ALL: &[Self] = &[$(Self::$rule),+];
+
+            fn defect(self) -> Defect {
+                match self {
+                    $(Self::$rule => Defect::$defect,)+
+                }
+            }
+        }
+    };
+}
+
+// In the order of their sites.
+rules! {
+    StoppedRunWokenUntellably => UntellableOrder,
+    ParentMessagedRunStoppedInChildTranscript => UntellableOrder,
+    IdleStopAfterAnswersReadTogether => UntellableOrder,
+    StopBeforeUnreadStarterMessage => RunAfterStop,
+    AnswerNotReadBeforeLaterParentMessage => MessagedNestedAnswer,
+    IdleStopBeforeParentMessageAcrossTranscripts => UntellableOrder,
+    LiveStopAfterUnreadIdleStop => UntellableOrder,
+    LiveStopAfterAnswerToParentMessagedRun => MessagedNestedAnswer,
+    ParentMessageUnorderedWithAnswer => UntellableOrder,
+    AnswerReadWithParentMessageBeforeStop => MessagedNestedAnswer,
+    StoppedAnswerWakeUntellable => UntellableOrder,
+    AnswerWakeReadWithUnreadTask => UntellableOrder,
+    UnreadStartStoppedWhileIdle => UnreadStartStoppedWhileIdle,
+    ChildAnswerNotReadBeforeStarterAnswer => UntellableOrder,
+    PostStopCallUnproven => UntellableOrder,
+    PostStopCallBeforeUnreadResume => UnreadResumeReadLate,
+    LateInterruptNestedCallUnproven => UntellableOrder,
+    LateInterruptNestedCallBeforeUnreadResume => UnreadResumeReadLate,
+    LateInterruptAfterLaterTask => TranscriptOnlyInterruptStopsLaterRun,
+    LateInterruptRecordAfterResumedCall => TranscriptOnlyInterruptStopsLaterRun,
+    StoppedRunUndone => RunAfterStop,
+    CanceledReadWithEarlierNestedRecord => CanceledLeavesDirectRunning,
+    CanceledNeverGetsStopNotice => CanceledLeavesDirectRunning,
+    LiveStopOvertakesUnreadLines => RunAfterStop,
 }
 
 /// How live output deals with an action.
@@ -415,12 +449,25 @@ struct Act {
 }
 
 impl Act {
+    /// [`Self::end`], for asking whether its lines were read. A plain [`Interrupt`] has none, so
+    /// comparing its `end` would only tell whether the lines before it were read.
+    fn last_line_end(self) -> usize {
+        assert!(
+            self.end > self.start,
+            "{:?} (act {}) adds no transcript line: ask `is_stop_read`, `is_stop_newly_read` or \
+             `read_before_stop`, which find the record that tells of the stop",
+            self.action,
+            self.index,
+        );
+        self.end
+    }
+
     fn is_read(self, read: Cursors) -> bool {
-        self.end <= read[self.transcript]
+        self.last_line_end() <= read[self.transcript]
     }
 
     fn is_unread(self, read: Cursors) -> bool {
-        self.end > read[self.transcript]
+        !self.is_read(read)
     }
 
     fn is_ahead(self, read: Cursors) -> bool {
@@ -428,7 +475,7 @@ impl Act {
     }
 
     fn is_newly_read(self, before: Cursors, after: Cursors) -> bool {
-        self.end > before[self.transcript] && self.end <= after[self.transcript]
+        self.is_unread(before) && self.is_read(after)
     }
 
     /// Whether this action is a post-interrupt [`Prompt`] that wrote both `USER_INPUT` and
@@ -480,8 +527,8 @@ struct World {
     interrupts: usize,
     interrupts_resolved: usize,
     is_polled: bool,
-    /// The known defects that this history runs into.
-    defects: BTreeSet<Defect>,
+    /// The rules for known defects that this history runs into.
+    defects: BTreeSet<Rule>,
 }
 
 /// Transcript encoding variant for an [`Action`] recorded by [`World::act`].
@@ -650,14 +697,14 @@ impl World {
         before.rfind(|it| it.action.begins() == Some(who) && !it.was_running[who as usize])
     }
 
-    /// Collects the defects that `stop` runs into when Stead learns of it, having read `read` lines
-    /// per actor before.
+    /// Collects the rules for the defects that `stop` runs into when Stead learns of it, having
+    /// read `read` lines per actor before.
     fn defects_of_stop(
         &self,
         stop: &Act,
         read: Cursors,
         is_live: bool,
-        defects: &mut BTreeSet<Defect>,
+        defects: &mut BTreeSet<Rule>,
     ) {
         let before = &self.acts[..stop.index];
         let by = stop.action.caller().unwrap_or(Parent);
@@ -666,7 +713,7 @@ impl World {
             let is_running = stop.was_running[who as usize];
             if is_running && let Some(wake) = self.last_run(who, stop) {
                 if wake.is_read(read) && self.is_untellable_wake(who, wake) {
-                    defects.insert(Defect::UntellableOrder);
+                    defects.insert(Rule::StoppedRunWokenUntellably);
                 }
                 if !is_live
                     && by != Parent
@@ -675,7 +722,7 @@ impl World {
                     && (wake.live != LiveReport::Reported
                         || !has(before, Start(who), |start| start.is_read(wake.read_before)))
                 {
-                    defects.insert(Defect::UntellableOrder);
+                    defects.insert(Rule::ParentMessagedRunStoppedInChildTranscript);
                 }
             }
             if !is_running
@@ -687,7 +734,7 @@ impl World {
                         })
                 })
             {
-                defects.insert(Defect::UntellableOrder);
+                defects.insert(Rule::IdleStopAfterAnswersReadTogether);
             }
             // This transcript also has the starts, messages and answers of `who`, in order,
             // though `Message(Parent, who)` is still in the parent's transcript.
@@ -702,7 +749,7 @@ impl World {
                 if has(before, Message(starter, who), |sent| {
                     sent.is_unread(read) && !sent.was_running[who as usize]
                 }) {
-                    defects.insert(Defect::RunAfterStop);
+                    defects.insert(Rule::StopBeforeUnreadStarterMessage);
                 }
             }
             // The parent's transcript is read first, so the answer seems to end the later run.
@@ -714,7 +761,7 @@ impl World {
                     })
                 })
             {
-                defects.insert(Defect::MessagedNestedAnswer);
+                defects.insert(Rule::AnswerNotReadBeforeLaterParentMessage);
             }
             // A child-transcript stop of an idle nested Subagent and a later root `send_message`
             // read without a poll in between cannot be ordered across the two transcripts (unless
@@ -738,7 +785,7 @@ impl World {
                             && no_parent_stop_between(stop.index, sent.index)
                     })
                 {
-                    defects.insert(Defect::UntellableOrder);
+                    defects.insert(Rule::IdleStopBeforeParentMessageAcrossTranscripts);
                 }
                 if is_live
                     && is_read(Start(who))
@@ -761,7 +808,7 @@ impl World {
                             )
                     })
                 {
-                    defects.insert(Defect::UntellableOrder);
+                    defects.insert(Rule::LiveStopAfterUnreadIdleStop);
                 }
                 if let Some(answer) = answers().next_back() {
                     // The session's own agent messaged it in the run that its last answer ended.
@@ -769,7 +816,7 @@ impl World {
                     let last_stop = earlier.iter().rposition(|act| act.action.stops(who));
                     let since = &earlier[last_stop.unwrap_or_default()..];
                     if is_live && has(since, Message(Parent, who), |_| true) {
-                        defects.insert(Defect::MessagedNestedAnswer);
+                        defects.insert(Rule::LiveStopAfterAnswerToParentMessagedRun);
                     }
                     let same_run = self
                         .last_run(who, answer)
@@ -788,7 +835,7 @@ impl World {
                         })
                         && has(same_run, Message(starter, who), |msg| msg.is_unread(read)))
                     {
-                        defects.insert(Defect::UntellableOrder);
+                        defects.insert(Rule::ParentMessageUnorderedWithAnswer);
                     }
                 }
             }
@@ -803,9 +850,18 @@ impl World {
 
     /// Whether some poll read `first` while `second` was still unread.
     fn read_before(&self, first: &Act, second: &Act) -> bool {
+        // Rejects a plain interrupt even if there is no poll to ask it about.
+        let _ = (first.last_line_end(), second.last_line_end());
         self.reads
             .iter()
             .any(|read| first.is_read(*read) && second.is_unread(*read))
+    }
+
+    /// Whether some poll read `act` while no record that tells of `stop` was read.
+    fn read_before_stop(&self, act: &Act, stop: &Act) -> bool {
+        self.reads
+            .iter()
+            .any(|read| act.is_read(*read) && !self.is_stop_read(stop, *read))
     }
 
     /// Whether some transcript record of `stop` (`CANCELED` or `STOPPED_NOTICE`) that is read by
@@ -877,30 +933,21 @@ impl World {
     }
 
     /// Collects the defects that a poll runs into that read on from `before`.
-    fn defects_of_poll(&self, before: Cursors, defects: &mut BTreeSet<Defect>) {
+    fn defects_of_poll(&self, before: Cursors, defects: &mut BTreeSet<Rule>) {
         let read = self.read();
         for act in &self.acts {
             if let Answer(who) = act.action
                 && act.is_newly_read(before, read)
+                && who != Child
+                && self.acts[act.index + 1..].iter().any(|sent| {
+                    sent.action == Message(Parent, who)
+                        && self.not_read_before(act, sent)
+                        && self.acts[sent.index + 1..]
+                            .iter()
+                            .any(|stop| stop.action.stops(who))
+                })
             {
-                if self.acts[..act.index].iter().any(|stop| {
-                    stop.action.stops(who)
-                        && stop.was_running[who as usize]
-                        && !self.is_stop_known(stop, read)
-                }) {
-                    defects.insert(Defect::UntellableOrder);
-                }
-                if who != Child
-                    && self.acts[act.index + 1..].iter().any(|sent| {
-                        sent.action == Message(Parent, who)
-                            && self.not_read_before(act, sent)
-                            && self.acts[sent.index + 1..]
-                                .iter()
-                                .any(|stop| stop.action.stops(who))
-                    })
-                {
-                    defects.insert(Defect::MessagedNestedAnswer);
-                }
+                defects.insert(Rule::AnswerReadWithParentMessageBeforeStop);
             }
             if let Answer(sub) = act.action
                 && act.is_newly_read(before, read)
@@ -916,7 +963,7 @@ impl World {
                 });
                 if let Some(first_stop) = wake_stops.next() {
                     if self.is_untellable_wake(who, act) {
-                        defects.insert(Defect::UntellableOrder);
+                        defects.insert(Rule::StoppedAnswerWakeUntellable);
                     }
                     let stop_known = self.is_stop_known(first_stop, read)
                         || wake_stops.any(|stop| self.is_stop_known(stop, read));
@@ -929,7 +976,7 @@ impl World {
                                 && pre.is_unread(before)
                         })
                     {
-                        defects.insert(Defect::UntellableOrder);
+                        defects.insert(Rule::AnswerWakeReadWithUnreadTask);
                     }
                 }
                 if who != Child
@@ -945,14 +992,14 @@ impl World {
                             && stop.was_running[who as usize]
                             && stop.action.caller().unwrap_or(Parent) == Parent
                             && self.is_stop_read(stop, read)
-                            && self.not_read_before(start, stop)
-                            && self.not_read_before(prev_answer, stop)
+                            && !self.read_before_stop(start, stop)
+                            && !self.read_before_stop(prev_answer, stop)
                             && self
                                 .last_run(who, stop)
                                 .is_some_and(|wake| wake.index == act.index)
                     })
                 {
-                    defects.insert(Defect::UnreadStartStoppedWhileIdle);
+                    defects.insert(Rule::UnreadStartStoppedWhileIdle);
                 }
                 if let Some(who_answer) = self.acts[act.index + 1..]
                     .iter()
@@ -966,12 +1013,12 @@ impl World {
                                 .any(|mid| mid.action.begins() == Some(who))
                     })
                 {
-                    defects.insert(Defect::UntellableOrder);
+                    defects.insert(Rule::ChildAnswerNotReadBeforeStarterAnswer);
                 }
             }
-            if act.is_newly_read(before, read)
-                && let Some(by) = act.action.caller().filter(|by| *by != Parent)
+            if let Some(by) = act.action.caller().filter(|by| *by != Parent)
                 && let Start(target) | Message(_, target) = act.action
+                && act.is_newly_read(before, read)
             {
                 let earlier = &self.acts[..act.index];
                 if let Some(stop_idx) = earlier
@@ -1002,7 +1049,7 @@ impl World {
                             //   flushed neither the stop boundary nor the un-reported
                             //   `Message(Parent, Child)`, so `Child`'s `[msgPC, act]` matches
                             //   pre-interrupt `Message(Parent, Child)` + `act`.
-                            defects.insert(Defect::UntellableOrder);
+                            defects.insert(Rule::PostStopCallUnproven);
                         } else {
                             let starter_stopped =
                                 by == Nested || self.child_stopped_in_adapter(stop, read);
@@ -1023,7 +1070,7 @@ impl World {
                                 // `sender=parent` delivery), so FIFO order plus the incoming
                                 // `SYSTEM_MESSAGE` proves `act` is post-resume; `AgyAdapter`
                                 // ignores incoming parent messages in subagent transcripts.
-                                defects.insert(Defect::UnreadResumeReadLate);
+                                defects.insert(Rule::PostStopCallBeforeUnreadResume);
                             }
                         }
                     }
@@ -1037,83 +1084,50 @@ impl World {
                     .stop_notice_prompt(act)
                     .is_some_and(|p| p.is_newly_read(before, read));
                 for later in &self.acts[act.index + 1..] {
-                    if !later.is_read(before) {
+                    let (Start(target) | Message(_, target)) = later.action else {
+                        continue;
+                    };
+                    let by = later.transcript;
+                    if by == Parent || !later.is_read(before) {
                         continue;
                     }
-                    match later.action {
-                        Start(target) | Message(_, target) if later.transcript != Parent => {
-                            let by = later.transcript;
-                            let resume_unread_on_child = by == Nested
-                                && !self.acts[act.index + 1..later.index].iter().any(|it| {
-                                    is_starter_resume(it.action, Nested) && it.is_read(read)
-                                });
-                            if resume_unread_on_child {
-                                if !self.child_proves_nested_post_stop(act, later.index, read) {
-                                    // `Child` still has not flushed `Message(Child, Nested)` (nor
-                                    // post-interrupt `sender=parent`), so all four transcripts
-                                    // match `Message(Child, Nested)` and `later` before `act`.
-                                    defects.insert(Defect::UntellableOrder);
-                                } else {
-                                    defects.insert(Defect::UnreadResumeReadLate);
-                                }
-                                continue;
-                            }
-                            let answered_before = self.acts[later.index + 1..]
-                                .iter()
-                                .any(|end| end.action == Answer(target) && end.is_read(before));
-                            let answered_this_poll =
-                                self.acts[later.index + 1..].iter().any(|end| {
-                                    end.action == Answer(target) && end.is_newly_read(before, read)
-                                });
-                            let stopped_by_read = self.acts[later.index + 1..].iter().any(|end| {
-                                end.action.stops(target) && self.is_stop_known(end, read)
-                            });
-                            let child_resume_known = by == Child
-                                && self.acts[act.index + 1..later.index].iter().any(|it| {
-                                    it.action == Message(Parent, Child)
-                                        && (it.live == LiveReport::Reported || it.is_read(read))
-                                });
-                            if !(answered_before || answered_this_poll || stopped_by_read)
-                                || (act.was_running[target as usize]
-                                    && (answered_before || answered_this_poll))
-                                || (answered_this_poll
-                                    && !act.was_running[by as usize]
-                                    && (by == Nested || (notice_newly_read && !child_resume_known)))
-                            {
-                                defects.insert(Defect::TranscriptOnlyInterruptStopsLaterRun);
-                            }
+                    let resume_unread_on_child = by == Nested
+                        && !self.acts[act.index + 1..later.index]
+                            .iter()
+                            .any(|it| is_starter_resume(it.action, Nested) && it.is_read(read));
+                    if resume_unread_on_child {
+                        if !self.child_proves_nested_post_stop(act, later.index, read) {
+                            // `Child` still has not flushed `Message(Child, Nested)` (nor
+                            // post-interrupt `sender=parent`), so all four transcripts
+                            // match `Message(Child, Nested)` and `later` before `act`.
+                            defects.insert(Rule::LateInterruptNestedCallUnproven);
+                        } else {
+                            defects.insert(Rule::LateInterruptNestedCallBeforeUnreadResume);
                         }
-                        Answer(sub) if sub.starter() != Parent => {
-                            let target = sub.starter();
-                            if target == Child && !notice_newly_read {
-                                continue;
-                            }
-                            let resume_unread_on_child = target == Nested
-                                && !self.acts[act.index + 1..later.index].iter().any(|it| {
-                                    is_starter_resume(it.action, Nested) && it.is_read(read)
-                                });
-                            if resume_unread_on_child {
-                                if !self.child_proves_nested_post_stop(act, later.index, read) {
-                                    defects.insert(Defect::UntellableOrder);
-                                } else {
-                                    defects.insert(Defect::UnreadResumeReadLate);
-                                }
-                                continue;
-                            }
-                            let answered_by_read = self.acts[later.index + 1..]
-                                .iter()
-                                .any(|end| end.action == Answer(target) && end.is_read(read));
-                            let stopped_by_read = self.acts[later.index + 1..].iter().any(|end| {
-                                end.action.stops(target) && self.is_stop_known(end, read)
-                            });
-                            if (!act.was_running[target as usize]
-                                && !(answered_by_read || stopped_by_read))
-                                || (act.was_running[target as usize] && answered_by_read)
-                            {
-                                defects.insert(Defect::TranscriptOnlyInterruptStopsLaterRun);
-                            }
-                        }
-                        _ => {}
+                        continue;
+                    }
+                    let answered_before = self.acts[later.index + 1..]
+                        .iter()
+                        .any(|end| end.action == Answer(target) && end.is_read(before));
+                    let answered_this_poll = self.acts[later.index + 1..]
+                        .iter()
+                        .any(|end| end.action == Answer(target) && end.is_newly_read(before, read));
+                    let stopped_by_read = self.acts[later.index + 1..]
+                        .iter()
+                        .any(|end| end.action.stops(target) && self.is_stop_known(end, read));
+                    let child_resume_known = by == Child
+                        && self.acts[act.index + 1..later.index].iter().any(|it| {
+                            it.action == Message(Parent, Child)
+                                && (it.live == LiveReport::Reported || it.is_read(read))
+                        });
+                    if !(answered_before || answered_this_poll || stopped_by_read)
+                        || (act.was_running[target as usize]
+                            && (answered_before || answered_this_poll))
+                        || (answered_this_poll
+                            && !act.was_running[by as usize]
+                            && (by == Nested || (notice_newly_read && !child_resume_known)))
+                    {
+                        defects.insert(Rule::LateInterruptAfterLaterTask);
                     }
                 }
             }
@@ -1138,28 +1152,7 @@ impl World {
                                     })
                             })
                         {
-                            defects.insert(Defect::TranscriptOnlyInterruptStopsLaterRun);
-                        }
-                        let read_while_resume_unread = |item: &Act| {
-                            self.reads.iter().any(|r| {
-                                item.is_read(*r)
-                                    && (by == Nested || self.child_stopped_in_adapter(stop, *r))
-                                    && !earlier[stop_idx + 1..item.index].iter().any(|res| {
-                                        is_starter_resume(res.action, by)
-                                            && (res.live == LiveReport::Reported || res.is_read(*r))
-                                    })
-                            })
-                        };
-                        if earlier[stop_idx + 1..].iter().any(|later| {
-                            matches!(later.action, Start(who) | Message(_, who) if who == target)
-                                && later.transcript != Parent
-                                && read_while_resume_unread(later)
-                                && !earlier[later.index + 1..].iter().any(|clear| {
-                                    clear.action == Message(by, target)
-                                        && !read_while_resume_unread(clear)
-                                })
-                        }) {
-                            defects.insert(Defect::UnreadResumeReadLate);
+                            defects.insert(Rule::LateInterruptRecordAfterResumedCall);
                         }
                     }
                 }
@@ -1175,33 +1168,13 @@ impl World {
                 }
                 _ => {}
             }
-            if let Message(Parent, who @ (Nested | Deep)) = act.action
-                && act.live == LiveReport::Reported
-                && act.is_ahead(read)
-            {
-                let earlier = &self.acts[..act.index];
-                if let Some(stop_idx) = earlier.iter().rposition(|it| it.action.stops(who))
-                    && has(&earlier[..stop_idx], Start(who), |start| {
-                        start.is_read(read)
-                    })
-                    && self.is_stop_known(&earlier[stop_idx], read)
-                    && earlier[stop_idx + 1..]
-                        .iter()
-                        .any(|it| it.action == Message(who.starter(), who) && it.is_unread(read))
-                    && !earlier[stop_idx + 1..]
-                        .iter()
-                        .any(|it| it.action == Message(who.starter(), who) && it.is_read(read))
-                {
-                    defects.insert(Defect::UntellableOrder);
-                }
-            }
             if (act.live == LiveReport::Reported
                 || (act.live == LiveReport::LeftOut && self.is_stop_read(act, read)))
                 && SUBAGENTS
                     .into_iter()
                     .any(|who| self.is_undone(act, before, who))
             {
-                defects.insert(Defect::RunAfterStop);
+                defects.insert(Rule::StoppedRunUndone);
             }
             if act.action == Interrupt
                 && act.canceled
@@ -1211,13 +1184,13 @@ impl World {
                     .stop_notice_prompt(act)
                     .is_some_and(|prompt| prompt.is_read(read))
                 && self.acts[..act.index].iter().any(|pre| {
-                    pre.is_newly_read(before, read)
-                        && ((act.is_read(before)
-                            && matches!(pre.action, Start(Nested) | Message(Child, Nested)))
-                            || (pre.action == Answer(Nested) && act.was_running[Child as usize]))
+                    ((act.is_read(before)
+                        && matches!(pre.action, Start(Nested) | Message(Child, Nested)))
+                        || (pre.action == Answer(Nested) && act.was_running[Child as usize]))
+                        && pre.is_newly_read(before, read)
                 })
             {
-                defects.insert(Defect::CanceledLeavesDirectRunning);
+                defects.insert(Rule::CanceledReadWithEarlierNestedRecord);
             }
         }
         if self.is_settled()
@@ -1240,7 +1213,7 @@ impl World {
                             }))
                 })
         {
-            defects.insert(Defect::CanceledLeavesDirectRunning);
+            defects.insert(Rule::CanceledNeverGetsStopNotice);
         }
     }
 
@@ -1264,7 +1237,7 @@ impl World {
                 || before[act.index + 1..].iter().any(|mid| {
                     mid.action.stops(who)
                         && mid.was_running[who as usize]
-                        && mid.is_unread(before_poll)
+                        && !self.is_stop_read(mid, before_poll)
                 })
         };
         stop.action.stops(who)
@@ -1284,7 +1257,7 @@ impl World {
 
     /// Collects the defects that a poll runs into that has yet to read lines from before `stop`,
     /// which live output reported.
-    fn defects_of_overtaking(&self, stop: &Act, defects: &mut BTreeSet<Defect>) {
+    fn defects_of_overtaking(&self, stop: &Act, defects: &mut BTreeSet<Rule>) {
         let before = &self.acts[..stop.index];
         let read = self.read();
         for who in SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who)) {
@@ -1293,14 +1266,14 @@ impl World {
             let is_interrupt = stop.action == Interrupt;
             // The adapter is done with an interrupt when it finds no unread call before it.
             let is_run_left_out = before.iter().any(|act| {
-                act.is_unread(read)
+                act.action.begins() == Some(who)
                     && act.live == LiveReport::LeftOut
-                    && act.action.begins() == Some(who)
+                    && act.is_unread(read)
             });
             // The message seems to begin another run, which the stop then ends too.
             let is_message_unread = who != Child && is_unread(Message(Parent, who));
             if is_interrupt && is_run_left_out || is_started && is_message_unread {
-                defects.insert(Defect::RunAfterStop);
+                defects.insert(Rule::LiveStopOvertakesUnreadLines);
             }
         }
     }
@@ -1835,7 +1808,7 @@ fn some_history(
     order: &[Action],
     pacing: Pacing,
     numbers: &mut Numbers,
-) -> (Vec<Step>, BTreeSet<Defect>) {
+) -> (Vec<Step>, BTreeSet<Rule>) {
     let mut world = World::default();
     for step in FIRST_PROMPT {
         world.step(step);
@@ -1947,12 +1920,12 @@ fn find_history(
     order: &[Action],
     pacing: Pacing,
     numbers: &mut Numbers,
-    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Defect>),
+    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Rule>),
 ) -> Result<Vec<Step>, Defect> {
     let mut defect = None;
     for _ in 0..TRIES {
         let (history, defects) = some_history(order, pacing, numbers);
-        let Some(first) = defects.first().copied() else {
+        let Some(first) = defects.iter().map(|rule| rule.defect()).min() else {
             return Ok(history);
         };
         on_defect(&history, &defects);
@@ -1967,7 +1940,7 @@ fn find_case_history<'a>(
     stopped: &'a [Action],
     pacing: Pacing,
     numbers: &mut Numbers,
-    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Defect>),
+    on_defect: &mut impl FnMut(&[Step], &BTreeSet<Rule>),
 ) -> Result<(&'a [Action], Vec<Step>), Defect> {
     find_history(stopped, pacing, numbers, on_defect)
         .map(|history| (stopped, history))
@@ -1983,7 +1956,7 @@ fn play_orders(suite: &Suite) {
     let mut without_stop: BTreeMap<Defect, usize> = BTreeMap::new();
     let mut failures = Vec::new();
     for_each_case(suite, |order, stopped, pacing, numbers| {
-        let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+        let mut ignore = |_: &[Step], _: &BTreeSet<Rule>| {};
         let history = find_history(stopped, pacing, numbers, &mut ignore).or_else(|defect| {
             let history = find_history(order, pacing, numbers, &mut ignore)?;
             if stopped.len() > order.len() {
@@ -2332,7 +2305,7 @@ fn suites_cover_post_interrupt_resumes_multiple_interrupts_and_delayed_polls() {
         (orders_of_six_actions as fn() -> Suite, false),
     ] {
         for_each_case(&suite(), |order, stopped, pacing, numbers| {
-            let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+            let mut ignore = |_: &[Step], _: &BTreeSet<Rule>| {};
             let Ok((played_order, history)) =
                 find_case_history(order, stopped, pacing, numbers, &mut ignore)
             else {
@@ -2470,7 +2443,7 @@ fn suites_cover_per_transcript_flushes_canceled_and_transcript_only_interrupts()
         orders_of_six_actions as fn() -> Suite,
     ] {
         for_each_case(&suite(), |order, stopped, pacing, numbers| {
-            let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+            let mut ignore = |_: &[Step], _: &BTreeSet<Rule>| {};
             let Ok((_, history)) = find_case_history(order, stopped, pacing, numbers, &mut ignore)
             else {
                 return true;
@@ -2647,7 +2620,7 @@ fn suites_cover_idle_reports_and_mixed_completion_forms() {
     let mut covered = AnswerFormCoverage::default();
     for suite in SUITES {
         for_each_case(&suite(), |order, stopped, pacing, numbers| {
-            let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+            let mut ignore = |_: &[Step], _: &BTreeSet<Rule>| {};
             let Ok((_, history)) = find_case_history(order, stopped, pacing, numbers, &mut ignore)
             else {
                 return true;
@@ -2681,50 +2654,171 @@ fn suites_cover_idle_reports_and_mixed_completion_forms() {
 }
 
 #[test]
+fn the_line_read_helpers_reject_a_plain_interrupt() {
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    world.step(Do(Interrupt));
+    let (prompt, interrupt) = (world.acts[0], world.acts[1]);
+    let read = Cursors::default();
+    let calls: [(&str, &dyn Fn() -> bool); 7] = [
+        ("is_read", &|| interrupt.is_read(read)),
+        ("is_unread", &|| interrupt.is_unread(read)),
+        ("is_newly_read", &|| interrupt.is_newly_read(read, read)),
+        ("read_before, first", &|| {
+            world.read_before(&interrupt, &prompt)
+        }),
+        ("read_before, second", &|| {
+            world.read_before(&prompt, &interrupt)
+        }),
+        ("not_read_before, first", &|| {
+            world.not_read_before(&interrupt, &prompt)
+        }),
+        ("not_read_before, second", &|| {
+            world.not_read_before(&prompt, &interrupt)
+        }),
+    ];
+    for (helper, call) in calls {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).expect_err(helper);
+        let message = panic.downcast_ref::<String>().expect(helper);
+        assert!(message.contains("`is_stop_read`"), "{helper}: {message}");
+    }
+}
+
+#[test]
+fn a_plain_interrupt_is_read_with_its_prompts_stop_notice() {
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    let history = [
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Do(Interrupt),
+        LeaveOut,
+        Poll,
+    ];
+    for step in history {
+        world.step(step);
+    }
+    let (start, interrupt) = (world.acts[1], world.acts[2]);
+    // The poll read every line from before the interrupt, but nothing that tells of it.
+    assert!(world.read_before_stop(&start, &interrupt));
+
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    let history = [
+        Do(Start(Child)),
+        Live,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ];
+    for step in history {
+        world.step(step);
+    }
+    let (start, interrupt) = (world.acts[1], world.acts[2]);
+    assert!(!world.read_before_stop(&start, &interrupt));
+}
+
+#[test]
 fn every_defect_reproduces_a_failure() {
-    /// How many sole-defect histories to run through `try_play` per variant before calling it stale.
-    const MAX_SAMPLES: usize = 200;
-    let mut reproduced = BTreeSet::new();
-    let mut attempts: BTreeMap<Defect, usize> = BTreeMap::new();
+    /// How many histories to play per rule, of those that run into no other one.
+    const SAMPLES: usize = 200;
+    /// How many to play before calling a rule stale. A broad one can pass hundreds in a row.
+    const MAX_SAMPLES: usize = 2000;
+    #[derive(Default)]
+    struct Samples {
+        passed: usize,
+        failed: usize,
+    }
+    let mut cases = Vec::new();
     for suite in SUITES {
         for_each_case(&suite(), |order, stopped, pacing, numbers| {
-            let mut record = |history: &[Step], defects: &BTreeSet<Defect>| {
-                if reproduced.len() == Defect::ALL.len() || defects.len() != 1 {
-                    return;
-                }
-                let defect = *defects.first().unwrap();
-                if reproduced.contains(&defect) {
-                    return;
-                }
-                let tried = attempts.entry(defect).or_default();
-                if *tried >= MAX_SAMPLES {
-                    return;
-                }
-                *tried += 1;
-                if try_play(history).is_err() {
-                    reproduced.insert(defect);
-                }
-            };
-            let _ = find_case_history(order, stopped, pacing, numbers, &mut record);
-            reproduced.len() < Defect::ALL.len()
+            cases.push((order.to_vec(), stopped.to_vec(), pacing, numbers.0));
+            true
         });
-        if reproduced.len() == Defect::ALL.len() {
-            break;
-        }
     }
-    println!("reproduced {reproduced:?}, attempts {attempts:?}");
-    let stale: Vec<_> = Defect::ALL
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    // Every try, though `play_orders` stops at the first that no rule leaves out. The later ones
+    // have the only failing histories of some rules.
+    let sole_rule_histories = |cases: &[(Vec<Action>, Vec<Action>, Pacing, u64)]| {
+        let mut found = Vec::new();
+        for (order, stopped, pacing, seed) in cases {
+            let mut numbers = Numbers(*seed);
+            for order in [stopped, order] {
+                for _ in 0..TRIES {
+                    let (history, rules) = some_history(order, *pacing, &mut numbers);
+                    if let (Some(&rule), 1) = (rules.first(), rules.len()) {
+                        found.push((rule, history));
+                    }
+                }
+            }
+        }
+        found
+    };
+    // Joined in the order of the cases, so each run plays the same samples.
+    let found: Vec<(Rule, Vec<Step>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(cases.len().div_ceil(threads))
+            .map(|chunk| scope.spawn(move || sole_rule_histories(chunk)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    let play_samples = |rule: Rule| {
+        let mut samples = Samples::default();
+        let of_rule = found.iter().filter(|(of, _)| *of == rule);
+        for (_, history) in of_rule.take(MAX_SAMPLES) {
+            if samples.failed > 0 && samples.passed + samples.failed >= SAMPLES {
+                break;
+            }
+            if try_play(history).is_ok() {
+                samples.passed += 1;
+            } else {
+                samples.failed += 1;
+            }
+        }
+        samples
+    };
+    let samples: Vec<(Rule, Samples)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = Rule::ALL
+            .iter()
+            .map(|&rule| (rule, scope.spawn(move || play_samples(rule))))
+            .collect();
+        workers
+            .into_iter()
+            .map(|(rule, worker)| (rule, worker.join().unwrap()))
+            .collect()
+    });
+    for (rule, Samples { passed, failed }) in &samples {
+        println!(
+            "{:?}::{rule:?}: tried {}, passed {passed}, failed {failed}",
+            rule.defect(),
+            passed + failed
+        );
+    }
+    let stale: Vec<_> = samples
         .iter()
-        .copied()
-        .filter(|defect| !reproduced.contains(defect))
-        .map(|defect| {
-            let tried = attempts.get(&defect).copied().unwrap_or(0);
-            format!("{defect:?} (tried {tried} sole-defect histories)")
-        })
+        .filter(|(_, of_rule)| of_rule.failed == 0)
+        .map(|(rule, of_rule)| format!("{rule:?} (tried {} sole-rule histories)", of_rule.passed))
         .collect();
     assert!(
         stale.is_empty(),
-        "Defect rules that no longer reproduce a failing history: {}",
+        "rules that no longer reproduce a failing history: {}",
         stale.join(", ")
     );
 }
