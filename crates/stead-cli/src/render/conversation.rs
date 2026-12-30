@@ -851,7 +851,13 @@ impl<'a> Conversation<'a> {
             }
             ItemKind::UserMessage {
                 text, attachments, ..
-            } => cards::bubble(text, attachments, width),
+            } => cards::bubble(
+                text,
+                attachments,
+                self.view.known_chips,
+                &self.view.loaded.config.chips,
+                width,
+            ),
             ItemKind::AssistantMessage { text } => {
                 let (text, grows) = self.so_far(item, text, all);
                 in_gutter("".into(), markdown::render(text, grows, colors, text_width))

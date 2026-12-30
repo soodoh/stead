@@ -23,7 +23,7 @@ use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{HarnessCommand, Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 
 use crate::config::ProjectKey;
@@ -55,6 +55,10 @@ pub(crate) struct ThreadRecord {
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
     pub(crate) capabilities: Vec<String>,
+    /// Slash commands and skills advertised by the running Harness.
+    pub(crate) commands: Vec<HarnessCommand>,
+    /// The latest Suggested reply offered by the Harness, if any.
+    pub(crate) suggested_reply: Option<String>,
     /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
 }

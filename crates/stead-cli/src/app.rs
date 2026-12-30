@@ -25,6 +25,7 @@ pub mod outline;
 mod pace;
 pub mod pages;
 mod pointer;
+mod popover;
 mod popup;
 mod quit;
 mod resize;
@@ -60,7 +61,7 @@ use stead_protocol::thread_log::{
 };
 use stead_protocol::{Timestamp, Ulid};
 
-use crate::composer::Composer;
+use crate::composer::{Composer, KnownChips};
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, Revision, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::geometry::{Direction, Pane};
@@ -87,6 +88,7 @@ use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
 use pointer::{Click, ProgramPress, Selecting};
+pub(crate) use popover::{PopoverItem, PopoverKind, PopoverState, PopoverView};
 pub use popup::PaletteCommand;
 pub(crate) use popup::{
     Choice, PaletteFilter, PaletteState, PickerKind, Popup, item_kind_label, origin_label,
@@ -255,6 +257,13 @@ pub enum Memory {
     },
     /// This Thread was deleted.
     ThreadGone(ThreadId),
+    /// The Suggested reply text was dismissed in this Thread on this Device.
+    SuggestionDismissed {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The dismissed Suggested reply text.
+        text: String,
+    },
 }
 
 impl Memory {
@@ -302,6 +311,12 @@ impl Memory {
             }
             Self::ThreadGone(thread_id) => {
                 state.thread_panes.remove(thread_id);
+                state.dismissed_suggestions.remove(thread_id);
+            }
+            Self::SuggestionDismissed { thread_id, text } => {
+                state
+                    .dismissed_suggestions
+                    .insert(thread_id.clone(), text.clone());
             }
         }
     }
@@ -457,6 +472,12 @@ pub struct ViewState<'a> {
     subagent: Option<&'a ItemId>,
     /// The composer that shows, which in a Subagent View is that View's.
     pub(crate) composer: &'a Composer,
+    /// Suggested reply shown when the composer is empty.
+    pub(crate) suggestion: Option<&'a str>,
+    /// The composer's open `/`, `$`, or `@` popover, if any.
+    pub(crate) popover: Option<&'a PopoverView>,
+    /// Known command, skill, and file names rendered as chips.
+    pub(crate) known_chips: &'a KnownChips,
     /// The open Thread's own composer.
     thread_composer: &'a Composer,
     /// The composers of the Threads that aren't open.
@@ -684,6 +705,8 @@ pub struct App {
     diff_awaiting_log: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
     composer: Composer,
+    /// The composer's `/`, `$`, and `@` popover state and recognized chip names.
+    popover: PopoverState,
     /// The composers of the Subagent Views, by their Thread and the item that started the
     /// Subagent.
     subagent_composers: BTreeMap<ComposerKey, Composer>,
@@ -773,6 +796,7 @@ impl App {
             diff_request: DiffRequestState::None,
             diff_awaiting_log: false,
             composer: Composer::default(),
+            popover: PopoverState::default(),
             subagent_composers: BTreeMap::new(),
             no_composer: Composer::default(),
             subagent_messages: Vec::new(),
@@ -858,6 +882,9 @@ impl App {
                 .and_then(|thread| thread.subagents.last())
                 .map(|it| &it.item),
             composer: self.shown_composer(),
+            suggestion: self.active_suggestion(),
+            popover: self.popover.shown.as_ref(),
+            known_chips: &self.popover.known,
             thread_composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
@@ -987,6 +1014,7 @@ impl App {
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
+        effects.extend(self.sync_popover());
         self.save_drafts(was_writing, &mut effects);
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
@@ -1087,6 +1115,7 @@ impl App {
         }
         self.diff_requested(id, &body);
         self.palette_requested(id, &body);
+        self.popover_requested(id, &body);
         self.unanswered.insert(id, body);
     }
 
@@ -1294,9 +1323,13 @@ impl App {
                 if let IndexChange::Delete { kind, key } = &change
                     && kind == THREAD_RECORD_KIND
                     && let id = ThreadId::new(key)
-                    && self.state.thread_panes.contains_key(&id)
                 {
-                    effects.push(self.remember(Memory::ThreadGone(id)));
+                    self.popover.forget_thread(&id);
+                    if self.state.thread_panes.contains_key(&id)
+                        || self.state.dismissed_suggestions.contains_key(&id)
+                    {
+                        effects.push(self.remember(Memory::ThreadGone(id)));
+                    }
                 }
                 // Until the first `thread_list` is answered, there is nothing to choose from.
                 if self.project.is_some() {
@@ -1473,10 +1506,10 @@ impl App {
         if let Some(at) = written {
             let (_, view, text) = self.subagent_messages.remove(at);
             if let Outcome::Error(error) = outcome {
-                self.subagent_composers
-                    .entry(view)
-                    .or_default()
-                    .restore(&text);
+                let known = self.compute_known_chips_for(&view.0, true);
+                let composer = self.subagent_composers.entry(view).or_default();
+                composer.restore(&text);
+                composer.recognize_chips(&known, false);
                 self.fail(error.message);
                 return Vec::new();
             }
@@ -1523,6 +1556,10 @@ impl App {
             }
             (RequestBody::ThreadDiff { .. }, outcome) => {
                 self.diff_answered(request_id, outcome);
+                Vec::new()
+            }
+            (RequestBody::FileSearch { .. }, outcome) if self.popover_is_in_flight(request_id) => {
+                self.popover_answered(request_id, outcome);
                 Vec::new()
             }
             (RequestBody::ThreadSearch { .. } | RequestBody::FileSearch { .. }, outcome) => {
@@ -1577,7 +1614,18 @@ impl App {
                 if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
                     thread.forget_sent(&text);
                 }
-                self.composer_of(thread_id).restore(&text);
+                let known = self.compute_known_chips_for(&thread_id, false);
+                let composer = self.composer_of(thread_id);
+                composer.restore(&text);
+                composer.recognize_chips(&known, false);
+                self.fail(error.message);
+                Vec::new()
+            }
+            (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
+                let known = self.compute_known_chips_for(&thread_id, false);
+                let composer = self.composer_of(thread_id);
+                composer.restore("/clear");
+                composer.recognize_chips(&known, false);
                 self.fail(error.message);
                 Vec::new()
             }
@@ -1792,6 +1840,11 @@ impl App {
                 }
             }
             self.view = Some(view);
+            self.refresh_known_chips();
+            if self.thread.is_some() {
+                let known = self.popover.known.clone();
+                self.composer.recognize_chips(&known, false);
+            }
         }
         self.left_for_new_thread = None;
         self.selection = None;
@@ -1821,6 +1874,7 @@ impl App {
         self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
         self.composers.insert(thread.id, composer);
+        self.popover.clear_open();
         thread.subscription.map(|id| self.unsubscribe(id))
     }
 
@@ -2060,6 +2114,13 @@ impl App {
         {
             return self.copy_mode_key(key);
         }
+        if self.popup.is_none()
+            && self.pending == Pending::default()
+            && let Some(effects) = self.handle_popover_or_suggestion_key(key)
+        {
+            self.quit_asked = None;
+            return effects;
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
@@ -2182,7 +2243,11 @@ impl App {
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
-            Action::Newline => self.composer_mut().newline(),
+            Action::Newline => {
+                let known = self.popover.known.clone();
+                self.composer_mut().chipify_before_cursor(&known);
+                self.composer_mut().newline();
+            }
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
@@ -2468,9 +2533,14 @@ impl App {
         }
         let text = self.composer_mut().take();
         self.start_composer();
+        self.popover.clear_open();
         if self.view().open_subagent().is_some() {
             return self.send_to_subagent(text).into_iter().collect();
         }
+        if let Some(effects) = self.send_stead_command(&text) {
+            return effects;
+        }
+        let text = self.rewrite_skills(&text);
         if let Some(thread) = &mut self.thread {
             thread.note_sent(&text);
         }

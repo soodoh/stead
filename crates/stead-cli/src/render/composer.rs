@@ -17,7 +17,7 @@ use super::{ACCENT, GUTTER, border, gutter, horizontal};
 use crate::composer::{ChipKind, Composer, Unit};
 use crate::config::Chips;
 use crate::keymap::ComposerMode;
-use crate::text::truncate;
+use crate::text::{one_line, truncate, wrap};
 
 /// What is behind a chip's icon and name.
 const CHIP: Color = Color::DarkGray;
@@ -35,6 +35,8 @@ pub struct ComposerWidget<'a> {
     pub has_cursor: bool,
     /// What the line above it says.
     pub label: Option<&'a str>,
+    /// Suggested reply shown when the composer is empty.
+    pub suggestion: Option<&'a str>,
 }
 
 /// How many columns the text has in an area of this width, as
@@ -46,8 +48,20 @@ pub fn text_width(area_width: u16) -> usize {
 
 /// How high the composer is with all of its text, at most a third of `available` rows. The line
 /// above it is part of it, so it is at least two rows high.
-pub fn height(composer: &Composer, chips: &Chips, area_width: u16, available: u16) -> u16 {
-    let rows = composer.rows(text_width(area_width), chips).rows.len();
+pub fn height(
+    composer: &Composer,
+    chips: &Chips,
+    suggestion: Option<&str>,
+    area_width: u16,
+    available: u16,
+) -> u16 {
+    let rows = if composer.text().is_empty()
+        && let Some(suggestion) = widget_suggestion(suggestion)
+    {
+        suggestion_lines(suggestion, text_width(area_width)).len()
+    } else {
+        composer.rows(text_width(area_width), chips).rows.len()
+    };
     let rows = u16::try_from(rows + 1).unwrap_or(u16::MAX);
     rows.min((available / 3).max(2))
 }
@@ -74,6 +88,31 @@ pub(super) fn draw_under(
     widget: &ComposerWidget<'_>,
 ) {
     let composer = widget.composer;
+    if composer.text().is_empty()
+        && let Some(suggestion) = widget_suggestion(widget.suggestion)
+    {
+        draw_line(frame, line, widget, 0, 0);
+        if area.is_empty() {
+            return;
+        }
+        let lines = suggestion_lines(suggestion, text_width(area.width));
+        let height = usize::from(area.height);
+        let lines: Vec<Line<'static>> = lines
+            .into_iter()
+            .take(height)
+            .enumerate()
+            .map(|(at, mut spans)| {
+                spans.insert(0, gutter(if at == 0 { "›" } else { "" }).fg(ACCENT));
+                Line::from(spans)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), area);
+        if widget.has_cursor {
+            let x = area.x.saturating_add(GUTTER).min(area.right() - 1);
+            frame.set_cursor_position(Position { x, y: area.y });
+        }
+        return;
+    }
     let shown = composer.rows(text_width(area.width), widget.chips);
     let height = usize::from(area.height);
     // The cursor is in the middle, unless that would leave rows empty.
@@ -161,10 +200,50 @@ fn draw_line(
     frame.render_widget(Line::from(hidden).dim(), hidden_area);
 }
 
-fn chip_style(kind: ChipKind, chips: &Chips) -> Style {
+pub(super) fn chip_style(kind: ChipKind, chips: &Chips) -> Style {
     let style = Style::new().fg(kind.look(chips).color.0).bold();
     // As text it is told from the rest by its color alone.
     if chips.plain { style } else { style.bg(CHIP) }
+}
+
+fn widget_suggestion(suggestion: Option<&str>) -> Option<&str> {
+    suggestion.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Dimmed italic lines for a Suggested reply, followed by a `Tab` hint pill.
+fn suggestion_lines(suggestion: &str, width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let hint_text = " Tab ";
+    let hint_gap = "  ";
+    let hint_total = hint_gap.width() + hint_text.width();
+    let suggestion = one_line(suggestion);
+    let text_style = Style::new().dim().italic();
+    let hint_style = Style::new().fg(Color::Gray).bg(CHIP);
+    let wrapped = wrap(&suggestion, width);
+    let mut lines: Vec<Vec<Span<'static>>> = wrapped
+        .into_iter()
+        .map(|row| vec![Span::styled(row, text_style)])
+        .collect();
+    if lines.is_empty() {
+        lines.push(vec![Span::styled(suggestion, text_style)]);
+    }
+    let last_width = lines
+        .last()
+        .map(|spans| spans.iter().map(Span::width).sum::<usize>())
+        .unwrap_or(0);
+    if last_width + hint_total <= width {
+        let last = lines.last_mut().expect("at least one line");
+        last.push(Span::raw(hint_gap));
+        last.push(Span::styled(hint_text, hint_style));
+    } else if width >= hint_text.width() {
+        lines.push(vec![Span::styled(hint_text, hint_style)]);
+    } else {
+        lines.push(vec![Span::styled(
+            truncate(hint_text.trim(), width),
+            hint_style,
+        )]);
+    }
+    lines
 }
 
 /// How the parts of the text look as Markdown. The markers stay, and are dimmed.
