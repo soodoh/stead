@@ -360,6 +360,15 @@ describe("ClientSession (sans-IO core)", () => {
 		expect(
 			isMutatingRequest({ type: "project_resolve", cwd: "/code/stead" }),
 		).toBe(false);
+		expect(
+			isMutatingRequest({
+				type: "usage_report",
+				start: "2026-03-08T05:00:00.000Z",
+				end: "2026-03-09T04:00:00.000Z",
+				bucket: "hour",
+				time_zone: "America/New_York",
+			}),
+		).toBe(false);
 		const project_id = "01KCRT0000PROJECT000000001";
 		for (const body of [
 			{ type: "project_add", path: "/code/stead" },
