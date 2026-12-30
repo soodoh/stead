@@ -11,7 +11,7 @@ use stead_protocol::thread::{
     THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadParent, ThreadState,
     UsageLimitResume,
 };
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
 /// Where a Thread's current title came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +111,7 @@ pub struct TitleState {
     pub pending_seq: u64,
 }
 
+use super::attachments::{self, UsedBy};
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
 use super::{
@@ -139,6 +140,8 @@ pub struct ThreadMetadata {
     pub archived_at: Option<Timestamp>,
     /// Unsent composer text synced across Devices, if any.
     pub draft: Option<String>,
+    /// The files of that Draft.
+    pub draft_attachments: Vec<StoredAttachment>,
     /// The Thread log seq up to which the user has read.
     pub read_seq: u64,
     /// When a Pin, owner message, or unarchive last cancelled a PR-close auto-archive.
@@ -242,7 +245,8 @@ pub fn metadata(
         .prepare_cached(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
                  plan_mode, parent, model_options, owner_activity_at, resets_at,
-                 pinned, archived_at, draft, read_seq, pr_close_cancelled_at, pending_step_archive
+                 pinned, archived_at, draft, read_seq, pr_close_cancelled_at, pending_step_archive,
+                 draft_attachments
              FROM threads WHERE id = ?1",
         )?
         .query_row([thread_id.as_str()], |row| {
@@ -257,6 +261,7 @@ pub fn metadata(
                 read_seq: row.get(17).map(from_sql)?,
                 pr_close_cancelled_at: get_optional_timestamp(row, 18)?,
                 pending_step_archive: row.get(19)?,
+                draft_attachments: json::get(row, 20)?,
             })
         })
         .optional()
@@ -534,15 +539,18 @@ pub fn set_pinned(
     Ok(())
 }
 
-/// Stores or clears a Thread's unsent composer Draft text.
+/// Stores or clears a Thread's unsent composer Draft: its text and its files.
 pub fn set_draft(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     draft: Option<&str>,
+    files: &[StoredAttachment],
+    now: Timestamp,
 ) -> rusqlite::Result<()> {
-    tx.prepare_cached("UPDATE threads SET draft = ?2 WHERE id = ?1")?
-        .execute(params![thread_id.as_str(), draft])?;
-    Ok(())
+    tx.prepare_cached("UPDATE threads SET draft = ?2, draft_attachments = ?3 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), draft, json::encode(&files)?])?;
+    let files = files.iter().map(|file| &file.content_ref);
+    attachments::set_uses(tx, thread_id, UsedBy::Draft, files, now)
 }
 
 /// Records or clears the durable flag for #84's end-of-step archive hook.
@@ -1038,6 +1046,7 @@ pub fn delete_with_options(
     }
     usage_limit_resumes::clear(tx, thread_id)?;
     search::delete_thread(tx, thread_id)?;
+    attachments::drop_uses(tx, thread_id, now)?;
     for table in [
         "open_requests",
         "outbox",

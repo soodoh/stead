@@ -277,7 +277,7 @@ pub struct TerminalInputFile {
     pub name: String,
     /// Raw file contents, carried on the wire as canonical standard RFC 4648 base64 (with `=`
     /// padding), at most [`MAX_INPUT_FILE_LEN`] bytes.
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "crate::base64_bytes")]
     #[cfg_attr(feature = "ts", ts(type = "string"))]
     pub bytes: Vec<u8>,
 }
@@ -334,21 +334,4 @@ pub enum TerminalOpenPlacement {
         /// Whether the new Pane goes beside or below `terminal_id`.
         direction: SplitDirection,
     },
-}
-
-/// Carries bytes as canonical, padded, standard base64 text.
-mod base64_bytes {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
-    use serde::de::{Deserialize, Deserializer, Error as _};
-    use serde::ser::Serializer;
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        STANDARD.decode(text).map_err(D::Error::custom)
-    }
 }

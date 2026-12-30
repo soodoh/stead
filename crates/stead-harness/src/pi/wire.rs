@@ -4,6 +4,7 @@
 //! Harness event for. Anything else fails to deserialize and becomes an `unrecognized` event,
 //! as does a known record whose shape changed. New fields on a known record are ignored.
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -375,6 +376,22 @@ pub(super) fn prompt_text(content: &[ContentBlock]) -> String {
         })
         .collect();
     texts.join("\n")
+}
+
+/// Encodes an image as pi takes it, if its media type is one that every provider knows.
+pub(super) fn native_image(media_type: &str, contents: &[u8]) -> Option<Attachment> {
+    if !matches!(
+        media_type,
+        "image/gif" | "image/jpeg" | "image/png" | "image/webp"
+    ) {
+        return None;
+    }
+    let block = json!({
+        "type": "image",
+        "data": BASE64_STANDARD.encode(contents),
+        "mimeType": media_type,
+    });
+    Some(Attachment::native_with_media_type(media_type, block))
 }
 
 /// Whether a native attachment is an image, the only kind pi takes.

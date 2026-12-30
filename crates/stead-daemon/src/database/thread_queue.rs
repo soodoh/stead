@@ -14,12 +14,13 @@ use super::{WriteTx, environment_index, json};
 pub fn get(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<ThreadQueue> {
     let messages = connection
         .prepare_cached(
-            "SELECT item_id, text FROM thread_queue WHERE thread_id = ?1 ORDER BY position",
+            "SELECT item_id, text, attachments FROM thread_queue WHERE thread_id = ?1 ORDER BY position",
         )?
         .query_map([thread_id.as_str()], |row| {
             Ok(QueuedMessage {
                 id: ItemId::new(row.get::<_, String>(0)?),
                 text: row.get(1)?,
+                attachments: json::get(row, 2)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -54,14 +55,16 @@ pub fn set(
     tx.prepare_cached("DELETE FROM thread_queue WHERE thread_id = ?1")?
         .execute([thread_id.as_str()])?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO thread_queue (thread_id, position, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO thread_queue (thread_id, position, item_id, text, attachments)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     for (position, message) in (0_i64..).zip(&queue.messages) {
         insert.execute(params![
             thread_id.as_str(),
             position,
             message.id.as_str(),
-            message.text
+            message.text,
+            json::encode(&message.attachments)?,
         ])?;
     }
     drop(insert);

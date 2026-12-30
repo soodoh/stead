@@ -7,6 +7,7 @@ use stead_protocol::thread_log::{
     HandoffReason, ItemId, ItemKind, SteadReason, SteadReasonKind, ThreadId,
 };
 
+use crate::attachments;
 use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, projects, thread_log, thread_queue, threads};
 use crate::handoff;
@@ -66,10 +67,17 @@ pub(super) fn go_on(
     if !handoff::is_due(&harness_sessions::current(tx, thread_id)?) {
         for item_id in given_up {
             if let Some(ItemKind::UserMessage {
-                text, sender: None, ..
+                text,
+                attachments: files,
+                sender: None,
+                ..
             }) = thread_log::item(tx, thread_id, item_id)?.map(|item| item.kind)
             {
-                parts.push(format!("{UNREAD}\n\n{text}"));
+                let mut part = format!("{UNREAD}\n\n{text}");
+                for path in attachments::paths(tx, &files)? {
+                    part.push_str(&format!("\nAttached: {}", path.display()));
+                }
+                parts.push(part);
             }
         }
     }

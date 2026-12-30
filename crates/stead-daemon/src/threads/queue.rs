@@ -10,10 +10,14 @@ use std::cmp::Reverse;
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, FollowUp, Outcome, ResponseBody};
 use stead_protocol::thread::{QueuedMessage, ThreadQueue};
-use stead_protocol::thread_log::{ItemId, ItemKind, MessageSender, ThreadId};
+use stead_protocol::thread_log::{
+    Attachment, ContentRef, ItemId, ItemKind, MessageSender, StoredAttachment, ThreadId,
+};
 
 use super::messages::{self, Delivery, Message, Path};
 use super::{fresh_id, index, lifecycle, refuse, stead_messages, unknown_thread};
+use crate::attachments;
+use crate::database::attachments::{self as db_attachments, UsedBy};
 use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, thread_log, thread_queue, threads};
 use crate::mapper::MappingState;
@@ -26,12 +30,14 @@ pub(super) fn fits_new(
     tx: &WriteTx<'_>,
     thread_id: &ThreadId,
     text: &str,
+    files: &[StoredAttachment],
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
     let mut queue = thread_queue::get(tx, thread_id)?;
     queue.messages.push(QueuedMessage {
         id: ItemId::new(fresh_id(now)?.to_string()),
         text: text.to_owned(),
+        attachments: files.to_vec(),
     });
     queue.held = false;
     thread_queue::fits(thread_id, &queue)
@@ -42,10 +48,11 @@ pub(super) fn add(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
+    files: Vec<StoredAttachment>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    insert_queued(tx, thread_id, text, false, profiles, now)
+    insert_queued(tx, thread_id, text, files, false, profiles, now)
 }
 
 /// Puts a message at the front of a Thread's queue and unholds the queue, so it runs next once an
@@ -54,16 +61,18 @@ pub(super) fn add_front(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
+    files: Vec<StoredAttachment>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    insert_queued(tx, thread_id, text, true, profiles, now)
+    insert_queued(tx, thread_id, text, files, true, profiles, now)
 }
 
 fn insert_queued(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
+    files: Vec<StoredAttachment>,
     at_front: bool,
     profiles: &Profiles,
     now: Timestamp,
@@ -73,6 +82,7 @@ fn insert_queued(
     let queued = QueuedMessage {
         id: item_id.clone(),
         text,
+        attachments: files,
     };
     if at_front {
         queue.messages.insert(0, queued);
@@ -99,12 +109,19 @@ pub fn edit(
     thread_id: &ThreadId,
     item_id: &ItemId,
     text: String,
+    files: Option<&[ContentRef]>,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
     let (mut queue, at) = match find(tx, thread_id, item_id)? {
         Ok(found) => found,
         Err(refusal) => return Ok(refusal),
     };
+    if let Some(files) = files {
+        queue.messages[at].attachments = match attachments::find(tx, files)? {
+            Ok(files) => files,
+            Err(refusal) => return Ok(refusal),
+        };
+    }
     queue.messages[at].text = text;
     if !thread_queue::fits(thread_id, &queue)? {
         return Ok(queue_full());
@@ -197,7 +214,7 @@ pub fn send_now(
             queued: true,
         }));
     }
-    let QueuedMessage { id, text } = queue.messages.remove(at);
+    let message = queue.messages.remove(at);
     save(tx, thread_id, &queue, now)?;
     let delivery = match intended_path {
         Path::Harness(delivery) => delivery,
@@ -207,8 +224,7 @@ pub fn send_now(
             Delivery::Prompt
         }
     };
-    let message = Message::from_user(id, text);
-    messages::deliver(tx, thread_id, message, delivery, profiles, now)
+    messages::deliver(tx, thread_id, from_queue(message), delivery, profiles, now)
 }
 
 /// Sends the first message in a Thread's queue, if nothing runs that it has to wait for. If there is
@@ -241,9 +257,9 @@ pub fn advance(
         return Ok(());
     }
     let message = if is_from_user {
-        let QueuedMessage { id, text } = queue.messages.remove(0);
+        let message = queue.messages.remove(0);
         save(tx, thread_id, &queue, now)?;
-        Message::from_user(id, text)
+        from_queue(message)
     } else {
         stead_messages::take(tx, thread_id, now)?
     };
@@ -292,9 +308,16 @@ pub fn put_back(
                 sender: Some(MessageSender::Stead { .. }),
                 ..
             }) => db_stead_messages::put_back(tx, thread_id, &item_id)?,
-            Some(ItemKind::UserMessage { text, .. }) => {
-                let id = ItemId::new(fresh_id(now)?.to_string());
-                queue.messages.insert(0, QueuedMessage { id, text });
+            Some(ItemKind::UserMessage {
+                text, attachments, ..
+            }) => {
+                let stored = attachments.iter().filter_map(Attachment::stored);
+                let message = QueuedMessage {
+                    id: ItemId::new(fresh_id(now)?.to_string()),
+                    text,
+                    attachments: stored.cloned().collect(),
+                };
+                queue.messages.insert(0, message);
             }
             _ => {}
         }
@@ -332,6 +355,10 @@ pub(crate) fn release(
     save(tx, thread_id, &queue, now)
 }
 
+fn from_queue(message: QueuedMessage) -> Message {
+    Message::from_user(message.id, message.text, message.attachments)
+}
+
 fn save(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -339,6 +366,9 @@ fn save(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     thread_queue::set(tx, thread_id, queue)?;
+    let files = queue.messages.iter().flat_map(|it| &it.attachments);
+    let files = files.map(|file| &file.content_ref);
+    db_attachments::set_uses(tx, thread_id, UsedBy::Queue, files, now)?;
     thread_queue::publish(tx, thread_id, queue, now)
 }
 

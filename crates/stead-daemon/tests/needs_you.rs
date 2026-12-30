@@ -361,6 +361,7 @@ fn a_request_leaves_needs_you_when_its_turn_is_stopped_or_interrupted_to_send() 
     let instead = RequestBody::ThreadInterruptAndSend {
         thread_id: thread.thread_id.clone(),
         text: "Do this instead".to_owned(),
+        attachments: Vec::new(),
     };
     assert!(matches!(
         result(&thread.client, instead),

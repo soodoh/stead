@@ -19,6 +19,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
 use stead_protocol::keepalive;
 
+use crate::attachments::{self, AttachmentFiles};
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
@@ -128,6 +129,8 @@ pub struct Options {
     /// Maximum wait before re-reading Steady's clock while waiting for the hourly Worktree
     /// cleanup sweep.
     pub worktree_cleanup_tick: Duration,
+    /// How often Steady looks for Attachments that nothing has used for a day.
+    pub attachment_sweep_tick: Duration,
     /// Maximum runtime of one text-generation invocation.
     pub text_generation_timeout: Duration,
     /// Whether automatic Turn 1 title generation and refinement are enabled. Production
@@ -156,6 +159,7 @@ impl Default for Options {
             agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
             archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
             worktree_cleanup_tick: worktrees::cleanup::DEFAULT_CLEANUP_TICK,
+            attachment_sweep_tick: attachments::DEFAULT_SWEEP_TICK,
             text_generation_timeout: text_generation::DEFAULT_TIMEOUT,
             auto_titles: true,
         }
@@ -337,6 +341,8 @@ struct Steady {
     forge: Option<forge::monitor::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
     titles: Option<titles::Monitor>,
+    attachments: Option<attachments::Monitor>,
+    attachment_files: Option<Arc<AttachmentFiles>>,
     quota: Option<quota::Monitor>,
     archive: Option<lifecycle::Monitor>,
     usage_limits: Option<usage_limits::Monitor>,
@@ -426,6 +432,8 @@ impl Steady {
             worktrees_cleanup: None,
             notify: None,
             titles: None,
+            attachments: None,
+            attachment_files: None,
             quota: None,
             archive: None,
             usage_limits: None,
@@ -787,6 +795,14 @@ impl Recovery for Steady {
             Arc::clone(&self.options.clock),
             self.options.worktree_cleanup_tick,
         )?);
+        let files = AttachmentFiles::new(Arc::clone(database)).map_err(io::Error::other)?;
+        let files = Arc::new(files);
+        self.attachments = Some(attachments::Monitor::start(
+            Arc::clone(&files),
+            Arc::clone(&self.options.clock),
+            self.options.attachment_sweep_tick,
+        )?);
+        self.attachment_files = Some(files);
         let titles_notifications = self
             .titles_notifications
             .take()
@@ -862,6 +878,9 @@ impl Recovery for Steady {
             terminals: Arc::clone(&terminals),
             worktrees: Arc::clone(&worktrees),
             cleaner,
+            attachment_files: Arc::clone(
+                self.attachment_files.as_ref().expect("the work is resumed"),
+            ),
             view_activity: Arc::clone(&self.view_activity),
             clicks: Arc::clone(&self.clicks),
             profiles: self.profiles(),

@@ -4,8 +4,8 @@
 //!
 //! - the **runtime directory**, `$XDG_RUNTIME_DIR/stead/`, or `${TMPDIR:-/tmp}/stead-<uid>/`
 //!   without one, holds `steady.sock`, the single-instance lock and the holder sockets;
-//! - the **data directory**, `$XDG_DATA_HOME/stead/`, holds `steady.db`, the secret store
-//!   and the Worktrees;
+//! - the **data directory**, `$XDG_DATA_HOME/stead/`, holds `steady.db`, the secret store,
+//!   the Attachments and the Worktrees;
 //! - the **state directory**, `$XDG_STATE_HOME/stead/`, holds the logs, the holder spools and
 //!   the note of the database's progress;
 //! - the **config directory**, `$XDG_CONFIG_HOME/stead/`, holds `steady.toml`.
@@ -69,7 +69,7 @@ pub fn absolute_relative_variables() -> io::Result<Vec<(&'static str, PathBuf)>>
 pub struct Paths {
     /// Holds `steady.sock`, the single-instance lock and the holder sockets. Mode 0700.
     pub runtime: PathBuf,
-    /// Holds `steady.db`, the secret store and the Worktrees.
+    /// Holds `steady.db`, the secret store, the Attachments and the Worktrees.
     pub data: PathBuf,
     /// Holds the logs, the holder spools and the note of the database's progress.
     pub state: PathBuf,

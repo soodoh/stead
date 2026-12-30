@@ -162,6 +162,7 @@ impl App {
             Effect::Request(RequestBody::ThreadSetDraft {
                 thread_id,
                 text: Some(draft).filter(|draft| !draft.is_empty()),
+                attachments: None,
             })
         });
         // Nothing after an exit is carried out.

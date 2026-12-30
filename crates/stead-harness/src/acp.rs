@@ -2163,6 +2163,10 @@ impl Adapter for AcpAdapter {
         wire::native_attachment(media_type, contents, self.agent.takes)
     }
 
+    fn knows_native_attachments(&self) -> bool {
+        !matches!(self.phase, Phase::Negotiating)
+    }
+
     fn open_requests(&self) -> Vec<Event> {
         let requests = self.requests.iter();
         requests.map(|request| request.asked.clone()).collect()

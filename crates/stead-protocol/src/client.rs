@@ -42,14 +42,17 @@ use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 
-use crate::codec::{Frame, MAX_STREAM_BYTES};
+use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
 use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, RejectReason,
     ServerHello, device_auth_challenge,
 };
 use crate::notification::NotificationClicked;
-use crate::request::{Outcome, Request, RequestBody, RequestError, Response, ResponseBody};
+use crate::request::{
+    ErrorCode, MAX_ATTACHMENT_LEN, Outcome, Request, RequestBody, RequestError, Response,
+    ResponseBody,
+};
 use crate::stream::{
     Cursor, EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
     Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
@@ -665,6 +668,7 @@ impl ClientSession {
     ///
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
+    /// An `attachment_upload` that fits in no frame is answered here, as the server would.
     /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log),
     /// [`subscribe_thread_log_tail`](Self::subscribe_thread_log_tail),
     /// [`subscribe_environment_index`](Self::subscribe_environment_index) and
@@ -674,6 +678,16 @@ impl ClientSession {
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
+        if fits_in_no_frame(&body) {
+            self.event(ClientEvent::Response {
+                request_id,
+                outcome: Outcome::Error(RequestError {
+                    code: ErrorCode::AttachmentTooLarge,
+                    message: format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
+                }),
+            });
+            return request_id;
+        }
         let request = TrackedRequest {
             client_request_id,
             body,
@@ -1288,4 +1302,15 @@ impl ClientSession {
     fn event(&mut self, event: ClientEvent) {
         self.outputs.push_back(Output::Event(event));
     }
+}
+
+/// Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself.
+fn fits_in_no_frame(body: &RequestBody) -> bool {
+    /// More than the rest of the frame takes up.
+    const AROUND: usize = 1024;
+    let RequestBody::AttachmentUpload { name, bytes } = body else {
+        return false;
+    };
+    // JSON writes a character of the name in up to 6 bytes.
+    bytes.len().div_ceil(3) * 4 + name.len() * 6 + AROUND > MAX_FRAME_LEN
 }

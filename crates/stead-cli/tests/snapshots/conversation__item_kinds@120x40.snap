@@ -36,8 +36,6 @@ source: crates/stead-cli/tests/conversation.rs
 
  ┆ External: from another program
 ~~~ next page ~~~
- │ Which name?                                                                                                         │
- │ Answer in your own words                                                                                            │
  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  ╭─ Plan ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
@@ -59,9 +57,11 @@ source: crates/stead-cli/tests/conversation.rs
  ── Another program wrote to the Harness session ───────────────────────────────────────────────────────────────────────
 
  ┆ External: from another program
- ┆                                                                                              ╭──────────────────────╮
- ┆                                                                                              │ From another program │
- ┆                                                                                              ╰──────────────────────╯
+ ┆                                                                                          ╭──────────────────────────╮
+ ┆                                                                                          │ From another program     │
+ ┆                                                                                          │ attached: screenshot.png │
+ ┆                                                                                          │ attached: report.pdf     │
+ ┆                                                                                          ╰──────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────────────────────────────────────────────────────────────────
 

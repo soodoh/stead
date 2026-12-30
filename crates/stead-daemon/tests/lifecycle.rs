@@ -481,6 +481,7 @@ fn pin_archive_unarchive_transitions_unknown_thread_and_owner_message_reactivati
         RequestBody::ThreadSetDraft {
             thread_id: missing.clone(),
             text: Some("hi".to_owned()),
+            attachments: None,
         },
         RequestBody::ThreadRename {
             thread_id: missing,
@@ -590,6 +591,7 @@ fn pin_archive_unarchive_transitions_unknown_thread_and_owner_message_reactivati
                 thread_id: thread.id.clone(),
                 text: "Wake back up".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             }
         ),
         ResponseBody::ThreadSent { .. }
@@ -629,6 +631,7 @@ fn manual_archive_ends_terminals_stops_background_work_and_delegated_and_drops_s
             thread_id: thread.id.clone(),
             text: "Start bg".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
     );
     wait_for_thread_record(&client, index, &thread.id, "bg reported", |r| {
@@ -959,6 +962,7 @@ fn auto_archive_defers_on_background_work_and_not_reported_counts_as_none() {
             thread_id: with_bg.id.clone(),
             text: "Start bg".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
     );
     wait_for_thread_record(&client, index, &with_bg.id, "bg active", |r| {
@@ -1365,6 +1369,7 @@ fn pr_close_archive_cancelled_by_owner_message_even_before_poll_and_by_pin_but_n
             thread_id: thread_msg.id.clone(),
             text: "Follow up after merge".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
     );
     let tmid = thread_msg.id.clone();
@@ -1404,6 +1409,7 @@ fn pr_close_archive_cancelled_by_owner_message_even_before_poll_and_by_pin_but_n
             thread_id: thread_race.id.clone(),
             text: "Message after merge before poll".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
     );
     let trid = thread_race.id.clone();
@@ -1578,6 +1584,7 @@ fn draft_sync_rename_title_user_set_and_shared_read_watermark() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread.id.clone(),
                 text: Some("Unsent thought".to_owned()),
+                attachments: None,
             }
         ),
         ResponseBody::ThreadDraftSet
@@ -1613,6 +1620,7 @@ fn draft_sync_rename_title_user_set_and_shared_read_watermark() {
         RequestBody::ThreadSetDraft {
             thread_id: thread.id.clone(),
             text: Some(String::new()),
+            attachments: None,
         },
     );
     wait_for_thread_record(&client_b, index_b, &thread.id, "draft cleared", |r| {
@@ -1636,6 +1644,7 @@ fn draft_sync_rename_title_user_set_and_shared_read_watermark() {
             thread_id: thread.id.clone(),
             text: "Rename test".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         },
     );
     let rec = wait_for_thread_record(
@@ -2055,6 +2064,7 @@ fn deferred_archive_wakes_on_delegated_queue_cancel_manual_archive_holds_idle_ch
                     messages: vec![stead_protocol::thread::QueuedMessage {
                         id: qid,
                         text: "waiting".to_owned(),
+                        attachments: Vec::new(),
                     }],
                     held: false,
                 },
@@ -2111,6 +2121,7 @@ fn deferred_archive_wakes_on_delegated_queue_cancel_manual_archive_holds_idle_ch
                     messages: vec![stead_protocol::thread::QueuedMessage {
                         id: ItemId::new("q-child-2"),
                         text: "still queued".to_owned(),
+                        attachments: Vec::new(),
                     }],
                     held: false,
                 },
@@ -2875,6 +2886,7 @@ fn archive_clears_auto_stead_messages_and_reactivation_releases_empty_queue() {
                 messages: vec![stead_protocol::thread::QueuedMessage {
                     id: ItemId::new("q-archived"),
                     text: "should not send".to_owned(),
+                    attachments: Vec::new(),
                 }],
                 held: false,
             },
@@ -3330,6 +3342,7 @@ fn resume_now_and_resume_at_reset_reactivate_archived_threads_and_fire_one_skips
                     messages: vec![stead_protocol::thread::QueuedMessage {
                         id: ItemId::new("queued-while-limited"),
                         text: "wait for reset".to_owned(),
+                        attachments: Vec::new(),
                     }],
                     held: true,
                 },
@@ -3563,6 +3576,7 @@ fn manual_archive_drops_delegated_stead_message_without_holding_empty_queue() {
                     messages: vec![stead_protocol::thread::QueuedMessage {
                         id: ItemId::new("child-user-msg"),
                         text: "queued user message".to_owned(),
+                        attachments: Vec::new(),
                     }],
                     held: false,
                 },
@@ -3728,6 +3742,7 @@ fn rewind_while_archived_pi_thread_is_stopping_and_resume_skip_archived_outbox()
                 thread_id: thread.id.clone(),
                 text: text.to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
         );
         wait_for("turn finishes", || {

@@ -30,6 +30,7 @@
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`handoff`]: starting a Harness session where another can't go on;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
+//! - [`attachments`]: the files that clients upload for their messages;
 //! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
 //! - [`upgrade`]: replacing this Steady with another in place;
@@ -44,6 +45,7 @@
 //! - [`build`]: the build identity `steady --build` prints.
 #![deny(missing_docs)]
 
+pub mod attachments;
 pub mod build;
 pub mod checkpoints;
 pub mod connections;

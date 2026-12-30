@@ -1614,7 +1614,12 @@ impl App {
             (RequestBody::TerminalOpen(open), outcome) => {
                 self.terminal_opened(open, outcome).into_iter().collect()
             }
-            (RequestBody::ThreadSetDraft { thread_id, text }, outcome) => {
+            (
+                RequestBody::ThreadSetDraft {
+                    thread_id, text, ..
+                },
+                outcome,
+            ) => {
                 let text = text.unwrap_or_default();
                 match outcome {
                     Outcome::Result(_) => self.draft_saved(&thread_id, &text),
@@ -2578,6 +2583,7 @@ impl App {
             thread_id: thread.id.clone(),
             text,
             follow_up: None,
+            attachments: Vec::new(),
         })]
     }
 
