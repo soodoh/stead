@@ -396,11 +396,8 @@ fn record_events_with_checkpoints(
                 harness_sessions::set_resumable(tx, thread_id)?;
             }
             EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {
-                let had_suggestion = harness_sessions::current_optional(tx, thread_id)?
-                    .and_then(|s| s.suggested_reply)
-                    .is_some();
                 harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
-                is_record_changed |= had_suggestion;
+                is_record_changed = true;
             }
             _ => {}
         }
@@ -418,7 +415,6 @@ fn record_events_with_checkpoints(
                 })
             )
         {
-            is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
             crate::threads::leave_session(
                 tx,
                 thread_id,
@@ -427,6 +423,7 @@ fn record_events_with_checkpoints(
                 },
                 now,
             )?;
+            is_record_changed = true;
         }
     }
     if interrupt_cancelled_probe

@@ -24,9 +24,9 @@ use stead_protocol::thread::{
     BackgroundWorkId, BackgroundWorkReport, Thread, ThreadOptions, ThreadState,
 };
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, ApprovalOptionId, EntryBody, HarnessRequestId, Item, ItemId,
-    ItemKind, NoticeLevel, Origin, Patch, PromptAnswer, QuestionAnswer, Resolution, SubagentId,
-    ThreadId,
+    ApprovalAnswer, ApprovalDecision, ApprovalOptionId, EntryBody, HandoffReason, HarnessRequestId,
+    Item, ItemId, ItemKind, NoticeLevel, Origin, Patch, PromptAnswer, QuestionAnswer, Resolution,
+    SubagentId, ThreadId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -675,7 +675,16 @@ pub(crate) fn leave_session(
     start: SessionStart,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+    // A pending profile-switch Handoff can be cancelled with `harness_sessions::stay` before the
+    // running process exits; wait until `harness_sessions::begin` actually switches sessions.
+    if !matches!(
+        start,
+        SessionStart::Handoff {
+            reason: HandoffReason::ProfileSwitch
+        }
+    ) {
+        harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+    }
     threads::set_next_session(tx, thread_id, Some(start))?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {
         tx.wake_harness(thread_id);

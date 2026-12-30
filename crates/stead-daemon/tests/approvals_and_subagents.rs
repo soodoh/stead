@@ -1442,22 +1442,23 @@ fn suggested_reply_reaches_client_stays_out_of_log_and_clears_on_send_turn_and_s
     let emit_reset = home.paths().state.join("emit-reset");
     let release_t2 = home.paths().state.join("release-t2");
     let exit_flag = home.paths().state.join("exit-flag");
-    let script = format!(
-        r#"
-while IFS= read -r line; do
-    case "$line" in
+    let control_arms = r#"
         *'"subtype":"initialize"'*)
             req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":[],"commands":[],"models":[]}}}}}}\n' "$req_id"
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":[],"commands":[],"models":[]}}}\n' "$req_id"
             ;;
         *'"subtype":"get_settings"'*)
             req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$req_id"
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$req_id"
             ;;
         *'"type":"control_request"'*)
             req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$req_id"
-            ;;
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
+            ;;"#;
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+    case "$line" in{control_arms}
         *'"First"'*)
             uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
             printf '{{"type":"system","subtype":"init","session_id":"s-1","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
@@ -1495,6 +1496,7 @@ while IFS= read -r line; do
     esac
 done
 "#,
+        control_arms = control_arms,
         emit_s2 = emit_s2.display(),
         emit_turn = emit_turn.display(),
         emit_turn_s = emit_turn_s.display(),
@@ -1598,33 +1600,23 @@ done
 
     // 7. `thread_fresh_session` clears a pending suggestion immediately.
     let fresh_db_home = Home::new();
-    let fresh_script = r#"
+    let fresh_script = format!(
+        r#"
 while IFS= read -r line; do
-    case "$line" in
-        *'"subtype":"initialize"'*)
-            req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":[],"commands":[],"models":[]}}}\n' "$req_id"
-            ;;
-        *'"subtype":"get_settings"'*)
-            req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$req_id"
-            ;;
-        *'"type":"control_request"'*)
-            req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
-            ;;
+    case "$line" in{control_arms}
         *'"Hello"'*)
             uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
-            printf '{"type":"system","subtype":"init","session_id":"s-fresh-1","claude_code_version":"2.1.348","user_message_uuids":["%s"]}\n' "$uuid"
-            printf '{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-fresh-1","message":{"role":"user","content":[{"type":"text","text":"Hello"}]}}\n' "$uuid"
-            printf '{"type":"assistant","uuid":"af1","session_id":"s-fresh-1","message":{"id":"mf1","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"Hi"}],"stop_reason":"end_turn"}}\n'
-            printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-fresh-1","result":"Hi"}\n'
-            printf '{"type":"prompt_suggestion","suggestion":"Follow up","uuid":"psf1","session_id":"s-fresh-1"}\n'
+            printf '{{"type":"system","subtype":"init","session_id":"s-fresh-1","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-fresh-1","message":{{"role":"user","content":[{{"type":"text","text":"Hello"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"af1","session_id":"s-fresh-1","message":{{"id":"mf1","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Hi"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-fresh-1","result":"Hi"}}\n'
+            printf '{{"type":"prompt_suggestion","suggestion":"Follow up","uuid":"psf1","session_id":"s-fresh-1"}}\n'
             ;;
     esac
 done
-"#;
-    fresh_db_home.install(fresh_script);
+"#
+    );
+    fresh_db_home.install(&fresh_script);
     let _fresh_steady = fresh_db_home.start(options(&fresh_db_home));
     let fresh_thread = Follower::of_a_new_thread(&fresh_db_home);
     fresh_thread.send("Hello");
