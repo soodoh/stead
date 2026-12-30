@@ -647,6 +647,17 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 		}
 	});
 
+	// The snapshot has the item fields that only the fold sets, which no entry above has.
+	test("decodes every item of the golden snapshot to itself", () => {
+		const items: { id: string }[] = JSON.parse(
+			readFileSync(resolve(GOLDEN_DIR, "snapshot_items.json"), "utf8"),
+		);
+		expect(items.length).toBeGreaterThan(0);
+		for (const item of items) {
+			expect(decodeItem(item), item.id).toEqual(item as Item);
+		}
+	});
+
 	test("rejects an M2 kind when any of its fields is missing or malformed", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
 		// The fields a Harness may leave out, which `null` leaves out too.
