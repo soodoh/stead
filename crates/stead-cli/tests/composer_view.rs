@@ -1400,6 +1400,11 @@ fn popover_keys_navigate_accept_close_and_respect_normal_and_shift_tab() {
     assert_shows(&driver, "7/7");
     driver.key(KeyCode::Down);
     assert_shows(&driver, "1/7");
+    // C-n and C-p also move inside the popover in vim INSERT mode.
+    driver.key(control('n'));
+    assert_shows(&driver, "2/7");
+    driver.key(control('p'));
+    assert_shows(&driver, "1/7");
 
     // Shift-Tab still falls through to CycleMode instead of accepting the highlighted item.
     driver.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
@@ -1416,8 +1421,15 @@ fn popover_keys_navigate_accept_close_and_respect_normal_and_shift_tab() {
     type_text(&mut driver, "c");
     assert_eq!(first_row(&driver), "/c");
     assert_hides(&driver, "Commands and skills");
-    press(&mut driver, [KeyCode::Backspace, KeyCode::Backspace]);
-    type_text(&mut driver, "/c");
+    // Replacing `/` with `$` at position 0 opens the skills popover instead of staying dismissed.
+    driver.key(KeyCode::Left);
+    driver.key(KeyCode::Backspace);
+    type_text(&mut driver, "$");
+    assert_shows(&driver, "Skills");
+    assert_shows(&driver, "1/1");
+    driver.key(KeyCode::Backspace);
+    type_text(&mut driver, "/");
+    driver.key(KeyCode::Right);
     assert_shows(&driver, "Commands and skills");
 
     // Tab accepts without sending; Enter also accepts without sending.
@@ -1426,13 +1438,14 @@ fn popover_keys_navigate_accept_close_and_respect_normal_and_shift_tab() {
     assert_shows(&driver, " \u{f120} clear ");
     assert_asked(&steady, &[]);
 
-    // First `u` undoes the atomic Tab accept back to `/c`; second `u` clears `/c`.
+    // First `u` undoes the atomic Tab accept back to `/c`; `C-u` in INSERT clears the line.
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Char('u'));
     assert_eq!(first_row(&driver), "/c");
-    driver.key(KeyCode::Char('u'));
+    type_text(&mut driver, "A");
+    driver.key(control('u'));
     assert_eq!(first_row(&driver), "");
-    type_text(&mut driver, "i/go");
+    type_text(&mut driver, "/go");
     assert_shows(&driver, "goal");
     driver.key(KeyCode::Enter);
     assert_hides(&driver, "Commands and skills");
@@ -1441,9 +1454,9 @@ fn popover_keys_navigate_accept_close_and_respect_normal_and_shift_tab() {
 
     // Never shows in NORMAL.
     driver.key(KeyCode::Esc);
-    driver.key(KeyCode::Char('u'));
-    driver.key(KeyCode::Char('u'));
-    type_text(&mut driver, "i/");
+    type_text(&mut driver, "A");
+    driver.key(control('u'));
+    type_text(&mut driver, "/");
     assert_shows(&driver, "Commands and skills");
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
@@ -1471,6 +1484,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     assert_shows(&driver, "1/1");
     assert_shows(&driver, "tdd");
     assert_hides(&driver, "compact");
+    assert_app_snapshots!(&mut driver, "popover_skills");
 
     driver.key(KeyCode::Tab);
     type_text(&mut driver, "fix it");
@@ -1761,6 +1775,17 @@ fn suggested_reply_shows_only_with_capability_accepts_and_dismisses_on_device() 
     steady.upsert_index_record("thread", THREAD, next_suggestion);
     restarted.wait_for(is_index_change);
     assert_shows(&restarted, "Open a pull request");
+
+    // Deleting the Thread clears dismissed_suggestions even without saved thread_panes.
+    steady.delete_index_record("thread", THREAD);
+    restarted.wait_for(is_index_change);
+    assert!(
+        !restarted
+            .app()
+            .remembered()
+            .dismissed_suggestions
+            .contains_key(&ThreadId::new(THREAD))
+    );
 }
 
 #[test]

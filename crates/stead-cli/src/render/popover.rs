@@ -12,7 +12,7 @@ use crate::config::Chips;
 use crate::text::{one_line, truncate};
 
 /// Most rows shown in the popover before it scrolls.
-const MAX_ROWS: usize = 8;
+pub(crate) const MAX_ROWS: usize = 8;
 
 /// Inner box width below which the right-aligned source column is hidden.
 const SOURCE_MIN_WIDTH: usize = 60;
@@ -76,7 +76,11 @@ pub(super) fn draw(
 
     let width = usize::from(inner.width);
     let is_files = popover.kind == PopoverKind::Files;
-    let first = (popover.selected + 1).saturating_sub(visible);
+    let first = popover
+        .scroll
+        .min(popover.selected)
+        .max((popover.selected + 1).saturating_sub(visible))
+        .min(popover.items.len().saturating_sub(visible));
     let rows = popover.items.iter().enumerate().skip(first).take(visible);
     for (offset, (idx, item)) in rows.enumerate() {
         let y = inner.y + u16::try_from(offset).unwrap_or(0);
@@ -166,16 +170,19 @@ fn marked_name(
         return Vec::new();
     }
     let chars: Vec<(usize, char)> = name.chars().enumerate().collect();
-    let total_width = name.width();
-    let mut spans = Vec::new();
-    let slice: Vec<(usize, char)> = if total_width <= max_width {
+    let truncated = name.width() > max_width;
+    let slice = if !truncated {
         chars
-    } else if from_start {
-        spans.push(Span::styled("…", base));
+    } else {
+        let budget = max_width.saturating_sub(1);
         let mut kept = Vec::new();
         let mut used = 0;
-        let budget = max_width.saturating_sub(1);
-        for &(idx, ch) in chars.iter().rev() {
+        let ordered: Box<dyn Iterator<Item = (usize, char)>> = if from_start {
+            Box::new(chars.into_iter().rev())
+        } else {
+            Box::new(chars.into_iter())
+        };
+        for (idx, ch) in ordered {
             let cw = ch.width().unwrap_or(0);
             if used + cw > budget {
                 break;
@@ -183,24 +190,16 @@ fn marked_name(
             used += cw;
             kept.push((idx, ch));
         }
-        kept.reverse();
-        kept
-    } else {
-        let mut kept = Vec::new();
-        let mut used = 0;
-        let budget = max_width.saturating_sub(1);
-        for &(idx, ch) in &chars {
-            let cw = ch.width().unwrap_or(0);
-            if used + cw > budget {
-                break;
-            }
-            used += cw;
-            kept.push((idx, ch));
+        if from_start {
+            kept.reverse();
         }
         kept
     };
-    let truncated_end = !from_start && total_width > max_width;
 
+    let mut spans = Vec::new();
+    if truncated && from_start {
+        spans.push(Span::styled("…", base));
+    }
     for (idx, ch) in slice {
         let style = if matches.contains(&idx) {
             base.fg(Color::Yellow).bold()
@@ -212,7 +211,7 @@ fn marked_name(
             _ => spans.push(Span::styled(ch.to_string(), style)),
         }
     }
-    if truncated_end {
+    if truncated && !from_start {
         spans.push(Span::styled("…", base));
     }
     spans

@@ -1323,9 +1323,13 @@ impl App {
                 if let IndexChange::Delete { kind, key } = &change
                     && kind == THREAD_RECORD_KIND
                     && let id = ThreadId::new(key)
-                    && self.state.thread_panes.contains_key(&id)
                 {
-                    effects.push(self.remember(Memory::ThreadGone(id)));
+                    self.popover.forget_thread(&id);
+                    if self.state.thread_panes.contains_key(&id)
+                        || self.state.dismissed_suggestions.contains_key(&id)
+                    {
+                        effects.push(self.remember(Memory::ThreadGone(id)));
+                    }
                 }
                 // Until the first `thread_list` is answered, there is nothing to choose from.
                 if self.project.is_some() {
@@ -1615,7 +1619,13 @@ impl App {
                 Vec::new()
             }
             (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
-                self.composer_of(thread_id).restore("/clear");
+                let is_open = self.view().open_thread() == Some(&thread_id);
+                let known = is_open.then(|| self.popover.known.clone());
+                let composer = self.composer_of(thread_id);
+                composer.restore("/clear");
+                if let Some(known) = known {
+                    composer.recognize_chips(&known, false);
+                }
                 self.fail(error.message);
                 Vec::new()
             }

@@ -673,7 +673,9 @@ fn chipify_before_cursor_and_recognize_chips_skip_unknown_and_code() {
     assert_eq!(row(&buffer, 1), "›  \u{f120} model");
 
     // Mid-sentence command stays plain text; unknown names and code stay plain text.
-    let text = "see /model and /nope $HOME $tdd `/compact` `$tdd` `$tdd @src/app.rs\n$tdd\n```\n$tdd\n```\n~~~\n@src/app.rs\n~~~\n/skill:tdd @missing.rs @src/app.rs";
+    // An unclosed backtick hides tokens only during live typing (`chipify_before_cursor`), not in
+    // finished text (`recognize_chips` / sent bubbles), and an escaped backtick never opens code.
+    let text = "see /model and /nope $HOME $tdd `/compact` `$tdd` \\` $tdd\n$tdd\n```\n$tdd\n```\n~~~\n@src/app.rs\n~~~\n/skill:tdd @missing.rs @src/app.rs";
     let mut composer = Composer::with_text(Preset::Vim, text);
     composer.recognize_chips(&known, false);
     let buffer = see(&composer, &Chips::default(), 80, 12);
@@ -682,13 +684,24 @@ fn chipify_before_cursor_and_recognize_chips_skip_unknown_and_code() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(screen.contains("see /model and /nope $HOME"), "{screen}");
-    assert!(
-        screen.contains("`/compact` `$tdd` `$tdd @src/app.rs"),
-        "{screen}"
-    );
+    assert!(screen.contains("`/compact` `$tdd` \\`"), "{screen}");
     assert!(screen.contains(" \u{f0eb} tdd "), "{screen}");
     assert!(screen.contains(" \u{f15b} app.rs"), "{screen}");
     assert!(screen.contains("@missing.rs"), "{screen}");
+
+    // During live typing, an unclosed backtick keeps `$tdd` plain, while an escaped one does not.
+    let mut live_code = Composer::with_text(Preset::Vim, "` $tdd");
+    live_code.chipify_before_cursor(&known);
+    assert_eq!(
+        row(&see(&live_code, &Chips::default(), 40, 3), 1),
+        "› ` $tdd"
+    );
+    let mut live_escaped = Composer::with_text(Preset::Vim, "\\` $tdd");
+    live_escaped.chipify_before_cursor(&known);
+    assert_eq!(
+        row(&see(&live_escaped, &Chips::default(), 40, 3), 1),
+        "› \\`  \u{f0eb} tdd"
+    );
 
     // `skip_cursor = true` leaves a token touching the cursor plain until finished.
     let mut typing = Composer::with_text(Preset::Vim, "$tdd");
@@ -701,14 +714,14 @@ fn chipify_before_cursor_and_recognize_chips_skip_unknown_and_code() {
 #[test]
 fn rewrite_skills_formats_per_harness_and_skips_code_and_unknown() {
     let skills = BTreeSet::from(["tdd".to_owned(), "skill:custom".to_owned()]);
-    let message = "use $tdd and $HOME and `$tdd` and $unknown\n```\n$tdd\n```\n$skill:custom";
+    let message = "use $tdd and $HOME and `$tdd` and \\` $tdd and `unclosed $tdd and $unknown\n```\n$tdd\n```\n$skill:custom";
     assert_eq!(
         rewrite_skills(message, "claude", &skills),
-        "use /tdd and $HOME and `$tdd` and $unknown\n```\n$tdd\n```\n/skill:custom"
+        "use /tdd and $HOME and `$tdd` and \\` /tdd and `unclosed /tdd and $unknown\n```\n$tdd\n```\n/skill:custom"
     );
     assert_eq!(
         rewrite_skills(message, "pi", &skills),
-        "use /skill:tdd and $HOME and `$tdd` and $unknown\n```\n$tdd\n```\n/skill:custom"
+        "use /skill:tdd and $HOME and `$tdd` and \\` /skill:tdd and `unclosed /skill:tdd and $unknown\n```\n$tdd\n```\n/skill:custom"
     );
     assert_eq!(rewrite_skills(message, "codex", &skills), message);
 }

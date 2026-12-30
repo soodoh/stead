@@ -22,7 +22,7 @@ pub(crate) mod motion;
 pub mod outline;
 mod output_box;
 mod pane;
-mod popover;
+pub(crate) mod popover;
 mod popup;
 mod quick_select;
 mod rows;

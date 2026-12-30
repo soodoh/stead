@@ -531,15 +531,21 @@ impl Composer {
         if in_ranges(&code_ranges(&blanked, true), range.start) {
             return;
         }
-        let token = self.content.text[range.clone()].to_owned();
-        let Some(kind) = known.classify(&token, range.start == 0) else {
+        let token = &self.content.text[range.clone()];
+        let Some(kind) = known.classify(token, range.start == 0) else {
             return;
         };
-        let with = Content {
-            chips: vec![(0..token.len(), kind)],
-            text: token,
-        };
-        self.edit(Some(Step::Typed), range, &with);
+        // Text bytes are unchanged, so record the chip without introducing an extra undo stop
+        // (for example before a space in emacs mode).
+        let overlaps = self
+            .content
+            .chips
+            .iter()
+            .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
+        if !overlaps {
+            self.content.chips.push((range, kind));
+            self.content.chips.sort_by_key(|(chip, _)| chip.start);
+        }
     }
 
     /// Recognizes known commands, skills, and files already present in the text as chips, without
@@ -1294,12 +1300,12 @@ fn hanging_indent(line: &str) -> usize {
     marker.replace('\t', TAB).width()
 }
 
-/// Byte ranges of known command, skill, and file tokens in `text` outside code.
+/// Byte ranges of known command, skill, and file tokens in `text` outside closed code spans.
 pub(crate) fn chip_ranges(text: &str, known: &KnownChips) -> Vec<(Range<usize>, ChipKind)> {
     if known.is_empty() {
         return Vec::new();
     }
-    let code = code_ranges(text, true);
+    let code = code_ranges(text, false);
     let mut found = Vec::new();
     let mut offset = 0;
     for piece in text.split_inclusive(char::is_whitespace) {
@@ -1315,12 +1321,13 @@ pub(crate) fn chip_ranges(text: &str, known: &KnownChips) -> Vec<(Range<usize>, 
     found
 }
 
-/// Rewrites known `$name` skill mentions outside code into `harness`'s own skill syntax.
+/// Rewrites known `$name` skill mentions outside closed code spans into `harness`'s own skill
+/// syntax.
 pub fn rewrite_skills(text: &str, harness: &str, skills: &BTreeSet<String>) -> String {
     if skills.is_empty() || !text.contains('$') {
         return text.to_owned();
     }
-    let code = code_ranges(text, true);
+    let code = code_ranges(text, false);
     let mut out = String::with_capacity(text.len());
     let mut offset = 0;
     for piece in text.split_inclusive(char::is_whitespace) {
@@ -1409,7 +1416,15 @@ fn unclosed_backtick_start(
             continue;
         }
         if bytes[idx] == b'`' {
-            return Some(idx);
+            let mut backslashes = 0;
+            let mut before = idx;
+            while before > line.start && bytes[before - 1] == b'\\' {
+                backslashes += 1;
+                before -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return Some(idx);
+            }
         }
         idx += 1;
     }

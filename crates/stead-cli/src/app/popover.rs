@@ -2,7 +2,8 @@
 //!
 //! Commands list Stead's own (`/model`, `/clear`, `/fork`) ahead of the Harness's advertised
 //! commands and skills (`commands_changed`), skipping TUI-only commands and letting Stead win name
-//! clashes. `$` lists skills only. `@` queries `file_search` on the open Thread's workspace.
+//! clashes. `$` lists skills only. `@` queries `file_search` on the open Thread's Project or
+//! directory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -38,7 +39,7 @@ pub(crate) enum PopoverKind {
     Commands,
     /// `$`: skills only.
     Skills,
-    /// `@`: fuzzy file search on the Thread's workspace.
+    /// `@`: fuzzy file search on the Thread's Project or directory.
     Files,
 }
 
@@ -56,7 +57,7 @@ impl PopoverKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PopoverItem {
     pub(crate) kind: ChipKind,
-    /// Command/skill name (without sigil) or workspace-relative file path.
+    /// Command/skill name (without sigil) or Project-relative file path.
     pub(crate) name: String,
     /// One-line description for commands and skills (empty for files).
     pub(crate) description: String,
@@ -72,6 +73,8 @@ pub(crate) struct PopoverView {
     pub(crate) kind: PopoverKind,
     pub(crate) items: Vec<PopoverItem>,
     pub(crate) selected: usize,
+    /// First visible row index for scrolling.
+    pub(crate) scroll: usize,
     /// True while `@` is awaiting the first `file_search` response for the current query.
     pub(crate) loading: bool,
 }
@@ -122,16 +125,24 @@ impl FileSearchState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TokenKey {
+    start: usize,
+    trigger: char,
+    query: String,
+}
+
 /// Transient state for the composer's popover and recognized chip names.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PopoverState {
-    /// Start byte of the token whose popover `Esc` closed.
-    dismissed_token: Option<usize>,
-    /// Last `(token_start, trigger, query)` seen, so moving to a new token resets selection.
-    last_token: Option<(usize, char, String)>,
+    /// `(start_byte, trigger)` of the token whose popover `Esc` closed.
+    dismissed_token: Option<(usize, char)>,
+    /// Last active token seen, so moving to a new token resets selection and scroll.
+    last_token: Option<TokenKey>,
     selected: usize,
+    scroll: usize,
     files: FileSearchState,
-    /// Workspace paths returned by `file_search` or accepted from `@`, keyed by Thread.
+    /// Project paths returned by `file_search` or accepted from `@`, keyed by Thread.
     known_files: BTreeMap<ThreadId, BTreeSet<String>>,
     /// Names currently recognized as chips in the open composer and sent messages.
     pub(crate) known: KnownChips,
@@ -144,8 +155,13 @@ impl PopoverState {
         self.dismissed_token = None;
         self.last_token = None;
         self.selected = 0;
+        self.scroll = 0;
         self.files.clear();
         self.shown = None;
+    }
+
+    pub(crate) fn forget_thread(&mut self, thread_id: &ThreadId) {
+        self.known_files.remove(thread_id);
     }
 }
 
@@ -159,15 +175,19 @@ struct Token {
 }
 
 impl App {
-    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered).
-    fn popover_allowed(&self) -> bool {
+    /// Whether the open Thread's composer currently owns keyboard input.
+    fn composer_ready(&self) -> bool {
         self.has_outer_focus
             && self.focus == Focus::Composer
             && self.popup.is_none()
             && self.copying.is_none()
             && !self.is_covered()
             && self.thread.is_some()
-            && self.shown_composer().mode() != ComposerMode::Normal
+    }
+
+    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered).
+    fn popover_allowed(&self) -> bool {
+        self.composer_ready() && self.shown_composer().mode() != ComposerMode::Normal
     }
 
     /// The active `/`, `$`, or `@` token at the composer cursor, if one applies.
@@ -230,7 +250,7 @@ impl App {
     /// Builds the popover view for rendering, or `None` when no popover should show.
     pub(super) fn popover_view(&self) -> Option<PopoverView> {
         let token = self.active_popover_token()?;
-        if self.popover.dismissed_token == Some(token.range.start) {
+        if self.popover.dismissed_token == Some((token.range.start, token.trigger)) {
             return None;
         }
         let (items, loading) = match token.kind {
@@ -246,10 +266,12 @@ impl App {
             return None;
         }
         let selected = self.popover.selected.min(items.len().saturating_sub(1));
+        let scroll = self.popover.scroll.min(selected);
         Some(PopoverView {
             kind: token.kind,
             items,
             selected,
+            scroll,
             loading,
         })
     }
@@ -367,25 +389,30 @@ impl App {
             self.popover.dismissed_token = None;
             self.popover.last_token = None;
             self.popover.selected = 0;
+            self.popover.scroll = 0;
             self.popover.files.clear();
             return None;
         };
 
+        let token_id = (token.range.start, token.trigger);
         if self
             .popover
             .dismissed_token
-            .is_some_and(|start| start != token.range.start)
+            .is_some_and(|dismissed| dismissed != token_id)
         {
             self.popover.dismissed_token = None;
         }
-        let signature = (token.range.start, token.trigger, token.query.clone());
-        if self.popover.last_token.as_ref() != Some(&signature) {
-            self.popover.last_token = Some(signature);
+        let key = TokenKey {
+            start: token.range.start,
+            trigger: token.trigger,
+            query: token.query.clone(),
+        };
+        if self.popover.last_token.as_ref() != Some(&key) {
+            self.popover.last_token = Some(key);
             self.popover.selected = 0;
+            self.popover.scroll = 0;
         }
-        if token.kind != PopoverKind::Files
-            || self.popover.dismissed_token == Some(token.range.start)
-        {
+        if token.kind != PopoverKind::Files || self.popover.dismissed_token == Some(token_id) {
             if token.kind != PopoverKind::Files {
                 self.popover.files.clear();
             }
@@ -431,7 +458,9 @@ impl App {
                 }
                 match cmd.kind {
                     HarnessCommandKind::Skill => {
-                        known.skills.insert(cmd.name.clone());
+                        if !STEAD_COMMANDS.iter().any(|(name, _)| *name == cmd.name) {
+                            known.skills.insert(cmd.name.clone());
+                        }
                     }
                     _ => {
                         if !known.commands.contains(&cmd.name) {
@@ -450,38 +479,34 @@ impl App {
         &mut self,
         key: KeyEvent,
     ) -> Option<Vec<Effect>> {
-        if !self.has_outer_focus
-            || self.focus != Focus::Composer
-            || self.popup.is_some()
-            || self.copying.is_some()
-            || self.is_covered()
-            || self.thread.is_none()
-        {
+        if !self.composer_ready() {
             return None;
         }
 
         // 1. An open popover takes navigation, accept, and Esc (Shift-Tab falls through).
         if let Some(token) = self.active_popover_token()
-            && self.popover.dismissed_token != Some(token.range.start)
+            && self.popover.dismissed_token != Some((token.range.start, token.trigger))
             && let Some(popover) = self.popover_view()
         {
             let count = popover.items.len();
             match (key.code, key.modifiers) {
                 (KeyCode::Esc, KeyModifiers::NONE) => {
-                    self.popover.dismissed_token = Some(token.range.start);
+                    self.popover.dismissed_token = Some((token.range.start, token.trigger));
                     return Some(Vec::new());
                 }
                 (KeyCode::Down, KeyModifiers::NONE)
                 | (KeyCode::Char('n'), KeyModifiers::CONTROL)
                     if count > 0 =>
                 {
-                    self.popover.selected = (popover.selected + 1) % count;
+                    let next = (popover.selected + 1) % count;
+                    self.set_popover_selection(next);
                     return Some(Vec::new());
                 }
                 (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL)
                     if count > 0 =>
                 {
-                    self.popover.selected = (popover.selected + count - 1) % count;
+                    let next = (popover.selected + count - 1) % count;
+                    self.set_popover_selection(next);
                     return Some(Vec::new());
                 }
                 (KeyCode::Tab | KeyCode::Enter, KeyModifiers::NONE) if count > 0 => {
@@ -520,6 +545,18 @@ impl App {
         None
     }
 
+    fn set_popover_selection(&mut self, selected: usize) {
+        self.popover.selected = selected;
+        if selected < self.popover.scroll {
+            self.popover.scroll = selected;
+        } else {
+            let max_rows = crate::render::popover::MAX_ROWS;
+            if selected >= self.popover.scroll + max_rows {
+                self.popover.scroll = selected + 1 - max_rows;
+            }
+        }
+    }
+
     fn accept_popover_item(&mut self, range: Range<usize>, item: &PopoverItem) {
         let raw = match item.kind {
             ChipKind::Command => format!("/{}", item.name),
@@ -534,25 +571,20 @@ impl App {
                 }
                 format!("@{}", item.name)
             }
-            ChipKind::Image => item.name.clone(),
+            ChipKind::Image => return,
         };
         self.composer_mut()
             .replace_range_with_chip(range, &Chip::new(item.kind, &raw));
-        self.popover.selected = 0;
-        self.popover.dismissed_token = None;
-        self.popover.last_token = None;
-        self.popover.files.clear();
+        self.popover.clear_open();
     }
 
     /// Runs a Stead-owned slash command (`/model`, `/clear`, `/fork`) instead of sending it to
     /// the Harness. Returns `None` for any other message.
     pub(super) fn send_stead_command(&mut self, text: &str) -> Option<Vec<Effect>> {
-        let trimmed = text.trim();
-        let command = trimmed.split_whitespace().next()?;
-        match command {
+        match text.trim() {
             "/model" => Some(self.act(Action::ThreadOptions, None)),
             "/fork" => Some(self.act(Action::ForkThread, None)),
-            "/clear" if trimmed == "/clear" => {
+            "/clear" => {
                 let thread_id = self.thread.as_ref()?.id.clone();
                 Some(vec![Effect::Request(RequestBody::ThreadFreshSession {
                     thread_id,
@@ -662,6 +694,7 @@ fn is_tui_only(command: &HarnessCommand) -> bool {
 fn source_label(harness: &str, kind: ChipKind) -> String {
     let short = match harness {
         "claude" => "Claude",
+        "codex" => "Codex",
         "gemini" => "Gemini",
         "copilot" => "Copilot",
         "freehand" => "FreeHand",
