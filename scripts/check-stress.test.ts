@@ -324,6 +324,67 @@ test("braced and aliased glob imports stay selected", () => {
 	).toEqual([hold, serve]);
 });
 
+test("a glob import of an unrelated sibling module does not select its binary", () => {
+	expect(
+		select(["crates/daemon/tests/common/changed.rs"], {
+			"crates/daemon/tests/common/mod.rs": "pub mod changed;\npub mod other;\n",
+			"crates/daemon/tests/common/changed.rs": "pub struct Changed;\n",
+			"crates/daemon/tests/common/other.rs": "pub struct Other;\n",
+			"crates/daemon/tests/serve.rs": "mod common;\nuse common::other::*;\n",
+			"crates/daemon/tests/hold.rs": "mod common;\nuse common::changed::*;\n",
+		}),
+	).toEqual([hold]);
+});
+
+test("a sibling submodule glob-importing an unrelated sibling is not pulled in", () => {
+	expect(
+		select(["crates/daemon/tests/common/changed.rs"], {
+			"crates/daemon/tests/common/mod.rs":
+				"pub mod changed;\npub mod other;\npub mod user;\n",
+			"crates/daemon/tests/common/changed.rs": "pub struct Changed;\n",
+			"crates/daemon/tests/common/other.rs": "pub struct Other;\n",
+			"crates/daemon/tests/common/user.rs": "use super::other::*;\n",
+			"crates/daemon/tests/serve.rs": "mod common;\nuse common::user::x;\n",
+			"crates/daemon/tests/hold.rs": "mod common;\nuse common::changed::*;\n",
+		}),
+	).toEqual([hold]);
+});
+
+test("glob imports of the hub, a changed module, or a nested hub stay selected", () => {
+	const imports = [
+		"use common::*;",
+		"use crate::common::*;",
+		"use common::{*, Scratch};",
+		"use common as c;\nuse c::*;",
+		"use common::changed::*;",
+	];
+	for (const glob of imports) {
+		expect(
+			select(["crates/daemon/tests/common/changed.rs"], {
+				"crates/daemon/tests/common/mod.rs": "pub mod changed;\n",
+				"crates/daemon/tests/common/changed.rs": "pub struct Changed;\n",
+				"crates/daemon/tests/serve.rs": `mod common;\n${glob}\n`,
+				"crates/daemon/tests/hold.rs": "mod common;\n",
+			}),
+		).toEqual([serve]);
+	}
+	for (const glob of [
+		"use common::nested_hub::*;",
+		"use common::nested_hub as n;\nuse n::*;",
+	]) {
+		expect(
+			select(["crates/daemon/tests/common/nested_hub/changed.rs"], {
+				"crates/daemon/tests/common/mod.rs": "pub mod nested_hub;\n",
+				"crates/daemon/tests/common/nested_hub/mod.rs": "pub mod changed;\n",
+				"crates/daemon/tests/common/nested_hub/changed.rs":
+					"pub struct Changed;\n",
+				"crates/daemon/tests/serve.rs": `mod common;\n${glob}\n`,
+				"crates/daemon/tests/hold.rs": "mod common;\n",
+			}),
+		).toEqual([serve]);
+	}
+});
+
 test("qualified paths through hub aliases, nested sub-hubs, and helper mounts stay selected", () => {
 	expect(
 		select(["crates/daemon/tests/common/claude.rs"], {
