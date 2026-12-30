@@ -16,8 +16,8 @@
 //! work.
 //!
 //! A Thread that is stopped, archived, rewound or given a Fresh session has nothing more to tell of
-//! the Turn before. When its Harness's process ends with the agents that held a Turn, the Thread
-//! failed instead.
+//! the Turn before. When its Harness's process ends while Background work or an open request still
+//! held a Turn, the Thread failed instead.
 //!
 //! All of it is in the database, so it goes on after a restart. What starts and ends a hold is noted
 //! as it happens, because it can all be over by the time that the monitor looks.
@@ -59,6 +59,28 @@ pub(crate) fn started(
     Ok(())
 }
 
+/// What was lost when a Harness's process ended while holding the end of a Turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LostHold {
+    /// Subagents or other background agent work.
+    Agents,
+    /// Non-agent Background work (commands or monitors) on a Delegated thread's task.
+    BackgroundWork,
+    /// An open Harness request (such as a non-blocking question) on a Delegated thread's task.
+    OpenRequest,
+}
+
+impl LostHold {
+    /// Default failure reason when the process ended without reporting one.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Agents => "The Harness ended while Subagents still worked",
+            Self::BackgroundWork => "The Harness ended while Background work still ran",
+            Self::OpenRequest => "The Harness ended while waiting for an answer",
+        }
+    }
+}
+
 /// What a Thread's Harness runs in the background.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Work {
@@ -76,13 +98,18 @@ impl Work {
         }
     }
 
+    /// Whether any of what holds a Turn's end runs.
+    fn holds(self, is_task: bool) -> bool {
+        if is_task {
+            self.has_any
+        } else {
+            self.has_agents
+        }
+    }
+
     /// Whether the last of what holds a Turn's end is no longer in `now`.
     fn has_ended(self, now: Self, is_task: bool) -> bool {
-        if is_task {
-            self.has_any && !now.has_any
-        } else {
-            self.has_agents && !now.has_agents
-        }
+        self.holds(is_task) && !now.holds(is_task)
     }
 }
 
@@ -143,30 +170,50 @@ pub(crate) fn completed(
     turn_ends::set(tx, thread_id, &end)
 }
 
-/// The Harness's process ended, with the work that it still ran `before`. Returns whether agents that
-/// held the end of a Turn were lost with it. Nothing comes of that Turn any more, so its end needs no
-/// telling.
-pub(crate) fn agents_lost(
+/// The Harness's process ended, with the work that it still ran `before` and whether it had open
+/// Harness requests. Returns what held the end of a Turn and was lost with the process, if
+/// anything. Nothing comes of that Turn any more, so its end needs no telling.
+pub(crate) fn work_lost(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     before: Work,
-) -> rusqlite::Result<bool> {
-    let is_lost = before.has_agents && turn_ends::get(tx, thread_id)?.turn_id.is_some();
-    if is_lost {
+    had_open_requests: bool,
+) -> rusqlite::Result<Option<LostHold>> {
+    let end = turn_ends::get(tx, thread_id)?;
+    if end.turn_id.is_none() {
+        return Ok(None);
+    }
+    let lost = if before.has_agents {
+        Some(LostHold::Agents)
+    } else if is_task(tx, thread_id, &end)? {
+        if before.has_any {
+            Some(LostHold::BackgroundWork)
+        } else if had_open_requests {
+            Some(LostHold::OpenRequest)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if lost.is_some() {
         forget(tx, thread_id)?;
     }
-    Ok(is_lost)
+    Ok(lost)
 }
 
 /// Something else came of the last Turn's end, or the user was done with it, so it needs no telling.
 pub(crate) fn forget(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     let end = turn_ends::get(tx, thread_id)?;
-    if end.turn_id.is_none() {
+    let forgotten = end.without_turn();
+    if forgotten == end {
         return Ok(());
     }
-    // The automatic archive waits for the end of a Turn.
-    tx.recheck_archive();
-    turn_ends::set(tx, thread_id, &end.without_turn())
+    if end.turn_id.is_some() {
+        // The automatic archive waits for the end of a Turn.
+        tx.recheck_archive();
+    }
+    turn_ends::set(tx, thread_id, &forgotten)
 }
 
 /// The Thread was archived, which marks it as done, and with it a Delegated thread's task.
@@ -358,7 +405,7 @@ mod tests {
     use crate::settings::registry;
     use crate::settings::watch::Watcher;
     use crate::threads::{self as requests, lifecycle};
-    use BackgroundWorkKind::{Command, Subagent};
+    use BackgroundWorkKind::{Command, Monitor, Subagent};
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_unix_millis(secs * 1_000).unwrap()
@@ -501,11 +548,18 @@ mod tests {
             created.unwrap();
         }
 
+        fn take_facts(&self) -> Vec<NotificationFact> {
+            std::mem::take(&mut *self.facts.lock().unwrap())
+        }
+
+        fn turn_end(&self, name: &str) -> TurnEnd {
+            self.database
+                .read(|it| turn_ends::get(it, &self.threads[name]))
+                .unwrap()
+        }
+
         fn is_done(&self, name: &str) -> bool {
-            let end = self
-                .database
-                .read(|it| turn_ends::get(it, &self.threads[name]));
-            end.unwrap().task_done
+            self.turn_end(name).task_done
         }
     }
 
@@ -623,6 +677,9 @@ mod tests {
         world.thread("t", None);
         world.does("t", 0, vec![started(), subagent_starts(), finished()]);
         world.does("t", 5, vec![started()]);
+        let during_turn_two = world.write("t", |tx, id, _| harness_sessions::mapping(tx, id));
+        assert!(during_turn_two.has_background_agents());
+        assert!(during_turn_two.has_background_work());
         world.does("t", 20, vec![subagent_ends()]);
         world.does("t", 21, vec![finished()]);
         assert_eq!(world.told(29), [""; 0]);
@@ -803,19 +860,134 @@ mod tests {
     }
 
     #[test]
-    fn a_command_that_ends_with_the_process_leaves_a_task_done() {
+    fn a_task_whose_hold_is_lost_with_the_process_failed() {
+        let lose = |world: &World, name: &str, end| {
+            world.write(name, move |tx, id, profiles| {
+                end_process(tx, id, end, profiles, at(5))
+            });
+        };
+
+        // Background commands and monitors hold a Delegated thread's task, so losing them with
+        // the process fails the child instead of marking the task done.
+        for (kind, end) in [
+            (Command, ProcessEnd::HolderLost),
+            (Command, ProcessEnd::Exited),
+            (Command, ProcessEnd::Replaced),
+            (Command, ProcessEnd::Incompatible),
+            (Monitor, ProcessEnd::HolderLost),
+            (Monitor, ProcessEnd::Exited),
+        ] {
+            let mut world = World::new();
+            world.thread("parent", None);
+            world.thread("child", Some("parent"));
+            world.does("child", 0, vec![started(), runs(&[kind]), finished()]);
+            world.does("parent", 0, vec![started(), finished()]);
+            lose(&world, "child", end);
+            let facts = world.take_facts();
+            assert_eq!(
+                facts,
+                [NotificationFact::ThreadFailed {
+                    thread_id: world.threads["child"].clone(),
+                    reason: Some("The Harness ended while Background work still ran".to_owned()),
+                    at: at(5),
+                }],
+                "{kind:?} / {end:?}"
+            );
+            assert!(!world.is_done("child"), "{kind:?} / {end:?}");
+            assert_eq!(
+                world.turn_end("child"),
+                TurnEnd::default(),
+                "{kind:?} / {end:?}"
+            );
+            // Parent releases after its grace wait.
+            assert_eq!(world.told(5), [""; 0], "{kind:?} / {end:?}");
+            assert_eq!(world.told(14), [""; 0], "{kind:?} / {end:?}");
+            assert_eq!(world.told(15), ["parent finished"], "{kind:?} / {end:?}");
+            assert!(!world.is_done("child"), "{kind:?} / {end:?}");
+            // Because the task did not finish, a subsequent owner message does not flip for_owner.
+            world.does("child", 20, vec![started(), finished()]);
+            assert_eq!(world.told(30), [""; 0], "{kind:?} / {end:?}");
+            assert!(world.is_done("child"), "{kind:?} / {end:?}");
+        }
+
+        // An open non-blocking Harness request that held a task is also lost with the process.
+        let mut world = World::new();
+        world.thread("parent", None);
+        world.thread("child", Some("parent"));
+        world.does(
+            "child",
+            0,
+            vec![started(), asks_without_waiting(), finished()],
+        );
+        world.does("parent", 0, vec![started(), finished()]);
+        lose(&world, "child", ProcessEnd::HolderLost);
+        let facts = world.take_facts();
+        assert!(
+            facts.iter().any(|fact| {
+                matches!(
+                    fact,
+                    NotificationFact::ThreadFailed {
+                        thread_id,
+                        reason: Some(reason),
+                        ..
+                    } if thread_id == &world.threads["child"]
+                        && reason == "The Harness ended while waiting for an answer"
+                )
+            }),
+            "expected ThreadFailed for lost open request, got {facts:?}"
+        );
+        assert!(!world.is_done("child"));
+        assert_eq!(world.turn_end("child"), TurnEnd::default());
+        assert_eq!(world.told(5), [""; 0]);
+        assert_eq!(world.told(15), ["parent finished"]);
+        assert!(!world.is_done("child"));
+
+        // If the child's command had already ended cleanly before the process exited, its grace
+        // wait still finishes the task normally.
         let mut world = World::new();
         world.thread("parent", None);
         world.thread("child", Some("parent"));
         world.does("child", 0, vec![started(), runs(&[Command]), finished()]);
         world.does("parent", 0, vec![started(), finished()]);
-        world.write("child", |tx, id, profiles| {
-            end_process(tx, id, ProcessEnd::HolderLost, profiles, at(5))
-        });
-        assert_eq!(world.told(14), [""; 0]);
+        world.does("child", 1, vec![runs(&[])]);
+        lose(&world, "child", ProcessEnd::Exited);
+        assert_eq!(world.told(10), [""; 0]);
         assert!(!world.is_done("child"));
-        assert_eq!(world.told_from(15), ["parent finished"]);
+        assert_eq!(world.told(11), [""; 0]);
         assert!(world.is_done("child"));
+        assert_eq!(world.told(21), ["parent finished"]);
+
+        // On a non-delegated Thread, a command does not hold the Turn, so losing it does not fail
+        // the Turn or leave stale agents_ended_at behind.
+        let mut world = World::new();
+        world.thread("t", None);
+        world.does("t", 0, vec![started(), runs(&[Command]), finished()]);
+        lose(&world, "t", ProcessEnd::Exited);
+        assert_eq!(world.told(5), ["t finished"]);
+        assert_eq!(world.turn_end("t"), TurnEnd::default());
+
+        // Stopping a Thread whose process then ends leaves no stale agents_ended_at behind,
+        // whether a completed Turn was held or an agent had already ended during an active Turn.
+        let mut world = World::new();
+        world.thread("stopped", None);
+        world.does("stopped", 0, vec![started(), runs(&[Subagent]), finished()]);
+        world.write("stopped", |tx, id, _| {
+            harness_sessions::update_mapping(tx, id, MappingState::stop)
+        });
+        lose(&world, "stopped", ProcessEnd::Exited);
+        assert_eq!(world.told_from(5), [""; 0]);
+        assert_eq!(world.turn_end("stopped"), TurnEnd::default());
+
+        world.thread("stopped_mid_turn", None);
+        world.does("stopped_mid_turn", 0, vec![started(), runs(&[Subagent])]);
+        world.does("stopped_mid_turn", 1, vec![runs(&[])]);
+        assert!(world.turn_end("stopped_mid_turn").agents_ended_at.is_some());
+        world.write("stopped_mid_turn", |tx, id, _| {
+            harness_sessions::update_mapping(tx, id, MappingState::stop)
+        });
+        lose(&world, "stopped_mid_turn", ProcessEnd::Exited);
+        assert_eq!(world.told_from(5), [""; 0]);
+        assert_eq!(world.turn_end("stopped_mid_turn"), TurnEnd::default());
     }
 
     #[test]

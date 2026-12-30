@@ -1127,15 +1127,15 @@ impl MappingState {
         &self.background_work
     }
 
-    /// Whether the Harness is known to have Background work. A Subagent that runs between two Turns
-    /// is some, also on a Harness that doesn't report it as such.
+    /// Whether the Harness is known to have Background work. A Subagent that outlived the Turn
+    /// that started it is some, also on a Harness that doesn't report it as such.
     pub fn has_background_work(&self) -> bool {
-        !self.background_entries().is_empty() || self.has_subagent_between_turns()
+        !self.background_entries().is_empty() || self.has_earlier_turn_subagent()
     }
 
     /// Whether agents work in the background: Subagents, or anything else that isn't just a command
-    /// or a monitor. During a Turn, a Subagent of an earlier one is among them, also on a Harness
-    /// that doesn't report it as such.
+    /// or a monitor. A Subagent that outlived the Turn that started it is among them, also on a
+    /// Harness that doesn't report it as such.
     pub fn has_background_agents(&self) -> bool {
         let is_agent = |entry: &BackgroundWork| {
             !matches!(
@@ -1143,18 +1143,17 @@ impl MappingState {
                 BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
             )
         };
+        self.background_entries().iter().any(is_agent) || self.has_earlier_turn_subagent()
+    }
+
+    /// Whether a running Subagent has outlived the Turn that started it (either no visible Turn
+    /// runs, or another visible Turn does).
+    fn has_earlier_turn_subagent(&self) -> bool {
         let turn_id = self.visible_turn_id();
         let is_from_earlier = |subagent: &TrackedSubagent| {
             subagent.is_running() && (turn_id.is_none() || subagent.turn_id.as_ref() != turn_id)
         };
-        self.background_entries().iter().any(is_agent)
-            || self.subagents.values().any(is_from_earlier)
-    }
-
-    /// Whether a Subagent runs while no Turn does.
-    fn has_subagent_between_turns(&self) -> bool {
-        let mut subagents = self.subagents.values();
-        self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
+        self.subagents.values().any(is_from_earlier)
     }
 
     /// The commands and monitors that run in the background, as far as the Harness says.

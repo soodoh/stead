@@ -1054,6 +1054,7 @@ fn settle(
     };
     let can_go_on = state.can_go_on();
     let work_before = turns::Work::of(&state);
+    let had_open_requests = state.has_open_requests();
     let was_stopping = state.is_stopping();
     let (keep, outcome) = if was_stopping && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
@@ -1104,11 +1105,11 @@ fn settle(
     if was_stopping || has_ended_turn {
         turns::forget(tx, thread_id)?;
     }
-    let has_lost_agents = turns::agents_lost(tx, thread_id, work_before)?;
-    if failed_in_settle || has_lost_agents {
-        let reason = problem.map(str::to_owned).or_else(|| {
-            has_lost_agents.then(|| "The Harness ended while Subagents still worked".to_owned())
-        });
+    let lost_hold = turns::work_lost(tx, thread_id, work_before, had_open_requests)?;
+    if failed_in_settle || lost_hold.is_some() {
+        let reason = problem
+            .map(str::to_owned)
+            .or_else(|| lost_hold.map(|lost| lost.reason().to_owned()));
         tx.notify(NotificationFact::ThreadFailed {
             thread_id: thread_id.clone(),
             reason,
@@ -1134,7 +1135,6 @@ fn settle(
         profiles,
         now,
     )?;
-    turns::work_changed(tx, thread_id, work_before, &mapped.state, now)?;
     save(tx, thread_id, &mapped.state)?;
     if matches!(current_session.start, Some(SessionStart::Fork { .. }))
         && !current_session.resumable
