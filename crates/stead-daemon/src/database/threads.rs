@@ -107,6 +107,8 @@ pub struct TitleState {
     pub checked_count: u64,
     /// Queued title job awaiting the titles worker, if any.
     pub pending: Option<TitlePending>,
+    /// Monotonic token incremented whenever a pending title job is queued.
+    pub pending_seq: u64,
 }
 
 use super::harness_sessions::SessionStart;
@@ -298,7 +300,7 @@ pub fn set_title_from_harness(
             "UPDATE threads SET title = ?2, title_source = 'harness'
              WHERE id = ?1
                AND title_user_set = 0
-               AND (title_source IS NULL OR title_source = 'harness')
+               AND (title_source IS NULL OR title_source IN ('harness', 'fallback'))
                AND (title IS NULL OR title <> ?2)",
         )?
         .execute([thread_id.as_str(), title])?;
@@ -337,7 +339,7 @@ pub fn title_state(
     connection
         .prepare_cached(
             "SELECT title, title_user_set, title_source, title_refined, title_checked_count,
-                    title_pending
+                    title_pending, title_pending_seq
              FROM threads WHERE id = ?1",
         )?
         .query_row([thread_id.as_str()], |row| {
@@ -358,6 +360,7 @@ pub fn title_state(
                 refined: row.get(3)?,
                 checked_count: row.get(4).map(from_sql)?,
                 pending,
+                pending_seq: row.get(6).map(from_sql)?,
             })
         })
         .optional()
@@ -371,28 +374,64 @@ pub fn pending_title_ids(connection: &Connection) -> rusqlite::Result<Vec<Thread
         .collect()
 }
 
-/// Records a pending title job for `thread_id` (waking the titles worker when `Some`).
+/// Records a pending title job for `thread_id`, bumping `title_pending_seq` and waking the titles
+/// worker when `Some`.
 pub fn set_title_pending(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     pending: Option<TitlePending>,
 ) -> rusqlite::Result<bool> {
-    let updated = tx
-        .prepare_cached("UPDATE threads SET title_pending = ?2 WHERE id = ?1")?
-        .execute(params![
-            thread_id.as_str(),
-            pending.map(TitlePending::as_str)
-        ])?;
+    let updated = match pending {
+        Some(pending) => tx
+            .prepare_cached(
+                "UPDATE threads
+                 SET title_pending = ?2, title_pending_seq = title_pending_seq + 1
+                 WHERE id = ?1",
+            )?
+            .execute(params![thread_id.as_str(), pending.as_str()])?,
+        None => tx
+            .prepare_cached("UPDATE threads SET title_pending = NULL WHERE id = ?1")?
+            .execute([thread_id.as_str()])?,
+    };
     if updated > 0 && pending.is_some() {
         tx.titles_changed();
     }
     Ok(updated > 0)
 }
 
+/// Clears any pending automatic (`initial` or `refine`) title job when a Thread is archived.
+pub fn clear_auto_title_pending(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads SET title_pending = NULL
+         WHERE id = ?1 AND title_pending IN ('initial', 'refine')",
+    )?
+    .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Lowers `title_checked_count` to at most `remaining` after a conversation rewind removes
+/// eligible user messages.
+pub fn clamp_title_checked_count(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    remaining: u64,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads SET title_checked_count = min(title_checked_count, ?2) WHERE id = ?1",
+    )?
+    .execute(params![thread_id.as_str(), to_sql(remaining)])?;
+    Ok(())
+}
+
 /// Fields written when committing an automatic, fallback, or regenerated title.
 pub struct GeneratedTitle<'a> {
     /// Durable pending job expected to still be active.
     pub expected_pending: TitlePending,
+    /// Pending-job sequence token expected to still be active.
+    pub expected_pending_seq: u64,
     /// Title text to store.
     pub title: &'a str,
     /// Origin recorded in `title_source`.
@@ -403,9 +442,10 @@ pub struct GeneratedTitle<'a> {
     pub checked_count: u64,
 }
 
-/// Commits a generated or fallback title if `update.expected_pending` is still active (and,
-/// except for an explicit `Regenerate`, the title is not user-set). Triggers Worktree branch
-/// naming in the same transaction. Returns whether the row was updated.
+/// Commits a generated or fallback title if `update.expected_pending` and
+/// `update.expected_pending_seq` are still active (and, except for an explicit `Regenerate`, the
+/// title is not user-set and the Thread is unarchived). Triggers Worktree branch naming in the
+/// same transaction. Returns whether the row was updated.
 pub fn set_generated_title(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -421,7 +461,10 @@ pub fn set_generated_title(
                  title_refined = (title_refined OR ?4),
                  title_checked_count = CASE WHEN ?7 THEN ?5 ELSE max(title_checked_count, ?5) END,
                  title_pending = NULL
-             WHERE id = ?1 AND title_pending = ?6 AND (?7 OR title_user_set = 0)",
+             WHERE id = ?1
+               AND title_pending = ?6
+               AND title_pending_seq = ?8
+               AND (?7 OR (title_user_set = 0 AND archived_at IS NULL))",
         )?
         .execute(params![
             thread_id.as_str(),
@@ -431,6 +474,7 @@ pub fn set_generated_title(
             to_sql(update.checked_count),
             update.expected_pending.as_str(),
             is_regenerate,
+            to_sql(update.expected_pending_seq),
         ])?;
     if updated > 0 {
         worktrees::thread_titled(tx, thread_id)?;
@@ -438,11 +482,13 @@ pub fn set_generated_title(
     Ok(updated > 0)
 }
 
-/// Clears `expected_pending` without replacing the Thread's title, recording the checked count.
+/// Clears `expected_pending` (matching `expected_pending_seq`) without replacing the Thread's
+/// title, recording the checked count.
 pub fn finish_title_job(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     expected_pending: TitlePending,
+    expected_pending_seq: u64,
     checked_count: Option<u64>,
 ) -> rusqlite::Result<bool> {
     let updated = match checked_count {
@@ -451,20 +497,25 @@ pub fn finish_title_job(
                 "UPDATE threads
                  SET title_checked_count = max(title_checked_count, ?3),
                      title_pending = NULL
-                 WHERE id = ?1 AND title_pending = ?2",
+                 WHERE id = ?1 AND title_pending = ?2 AND title_pending_seq = ?4",
             )?
             .execute(params![
                 thread_id.as_str(),
                 expected_pending.as_str(),
                 to_sql(count),
+                to_sql(expected_pending_seq),
             ])?,
         None => tx
             .prepare_cached(
                 "UPDATE threads
                  SET title_pending = NULL
-                 WHERE id = ?1 AND title_pending = ?2",
+                 WHERE id = ?1 AND title_pending = ?2 AND title_pending_seq = ?3",
             )?
-            .execute(params![thread_id.as_str(), expected_pending.as_str()])?,
+            .execute(params![
+                thread_id.as_str(),
+                expected_pending.as_str(),
+                to_sql(expected_pending_seq),
+            ])?,
     };
     Ok(updated > 0)
 }

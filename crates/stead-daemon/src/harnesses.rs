@@ -35,7 +35,7 @@ use crate::worktrees::{self, Worktrees};
 
 pub mod adapter;
 pub mod catch_up;
-mod incompatible;
+pub(crate) mod incompatible;
 mod ingest;
 pub use ingest::settle_stopped;
 mod launch;

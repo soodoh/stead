@@ -559,7 +559,9 @@ fn apply_updates(
             }
         }
     }
-    if let Some(title) = &updates.title {
+    if let Some(title) = &updates.title
+        && crate::titles::has_owner_user_message(tx, thread_id)?
+    {
         threads::set_title_from_harness(tx, thread_id, title)?;
     }
     if let Some(suggested_reply) = &updates.suggested_reply

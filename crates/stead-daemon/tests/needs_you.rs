@@ -30,6 +30,7 @@ use stead_protocol::{Timestamp, Ulid};
 const START: &str = "2023-11-14T22:13:20.000Z";
 
 fn options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()

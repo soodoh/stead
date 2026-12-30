@@ -29,6 +29,7 @@ use stead_protocol::settings::SecretText;
 use stead_protocol::stream::SubscriptionId;
 
 fn steady_options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -673,6 +674,10 @@ fn multi_source_aggregation_merges_harness_and_http_and_prefers_fresh_over_stale
 
     home.configure(&format!(
         r#"
+[titles]
+auto = false
+refine = "off"
+
 [profiles.work]
 harness = "claude"
 usage.account = "acct-multi"

@@ -523,7 +523,8 @@ pub enum RequestBody {
         text: Option<String>,
     },
     /// Sets or clears a Thread's title on behalf of the user, marking `title_user_set` so Harness
-    /// title updates leave it alone. Steady answers [`ResponseBody::ThreadRenamed`].
+    /// and automatic title updates leave it alone, and pushes the new title to the Harness when
+    /// supported. Steady answers [`ResponseBody::ThreadRenamed`].
     ThreadRename {
         /// The Thread.
         thread_id: ThreadId,

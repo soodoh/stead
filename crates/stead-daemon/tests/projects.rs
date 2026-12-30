@@ -317,6 +317,7 @@ fn clone_source_parses_urls_and_owner_repo_and_rejects_unsafe_inputs() {
 }
 
 fn options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()

@@ -23,22 +23,27 @@ use common::{Home, outcome, wait_for, write_script};
 use rusqlite::Connection;
 use serde_json::Value;
 use stead_client::Client;
+use stead_daemon::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use stead_daemon::database::threads::{self as db_threads, TitleSource};
 use stead_daemon::database::{Database, MIGRATIONS, WriteTx, worktrees as db_worktrees};
 use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_daemon::threads::stead_messages::{self, SteadMessage};
-use stead_fake_harness::{OneShotSpec, Scenario, StdinLogEntry};
+use stead_fake_harness::{Action, OneShotSpec, Scenario, StdinLogEntry, TurnSpec, TurnUsageSpec};
+use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
+use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::Timestamp;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
+};
 use stead_protocol::server::Principal;
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{
     AccessLevel, THREAD_RECORD_KIND, Thread, ThreadOptions, ThreadParent, ThreadState,
     WorkspaceStrategy,
 };
-use stead_protocol::thread_log::{SteadReason, SteadReasonKind, ThreadId};
+use stead_protocol::thread_log::{ItemKind, SteadReason, SteadReasonKind, ThreadId};
 
 type InternalCall = Box<dyn FnOnce(&mut WriteTx<'_>, &Profiles, Timestamp) + Send>;
 
@@ -483,6 +488,87 @@ binary_path = "{first_bin}"
     let pi_log = home_b.root().join("fake-pi/stdin.jsonl");
     assert_eq!(one_shot_entries(&pi_log).len(), 1);
     assert_eq!(one_shot_entries(&pi_log)[0].raw["model"], "small-pi");
+
+    // Subcase C: default-model `pi` Thread (`model: None`) resolves model from `turn_usage`.
+    let home_c = Home::new();
+    let mut pi_c_scenario = Scenario::pi()
+        .with_turn(
+            TurnSpec::new()
+                .with_action(Action::TurnUsage(TurnUsageSpec {
+                    model: Some("pi-from-usage".to_owned()),
+                    input_tokens: 10,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    output_tokens: 5,
+                    thought_tokens: 0,
+                    total_tokens: None,
+                    cost_usd: None,
+                    context_window: None,
+                    context_used: None,
+                }))
+                .with_action(Action::text(["pi default reply"])),
+        )
+        .with_one_shot(
+            OneShotSpec::ok("Pi usage model title").expecting_model("scripted/pi-from-usage"),
+        );
+    pi_c_scenario.pi.model = "pi-from-usage".to_owned();
+    let _pi_c = FakePi::install(&home_c, &pi_c_scenario);
+    let steady_c = home_c.start(base_options(&home_c));
+    let (client_c, _) = home_c.connect();
+    let index_c = client_c.subscribe_environment_index();
+    let thread_c = create_thread(
+        &client_c,
+        home_c.root(),
+        None,
+        Some(ThreadOptions {
+            profile: Some("pi".to_owned()),
+            model: None,
+            ..ThreadOptions::default()
+        }),
+        None,
+    );
+    let follower_c = Follower::follow(client_c, thread_c.id.clone());
+    follower_c.send("Summarize default pi model");
+    follower_c.wait_for_turns(1);
+    let deadline_state = wait_for("pi-c title settled", || {
+        steady_c
+            .database()
+            .read(|c| db_threads::title_state(c, &thread_c.id))
+            .unwrap()
+            .filter(|state| state.pending.is_none() && state.checked_count == 1)
+    });
+    let usage_rows = steady_c
+        .database()
+        .read(|c| stead_daemon::database::turn_usage::by_thread(c, &thread_c.id))
+        .unwrap();
+    let pi_c_launches =
+        fs::read_to_string(home_c.root().join("fake-pi/launches")).unwrap_or_default();
+    assert_eq!(
+        deadline_state.title.as_deref(),
+        Some("Pi usage model title"),
+        "state={deadline_state:?} usage={usage_rows:?} launches={pi_c_launches}"
+    );
+    wait_for_title(
+        &follower_c.client,
+        index_c,
+        &thread_c.id,
+        "Pi usage model title",
+    );
+    assert_eq!(
+        steady_c
+            .database()
+            .read(|c| db_threads::get(c, &thread_c.id))
+            .unwrap()
+            .unwrap()
+            .model,
+        None
+    );
+    let pi_c_log = home_c.root().join("fake-pi/stdin.jsonl");
+    assert_eq!(one_shot_entries(&pi_c_log).len(), 1);
+    assert_eq!(
+        one_shot_entries(&pi_c_log)[0].raw["model"],
+        "scripted/pi-from-usage"
+    );
 }
 
 #[test]
@@ -604,6 +690,94 @@ binary_path = "{acp_b}"
         1,
         "no hidden ACP session opened"
     );
+
+    // Subcase C: late ACP `session_info_update.title` arriving after Fallback commits replaces it.
+    let home_c = Home::new();
+    let acp_c = home_c.root().join("acp-agent");
+    let log_c = home_c.root().join("acp-c.jsonl");
+    write_script(
+        &acp_c,
+        &format!(
+            r#"turn=0
+echo "$*" >> "{log}.launches"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      case "$line" in
+        *'"protocolVersion":2'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32602,"message":"v1 only"}}}}\n' "$id"
+          ;;
+        *)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}},"agentInfo":{{"name":"fake-acp","version":"1.0"}},"authMethods":[]}}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-acp"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      turn=$((turn + 1))
+      if [ "$turn" -eq 2 ]; then
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-acp","update":{{"sessionUpdate":"session_info_update","title":"Late agent title"}}}}}}\n'
+      fi
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-acp","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ACP ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done"#,
+            log = log_c.display(),
+        ),
+    );
+    home_c.configure(&format!(
+        r#"
+[profiles.generic]
+harness = "acp"
+binary_path = "{acp_c}"
+"#,
+        acp_c = acp_c.display(),
+    ));
+    let steady_c = home_c.start(base_options(&home_c));
+    let (client_c, _) = home_c.connect();
+    let index_c = client_c.subscribe_environment_index();
+    let thread_c = create_thread(
+        &client_c,
+        home_c.root(),
+        None,
+        Some(ThreadOptions {
+            profile: Some("generic".to_owned()),
+            ..ThreadOptions::default()
+        }),
+        None,
+    );
+    let follower_c = Follower::follow(client_c, thread_c.id.clone());
+    follower_c.send("Late ACP prompt");
+    follower_c.wait_for_turns(1);
+    wait_for_title(&follower_c.client, index_c, &thread_c.id, "Late ACP prompt");
+    assert_eq!(
+        steady_c
+            .database()
+            .read(|c| db_threads::title_state(c, &thread_c.id))
+            .unwrap()
+            .unwrap()
+            .source,
+        Some(TitleSource::Fallback)
+    );
+    follower_c.send("Second ACP turn");
+    follower_c.wait_for_turns(2);
+    wait_for_title(
+        &follower_c.client,
+        index_c,
+        &thread_c.id,
+        "Late agent title",
+    );
+    let state_c = steady_c
+        .database()
+        .read(|c| db_threads::title_state(c, &thread_c.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(state_c.source, Some(TitleSource::Harness));
 }
 
 #[test]
@@ -657,7 +831,8 @@ fn failure_fallback_uses_truncated_first_user_message_on_error_malformed_and_tim
         assert_eq!(state.source, Some(TitleSource::Fallback), "{label}");
         // Only the Thread's own Harness holder remains once the timed-out/failed one-shot exits.
         wait_for("one-shot holder cleaned up", || {
-            (home.holder_sockets().len() == 1).then_some(())
+            let one_shots = steady.database().read(holders::one_shot).unwrap();
+            (home.holder_sockets().len() == 1 && one_shots.is_empty()).then_some(())
         });
     }
 
@@ -1036,8 +1211,9 @@ fn regenerate_overrides_user_title_refuses_empty_and_pending_resumes_on_restart(
         .with_turn(says("ok"))
         .with_one_shot(OneShotSpec::ok("First generated"))
         .with_one_shot(OneShotSpec::ok("Regenerated title"));
-    let _claude = FakeClaude::install(&home, &scenario);
-    let steady = home.start(base_options(&home));
+    let claude = FakeClaude::install(&home, &scenario);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
     let (client, _) = home.connect();
     let index = client.subscribe_environment_index();
     let thread = create_thread(&client, home.root(), None, None, None);
@@ -1085,38 +1261,33 @@ fn regenerate_overrides_user_title_refuses_empty_and_pending_resumes_on_restart(
     assert!(!state.user_set);
     assert_eq!(state.source, Some(TitleSource::Generated));
     assert!(!state.refined);
-    // Regenerating an already-refined thread must keep `refined = true`.
+    // Regenerating an already-refined thread must keep `refined = true`. Use Steady's own DB
+    // handle and `claude.script` instead of raw `Connection::open` / `FakeClaude::install` while
+    // Steady is running.
     let tid_ref = thread.id.clone();
-    drop(follower);
-    let conn = Connection::open(home.paths().database()).unwrap();
-    conn.execute(
-        "UPDATE threads SET title_refined = 1 WHERE id = ?1",
-        [tid_ref.as_str()],
-    )
-    .unwrap();
-    drop(conn);
-    let (client_r, _) = home.connect();
-    let index_r = client_r.subscribe_environment_index();
-    let _claude_r = FakeClaude::install(
-        &home,
-        &Scenario::claude().with_one_shot(OneShotSpec::ok("Regenerated again")),
-    );
+    internal.call(&follower.client, move |tx, _, _| {
+        tx.execute(
+            "UPDATE threads SET title_refined = 1 WHERE id = ?1",
+            [tid_ref.as_str()],
+        )
+        .unwrap();
+    });
+    claude.script(&Scenario::claude().with_one_shot(OneShotSpec::ok("Regenerated again")));
     let _ = fs::remove_file(home.root().join("fake/stdin.jsonl.one-shots"));
-    let regen_r = client_r.request(RequestBody::ThreadRegenerateTitle {
-        thread_id: tid_ref.clone(),
+    let regen_r = follower.client.request(RequestBody::ThreadRegenerateTitle {
+        thread_id: thread.id.clone(),
     });
     assert_eq!(
-        outcome(&client_r, regen_r),
+        outcome(&follower.client, regen_r),
         Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested)
     );
-    wait_for_title(&client_r, index_r, &tid_ref, "Regenerated again");
+    wait_for_title(&follower.client, index, &thread.id, "Regenerated again");
     let after_r = steady
         .database()
-        .read(|c| db_threads::title_state(c, &tid_ref))
+        .read(|c| db_threads::title_state(c, &thread.id))
         .unwrap()
         .unwrap();
     assert!(after_r.refined);
-    let follower = Follower::follow(client_r, tid_ref);
     wait_for("regenerated rename_session pushed", || {
         rename_entries(&stdin_log)
             .into_iter()
@@ -1194,6 +1365,7 @@ fn migration_28_backfills_title_source_for_existing_rows() {
         assert!(!user.refined);
         assert_eq!(user.checked_count, 0);
         assert_eq!(user.pending, None);
+        assert_eq!(user.pending_seq, 0);
 
         let harness = db_threads::title_state(conn, &ThreadId::new("t-harness"))?.unwrap();
         assert_eq!(harness.source, Some(TitleSource::Harness));
@@ -1205,4 +1377,470 @@ fn migration_28_backfills_title_source_for_existing_rows() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn one_shot_receives_immediate_eof_on_stdin() {
+    let home = Home::new();
+    let _claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("ok")));
+    let gen_bin = home.root().join("eof-gen/claude");
+    fs::create_dir_all(gen_bin.parent().unwrap()).unwrap();
+    write_script(
+        &gen_bin,
+        r#"data=$(cat)
+if [ -n "$data" ]; then
+  printf '{"type":"result","subtype":"error","is_error":true,"result":"expected empty stdin"}\n'
+  exit 1
+fi
+printf '{"type":"result","subtype":"success","is_error":false,"result":"EOF title"}\n'"#,
+    );
+    home.configure(&format!(
+        r#"
+text_generation = {{ profile = "eof-gen", model = "haiku" }}
+
+[profiles.eof-gen]
+harness = "claude"
+binary_path = "{gen_bin}"
+"#,
+        gen_bin = gen_bin.display(),
+    ));
+    let options = Options {
+        text_generation_timeout: Duration::from_secs(3),
+        ..base_options(&home)
+    };
+    let _steady = home.start(options);
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let thread = create_thread(&client, home.root(), None, None, None);
+    let follower = Follower::follow(client, thread.id.clone());
+    follower.send("Verify immediate stdin EOF");
+    follower.wait_for_turns(1);
+    wait_for_title(&follower.client, index, &thread.id, "EOF title");
+}
+
+#[test]
+fn one_shot_holder_is_reaped_on_startup_recovery() {
+    let home = Home::new();
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    let holder_id = HolderId::new("01KCRT0000ONESHOT000000001").unwrap();
+    let holder_paths = HolderPaths::from_dirs(&paths.runtime, &paths.state, &holder_id);
+    let mut tmp_name = holder_paths
+        .spool
+        .file_name()
+        .unwrap_or_default()
+        .to_os_string();
+    tmp_name.push(".tmp");
+    let spool_tmp = holder_paths.spool.with_file_name(tmp_name);
+    let spawn = SpawnSpec::new("/bin/sh", "/")
+        .args(["-c", "sleep 60"])
+        .stdin_null();
+    let request = HolderSpawnRequest::new(
+        env!("CARGO_BIN_EXE_steady"),
+        holder_id.clone(),
+        holder_paths.clone(),
+        spawn,
+    );
+    let spawned = spawn_detached(&request).unwrap();
+    fs::write(&spool_tmp, b"partial").unwrap();
+
+    let stale_id = HolderId::new("01KCRT0000ONESHOT000000002").unwrap();
+    let stale_paths = HolderPaths::from_dirs(&paths.runtime, &paths.state, &stale_id);
+    fs::create_dir_all(stale_paths.socket.parent().unwrap()).unwrap();
+    fs::create_dir_all(stale_paths.spool.parent().unwrap()).unwrap();
+    let stale_listener = std::os::unix::net::UnixListener::bind(&stale_paths.socket).unwrap();
+    drop(stale_listener);
+    fs::write(&stale_paths.spool, b"stale").unwrap();
+
+    let now = home.now();
+    let db = Database::open(
+        &paths.database(),
+        &paths.progress_note(),
+        MIGRATIONS,
+        now,
+        |_| (),
+    )
+    .unwrap();
+    db.write(move |tx| {
+        holders::insert(
+            tx,
+            &Holder {
+                id: holder_id.clone(),
+                kind: HolderKind::Pipe,
+                owner: HolderOwner::OneShot(holder_id),
+                paths: spawned.paths,
+                pid: Some(spawned.pid),
+                protocol_version: None,
+                state: HolderState::Running,
+                cursor: 0,
+            },
+        )?;
+        holders::insert(
+            tx,
+            &Holder {
+                id: stale_id.clone(),
+                kind: HolderKind::Pipe,
+                owner: HolderOwner::OneShot(stale_id),
+                paths: stale_paths,
+                pid: None,
+                protocol_version: None,
+                state: HolderState::Spawning,
+                cursor: 0,
+            },
+        )
+    })
+    .unwrap();
+    drop(db);
+
+    let steady = home.start(base_options(&home));
+    wait_for("leftover one-shot holder reaped", || {
+        let rows = steady.database().read(holders::one_shot).unwrap();
+        (rows.is_empty()
+            && home.holder_sockets().is_empty()
+            && home.spools().is_empty()
+            && !spool_tmp.exists())
+        .then_some(())
+    });
+}
+
+#[test]
+fn blank_sanitized_output_and_stale_state_preserve_live_titles() {
+    // Subcase A: Regenerate returning punctuation-only output preserves user-set title.
+    let home = Home::new();
+    let claude = FakeClaude::install(
+        &home,
+        &Scenario::claude()
+            .with_turn(says("ok"))
+            .with_one_shot(OneShotSpec::ok("### ")),
+    );
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let thread = create_thread(&client, home.root(), Some("Keep user title"), None, None);
+    let follower = Follower::follow(client, thread.id.clone());
+    follower.send("User message");
+    follower.wait_for_turns(1);
+    let regen = follower.client.request(RequestBody::ThreadRegenerateTitle {
+        thread_id: thread.id.clone(),
+    });
+    assert_eq!(
+        outcome(&follower.client, regen),
+        Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested)
+    );
+    follower.wait_until("blank regenerate warning notice", |items| {
+        items.iter().any(|item| {
+            matches!(&item.kind, ItemKind::Notice { text, .. } if text.contains("regenerate"))
+        })
+    });
+    wait_for("blank regenerate settled", || {
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .filter(|state| state.pending.is_none())
+    });
+    let state = steady
+        .database()
+        .read(|c| db_threads::title_state(c, &thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.title.as_deref(), Some("Keep user title"));
+    assert!(state.user_set);
+
+    // Subcase B: Initial one-shot delayed in flight returns Err while Harness emits a title
+    // mid-flight -> live Harness title is preserved instead of overwritten by Fallback.
+    let _ = fs::remove_file(home.root().join("fake/stdin.jsonl.one-shots"));
+    claude.script(
+        &Scenario::claude()
+            .with_turn(says("ok"))
+            .with_one_shot(OneShotSpec::err("boom").after_ms(400)),
+    );
+    let thread2 = create_thread(&follower.client, home.root(), None, None, None);
+    let (client2, _) = home.connect();
+    let follower2 = Follower::follow(client2, thread2.id.clone());
+    let stdin_log = home.root().join("fake/stdin.jsonl");
+    follower2.send("Should keep live harness title");
+    follower2.wait_for_turns(1);
+    wait_for("delayed initial one-shot started", || {
+        one_shot_entries(&stdin_log).into_iter().find(|entry| {
+            entry
+                .prompt_text
+                .as_deref()
+                .is_some_and(|p| p.contains("Should keep live harness title"))
+        })
+    });
+    let tid2 = thread2.id.clone();
+    internal.call(&follower2.client, move |tx, profiles, now| {
+        assert!(db_threads::set_title_from_harness(tx, &tid2, "Live harness title").unwrap());
+        stead_daemon::threads::index::publish(tx, &tid2, profiles, now).unwrap();
+    });
+    wait_for("failed initial settled", || {
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread2.id))
+            .unwrap()
+            .filter(|state| state.pending.is_none() && state.checked_count == 1)
+    });
+    let state2 = steady
+        .database()
+        .read(|c| db_threads::title_state(c, &thread2.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(state2.title.as_deref(), Some("Live harness title"));
+    assert_eq!(state2.source, Some(TitleSource::Harness));
+    wait_for_title(&follower.client, index, &thread2.id, "Live harness title");
+}
+
+#[test]
+fn post_stead_turn_title_changed_is_ignored() {
+    let home = Home::new();
+    write_script(
+        &home.claude(),
+        r#"if [ "$1" = "-p" ]; then
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"Owner title"}\n'
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","commands":[],"models":[]}}}\n' "$id"
+      ;;
+    *'"subtype":"get_settings"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{}}}}\n' "$id"
+      ;;
+    *'"subtype":"get_usage"'*|*'"subtype":"apply_flag_settings"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"system","subtype":"init","session_id":"s-stead","model":"claude-haiku-4-5","permissionMode":"bypassPermissions","claude_code_version":"2.1.348"}\n'
+      printf '{"type":"assistant","uuid":"a-1","message":{"id":"m-1","role":"assistant","content":[{"type":"text","text":"Handled"}]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"session_id":"s-stead","result":"Handled"}\n'
+      sleep 0.05
+      printf '{"type":"system","subtype":"session_title_changed","title":"Stead leaked title","session_id":"s-stead"}\n'
+      ;;
+  esac
+done"#,
+    );
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let thread = create_thread(&client, home.root(), None, None, None);
+    let follower = Follower::follow(client, thread.id.clone());
+    let tid = thread.id.clone();
+    internal.call(&follower.client, move |tx, profiles, now| {
+        stead_messages::queue(
+            tx,
+            &tid,
+            SteadMessage {
+                text: "STEAD_ONLY_WAKE".to_owned(),
+                reasons: vec![SteadReason {
+                    kind: SteadReasonKind::InterruptedTurn,
+                    threads: Vec::new(),
+                }],
+            },
+            profiles,
+            now,
+        )
+        .unwrap();
+    });
+    follower.wait_for_turns(1);
+    std::thread::sleep(Duration::from_millis(200));
+    let state = steady
+        .database()
+        .read(|c| db_threads::title_state(c, &thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.title, None);
+    assert_eq!(state.source, None);
+}
+
+#[test]
+fn rewind_clamps_title_checked_count_so_refinement_still_runs() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(says("t1"))
+        .with_turn(says("t2"))
+        .with_turn(says("t3"))
+        .with_turn(says("t4"))
+        .with_turn(says("t5"))
+        .with_turn(says("t6"))
+        .with_turn(says("t7"))
+        .with_one_shot(OneShotSpec::ok("Topic A initial"))
+        .with_one_shot(OneShotSpec::ok("KEEP"))
+        .with_one_shot(OneShotSpec::ok("KEEP"))
+        .with_one_shot(OneShotSpec::ok("KEEP"))
+        .with_one_shot(OneShotSpec::ok("Topic B refined"));
+    let _claude = FakeClaude::install(&home, &scenario);
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let thread = create_thread(&client, home.root(), None, None, None);
+    let follower = Follower::follow(client, thread.id.clone());
+
+    follower.send("Topic A 1");
+    let after_t1 = follower.wait_for_turns(1);
+    wait_for_title(&follower.client, index, &thread.id, "Topic A initial");
+    let t1_assistant = after_t1
+        .iter()
+        .find(|item| matches!(&item.kind, ItemKind::AssistantMessage { text } if text == "t1"))
+        .unwrap()
+        .id
+        .clone();
+
+    for (idx, msg) in ["Topic A 2", "Topic A 3", "Topic A 4", "Topic A 5"]
+        .into_iter()
+        .enumerate()
+    {
+        let expected_turn = idx + 2;
+        follower.send(msg);
+        follower.wait_for_turns(expected_turn);
+        if expected_turn >= 3 {
+            let expected_checked = expected_turn as u64;
+            wait_for(&format!("KEEP check at {expected_checked}"), || {
+                steady
+                    .database()
+                    .read(|c| db_threads::title_state(c, &thread.id))
+                    .unwrap()
+                    .filter(|state| {
+                        state.pending.is_none()
+                            && state.checked_count == expected_checked
+                            && !state.refined
+                    })
+            });
+        }
+    }
+
+    // Rewind back to Turn 1's assistant message (leaving 1 eligible user message).
+    let rewind = follower.client.request(RequestBody::ThreadRewind {
+        thread_id: thread.id.clone(),
+        target_item_id: t1_assistant,
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(
+        outcome(&follower.client, rewind),
+        Outcome::Result(ResponseBody::ThreadRewound { .. })
+    ));
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .unwrap()
+            .checked_count,
+        1
+    );
+
+    // Two more requests on Topic B bring the eligible count back to 3 and trigger refinement.
+    follower.send("Topic B rewrite payments");
+    follower.wait_for_turns(6);
+    follower.send("Topic B add billing tests");
+    follower.wait_for_turns(7);
+    wait_for_title(&follower.client, index, &thread.id, "Topic B refined");
+    let final_state = steady
+        .database()
+        .read(|c| db_threads::title_state(c, &thread.id))
+        .unwrap()
+        .unwrap();
+    assert!(final_state.refined);
+}
+
+#[test]
+fn regenerate_aba_and_archive_during_in_flight_initial() {
+    // Subcase A: ABA on Regenerate — stale #1 must not overwrite or clear #2.
+    let home = Home::new();
+    let claude = FakeClaude::install(
+        &home,
+        &Scenario::claude()
+            .with_turn(says("ok"))
+            .with_one_shot(OneShotSpec::ok("Initial"))
+            .with_one_shot(OneShotSpec::ok("Stale regen 1").after_ms(450))
+            .with_one_shot(OneShotSpec::ok("Fresh regen 2")),
+    );
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let thread = create_thread(&client, home.root(), None, None, None);
+    let follower = Follower::follow(client, thread.id.clone());
+    let stdin_log = home.root().join("fake/stdin.jsonl");
+    follower.send("Seed message");
+    follower.wait_for_turns(1);
+    wait_for_title(&follower.client, index, &thread.id, "Initial");
+
+    let regen1 = follower.client.request(RequestBody::ThreadRegenerateTitle {
+        thread_id: thread.id.clone(),
+    });
+    assert_eq!(
+        outcome(&follower.client, regen1),
+        Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested)
+    );
+    wait_for("regen 1 started", || {
+        (one_shot_entries(&stdin_log).len() >= 2).then_some(())
+    });
+    let regen2 = follower.client.request(RequestBody::ThreadRegenerateTitle {
+        thread_id: thread.id.clone(),
+    });
+    assert_eq!(
+        outcome(&follower.client, regen2),
+        Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested)
+    );
+    wait_for_title(&follower.client, index, &thread.id, "Fresh regen 2");
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Fresh regen 2")
+    );
+
+    // Subcase B: Archiving while Initial is in flight clears `title_pending` and leaves title None.
+    let _ = fs::remove_file(home.root().join("fake/stdin.jsonl.one-shots"));
+    claude.script(
+        &Scenario::claude()
+            .with_turn(says("ok"))
+            .with_one_shot(OneShotSpec::ok("Archived title").after_ms(450)),
+    );
+    let thread2 = create_thread(&follower.client, home.root(), None, None, None);
+    let (client2, _) = home.connect();
+    let follower2 = Follower::follow(client2, thread2.id.clone());
+    follower2.send("Archive while titling");
+    follower2.wait_for_turns(1);
+    wait_for("initial for thread2 started", || {
+        one_shot_entries(&stdin_log).into_iter().find(|entry| {
+            entry
+                .prompt_text
+                .as_deref()
+                .is_some_and(|p| p.contains("Archive while titling"))
+        })
+    });
+    let archive = follower2.client.request(RequestBody::ThreadArchive {
+        thread_id: thread2.id.clone(),
+    });
+    assert_eq!(
+        outcome(&follower2.client, archive),
+        Outcome::Result(ResponseBody::ThreadArchived)
+    );
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread2.id))
+            .unwrap()
+            .unwrap()
+            .pending,
+        None
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread2.id))
+            .unwrap()
+            .unwrap()
+            .title,
+        None
+    );
 }

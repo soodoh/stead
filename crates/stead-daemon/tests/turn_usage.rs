@@ -14,6 +14,7 @@ use stead_fake_harness::{Action, Scenario, TurnSpec, TurnUsageSpec};
 use stead_protocol::thread_log::ItemKind;
 
 fn steady_options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -116,6 +117,10 @@ fn turn_usage_uses_configured_usage_account_and_survives_restart() {
     let work_home = home.claude().parent().unwrap().join("work-claude");
     home.configure(&format!(
         r#"
+        [titles]
+        auto = false
+        refine = "off"
+
         [profiles.work]
         harness = "claude"
         home = "{}"

@@ -13,14 +13,18 @@ use std::time::{Duration, Instant};
 
 use stead_harness::LaunchError;
 use stead_harness::launch::OneShotLaunchRequest;
-use stead_holder::client::{ClientError, HolderClient, HolderSpawnRequest, SpawnSpec};
+use stead_holder::client::{
+    ClientError, HolderClient, HolderSpawnRequest, SpawnSpec, spawn_detached,
+};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
 use stead_holder::spool::{ExitStatus, OutputStream, Record};
 
 use crate::connections::Clock;
+use crate::database::Database;
+use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::harnesses::adapter::HarnessAdapter;
-use crate::harnesses::{self, write_home_files};
+use crate::harnesses::{self, incompatible, write_home_files};
 use crate::paths::Paths;
 use crate::profile::{HarnessProfile, ProfileSource, Profiles};
 use crate::random;
@@ -69,6 +73,8 @@ pub struct Target {
 /// Dependencies needed to run one-shot text generation through a short-lived pipe holder.
 #[derive(Clone)]
 pub struct Context {
+    /// Steady's database, where each one-shot holder is registered before spawning (ADR 0007).
+    pub database: Arc<Database>,
     /// Steady's runtime and state directories (for the short-lived holder socket/spool and staged
     /// state files such as pi's extension).
     pub paths: Paths,
@@ -245,48 +251,109 @@ fn build_prompt(purpose: Purpose, input: &str) -> String {
     }
 }
 
-/// Ensures a short-lived pipe holder is killed, acknowledged, and its socket/spool files removed
-/// whenever `run_holder` exits early (timeout, shutdown, or client error).
-struct HolderGuard {
+/// Ensures a registered short-lived pipe holder is killed, acknowledged, its socket/spool files
+/// (including `<spool>.tmp`) removed, and its `holders` row deleted when `run_holder` exits.
+///
+/// If the holder cannot be confirmed exited, its `holders` row and files are left in place so
+/// startup recovery reaps it instead of leaking it.
+struct HolderGuard<'a> {
+    database: &'a Database,
+    holder_id: HolderId,
     paths: HolderPaths,
     client: Option<HolderClient>,
     exited_and_acked: bool,
+    spawn_never_started: bool,
 }
 
-impl HolderGuard {
-    fn drain_kill(&mut self) {
-        let Some(mut client) = self.client.take() else {
-            return;
+impl HolderGuard<'_> {
+    fn drain_kill(&mut self) -> bool {
+        if self.exited_and_acked || self.spawn_never_started {
+            return true;
+        }
+        let mut client = match self.client.take() {
+            Some(client) => client,
+            None => match HolderClient::connect(&self.paths.socket) {
+                Ok(client) => client,
+                Err(_) => return self.stop_via_socket(),
+            },
         };
-        if !self.exited_and_acked {
-            let _ = client.signal(Signal::Kill);
-            let deadline = Instant::now() + KILL_DRAIN_TIMEOUT;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match client.next_message_timeout(remaining) {
-                    Ok(Some(HolderMessage::Record(rec))) => {
-                        if matches!(rec.record, Record::Exit { .. }) {
-                            let _ = client.acknowledge(rec.seq);
-                            self.exited_and_acked = true;
-                        }
+        let _ = client.signal(Signal::Kill);
+        let _ = client.read_from(0);
+        let deadline = Instant::now() + KILL_DRAIN_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match client.next_message_timeout(remaining) {
+                Ok(Some(HolderMessage::Record(rec))) => {
+                    if matches!(rec.record, Record::Exit { .. }) {
+                        let _ = client.acknowledge(rec.seq);
+                        self.exited_and_acked = true;
+                        break;
                     }
-                    Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
                 }
+                Ok(Some(HolderMessage::CursorOutOfRange { acknowledged, .. })) => {
+                    let _ = client.read_from(acknowledged);
+                }
+                Ok(None) | Err(_) => break,
+                Ok(Some(_)) => {}
             }
         }
         client.close();
+        self.exited_and_acked || self.stop_via_socket()
+    }
+
+    /// Stops a holder without relying on a potentially reused stored PID: `incompatible::stop`
+    /// connects to the Unix socket, reads `peer_pid`, kills the holder and every child process
+    /// group it started, and returns `Ok(())` when the socket is already dead/stale.
+    fn stop_via_socket(&self) -> bool {
+        match incompatible::stop(&self.paths.socket, None) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(holder_id = %self.holder_id, %error, "cannot stop one-shot holder");
+                false
+            }
+        }
     }
 }
 
-impl Drop for HolderGuard {
+impl Drop for HolderGuard<'_> {
     fn drop(&mut self) {
-        self.drain_kill();
-        let _ = fs::remove_file(&self.paths.socket);
-        let _ = fs::remove_file(&self.paths.spool);
+        if self.drain_kill() {
+            remove_holder_files(&self.paths);
+            let holder_id = self.holder_id.clone();
+            let _ = self
+                .database
+                .write(move |tx| holders::delete(tx, &holder_id));
+        }
+    }
+}
+
+fn remove_holder_files(paths: &HolderPaths) {
+    let _ = fs::remove_file(&paths.socket);
+    let _ = fs::remove_file(&paths.spool);
+    let mut tmp_name = paths.spool.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let _ = fs::remove_file(paths.spool.with_file_name(tmp_name));
+}
+
+/// Reaps any `HolderOwner::OneShot` pipe holders left behind by a crash or restart.
+pub(crate) fn reap_one_shot_holders(database: &Database, leftover: Vec<Holder>) {
+    for holder in leftover {
+        let mut guard = HolderGuard {
+            database,
+            holder_id: holder.id,
+            paths: holder.paths,
+            client: None,
+            exited_and_acked: false,
+            spawn_never_started: false,
+        };
+        if !guard.paths.socket.exists() && holder.pid.is_none() {
+            // Crashed between DB insert and `spawn_detached` returning a pid; no holder socket
+            // exists, so remove any partial files and forget the row.
+            guard.spawn_never_started = true;
+        }
     }
 }
 
@@ -305,7 +372,9 @@ fn run_holder(
     .map_err(|error| Error::Failed(error.to_string()))?;
     let paths = HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
 
-    let mut spawn = SpawnSpec::new(spec.binary, spec.cwd).args(spec.args);
+    let mut spawn = SpawnSpec::new(spec.binary, spec.cwd)
+        .args(spec.args)
+        .stdin_null();
     spawn.env_remove = crate::MULTIPLEXER_ENV_VARS
         .iter()
         .map(|&name| name.to_owned())
@@ -325,17 +394,64 @@ fn run_holder(
         spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
     }
 
-    let request = HolderSpawnRequest::new(&context.steady_binary, holder_id, paths.clone(), spawn);
+    let registered = Holder {
+        id: holder_id.clone(),
+        kind: HolderKind::Pipe,
+        owner: HolderOwner::OneShot(holder_id.clone()),
+        paths: paths.clone(),
+        pid: None,
+        protocol_version: None,
+        state: HolderState::Spawning,
+        cursor: 0,
+    };
+    context
+        .database
+        .write(move |tx| holders::insert(tx, &registered))
+        .map_err(|error| Error::Failed(format!("cannot register one-shot holder: {error}")))?;
+
+    let request = HolderSpawnRequest::new(
+        &context.steady_binary,
+        holder_id.clone(),
+        paths.clone(),
+        spawn,
+    );
     let mut guard = HolderGuard {
+        database: &context.database,
+        holder_id: holder_id.clone(),
         paths,
         client: None,
         exited_and_acked: false,
+        spawn_never_started: false,
     };
     {
         let _holding_off = context.upgrader.hold_off();
-        let (client, _) = HolderClient::spawn(&request)
-            .map_err(|error| Error::Failed(format!("cannot spawn one-shot holder: {error}")))?;
+        let spawned = match spawn_detached(&request) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                guard.spawn_never_started = true;
+                return Err(Error::Failed(format!(
+                    "cannot spawn one-shot holder: {error}"
+                )));
+            }
+        };
+        guard.paths = spawned.paths.clone();
+        let id = holder_id.clone();
+        let pid = spawned.pid;
+        context
+            .database
+            .write(move |tx| holders::started(tx, &id, pid))
+            .map_err(|error| {
+                Error::Failed(format!("cannot record one-shot holder pid: {error}"))
+            })?;
+        let client = HolderClient::connect(&spawned.paths.socket).map_err(|error| {
+            Error::Failed(format!("cannot connect to one-shot holder: {error}"))
+        })?;
+        let protocol_version = client.protocol_version();
         guard.client = Some(client);
+        let id = holder_id;
+        let _ = context
+            .database
+            .write(move |tx| holders::answered(tx, &id, protocol_version));
     }
 
     let client = guard.client.as_mut().expect("client just set");

@@ -915,12 +915,14 @@ pub const MIGRATIONS: &[&str] = &[
     -- `title_checked_count` records the eligible user-message count at the last completed title
     -- check so unchanged counts do not re-invoke text generation.
     -- `title_pending` durably queues `initial`, `refine`, or `regenerate` across restarts.
+    -- `title_pending_seq` increments on each queued job so stale completions cannot clear newer jobs.
     ALTER TABLE threads ADD COLUMN title_source TEXT;
     UPDATE threads SET title_source = 'user' WHERE title_user_set = 1;
     UPDATE threads SET title_source = 'harness' WHERE title_user_set = 0 AND title IS NOT NULL;
     ALTER TABLE threads ADD COLUMN title_refined INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE threads ADD COLUMN title_checked_count INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE threads ADD COLUMN title_pending TEXT;
+    ALTER TABLE threads ADD COLUMN title_pending_seq INTEGER NOT NULL DEFAULT 0;
 ",
 ];
 

@@ -107,6 +107,7 @@ impl Requests for Internal {
 
 impl Internal {
     fn options(&self, home: &Home) -> Options {
+        common::disable_auto_titles(home);
         Options {
             requests: Arc::new(self.clone()),
             archive_tick: Duration::from_millis(50),
@@ -135,6 +136,7 @@ impl Internal {
 }
 
 fn base_options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         archive_tick: Duration::from_millis(50),
@@ -866,7 +868,10 @@ fn auto_archive_inactivity_respects_pin_waiting_on_user_project_override_and_ste
 fn auto_archive_defers_on_foreground_terminal_and_ignores_ephemeral_terminal() {
     let home = Home::new();
     let repo = init_git_repo(&home.root().join("repo"));
-    home.configure("[archive]\nafter_days = 1\n");
+    home.configure(&format!(
+        "{}[archive]\nafter_days = 1\n",
+        common::NO_AUTO_TITLES
+    ));
     let steady = home.start(base_options(&home));
     let (client, _) = home.connect();
     let index = client.subscribe_environment_index();
@@ -942,7 +947,10 @@ fn auto_archive_defers_on_foreground_terminal_and_ignores_ephemeral_terminal() {
 fn auto_archive_defers_on_background_work_and_not_reported_counts_as_none() {
     let home = Home::new();
     let clear_bg = home.root().join("clear-bg");
-    home.configure("[archive]\nafter_days = 1\n");
+    home.configure(&format!(
+        "{}[archive]\nafter_days = 1\n",
+        common::NO_AUTO_TITLES
+    ));
     install_bg_and_title_claude(&home, &clear_bg);
     let internal = Internal::default();
     let steady = home.start(internal.options(&home));
@@ -1029,7 +1037,10 @@ fn auto_archive_defers_on_background_work_and_not_reported_counts_as_none() {
 #[test]
 fn auto_archive_defers_on_unfinished_delegated_thread_and_delete_stops_it() {
     let home = Home::new();
-    home.configure("[archive]\nafter_days = 1\n");
+    home.configure(&format!(
+        "{}[archive]\nafter_days = 1\n",
+        common::NO_AUTO_TITLES
+    ));
     let internal = Internal::default();
     let steady = home.start(internal.options(&home));
     let (client, _) = home.connect();
@@ -2322,7 +2333,10 @@ fn ephemeral_terminal_deleted_does_not_resurrect_and_open_on_archived_refused() 
 #[test]
 fn delegated_held_stead_message_does_not_block_parent_and_scheduled_resume_blocks_auto_archive() {
     let home = Home::new();
-    home.configure("[archive]\nafter_days = 1\n");
+    home.configure(&format!(
+        "{}[archive]\nafter_days = 1\n",
+        common::NO_AUTO_TITLES
+    ));
     let internal = Internal::default();
     let steady = home.start(internal.options(&home));
     let (client, _) = home.connect();

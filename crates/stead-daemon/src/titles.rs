@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use stead_harness::{Capability, Command, CommandBody, CommandId};
@@ -22,13 +23,21 @@ use stead_protocol::request::{ErrorCode, MAX_TITLE_LEN, Outcome, ResponseBody};
 use stead_protocol::thread_log::{ItemKind, NoticeLevel, ThreadId};
 
 use crate::database::threads::{GeneratedTitle, TitlePending, TitleSource, TitleState};
-use crate::database::{Database, WriteTx, harness_sessions, projects, thread_log, threads};
+use crate::database::{
+    WriteTx, harness_sessions, holders, projects, thread_log, threads, turn_usage,
+};
 use crate::settings::sections::{Refine, Titles};
 use crate::text_generation::{self, Purpose, Target};
 use crate::threads::{add_notice, fresh_id, index, refuse, unknown_thread};
 
 /// Minimum eligible user messages before auto-refinement checks a generated title.
 pub const REFINE_AFTER_REQUESTS: usize = 3;
+
+/// Initial backoff after a database error in the titles worker loop.
+const ERROR_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+
+/// Maximum backoff after repeated database errors in the titles worker loop.
+const ERROR_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// Maximum Unicode scalar values kept in a truncated-message fallback title (including `…`).
 const FALLBACK_MAX_CHARS: usize = 60;
@@ -64,9 +73,7 @@ pub fn notifier() -> (Notifier, Notifications) {
 
 /// Dependencies reached by the automatic titles [`Monitor`].
 pub struct Context {
-    /// Steady's database.
-    pub database: Arc<Database>,
-    /// Shared dependencies for one-shot text generation.
+    /// Shared dependencies for one-shot text generation (including Steady's database).
     pub generation: text_generation::Context,
 }
 
@@ -118,18 +125,37 @@ struct Worker {
 
 impl Worker {
     fn run(&self, inbox: &Receiver<()>) {
+        // Reap any one-shot holders left behind by a crash or restart before launching new ones.
+        match self.context.generation.database.read(holders::one_shot) {
+            Ok(leftover) if !leftover.is_empty() => {
+                text_generation::reap_one_shot_holders(&self.context.generation.database, leftover);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, "cannot read leftover one-shot holders");
+            }
+        }
+        let mut backoff = ERROR_BACKOFF_INITIAL;
         loop {
             if self.is_stopping.load(Ordering::SeqCst) {
                 return;
             }
-            let pending = match self.context.database.read(threads::pending_title_ids) {
+            let mut had_error = false;
+            let pending = match self
+                .context
+                .generation
+                .database
+                .read(threads::pending_title_ids)
+            {
                 Ok(ids) => ids,
                 Err(error) => {
                     tracing::error!(%error, "cannot read pending Thread title jobs");
+                    had_error = true;
                     Vec::new()
                 }
             };
-            if pending.is_empty() {
+            if pending.is_empty() && !had_error {
+                backoff = ERROR_BACKOFF_INITIAL;
                 if inbox.recv().is_err() {
                     return;
                 }
@@ -142,9 +168,21 @@ impl Worker {
                 }
                 if let Err(error) = self.process_one(&thread_id) {
                     tracing::error!(%thread_id, %error, "cannot process Thread title job");
+                    had_error = true;
                 }
             }
             while inbox.try_recv().is_ok() {}
+            if had_error {
+                if !matches!(
+                    inbox.recv_timeout(backoff),
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return;
+                }
+                backoff = (backoff * 2).min(ERROR_BACKOFF_MAX);
+            } else {
+                backoff = ERROR_BACKOFF_INITIAL;
+            }
         }
     }
 
@@ -183,9 +221,11 @@ impl Worker {
         if should_skip {
             let tid = thread_id.clone();
             let pending = job.pending;
+            let pending_seq = job.state.pending_seq;
             self.context
+                .generation
                 .database
-                .write(move |tx| threads::finish_title_job(tx, &tid, pending, None))?;
+                .write(move |tx| threads::finish_title_job(tx, &tid, pending, pending_seq, None))?;
             return Ok(());
         }
 
@@ -217,12 +257,13 @@ impl Worker {
         let profiles = self.context.generation.profiles.current();
         let tid = thread_id.clone();
         self.context
+            .generation
             .database
             .write(move |tx| apply_result(tx, &tid, &job, count, generated, &profiles, now))
     }
 
     fn load_job(&self, thread_id: &ThreadId) -> rusqlite::Result<Option<TitleJob>> {
-        self.context.database.read(|connection| {
+        self.context.generation.database.read(|connection| {
             let Some(meta) = threads::metadata(connection, thread_id)? else {
                 return Ok(None);
             };
@@ -236,6 +277,14 @@ impl Worker {
                 Some(project_id) => projects::get(connection, project_id)?.map(|p| p.path),
                 None => None,
             };
+            let thread_model = match meta.thread.model.filter(|m| !m.trim().is_empty()) {
+                Some(model) => Some(model),
+                None => turn_usage::latest_model_for_profile(
+                    connection,
+                    thread_id,
+                    &meta.thread.profile,
+                )?,
+            };
             let messages = eligible_user_messages(connection, thread_id)?;
             Ok(Some(TitleJob {
                 pending,
@@ -244,7 +293,7 @@ impl Worker {
                 target: Target {
                     project_path,
                     thread_profile: meta.thread.profile,
-                    thread_model: meta.thread.model,
+                    thread_model,
                 },
                 messages,
             }))
@@ -269,28 +318,46 @@ fn apply_result(
     profiles: &crate::profile::Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
+    let Some(live_state) = threads::title_state(tx, thread_id)? else {
+        return Ok(());
+    };
+    let expected_pending = job.pending;
+    let expected_pending_seq = job.state.pending_seq;
+    if live_state.pending != Some(expected_pending)
+        || live_state.pending_seq != expected_pending_seq
+    {
+        return Ok(());
+    }
     let first_message = job.messages.first().map(String::as_str).unwrap_or_default();
-    match (job.pending, generated) {
-        (TitlePending::Initial | TitlePending::Regenerate, Ok(raw)) => {
-            let Some((title, source)) = clean_title(&raw)
-                .map(|title| (title, TitleSource::Generated))
-                .or_else(|| {
-                    fallback_title(first_message).map(|title| (title, TitleSource::Fallback))
-                })
-            else {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
-                return Ok(());
-            };
-            // A regenerated title produced from >=3 requests shouldn't immediately auto-refine.
-            let refined = job.pending == TitlePending::Regenerate
-                && job.messages.len() >= REFINE_AFTER_REQUESTS;
+    let generated = match generated {
+        Ok(raw)
+            if matches!(
+                expected_pending,
+                TitlePending::Initial | TitlePending::Regenerate
+            ) =>
+        {
+            match clean_title(&raw) {
+                Some(title) => Ok(title),
+                None => Err(text_generation::Error::Failed(
+                    "one-shot generation returned an empty or unusable title".to_owned(),
+                )),
+            }
+        }
+        other => other,
+    };
+    match (expected_pending, generated) {
+        (TitlePending::Initial | TitlePending::Regenerate, Ok(title)) => {
+            // An initial or regenerated title produced from >=3 requests shouldn't immediately
+            // auto-refine on the next Turn.
+            let refined = job.messages.len() >= REFINE_AFTER_REQUESTS;
             commit_title(
                 tx,
                 thread_id,
                 GeneratedTitle {
-                    expected_pending: job.pending,
+                    expected_pending,
+                    expected_pending_seq,
                     title: &title,
-                    source,
+                    source: TitleSource::Generated,
                     refined,
                     checked_count: count,
                 },
@@ -300,22 +367,41 @@ fn apply_result(
         }
         (TitlePending::Refine, Ok(raw)) => {
             if is_keep_response(&raw) {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+                threads::finish_title_job(
+                    tx,
+                    thread_id,
+                    expected_pending,
+                    expected_pending_seq,
+                    Some(count),
+                )?;
                 return Ok(());
             }
             let Some(title) = clean_title(&raw) else {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+                threads::finish_title_job(
+                    tx,
+                    thread_id,
+                    expected_pending,
+                    expected_pending_seq,
+                    Some(count),
+                )?;
                 return Ok(());
             };
-            if job.state.title.as_deref() == Some(title.as_str()) {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+            if live_state.title.as_deref() == Some(title.as_str()) {
+                threads::finish_title_job(
+                    tx,
+                    thread_id,
+                    expected_pending,
+                    expected_pending_seq,
+                    Some(count),
+                )?;
                 return Ok(());
             }
             commit_title(
                 tx,
                 thread_id,
                 GeneratedTitle {
-                    expected_pending: job.pending,
+                    expected_pending,
+                    expected_pending_seq,
                     title: &title,
                     source: TitleSource::Generated,
                     refined: true,
@@ -335,8 +421,14 @@ fn apply_result(
                 }
             }
             // Keep a Harness-supplied title rather than replacing it on unsupported or failed generation.
-            if job.state.source == Some(TitleSource::Harness) && job.state.title.is_some() {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+            if live_state.source == Some(TitleSource::Harness) && live_state.title.is_some() {
+                threads::finish_title_job(
+                    tx,
+                    thread_id,
+                    expected_pending,
+                    expected_pending_seq,
+                    Some(count),
+                )?;
                 return Ok(());
             }
             if let Some(title) = fallback_title(first_message) {
@@ -344,7 +436,8 @@ fn apply_result(
                     tx,
                     thread_id,
                     GeneratedTitle {
-                        expected_pending: job.pending,
+                        expected_pending,
+                        expected_pending_seq,
                         title: &title,
                         source: TitleSource::Fallback,
                         refined: false,
@@ -354,31 +447,50 @@ fn apply_result(
                     now,
                 )?;
             } else {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+                threads::finish_title_job(
+                    tx,
+                    thread_id,
+                    expected_pending,
+                    expected_pending_seq,
+                    Some(count),
+                )?;
             }
             Ok(())
         }
         (TitlePending::Refine, Err(error)) => {
             tracing::debug!(%thread_id, %error, "title refinement skipped");
-            threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+            threads::finish_title_job(
+                tx,
+                thread_id,
+                expected_pending,
+                expected_pending_seq,
+                Some(count),
+            )?;
             Ok(())
         }
         (TitlePending::Regenerate, Err(error)) => {
             if matches!(error, text_generation::Error::Unsupported(_))
-                && job.state.source == Some(TitleSource::Harness)
-                && job.state.title.is_some()
+                && live_state.source == Some(TitleSource::Harness)
+                && live_state.title.is_some()
             {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
+                threads::finish_title_job(
+                    tx,
+                    thread_id,
+                    expected_pending,
+                    expected_pending_seq,
+                    Some(count),
+                )?;
                 return Ok(());
             }
-            if job.state.title.is_none()
+            if live_state.title.is_none()
                 && let Some(title) = fallback_title(first_message)
             {
                 return commit_title(
                     tx,
                     thread_id,
                     GeneratedTitle {
-                        expected_pending: job.pending,
+                        expected_pending,
+                        expected_pending_seq,
                         title: &title,
                         source: TitleSource::Fallback,
                         refined: false,
@@ -389,7 +501,13 @@ fn apply_result(
                 );
             }
             tracing::warn!(%thread_id, %error, "title regeneration failed");
-            if threads::finish_title_job(tx, thread_id, job.pending, Some(count))? {
+            if threads::finish_title_job(
+                tx,
+                thread_id,
+                expected_pending,
+                expected_pending_seq,
+                Some(count),
+            )? {
                 add_notice(
                     tx,
                     thread_id,
@@ -503,9 +621,33 @@ pub(crate) fn push_to_harness(
     crate::database::outbox::push(tx, thread_id, &command)
 }
 
+/// Whether the Thread has at least one unscoped, non-rewound, non-withdrawn owner user message
+/// (`sender: None`), even before `TurnStarted` stamps `turn_id` on it.
+pub(crate) fn has_owner_user_message(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<bool> {
+    let Some((_, items)) = thread_log::snapshot(connection, thread_id)? else {
+        return Ok(false);
+    };
+    Ok(items.as_slice().iter().any(|item| {
+        item.scope.is_none()
+            && item.rewound_by.is_none()
+            && matches!(
+                &item.kind,
+                ItemKind::UserMessage {
+                    text,
+                    withdrawn: false,
+                    sender: None,
+                    ..
+                } if !text.trim().is_empty()
+            )
+    }))
+}
+
 /// Eligible user messages for titling, fallback, and refinement counting: unscoped, non-rewound,
 /// Turn-assigned `user_message` items with `sender: None` and `withdrawn: false`.
-fn eligible_user_messages(
+pub(crate) fn eligible_user_messages(
     connection: &Connection,
     thread_id: &ThreadId,
 ) -> rusqlite::Result<Vec<String>> {
@@ -560,11 +702,17 @@ fn append_messages(out: &mut String, messages: &[String]) {
 /// Normalizes a generated title to a clean, non-empty single line within [`MAX_TITLE_LEN`].
 pub fn clean_title(raw: &str) -> Option<String> {
     let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let stripped = first_line
-        .strip_prefix("# ")
-        .or_else(|| first_line.strip_prefix("- "))
-        .or_else(|| first_line.strip_prefix("* "))
-        .unwrap_or(first_line);
+    let without_hashes = first_line.trim_start_matches('#');
+    let stripped = if without_hashes.len() < first_line.len()
+        && (without_hashes.is_empty() || without_hashes.starts_with(' '))
+    {
+        without_hashes.trim_start()
+    } else {
+        first_line
+            .strip_prefix("- ")
+            .or_else(|| first_line.strip_prefix("* "))
+            .unwrap_or(first_line)
+    };
     let collapsed = collapse_whitespace(stripped);
     let unquoted = strip_matching_quotes(&collapsed);
     let cleaned = unquoted.trim();

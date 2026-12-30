@@ -93,6 +93,10 @@ pub struct MappingState {
     /// Whether the running Turn is for a message from Stead.
     #[serde(skip_serializing_if = "is_false")]
     is_stead_turn: bool,
+    /// Whether the most recently finished Turn was for a message from Stead, until a non-Stead
+    /// Turn starts or an owner user message is echoed.
+    #[serde(skip_serializing_if = "is_false")]
+    last_turn_was_stead: bool,
     /// The `accepted` messages that Steady asked the Harness to give back.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     withdrawals: BTreeMap<CommandId, WithdrawalState>,
@@ -1758,6 +1762,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::TitleChanged { title } => {
                 if self.event.scope.is_none()
                     && !self.state.is_stead_turn
+                    && !self.state.last_turn_was_stead
                     && !title.trim().is_empty()
                 {
                     self.updates.title = Some(title.clone());
@@ -2325,6 +2330,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.live = LiveItems::default();
         self.state.is_stead_turn = cause.is_message() && self.state.is_stead_message_waiting();
         if cause.is_message() && !self.state.is_stead_turn {
+            self.state.last_turn_was_stead = false;
             self.updates.owner_activity = true;
         }
         self.state.turn_cause = Some(cause.clone());
@@ -2386,6 +2392,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.live.clear_root();
         self.state.turn_id = None;
         self.state.turn_cause = None;
+        self.state.last_turn_was_stead = self.state.is_stead_turn;
         self.state.is_stead_turn = false;
         self.state.turn_usage_limited = false;
         self.state.interrupt_requested = false;
@@ -2463,6 +2470,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.create(ItemKind::TurnFinished { outcome });
         self.state.turn_id = None;
         self.state.turn_cause = None;
+        self.state.last_turn_was_stead = self.state.is_stead_turn;
         self.state.is_stead_turn = false;
         self.state.turn_usage_limited = false;
         self.state.live = LiveItems::default();
@@ -2492,6 +2500,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.push(EntryBody::Create { item });
         self.state.turn_id = None;
         self.state.turn_cause = None;
+        self.state.last_turn_was_stead = self.state.is_stead_turn;
         self.state.is_stead_turn = false;
         self.state.turn_usage_limited = false;
         self.state.live = LiveItems::default();
@@ -2756,6 +2765,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.is_stead_turn =
                     self.state.from_stead.as_ref() == self.state.accepted.get(command_id);
                 if cause.is_message() && !self.state.is_stead_turn {
+                    self.state.last_turn_was_stead = false;
                     self.updates.owner_activity = true;
                 }
                 let item = Item {
@@ -2782,7 +2792,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             && let Some(item_id) = self.state.accepted.remove(command_id)
         {
             self.updates.withdrawal_settled |= self.state.withdrawals.remove(command_id).is_some();
-            self.updates.owner_activity |= self.state.from_stead.as_ref() != Some(&item_id);
+            let is_owner = self.state.from_stead.as_ref() != Some(&item_id);
+            if is_owner {
+                self.state.last_turn_was_stead = false;
+            }
+            self.updates.owner_activity |= is_owner;
             self.anchor(item_id.clone());
             if self.state.turn_id.is_none() {
                 // Echoed between Turns, the message is about to get its own.
@@ -2828,6 +2842,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         });
         // A Subagent's message doesn't start the Thread's Turn.
         if self.event.scope.is_none() {
+            if !is_from_stead {
+                self.state.last_turn_was_stead = false;
+            }
             if self.state.is_owner_turn() && !is_from_stead {
                 self.updates.owner_activity = true;
             }
