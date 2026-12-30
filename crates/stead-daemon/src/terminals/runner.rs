@@ -169,6 +169,13 @@ impl RunnerHandle {
     }
 }
 
+/// A lost PTY holder and the Terminal snapshot to persist with it.
+#[derive(Clone)]
+pub(super) struct HolderLoss {
+    pub(super) stored: StoredTerminal,
+    pub(super) holder_id: HolderId,
+}
+
 /// What a runner leaves to [`super::Terminals`] when it ends.
 pub(super) enum RunnerOutcome {
     /// The Terminal has ended and its holder is gone. It keeps its Views, which see an empty
@@ -177,6 +184,8 @@ pub(super) enum RunnerOutcome {
         views: ParkedViews,
         /// Told once the Terminal is registered as restarting, if that is why it was parked.
         restart: Option<SyncSender<Result<(), RequestError>>>,
+        /// A holder-loss write that failed and must be retried by the supervisor.
+        pending_loss: Option<Box<HolderLoss>>,
     },
     /// Its holder is still there, but Steady can't speak to it.
     Unreachable,
@@ -671,6 +680,7 @@ impl PtyRunner {
                 LoopAction::Exit(RunnerOutcome::Parked {
                     views,
                     restart: Some(reply),
+                    pending_loss: None,
                 })
             }
             RunnerCommand::Stop => {
@@ -986,20 +996,48 @@ impl PtyRunner {
         }
         remove_holder_files(&self.holder_paths);
         let holder_id = self.holder_id.clone();
-        let exists = self.update_stored(move |tx, stored| {
-            holders::ended(tx, &holder_id, HolderState::Lost)?;
-            db_terminals::update_live(tx, stored, now)
+        let outcome = self.update_stored(move |tx, stored| {
+            let loss = HolderLoss {
+                stored: stored.clone(),
+                holder_id,
+            };
+            persist_holder_loss(tx, &loss, now)
         });
-        tracing::debug!(
-            terminal_id = %self.record.id,
-            holder_id = %self.holder_id,
-            exists,
-            "recorded Terminal holder loss"
-        );
+        let pending_loss = match outcome {
+            StoreOutcome::Stored => {
+                tracing::debug!(
+                    terminal_id = %self.record.id,
+                    holder_id = %self.holder_id,
+                    "recorded Terminal holder loss"
+                );
+                None
+            }
+            StoreOutcome::Deleted => {
+                tracing::debug!(
+                    terminal_id = %self.record.id,
+                    holder_id = %self.holder_id,
+                    "Terminal was deleted before recording holder loss"
+                );
+                None
+            }
+            StoreOutcome::Failed => {
+                tracing::debug!(
+                    terminal_id = %self.record.id,
+                    holder_id = %self.holder_id,
+                    "will retry recording Terminal holder loss"
+                );
+                self.stored.clone().map(|stored| {
+                    Box::new(HolderLoss {
+                        stored,
+                        holder_id: self.holder_id.clone(),
+                    })
+                })
+            }
+        };
         if !already_ended {
             self.fire_on_ended(TerminalEndReason::HolderLost);
         }
-        if !exists {
+        if outcome == StoreOutcome::Deleted {
             // Its Project or Thread was deleted.
             self.fail_pending_views(unknown_terminal);
             return RunnerOutcome::Removed;
@@ -1007,6 +1045,7 @@ impl PtyRunner {
         RunnerOutcome::Parked {
             views: self.park_views(),
             restart: None,
+            pending_loss,
         }
     }
 
@@ -1016,14 +1055,14 @@ impl PtyRunner {
         let now = (self.context.clock)();
         self.record.attachable = false;
         let holder_id = self.holder_id.clone();
-        let exists = self.update_stored(move |tx, stored| {
+        let outcome = self.update_stored(move |tx, stored| {
             let exists = db_terminals::update_live(tx, stored, now)?;
             if exists {
                 holders::incompatible(tx, &holder_id, None)?;
             }
             Ok(exists)
         });
-        if !exists {
+        if outcome == StoreOutcome::Deleted {
             // Its Project or Thread was deleted, and the supervisor ends its holder.
             self.fail_pending_views(unknown_terminal);
             return RunnerOutcome::Removed;
@@ -1043,17 +1082,18 @@ impl PtyRunner {
     fn update_stored(
         &mut self,
         write: impl FnOnce(&mut WriteTx<'_>, &StoredTerminal) -> rusqlite::Result<bool> + Send + 'static,
-    ) -> bool {
+    ) -> StoreOutcome {
         let Some(stored) = &mut self.stored else {
-            return false;
+            return StoreOutcome::Deleted;
         };
         sync_stored(stored, &self.record);
         let stored = stored.clone();
         match self.context.database.write(move |tx| write(tx, &stored)) {
-            Ok(exists) => exists,
+            Ok(true) => StoreOutcome::Stored,
+            Ok(false) => StoreOutcome::Deleted,
             Err(error) => {
                 tracing::warn!(terminal_id = %self.record.id, %error, "cannot store a Terminal");
-                true
+                StoreOutcome::Failed
             }
         }
     }
@@ -1473,6 +1513,31 @@ fn publish_ephemeral_if_present(
     Ok(())
 }
 
+/// Persists a lost PTY holder and its Terminal state in one transaction, without overwriting a
+/// restarted Terminal (different holder) or resurrecting a deleted one.
+/// Returns whether the write applied to a matching Terminal row.
+pub(super) fn persist_holder_loss(
+    tx: &mut WriteTx<'_>,
+    loss: &HolderLoss,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let Some(current) = db_terminals::get(tx, &loss.stored.id)? else {
+        return Ok(false);
+    };
+    if current.holder_id.as_ref() != Some(&loss.holder_id) {
+        return Ok(false);
+    }
+    holders::ended(tx, &loss.holder_id, HolderState::Lost)?;
+    db_terminals::update_live(tx, &loss.stored, now)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreOutcome {
+    Stored,
+    Deleted,
+    Failed,
+}
+
 enum LoopAction {
     Continue,
     Exit(RunnerOutcome),
@@ -1815,5 +1880,221 @@ mod tests {
 
         let reconnects_reason = UnreachableReason::TooManyReconnects(4).to_string();
         assert!(reconnects_reason.contains("4 times"), "{reconnects_reason}");
+    }
+
+    fn seed_terminal_and_holder(
+        db: &Database,
+        dir: &Path,
+        terminal_id: &str,
+        holder_id: &str,
+        now: Timestamp,
+    ) -> (StoredTerminal, HolderId) {
+        let project_id = ProjectId::new("proj-loss-1");
+        let holder_id = HolderId::new(holder_id).unwrap();
+        let holder = Holder {
+            id: holder_id.clone(),
+            kind: crate::database::holders::HolderKind::Pty,
+            owner: crate::database::holders::HolderOwner::Terminal(TerminalId::new(terminal_id)),
+            paths: HolderPaths::from_dirs(&dir.join("rt"), &dir.join("st"), &holder_id),
+            pid: Some(42),
+            protocol_version: Some(PROTOCOL_VERSION),
+            state: HolderState::Running,
+            cursor: 0,
+        };
+        let stored = StoredTerminal {
+            id: TerminalId::new(terminal_id),
+            project_id: project_id.clone(),
+            thread_id: None,
+            kind: TerminalKind::Command,
+            on_exit: TerminalOnExit::Keep,
+            launch_cwd: "/tmp".to_owned(),
+            command: db_terminals::TerminalCommand::Shell,
+            title: None,
+            cwd: "/tmp".to_owned(),
+            foreground_program: None,
+            size: TerminalSize::new(80, 24).unwrap(),
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+            holder_id: Some(holder_id.clone()),
+            input_file: None,
+        };
+        let stored_insert = stored.clone();
+        db.write(move |tx| {
+            tx.execute(
+                "INSERT INTO projects (id, path, title) VALUES (?1, ?2, ?3)",
+                rusqlite::params![project_id.as_str(), "/tmp", "loss test"],
+            )?;
+            holders::insert(tx, &holder)?;
+            db_terminals::insert_and_publish(tx, &stored_insert, now)
+        })
+        .unwrap();
+        (stored, holder_id)
+    }
+
+    fn open_test_db(prefix: &str, now: Timestamp) -> (PathBuf, Database) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            now,
+            |_| (),
+        )
+        .unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn persist_holder_loss_commits_terminal_and_holder_together_and_rolls_back_on_error() {
+        let now = Timestamp::from_unix_millis(1_000).unwrap();
+        let (dir, db) = open_test_db("stead-holder-loss-atomic", now);
+        let (mut stored, holder_id) =
+            seed_terminal_and_holder(&db, &dir, "term-loss-1", "01HOLD00000000000000000001", now);
+        stored.state = TerminalState::Ended {
+            reason: TerminalEndReason::HolderLost,
+        };
+        let loss = HolderLoss {
+            stored: stored.clone(),
+            holder_id: holder_id.clone(),
+        };
+
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fails BEFORE UPDATE ON terminals \
+                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
+            )
+        })
+        .unwrap();
+
+        let failed_loss = loss.clone();
+        assert!(
+            db.write(move |tx| persist_holder_loss(tx, &failed_loss, now))
+                .is_err()
+        );
+        let (term_row, holder_row) = db
+            .read(|c| {
+                Ok((
+                    db_terminals::get(c, &stored.id)?,
+                    holders::get(c, &holder_id)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(term_row.unwrap().state, TerminalState::Running);
+        assert_eq!(holder_row.unwrap().state, HolderState::Running);
+
+        db.write(|tx| tx.execute_batch("DROP TRIGGER fails"))
+            .unwrap();
+        let applied = db
+            .write(move |tx| persist_holder_loss(tx, &loss, now))
+            .unwrap();
+        assert!(applied);
+        let (term_row, holder_row, index_row) = db
+            .read(|c| {
+                Ok((
+                    db_terminals::get(c, &stored.id)?,
+                    holders::get(c, &holder_id)?,
+                    environment_index::get(c, TERMINAL_RECORD_KIND, stored.id.as_str())?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            term_row.unwrap().state,
+            TerminalState::Ended {
+                reason: TerminalEndReason::HolderLost,
+            }
+        );
+        assert_eq!(holder_row.unwrap().state, HolderState::Lost);
+        let record: TerminalRecord = serde_json::from_value(index_row.unwrap()).unwrap();
+        assert_eq!(
+            record.state,
+            TerminalState::Ended {
+                reason: TerminalEndReason::HolderLost,
+            }
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_holder_loss_skips_deleted_and_restarted_terminals() {
+        let now = Timestamp::from_unix_millis(1_000).unwrap();
+        let (dir, db) = open_test_db("stead-holder-loss-guards", now);
+        let (mut stored, old_holder_id) =
+            seed_terminal_and_holder(&db, &dir, "term-loss-2", "01HOLD00000000000000000002", now);
+        stored.state = TerminalState::Ended {
+            reason: TerminalEndReason::HolderLost,
+        };
+
+        // Restart swaps in a new holder and keeps the Terminal Running.
+        let new_holder_id = HolderId::new("01HOLD00000000000000000003").unwrap();
+        let new_holder = Holder {
+            id: new_holder_id.clone(),
+            kind: crate::database::holders::HolderKind::Pty,
+            owner: crate::database::holders::HolderOwner::Terminal(stored.id.clone()),
+            paths: HolderPaths::from_dirs(&dir.join("rt"), &dir.join("st"), &new_holder_id),
+            pid: Some(43),
+            protocol_version: Some(PROTOCOL_VERSION),
+            state: HolderState::Running,
+            cursor: 0,
+        };
+        let mut restarted = stored.clone();
+        restarted.state = TerminalState::Running;
+        restarted.holder_id = Some(new_holder_id.clone());
+        db.write(move |tx| {
+            holders::insert(tx, &new_holder)?;
+            db_terminals::update_live(tx, &restarted, now)
+        })
+        .unwrap();
+
+        let stale_loss = HolderLoss {
+            stored: stored.clone(),
+            holder_id: old_holder_id.clone(),
+        };
+        assert!(
+            !db.write(move |tx| persist_holder_loss(tx, &stale_loss, now))
+                .unwrap()
+        );
+        let (term_row, old_holder_row, new_holder_row) = db
+            .read(|c| {
+                Ok((
+                    db_terminals::get(c, &stored.id)?,
+                    holders::get(c, &old_holder_id)?,
+                    holders::get(c, &new_holder_id)?,
+                ))
+            })
+            .unwrap();
+        let term_row = term_row.unwrap();
+        assert_eq!(term_row.state, TerminalState::Running);
+        assert_eq!(term_row.holder_id.as_ref(), Some(&new_holder_id));
+        assert_eq!(old_holder_row.unwrap().state, HolderState::Running);
+        assert_eq!(new_holder_row.unwrap().state, HolderState::Running);
+
+        // Deleting the Terminal prevents the pending loss from resurrecting it.
+        let tid = stored.id.clone();
+        db.write(move |tx| db_terminals::delete(tx, &tid, now))
+            .unwrap();
+        let deleted_loss = HolderLoss {
+            stored: stored.clone(),
+            holder_id: new_holder_id.clone(),
+        };
+        assert!(
+            !db.write(move |tx| persist_holder_loss(tx, &deleted_loss, now))
+                .unwrap()
+        );
+        let (term_row, index_row, new_holder_row) = db
+            .read(|c| {
+                Ok((
+                    db_terminals::get(c, &stored.id)?,
+                    environment_index::get(c, TERMINAL_RECORD_KIND, stored.id.as_str())?,
+                    holders::get(c, &new_holder_id)?,
+                ))
+            })
+            .unwrap();
+        assert!(term_row.is_none());
+        assert!(index_row.is_none());
+        assert_eq!(new_holder_row.unwrap().state, HolderState::Running);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
