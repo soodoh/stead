@@ -64,6 +64,10 @@ pub struct SpawnSpec {
     /// runs it on stdio pipes, in a pipe holder.
     #[serde(default)]
     pub pty: Option<PtySize>,
+    /// Connects a pipe holder child's stdin to `/dev/null` instead of a pipe, so CLIs that read
+    /// piped stdin until EOF (such as `pi --print` and `claude -p`) proceed immediately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin_null: bool,
     /// Initial outer terminal palette applied to the PTY emulator before reading the child's
     /// first bytes, so startup colour queries receive the active client's palette immediately.
     #[serde(
@@ -89,6 +93,7 @@ impl SpawnSpec {
             env: BTreeMap::new(),
             cwd: cwd.into(),
             pty: None,
+            stdin_null: false,
             palette: None,
             oom_score_adj: None,
         }
@@ -98,6 +103,13 @@ impl SpawnSpec {
     #[must_use]
     pub fn pty(mut self, size: PtySize) -> Self {
         self.pty = Some(size);
+        self
+    }
+
+    /// Connects a pipe holder child's stdin to `/dev/null` instead of holding an open pipe.
+    #[must_use]
+    pub fn stdin_null(mut self) -> Self {
+        self.stdin_null = true;
         self
     }
 
@@ -399,6 +411,7 @@ fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
         spool,
         child,
         pty,
+        config.spawn.stdin_null,
         config.spawn.palette.clone(),
         &config.paths,
     ) {
@@ -470,9 +483,13 @@ fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<(Child, Option<Pty
             Some(pty)
         }
         None => {
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            cmd.stdin(if spec.stdin_null {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
             // SAFETY: `setpgid` is async-signal-safe and places the child in its own process
             // group so signals forwarded by the holder reach the child group without affecting
             // the holder.
@@ -621,6 +638,7 @@ fn serve_holder(
     spool: Spool,
     mut child: Child,
     pty: Option<Pty>,
+    stdin_null: bool,
     initial_palette: Option<Box<Palette>>,
     paths: &HolderPaths,
 ) -> Result<(), HoldError> {
@@ -649,7 +667,7 @@ fn serve_holder(
             initial_palette,
             &shared,
         )?),
-        None => Box::new(start_pipe_threads(&mut child, &shared)?),
+        None => Box::new(start_pipe_threads(&mut child, stdin_null, &shared)?),
     };
 
     let reaper_handle = {
@@ -682,12 +700,19 @@ fn serve_holder(
 /// the child has ended.
 fn start_pipe_threads(
     child: &mut Child,
+    stdin_null: bool,
     shared: &Arc<Shared>,
 ) -> io::Result<impl FnOnce() + Send + use<>> {
-    let child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("child stdin pipe missing"))?;
+    let child_stdin = if stdin_null {
+        None
+    } else {
+        Some(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("child stdin pipe missing"))?,
+        )
+    };
     let child_stdout = child
         .stdout
         .take()
@@ -711,17 +736,24 @@ fn start_pipe_threads(
             .spawn(move || drain_pipe(child_stderr, OutputStream::Stderr, &shared))?
     };
 
-    let stdin_handle = {
-        let shared = Arc::clone(shared);
-        thread::Builder::new()
-            .name("holder-stdin".to_owned())
-            .spawn(move || run_stdin_writer(child_stdin, &shared))?
+    let stdin_handle = match child_stdin {
+        Some(child_stdin) => {
+            let shared = Arc::clone(shared);
+            Some(
+                thread::Builder::new()
+                    .name("holder-stdin".to_owned())
+                    .spawn(move || run_stdin_writer(child_stdin, &shared))?,
+            )
+        }
+        None => None,
     };
 
     Ok(move || {
         let _ = stdout_handle.join();
         let _ = stderr_handle.join();
-        let _ = stdin_handle.join();
+        if let Some(stdin_handle) = stdin_handle {
+            let _ = stdin_handle.join();
+        }
     })
 }
 

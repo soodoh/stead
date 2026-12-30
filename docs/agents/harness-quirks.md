@@ -69,6 +69,7 @@ All of these are **[docs]**.
 - `rate_limit_event` comes when the account's state changes, so a second refused Turn gets none. Its `rate_limit_info.utilization` is a `0`–`1` fraction and `resetsAt` is Unix seconds (different scale and format from `get_usage.rate_limits`). **[docs]** SDK 0.3.348 and 2.1.112 The `assistant` message of every refused request has `api_error: "usage_limit_reached"` and `api_error_params.rate_limit_info`. **[tested]** 2.1.348, against a fake API
 - `autoContinueAtUsageLimit`, on by default in interactive sessions, waits for a usage limit to reset and goes on. **[docs]** 2.1.348. `apply_flag_settings` turns it off. **[tested]** 2.1.348
 - In print mode, an `@path` anywhere in the prompt reads that file into it, even with no tools, unless `CLAUDE_CODE_DISABLE_FILE_MENTIONS` is set. A prompt that starts with `/` is a command, even with `--disable-slash-commands`. **[tested]** 2.1.348
+- In print mode (`-p`), when stdin is an open non-TTY pipe, Claude waits 3 s for stdin data before printing `Warning: no stdin data received in 3s, proceeding without it.` to stderr and continuing; redirecting stdin from `/dev/null` skips the wait. **[tested]** 2.1.358
 - `--output-format json` reports an API error as `subtype: "success"` with `is_error: true`, and the error as `result`. **[tested]** 2.1.348
 - After `/clear`, the new session's id is on the next `init`. `conversation_reset.new_conversation_id` is another id. **[tested]** 2.1.348
 
@@ -190,6 +191,7 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 
 - **Sessions:** pi creates its session file only once the session has a user or assistant message (`_hasConversation` and `_persist` in `dist/core/session-manager.js`), so launching `--session <id>` after a refused prompt or a handled command exits 1 with "No session found matching …" (`dist/main.js`). **[docs]** 1.10.0
 - **Sessions:** launch flags `--model <pattern>` and `--thinking <level>` set the model and effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). **[tested]** 1.10.0 (`pi --help`)
+- **Print mode:** outside `--mode rpc`, `readPipedStdin` (`dist/main.js`) waits for stdin EOF whenever stdin is not a TTY, so `--print` blocks indefinitely on an open pipe until stdin closes or comes from `/dev/null`. **[docs]**, **[tested]** 1.11.0
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**
 - **Tools:** the first prompt waits up to 10 s for MCP servers, but only for `direct` ones. **[docs]**
 - **Tools:** a server named `stead` in the user's `mcp.json` wins over the extension's, and `--no-mcp` removes both. **[docs]**
