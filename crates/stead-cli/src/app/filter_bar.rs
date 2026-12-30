@@ -15,6 +15,9 @@ pub struct Filter {
     pub options: Vec<FilterOption>,
     /// Whether several options can be chosen at once.
     pub takes_many: bool,
+    /// The option that holds while nothing is chosen. Choosing it takes any other choice back, so
+    /// it is never in [`Filters::chosen`] and has no chip.
+    pub default: Option<String>,
 }
 
 /// One choice of a [`Filter`].
@@ -38,6 +41,7 @@ impl Filter {
             title: title.to_owned(),
             options: options.collect(),
             takes_many: false,
+            default: None,
         }
     }
 
@@ -49,14 +53,28 @@ impl Filter {
         }
     }
 
+    /// The same, with the option of this name for its default.
+    pub fn with_default(self, option: &str) -> Self {
+        Self {
+            default: Some(option.to_owned()),
+            ..self
+        }
+    }
+
     /// Whether `filters` has the option with this name chosen.
     pub fn is_chosen(&self, filters: &Filters, option: &str) -> bool {
-        let chosen = filters.chosen.get(&self.name);
-        chosen.is_some_and(|chosen| chosen.contains(option))
+        match filters.chosen.get(&self.name) {
+            Some(chosen) => chosen.contains(option),
+            None => self.default.as_deref() == Some(option),
+        }
     }
 
     /// Chooses the option with this name, or takes the choice back.
     pub fn toggle(&self, filters: &mut Filters, option: &str) {
+        if self.default.as_deref() == Some(option) {
+            filters.chosen.remove(&self.name);
+            return;
+        }
         let chosen = filters.chosen.entry(self.name.clone()).or_default();
         if !chosen.remove(option) {
             if !self.takes_many {
