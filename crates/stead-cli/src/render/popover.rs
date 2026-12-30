@@ -1,13 +1,13 @@
 //! Draws the composer's `/`, `$`, and `@` popover table directly above the composer border.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{PopoverItem, PopoverKind, PopoverView};
+use crate::app::{Hit, PopoverItem, PopoverKind, PopoverView};
 use crate::config::Chips;
 use crate::text::{one_line, truncate};
 
@@ -26,18 +26,18 @@ const SOURCE_WIDTH: usize = 15;
 /// Background behind the highlighted row.
 const SELECTED_BG: Color = Color::DarkGray;
 
-/// Draws `popover` immediately above `composer_border`, covering whatever lies there, up to
-/// `top` (the top edge of the Thread's body area).
-pub(super) fn draw(
-    frame: &mut Frame<'_>,
-    top: u16,
-    composer_border: Rect,
-    popover: &PopoverView,
-    chips: &Chips,
-) {
+/// Geometry and scroll window shared between popover drawing and mouse hit-testing.
+struct PopoverLayout {
+    area: Rect,
+    inner: Rect,
+    visible: usize,
+    first: usize,
+}
+
+fn layout(top: u16, composer_border: Rect, popover: &PopoverView) -> Option<PopoverLayout> {
     let room = composer_border.y.saturating_sub(top);
     if room < 3 || composer_border.width < 6 {
-        return;
+        return None;
     }
     let row_count = if popover.items.is_empty() && popover.loading {
         1
@@ -52,8 +52,57 @@ pub(super) fn draw(
         width: composer_border.width,
         height,
     };
+    let inner = Block::bordered().inner(area);
+    let first = popover
+        .scroll
+        .min(popover.selected)
+        .max((popover.selected + 1).saturating_sub(visible))
+        .min(popover.items.len().saturating_sub(visible));
+    Some(PopoverLayout {
+        area,
+        inner,
+        visible,
+        first,
+    })
+}
 
-    frame.render_widget(Clear, area);
+/// What a mouse click at `at` hits on `popover`, if it lies inside the popover box.
+pub(super) fn hit(
+    top: u16,
+    composer_border: Rect,
+    popover: &PopoverView,
+    at: Position,
+) -> Option<Hit> {
+    let layout = layout(top, composer_border, popover)?;
+    if !layout.area.contains(at) {
+        return None;
+    }
+    if layout.inner.contains(at) && !popover.items.is_empty() {
+        let offset = usize::from(at.y - layout.inner.y);
+        if offset < layout.visible {
+            let index = layout.first + offset;
+            if index < popover.items.len() {
+                return Some(Hit::PopoverItem(index));
+            }
+        }
+    }
+    Some(Hit::Popover)
+}
+
+/// Draws `popover` immediately above `composer_border`, covering whatever lies there, up to
+/// `top` (the top edge of the Thread's body area).
+pub(super) fn draw(
+    frame: &mut Frame<'_>,
+    top: u16,
+    composer_border: Rect,
+    popover: &PopoverView,
+    chips: &Chips,
+) {
+    let Some(layout) = layout(top, composer_border, popover) else {
+        return;
+    };
+
+    frame.render_widget(Clear, layout.area);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().dim())
@@ -62,32 +111,34 @@ pub(super) fn draw(
         let count = format!(" {}/{} ", popover.selected + 1, popover.items.len());
         block = block.title(Line::from(count.dim()).right_aligned());
     }
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.is_empty() {
+    frame.render_widget(block, layout.area);
+    if layout.inner.is_empty() {
         return;
     }
 
     if popover.items.is_empty() && popover.loading {
-        let row = Rect { height: 1, ..inner };
+        let row = Rect {
+            height: 1,
+            ..layout.inner
+        };
         frame.render_widget(Paragraph::new(Line::from(" Searching…").dim()), row);
         return;
     }
 
-    let width = usize::from(inner.width);
+    let width = usize::from(layout.inner.width);
     let is_files = popover.kind == PopoverKind::Files;
-    let first = popover
-        .scroll
-        .min(popover.selected)
-        .max((popover.selected + 1).saturating_sub(visible))
-        .min(popover.items.len().saturating_sub(visible));
-    let rows = popover.items.iter().enumerate().skip(first).take(visible);
+    let rows = popover
+        .items
+        .iter()
+        .enumerate()
+        .skip(layout.first)
+        .take(layout.visible);
     for (offset, (idx, item)) in rows.enumerate() {
-        let y = inner.y + u16::try_from(offset).unwrap_or(0);
+        let y = layout.inner.y + u16::try_from(offset).unwrap_or(0);
         let row_area = Rect {
             y,
             height: 1,
-            ..inner
+            ..layout.inner
         };
         let is_selected = idx == popover.selected;
         let base = if is_selected {

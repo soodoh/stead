@@ -56,6 +56,10 @@ pub(crate) enum Hit {
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
     Composer,
+    /// A row of the composer's popover table.
+    PopoverItem(usize),
+    /// The composer's popover border or loading state.
+    Popover,
     /// A Pane of the open Tab, other than the conversation.
     Pane(Pane),
     /// A border between Panes that can be dragged, which is part of this one.
@@ -577,6 +581,8 @@ impl App {
             Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
+            Hit::PopoverItem(index) => self.accept_popover_index(index),
+            Hit::Popover => {}
             Hit::Pane(pane) | Hit::Border(_, pane) => self.focus_pane_here(pane),
             Hit::Page(part, line) => return self.click_page(part, line),
             Hit::CloseSheet => self.page_state.sheet = None,

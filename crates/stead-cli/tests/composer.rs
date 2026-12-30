@@ -771,3 +771,68 @@ fn suggested_reply_renders_dim_italic_with_tab_hint_only_when_empty() {
         .unwrap();
     assert_eq!(row(terminal.backend().buffer(), 1), "› hello");
 }
+
+#[test]
+fn recognize_chips_snaps_cursor_out_of_chip_in_normal_and_insert_modes() {
+    let known = known_chips();
+    // NORMAL mode: cursor lands on the last byte before recognize_chips wraps `/tdd`, then snaps
+    // to range.start so the whole chip highlights reversed and `x` deletes the entire chip.
+    let mut composer = Composer::with_text(Preset::Vim, "use $tdd");
+    press(&mut composer, "<Esc>");
+    assert_eq!(composer.cursor(), 7);
+    composer.recognize_chips(&known, false);
+    assert_eq!(composer.cursor(), 4);
+    let buffer = see(&composer, &Chips::default(), 40, 3);
+    let (.., modifier) = style(&buffer, 1, " \u{f0eb} tdd");
+    assert!(modifier.contains(Modifier::REVERSED), "{modifier:?}");
+    press(&mut composer, "x");
+    assert_eq!(composer.text(), "use ");
+
+    // On a chip at the start, `h` stays at 0 and `i` inserts before the chip.
+    let mut composer = Composer::with_text(Preset::Vim, "$tdd");
+    press(&mut composer, "<Esc>");
+    composer.recognize_chips(&known, false);
+    assert_eq!(composer.cursor(), 0);
+    press(&mut composer, "h");
+    assert_eq!(composer.cursor(), 0);
+    press(&mut composer, "iok ");
+    assert_eq!(composer.text(), "ok $tdd");
+
+    // INSERT mode: cursor inside token snaps to range.end.
+    let mut composer = Composer::with_text(Preset::Vim, "$tdd");
+    press(&mut composer, "<Home><Right><Right>");
+    assert_eq!(composer.cursor(), 2);
+    composer.recognize_chips(&known, false);
+    assert_eq!(composer.cursor(), 4);
+}
+
+#[test]
+fn replace_range_with_chip_preserves_following_newline() {
+    let mut composer = Composer::with_text(Preset::Vim, "check @ap\nwith tests");
+    press(&mut composer, "<Up><End>");
+    assert_eq!(shown(&composer), "check @ap|\nwith tests");
+    composer.replace_range_with_chip(6..9, &Chip::new(ChipKind::File, "@src/app.rs"));
+    assert_eq!(shown(&composer), "check @src/app.rs |\nwith tests");
+    press(&mut composer, "ok");
+    assert_eq!(shown(&composer), "check @src/app.rs ok|\nwith tests");
+}
+
+#[test]
+fn known_chips_classifies_skill_colon_prefixed_skill_names() {
+    let known = KnownChips {
+        commands: BTreeSet::new(),
+        skills: BTreeSet::from(["tdd".to_owned(), "skill:custom".to_owned()]),
+        files: BTreeSet::new(),
+    };
+    assert_eq!(
+        known.classify("/skill:custom", false),
+        Some(ChipKind::Skill)
+    );
+    assert_eq!(known.classify("/skill:tdd", false), Some(ChipKind::Skill));
+    assert_eq!(known.classify("/skill:missing", false), None);
+
+    let mut composer = Composer::with_text(Preset::Vim, "run /skill:custom /skill:missing");
+    composer.recognize_chips(&known, false);
+    let buffer = see(&composer, &Chips::default(), 60, 3);
+    assert_eq!(row(&buffer, 1), "› run  \u{f0eb} custom  /skill:missing");
+}

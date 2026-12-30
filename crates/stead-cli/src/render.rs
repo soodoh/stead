@@ -534,7 +534,11 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     match view.view {
         None | Some(View::Thread { .. }) => {
             let areas = ThreadAreas::new(view, body);
-            if areas.border.contains(at) || areas.composer.contains(at) {
+            if let Some(popover) = view.popover
+                && let Some(hit) = popover::hit(body.y, areas.border, popover, at)
+            {
+                Some(hit)
+            } else if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at)
                 && view.copying_on(&CopySource::Conversation).is_none()

@@ -103,8 +103,10 @@ impl KnownChips {
     /// The chip kind for a whitespace-delimited `token`, if it names something known.
     /// Commands only match when `at_start` is true.
     pub fn classify(&self, token: &str, at_start: bool) -> Option<ChipKind> {
-        if let Some(name) = token.strip_prefix("/skill:") {
-            return self.skills.contains(name).then_some(ChipKind::Skill);
+        if let Some(name) = token.strip_prefix("/skill:")
+            && self.skills.contains(name)
+        {
+            return Some(ChipKind::Skill);
         }
         if let Some(name) = token.strip_prefix('/') {
             if at_start && self.commands.contains(name) {
@@ -505,7 +507,9 @@ impl Composer {
         self.operator = None;
         let after = &self.content.text[range.end..];
         let (replace_end, trailing) = match after.chars().next() {
-            Some(ch) if ch.is_whitespace() => (range.end + ch.len_utf8(), ch.to_string()),
+            Some(ch) if ch.is_whitespace() && ch != '\n' => {
+                (range.end + ch.len_utf8(), ch.to_string())
+            }
             _ => (range.end, " ".to_owned()),
         };
         let mut text = chip.text.clone();
@@ -574,6 +578,18 @@ impl Composer {
         }
         if changed {
             self.content.chips.sort_by_key(|(range, _)| range.start);
+            if let Some((range, _)) = self
+                .content
+                .chips
+                .iter()
+                .find(|(range, _)| range.start < self.cursor && self.cursor < range.end)
+            {
+                self.cursor = if self.mode == ComposerMode::Normal {
+                    range.start
+                } else {
+                    range.end
+                };
+            }
         }
     }
 

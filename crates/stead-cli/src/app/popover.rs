@@ -15,9 +15,9 @@ use stead_protocol::request::{FileSearchMatch, Outcome, RequestBody, ResponseBod
 use stead_protocol::thread::{HarnessCommand, HarnessCommandKind};
 use stead_protocol::thread_log::ThreadId;
 
-use super::{App, Effect, Focus, Memory};
+use super::{App, Effect, Memory};
 use crate::composer::{Chip, ChipKind, KnownChips};
-use crate::keymap::{Action, ComposerMode};
+use crate::keymap::{Action, ComposerMode, Context};
 
 /// Capability name announced by a Harness that emits Suggested replies.
 const SUGGESTED_REPLIES: &str = "suggested_replies";
@@ -178,11 +178,8 @@ impl App {
     /// Whether the open Thread's composer currently owns keyboard input.
     fn composer_ready(&self) -> bool {
         self.has_outer_focus
-            && self.focus == Focus::Composer
-            && self.popup.is_none()
-            && self.copying.is_none()
-            && !self.is_covered()
             && self.thread.is_some()
+            && matches!(self.context(), Context::Composer(_))
     }
 
     /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered).
@@ -285,9 +282,9 @@ impl App {
         let mut seen = BTreeSet::new();
         let mut raw = Vec::new();
 
-        if !skills_only {
-            for (name, description) in STEAD_COMMANDS {
-                seen.insert(name.to_owned());
+        for (name, description) in STEAD_COMMANDS {
+            seen.insert(name.to_owned());
+            if !skills_only {
                 raw.push((
                     ChipKind::Command,
                     name.to_owned(),
@@ -348,7 +345,7 @@ impl App {
             .items
             .iter()
             .map(|entry| {
-                let matches = fuzzy_match(query, &entry.path)
+                let matches = fuzzy_match_with_limit(query, &entry.path, false)
                     .map(|(_, matches)| matches)
                     .unwrap_or_default();
                 PopoverItem {
@@ -557,6 +554,20 @@ impl App {
         }
     }
 
+    /// Accepts row `index` from the currently visible popover (for example when clicked).
+    pub(super) fn accept_popover_index(&mut self, index: usize) {
+        if !self.composer_ready() {
+            return;
+        }
+        if let Some(token) = self.active_popover_token()
+            && self.popover.dismissed_token != Some((token.range.start, token.trigger))
+            && let Some(popover) = self.popover_view()
+            && let Some(item) = popover.items.get(index)
+        {
+            self.accept_popover_item(token.range, item);
+        }
+    }
+
     fn accept_popover_item(&mut self, range: Range<usize>, item: &PopoverItem) {
         let raw = match item.kind {
             ChipKind::Command => format!("/{}", item.name),
@@ -710,6 +721,17 @@ fn source_label(harness: &str, kind: ChipKind) -> String {
 
 /// Case-insensitive fuzzy match returning `(score, matched_char_indices)` in `name`.
 fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
+    fuzzy_match_with_limit(query, name, true)
+}
+
+/// Case-insensitive fuzzy match returning `(score, matched_char_indices)` in `name`.
+/// When `enforce_spread` is false, any subsequence match is accepted (for highlighting paths
+/// already matched by Steady's `file_search`).
+fn fuzzy_match_with_limit(
+    query: &str,
+    name: &str,
+    enforce_spread: bool,
+) -> Option<(i32, Vec<usize>)> {
     if query.is_empty() {
         return Some((0, Vec::new()));
     }
@@ -724,7 +746,7 @@ fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
         }
     }
     let qlen = query_lower.len();
-    let base = name_chars
+    let base = lower_chars
         .iter()
         .rposition(|&ch| ch == '/')
         .map_or(0, |idx| idx + 1);
@@ -746,10 +768,10 @@ fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
     };
 
     if let Some(pos) = find_slice(base) {
-        let orig = orig_index[pos];
-        if orig == base {
+        if pos == base {
             return Some((100, indices_of(pos)));
         }
+        let orig = orig_index[pos];
         let is_boundary = orig > 0 && matches!(name_chars[orig - 1], '-' | '_' | '.');
         return Some((if is_boundary { 90 } else { 70 }, indices_of(pos)));
     }
@@ -770,16 +792,19 @@ fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
     }
     let spread = positions.last().copied().unwrap_or(0) - positions.first().copied().unwrap_or(0);
     let spread = i32::try_from(spread).unwrap_or(i32::MAX);
-    let limit = i32::try_from(qlen)
-        .unwrap_or(i32::MAX)
-        .saturating_mul(3)
-        .saturating_add(4);
-    (spread < limit).then_some((40 - spread, positions))
+    if enforce_spread {
+        let limit = i32::try_from(qlen)
+            .unwrap_or(i32::MAX)
+            .saturating_mul(3)
+            .saturating_add(4);
+        return (spread < limit).then_some((40 - spread, positions));
+    }
+    Some((40_i32.saturating_sub(spread), positions))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy_match;
+    use super::{fuzzy_match, fuzzy_match_with_limit};
 
     #[test]
     fn fuzzy_match_ranks_prefix_boundary_substring_and_subsequence() {
@@ -792,5 +817,91 @@ mod tests {
         assert_eq!(b_idx, [9, 10, 11]);
         assert_eq!(s_idx, [0, 4]);
         assert!(fuzzy_match("zzz", "model").is_none());
+    }
+
+    #[test]
+    fn fuzzy_match_highlights_wide_paths_and_expanding_unicode_prefixes() {
+        let deep = "crates/stead-cli/src/render/very/deep/nested/popover_widget.rs";
+        assert!(fuzzy_match("src/pop", deep).is_none());
+        let (_, wide) = fuzzy_match_with_limit("src/pop", deep, false).unwrap();
+        assert_eq!(wide, [5, 18, 19, 20, 36, 46, 47]);
+
+        // 'İ' expands to two lowercase chars ('i', '\u{0307}') before '/'.
+        let (score, idx) = fuzzy_match_with_limit("mod", "İ/mod.rs", true).unwrap();
+        assert_eq!(score, 100);
+        assert_eq!(idx, [2, 3, 4]);
+        let (score, idx) = fuzzy_match_with_limit("src", "İ/src/app.rs", true).unwrap();
+        assert_eq!(score, 60);
+        assert_eq!(idx, [2, 3, 4]);
+    }
+
+    #[test]
+    fn resize_mode_takes_precedence_over_popover_and_suggestion() {
+        use super::super::open_thread::OpenThread;
+        use super::super::{App, Focus};
+        use crate::config::ClientState;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use serde_json::json;
+        use stead_protocol::environment_index::{IndexChange, IndexRecord};
+        use stead_protocol::thread_log::ThreadId;
+
+        let thread_id = ThreadId::new("t1");
+        let mut app = App::new("/work".to_owned(), ClientState::default());
+        app.index.apply(&IndexChange::Upsert {
+            record: IndexRecord {
+                kind: "thread".to_owned(),
+                key: "t1".to_owned(),
+                value: json!({
+                    "cwd": "/work",
+                    "title": "Fix",
+                    "profile": "claude",
+                    "harness": "claude",
+                    "capabilities": ["suggested_replies"],
+                    "suggested_reply": "Run checks",
+                    "commands": [],
+                }),
+            },
+        });
+        app.thread = Some(OpenThread::new(thread_id));
+        app.focus = Focus::Composer;
+        app.has_outer_focus = true;
+
+        // Open popover with `/`, then enter resize mode: Esc and Enter leave resize mode without
+        // accepting the popover item.
+        app.composer.insert("/");
+        app.sync_popover();
+        assert!(app.popover.shown.is_some());
+        app.resizing = true;
+        assert!(!app.composer_ready());
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.handle_popover_or_suggestion_key(esc).is_none());
+        assert!(app.handle_popover_or_suggestion_key(enter).is_none());
+        app.key(esc);
+        assert!(!app.resizing);
+        assert_eq!(app.composer.text(), "/");
+
+        app.resizing = true;
+        app.key(enter);
+        assert!(!app.resizing);
+        assert_eq!(app.composer.text(), "/");
+
+        // With an empty composer and active Suggested reply, Esc and Enter leave resize mode
+        // without dismissing or accepting the suggestion.
+        app.composer.replace("");
+        assert_eq!(app.active_suggestion(), Some("Run checks"));
+        app.resizing = true;
+        let effects = app.key(esc);
+        assert!(!app.resizing);
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text(), "");
+        assert!(app.state.dismissed_suggestions.is_empty());
+
+        app.resizing = true;
+        let effects = app.key(enter);
+        assert!(!app.resizing);
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text(), "");
+        assert!(app.state.dismissed_suggestions.is_empty());
     }
 }
