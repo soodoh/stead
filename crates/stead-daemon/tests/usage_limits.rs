@@ -40,7 +40,10 @@ impl FactRecorder {
         Options {
             requests: Arc::new(SteadyRequests),
             on_notification_fact: Arc::new(move |fact| {
-                sink.lock().unwrap().push(fact);
+                // A Turn that works finishes like any other, which these tests aren't about.
+                if !matches!(fact, NotificationFact::TurnFinished { .. }) {
+                    sink.lock().unwrap().push(fact);
+                }
             }),
             ..home.options()
         }

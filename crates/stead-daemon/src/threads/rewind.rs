@@ -330,6 +330,7 @@ fn apply_conversation_rewind(
     threads::set_resets_at(tx, thread_id, None)?;
     threads::touch_activity(tx, thread_id, now)?;
     forget_interrupted_turn(tx, thread_id)?;
+    crate::notifications::turns::forget(tx, thread_id)?;
 
     let current_session = harness_sessions::current(tx, thread_id)?;
     let next_session = threads::next_session(tx, thread_id)?;

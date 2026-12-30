@@ -38,6 +38,8 @@ pub mod catch_up;
 pub(crate) mod incompatible;
 mod ingest;
 pub use ingest::settle_stopped;
+#[cfg(test)]
+pub(crate) use ingest::{ProcessEnd, end_process, record_events};
 mod launch;
 pub use launch::{can_resume, sign_in};
 pub(crate) use launch::{stage as stage_state_file, write_home_files};

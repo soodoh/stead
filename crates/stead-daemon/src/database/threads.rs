@@ -923,23 +923,31 @@ pub fn unlink_project(
     Ok(affected)
 }
 
+/// The Delegated threads that a Thread launched itself, oldest first.
+pub fn delegated_by(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Vec<ThreadId>> {
+    let parent = json::encode(&ThreadParent::Delegated {
+        thread_id: thread_id.clone(),
+    })?;
+    connection
+        .prepare_cached("SELECT id FROM threads WHERE parent = ?1 ORDER BY position")?
+        .query_map([parent], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
+}
+
 /// Every Delegated thread that a Thread launched, and those that these launched in turn, at any
 /// depth.
 pub fn delegated_below(
     connection: &Connection,
     thread_id: &ThreadId,
 ) -> rusqlite::Result<Vec<ThreadId>> {
-    let mut below = Vec::new();
-    let mut next = Some(thread_id.clone());
-    let mut children =
-        connection.prepare_cached("SELECT id FROM threads WHERE parent = ?1 ORDER BY position")?;
+    let mut below = delegated_by(connection, thread_id)?;
     let mut visited = 0;
-    while let Some(thread_id) = next {
-        let parent = json::encode(&ThreadParent::Delegated { thread_id })?;
-        for id in children.query_map([parent], |row| row.get::<_, String>(0))? {
-            below.push(ThreadId::new(id?));
-        }
-        next = below.get(visited).cloned();
+    while let Some(thread_id) = below.get(visited) {
+        let children = delegated_by(connection, thread_id)?;
+        below.extend(children);
         visited += 1;
     }
     Ok(below)
@@ -1037,6 +1045,7 @@ pub fn delete_with_options(
         "stead_messages",
         "harness_sessions",
         "thread_log",
+        "turn_ends",
     ] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
             .execute([thread_id.as_str()])?;

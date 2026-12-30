@@ -16,6 +16,9 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::ConnectionId;
 
+/// How long after its last input a focused View counts as being looked at.
+pub const ACTIVE_WINDOW: Duration = Duration::from_secs(2 * 60);
+
 /// One connection's recorded state for a single open View.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewState {
@@ -29,12 +32,27 @@ pub struct ViewState {
     pub active_at: Timestamp,
 }
 
+impl ViewState {
+    /// Whether the View has the focus and saw activity within `window` of Steady time `now`.
+    pub fn is_focused_and_active(&self, now: Timestamp, window: Duration) -> bool {
+        let window_millis = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+        let idle = now
+            .unix_millis()
+            .saturating_sub(self.active_at.unix_millis());
+        self.focused && idle <= window_millis
+    }
+}
+
 type ChangeListener = Arc<dyn Fn() + Send + Sync>;
+type LookListener = Arc<dyn Fn(&ViewedObject) + Send + Sync>;
 
 #[derive(Default)]
 struct Inner {
     by_connection: BTreeMap<ConnectionId, BTreeMap<ViewedObject, ViewState>>,
+    /// When each connection last saw activity in any View, on Steady's clock. It outlasts the View.
+    active_at: BTreeMap<ConnectionId, Timestamp>,
     listeners: Vec<ChangeListener>,
+    look_listeners: Vec<LookListener>,
 }
 
 /// Thread-safe in-memory tracker of every connected client's open Views.
@@ -53,6 +71,16 @@ impl ViewActivityTracker {
         self.lock().listeners.push(Arc::new(listener));
     }
 
+    /// Registers `listener`, called (with no lock held) with an object whenever the user turns to a
+    /// View of it: the View gains the focus, or a focused one sees input again after being idle for
+    /// [`ACTIVE_WINDOW`].
+    ///
+    /// A View that is new and already focused counts only when it is active. A client that
+    /// reconnects reports its Views again, also when nobody is there.
+    pub fn on_look(&self, listener: impl Fn(&ViewedObject) + Send + Sync + 'static) {
+        self.lock().look_listeners.push(Arc::new(listener));
+    }
+
     /// Records a `view_activity` report from `conn` for `object` at Steady time `now`.
     /// Unknown (`Unsupported`) objects are ignored.
     pub fn report(
@@ -66,11 +94,12 @@ impl ViewActivityTracker {
         if matches!(object, ViewedObject::Unsupported) {
             return;
         }
-        let notify = {
+        let (notify, looked_at) = {
             let mut inner = self.lock();
             let before = is_tracked(&object).then(|| is_viewed_locked(&inner, &object));
             let views = inner.by_connection.entry(conn).or_default();
-            let state = match views.get(&object).copied() {
+            let previous = views.get(&object).copied();
+            let state = match previous {
                 None => ViewState {
                     focused,
                     last_input,
@@ -85,11 +114,25 @@ impl ViewActivityTracker {
                     }
                 }
             };
-            views.insert(object, state);
-            before.is_some_and(|was_viewed| !was_viewed)
+            views.insert(object.clone(), state);
+            let active_at = inner.active_at.entry(conn).or_insert(state.active_at);
+            *active_at = state.active_at.max(*active_at);
+            let gained_focus = previous.is_some_and(|previous| !previous.focused && focused);
+            let was_active =
+                previous.is_some_and(|previous| previous.is_focused_and_active(now, ACTIVE_WINDOW));
+            let became_active = !was_active && state.is_focused_and_active(now, ACTIVE_WINDOW);
+            let looked_at = if gained_focus || became_active {
+                inner.look_listeners.clone()
+            } else {
+                Vec::new()
+            };
+            (before.is_some_and(|was_viewed| !was_viewed), looked_at)
         };
         if notify {
             self.notify_listeners();
+        }
+        for listener in looked_at {
+            listener(&object);
         }
     }
 
@@ -116,6 +159,7 @@ impl ViewActivityTracker {
     pub fn connection_closed(&self, conn: ConnectionId) {
         let notify = {
             let mut inner = self.lock();
+            inner.active_at.remove(&conn);
             let Some(removed) = inner.by_connection.remove(&conn) else {
                 return;
             };
@@ -126,6 +170,11 @@ impl ViewActivityTracker {
         if notify {
             self.notify_listeners();
         }
+    }
+
+    /// When `conn` last saw activity in any View, on Steady's clock, if it has reported one.
+    pub fn last_active(&self, conn: ConnectionId) -> Option<Timestamp> {
+        self.lock().active_at.get(&conn).copied()
     }
 
     /// Whether any connected client currently has an open View of `object`.
@@ -201,19 +250,12 @@ impl ViewActivityTracker {
         now: Timestamp,
         window: Duration,
     ) -> bool {
-        let window_millis = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
         let inner = self.lock();
         inner
             .by_connection
             .values()
             .filter_map(|views| views.get(object))
-            .any(|state| {
-                state.focused
-                    && now
-                        .unix_millis()
-                        .saturating_sub(state.active_at.unix_millis())
-                        <= window_millis
-            })
+            .any(|state| state.is_focused_and_active(now, window))
     }
 
     /// All currently open View states for `object`, across all connections.
@@ -366,5 +408,61 @@ mod tests {
         };
         tracker.report(conn, other.clone(), true, ts(100), ts(1_260));
         assert!(!tracker.is_focused_and_active(&other, ts(1_260), window));
+    }
+
+    #[test]
+    fn says_when_the_user_turns_to_a_view() {
+        let tracker = ViewActivityTracker::new();
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        tracker.on_look({
+            let looks = Arc::clone(&looks);
+            move |object| looks.lock().unwrap().push(object.clone())
+        });
+        let looked = || std::mem::take(&mut *looks.lock().unwrap()).len();
+        let (c1, c2) = (ConnectionId::for_test(1), ConnectionId::for_test(2));
+        let thread = ViewedObject::Thread {
+            thread_id: ThreadId::new("t-1"),
+        };
+
+        // Opened in the background, then focused, although the last input was long ago.
+        tracker.report(c1, thread.clone(), false, ts(100), ts(1_000));
+        assert_eq!(looked(), 0);
+        tracker.report(c1, thread.clone(), true, ts(100), ts(1_000));
+        assert_eq!(looked(), 1);
+
+        // Input after a while away counts, and what follows is the same look.
+        tracker.report(c1, thread.clone(), true, ts(1_001), ts(1_001));
+        assert_eq!(looked(), 1);
+        tracker.report(c1, thread.clone(), true, ts(1_060), ts(1_060));
+        assert_eq!(looked(), 0);
+        tracker.report(c1, thread.clone(), true, ts(1_500), ts(1_500));
+        assert_eq!(looked(), 1);
+
+        // A focused View that somebody just opened counts. One that an idle client reports after a
+        // reconnect doesn't.
+        tracker.report(c2, thread.clone(), true, ts(1_500), ts(1_500));
+        assert_eq!(looked(), 1);
+        tracker.connection_closed(c2);
+        tracker.report(c2, thread.clone(), true, ts(1_500), ts(2_000));
+        assert_eq!(looked(), 0);
+    }
+
+    #[test]
+    fn remembers_when_a_connection_was_last_active() {
+        let tracker = ViewActivityTracker::new();
+        let conn = ConnectionId::for_test(1);
+        let thread = ViewedObject::Thread {
+            thread_id: ThreadId::new("t-1"),
+        };
+        let page = ViewedObject::Page { page: Page::Usage };
+        assert_eq!(tracker.last_active(conn), None);
+
+        tracker.report(conn, thread.clone(), true, ts(100), ts(100));
+        tracker.report(conn, page, true, ts(50), ts(110));
+        assert_eq!(tracker.last_active(conn), Some(ts(100)));
+        tracker.close(conn, &thread);
+        assert_eq!(tracker.last_active(conn), Some(ts(100)));
+        tracker.connection_closed(conn);
+        assert_eq!(tracker.last_active(conn), None);
     }
 }

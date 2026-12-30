@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
-use stead_protocol::thread_log::{Entry, EntryBody, Item, ItemId, Items, ThreadId, TurnId, fold};
+use stead_protocol::thread_log::{
+    Entry, EntryBody, Item, ItemId, ItemKind, Items, ThreadId, TurnId, fold,
+};
 
 use super::{WriteTx, json, search};
 
@@ -291,6 +293,31 @@ pub fn item(
         items = fold(items, &entry?);
     }
     Ok(items.get(item_id).cloned())
+}
+
+/// The text of the last message of a Thread's agent that has any, leaving out its Subagents' and
+/// what was rewound.
+pub fn last_assistant_text(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<String>> {
+    let mut newest_first = connection.prepare_cached(
+        "SELECT entry ->> '$.body.item.id' FROM thread_log
+         WHERE thread_id = ?1
+             AND entry ->> '$.body.item.type' = 'assistant_message'
+             AND entry ->> '$.body.item.scope' IS NULL
+         ORDER BY seq DESC",
+    )?;
+    for id in newest_first.query_map([thread_id.as_str()], |row| row.get::<_, String>(0))? {
+        if let Some(item) = item(connection, thread_id, &ItemId::new(id?))?
+            && item.rewound_by.is_none()
+            && let ItemKind::AssistantMessage { text } = item.kind
+            && !text.trim().is_empty()
+        {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
 }
 
 /// A Thread's log up to and including the entry `seq`, folded into items.

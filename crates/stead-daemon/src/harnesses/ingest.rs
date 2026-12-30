@@ -42,7 +42,7 @@ use crate::mapper::{
     Resent, ScheduledResumeEvent, StateUpdates, TurnUsageUpdate,
 };
 use crate::model_options::{Report, SetBackBy, Settled, Situation};
-use crate::notifications::NotificationFact;
+use crate::notifications::{NotificationFact, turns};
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
 use crate::{handoff, model_options, random, usage_limits};
@@ -347,6 +347,7 @@ fn record_events_with_checkpoints(
     let mut ids = Ids::new(now);
     for event in events {
         let turn_was_owner = state.is_owner_turn();
+        let work_before = turns::Work::of(&state);
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
@@ -374,6 +375,10 @@ fn record_events_with_checkpoints(
                 at: now,
             });
         }
+        let completed_turn = mapped.entries.iter().rev().find_map(|entry| {
+            let is_completed = entry.turn_outcome() == Some(TurnOutcome::Completed);
+            is_completed.then(|| entry.turn_id.clone()).flatten()
+        });
         entries_appended |= !mapped.entries.is_empty();
         let turn_started = mapped.entries.iter().any(|entry| {
             matches!(
@@ -420,6 +425,19 @@ fn record_events_with_checkpoints(
         }
         if turn_started {
             is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+            // One that also ended in this event has left no trace of it in the state.
+            let by_owner = if state.is_in_turn() {
+                state.is_owner_turn()
+            } else {
+                turn_was_owner
+            };
+            turns::started(tx, thread_id, by_owner)?;
+        } else {
+            turns::work_changed(tx, thread_id, work_before, &state, now)?;
+        }
+        // The user stopped what is still to end by itself.
+        if let Some(turn_id) = completed_turn.filter(|_| !state.is_stopping()) {
+            turns::completed(tx, thread_id, turn_id, &state, now)?;
         }
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
@@ -493,6 +511,29 @@ pub fn settle_stopped(
         ProcessEnd::Replaced,
         None,
         &CheckpointSnapshots::default(),
+        &mut ref_syncs,
+        profiles,
+        now,
+    )
+}
+
+/// Settles the end of a Thread's process, for tests that have none.
+#[cfg(test)]
+pub(crate) fn end_process(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    end: ProcessEnd,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let (checkpoints, mut ref_syncs) = (CheckpointSnapshots::default(), Vec::new());
+    settle(
+        tx,
+        thread_id,
+        None,
+        end,
+        None,
+        &checkpoints,
         &mut ref_syncs,
         profiles,
         now,
@@ -1012,6 +1053,8 @@ fn settle(
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
     let can_go_on = state.can_go_on();
+    let work_before = turns::Work::of(&state);
+    let had_open_requests = state.has_open_requests();
     let was_stopping = state.is_stopping();
     let (keep, outcome) = if was_stopping && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
@@ -1055,10 +1098,21 @@ fn settle(
         .entries
         .iter()
         .any(|entry| entry.turn_outcome() == Some(TurnOutcome::Failed));
-    if failed_in_settle {
+    let has_ended_turn = mapped
+        .entries
+        .iter()
+        .any(|entry| entry.turn_outcome().is_some());
+    if was_stopping || has_ended_turn {
+        turns::forget(tx, thread_id)?;
+    }
+    let lost_hold = turns::work_lost(tx, thread_id, work_before, had_open_requests)?;
+    if failed_in_settle || lost_hold.is_some() {
+        let reason = problem
+            .map(str::to_owned)
+            .or_else(|| lost_hold.map(|lost| lost.reason().to_owned()));
         tx.notify(NotificationFact::ThreadFailed {
             thread_id: thread_id.clone(),
-            reason: problem.map(str::to_owned),
+            reason,
             at: now,
         });
     }
@@ -1458,19 +1512,7 @@ mod tests {
 
         fn end_process(&self) {
             self.write(|tx, thread_id, profiles| {
-                let end = ProcessEnd::Exited;
-                let mut ref_syncs = Vec::new();
-                settle(
-                    tx,
-                    thread_id,
-                    None,
-                    end,
-                    None,
-                    &CheckpointSnapshots::default(),
-                    &mut ref_syncs,
-                    profiles,
-                    at(3_000),
-                )
+                end_process(tx, thread_id, ProcessEnd::Exited, profiles, at(3_000))
             });
         }
 

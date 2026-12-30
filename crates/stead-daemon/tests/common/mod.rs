@@ -20,6 +20,7 @@ use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, Reque
 use stead_daemon::database::WriteTx;
 use stead_daemon::database::thread_log::{self, NewEntry};
 use stead_daemon::database::threads;
+use stead_daemon::notifications::sink;
 use stead_daemon::paths::Paths;
 use stead_daemon::profile::{Profiles, Variables};
 use stead_daemon::serve::{self, Options, RunningSteady};
@@ -157,6 +158,7 @@ impl Home {
             steady_binary: env!("CARGO_BIN_EXE_steady").into(),
             variables: self.variables(),
             auto_titles: false,
+            notification_sinks: sink::none(),
             ..Options::default()
         }
     }
