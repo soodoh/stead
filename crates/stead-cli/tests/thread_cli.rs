@@ -3,7 +3,9 @@
 
 mod common;
 
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,10 +14,18 @@ use common::fake_steady::a_thread;
 use common::{FakeSteady, Scratch, wait_for};
 use serde_json::{Value, json};
 use stead_cli::build;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::project::{Project, ProjectId};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode, SearchItemKind,
+    ThreadSearchHit,
+};
 use stead_protocol::stream::Stream;
-use stead_protocol::thread::ThreadState;
-use stead_protocol::thread_log::{Entry, ThreadId};
+use stead_protocol::thread::{
+    AccessLevel, ModelOptionValue, ThreadOptions, ThreadState, WorkspaceStrategy,
+};
+use stead_protocol::thread_log::{
+    ContentRef, Entry, ItemId, Origin, RewindId, StoredAttachment, ThreadId,
+};
 
 const THREAD: &str = "01KCRT00000000000000000001";
 
@@ -38,6 +48,7 @@ impl World {
             .args(args)
             .env("STEAD_HOME", self.scratch.home())
             .env_remove("STEAD_THREAD")
+            .env_remove("STEAD_PROJECT")
             .current_dir(&self.scratch.root);
         command
     }
@@ -744,4 +755,700 @@ fn show_follow_ends_when_the_thread_is_gone_after_a_reconnect() {
 
     let status = wait_for(|| following.child.try_wait().unwrap()).expect("--follow ends");
     assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn new_supports_project_env_options_workspace_and_send() {
+    let world = World::new("thread-new-full");
+    world.steady.respond_with(|body, _| match body {
+        RequestBody::ProjectList => Some(Outcome::Result(ResponseBody::ProjectList {
+            projects: vec![Project {
+                id: ProjectId::new("proj-1"),
+                path: "/repo/one".to_owned(),
+                title: Some("One".to_owned()),
+                found_by_root: false,
+                missing: false,
+                remote_url: None,
+            }],
+        })),
+        RequestBody::ThreadCreate { cwd, title, .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(a_thread(THREAD, cwd, title.as_deref(), ThreadState::Idle)),
+            }))
+        }
+        RequestBody::ThreadSend { .. } => Some(Outcome::Result(ResponseBody::ThreadSent {
+            item_id: ItemId::new("m1"),
+            queued: false,
+        })),
+        _ => None,
+    });
+
+    let output = world
+        .command(&[
+            "thread",
+            "new",
+            "--profile",
+            "claude-fast",
+            "--model",
+            "opus",
+            "--effort",
+            "high",
+            "--option",
+            "fast=true",
+            "--option",
+            "ultracode=",
+            "--workspace",
+            "worktree=origin/main",
+            "--title",
+            "Ship it",
+            "--send",
+            "Go",
+            "--json",
+        ])
+        .env("STEAD_PROJECT", "proj-1")
+        .output()
+        .unwrap();
+    assert_exit(&output, 0);
+    assert_eq!(json_of(&output)["id"], THREAD);
+    assert_eq!(json_of(&output)["cwd"], "/repo/one");
+
+    let mut expected_options = BTreeMap::new();
+    expected_options.insert(
+        "fast".to_owned(),
+        Some(ModelOptionValue::Choice("true".to_owned())),
+    );
+    expected_options.insert("ultracode".to_owned(), None);
+    let bodies = world.bodies();
+    assert_eq!(
+        bodies,
+        [
+            RequestBody::ProjectList,
+            RequestBody::ThreadCreate {
+                cwd: "/repo/one".to_owned(),
+                title: Some("Ship it".to_owned()),
+                options: Some(Box::new(ThreadOptions {
+                    profile: Some("claude-fast".to_owned()),
+                    model: Some("opus".to_owned()),
+                    effort: Some("high".to_owned()),
+                    model_options: expected_options,
+                    access_level: None,
+                    plan_mode: None,
+                })),
+                workspace: Some(Box::new(WorkspaceStrategy::NewWorktree {
+                    base: Some("origin/main".to_owned()),
+                    branch: None,
+                })),
+            },
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "Go".to_owned(),
+                follow_up: None,
+                attachments: Vec::new(),
+            },
+        ]
+    );
+
+    // Explicit --cwd overrides $STEAD_PROJECT.
+    let output = world
+        .command(&[
+            "thread",
+            "new",
+            "--cwd",
+            "/other",
+            "--workspace",
+            "checkout",
+        ])
+        .env("STEAD_PROJECT", "proj-1")
+        .output()
+        .unwrap();
+    assert_exit(&output, 0);
+    assert_eq!(
+        world.bodies().last().unwrap(),
+        &RequestBody::ThreadCreate {
+            cwd: "/other".to_owned(),
+            title: None,
+            options: None,
+            workspace: Some(Box::new(WorkspaceStrategy::Checkout)),
+        }
+    );
+
+    // `--option effort=...` is refused before contacting Steady.
+    let before = world.bodies().len();
+    let output = world.stead(&["thread", "new", "--option", "effort=high"]);
+    assert_exit(&output, 2);
+    assert!(stderr(&output).contains("--effort"), "{}", stderr(&output));
+    assert_eq!(world.bodies().len(), before);
+
+    // Empty base ref in `--workspace worktree=` is refused with exit 2.
+    let output = world.stead(&["thread", "new", "--workspace", "worktree="]);
+    assert_exit(&output, 2);
+    assert_eq!(world.bodies().len(), before);
+
+    // Unknown --project exits 2.
+    let output = world.stead(&["thread", "new", "--project", "missing"]);
+    assert_exit(&output, 2);
+    assert!(stderr(&output).contains("missing"), "{}", stderr(&output));
+}
+
+#[test]
+fn list_filters_by_project_env_archived_and_pinned() {
+    let world = World::new("thread-list-filters");
+    let mut t1 = a_thread("t1", "/p1", Some("Active"), ThreadState::Idle);
+    t1.project_id = Some(ProjectId::new("p1"));
+    let mut t2 = a_thread("t2", "/p1", Some("Pinned"), ThreadState::Idle);
+    t2.project_id = Some(ProjectId::new("p1"));
+    let mut t3 = a_thread("t3", "/p1", Some("Archived"), ThreadState::Idle);
+    t3.project_id = Some(ProjectId::new("p1"));
+    let mut t4 = a_thread("t4", "/p2", Some("Other"), ThreadState::Idle);
+    t4.project_id = Some(ProjectId::new("p2"));
+
+    world.steady.upsert_index_record(
+        "thread",
+        "t1",
+        json!({ "project_id": "p1", "pinned": false, "archived": false }),
+    );
+    world.steady.upsert_index_record(
+        "thread",
+        "t2",
+        json!({ "project_id": "p1", "pinned": true, "archived": false }),
+    );
+    world.steady.upsert_index_record(
+        "thread",
+        "t3",
+        json!({ "project_id": "p1", "pinned": false, "archived": true }),
+    );
+    world.steady.upsert_index_record(
+        "thread",
+        "t4",
+        json!({ "project_id": "p2", "pinned": true, "archived": false }),
+    );
+    let listed = vec![t1, t2, t3, t4];
+    world.steady.respond_with(move |body, _| {
+        (*body == RequestBody::ThreadList).then(|| {
+            Outcome::Result(ResponseBody::ThreadList {
+                threads: listed.clone(),
+            })
+        })
+    });
+
+    let ids_of = |output: &Output| -> Vec<String> {
+        json_of(output)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Default hides archived threads.
+    let out = world.stead(&["thread", "list", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(ids_of(&out), ["t1", "t2", "t4"]);
+
+    // $STEAD_PROJECT scopes the list.
+    let out = world
+        .command(&["thread", "list", "--json"])
+        .env("STEAD_PROJECT", "p1")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(ids_of(&out), ["t1", "t2"]);
+
+    // --pinned filters to pinned active threads.
+    let out = world
+        .command(&["thread", "list", "--pinned", "--json"])
+        .env("STEAD_PROJECT", "p1")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(ids_of(&out), ["t2"]);
+
+    // --archived shows only archived threads.
+    let out = world.stead(&["thread", "list", "--project", "p1", "--archived", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(ids_of(&out), ["t3"]);
+}
+
+#[test]
+fn send_reads_stdin_and_uploads_attachments() {
+    let world = World::new("thread-send-attach");
+    let note = world.scratch.root.join("note.txt");
+    fs::write(&note, b"hello attachment").unwrap();
+
+    world.steady.respond_with(|body, _| match body {
+        RequestBody::AttachmentUpload { name, bytes } => {
+            assert_eq!(name, "note.txt");
+            assert_eq!(bytes, b"hello attachment");
+            Some(Outcome::Result(ResponseBody::AttachmentUploaded {
+                attachment: StoredAttachment {
+                    content_ref: ContentRef::new("ref-1"),
+                    name: name.clone(),
+                    media_type: "text/plain".to_owned(),
+                    size: bytes.len() as u64,
+                    dimensions: None,
+                },
+            }))
+        }
+        RequestBody::ThreadSend { .. } => Some(Outcome::Result(ResponseBody::ThreadSent {
+            item_id: ItemId::new("m1"),
+            queued: false,
+        })),
+        _ => None,
+    });
+
+    let mut child = world
+        .command(&[
+            "thread",
+            "send",
+            "-",
+            "--attach",
+            note.to_str().unwrap(),
+            "--json",
+        ])
+        .env("STEAD_THREAD", THREAD)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from stdin")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_exit(&output, 0);
+    assert_eq!(
+        world.bodies(),
+        [
+            RequestBody::AttachmentUpload {
+                name: "note.txt".to_owned(),
+                bytes: b"hello attachment".to_vec(),
+            },
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "from stdin".to_owned(),
+                follow_up: None,
+                attachments: vec![ContentRef::new("ref-1")],
+            },
+        ]
+    );
+}
+
+#[test]
+fn show_items_limits_snapshot_to_the_tail() {
+    let world = World::new("thread-show-items");
+    world.append([
+        message(1, "m1", "One"),
+        message(2, "m2", "Two"),
+        message(3, "m3", "Three"),
+    ]);
+
+    let out = world.stead(&[
+        "thread", "show", "--thread", THREAD, "--items", "2", "--json",
+    ]);
+    assert_exit(&out, 0);
+    let items = json_of(&out);
+    let ids: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["m2", "m3"]);
+}
+
+#[test]
+fn wait_tracks_open_turn_and_reports_last_finished_or_idle() {
+    // 1. Open turn finishes with failure -> exit 1.
+    let world = World::new("thread-wait-open");
+    world.append([
+        message(1, "m1", "Go"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+    ]);
+    let child = world
+        .command(&["thread", "wait", "--json"])
+        .env("STEAD_THREAD", THREAD)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    world
+        .steady
+        .wait_for_request(|body| matches!(body, RequestBody::Subscribe { .. }));
+    world.append([finished(4, "t1", failed())]);
+    let out = child.wait_with_output().unwrap();
+    assert_exit(&out, 1);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "thread_id": THREAD,
+            "turn_id": "t1",
+            "outcome": { "type": "failed" },
+        })
+    );
+
+    // 2. Already finished completed turn -> exit 0.
+    let world = World::new("thread-wait-done");
+    world.append([
+        message(1, "m1", "Go"),
+        started(2, "t1"),
+        finished(3, "t1", completed()),
+    ]);
+    let out = world.stead(&["thread", "wait", "--thread", THREAD]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "completed\n");
+
+    // 3. Empty log -> idle, exit 0.
+    let world = World::new("thread-wait-idle");
+    world.append([]);
+    let out = world.stead(&["thread", "wait", "--thread", THREAD, "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "thread_id": THREAD, "idle": true }));
+}
+
+#[test]
+fn lifecycle_verbs_send_expected_requests_and_use_stead_thread() {
+    let world = World::new("thread-lifecycle");
+    world.append([
+        message(1, "m1", "First"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+        finished(4, "t1", completed()),
+    ]);
+    world.steady.respond_with(|body, _| match body {
+        RequestBody::ThreadStop { .. } => Some(Outcome::Result(ResponseBody::ThreadStopRequested)),
+        RequestBody::ThreadPin { .. } => Some(Outcome::Result(ResponseBody::ThreadPinned)),
+        RequestBody::ThreadUnpin { .. } => Some(Outcome::Result(ResponseBody::ThreadUnpinned)),
+        RequestBody::ThreadArchive { .. } => Some(Outcome::Result(ResponseBody::ThreadArchived)),
+        RequestBody::ThreadUnarchive { .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadUnarchived))
+        }
+        RequestBody::ThreadRename { .. } => Some(Outcome::Result(ResponseBody::ThreadRenamed)),
+        RequestBody::ThreadRegenerateTitle { .. } => Some(Outcome::Result(
+            ResponseBody::ThreadTitleRegenerateRequested,
+        )),
+        RequestBody::ThreadDelete { .. } => Some(Outcome::Result(ResponseBody::ThreadDeleted)),
+        RequestBody::ThreadFork { .. } => Some(Outcome::Result(ResponseBody::ThreadForked {
+            thread: Box::new(a_thread("fork-1", "/repo", None, ThreadState::Idle)),
+        })),
+        RequestBody::ThreadRewind { .. } => Some(Outcome::Result(ResponseBody::ThreadRewound {
+            rewind_id: RewindId::new("rw-1"),
+        })),
+        RequestBody::ThreadLink { .. } => Some(Outcome::Result(ResponseBody::ThreadLinked)),
+        _ => None,
+    });
+
+    let run_env = |args: &[&str]| {
+        world
+            .command(args)
+            .env("STEAD_THREAD", THREAD)
+            .output()
+            .unwrap()
+    };
+
+    assert_exit(&run_env(&["thread", "stop", "--quiet"]), 0);
+    assert_exit(&run_env(&["thread", "pin"]), 0);
+    assert_exit(&run_env(&["thread", "unpin"]), 0);
+    assert_exit(&run_env(&["thread", "archive"]), 0);
+    assert_exit(&run_env(&["thread", "unarchive"]), 0);
+    assert_exit(&run_env(&["thread", "rename", "New title"]), 0);
+    assert_exit(&run_env(&["thread", "title"]), 2);
+    assert_exit(&run_env(&["thread", "title", "--regenerate"]), 0);
+    assert_exit(&run_env(&["thread", "delete"]), 2);
+    assert_exit(&run_env(&["thread", "delete", "--yes"]), 0);
+    let forked = run_env(&["thread", "fork", "--json"]);
+    assert_exit(&forked, 0);
+    assert_eq!(json_of(&forked)["id"], "fork-1");
+    let rewound = run_env(&["thread", "rewind", "--to", "m1", "--files", "--json"]);
+    assert_exit(&rewound, 0);
+    assert_eq!(json_of(&rewound)["rewind_id"], "rw-1");
+    assert_eq!(json_of(&rewound)["mode"], "files_too");
+    assert_exit(
+        &run_env(&["thread", "link", "https://github.com/soodoh/stead/pull/1"]),
+        0,
+    );
+
+    let tid = ThreadId::new(THREAD);
+    let bodies: Vec<_> = world
+        .bodies()
+        .into_iter()
+        .filter(|body| !matches!(body, RequestBody::Subscribe { .. }))
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            RequestBody::ThreadStop {
+                thread_id: tid.clone()
+            },
+            RequestBody::ThreadPin {
+                thread_id: tid.clone()
+            },
+            RequestBody::ThreadUnpin {
+                thread_id: tid.clone()
+            },
+            RequestBody::ThreadArchive {
+                thread_id: tid.clone()
+            },
+            RequestBody::ThreadUnarchive {
+                thread_id: tid.clone()
+            },
+            RequestBody::ThreadRename {
+                thread_id: tid.clone(),
+                title: Some("New title".to_owned()),
+            },
+            RequestBody::ThreadRegenerateTitle {
+                thread_id: tid.clone()
+            },
+            RequestBody::ThreadDelete {
+                thread_id: tid.clone(),
+                remove_worktree: false,
+            },
+            RequestBody::ThreadFork {
+                thread_id: tid.clone(),
+                item_id: ItemId::new("t1-finished"),
+                title: None,
+            },
+            RequestBody::ThreadRewind {
+                thread_id: tid.clone(),
+                target_item_id: ItemId::new("m1"),
+                mode: RewindMode::FilesToo,
+            },
+            RequestBody::ThreadLink {
+                thread_id: tid,
+                url: "https://github.com/soodoh/stead/pull/1".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn options_reads_offered_options_sends_typed_values_and_surfaces_refusals() {
+    let world = World::new("thread-options");
+    let mut thread = a_thread(THREAD, "/repo", Some("Opts"), ThreadState::Idle);
+    thread.model = Some("opus".to_owned());
+    thread.effort = Some("high".to_owned());
+    thread
+        .model_options
+        .insert("fast".to_owned(), ModelOptionValue::Switch(true));
+    let listed = vec![thread.clone()];
+    world.steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "offered_model_options": [
+                {
+                    "id": "fast",
+                    "name": "Fast mode",
+                    "description": "Faster output; costs more.",
+                    "category": "speed",
+                    "value": true,
+                    "held_back": "cooldown for 30s"
+                },
+                {
+                    "id": "mode",
+                    "name": "Mode",
+                    "description": "Pick a mode.",
+                    "choices": [
+                        { "value": "std", "name": "Standard" },
+                        { "value": "deep", "name": "Deep" }
+                    ],
+                    "value": "std"
+                }
+            ]
+        }),
+    );
+    world.steady.respond_with(move |body, _| match body {
+        RequestBody::ThreadList => Some(Outcome::Result(ResponseBody::ThreadList {
+            threads: listed.clone(),
+        })),
+        RequestBody::ThreadSetOptions { options, .. } => {
+            if options.model_options.contains_key("bogus") {
+                return Some(Outcome::Error(RequestError {
+                    code: ErrorCode::UnsupportedOption,
+                    message: "Claude doesn't offer the model option `bogus`; the valid ones are `fast` (true or false)".to_owned(),
+                }));
+            }
+            Some(Outcome::Result(ResponseBody::ThreadOptionsSet {
+                thread: Box::new(thread.clone()),
+            }))
+        }
+        _ => None,
+    });
+
+    // Plain read output shows current values, description, choices, value in force and held_back.
+    let out = world.stead(&["thread", "options", "--thread", THREAD]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    for expected in [
+        "profile: claude",
+        "model: opus",
+        "effort: high",
+        "access: full_access",
+        "plan: off",
+        "fast (Fast mode) = true [held back: cooldown for 30s]",
+        "Faster output; costs more.",
+        "choices: true, false",
+        "mode (Mode) = std",
+        "choices: std (Standard), deep (Deep)",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+
+    // JSON read output carries the same data.
+    let out = world.stead(&["thread", "options", "--thread", THREAD, "--json"]);
+    assert_exit(&out, 0);
+    let json = json_of(&out);
+    assert_eq!(json["offered_model_options"][0]["id"], "fast");
+    assert_eq!(
+        json["offered_model_options"][0]["held_back"],
+        "cooldown for 30s"
+    );
+    assert_eq!(
+        json["offered_model_options"][1]["choices"][1]["value"],
+        "deep"
+    );
+
+    // Repeated --option sends values as typed, empty clears.
+    let out = world.stead(&[
+        "thread",
+        "options",
+        "--thread",
+        THREAD,
+        "--profile",
+        "claude",
+        "--model",
+        "sonnet",
+        "--effort",
+        "low",
+        "--option",
+        "fast=false",
+        "--option",
+        "mode=",
+        "--access",
+        "auto-accept-edits",
+        "--plan",
+        "on",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let mut expected = BTreeMap::new();
+    expected.insert(
+        "fast".to_owned(),
+        Some(ModelOptionValue::Choice("false".to_owned())),
+    );
+    expected.insert("mode".to_owned(), None);
+    let last_set = world
+        .bodies()
+        .into_iter()
+        .rfind(|b| matches!(b, RequestBody::ThreadSetOptions { .. }))
+        .unwrap();
+    assert_eq!(
+        last_set,
+        RequestBody::ThreadSetOptions {
+            thread_id: ThreadId::new(THREAD),
+            options: ThreadOptions {
+                profile: Some("claude".to_owned()),
+                model: Some("sonnet".to_owned()),
+                effort: Some("low".to_owned()),
+                model_options: expected,
+                access_level: Some(AccessLevel::AutoAcceptEdits),
+                plan_mode: Some(true),
+            },
+        }
+    );
+
+    // `--option effort=...` is refused pointing to `--effort`.
+    let out = world.stead(&[
+        "thread",
+        "options",
+        "--thread",
+        THREAD,
+        "--option",
+        "effort=low",
+    ]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("--effort"), "{}", stderr(&out));
+
+    // Refused option from Steady exits 2 and prints valid ones.
+    let out = world.stead(&[
+        "thread", "options", "--thread", THREAD, "--option", "bogus=1",
+    ]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("`fast`"), "{}", stderr(&out));
+}
+
+#[test]
+fn search_sends_filters_and_formats_results() {
+    let world = World::new("thread-search");
+    let hit = ThreadSearchHit {
+        thread_id: ThreadId::new(THREAD),
+        thread_title: Some("Title".to_owned()),
+        project_id: Some(ProjectId::new("p1")),
+        archived: false,
+        item_id: ItemId::new("m1"),
+        scope: None,
+        kind: SearchItemKind::AssistantMessage,
+        origin: Origin::Live,
+        harness: Some("claude".to_owned()),
+        snippet: "matching snippet".to_owned(),
+    };
+    let returned = vec![hit.clone()];
+    world.steady.respond_with(move |body, _| {
+        matches!(body, RequestBody::ThreadSearch { .. }).then(|| {
+            Outcome::Result(ResponseBody::ThreadSearchResults {
+                hits: returned.clone(),
+                truncated: true,
+            })
+        })
+    });
+
+    let out = world
+        .command(&[
+            "thread",
+            "search",
+            "needle",
+            "--harness",
+            "claude",
+            "--kind",
+            "assistant-message",
+            "--kind",
+            "tool-call",
+            "--origin",
+            "live",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .env("STEAD_PROJECT", "p1")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "hits": [serde_json::to_value(&hit).unwrap()],
+            "truncated": true,
+        })
+    );
+    assert_eq!(
+        world.bodies().last().unwrap(),
+        &RequestBody::ThreadSearch {
+            query: "needle".to_owned(),
+            project_id: Some(ProjectId::new("p1")),
+            harness: Some("claude".to_owned()),
+            kinds: vec![SearchItemKind::AssistantMessage, SearchItemKind::ToolCall],
+            origin: Some(Origin::Live),
+            limit: Some(10),
+        }
+    );
+
+    let out = world.stead(&["thread", "search", "needle"]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        stdout(&out),
+        format!("{THREAD}  m1  assistant_message  matching snippet\n(results truncated)\n")
+    );
 }
