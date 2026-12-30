@@ -340,7 +340,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
 
 /**
  * What becomes of a message that is sent while a Thread works.
@@ -1921,7 +1921,7 @@ last_input: Timestamp, } | { "type": "view_close",
 /**
  * What the closed View showed.
  */
-object: ViewedObject, } | { "type": "steady_restart", 
+object: ViewedObject, } | { "type": "usage_report" } & UsageReportRequest | { "type": "steady_restart", 
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
@@ -2124,7 +2124,11 @@ project: Project, } | { "type": "project_removed" } | { "type": "project_deleted
 /**
  * How many Threads were permanently deleted along with the Project.
  */
-deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "steady_restarted" };
+deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "usage_report", 
+/**
+ * The aggregated Cost & tokens report for this Environment.
+ */
+report: UsageReport, } | { "type": "steady_restarted" };
 
 /**
  * What a pull request's reviews come to.
@@ -2972,6 +2976,128 @@ export type Ulid = string;
 export type Upgrade = "client" | "server" | "either";
 
 /**
+ * The bucket size for a [`usage_report`](crate::request::RequestBody::UsageReport) timeline.
+ */
+export type UsageBucket = "hour" | "day";
+
+/**
+ * One time bucket on the timeline axis, aligned to the requested time zone.
+ */
+export type UsageBucketBoundary = { 
+/**
+ * UTC instant at which this bucket begins (inclusive).
+ */
+start: Timestamp, 
+/**
+ * UTC instant at which this bucket ends (exclusive).
+ */
+end: Timestamp, 
+/**
+ * Local calendar date of this bucket in the requested time zone (`YYYY-MM-DD`).
+ */
+local_date: string, 
+/**
+ * Local clock hour (`0..=23`) in the requested time zone, present only for
+ * [`UsageBucket::Hour`]. On a DST fall-back day, two adjacent buckets share the same
+ * `local_hour` and are distinguished by [`start`](Self::start).
+ */
+local_hour?: number | null, };
+
+/**
+ * One bucket's aggregated tokens and cost for a single Harness.
+ */
+export type UsageBucketPoint = { 
+/**
+ * Total processed tokens (input + cache read + cache write + output) in this bucket.
+ */
+tokens: number, 
+/**
+ * Total USD cost in billionths of a USD in this bucket.
+ */
+cost_nanos: number, };
+
+/**
+ * Cost totals (in billionths of a USD) broken down by token kind, plus unsplit reported costs.
+ */
+export type UsageCostByType = { 
+/**
+ * Cost attributed to non-cached input tokens, in billionths of a USD.
+ */
+input_nanos: number, 
+/**
+ * Cost attributed to prompt cache-read tokens, in billionths of a USD.
+ */
+cache_read_nanos: number, 
+/**
+ * Cost attributed to prompt cache-write tokens, in billionths of a USD.
+ */
+cache_write_nanos: number, 
+/**
+ * Cost attributed to output tokens, in billionths of a USD.
+ */
+output_nanos: number, 
+/**
+ * Harness-reported cost that could not be apportioned across token types (because the model
+ * had no price-table entry or zero table-weighted tokens), in billionths of a USD.
+ */
+unsplit_nanos: number, };
+
+/**
+ * Totals for one local calendar day in [`UsageReport::by_day`].
+ */
+export type UsageDayTotal = { 
+/**
+ * Local calendar date (`YYYY-MM-DD`) in the requested time zone.
+ */
+day: string, 
+/**
+ * Matching Turns on this local day.
+ */
+turns: number, 
+/**
+ * Total processed tokens on this local day.
+ */
+tokens: number, 
+/**
+ * Total USD cost in billionths of a USD on this local day.
+ */
+cost_nanos: number, };
+
+/**
+ * One Harness's timeline across [`UsageReport::buckets`].
+ */
+export type UsageHarnessSeries = { 
+/**
+ * The Harness id (such as `"claude"` or `"pi"`).
+ */
+harness: string, 
+/**
+ * One value per bucket in [`UsageReport::buckets`], in the same order.
+ */
+points: Array<UsageBucketPoint>, };
+
+/**
+ * Totals for one Harness in [`UsageReport::by_harness`].
+ */
+export type UsageHarnessTotal = { 
+/**
+ * The Harness id.
+ */
+harness: string, 
+/**
+ * Matching Turns for this Harness.
+ */
+turns: number, 
+/**
+ * Total processed tokens for this Harness.
+ */
+tokens: number, 
+/**
+ * Total USD cost in billionths of a USD for this Harness.
+ */
+cost_nanos: number, };
+
+/**
  * Whether a Thread in [`ThreadState::WaitingForReset`] has a scheduled resume, or ran out of
  * retries after hitting the usage limit again.
  *
@@ -2987,6 +3113,153 @@ resume_at: Timestamp,
  * fresh future reset time, 1..=3 for the 2, 5, and 15 minute retries).
  */
 retry: number, } | { "type": "refused" };
+
+/**
+ * Totals for one `(model, harness)` pair in [`UsageReport::by_model`].
+ */
+export type UsageModelTotal = { 
+/**
+ * The model name, or empty when the Harness reported none.
+ */
+model: string, 
+/**
+ * The Harness id.
+ */
+harness: string, 
+/**
+ * Matching Turns for this `(model, harness)` pair.
+ */
+turns: number, 
+/**
+ * Total processed tokens for this `(model, harness)` pair.
+ */
+tokens: number, 
+/**
+ * Total USD cost in billionths of a USD for this `(model, harness)` pair.
+ */
+cost_nanos: number, };
+
+/**
+ * Aggregated Cost & tokens report for one Environment over a requested time window.
+ */
+export type UsageReport = { 
+/**
+ * Ordered time buckets covering `[start, end)` in the requested time zone.
+ */
+buckets: Array<UsageBucketBoundary>, 
+/**
+ * One timeline series per Harness with matching Turns, ordered by Harness id. Each series's
+ * [`points`](UsageHarnessSeries::points) aligns 1-to-1 with [`buckets`](Self::buckets).
+ */
+series: Array<UsageHarnessSeries>, 
+/**
+ * Overall totals across all matching Turns.
+ */
+totals: UsageTotals, 
+/**
+ * Token totals broken down by token kind (input, cache read, cache write, output).
+ */
+tokens_by_type: UsageTokensByType, 
+/**
+ * Cost totals broken down by token kind, plus any reported cost that could not be split.
+ */
+cost_by_type: UsageCostByType, 
+/**
+ * Totals grouped by Harness id, ordered by Harness id.
+ */
+by_harness: Array<UsageHarnessTotal>, 
+/**
+ * Totals grouped by `(model, harness)`, ordered by `(model, harness)`.
+ */
+by_model: Array<UsageModelTotal>, 
+/**
+ * Totals grouped by local calendar day (`YYYY-MM-DD`) in the requested time zone, for days
+ * with at least one matching Turn, ordered chronologically.
+ */
+by_day: Array<UsageDayTotal>, 
+/**
+ * Estimated USD savings (in billionths of a USD) from prompt cache reads across priced
+ * Turns whose model has a published cache-read rate: `cache_read_tokens * (input - cache_read)`.
+ */
+cache_savings_nanos: number, 
+/**
+ * Number of matching Turns that had no usable reported cost and could not be estimated from
+ * the price table (either because the model had no entry or because the Turn ran at a known
+ * speed other than `standard`). Those Turns count in tokens only.
+ */
+unpriced_turns: number, };
+
+/**
+ * Parameters of a [`usage_report`](crate::request::RequestBody::UsageReport) request.
+ */
+export type UsageReportRequest = { 
+/**
+ * Start of the reported time window (inclusive).
+ */
+start: Timestamp, 
+/**
+ * End of the reported time window (exclusive). Must not be earlier than `start`.
+ */
+end: Timestamp, 
+/**
+ * Size of each timeline bucket in [`time_zone`](Self::time_zone).
+ */
+bucket: UsageBucket, 
+/**
+ * IANA time zone name (such as `"UTC"` or `"America/New_York"`) used to form hourly and
+ * daily buckets and [`UsageReport::by_day`] totals.
+ */
+time_zone: string, 
+/**
+ * Optional Harness id filter (such as `["claude", "pi"]`). Empty includes every Harness.
+ */
+harnesses?: Array<string>, 
+/**
+ * Optional Harness profile slug filter. Empty includes every profile.
+ */
+profiles?: Array<string>, 
+/**
+ * Optional model name filter. Empty includes every model.
+ */
+models?: Array<string>, };
+
+/**
+ * Token totals broken down by kind.
+ */
+export type UsageTokensByType = { 
+/**
+ * Non-cached input tokens.
+ */
+input: number, 
+/**
+ * Input tokens read from the prompt cache.
+ */
+cache_read: number, 
+/**
+ * Input tokens written to the prompt cache.
+ */
+cache_write: number, 
+/**
+ * Output tokens (including reasoning).
+ */
+output: number, };
+
+/**
+ * Overall Turn, token, and cost totals for a [`UsageReport`].
+ */
+export type UsageTotals = { 
+/**
+ * Total matching Turns (including unpriced Turns).
+ */
+turns: number, 
+/**
+ * Total processed tokens across all four token kinds.
+ */
+tokens: number, 
+/**
+ * Total USD cost in billionths of a USD across priced Turns.
+ */
+cost_nanos: number, };
 
 /**
  * A UUIDv7 (RFC 9562), the form of every client request id.

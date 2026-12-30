@@ -158,6 +158,7 @@ jobs:
             crates/stead-daemon/tests/turn_usage.rs
             crates/stead-daemon/tests/upgrade.rs
             crates/stead-daemon/tests/usage_limits.rs
+            crates/stead-daemon/tests/usage_report.rs
             crates/stead-daemon/tests/web.rs
             crates/stead-daemon/tests/worktrees.rs
             crates/stead-engine/tests/load.rs
