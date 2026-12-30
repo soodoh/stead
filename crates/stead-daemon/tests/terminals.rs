@@ -6,16 +6,17 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,10 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{ControlFrame, Timestamp, UuidV7};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 fn size(columns: u16, rows: u16) -> TerminalSize {
     TerminalSize::new(columns, rows).unwrap()
@@ -3129,21 +3134,488 @@ fn a_running_terminal_is_removed_and_its_close_answered_in_one_transaction() {
     }
 }
 
+const MAX_CAPTURED_LOG_LINES: usize = 1024;
+
+#[derive(Default)]
+struct LogBuffer {
+    next_seq: u64,
+    partial: String,
+    lines: VecDeque<(u64, String)>,
+}
+
+impl LogBuffer {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.partial.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(newline) = self.partial.find('\n') {
+            let line = self.partial[..newline].trim_end_matches('\r').to_owned();
+            self.partial.drain(..=newline);
+            self.push_line(line);
+        }
+    }
+
+    fn flush_partial(&mut self) {
+        if !self.partial.is_empty() {
+            let line = std::mem::take(&mut self.partial);
+            self.push_line(line);
+        }
+    }
+
+    fn push_line(&mut self, line: String) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.lines.len() >= MAX_CAPTURED_LOG_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back((seq, line));
+    }
+}
+
+static LOG_BUFFER: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
+static TRACING_INSTALLED: OnceLock<bool> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct SharedLogWriter;
+
+struct SharedLogLineWriter;
+
+impl<'a> MakeWriter<'a> for SharedLogWriter {
+    type Writer = SharedLogLineWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogLineWriter
+    }
+}
+
+impl Write for SharedLogLineWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let buffer = LOG_BUFFER.get_or_init(|| Mutex::new(LogBuffer::default()));
+        buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SharedLogLineWriter {
+    fn drop(&mut self) {
+        if let Some(buffer) = LOG_BUFFER.get() {
+            buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush_partial();
+        }
+    }
+}
+
+/// Installs a global `DEBUG`-level `tracing` capture subscriber once per test process so
+/// runner diagnostics from background threads can be printed on timeout.
+fn install_tracing_capture() -> bool {
+    let _ = LOG_BUFFER.get_or_init(|| Mutex::new(LogBuffer::default()));
+    *TRACING_INSTALLED.get_or_init(|| {
+        tracing_subscriber::registry()
+            .with(LevelFilter::DEBUG)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_target(true)
+                    .with_writer(SharedLogWriter),
+            )
+            .try_init()
+            .is_ok()
+    })
+}
+
+fn tracing_log_mark() -> u64 {
+    LOG_BUFFER
+        .get_or_init(|| Mutex::new(LogBuffer::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .next_seq
+}
+
+fn captured_runner_logs_since(
+    mark: u64,
+    terminal: &TerminalId,
+    holder_id: &HolderId,
+) -> Vec<String> {
+    let Some(buffer) = LOG_BUFFER.get() else {
+        return Vec::new();
+    };
+    let guard = buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .lines
+        .iter()
+        .filter(|(seq, line)| {
+            *seq >= mark
+                && (line.contains("stead_daemon::terminals")
+                    || line.contains(terminal.as_str())
+                    || line.contains(holder_id.as_str())
+                    || line.contains(" ERROR ")
+                    || line.contains(" WARN "))
+        })
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+fn describe_holder_pid(pid: Option<u32>) -> String {
+    let Some(pid) = pid else {
+        return "none".to_owned();
+    };
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return format!("pid={pid} (out of pid_t range)");
+    };
+    // SAFETY: `kill` takes no pointers, and signal 0 only checks whether the process exists.
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    if rc == 0 {
+        let ps = Command::new("ps")
+            .args(["-o", "pid=,ppid=,stat=,comm=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "unavailable".to_owned());
+        format!("pid={pid} exists=true (kill(0)=0, ps={ps:?})")
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            format!("pid={pid} exists=false (ESRCH)")
+        } else {
+            format!(
+                "pid={pid} exists=unknown (kill(0) failed: {err}, raw_os_error={:?})",
+                err.raw_os_error()
+            )
+        }
+    }
+}
+
+fn describe_holder_socket(socket: &Path) -> String {
+    match fs::symlink_metadata(socket) {
+        Ok(_) => format!("path={} exists=true", socket.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            format!("path={} exists=false", socket.display())
+        }
+        Err(err) => format!(
+            "path={} exists=unknown ({err}, raw_os_error={:?})",
+            socket.display(),
+            err.raw_os_error()
+        ),
+    }
+}
+
+struct HolderLossContext<'a> {
+    case: &'a str,
+    home: &'a Home,
+    steady: &'a RunningSteady,
+    client: &'a Client,
+    index: SubscriptionId,
+    terminal: &'a TerminalId,
+    holder: &'a Holder,
+    kill_result: Option<(libc::c_int, Option<io::Error>)>,
+    log_installed: bool,
+    log_mark: u64,
+}
+
+fn wait_for_holder_loss_within(
+    ctx: &HolderLossContext<'_>,
+    timeout: Duration,
+) -> Result<TerminalRecord, String> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        if let Some(record) = terminal_record_from_index(ctx.client, ctx.index, ctx.terminal)
+            && matches!(record.state, TerminalState::Ended { .. })
+        {
+            return Ok(record);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format_holder_loss_timeout(ctx, started.elapsed(), timeout));
+        }
+        let _ = ctx
+            .client
+            .events()
+            .recv_timeout(left.min(Duration::from_millis(50)));
+    }
+}
+
+fn format_holder_loss_timeout(
+    ctx: &HolderLossContext<'_>,
+    elapsed: Duration,
+    timeout: Duration,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "timed out waiting for the loss in case={} after {elapsed:?} (timeout={timeout:?})",
+        ctx.case
+    );
+    let _ = writeln!(
+        out,
+        "  terminal_id={}, holder_id={}",
+        ctx.terminal.as_str(),
+        ctx.holder.id.as_str()
+    );
+    if let Some((rc, err)) = &ctx.kill_result {
+        let _ = writeln!(
+            out,
+            "  kill(SIGKILL): rc={rc}, err={err:?} (raw_os_error={:?})",
+            err.as_ref().and_then(io::Error::raw_os_error)
+        );
+    }
+    match ctx.client.environment_index(ctx.index) {
+        Some((cursor, records)) => match records.get(TERMINAL_RECORD_KIND, ctx.terminal.as_str()) {
+            Some(value) => match serde_json::from_value::<TerminalRecord>(value.clone()) {
+                Ok(record) => {
+                    let _ = writeln!(
+                        out,
+                        "  last client index record (cursor={cursor:?}): state={:?}, attachable={}",
+                        record.state, record.attachable
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        out,
+                        "  last client index record (cursor={cursor:?}): invalid JSON ({error}): {value}"
+                    );
+                }
+            },
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  last client index record (cursor={cursor:?}): absent"
+                );
+            }
+        },
+        None => {
+            let _ = writeln!(out, "  last client index record: subscription not ready");
+        }
+    }
+    let db_state = ctx.steady.database().read(|conn| {
+        let terminal_row = db_terminals::get(conn, ctx.terminal)?;
+        let holder_row = holders::get(conn, &ctx.holder.id)?;
+        let index_head = environment_index::head(conn)?;
+        let index_row = environment_index::get(conn, TERMINAL_RECORD_KIND, ctx.terminal.as_str())?;
+        Ok((terminal_row, holder_row, index_head, index_row))
+    });
+    match db_state {
+        Ok((terminal_row, holder_row, index_head, index_row)) => {
+            match terminal_row {
+                Some(row) => {
+                    let _ = writeln!(
+                        out,
+                        "  db terminal row: state={:?}, attachable={}, holder_id={:?}",
+                        row.state, row.attachable, row.holder_id
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "  db terminal row: absent");
+                }
+            }
+            match holder_row {
+                Some(row) => {
+                    let _ = writeln!(
+                        out,
+                        "  db holder row: state={:?}, pid={:?}, protocol_version={:?}, cursor={}",
+                        row.state, row.pid, row.protocol_version, row.cursor
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "  db holder row: absent");
+                }
+            }
+            let _ = writeln!(
+                out,
+                "  db index_records: head={index_head:?}, record={index_row:?}"
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(out, "  db read failed: {error}");
+        }
+    }
+    let _ = writeln!(out, "  holder pid: {}", describe_holder_pid(ctx.holder.pid));
+    let _ = writeln!(
+        out,
+        "  holder socket: {} (home_sockets={:?}, home_spools={:?})",
+        describe_holder_socket(&ctx.holder.paths.socket),
+        ctx.home.holder_sockets(),
+        ctx.home.spools()
+    );
+    if !ctx.log_installed {
+        let _ = writeln!(
+            out,
+            "  runner tracing: unavailable (global tracing subscriber already set)"
+        );
+    } else {
+        let logs = captured_runner_logs_since(ctx.log_mark, ctx.terminal, &ctx.holder.id);
+        let _ = writeln!(out, "  runner tracing ({} matching lines):", logs.len());
+        for line in logs {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+    out
+}
+
 #[test]
 fn a_terminal_without_a_holder_is_removed_and_its_close_answered_in_one_transaction() {
-    for on in [REMOVING_A_TERMINAL, RECORDING_THE_CLOSE] {
+    let log_installed = install_tracing_capture();
+    for (case_name, on) in [
+        ("REMOVING_A_TERMINAL", REMOVING_A_TERMINAL),
+        ("RECORDING_THE_CLOSE", RECORDING_THE_CLOSE),
+    ] {
+        let log_mark = tracing_log_mark();
         let home = Home::new();
         let at = Opened::new(&home, steady_options(&home));
         let terminal = open(&at.client, at.in_new_tab("sleep 60"));
         let holder = registered(&home, &terminal).pop().unwrap();
+        let pid: libc::pid_t = holder.pid.unwrap().try_into().unwrap();
         // SAFETY: `kill` has no memory effects.
-        unsafe { libc::kill(holder.pid.unwrap().try_into().unwrap(), libc::SIGKILL) };
-        wait_for_index_record(&at.client, at.index, &terminal, "the loss", |record| {
-            matches!(record.state, TerminalState::Ended { .. })
-        });
+        let kill_rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        let kill_err = (kill_rc != 0).then(io::Error::last_os_error);
+        let case = format!("{case_name} ({on})");
+        wait_for_holder_loss_within(
+            &HolderLossContext {
+                case: &case,
+                home: &home,
+                steady: &at.steady,
+                client: &at.client,
+                index: at.index,
+                terminal: &terminal,
+                holder: &holder,
+                kill_result: Some((kill_rc, kill_err)),
+                log_installed,
+                log_mark,
+            },
+            PATIENCE,
+        )
+        .unwrap_or_else(|report| panic!("{report}"));
         close_despite_a_storage_failure(&home, &at.steady, &at.client, &terminal, on);
         at.wait_for_layout(&[]);
     }
+}
+
+#[test]
+fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_reason() {
+    let log_installed = install_tracing_capture();
+    assert!(
+        log_installed,
+        "tracing capture should install in test process"
+    );
+    let log_mark = tracing_log_mark();
+    let (home, project_id) = home_with_project();
+    let terminal = TerminalId::new("01TERM000000000DIAGNOSTIC0");
+    let scripted = ScriptedHolder::register(&home, &project_id, &terminal);
+    let played = thread::spawn(move || {
+        let mut first = scripted.accept();
+        first.welcome();
+        assert!(first.next().is_some());
+        drop(first);
+
+        let mut second = scripted.accept();
+        second.send(&HolderMessage::Rejected {
+            protocol_version: PROTOCOL_VERSION + 1,
+            reason: "version mismatch for diagnostic test".to_owned(),
+        });
+        scripted
+    });
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let record = wait_for_index_record(&client, index, &terminal, "not attachable", |r| {
+        !r.attachable
+    });
+    assert_eq!(record.state, TerminalState::Running);
+    // Synchronize past `leave_holder`'s `tracing::error!` and `fail_pending_views`: attaching now
+    // returns `TerminalNotAttachable` only once the runner has finished `leave_holder`.
+    let attach = client.attach_terminal(terminal.clone(), size(80, 24));
+    loop {
+        if let ClientEvent::SubscribeFailed {
+            subscription_id,
+            error,
+        } = next_event(&client)
+            && subscription_id == attach
+        {
+            assert_eq!(error.code, ErrorCode::TerminalNotAttachable);
+            break;
+        }
+    }
+
+    let mut holder = steady
+        .database()
+        .read(|conn| holders::of_terminal(conn, &terminal))
+        .unwrap()
+        .pop()
+        .unwrap();
+    holder.pid = Some(std::process::id());
+
+    let report = wait_for_holder_loss_within(
+        &HolderLossContext {
+            case: "REMOVING_A_TERMINAL (DELETE ON terminals)",
+            home: &home,
+            steady: &steady,
+            client: &client,
+            index,
+            terminal: &terminal,
+            holder: &holder,
+            kill_result: Some((0, None)),
+            log_installed,
+            log_mark,
+        },
+        Duration::from_millis(50),
+    )
+    .expect_err("unreachable holder must stay Running and produce a diagnostic timeout report");
+
+    assert!(
+        report.contains("REMOVING_A_TERMINAL (DELETE ON terminals)"),
+        "report missing loop case:\n{report}"
+    );
+    assert!(
+        report.contains("state=Running, attachable=false"),
+        "report missing last index record state/attachable:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("pid={} exists=true", std::process::id())),
+        "report missing live holder pid status:\n{report}"
+    );
+    assert!(
+        report.contains("exists=true (home_sockets="),
+        "report missing socket existence:\n{report}"
+    );
+    assert!(
+        report.contains("cannot speak to a Terminal's holder"),
+        "report missing leave_holder tracing:\n{report}"
+    );
+    assert!(
+        report.contains("version mismatch for diagnostic test"),
+        "report missing why reconnect gave up:\n{report}"
+    );
+
+    // Also verify missing pid and missing socket are reported accurately.
+    let mut exited = Command::new("/bin/true").spawn().unwrap();
+    let dead_pid = exited.id();
+    let _ = exited.wait();
+    assert!(
+        describe_holder_pid(Some(dead_pid)).contains("exists=false"),
+        "dead pid should report exists=false: {}",
+        describe_holder_pid(Some(dead_pid))
+    );
+    let missing_socket = home.paths().runtime.join("missing.sock");
+    assert!(
+        describe_holder_socket(&missing_socket).contains("exists=false"),
+        "missing socket should report exists=false: {}",
+        describe_holder_socket(&missing_socket)
+    );
+
+    drop(client);
+    drop(steady);
+    drop(played.join().unwrap());
 }
 
 #[test]
