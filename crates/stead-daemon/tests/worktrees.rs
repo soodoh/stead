@@ -6,13 +6,14 @@ mod common;
 #[path = "common/github.rs"]
 mod github;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
 use common::{Home, outcome, wait_for, write_script};
@@ -73,6 +74,7 @@ impl World {
         fs::write(config.join("steady.toml"), text).unwrap();
     }
 
+    #[track_caller]
     fn start(&self) -> RunningSteady {
         self.home.start(Options {
             requests: Arc::new(SteadyRequests),
@@ -81,6 +83,7 @@ impl World {
     }
 
     /// Starts Steady with the Project, and a client.
+    #[track_caller]
     fn start_with_project(&self) -> (RunningSteady, Client) {
         let steady = self.start();
         let (client, _) = self.home.connect();
@@ -112,10 +115,12 @@ impl World {
         git(&self.repo, &["remote", "set-url", "origin", utf8(&nowhere)]);
     }
 
+    #[track_caller]
     fn create(&self, client: &Client, workspace: Option<WorkspaceStrategy>) -> Thread {
         created(self.try_create(client, &self.repo, None, workspace))
     }
 
+    #[track_caller]
     fn try_create(
         &self,
         client: &Client,
@@ -252,6 +257,7 @@ fn wait_for_state(follower: &Follower, state: ThreadState) {
 }
 
 /// The setup Terminals that have a Tab of the Thread, in order.
+#[track_caller]
 fn setup_tabs(steady: &RunningSteady, thread: &Thread) -> Vec<TerminalId> {
     let project_id = thread.project_id.clone().unwrap();
     let read = |connection: &_| open_items::thread_layout(connection, &project_id, &thread.id);
@@ -814,29 +820,361 @@ fn closing_the_setup_terminal_fails_the_setup() {
     wait_for_state(&follower, ThreadState::SetupFailed);
 }
 
+const SETUP_RESTART_WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
+
+fn read_diagnostic_file(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) if bytes.is_empty() => "<empty>".to_owned(),
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim_end().to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "<absent>".to_owned(),
+        Err(error) => format!("<unreadable: {error}>"),
+    }
+}
+
+fn describe_path_presence(path: &Path) -> String {
+    match path.try_exists() {
+        Ok(true) => "present".to_owned(),
+        Ok(false) => "absent".to_owned(),
+        Err(error) => format!("unknown ({error})"),
+    }
+}
+
+fn list_diagnostic_dir(dir: &Path) -> String {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return "<absent>".to_owned(),
+        Err(error) => return format!("<unreadable: {error}>"),
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| match entry {
+            Ok(entry) => entry.file_name().to_string_lossy().into_owned(),
+            Err(error) => format!("<entry error: {error}>"),
+        })
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+#[derive(Clone)]
+struct SetupRestartPaths {
+    go: PathBuf,
+    setup_log: PathBuf,
+    steady_socket: PathBuf,
+    steady_lock: PathBuf,
+    holder_sockets: PathBuf,
+    holder_spools: PathBuf,
+    fake_launches: PathBuf,
+}
+
+struct SetupRestartState {
+    started_at: Instant,
+    phase: &'static str,
+    phase_entered_at: Instant,
+    paths: Option<SetupRestartPaths>,
+    dumped_on_panic: bool,
+    done: bool,
+}
+
+impl SetupRestartState {
+    fn snapshot(&self) -> SetupRestartSnapshot {
+        let now = Instant::now();
+        SetupRestartSnapshot {
+            elapsed: now.saturating_duration_since(self.started_at),
+            phase: self.phase,
+            in_phase: now.saturating_duration_since(self.phase_entered_at),
+            paths: self.paths.clone(),
+        }
+    }
+}
+
+struct SetupRestartSnapshot {
+    elapsed: Duration,
+    phase: &'static str,
+    in_phase: Duration,
+    paths: Option<SetupRestartPaths>,
+}
+
+impl SetupRestartSnapshot {
+    fn print(&self, trigger: &str) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "setup-restart diagnostic ({trigger}, +{:.3}s): phase={} (in phase for {:.3}s)",
+            self.elapsed.as_secs_f64(),
+            self.phase,
+            self.in_phase.as_secs_f64(),
+        );
+        if let Some(paths) = &self.paths {
+            let _ = writeln!(
+                out,
+                "  go {}: {}",
+                paths.go.display(),
+                describe_path_presence(&paths.go),
+            );
+            let _ = writeln!(
+                out,
+                "  steady socket {}: {}",
+                paths.steady_socket.display(),
+                describe_path_presence(&paths.steady_socket),
+            );
+            let _ = writeln!(
+                out,
+                "  steady lock {}: {}",
+                paths.steady_lock.display(),
+                describe_path_presence(&paths.steady_lock),
+            );
+            let _ = writeln!(
+                out,
+                "  holder sockets {}: {}",
+                paths.holder_sockets.display(),
+                list_diagnostic_dir(&paths.holder_sockets),
+            );
+            let _ = writeln!(
+                out,
+                "  holder spools {}: {}",
+                paths.holder_spools.display(),
+                list_diagnostic_dir(&paths.holder_spools),
+            );
+            let _ = writeln!(
+                out,
+                "  setup log {}:\n{}",
+                paths.setup_log.display(),
+                read_diagnostic_file(&paths.setup_log),
+            );
+            let _ = writeln!(
+                out,
+                "  fake claude launches {}:\n{}",
+                paths.fake_launches.display(),
+                read_diagnostic_file(&paths.fake_launches),
+            );
+        }
+        eprint!("{out}");
+    }
+}
+
+struct SetupRestartShared {
+    state: Mutex<SetupRestartState>,
+    wake: Condvar,
+}
+
+fn dump_setup_restart_on_panic(shared: &SetupRestartShared) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.dumped_on_panic {
+        return;
+    }
+    state.dumped_on_panic = true;
+    let snapshot = state.snapshot();
+    drop(state);
+    snapshot.print("panic");
+}
+
+struct SetupRestartPanicSnapshot {
+    shared: Arc<SetupRestartShared>,
+}
+
+impl Drop for SetupRestartPanicSnapshot {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            dump_setup_restart_on_panic(&self.shared);
+        }
+    }
+}
+
+struct SetupRestartDiagnostics {
+    shared: Arc<SetupRestartShared>,
+    watchdog: Option<thread::JoinHandle<()>>,
+}
+
+impl SetupRestartDiagnostics {
+    fn start(interval: Duration) -> Self {
+        let now = Instant::now();
+        let shared = Arc::new(SetupRestartShared {
+            state: Mutex::new(SetupRestartState {
+                started_at: now,
+                phase: "init",
+                phase_entered_at: now,
+                paths: None,
+                dumped_on_panic: false,
+                done: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let watchdog_shared = Arc::clone(&shared);
+        let watchdog = thread::Builder::new()
+            .name("setup-restart-watchdog".to_owned())
+            .spawn(move || {
+                let mut state = watchdog_shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut next_report = Instant::now() + interval;
+                while !state.done {
+                    let wait = next_report.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        let snapshot = state.snapshot();
+                        drop(state);
+                        snapshot.print("watchdog");
+                        next_report = Instant::now() + interval;
+                        state = watchdog_shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        continue;
+                    }
+                    let (guard, _) = watchdog_shared
+                        .wake
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                }
+            })
+            .expect("spawn setup-restart watchdog thread");
+        Self {
+            shared,
+            watchdog: Some(watchdog),
+        }
+    }
+
+    fn attach(&self, world: &World, go: PathBuf, setup_log: PathBuf) {
+        let paths = world.home.paths();
+        let root = world.home.root();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.paths = Some(SetupRestartPaths {
+            go,
+            setup_log,
+            steady_socket: paths.socket(),
+            steady_lock: paths.lock(),
+            holder_sockets: root.join("h"),
+            holder_spools: root.join("state/holders"),
+            fake_launches: root.join("fake/launches"),
+        });
+    }
+
+    fn snapshot_on_panic(&self) -> SetupRestartPanicSnapshot {
+        SetupRestartPanicSnapshot {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    fn enter(&self, phase: &'static str) {
+        let now = Instant::now();
+        let elapsed = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.phase = phase;
+            state.phase_entered_at = now;
+            now.saturating_duration_since(state.started_at)
+        };
+        eprintln!(
+            "setup-restart diagnostic: +{:.3}s enter phase={phase}",
+            elapsed.as_secs_f64()
+        );
+    }
+}
+
+impl Drop for SetupRestartDiagnostics {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            dump_setup_restart_on_panic(&self.shared);
+        }
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.done = true;
+            self.shared.wake.notify_all();
+        }
+        if let Some(watchdog) = self.watchdog.take() {
+            let _ = watchdog.join();
+        }
+    }
+}
+
 #[test]
 fn a_setup_command_goes_on_while_steady_restarts() {
+    let diagnostics = SetupRestartDiagnostics::start(SETUP_RESTART_WATCHDOG_INTERVAL);
+    diagnostics.enter("world_new");
     let world = World::new();
-    world.configure(&with_setup("until [ -e ../go ]; do sleep 0.02; done"));
+    let go = world.worktrees().join("go");
+    let setup_log = world.worktrees().join("setup.log");
+    diagnostics.attach(&world, go.clone(), setup_log);
+    let _panic_snapshot = diagnostics.snapshot_on_panic();
+
+    diagnostics.enter("configure_and_install");
+    world.configure(&with_setup(
+        "printf \"setup start pid=%s\\n\" \"$$\" >> ../setup.log; \
+         until [ -e ../go ]; do sleep 0.02; done; \
+         printf \"setup exit pid=%s\\n\" \"$$\" >> ../setup.log",
+    ));
     FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
+
+    diagnostics.enter("start_with_project");
     let (steady, client) = world.start_with_project();
+
+    diagnostics.enter("create");
     let thread = world.create(&client, new_worktree(None, None));
+
+    diagnostics.enter("follow");
     let follower = Follower::follow(client, thread.id.clone());
+
+    diagnostics.enter("send");
     follower.send("Go");
+
+    diagnostics.enter("wait_for_setup_tab");
     let tabs = wait_for("the setup Tab", || {
         Some(setup_tabs(&steady, &thread)).filter(|tabs| !tabs.is_empty())
     });
-    let thread_id = follower.stop_with(steady);
-    // It ends while no Steady runs.
-    fs::write(world.worktrees().join("go"), "").unwrap();
 
+    diagnostics.enter("stop_with: drop follower");
+    let thread_id = follower.thread_id.clone();
+    drop(follower);
+    diagnostics.enter("stop_with: drop steady");
+    drop(steady);
+
+    diagnostics.enter("write_go");
+    // It ends while no Steady runs.
+    fs::write(&go, "").unwrap();
+
+    diagnostics.enter("restart: start steady");
     let steady = world.start();
-    let follower = Follower::follow(world.home.connect().0, thread_id);
-    assert_eq!(
-        outcomes(&follower.wait_for_turns(1)),
-        [TurnOutcome::Completed]
-    );
+
+    diagnostics.enter("restart: connect");
+    let client = world.home.connect().0;
+
+    diagnostics.enter("restart: follow");
+    let follower = Follower::follow(client, thread_id);
+
+    diagnostics.enter("wait_for_turns");
+    let items = follower.wait_for_turns(1);
+
+    diagnostics.enter("assert");
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
     assert_eq!(setup_tabs(&steady, &thread), tabs);
+
+    diagnostics.enter("teardown: drop follower");
+    drop(follower);
+    diagnostics.enter("teardown: drop steady");
+    drop(steady);
+    drop(_panic_snapshot);
+    diagnostics.enter("teardown: drop world");
+    drop(world);
+    diagnostics.enter("done");
 }
 
 #[test]
