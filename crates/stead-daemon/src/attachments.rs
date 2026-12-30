@@ -381,7 +381,10 @@ fn embed_file(
     room: usize,
 ) -> io::Result<Option<(Attachment, usize)>> {
     let size = usize::try_from(fs::metadata(path)?.len()).unwrap_or(usize::MAX);
-    let len = size.div_ceil(3).saturating_mul(4) + AROUND_A_FILE;
+    let len = size
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(AROUND_A_FILE);
     // Nothing is read for a Harness that doesn't take this sort of file.
     if len > room || adapter.native_attachment(media_type, b"").is_none() {
         return Ok(None);

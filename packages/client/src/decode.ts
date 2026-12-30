@@ -195,11 +195,7 @@ export function decodeResolution(value: unknown): Resolution | undefined {
 }
 
 function decodeImageDimensions(value: unknown): ImageDimensions | undefined {
-	if (
-		!isRecord(value) ||
-		typeof value.width !== "number" ||
-		typeof value.height !== "number"
-	) {
+	if (!isRecord(value) || !isU32(value.width) || !isU32(value.height)) {
 		return undefined;
 	}
 	return { width: value.width, height: value.height };
@@ -213,7 +209,7 @@ function decodeStoredAttachment(
 		typeof value.content_ref !== "string" ||
 		typeof value.name !== "string" ||
 		typeof value.media_type !== "string" ||
-		typeof value.size !== "number" ||
+		!isNonNegativeSafeInt(value.size) ||
 		!dimensions.ok
 	) {
 		return undefined;
