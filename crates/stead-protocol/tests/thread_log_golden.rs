@@ -1124,6 +1124,7 @@ fn every_item_kind_and_patch_field_is_in_a_golden_file() {
         fields.is_empty() && kinds.is_empty() && patches.is_empty(),
         "no golden file in tests/golden/thread_log/ has these fields of Item {fields:?}, these \
          kinds or fields of ItemKind {kinds:?}, or these patches or fields of Patch {patches:?}: \
-         add them to a create_*.json or patch_*.json file and assert it with `golden`"
+         add them to a create_*.json or patch_*.json file and assert it with `golden`, or, for \
+         a field of Item that only the fold sets, to snapshot_items.json"
     );
 }
