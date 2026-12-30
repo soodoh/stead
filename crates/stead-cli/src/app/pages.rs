@@ -259,6 +259,8 @@ impl ViewState<'_> {
             hint(Action::FilterPage, "filter").filter(|_| !offered.is_empty()),
             hint(Action::ToggleUsageUnit, self.other_unit())
                 .filter(|_| tab == PageTab::CostAndTokens),
+            hint(Action::ToggleUsageBreakdown, self.other_breakdown())
+                .filter(|_| tab == PageTab::CostAndTokens),
             hint(Action::NextPageTab, "next tab").filter(|_| tabs.len() > 1),
             hint(Action::Fold, "fold").filter(|_| !groups.is_empty()),
         ];

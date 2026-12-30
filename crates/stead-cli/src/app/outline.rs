@@ -58,6 +58,60 @@ pub enum Block {
     Stats(Vec<(String, String)>),
     /// A title over one bar of a whole, split into its portions, with a legend.
     Whole(String, Vec<Portion>),
+    /// A title over a braille line chart of series over shared buckets.
+    Chart(Chart),
+    /// A title over a table with aligned columns.
+    Table(Table),
+}
+
+/// A table with aligned columns.
+#[derive(Clone, Debug)]
+pub struct Table {
+    /// Its heading.
+    pub title: String,
+    /// Column headers, alignments, and active sort marker.
+    pub columns: Vec<Column>,
+    /// Data rows, each cell aligned with [`columns`](Self::columns).
+    pub rows: Vec<Vec<String>>,
+}
+
+/// A column of a [`Table`].
+#[derive(Clone, Debug)]
+pub struct Column {
+    /// Header text.
+    pub header: String,
+    /// Whether the header and cells align to the right edge.
+    pub align_right: bool,
+    /// Whether rows are sorted by this column.
+    pub sorted: bool,
+}
+
+/// A braille line chart over shared buckets.
+#[derive(Clone, Debug)]
+pub struct Chart {
+    /// Its heading.
+    pub title: String,
+    /// Horizontal-axis labels from left to right (2 or 3).
+    pub x_labels: Vec<String>,
+    /// Vertical-axis labels from bottom to top (2 or 3).
+    pub y_labels: Vec<String>,
+    /// Number of buckets on the horizontal axis.
+    pub buckets: usize,
+    /// Upper bound of the vertical axis (strictly positive).
+    pub max_value: u64,
+    /// One plotted line per series.
+    pub series: Vec<Series>,
+}
+
+/// One line of a [`Chart`].
+#[derive(Clone, Debug)]
+pub struct Series {
+    /// What it is called in the legend.
+    pub name: String,
+    /// Its color, if it has one of its own.
+    pub color: Option<Color>,
+    /// One value per bucket, aligned with the chart's horizontal axis.
+    pub values: Vec<u64>,
 }
 
 /// How much a line of text stands out.
