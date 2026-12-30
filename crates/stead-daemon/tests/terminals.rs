@@ -76,7 +76,7 @@ fn size_echo() -> PathBuf {
     assert!(
         binary.is_file(),
         "`stead-size-echo` is not built; build it and run these tests with \
-         `mise run test -- -p stead-daemon`"
+         `mise run test -- -p stead-daemon [--test <name>]`"
     );
     binary
 }
