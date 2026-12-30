@@ -1354,6 +1354,7 @@ fn the_conversations_settings_open_over_it() {
     driver.tick();
     driver.wait_for(is_snapshot);
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     assert_hides(&driver, "Looking at the tags.");
 
     driver.key(KeyCode::Char(' '));

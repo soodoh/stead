@@ -26,6 +26,9 @@ const STOP: &str = "stop_subagent";
 const BACKGROUND: &str = "background_subagent";
 const STEER: &str = "steer_subagent";
 
+/// How the message starts that asks the parent to pass another one on.
+pub(super) const RELAY: &str = "Pass this message on to the Subagent \"";
+
 /// The Subagent whose View shows.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenSubagent<'a> {
@@ -86,7 +89,7 @@ impl OpenSubagent<'_> {
         } else {
             format!(" ({})", ids.join(", "))
         };
-        format!("Pass this message on to the Subagent \"{name}\"{ids}:\n\n{text}")
+        format!("{RELAY}{name}\"{ids}:\n\n{text}")
     }
 }
 

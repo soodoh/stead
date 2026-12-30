@@ -72,6 +72,7 @@ fn next_region(driver: &mut Driver) {
 /// Goes from the composer over the conversation and the sidebar to the last region, the Pane.
 fn go_to_pane(driver: &mut Driver) {
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     next_region(driver);
     next_region(driver);
 }
@@ -210,6 +211,7 @@ fn every_region_can_be_reached_by_key_while_the_pane_shows() {
     let steady = a_steady("$ ");
     let mut driver = open(&steady);
     assert_eq!(focused(&driver), "composer");
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     assert_eq!(focused(&driver), "conversation");
     next_region(&mut driver);

@@ -44,7 +44,10 @@ struct Surface {
 const SURFACES: [Surface; 5] = [
     Surface {
         name: "conversation find",
-        go_to: |_, driver| driver.key(KeyCode::Esc),
+        go_to: |_, driver| {
+            driver.key(KeyCode::Esc);
+            driver.key(KeyCode::Esc);
+        },
         search: |driver| driver.key(KeyCode::Char('/')),
         lead: ["/", "reconnecting · /"],
     },
@@ -82,6 +85,7 @@ fn search_in_copy_mode(driver: &mut Driver) {
 
 /// Moves the focus past the conversation and the sidebar to the Pane.
 fn go_to_pane(_: &FakeSteady, driver: &mut Driver) {
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     for _ in 0..2 {
         driver.key(control('w'));

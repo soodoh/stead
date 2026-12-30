@@ -259,11 +259,11 @@ defects! {
     /// reading the child kill in between, which looks identical to messaging it before the kill;
     /// or a poll runs while a live root message to a cut-off nested Subagent is already reported
     /// and the earlier starter message that cleared its cut-off is still unwritten, which looks
-    /// identical to sending the root message before the starter resumed it.
+    /// identical to sending the root message before the starter resumed it; or one poll reads a
+    /// starter's own answer and a child's answer that woke it without an intervening poll (or a
+    /// root message in the parent transcript proving the child's answer came after the starter's),
+    /// which looks identical to the child answering before the starter finished.
     UntellableOrder,
-    /// Found for <https://github.com/soodoh/stead/issues/822> and reported by its PR, #828: the
-    /// adapter doesn't see that a Subagent works again when one that it started answers it.
-    WokenByAnswer,
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
@@ -442,27 +442,25 @@ impl World {
         let stopped = SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who));
         for who in stopped {
             let is_running = stop.was_running[who as usize];
-            let run = self.last_run(who, stop).filter(|_| is_running);
-            if matches!(run.map(|run| run.action), Some(Answer(_))) {
-                defects.insert(Defect::WokenByAnswer);
+            if is_running
+                && let Some(wake) = self.last_run(who, stop)
+                && wake.end <= read
+                && self.is_untellable_wake(who, wake)
+            {
+                defects.insert(Defect::UntellableOrder);
             }
             // This transcript also has the starts, messages and answers of `who`, in order,
             // though `Message(Parent, who)` is still in the parent's transcript.
             let is_direct_child_of_caller = by != Parent && who.starter() == by;
             let is_read = |action| has(before, action, |act| act.end <= read);
-            let is_unread = |action| has(before, action, |act| act.end > read);
             if who == Child {
                 continue;
             }
             let starter = who.starter();
-            let stops_starter = stop.action.stops(starter) && stop.was_running[starter as usize];
             if !is_direct_child_of_caller {
-                let is_starter_known = self.last_run(starter, stop).is_some_and(|run| {
-                    is_read(Start(starter)) && (run.end <= read || run.live == LiveReport::Reported)
-                });
                 // The message begins a run that the stop ends, or seems to begin one after it.
                 if has(before, Message(starter, who), |sent| {
-                    sent.end > read && !(is_starter_known && sent.was_running[who as usize])
+                    sent.end > read && !sent.was_running[who as usize]
                 }) {
                     defects.insert(Defect::RunAfterStop);
                 }
@@ -531,8 +529,6 @@ impl World {
                         defects.insert(Defect::UntellableOrder);
                     }
                 }
-            } else if !is_direct_child_of_caller && !stops_starter && is_unread(Start(who)) {
-                defects.insert(Defect::RunAfterStop);
             }
         }
     }
@@ -543,11 +539,50 @@ impl World {
         !reads.any(|read| (first.end..second.end).contains(read))
     }
 
+    /// Whether `wake` (`Answer(sub)`) woke `who` in the same poll that read `who`'s preceding
+    /// `Answer(who)`, without a root `Message(Parent, sub)` in `parent`'s transcript proving `sub`
+    /// answered after `who`. Must only be called once `self.reads` has reached `wake.end`.
+    fn is_untellable_wake(&self, who: Actor, wake: &Act) -> bool {
+        let Answer(sub) = wake.action else {
+            return false;
+        };
+        let Some(prev_answer) = self.acts[..wake.index]
+            .iter()
+            .rfind(|act| act.action == Answer(who))
+        else {
+            return false;
+        };
+        if !self.one_read(prev_answer, wake) {
+            return false;
+        }
+        let ordered_by_parent_message = who == Child
+            && self.acts[prev_answer.index + 1..wake.index]
+                .iter()
+                .any(|act| act.action == Message(Parent, sub) && !act.was_running[sub as usize]);
+        !ordered_by_parent_message
+    }
+
     /// Collects the defects that a poll runs into that read on from line `before`.
     fn defects_of_poll(&self, before: usize, defects: &mut BTreeSet<Defect>) {
         let read = self.read();
         let is_new = |act: &Act| act.end > before && act.end <= read;
         for act in &self.acts {
+            if let Answer(sub) = act.action
+                && is_new(act)
+                && sub.starter() != Parent
+            {
+                let who = sub.starter();
+                if self.acts[act.index + 1..].iter().any(|stop| {
+                    stop.action.stops(who)
+                        && stop.was_running[who as usize]
+                        && self
+                            .last_run(who, stop)
+                            .is_some_and(|wake| wake.index == act.index)
+                }) && self.is_untellable_wake(who, act)
+                {
+                    defects.insert(Defect::UntellableOrder);
+                }
+            }
             match (act.action, act.live) {
                 (_, LiveReport::Reported) if act.start >= read => {
                     self.defects_of_overtaking(act, defects);
@@ -1693,6 +1728,111 @@ fn a_subagent_started_by_a_resumed_child_after_an_interrupt_can_resume_its_own_c
         Poll,
         Do(KillAll(Parent)),
         Live,
+        Write,
+        Write,
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_direct_child_whose_live_stop_was_replaced_by_an_earlier_answer_still_stops_if_woken_before_the_stop()
+ {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        LeaveOut,
+        Write,
+        Do(Start(Nested)),
+        Do(Answer(Child)),
+        Write,
+        Do(Answer(Nested)),
+        Do(KillAll(Child)),
+        Do(Kill(Parent, Child)),
+        LeaveOut,
+        Write,
+        Do(Interrupt),
+        Poll,
+        Write,
+        Poll,
+        Write,
+        Live,
+        Poll,
+        Do(Prompt),
+        Write,
+        Live,
+        Do(Interrupt),
+        Do(Prompt),
+        Do(Interrupt),
+        Poll,
+        Write,
+        Live,
+        Live,
+        Live,
+        Poll,
+        Write,
+        Write,
+        Poll,
+        Write,
+        Poll,
+        Write,
+        Poll,
+        Do(Prompt),
+        Poll,
+        Write,
+        Poll,
+        Live,
+        Poll,
+        Write,
+        Write,
+        Write,
+        Poll,
+        Write,
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_same_poll_root_message_after_child_answer_wakes_child_even_with_unread_start() {
+    play(&[
+        Do(Start(Child)),
+        Do(Start(Nested)),
+        Write,
+        Write,
+        Do(Start(Deep)),
+        LeaveOut,
+        Write,
+        Write,
+        Write,
+        Write,
+        Do(Answer(Child)),
+        Write,
+        Do(Answer(Nested)),
+        Do(Answer(Child)),
+        Write,
+        Write,
+        Do(Message(Parent, Nested)),
+        Write,
+        LeaveOut,
+        Do(Answer(Nested)),
+        Do(Message(Parent, Nested)),
+        LeaveOut,
+        Write,
+        Write,
+        Write,
+        Write,
+        Poll,
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Do(Message(Parent, Nested)),
+        Do(Message(Parent, Nested)),
+        Live,
+        Live,
+        LeaveOut,
+        Write,
+        Write,
+        Write,
+        Write,
         Write,
         Write,
         Poll,

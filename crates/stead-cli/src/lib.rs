@@ -5,6 +5,7 @@
 //! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
 //!   the frozen exit-code contract;
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
+//! - [`composer`]: the text editor that messages are written in, with vim's or emacs's keys;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
 //! - [`quick_select`]: labelling what is on the screen, to copy or paste it with a key or two;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
@@ -25,7 +26,7 @@
 pub mod app;
 pub mod build;
 pub mod cli;
-mod composer;
+pub mod composer;
 pub mod config;
 pub mod connect;
 pub mod copy_mode;

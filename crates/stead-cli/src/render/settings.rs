@@ -13,6 +13,7 @@ use super::popup::{draw_frame, footer, frame_of, inside, mark};
 use super::{ACCENT, GUTTER, outline, spread};
 use crate::app::outline::Part;
 use crate::app::{Cell, Field, Form, Input, ViewState};
+use crate::config::Chips;
 use crate::keymap::{Action, Context};
 use crate::text::{one_line, wrap};
 
@@ -207,8 +208,10 @@ impl Lines {
         let Some(text) = form.text_of(cell) else {
             return (String::new(), 0);
         };
-        let mut shown = text.rows(usize::MAX);
-        let mut row = shown.rows.swap_remove(shown.cursor_row);
+        let chips = Chips::default();
+        let shown = text.rows(usize::MAX, &chips);
+        let units = shown.rows[shown.cursor_row].units.iter();
+        let mut row: String = units.map(|unit| &*unit.shown).collect();
         let mut cursor = shown.cursor_column;
         if field.is_masked() {
             // Nothing of it shows but how long it is.

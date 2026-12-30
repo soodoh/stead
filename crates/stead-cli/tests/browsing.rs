@@ -31,6 +31,7 @@ fn open_on(steady: &FakeSteady, log: &mut Log<'_>, bodies: Vec<Value>) -> AppDri
     driver.key(TOGGLE_SIDEBAR);
     driver.tick();
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     driver
 }
 
@@ -670,6 +671,7 @@ fn the_composer_of_the_subagent_view_writes_to_it_via_the_parent() {
     press(&mut driver, "i");
     type_text(&mut driver, "for the Thread");
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     press(&mut driver, "kk");
     driver.key(KeyCode::Enter);
     // Its composer is its own.
@@ -687,6 +689,7 @@ fn the_composer_of_the_subagent_view_writes_to_it_via_the_parent() {
     // What is written there stays there.
     driver.wait_for(is_response);
     type_text(&mut driver, "And the tests");
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     press(&mut driver, "h");
     assert_shows(&driver, "for the Thread");
@@ -723,6 +726,7 @@ fn open_with(steady: &FakeSteady, log: &mut Log<'_>, capabilities: &[&str]) -> A
     driver.wait_for(is_snapshot);
     driver.key(TOGGLE_SIDEBAR);
     driver.tick();
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     press(&mut driver, "kk");
     driver.key(KeyCode::Enter);
@@ -765,6 +769,7 @@ fn the_subagent_view_offers_what_the_live_capabilities_include() {
     }
 
     // Once it has ended there is nothing to stop.
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     log.stream(&mut driver, [set_status("start-s", "completed")]);
     assert!(status(&driver).ends_with("  h back"), "{}", status(&driver));
