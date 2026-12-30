@@ -18,7 +18,7 @@ use ratatui::layout::{Position, Size};
 use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
-use stead_cli::app::{App, AppInput, Effect, Exit, Launch, Mark, PopupPlace};
+use stead_cli::app::{App, AppInput, Effect, Exit, Launch, Mark, PaletteCommand, PopupPlace};
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
@@ -361,6 +361,11 @@ impl AppDriver<SteadTui> {
     pub fn open_one_shot_tab(&mut self, launch: Launch) {
         let effects = self.app.app.open_one_shot_tab(launch);
         self.app.carry_out(effects, self.connection.client());
+    }
+
+    /// Registers an entry in the Command Palette.
+    pub fn register_palette_command(&mut self, command: PaletteCommand) {
+        self.app.app.register_palette_command(command);
     }
 
     /// Opens a popup, as a page does.
