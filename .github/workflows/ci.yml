@@ -46,6 +46,7 @@ jobs:
             .github/workflows/ci.yml
             crates/stead-cli/src/app/launch.rs
             crates/stead-cli/src/cli/secret.rs
+            crates/stead-cli/src/cli/thread.rs
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs

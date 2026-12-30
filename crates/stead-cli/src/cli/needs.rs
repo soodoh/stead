@@ -183,20 +183,21 @@ fn answer(
                 }
             };
             let is_choice = prompt.choices.iter().any(|c| c.id.as_str() == choice);
-            let prompt_answer = if is_choice {
-                PromptAnswer {
-                    prompt_id: prompt.id.clone(),
-                    choices: vec![ChoiceId::new(choice)],
-                    other: reason.map(str::to_owned),
+            let prompt_answer = if !is_choice && prompt.free_text {
+                if reason.is_some() {
+                    return Err(Failure::request(
+                        "--reason can only be sent when picking a listed choice, not with a \
+                         free-text answer",
+                    ));
                 }
-            } else if prompt.free_text && reason.is_none() {
                 PromptAnswer {
                     prompt_id: prompt.id.clone(),
                     choices: Vec::new(),
                     other: Some(choice.to_owned()),
                 }
             } else {
-                // Forward as a choice so Steady rejects it with the authoritative error.
+                // Forward matching choices directly; unknown choices on non-free-text prompts are
+                // forwarded so Steady rejects them with the authoritative error.
                 PromptAnswer {
                     prompt_id: prompt.id.clone(),
                     choices: vec![ChoiceId::new(choice)],

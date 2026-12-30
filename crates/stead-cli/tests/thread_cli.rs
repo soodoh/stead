@@ -872,11 +872,13 @@ fn new_supports_project_env_options_workspace_and_send() {
         }
     );
 
-    // `--option effort=...` is refused before contacting Steady.
+    // `--option effort=...` (including padded whitespace) is refused before contacting Steady.
     let before = world.bodies().len();
-    let output = world.stead(&["thread", "new", "--option", "effort=high"]);
-    assert_exit(&output, 2);
-    assert!(stderr(&output).contains("--effort"), "{}", stderr(&output));
+    for bad in ["effort=high", " effort =high"] {
+        let output = world.stead(&["thread", "new", "--option", bad]);
+        assert_exit(&output, 2);
+        assert!(stderr(&output).contains("--effort"), "{}", stderr(&output));
+    }
     assert_eq!(world.bodies().len(), before);
 
     // Empty base ref in `--workspace worktree=` is refused with exit 2.
@@ -1378,6 +1380,65 @@ fn options_reads_offered_options_sends_typed_values_and_surfaces_refusals() {
     ]);
     assert_exit(&out, 2);
     assert!(stderr(&out).contains("`fast`"), "{}", stderr(&out));
+}
+
+#[test]
+fn options_marks_unchecked_chosen_value_separately_from_value_in_force() {
+    let world = World::new("thread-options-unchecked");
+    let mut thread = a_thread(THREAD, "/repo", None, ThreadState::Idle);
+    thread
+        .model_options
+        .insert("ultracode".to_owned(), ModelOptionValue::Switch(true));
+    let listed = vec![thread];
+    world.steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "offered_model_options": [{
+                "id": "ultracode",
+                "name": "Ultracode",
+                "description": "Runs larger workflows."
+            }]
+        }),
+    );
+    world.steady.respond_with(move |body, _| {
+        (*body == RequestBody::ThreadList).then(|| {
+            Outcome::Result(ResponseBody::ThreadList {
+                threads: listed.clone(),
+            })
+        })
+    });
+
+    let out = world.stead(&["thread", "options", "--thread", THREAD]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("ultracode (Ultracode) = (not checked; chosen: true)"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn new_send_failure_names_the_created_thread() {
+    let world = World::new("thread-new-send-fail");
+    world.steady.respond_with(|body, _| match body {
+        RequestBody::ThreadCreate { cwd, title, .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(a_thread(THREAD, cwd, title.as_deref(), ThreadState::Idle)),
+            }))
+        }
+        RequestBody::ThreadSend { .. } => Some(Outcome::Error(RequestError {
+            code: ErrorCode::InvalidMessage,
+            message: "a message can't be blank".to_owned(),
+        })),
+        _ => None,
+    });
+
+    let out = world.stead(&["thread", "new", "--send", "   "]);
+    assert_exit(&out, 2);
+    let err = stderr(&out);
+    assert!(err.contains(THREAD), "{err}");
+    assert!(err.contains("a message can't be blank"), "{err}");
 }
 
 #[test]

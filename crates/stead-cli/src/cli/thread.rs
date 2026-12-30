@@ -560,9 +560,20 @@ impl<W: Write> Invocation<'_, '_, W> {
                 follow_up: None,
                 attachments: Vec::new(),
             };
-            let ResponseBody::ThreadSent { .. } = self.link.call(body, |_| {})? else {
-                return Err(unexpected_response());
-            };
+            match self.link.call(body, |_| {}) {
+                Ok(ResponseBody::ThreadSent { .. }) => {}
+                Ok(_) => return Err(unexpected_response()),
+                Err(mut failure) => {
+                    if let Some(message) = failure.message.take() {
+                        let detail = message.strip_prefix("stead: ").unwrap_or(&message);
+                        failure.message = Some(format!(
+                            "stead: created Thread `{}`, but sending failed: {detail}",
+                            thread.id
+                        ));
+                    }
+                    return Err(failure);
+                }
+            }
         }
         if self.cli.json {
             write_json(self.stdout, &thread)?;
@@ -716,33 +727,7 @@ impl<W: Write> Invocation<'_, '_, W> {
                 _ => {}
             }
         };
-        let Fate::Turn { turn_id, outcome } = fate else {
-            let withdrawn = json!({
-                "thread_id": thread_id,
-                "item_id": item_id,
-                "withdrawn": true,
-            });
-            let reported = self.report(&withdrawn, "withdrawn");
-            return match reported {
-                Err(failure) if failure.status != ExitStatus::Ok => Err(failure),
-                _ => Ok(ExitStatus::NegativeAnswer),
-            };
-        };
-        let finished = json!({
-            "thread_id": thread_id,
-            "item_id": item_id,
-            "turn_id": turn_id,
-            "outcome": outcome,
-        });
-        let status = match outcome {
-            TurnOutcome::Completed => ExitStatus::Ok,
-            TurnOutcome::Failed | TurnOutcome::Interrupted { .. } => ExitStatus::NegativeAnswer,
-        };
-        match self.report(&finished, outcome_name(outcome)) {
-            // A reader that has gone doesn't turn an incomplete Turn into success.
-            Err(failure) if failure.status != ExitStatus::Ok => Err(failure),
-            _ => Ok(status),
-        }
+        self.finish_turn_fate(&thread_id, Some(&item_id), fate)
     }
 
     fn upload_attachments(&mut self, paths: &[String]) -> Result<Vec<ContentRef>, Failure> {
@@ -817,26 +802,44 @@ impl<W: Write> Invocation<'_, '_, W> {
             self.report(&json!({ "thread_id": thread_id, "idle": true }), "idle")?;
             return Ok(ExitStatus::Ok);
         };
-        let Fate::Turn { turn_id, outcome } = fate else {
-            let reported = self.report(
-                &json!({ "thread_id": thread_id, "withdrawn": true }),
+        self.finish_turn_fate(&thread_id, None, fate)
+    }
+
+    fn finish_turn_fate(
+        &mut self,
+        thread_id: &ThreadId,
+        item_id: Option<&ItemId>,
+        fate: Fate,
+    ) -> Result<ExitStatus, Failure> {
+        let (mut payload, plain, status) = match fate {
+            Fate::Withdrawn => (
+                json!({ "thread_id": thread_id, "withdrawn": true }),
                 "withdrawn",
-            );
-            return match reported {
-                Err(failure) if failure.status != ExitStatus::Ok => Err(failure),
-                _ => Ok(ExitStatus::NegativeAnswer),
-            };
+                ExitStatus::NegativeAnswer,
+            ),
+            Fate::Turn { turn_id, outcome } => {
+                let status = match outcome {
+                    TurnOutcome::Completed => ExitStatus::Ok,
+                    TurnOutcome::Failed | TurnOutcome::Interrupted { .. } => {
+                        ExitStatus::NegativeAnswer
+                    }
+                };
+                (
+                    json!({
+                        "thread_id": thread_id,
+                        "turn_id": turn_id,
+                        "outcome": outcome,
+                    }),
+                    outcome_name(outcome),
+                    status,
+                )
+            }
         };
-        let status = match outcome {
-            TurnOutcome::Completed => ExitStatus::Ok,
-            TurnOutcome::Failed | TurnOutcome::Interrupted { .. } => ExitStatus::NegativeAnswer,
-        };
-        let finished = json!({
-            "thread_id": thread_id,
-            "turn_id": turn_id,
-            "outcome": outcome,
-        });
-        match self.report(&finished, outcome_name(outcome)) {
+        if let Some(item_id) = item_id {
+            payload["item_id"] = json!(item_id);
+        }
+        match self.report(&payload, plain) {
+            // A reader that has gone doesn't turn an incomplete Turn into success.
             Err(failure) if failure.status != ExitStatus::Ok => Err(failure),
             _ => Ok(status),
         }
@@ -1403,7 +1406,7 @@ fn parse_model_options(
         if id.trim().is_empty() {
             return Err(Failure::request("model option id can't be blank"));
         }
-        if id == "effort" {
+        if id.trim() == "effort" {
             return Err(Failure::request(
                 "use `--effort` instead of `--option effort=…`",
             ));
@@ -1484,12 +1487,16 @@ fn format_thread_options(thread: &Thread, offered: &[ModelOption]) -> String {
     }
     for option in offered {
         shown_ids.insert(option.id.as_str());
-        let value = option
-            .value
-            .as_ref()
-            .or_else(|| thread.model_options.get(&option.id))
-            .map(format_model_option_value)
-            .unwrap_or_else(|| "(not checked)".to_owned());
+        let value = match &option.value {
+            Some(value) => format_model_option_value(value),
+            None => match thread.model_options.get(&option.id) {
+                Some(chosen) => format!(
+                    "(not checked; chosen: {})",
+                    format_model_option_value(chosen)
+                ),
+                None => "(not checked)".to_owned(),
+            },
+        };
         out.push_str(&format!(
             "  {} ({}) = {}",
             one_line(&option.id),

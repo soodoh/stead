@@ -199,6 +199,18 @@ fn list_and_answer_approvals_questions_and_reject_unsupported_items() {
     let out = world.stead(&["needs", "answer", "item-question", "postgres"]);
     assert_exit(&out, 0);
 
+    // Free-text answer cannot be combined with --reason.
+    let out = world.stead(&[
+        "needs",
+        "answer",
+        "item-question",
+        "postgres",
+        "--reason",
+        "extra",
+    ]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("--reason"), "{}", stderr(&out));
+
     // Settings errors cannot be answered from the CLI.
     let out = world.stead(&["needs", "answer", "item-settings", "ok"]);
     assert_exit(&out, 2);
