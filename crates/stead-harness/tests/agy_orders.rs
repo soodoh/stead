@@ -358,10 +358,10 @@ defects! {
     /// treats the call as pre-stop.
     UnreadResumeReadLate,
     /// A nested Subagent whose `Start` and completing `Answer` are read only at or after a parent
-    /// stop (`kill`/`kill_all`/interrupt) that already cleared `unread_live` is recorded in
-    /// `cut_off_nested` but never in `stopped_while_idle` (`adapter.rs:4373-4397` only checks
+    /// stop (`kill`/`kill_all`/interrupt) that has already been read from `Parent` is recorded in
+    /// `cut_off_nested` but never in `stopped_while_idle` (`adapter.rs:4377-4384` only checks
     /// `has_pending_live_stop` and `stopped_while_idle`), so a later poll reading a pre-stop wake
-    /// from its own Subagent drops `Stopped` at `adapter.rs:3198`.
+    /// from its own Subagent drops `Stopped` at `adapter.rs:3199`.
     UnreadStartStoppedWhileIdle,
 }
 
@@ -2509,6 +2509,7 @@ enum ResumeTrigger {
     Wake,
 }
 
+// Kept independent of `idle_report_message` to check against `events.rs::idle_report`'s format.
 fn answer_form(who: Actor, record: &Value) -> AnswerForm {
     let content = record["content"].as_str().expect("system message content");
     let rest = content
@@ -2533,7 +2534,6 @@ fn answer_form(who: Actor, record: &Value) -> AnswerForm {
 struct AnswerFormCoverage {
     send_message: bool,
     idle_only: bool,
-    mixed_send_then_idle: [bool; 4],
     mixed_send_wake_idle: [bool; 4],
     mixed_send_message_idle: [bool; 4],
 }
@@ -2544,7 +2544,6 @@ impl AnswerFormCoverage {
         self.idle_only |= other.idle_only;
         for who in [Child, Nested] {
             let idx = who as usize;
-            self.mixed_send_then_idle[idx] |= other.mixed_send_then_idle[idx];
             self.mixed_send_wake_idle[idx] |= other.mixed_send_wake_idle[idx];
             self.mixed_send_message_idle[idx] |= other.mixed_send_message_idle[idx];
         }
@@ -2555,9 +2554,7 @@ impl AnswerFormCoverage {
             && self.idle_only
             && [Child, Nested].into_iter().all(|who| {
                 let idx = who as usize;
-                self.mixed_send_then_idle[idx]
-                    && self.mixed_send_wake_idle[idx]
-                    && self.mixed_send_message_idle[idx]
+                self.mixed_send_wake_idle[idx] && self.mixed_send_message_idle[idx]
             })
     }
 }
@@ -2621,16 +2618,14 @@ fn answer_form_coverage(history: &[Step]) -> AnswerFormCoverage {
                             resumed_via = None;
                         }
                         AnswerForm::IdleReport => {
-                            if pending_send && resumed_via.is_some() {
-                                cov.mixed_send_then_idle[idx] = true;
-                                match resumed_via {
-                                    Some(ResumeTrigger::Wake) => {
+                            if pending_send && let Some(trigger) = resumed_via {
+                                match trigger {
+                                    ResumeTrigger::Wake => {
                                         cov.mixed_send_wake_idle[idx] = true;
                                     }
-                                    Some(ResumeTrigger::Message) => {
+                                    ResumeTrigger::Message => {
                                         cov.mixed_send_message_idle[idx] = true;
                                     }
-                                    None => {}
                                 }
                             }
                             pending_send = false;
@@ -2675,16 +2670,12 @@ fn suites_cover_idle_reports_and_mixed_completion_forms() {
     for who in [Child, Nested] {
         let idx = who as usize;
         assert!(
-            covered.mixed_send_then_idle[idx],
-            "no played history exercised Run 1 send_message -> subsequent run -> Run 2 sender=system idle report for {who:?}"
-        );
-        assert!(
             covered.mixed_send_wake_idle[idx],
-            "no played history exercised Run 1 send_message -> child answer wake -> Run 2 sender=system idle report for {who:?}"
+            "no played history exercised run 1 send_message -> child answer wake -> run 2 sender=system idle report for {who:?}"
         );
         assert!(
             covered.mixed_send_message_idle[idx],
-            "no played history exercised Run 1 send_message -> message -> Run 2 sender=system idle report for {who:?}"
+            "no played history exercised run 1 send_message -> message -> run 2 sender=system idle report for {who:?}"
         );
     }
 }
