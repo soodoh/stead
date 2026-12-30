@@ -1058,6 +1058,30 @@ impl ChildPollState {
                     self.running_subagents.insert(id.clone());
                     if is_nested(id, &self.subagent_parents) {
                         self.woken_for_idle_report.insert(id.clone());
+                        if self.pending_cleared_cut_off_nested.contains(id)
+                            && !self.cut_off_awaiting_ancestor_resume.contains(id)
+                            && !self.has_popped_interrupt()
+                            && !self
+                                .in_flight_cleared_cut_off
+                                .values()
+                                .any(|ids| ids.contains(id))
+                            && !self.unread_live.iter().any(|step| {
+                                step.resumes(id)
+                                    || step_resumes_ancestor_of(
+                                        step,
+                                        id,
+                                        &self.subagent_parents,
+                                        None,
+                                    )
+                                    || (step.seen_by_poll
+                                        && !step.re_cut_off_pending_clear.contains(id)
+                                        && (step.cut_off_nested.contains(id)
+                                            || step.ends(id, &self.subagent_parents)))
+                            })
+                        {
+                            self.remove_pending_cleared_cut_off(id);
+                            cleared_cut_off_nested.insert(id.clone());
+                        }
                     }
                 } else if self.pending_clear_child_killed.contains(id) {
                     live.ignored_cut_off = true;
@@ -1175,6 +1199,7 @@ impl ChildPollState {
             self.scratch.woken_in_poll.insert(id.clone());
             if !superseded_by_later_clear {
                 self.stale_for_starter_wake.remove(&id);
+                self.clear_cut_off_awaiting_under(&id);
             }
         } else {
             self.woken_for_idle_report.remove(&id);
@@ -1265,9 +1290,27 @@ impl ChildPollState {
     /// per-poll scratch state so child transcripts never treat pre-stop messages as resumes.
     fn note_unread_live_stops(&mut self) {
         let mut cut_off = self.cut_off_nested.clone();
+        for id in &self.pending_cleared_cut_off_nested {
+            let re_cut_off = self.pending_clear_child_killed.contains(id)
+                || self
+                    .popped_interrupts
+                    .iter()
+                    .any(|popped| popped.re_cut_off_pending_clear.contains(id));
+            if !re_cut_off {
+                cut_off.remove(id);
+            }
+        }
         for idx in 0..self.unread_live.len() {
             let step = &self.unread_live[idx];
             step.apply_cut_off(&mut cut_off);
+            for id in &self.pending_cleared_cut_off_nested {
+                if step.cut_off_nested.contains(id)
+                    && !step.re_cut_off_pending_clear.contains(id)
+                    && !self.pending_clear_child_killed.contains(id)
+                {
+                    cut_off.remove(id);
+                }
+            }
             let rest = self.unread_live.iter().skip(idx + 1);
             cut_off.extend(self.unread_child_starts_cut_off_by(step, rest));
             self.scratch
@@ -1585,7 +1628,7 @@ impl ChildPollState {
                     .take_while(|step| step.call.is_none())
                     .position(|step| step.prompt.as_deref() == Some(text))
             {
-                let crosses_interrupt = self.has_popped_interrupt()
+                let crosses_interrupt = !self.popped_interrupts.is_empty()
                     || (self.popped_interrupt_awaiting_boundary && !just_handled_interrupt)
                     || self
                         .unread_live
@@ -2275,14 +2318,14 @@ impl ChildPollState {
         let parent_clear_idx = self.last_cleared_cut_off(conversation);
         let parent_pending_clear = self.pending_cleared_cut_off_nested.contains(conversation);
         if self.is_pre_stop(conversation, id, stopped_in_poll) {
-            if let Some(clear_idx) = parent_clear_idx {
-                if !self.propagate_clear_index_to_child(clear_idx, id) {
+            if parent_pending_clear {
+                self.propagate_pending_clear(conversation, id);
+                if self.is_stopped_or_under(conversation, stopped_by_child) {
                     self.running_subagents.remove(id);
                     self.insert_cut_off_nested(id.clone());
                 }
-            } else if parent_pending_clear {
-                self.propagate_pending_clear(conversation, id);
-                if self.is_stopped_or_under(conversation, stopped_by_child) {
+            } else if let Some(clear_idx) = parent_clear_idx {
+                if !self.propagate_clear_index_to_child(clear_idx, id) {
                     self.running_subagents.remove(id);
                     self.insert_cut_off_nested(id.clone());
                 }
@@ -2296,12 +2339,12 @@ impl ChildPollState {
         } else {
             self.clear_nested_stop(id, true);
             if !self.is_cleared_later(id) {
-                if let Some(clear_idx) = parent_clear_idx {
+                if parent_pending_clear {
+                    self.propagate_pending_clear(conversation, id);
+                } else if let Some(clear_idx) = parent_clear_idx {
                     self.unread_live[clear_idx]
                         .cleared_cut_off_nested
                         .insert(id.clone());
-                } else if parent_pending_clear {
-                    self.propagate_pending_clear(conversation, id);
                 }
             }
         }
@@ -2429,8 +2472,8 @@ impl ChildPollState {
         marked_post_clear_stop
     }
 
-    /// Propagates `starter`'s clear boundary (`last_cleared_cut_off` or
-    /// `pending_cleared_cut_off_nested`) to `child` when `child` is not already cleared later.
+    /// Propagates `starter`'s latest clear boundary (`pending_cleared_cut_off_nested` when
+    /// present, else `last_cleared_cut_off`) to `child` when `child` is not already cleared later.
     fn propagate_starter_clear_to_child(
         &mut self,
         starter: &NativeSessionId,
@@ -2439,10 +2482,10 @@ impl ChildPollState {
         if self.is_cleared_later(child) {
             return;
         }
-        if let Some(clear_idx) = self.last_cleared_cut_off(starter) {
-            self.propagate_clear_index_to_child(clear_idx, child);
-        } else if self.pending_cleared_cut_off_nested.contains(starter) {
+        if self.pending_cleared_cut_off_nested.contains(starter) {
             self.propagate_pending_clear(starter, child);
+        } else if let Some(clear_idx) = self.last_cleared_cut_off(starter) {
+            self.propagate_clear_index_to_child(clear_idx, child);
         }
     }
 
@@ -2609,12 +2652,11 @@ impl ChildPollState {
             .cut_off_nested
             .iter()
             .filter(|id| {
-                self.stopped_by_starter.contains(*id)
-                    || top_level_ancestor(id, parents).is_some_and(|top| {
-                        has_popped
-                            || self.stopped_subagents.contains(top)
-                            || self.stopped_while_idle.contains(top)
-                    })
+                top_level_ancestor(id, parents).is_some_and(|top| {
+                    has_popped
+                        || self.stopped_subagents.contains(top)
+                        || self.stopped_while_idle.contains(top)
+                })
             })
             .cloned()
             .collect();
@@ -2755,13 +2797,10 @@ impl ChildPollState {
         if !is_nested(id, &self.subagent_parents) {
             return None;
         }
-        let (start_idx, require_re_cut_off) = if let Some(clear_idx) = self.last_cleared_cut_off(id)
-        {
-            (clear_idx + 1, false)
-        } else if self.pending_cleared_cut_off_nested.contains(id) {
+        let (start_idx, require_re_cut_off) = if self.pending_cleared_cut_off_nested.contains(id) {
             (0, true)
         } else {
-            return None;
+            (self.last_cleared_cut_off(id)? + 1, false)
         };
         let mut stop_idx = None;
         let mut told = false;
@@ -2943,6 +2982,11 @@ impl ChildPollState {
         if re_interrupted {
             self.insert_cut_off_nested(nested.clone());
             self.interrupted_nested.insert(nested.clone());
+            if !self.has_active_stopped_nested_run(nested)
+                && !self.is_told_later_before_clear(nested)
+            {
+                self.stopped_while_idle.insert(nested.clone());
+            }
         }
         self.scratch.note_resumed(nested);
     }
@@ -3131,9 +3175,9 @@ impl ChildPollState {
                         && (step.cut_off_nested.contains(id) || step.ends(id, parents))
                 })
                 .map_or(0, |idx| idx + 1);
-            let ancestor_not_running = top_level_ancestor(id, parents).is_some_and(|top| {
-                !self.transcript_running.contains(top)
-                    && !self.scratch.completed_in_poll.contains(top)
+            let ancestor_not_running = !has_ancestor(id, parents, |ancestor| {
+                self.transcript_running.contains(ancestor)
+                    || self.scratch.completed_in_poll.contains(ancestor)
             });
             let in_flight_ancestor_calls: Vec<ToolCallId> = self
                 .scratch
@@ -3777,6 +3821,7 @@ impl ChildPollState {
                 self.running_nested.insert(conversation.clone());
             }
             self.woken_for_idle_report.insert(conversation.clone());
+            self.clear_cut_off_awaiting_under(conversation);
         } else if !has_popped_interrupt {
             if !self.take_unawaited_direct_answer(conversation) {
                 self.running_subagents.insert(conversation.clone());
