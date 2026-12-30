@@ -4,7 +4,7 @@
 //! - An [`Event`] whose kind is switched off, or that is about something the user is looking at, is
 //!   as if it never happened. Needs you is shown also to a user who is looking.
 //! - Each recipient has one live notification per object at most. A new one takes its place.
-//! - A live notification is taken away once it is handled: its Needs you item was settled, or the
+//! - A live notification is taken away once it is handled: its Needs you item was resolved, or the
 //!   user turned to a View of the object.
 
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ pub struct Event {
     /// The last message of the Thread's agent, if there is one.
     pub last_message: Option<String>,
     /// The id of the Needs you item that it is about, if it is about one.
-    pub needs_you: Option<String>,
+    pub needs_you_id: Option<String>,
 }
 
 /// A notification as the user sees it.
@@ -51,7 +51,7 @@ pub struct Notification {
     /// What happened, and on a second line how the agent's last message starts, if there is one.
     pub body: String,
     /// The id of the Needs you item that it is about, if it is about one.
-    pub needs_you: Option<String>,
+    pub needs_you_id: Option<String>,
 }
 
 impl From<&Event> for Notification {
@@ -68,7 +68,7 @@ impl From<&Event> for Notification {
             object: event.object.clone(),
             title,
             body: lines.join("\n"),
-            needs_you: event.needs_you.clone(),
+            needs_you_id: event.needs_you_id.clone(),
         }
     }
 }
@@ -151,8 +151,10 @@ impl Decisions {
             if !recipient.kinds.contains(&event.kind) {
                 continue;
             }
-            self.live
-                .insert((to.clone(), event.object.clone()), event.needs_you.clone());
+            self.live.insert(
+                (to.clone(), event.object.clone()),
+                event.needs_you_id.clone(),
+            );
             actions.push(Action::Deliver {
                 to,
                 notification: notification.clone(),
@@ -161,9 +163,9 @@ impl Decisions {
         actions
     }
 
-    /// The Needs you item with this id no longer waits, whoever settled it.
-    pub fn settled(&mut self, needs_you: &str) -> Vec<Action> {
-        self.withdraw(|_, item| item == Some(needs_you))
+    /// The Needs you item with this id no longer waits, whoever resolved it.
+    pub fn resolved(&mut self, id: &str) -> Vec<Action> {
+        self.withdraw(|_, item| item == Some(id))
     }
 
     /// The user turned to a View of this.
@@ -231,7 +233,6 @@ mod tests {
     use stead_protocol::thread::RunId;
     use stead_protocol::thread_log::ThreadId;
 
-    use super::super::sink::ALL_KINDS;
     use super::*;
 
     const NOW: i64 = 1_000_000;
@@ -254,13 +255,13 @@ mod tests {
             environment: None,
             reason: "Turn finished".to_owned(),
             last_message: None,
-            needs_you: None,
+            needs_you_id: None,
         }
     }
 
     fn asks(object: NotificationObject, item: &str) -> Event {
         Event {
-            needs_you: Some(item.to_owned()),
+            needs_you_id: Some(item.to_owned()),
             ..event(NotificationKind::NeedsYou, object)
         }
     }
@@ -342,8 +343,9 @@ mod tests {
     fn each_kind_has_a_switch_with_the_documented_default() {
         let mut decider = Decider::new();
         decider.settings = Notifications::default();
-        let shown: Vec<NotificationKind> = ALL_KINDS
-            .into_iter()
+        let shown: Vec<NotificationKind> = NotificationKind::ALL
+            .iter()
+            .copied()
             .filter(|&kind| !decider.happened(&event(kind, thread("t"))).is_empty())
             .collect();
         assert_eq!(
@@ -365,8 +367,9 @@ mod tests {
             run_finished: true,
             webhook: None,
         };
-        let shown: Vec<NotificationKind> = ALL_KINDS
-            .into_iter()
+        let shown: Vec<NotificationKind> = NotificationKind::ALL
+            .iter()
+            .copied()
             .filter(|&kind| !decider.happened(&event(kind, thread("t"))).is_empty())
             .collect();
         assert_eq!(
@@ -396,7 +399,7 @@ mod tests {
 
         let mut decider = Decider::new();
         decider.views = vec![view(true, NOW)];
-        for kind in ALL_KINDS {
+        for &kind in NotificationKind::ALL {
             let expected: &[&str] = match kind {
                 NotificationKind::NeedsYou => &["deliver 0/local t NeedsYou"],
                 _ => &[],
@@ -413,7 +416,7 @@ mod tests {
         decider.happened(&event(NotificationKind::TurnFinished, thread("t")));
 
         // The question's notification is no longer there to take away.
-        assert_eq!(golden(&decider.decisions.settled("item-1")), [""; 0]);
+        assert_eq!(golden(&decider.decisions.resolved("item-1")), [""; 0]);
         let looked = |id| ViewedObject::Thread {
             thread_id: ThreadId::new(id),
         };
@@ -424,19 +427,19 @@ mod tests {
         // Once it is gone, there is nothing more to take away.
         assert_eq!(golden(&decider.decisions.looked_at(&looked("t"))), [""; 0]);
         assert_eq!(
-            golden(&decider.decisions.settled("item-2")),
+            golden(&decider.decisions.resolved("item-2")),
             ["withdraw 0/local other"]
         );
     }
 
     #[test]
-    fn a_settled_item_takes_only_its_own_notification_away() {
+    fn a_resolved_item_takes_only_its_own_notification_away() {
         let mut decider = Decider::new();
         decider.happened(&asks(thread("t"), "first"));
         decider.happened(&asks(thread("t"), "second"));
-        assert_eq!(golden(&decider.decisions.settled("first")), [""; 0]);
+        assert_eq!(golden(&decider.decisions.resolved("first")), [""; 0]);
         assert_eq!(
-            golden(&decider.decisions.settled("second")),
+            golden(&decider.decisions.resolved("second")),
             ["withdraw 0/local t"]
         );
 
@@ -445,7 +448,7 @@ mod tests {
         };
         decider.happened(&asks(settings_error, "settings_error"));
         assert_eq!(
-            golden(&decider.decisions.settled("settings_error")),
+            golden(&decider.decisions.resolved("settings_error")),
             ["withdraw 0/local settings_error"]
         );
     }
@@ -466,7 +469,7 @@ mod tests {
             [""; 0]
         );
         assert_eq!(
-            golden(&decider.decisions.settled("item")),
+            golden(&decider.decisions.resolved("item")),
             ["withdraw 0/local t"]
         );
     }
@@ -499,7 +502,7 @@ mod tests {
         decider.audiences.push(Audience {
             sink: 1,
             recipients: vec![
-                browser("laptop", &ALL_KINDS),
+                browser("laptop", NotificationKind::ALL),
                 browser("phone", &[NotificationKind::NeedsYou]),
             ],
         });
@@ -521,7 +524,7 @@ mod tests {
         );
         // The phone still shows the question, which nothing took the place of there.
         assert_eq!(
-            golden(&decider.decisions.settled("item")),
+            golden(&decider.decisions.resolved("item")),
             ["withdraw 1/phone t"]
         );
 

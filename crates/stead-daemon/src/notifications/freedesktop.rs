@@ -160,10 +160,8 @@ struct Backend {
 /// What comes from the bus.
 enum Heard {
     Signal(Message),
-    /// The server came to the bus, or left it.
-    Server {
-        is_there: bool,
-    },
+    /// A server came to the bus, or left it.
+    ServerChanged,
 }
 
 impl Backend {
@@ -188,11 +186,8 @@ impl Backend {
                         (self.on_click)(click);
                     }
                 }
-                Either::Right((Some(Heard::Server { is_there }), _)) => {
-                    // Its ids start over, so one from before could be another program's by now.
-                    desktop.shown.clear();
-                    desktop.activation = None;
-                    if is_there {
+                Either::Right((Some(Heard::ServerChanged), _)) => {
+                    if desktop.keep_what_the_server_shows().await {
                         self.look_at_server().await;
                     } else {
                         set(
@@ -275,8 +270,10 @@ fn no_server(error: &zbus::Error) -> BackendState {
 /// One notification that shows, as far as the server has said.
 struct Shown {
     id: u32,
+    /// The server that gave it the id, by its name on the bus.
+    server: Option<String>,
     object: NotificationObject,
-    needs_you: Option<String>,
+    needs_you_id: Option<String>,
 }
 
 /// A connection to the session bus.
@@ -299,11 +296,7 @@ impl Desktop {
         let signals = signals
             .map(|signal| Some(Heard::Signal(signal)))
             .chain(stream::iter([None]));
-        let owners = owners.map(|owner| {
-            Some(Heard::Server {
-                is_there: owner.is_some(),
-            })
-        });
+        let owners = owners.map(|_| Some(Heard::ServerChanged));
         let heard = stream::select(signals, owners)
             .take_while(|heard| std::future::ready(heard.is_some()))
             .filter_map(std::future::ready);
@@ -314,6 +307,24 @@ impl Desktop {
             shown: Vec::new(),
             activation: None,
         })
+    }
+
+    /// Forgets what another server showed than the one that is there now. Its ids start over, so one
+    /// from before could be another program's by now. Returns whether there is a server.
+    ///
+    /// It asks the bus, because a change can be old news: showing a notification can start a server.
+    async fn keep_what_the_server_shows(&mut self) -> bool {
+        let bus = self.server.connection().call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &NAME,
+        );
+        let answer = bus.await.ok();
+        let now: Option<String> = answer.and_then(|answer| answer.body().deserialize().ok());
+        self.shown.retain(|shown| shown.server == now);
+        now.is_some()
     }
 
     /// The server's name and version. The bus starts one if it knows how to.
@@ -330,7 +341,7 @@ impl Desktop {
             object,
             title,
             body,
-            needs_you,
+            needs_you_id,
             ..
         } = notification;
         let body = if self.takes_markup {
@@ -343,9 +354,9 @@ impl Desktop {
         let hints: HashMap<&str, Variant<'_>> = HashMap::new();
         // The server's own choice of how long it shows.
         let expires = -1_i32;
-        let id: u32 = self
+        let answer = self
             .server
-            .call(
+            .call_method(
                 "Notify",
                 &(
                     "Stead",
@@ -359,12 +370,15 @@ impl Desktop {
                 ),
             )
             .await?;
+        let id: u32 = answer.body().deserialize()?;
+        let server = answer.header().sender().map(ToString::to_string);
         self.shown
             .retain(|shown| shown.id != id && shown.object != object);
         self.shown.push(Shown {
             id,
+            server,
             object,
-            needs_you,
+            needs_you_id,
         });
         Ok(())
     }
@@ -396,7 +410,7 @@ impl Desktop {
                 let shown = self.shown.iter().find(|shown| shown.id == id)?;
                 (action == DEFAULT_ACTION).then(|| NotificationClicked {
                     object: shown.object.clone(),
-                    needs_you: shown.needs_you.clone(),
+                    needs_you_id: shown.needs_you_id.clone(),
                     activation_token: activation
                         .filter(|(for_id, _)| *for_id == id)
                         .map(|(_, token)| token),
@@ -430,7 +444,7 @@ fn escape(text: &str) -> String {
 mod tests {
     use std::fs;
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command as Process, Stdio};
     use std::sync::mpsc::{Sender, channel};
     use std::time::Instant;
@@ -642,7 +656,7 @@ mod tests {
             object: thread(id),
             title: format!("Thread {id}"),
             body: body.to_owned(),
-            needs_you: None,
+            needs_you_id: None,
         }
     }
 
@@ -705,7 +719,7 @@ mod tests {
     fn a_click_carries_what_it_was_about_and_the_activation_token() {
         let (sink, server, clicks) = connected(false);
         let question = Notification {
-            needs_you: Some("item".to_owned()),
+            needs_you_id: Some("item".to_owned()),
             ..notification("a", "Question")
         };
         sink.deliver("local", &question);
@@ -719,7 +733,7 @@ mod tests {
             clicks.recv_timeout(PATIENCE).unwrap(),
             NotificationClicked {
                 object: thread("a"),
-                needs_you: Some("item".to_owned()),
+                needs_you_id: Some("item".to_owned()),
                 activation_token: Some("token".to_owned()),
             }
         );
@@ -735,7 +749,7 @@ mod tests {
             clicks.recv_timeout(PATIENCE).unwrap(),
             NotificationClicked {
                 object: thread("b"),
-                needs_you: None,
+                needs_you_id: None,
                 activation_token: None,
             }
         );
@@ -773,7 +787,7 @@ mod tests {
     struct Bus {
         daemon: Child,
         address: String,
-        _dir: TempDir,
+        dir: TempDir,
     }
 
     impl Bus {
@@ -783,6 +797,7 @@ mod tests {
             let socket = dir.path().join("bus");
             let address = format!("unix:path={}", socket.display());
             let config = dir.path().join("session.conf");
+            let services = dir.path().display();
             let policy =
                 r#"<allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>"#;
             fs::write(
@@ -791,7 +806,7 @@ mod tests {
                     r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig><type>session</type><listen>{address}</listen><auth>EXTERNAL</auth>
-<policy context="default">{policy}</policy></busconfig>"#
+<servicedir>{services}</servicedir><policy context="default">{policy}</policy></busconfig>"#
                 ),
             )
             .unwrap();
@@ -804,7 +819,7 @@ mod tests {
             let bus = Self {
                 daemon,
                 address,
-                _dir: dir,
+                dir,
             };
             bus.wait_for(&socket);
             Some(bus)
@@ -816,6 +831,18 @@ mod tests {
                 assert!(Instant::now() < deadline, "the bus never came up");
                 thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        /// Has the bus start a notification server when somebody wants one. It touches the file at the
+        /// returned path, for the test to start the server.
+        fn starts_servers(&self) -> PathBuf {
+            let wanted = self.dir.path().join("wanted");
+            let service = format!(
+                "[D-BUS Service]\nName={NAME}\nExec=/bin/touch {}\n",
+                wanted.display()
+            );
+            fs::write(self.dir.path().join(format!("{NAME}.service")), service).unwrap();
+            wanted
         }
 
         fn server(&self) -> Server {
@@ -876,5 +903,40 @@ mod tests {
         sink.withdraw("local", &thread("a"));
         sink.deliver("local", &notification("a", "Again"));
         assert_eq!(server.asked(), notify(0, "a", "Again"));
+    }
+
+    #[test]
+    fn keeps_track_of_what_it_shows_on_a_server_that_the_bus_starts_for_it() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("skipped: there is no `dbus-daemon` here");
+            return;
+        };
+        let address = bus.address.clone();
+        let connect = move || -> Pin<Box<dyn Future<Output = _>>> {
+            let address = address.clone();
+            Box::pin(async move { Builder::address(address.as_str()).build().await })
+        };
+        let (on_click, clicks) = clicks();
+        let sink = DesktopSink::start_with(Box::new(connect), on_click);
+        wait_for_state(&sink, |it| matches!(it, BackendState::Unavailable { .. }));
+
+        let wanted = bus.starts_servers();
+        sink.deliver("local", &notification("a", "Turn finished"));
+        sink.deliver("local", &notification("a", "Again"));
+        let deadline = Instant::now() + PATIENCE;
+        while !wanted.exists() {
+            assert!(Instant::now() < deadline, "nobody wanted a server");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let server = bus.server();
+        assert_eq!(server.asked(), notify(0, "a", "Turn finished"));
+        assert_eq!(server.asked(), notify(1, "a", "Again"));
+        // By now, the sink has heard that the server came.
+        wait_for_state(&sink, |it| *it == ready());
+        thread::sleep(Duration::from_millis(100));
+        server.send(Signal::ActionInvoked(1, "default"));
+        assert_eq!(clicks.recv_timeout(PATIENCE).unwrap().object, thread("a"));
+        sink.withdraw("local", &thread("a"));
+        assert_eq!(server.asked(), Asked::Close(1));
     }
 }

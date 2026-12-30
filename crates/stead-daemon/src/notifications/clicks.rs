@@ -117,7 +117,7 @@ mod tests {
             object: NotificationObject::Thread {
                 thread_id: ThreadId::new(id),
             },
-            needs_you: None,
+            needs_you_id: None,
             activation_token: Some(format!("token-{id}")),
         }
     }

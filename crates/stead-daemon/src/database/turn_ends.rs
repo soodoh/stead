@@ -17,6 +17,8 @@ pub struct TurnEnd {
     pub held: bool,
     /// When that wait is over, while it lasts.
     pub due_at: Option<Timestamp>,
+    /// When the last agent that ran in the background ended, since the last Turn started.
+    pub agents_ended_at: Option<Timestamp>,
     /// Whether a Delegated thread has finished its task.
     pub task_done: bool,
     /// Whether what a Delegated thread does now goes back to a message that the owner sent after it
@@ -24,7 +26,19 @@ pub struct TurnEnd {
     pub for_owner: bool,
 }
 
-const COLUMNS: &str = "thread_id, turn_id, held, due_at, task_done, for_owner";
+impl TurnEnd {
+    /// How the Thread stands once its last Turn no longer matters. How far a Delegated thread has
+    /// got with its task stays.
+    pub fn without_turn(&self) -> Self {
+        Self {
+            task_done: self.task_done,
+            for_owner: self.for_owner,
+            ..Self::default()
+        }
+    }
+}
+
+const COLUMNS: &str = "thread_id, turn_id, held, due_at, agents_ended_at, task_done, for_owner";
 
 /// How `thread_id` stands.
 pub fn get(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<TurnEnd> {
@@ -62,13 +76,14 @@ pub fn set(tx: &mut WriteTx<'_>, thread_id: &ThreadId, end: &TurnEnd) -> rusqlit
         return Ok(());
     }
     tx.prepare_cached(&format!(
-        "INSERT OR REPLACE INTO turn_ends ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        "INSERT OR REPLACE INTO turn_ends ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
     ))?
     .execute(params![
         thread_id.as_str(),
         end.turn_id.as_ref().map(TurnId::as_str),
         end.held,
         end.due_at.map(Timestamp::unix_millis),
+        end.agents_ended_at.map(Timestamp::unix_millis),
         end.task_done,
         end.for_owner,
     ])?;
@@ -82,8 +97,9 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<(ThreadId, TurnEnd)> {
             turn_id: row.get::<_, Option<String>>(1)?.map(TurnId::new),
             held: row.get(2)?,
             due_at: get_optional_timestamp(row, 3)?,
-            task_done: row.get(4)?,
-            for_owner: row.get(5)?,
+            agents_ended_at: get_optional_timestamp(row, 4)?,
+            task_done: row.get(5)?,
+            for_owner: row.get(6)?,
         },
     ))
 }

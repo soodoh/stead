@@ -48,6 +48,7 @@ use stead_protocol::{Timestamp, Ulid};
 use self::options::ModelChangeKind;
 pub use self::options::{AskedOption, ModelOptionsUpdate, OptionsState};
 use crate::harnesses::adapter::wire_access_level;
+use crate::notifications::StillRunning;
 use crate::threads::stead_messages::OPENING;
 
 /// A change of the model or effort that Steady asked the Harness for.
@@ -1129,13 +1130,7 @@ impl MappingState {
     /// Whether the Harness is known to have Background work. A Subagent that runs between two Turns
     /// is some, also on a Harness that doesn't report it as such.
     pub fn has_background_work(&self) -> bool {
-        let has_entries = matches!(
-            &self.background_work,
-            BackgroundWorkReport::Reported { entries } if !entries.is_empty()
-        );
-        let mut subagents = self.subagents.values();
-        has_entries
-            || self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
+        !self.background_entries().is_empty() || self.has_subagent_between_turns()
     }
 
     /// Whether agents work in the background: Subagents, or anything else that isn't just a command
@@ -1147,21 +1142,25 @@ impl MappingState {
                 BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
             )
         };
-        let mut subagents = self.subagents.values();
-        self.background_entries().iter().any(is_agent)
-            || self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
+        self.background_entries().iter().any(is_agent) || self.has_subagent_between_turns()
     }
 
-    /// How many commands and how many monitors run in the background, as far as the Harness says.
-    pub fn background_commands_and_monitors(&self) -> (usize, usize) {
+    /// Whether a Subagent runs while no Turn does.
+    fn has_subagent_between_turns(&self) -> bool {
+        let mut subagents = self.subagents.values();
+        self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
+    }
+
+    /// The commands and monitors that run in the background, as far as the Harness says.
+    pub fn still_running(&self) -> StillRunning {
         let count = |kind| {
             let entries = self.background_entries().iter();
             entries.filter(|entry| entry.kind == kind).count()
         };
-        (
-            count(BackgroundWorkKind::Command),
-            count(BackgroundWorkKind::Monitor),
-        )
+        StillRunning {
+            commands: count(BackgroundWorkKind::Command),
+            monitors: count(BackgroundWorkKind::Monitor),
+        }
     }
 
     fn background_entries(&self) -> &[BackgroundWork] {

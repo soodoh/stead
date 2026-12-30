@@ -118,7 +118,6 @@ use super::{
     usage_limit_resumes, worktrees,
 };
 use crate::needs_you::{self, Owner};
-use crate::notifications::NotificationFact;
 use crate::threads::index::created_at_from_id;
 use crate::threads::lifecycle::DeletedThread;
 
@@ -1066,9 +1065,6 @@ pub fn delete_with_options(
         environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;
         needs_you::resolve_all_of(tx, &Owner::Thread(thread_id.clone()), now)?;
-        tx.notify(NotificationFact::ThreadDeleted {
-            thread_id: thread_id.clone(),
-        });
         tx.git_targets_changed();
         tx.recheck_archive();
         tx.thread_deleted(thread_id);

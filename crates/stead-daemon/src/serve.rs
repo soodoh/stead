@@ -330,13 +330,12 @@ struct StartedHandles {
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
-    // before the Worktree cleanup monitor, the notification monitor, the automatic titles monitor,
-    // and then the quota monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
+    // before the Worktree cleanup monitor, the automatic titles monitor, and then the quota
+    // monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
     // settings' watcher, the Projects monitor, the Worktrees supervisor, the Harnesses and the
     // Terminals stop before the database closes, and that before the lock is released.
     forge: Option<forge::monitor::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
-    notify: Option<notifications::Monitor>,
     titles: Option<titles::Monitor>,
     quota: Option<quota::Monitor>,
     archive: Option<lifecycle::Monitor>,
@@ -355,6 +354,8 @@ struct Steady {
     forge_stopping: Arc<AtomicBool>,
     worktrees: Option<Arc<Worktrees>>,
     view_activity: Arc<ViewActivityTracker>,
+    /// After everything that has something to notify of, so that all of it goes out.
+    notify: Option<notifications::Monitor>,
     database: Option<Arc<Database>>,
     notifier: Notifier,
     /// Taken by the Harnesses when they start.
@@ -519,6 +520,7 @@ impl Recovery for Steady {
                 }
                 for deleted in &changes.deleted_thread_events {
                     on_thread_deleted(deleted.clone());
+                    notify_notifier.thread_deleted(&deleted.thread_id);
                     notifier.thread_deleted(deleted.clone());
                 }
                 connections.logs_changed(&changes.logs);

@@ -347,6 +347,7 @@ fn record_events_with_checkpoints(
     let mut ids = Ids::new(now);
     for event in events {
         let turn_was_owner = state.is_owner_turn();
+        let had_agents = state.has_background_agents();
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
@@ -426,8 +427,12 @@ fn record_events_with_checkpoints(
             is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
             turns::started(tx, thread_id, state.is_owner_turn())?;
         }
+        let has_agents = state.has_background_agents();
+        if had_agents && !has_agents {
+            turns::agents_ended(tx, thread_id, now)?;
+        }
         if let Some(turn_id) = completed_turn {
-            turns::completed(tx, thread_id, turn_id, now)?;
+            turns::completed(tx, thread_id, turn_id, has_agents, now)?;
         }
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;

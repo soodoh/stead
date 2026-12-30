@@ -202,7 +202,7 @@ pub fn resolve(tx: &mut WriteTx<'_>, id: &str, now: Timestamp) -> rusqlite::Resu
     environment_index::delete(tx, RECORD_KIND, id, now)?;
     let was_there = table::delete(tx, id)?;
     if was_there {
-        tx.notify(NotificationFact::NeedsYouSettled { id: id.to_owned() });
+        tx.notify(NotificationFact::NeedsYouResolved { id: id.to_owned() });
     }
     Ok(was_there)
 }

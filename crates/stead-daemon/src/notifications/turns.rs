@@ -7,8 +7,8 @@
 //! - then for [`GRACE`] more, in which the Harness may start a Turn for what came of it, or the
 //!   Thread be sent the results.
 //!
-//! A new Turn takes the place of the held one, and its own end is judged alike. An end that nothing
-//! ever held goes out at once.
+//! A new Turn takes the place of the held one, and its own end is judged alike. The wait also counts
+//! from an agent that ended just before the Turn did. An end that nothing holds goes out at once.
 //!
 //! A Delegated thread's end is its parent's business, so nobody is told of it. Here it only marks
 //! the task as done, after the same wait, for which every kind of Background work counts. What the
@@ -23,7 +23,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::thread::{ThreadParent, ThreadState};
 use stead_protocol::thread_log::{ThreadId, TurnId};
 
-use super::{NotificationFact, StillRunning};
+use super::NotificationFact;
 use crate::database::turn_ends::{self, TurnEnd};
 use crate::database::{WriteTx, harness_sessions, stead_messages, thread_queue, threads};
 use crate::usage_limits::after;
@@ -38,50 +38,69 @@ pub(crate) fn started(
     by_owner: bool,
 ) -> rusqlite::Result<()> {
     let end = turn_ends::get(tx, thread_id)?;
-    let started = TurnEnd {
+    let mut started = end.without_turn();
+    if by_owner {
         // A Turn that the Harness or Stead starts goes on with what the last one was for.
-        for_owner: if by_owner {
-            end.task_done
-        } else {
-            end.for_owner
-        },
-        task_done: end.task_done,
-        ..TurnEnd::default()
-    };
+        started.for_owner = end.task_done;
+    }
     if started != end {
         turn_ends::set(tx, thread_id, &started)?;
     }
     Ok(())
 }
 
-/// A Turn ended, and wasn't interrupted and didn't fail.
+/// The last agent that ran in the background ended, in a Turn or after it. The Harness may start a
+/// Turn for that.
+pub(crate) fn agents_ended(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let mut end = turn_ends::get(tx, thread_id)?;
+    end.agents_ended_at = Some(now);
+    turn_ends::set(tx, thread_id, &end)
+}
+
+/// A Turn ended, and wasn't interrupted and didn't fail. `has_agents` says whether agents work on in
+/// the background.
+///
+/// What holds the end is noted right away. It may be over by the time that [`settle`] looks, such as
+/// when Steady reads both after a restart.
 pub(crate) fn completed(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     turn_id: TurnId,
+    has_agents: bool,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     let mut end = turn_ends::get(tx, thread_id)?;
-    let is_task = is_delegated(tx, thread_id)? && !end.for_owner;
     end.turn_id = Some(turn_id);
-    end.held = is_task;
-    end.due_at = is_task.then(|| after(now, GRACE));
+    let grace_from = if is_delegated(tx, thread_id)? && !end.for_owner {
+        Some(now)
+    } else {
+        end.agents_ended_at
+    };
+    end.due_at = grace_from
+        .map(|from| after(from, GRACE))
+        .filter(|due_at| *due_at > now);
+    end.held = end.due_at.is_some() || has_agents || awaits_delegated(tx, thread_id)?;
     turn_ends::set(tx, thread_id, &end)
 }
 
-/// The end of the last Turn needs no telling: the owner has moved on from it, or something else
-/// came of it.
+/// Something else came of the last Turn's end, so it needs no telling.
 pub(crate) fn forget(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     let end = turn_ends::get(tx, thread_id)?;
     if end.turn_id.is_none() {
         return Ok(());
     }
-    let forgotten = TurnEnd {
-        task_done: end.task_done,
-        for_owner: end.for_owner,
-        ..TurnEnd::default()
-    };
-    turn_ends::set(tx, thread_id, &forgotten)
+    turn_ends::set(tx, thread_id, &end.without_turn())
+}
+
+/// The user archived the Thread, which marks it as done, and with it a Delegated thread's task.
+pub(crate) fn archived(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    let mut end = turn_ends::get(tx, thread_id)?.without_turn();
+    end.task_done |= is_delegated(tx, thread_id)?;
+    turn_ends::set(tx, thread_id, &end)
 }
 
 /// Emits [`NotificationFact::TurnFinished`] for each Turn whose end nothing holds any more, and
@@ -149,20 +168,16 @@ fn settle_one(
             return Ok(Settled::Waits(due_at));
         }
     }
-    let told = TurnEnd {
-        task_done: end.task_done || is_task,
-        for_owner: end.for_owner,
-        ..TurnEnd::default()
-    };
+    let mut told = end.without_turn();
+    told.task_done |= is_task;
     turn_ends::set(tx, thread_id, &told)?;
     if let Some(turn_id) = end.turn_id
         && !is_task
     {
-        let (commands, monitors) = mapping.background_commands_and_monitors();
         tx.notify(NotificationFact::TurnFinished {
             thread_id: thread_id.clone(),
             turn_id,
-            still_running: StillRunning { commands, monitors },
+            still_running: mapping.still_running(),
             at: now,
         });
     }

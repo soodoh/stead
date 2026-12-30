@@ -934,6 +934,8 @@ pub const MIGRATIONS: &[&str] = &[
         -- Whether something has held it up, and then when the wait after that is over.
         held INTEGER NOT NULL,
         due_at INTEGER,
+        -- When the last agent in the background ended, since the last Turn started.
+        agents_ended_at INTEGER,
         -- For a Delegated thread: whether it has finished its task, and whether what it does now
         -- goes back to a message that the owner sent after that.
         task_done INTEGER NOT NULL,

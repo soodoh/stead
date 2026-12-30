@@ -1066,7 +1066,7 @@ object: NotificationObject,
  * The key of the Environment index record of the Needs you item that the notification asked
  * about, if it was for one. The item may be gone by now.
  */
-needs_you?: string | null, 
+needs_you_id?: string | null, 
 /**
  * The token by which the client's window may take the focus, as in `XDG_ACTIVATION_TOKEN`, if
  * the desktop gave one.

@@ -99,7 +99,7 @@ impl Desktop {
             object: NotificationObject::Thread {
                 thread_id: thread_id.clone(),
             },
-            needs_you: None,
+            needs_you_id: None,
             activation_token: Some("token".to_owned()),
         };
         (self.on_click.lock().unwrap().as_ref().unwrap())(click.clone());
@@ -401,6 +401,53 @@ fn a_held_turn_goes_out_ten_seconds_after_the_last_subagent_also_over_a_restart(
 }
 
 #[test]
+fn a_subagent_that_ends_around_the_end_of_the_turn_leaves_time_for_a_turn_of_its_own() {
+    let home = Home::new();
+    let desktop = Desktop::default();
+    let puppet = Puppet::install(&home);
+    let _steady = home.start(desktop.options(&home));
+
+    // Right before it, and right after it in one go.
+    let (runs, none) = (background(&["local_agent"]), background(&[]));
+    let before = [vec![runs.clone(), none.clone()], answers("Started.")].concat();
+    let after = [vec![runs], answers("Started."), vec![none]].concat();
+    for (name, lines) in [("before", before), ("after", after)] {
+        let thread = titled(&home, name);
+        puppet.script(name, &lines);
+        thread.send(name);
+        thread.wait_for_turns(1);
+        desktop.stays_quiet();
+        puppet.emit(name, 1, &with(wakes_up(), answers("It worked.")));
+        desktop.wait_for(&[&format!("{name}: Turn finished / It worked.")]);
+    }
+}
+
+#[test]
+fn a_subagent_that_ends_while_steady_is_away_leaves_time_too() {
+    let home = Home::new();
+    let desktop = Desktop::default();
+    let puppet = Puppet::install(&home);
+    let steady = home.start(desktop.options(&home));
+    let thread = titled(&home, "Research");
+    puppet.script("go", &[]);
+    thread.send("go");
+    let is_start = |item: &Item| matches!(item.kind, ItemKind::TurnStarted { .. });
+    thread.wait_until("the start of the Turn", |items| items.iter().any(is_start));
+    let thread_id = thread.stop_with(steady);
+
+    let agent = background(&["local_agent"]);
+    puppet.emit("go", 1, &with(agent, answers("An agent looks into it.")));
+    puppet.emit("go", 2, &[background(&[])]);
+    let steady = home.start(desktop.options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    thread.wait_for_turns(1);
+    wait_for_background(&steady, &thread.thread_id, 0);
+    desktop.stays_quiet();
+    home.advance_clock(GRACE);
+    desktop.wait_for(&["Research: Turn finished / An agent looks into it."]);
+}
+
+#[test]
 fn a_message_of_the_owners_takes_the_place_of_a_held_turn() {
     let home = Home::new();
     let desktop = Desktop::default();
@@ -542,6 +589,31 @@ fn a_turn_is_held_until_its_delegated_threads_are_done_which_send_none_themselve
     desktop.wait_for(&["Child: Turn finished / As you wish."]);
     home.advance_clock(GRACE * 3);
     desktop.stays_quiet();
+}
+
+#[test]
+fn an_archived_delegated_thread_is_done_and_works_for_the_owner_from_then_on() {
+    let home = Home::new();
+    let desktop = Desktop::default();
+    let puppet = Puppet::install(&home);
+    let steady = home.start(desktop.options(&home));
+    let (parent, child) = (titled(&home, "Parent"), titled(&home, "Child"));
+    delegate(&steady, &parent.thread_id, &child.thread_id);
+    let command = background(&["local_bash"]);
+    puppet.script("task", &with(command, answers("Half done.")));
+    child.send("task");
+    child.wait_for_turns(1);
+
+    let archive = RequestBody::ThreadArchive {
+        thread_id: child.thread_id.clone(),
+    };
+    assert_eq!(result(&child.client, archive), ResponseBody::ThreadArchived);
+    puppet.script("plan", &answers("Never mind the child."));
+    parent.send("plan");
+    desktop.wait_for(&["Parent: Turn finished / Never mind the child."]);
+    puppet.script("again", &answers("As you wish."));
+    child.send("again");
+    desktop.wait_for(&["Child: Turn finished / As you wish."]);
 }
 
 #[test]

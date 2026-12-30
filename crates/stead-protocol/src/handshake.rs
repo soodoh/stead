@@ -7,7 +7,8 @@
 //!    [`ControlFrame::Rejected`](crate::ControlFrame::Rejected) with a [`RejectReason`].
 //!
 //! While the protocol major is 0, the two builds must match exactly. Capability flags
-//! travel, but nothing checks them yet.
+//! play no part in that. One can opt a client into frames that it wouldn't get otherwise, as
+//! [`CLICKS_CAPABILITY`](crate::notification::CLICKS_CAPABILITY) does.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;

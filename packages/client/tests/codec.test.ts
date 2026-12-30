@@ -110,7 +110,7 @@ describe("wire codec", () => {
 		const frame: ControlFrame = {
 			type: "notification_clicked",
 			object: { type: "thread", thread_id: "t" },
-			needs_you: "item",
+			needs_you_id: "item",
 		};
 		expect(decodeFrame(JSON.stringify(frame))).toEqual({
 			kind: "control",
@@ -119,7 +119,7 @@ describe("wire codec", () => {
 		for (const broken of [
 			{ type: "notification_clicked" },
 			{ ...frame, object: "t" },
-			{ ...frame, needs_you: 1 },
+			{ ...frame, needs_you_id: 1 },
 			{ ...frame, activation_token: {} },
 		]) {
 			expect(() => decodeFrame(JSON.stringify(broken))).toThrow(CodecError);

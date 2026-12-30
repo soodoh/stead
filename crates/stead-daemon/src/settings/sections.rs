@@ -28,6 +28,11 @@ macro_rules! choices {
         pub enum $name {
             $($(#[$value_doc])* $value,)+
         }
+
+        impl $name {
+            /// Every one of them.
+            pub const ALL: &[Self] = &[$(Self::$value,)+];
+        }
     )+};
 }
 

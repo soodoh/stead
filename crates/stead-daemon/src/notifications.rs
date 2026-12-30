@@ -55,8 +55,8 @@ pub enum NotificationFact {
         /// The Needs you item.
         item: Box<Item>,
     },
-    /// A Needs you item no longer waits, whoever settled it.
-    NeedsYouSettled {
+    /// A Needs you item no longer waits, whoever resolved it.
+    NeedsYouResolved {
         /// The item's id.
         id: String,
     },
@@ -86,11 +86,6 @@ pub enum NotificationFact {
         thread_id: ThreadId,
         /// When the resume succeeded.
         at: Timestamp,
-    },
-    /// A Thread was deleted.
-    ThreadDeleted {
-        /// The Thread that was deleted.
-        thread_id: ThreadId,
     },
     /// A Run failed.
     RunFailed {
@@ -182,13 +177,15 @@ pub fn log_facts() -> FactListener {
         NotificationFact::RunFinished { run_id, at, .. } => {
             tracing::info!(fact = "run_finished", %run_id, %at, "notification fact emitted");
         }
-        NotificationFact::NeedsYouSettled { .. } | NotificationFact::ThreadDeleted { .. } => {}
+        NotificationFact::NeedsYouResolved { .. } => {}
     })
 }
 
 /// What wakes the [`Monitor`].
 enum Wake {
     Fact(NotificationFact),
+    /// This Thread was deleted.
+    Deleted(ThreadId),
     /// The user turned to a View of this.
     Looked(ViewedObject),
     /// A Thread changed, which can release the end of a Turn.
@@ -204,6 +201,11 @@ impl Notifier {
     /// A fact was committed. Never blocks.
     pub fn fact(&self, fact: NotificationFact) {
         let _ = self.0.send(Wake::Fact(fact));
+    }
+
+    /// A Thread was deleted. Never blocks.
+    pub fn thread_deleted(&self, thread_id: &ThreadId) {
+        let _ = self.0.send(Wake::Deleted(thread_id.clone()));
     }
 
     /// The Environment index changed, as it does whenever a Thread does. Never blocks.
@@ -306,6 +308,11 @@ impl State {
                                 let actions = self.decisions.looked_at(&object);
                                 self.carry_out(actions);
                             }
+                            Wake::Deleted(thread_id) => {
+                                let object = NotificationObject::Thread { thread_id };
+                                let actions = self.decisions.deleted(&object);
+                                self.carry_out(actions);
+                            }
                             Wake::Changed => has_changed = true,
                             Wake::Stop => return,
                         }
@@ -339,10 +346,7 @@ impl State {
 
     fn happened(&mut self, fact: NotificationFact) {
         let actions = match fact {
-            NotificationFact::NeedsYouSettled { id } => self.decisions.settled(&id),
-            NotificationFact::ThreadDeleted { thread_id } => self
-                .decisions
-                .deleted(&NotificationObject::Thread { thread_id }),
+            NotificationFact::NeedsYouResolved { id } => self.decisions.resolved(&id),
             fact => {
                 let event = match self.context.database.read(|it| describe(it, &fact)) {
                     Ok(Some(event)) => event,
@@ -444,9 +448,7 @@ fn describe(connection: &Connection, fact: &NotificationFact) -> rusqlite::Resul
             NotificationKind::RunFinished,
             with_reason("Run finished", reason.as_deref()),
         ),
-        NotificationFact::NeedsYouSettled { .. } | NotificationFact::ThreadDeleted { .. } => {
-            Ok(None)
-        }
+        NotificationFact::NeedsYouResolved { .. } => Ok(None),
     }
 }
 
@@ -483,7 +485,7 @@ fn of_needs_you(connection: &Connection, item: &Item) -> rusqlite::Result<Option
             environment: None,
             reason: item.content.summary.clone().unwrap_or_default(),
             last_message: None,
-            needs_you: id,
+            needs_you_id: id,
         })),
     }
 }
@@ -494,7 +496,7 @@ fn of_object(
     object: NotificationObject,
     kind: NotificationKind,
     reason: String,
-    needs_you: Option<String>,
+    needs_you_id: Option<String>,
 ) -> rusqlite::Result<Option<Event>> {
     let (subject, last_message) = match &object {
         NotificationObject::Thread { thread_id } => {
@@ -527,7 +529,7 @@ fn of_object(
         environment: None,
         reason,
         last_message,
-        needs_you,
+        needs_you_id,
     }))
 }
 

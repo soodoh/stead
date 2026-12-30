@@ -51,7 +51,7 @@ pub struct NotificationClicked {
     /// The key of the Environment index record of the Needs you item that the notification asked
     /// about, if it was for one. The item may be gone by now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs_you: Option<String>,
+    pub needs_you_id: Option<String>,
     /// The token by which the client's window may take the focus, as in `XDG_ACTIVATION_TOKEN`, if
     /// the desktop gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

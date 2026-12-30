@@ -318,7 +318,7 @@ const CONTROL_FRAME_DECODERS: Record<
 			: undefined,
 	notification_clicked: (frame) =>
 		isTaggedObject(frame.object) &&
-		isOptionalString(frame.needs_you) &&
+		isOptionalString(frame.needs_you_id) &&
 		isOptionalString(frame.activation_token)
 			? (frame as ControlFrame)
 			: undefined,

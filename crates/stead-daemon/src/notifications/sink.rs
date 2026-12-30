@@ -9,16 +9,6 @@ use stead_protocol::notification::{NotificationClicked, NotificationObject};
 use super::decision::Notification;
 use crate::settings::sections::NotificationKind;
 
-/// Every kind of notification.
-pub const ALL_KINDS: [NotificationKind; 6] = [
-    NotificationKind::NeedsYou,
-    NotificationKind::TurnFinished,
-    NotificationKind::ThreadFailed,
-    NotificationKind::ResumedAtReset,
-    NotificationKind::RunFailed,
-    NotificationKind::RunFinished,
-];
-
 /// One that a [`Sink`] shows notifications to, such as one browser.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recipient {
@@ -33,7 +23,7 @@ impl Recipient {
     pub fn local() -> Self {
         Self {
             id: "local".to_owned(),
-            kinds: ALL_KINDS.into(),
+            kinds: NotificationKind::ALL.iter().copied().collect(),
         }
     }
 }
