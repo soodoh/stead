@@ -92,6 +92,15 @@ const failed = (): Job => macosJob("failure");
 const noRunner = (): Job =>
 	macosJob("cancelled", { ran: 15, runner: "", steps: [] });
 
+/** The jobs of a CI run that someone started by hand, not of the PR's own run. */
+const byHand = (...jobs: Job[]) => ({ byHand: jobs });
+/** A CI run's jobs. */
+type CiRun = Job[] | ReturnType<typeof byHand>;
+
+/** Where the fake `gh` finds its answer for `endpoint`. */
+const responseName = (endpoint: string): string =>
+	endpoint.replace(/[/?&=]/g, "_");
+
 /** A repository with a PR that changes OS-dependent code, and a fake of its Actions API. */
 const pullRequest = () => {
 	const root = temporaryDirectory();
@@ -144,12 +153,12 @@ const pullRequest = () => {
 
 	const respond = (endpoint: string, body: unknown) => {
 		writeFileSync(
-			join(api, endpoint.replace(/[/?&=]/g, "_")),
+			join(api, responseName(endpoint)),
 			typeof body === "string" ? body : JSON.stringify(body),
 		);
 	};
 	const runsEndpoint = (head: string) =>
-		`repos/${REPOSITORY}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}&per_page=100`;
+		`repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&per_page=100`;
 	const jobsEndpoint = (run: number) =>
 		`repos/${REPOSITORY}/actions/runs/${run}/jobs?filter=all&per_page=100`;
 	let runs = 0;
@@ -170,22 +179,24 @@ const pullRequest = () => {
 		respond,
 		/** Makes the API fail for `endpoint`. */
 		fail: (endpoint: string) => {
-			const file = join(api, endpoint.replace(/[/?&=]/g, "_"));
+			const file = join(api, responseName(endpoint));
 			rmSync(file);
 			writeFileSync(`${file}.fail`, "");
 		},
 		runsEndpoint,
 		jobsEndpoint,
 		/** Gives `head` one CI run for each list of jobs. */
-		ran: (head: string, ...jobsOfRuns: Job[][]) => {
-			const ids = jobsOfRuns.map((jobs) => {
+		ran: (head: string, ...ciRuns: CiRun[]) => {
+			const listed = ciRuns.map((run) => {
+				const jobs = Array.isArray(run) ? run : run.byHand;
 				runs += 1;
 				respond(jobsEndpoint(runs), { total_count: jobs.length, jobs });
-				return { id: runs };
+				const event = Array.isArray(run) ? "pull_request" : "workflow_dispatch";
+				return { id: runs, event };
 			});
 			respond(runsEndpoint(head), {
-				total_count: ids.length,
-				workflow_runs: ids,
+				total_count: listed.length,
+				workflow_runs: listed,
 			});
 		},
 		/** Commits `files` to the base. */
@@ -223,10 +234,7 @@ test("a base update after macOS passed skips macOS", () => {
 	pr.advanceBase({ "src/lib.rs": "newer\n" });
 	pr.updateBranch();
 
-	const { code, stdout } = pr.run();
-
-	expect(stdout).toContain(`macOS passed on ${pr.first}`);
-	expect(code).toBe(0);
+	expectSkip(pr.run(), pr.first);
 });
 
 /** Expects the script to say that macOS runs, for `reason`. */
@@ -249,9 +257,9 @@ const expectSkip = (
 };
 
 /** A PR whose first head has `jobs`, updated from a base that left OS-dependent code alone. */
-const updatedOnce = (...jobs: Job[][]) => {
+const updatedOnce = (...ciRuns: CiRun[]) => {
 	const pr = pullRequest();
-	pr.ran(pr.first, ...jobs);
+	pr.ran(pr.first, ...ciRuns);
 	pr.advanceBase({ "src/lib.rs": "newer\n" });
 	const update = pr.updateBranch();
 	return { ...pr, update };
@@ -325,6 +333,19 @@ test("the latest macOS job of a head counts, over all its runs", () => {
 
 	const broke = updatedOnce([passed(), failed()]);
 	expectMacos(broke.run(), `macOS failed on ${broke.first}`);
+});
+
+test("a macOS failure in a run by hand counts", () => {
+	const pr = updatedOnce([passed()]);
+	pr.ran(pr.update, byHand(failed()));
+
+	expectMacos(pr.run(), `macOS failed on ${pr.update}`);
+});
+
+test("a macOS pass in a run by hand isn't a pass of the PR", () => {
+	const pr = updatedOnce(byHand(passed()));
+
+	expectMacos(pr.run(), "isn't a merge of the base");
 });
 
 test("several base updates in a row are compared with the head that passed", () => {
@@ -412,14 +433,19 @@ test("macOS runs after a merge of a branch other than the base", () => {
 	expectMacos(pr.run(), `${merge} merges a commit that isn't on the base`);
 });
 
+type Listing = "runs" | "jobs";
+/** The endpoint that lists the first head's runs, or the jobs of its run. */
+const listingEndpoint = (
+	pr: ReturnType<typeof pullRequest>,
+	what: Listing,
+): string => (what === "runs" ? pr.runsEndpoint(pr.first) : pr.jobsEndpoint(1));
+
 test.each([
 	["the runs can't be listed", "runs"],
 	["a run's jobs can't be listed", "jobs"],
-])("macOS runs when %s", (_, what) => {
+] as const)("macOS runs when %s", (_, what) => {
 	const pr = updatedOnce([passed()]);
-	const endpoint =
-		what === "runs" ? pr.runsEndpoint(pr.first) : pr.jobsEndpoint(1);
-	pr.fail(endpoint);
+	pr.fail(listingEndpoint(pr, what));
 
 	expectMacos(pr.run(), "couldn't read the CI runs");
 });
@@ -431,15 +457,15 @@ test.each([
 	["jobs", "not JSON"],
 	["runs", { message: "Server Error" }],
 	["jobs", { message: "Server Error" }],
-])("macOS runs when the listing of %s is incomplete: %j", (what, body) => {
-	const pr = updatedOnce([passed()]);
-	pr.respond(
-		what === "runs" ? pr.runsEndpoint(pr.first) : pr.jobsEndpoint(1),
-		body,
-	);
+] as const)(
+	"macOS runs when the listing of %s is incomplete: %j",
+	(what, body) => {
+		const pr = updatedOnce([passed()]);
+		pr.respond(listingEndpoint(pr, what), body);
 
-	expectMacos(pr.run(), "couldn't read the CI runs");
-});
+		expectMacos(pr.run(), "couldn't read the CI runs");
+	},
+);
 
 test("macOS runs when git can't read the history", () => {
 	const pr = updatedOnce([passed()]);
