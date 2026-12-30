@@ -19,11 +19,144 @@ type Driver = AppDriver<SteadTui>;
 /// The time zone the Device is in.
 const TIME_ZONE: &str = "America/New_York";
 
+/// 24 hourly buckets matching [`past_day`] in `America/New_York` (EST, UTC-5).
+fn hourly_buckets() -> Vec<Value> {
+    (0..24)
+        .map(|offset| {
+            let start_ms = 1_798_027_200_000_i64 + offset * 3_600_000;
+            let end_ms = start_ms + 3_600_000;
+            let start = stead_protocol::Timestamp::from_unix_millis(start_ms).unwrap();
+            let end = stead_protocol::Timestamp::from_unix_millis(end_ms).unwrap();
+            let local = 7 + offset;
+            let (local_date, local_hour) = if local < 24 {
+                ("2026-12-23", local)
+            } else {
+                ("2026-12-24", local - 24)
+            };
+            json!({
+                "start": start,
+                "end": end,
+                "local_date": local_date,
+                "local_hour": local_hour,
+            })
+        })
+        .collect()
+}
+
+fn series_points(points: &[(u64, u64); 24]) -> Vec<Value> {
+    points
+        .iter()
+        .map(|&(tokens, cost_nanos)| json!({ "tokens": tokens, "cost_nanos": cost_nanos }))
+        .collect()
+}
+
+/// A daily report covering 7 days (8 rolling calendar buckets) for range-switch tests.
+fn a_daily_report() -> Value {
+    let mut report = a_report();
+    let buckets: Vec<Value> = (0..8)
+        .map(|day| {
+            let date = format!("2026-12-{:02}", 17 + day);
+            let start_ms = 1_797_483_600_000_i64 + day * 86_400_000;
+            let end_ms = start_ms + 86_400_000;
+            let start = stead_protocol::Timestamp::from_unix_millis(start_ms).unwrap();
+            let end = stead_protocol::Timestamp::from_unix_millis(end_ms).unwrap();
+            json!({ "start": start, "end": end, "local_date": date })
+        })
+        .collect();
+    let claude = [
+        (50_000, 400_000_000_u64),
+        (180_000, 1_500_000_000),
+        (90_000, 700_000_000),
+        (220_000, 1_800_000_000),
+        (60_000, 500_000_000),
+        (140_000, 1_100_000_000),
+        (110_000, 900_000_000),
+        (137_200, 1_100_000_000),
+    ];
+    let pi = [
+        (20_000, 300_000_000_u64),
+        (10_000, 150_000_000),
+        (60_000, 1_100_000_000),
+        (30_000, 500_000_000),
+        (50_000, 900_000_000),
+        (26_800, 490_000_000),
+        (15_000, 250_000_000),
+        (35_000, 650_000_000),
+    ];
+    report["buckets"] = Value::Array(buckets);
+    report["series"] = json!([
+        {
+            "harness": "claude",
+            "points": claude.iter().map(|&(t, c)| json!({ "tokens": t, "cost_nanos": c })).collect::<Vec<_>>(),
+        },
+        {
+            "harness": "pi",
+            "points": pi.iter().map(|&(t, c)| json!({ "tokens": t, "cost_nanos": c })).collect::<Vec<_>>(),
+        },
+    ]);
+    report
+}
+
 /// A day's use of Claude and Pi: $12.34 and 1,234,000 tokens.
 fn a_report() -> Value {
+    let claude: [(u64, u64); 24] = [
+        (20_000, 160_000_000),
+        (80_000, 640_000_000),
+        (150_000, 1_200_000_000),
+        (90_000, 720_000_000),
+        (30_000, 240_000_000),
+        (10_000, 80_000_000),
+        (60_000, 480_000_000),
+        (110_000, 900_000_000),
+        (40_000, 320_000_000),
+        (20_000, 160_000_000),
+        (5_000, 40_000_000),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (15_000, 120_000_000),
+        (45_000, 360_000_000),
+        (95_000, 780_000_000),
+        (130_000, 1_060_000_000),
+        (50_000, 400_000_000),
+        (20_000, 160_000_000),
+        (10_000, 80_000_000),
+        (5_000, 60_000_000),
+        (2_200, 40_000_000),
+    ];
+    let pi: [(u64, u64); 24] = [
+        (0, 0),
+        (10_000, 180_000_000),
+        (5_000, 90_000_000),
+        (25_000, 440_000_000),
+        (40_000, 700_000_000),
+        (35_000, 620_000_000),
+        (15_000, 260_000_000),
+        (5_000, 90_000_000),
+        (20_000, 350_000_000),
+        (10_000, 180_000_000),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (5_000, 90_000_000),
+        (15_000, 260_000_000),
+        (30_000, 520_000_000),
+        (10_000, 180_000_000),
+        (5_000, 90_000_000),
+        (0, 0),
+        (5_000, 90_000_000),
+        (6_800, 120_000_000),
+        (5_000, 80_000_000),
+        (0, 0),
+        (0, 0),
+    ];
     json!({
-        "buckets": [],
-        "series": [],
+        "buckets": hourly_buckets(),
+        "series": [
+            { "harness": "claude", "points": series_points(&claude) },
+            { "harness": "pi", "points": series_points(&pi) },
+        ],
         "totals": { "turns": 42, "tokens": 1_234_000, "cost_nanos": 12_340_000_000_u64 },
         "tokens_by_type": {
             "input": 200_000,
@@ -42,8 +175,15 @@ fn a_report() -> Value {
             { "harness": "claude", "turns": 30, "tokens": 987_200, "cost_nanos": 8_000_000_000_u64 },
             { "harness": "pi", "turns": 12, "tokens": 246_800, "cost_nanos": 4_340_000_000_u64 },
         ],
-        "by_model": [],
-        "by_day": [],
+        "by_model": [
+            { "model": "claude-sonnet-4", "harness": "claude", "turns": 20, "tokens": 387_200, "cost_nanos": 6_500_000_000_u64 },
+            { "model": "pi-coder", "harness": "pi", "turns": 12, "tokens": 246_800, "cost_nanos": 4_340_000_000_u64 },
+            { "model": "claude-haiku-4", "harness": "claude", "turns": 10, "tokens": 600_000, "cost_nanos": 1_500_000_000_u64 },
+        ],
+        "by_day": [
+            { "day": "2026-12-23", "turns": 18, "tokens": 734_000, "cost_nanos": 4_840_000_000_u64 },
+            { "day": "2026-12-24", "turns": 24, "tokens": 500_000, "cost_nanos": 7_500_000_000_u64 },
+        ],
         "cache_savings_nanos": 9_000_000_000_u64,
         "unpriced_turns": 3,
     })
@@ -349,6 +489,65 @@ fn bar_color(driver: &Driver, text: &str) -> Color {
     bar.unwrap_or_else(|| panic!("no bar with {text:?}")).fg
 }
 
+/// Whether any cell in the screen has a braille pattern character in `color`.
+fn has_braille_color(driver: &Driver, color: Color) -> bool {
+    let buffer = driver.buffer();
+    buffer.content.iter().any(|cell| {
+        cell.fg == color
+            && cell
+                .symbol()
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+    })
+}
+
+#[test]
+fn the_timeline_draws_one_braille_line_per_harness_and_switches_to_daily_buckets() {
+    let steady = FakeSteady::new();
+    let project = json!({ "path": "/work/stead", "title": "stead" });
+    steady.upsert_index_record("project", "stead", project);
+    let thread = json!({
+        "cwd": "/work/stead",
+        "title": "Fix the build",
+        "profile": "claude",
+        "state": "idle",
+        "project_id": "stead",
+        "updated_at": "2026-12-24T11:00:00.000Z",
+    });
+    steady.upsert_index_record("thread", "fix", thread);
+    steady.append_thread_log(&ThreadId::new("fix"), []);
+    steady.respond_with(|body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::UsageReport(request) => match request.bucket {
+            stead_protocol::usage_report::UsageBucket::Hour => Some(answer(a_report())),
+            stead_protocol::usage_report::UsageBucket::Day => Some(answer(a_daily_report())),
+            _ => None,
+        },
+        _ => None,
+    });
+
+    let mut driver = open(&steady);
+    assert_shows(&driver, "Hourly timeline");
+    assert_shows(&driver, "07:00");
+    assert_shows(&driver, "06:00");
+    assert!(has_braille_color(&driver, Color::Rgb(0xd9, 0x77, 0x57)));
+    assert!(has_braille_color(&driver, Color::Rgb(0x7a, 0xa2, 0xf7)));
+
+    driver.save_config("[harness.pi]\ncolor = \"#00ff00\"\nlabel = \"Pie\"");
+    assert!(has_braille_color(&driver, Color::Rgb(0, 255, 0)));
+    assert_shows(&driver, "Pie");
+
+    choose(&mut driver, 1);
+    arrive(&mut driver);
+    assert_shows(&driver, "Daily timeline");
+    assert_shows(&driver, "12-17");
+    assert_shows(&driver, "12-24");
+    assert_eq!(
+        asked(&steady).pop().unwrap().bucket,
+        stead_protocol::usage_report::UsageBucket::Day
+    );
+}
+
 #[test]
 fn a_share_has_its_harnesses_color_and_name_from_config_toml() {
     let steady = a_steady_that_reports(a_report());
@@ -433,12 +632,125 @@ fn the_quota_tab_asks_for_nothing_and_has_no_unit() {
     let steady = a_steady_that_reports(a_report());
     let mut driver = start(&steady, ClientState::default());
     driver.open_page(PageRoute::page(Page::Usage));
-    press(&mut driver, "t");
+    press(&mut driver, "tm");
     assert_hides(&driver, "t tokens");
+    assert_hides(&driver, "m by day");
     driver.key(KeyCode::Tab);
     arrive(&mut driver);
     assert_eq!(asked(&steady), [past_day()]);
     assert_shows(&driver, "API estimate");
+    assert_shows(&driver, "By model");
+}
+
+/// The screen's row indices containing each needle, asserting strictly ascending vertical order.
+#[track_caller]
+fn assert_order(driver: &Driver, needles: &[&str]) {
+    let screen = driver.screen();
+    let mut previous = None;
+    for needle in needles {
+        let row = screen
+            .lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} in:\n{screen}"));
+        if let Some(prev) = previous {
+            assert!(
+                row > prev,
+                "expected {needle:?} (row {row}) below previous row {prev} in:\n{screen}"
+            );
+        }
+        previous = Some(row);
+    }
+}
+
+#[test]
+fn m_toggles_model_and_day_tables_sorted_by_current_unit() {
+    let steady = a_steady_that_reports(a_report());
+    let mut driver = open(&steady);
+
+    assert_shows(&driver, "By model");
+    assert_shows(&driver, "m by day");
+    assert_order(
+        &driver,
+        &["Model", "claude-sonnet-4", "pi-coder", "claude-haiku-4"],
+    );
+    assert_eq!(
+        line_with(&driver, "claude-sonnet-4"),
+        "claude-sonnet-4 claude 20 387.2k $6.50"
+    );
+    assert_eq!(
+        line_with(&driver, "pi-coder"),
+        "pi-coder pi 12 246.8k $4.34"
+    );
+    assert_eq!(
+        line_with(&driver, "claude-haiku-4"),
+        "claude-haiku-4 claude 10 600k $1.50"
+    );
+
+    // Toggling to tokens re-sorts By model descending by tokens.
+    press(&mut driver, "t");
+    assert_order(
+        &driver,
+        &["Model", "claude-haiku-4", "claude-sonnet-4", "pi-coder"],
+    );
+
+    // Toggling breakdown to Day shows day, tokens, cost sorted by tokens.
+    press(&mut driver, "m");
+    assert_shows(&driver, "By day");
+    assert_shows(&driver, "m by model");
+    assert_hides(&driver, "By model");
+    assert_hides(&driver, "claude-sonnet-4");
+    assert_order(&driver, &["Day", "2026-12-23", "2026-12-24"]);
+    assert_eq!(line_with(&driver, "2026-12-23"), "2026-12-23 734k $4.84");
+    assert_eq!(line_with(&driver, "2026-12-24"), "2026-12-24 500k $7.50");
+
+    // Toggling back to cost re-sorts By day descending by cost.
+    press(&mut driver, "t");
+    assert_order(&driver, &["Day", "2026-12-24", "2026-12-23"]);
+    assert_app_snapshots!(driver, "by_day");
+
+    // Toggling back to Model keeps the cost sort order without asking Steady again.
+    press(&mut driver, "m");
+    assert_shows(&driver, "By model");
+    assert_order(
+        &driver,
+        &["Model", "claude-sonnet-4", "pi-coder", "claude-haiku-4"],
+    );
+    assert_eq!(asked(&steady), [past_day()]);
+}
+
+#[test]
+fn handles_empty_model_single_bucket_and_unpriced_chart() {
+    let report = json!({
+        "buckets": [
+            {
+                "start": "2026-12-24T11:00:00.000Z",
+                "end": "2026-12-24T12:00:00.000Z",
+                "local_date": "2026-12-24",
+                "local_hour": 6,
+            }
+        ],
+        "series": [
+            { "harness": "codex", "points": [{ "tokens": 500, "cost_nanos": 0 }] }
+        ],
+        "totals": { "turns": 1, "tokens": 500, "cost_nanos": 0 },
+        "tokens_by_type": { "input": 400, "cache_read": 0, "cache_write": 0, "output": 100 },
+        "cost_by_type": {
+            "input_nanos": 0, "cache_read_nanos": 0, "cache_write_nanos": 0,
+            "output_nanos": 0, "unsplit_nanos": 0,
+        },
+        "by_harness": [{ "harness": "codex", "turns": 1, "tokens": 500, "cost_nanos": 0 }],
+        "by_model": [{ "model": "", "harness": "codex", "turns": 1, "tokens": 500, "cost_nanos": 0 }],
+        "by_day": [{ "day": "2026-12-24", "turns": 1, "tokens": 500, "cost_nanos": 0 }],
+        "cache_savings_nanos": 0,
+        "unpriced_turns": 1,
+    });
+    let steady = a_steady_that_reports(report);
+    let driver = open(&steady);
+    assert_shows(&driver, "Hourly timeline");
+    assert_shows(&driver, "06:00");
+    assert_shows(&driver, "$0.01");
+    assert_shows(&driver, "unknown");
+    assert_shows(&driver, "1 Turn had no price");
 }
 
 #[test]
@@ -446,14 +758,14 @@ fn figures_that_do_not_fit_scroll_and_there_is_nothing_to_search() {
     let steady = a_steady_that_reports(a_report());
     let mut driver = open(&steady);
     driver.resize(SIZES[2]);
-    assert_hides(&driver, "unsplit");
-    press(&mut driver, "jjjjjjjjjjjjjjjj");
-    assert_shows(&driver, "unsplit");
+    assert_hides(&driver, "claude-haiku-4");
+    press(&mut driver, &"j".repeat(30));
+    assert_shows(&driver, "claude-haiku-4");
     assert_hides(&driver, "API estimate");
     assert_app_snapshots!(driver, "scrolled");
-    // It ends with the last line at the bottom, so one up shows.
+    // It ends with the last line at the bottom, so one up hides it.
     press(&mut driver, "k");
-    assert_hides(&driver, "unsplit");
+    assert_hides(&driver, "claude-haiku-4");
 
     let wheel = |kind| MouseEvent {
         kind,
@@ -461,14 +773,14 @@ fn figures_that_do_not_fit_scroll_and_there_is_nothing_to_search() {
         row: 8,
         modifiers: KeyModifiers::NONE,
     };
-    for _ in 0..9 {
+    for _ in 0..30 {
         driver.mouse(wheel(MouseEventKind::ScrollUp));
     }
     assert_shows(&driver, "API estimate");
-    for _ in 0..9 {
+    for _ in 0..30 {
         driver.mouse(wheel(MouseEventKind::ScrollDown));
     }
-    assert_shows(&driver, "unsplit");
+    assert_shows(&driver, "claude-haiku-4");
 
     press(&mut driver, "/x");
     assert_hides(&driver, "/x");

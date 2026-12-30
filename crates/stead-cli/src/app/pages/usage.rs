@@ -5,18 +5,21 @@
 //! again when the filters change, when it is opened or reconnected, and every
 //! [minute](REFRESH_MILLIS) while it shows.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use ratatui::style::Color;
 use stead_client::RequestId;
 use stead_protocol::request::{Outcome, Page, RequestBody, ResponseBody};
-use stead_protocol::usage_report::{UsageBucket, UsageReport, UsageReportRequest};
+use stead_protocol::usage_report::{
+    UsageBucket, UsageBucketBoundary, UsageReport, UsageReportRequest,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use super::cost::{self, apportion};
 use super::route::PageTab;
 use crate::app::filter_bar::Filter;
-use crate::app::outline::{Block, Emphasis, Figures, Portion};
+use crate::app::outline::{Block, Chart, Column, Emphasis, Figures, Portion, Series, Table};
 use crate::app::{App, ConnectionState, Effect, Focus, ViewState};
 use crate::config::View;
 use crate::text::one_line;
@@ -56,6 +59,8 @@ pub(crate) struct Usage {
     pub(crate) time_zone: String,
     /// Whether the figures are tokens rather than cost.
     in_tokens: bool,
+    /// Whether the breakdown table groups by day rather than by model.
+    by_day: bool,
     /// What was asked for last, while the tab shows.
     asked: Option<Asked>,
     /// The last answer, and what it answers. A refusal is its message.
@@ -70,6 +75,7 @@ impl Default for Usage {
         Self {
             time_zone: "UTC".to_owned(),
             in_tokens: false,
+            by_day: false,
             asked: None,
             answer: None,
             harnesses: BTreeSet::new(),
@@ -115,10 +121,12 @@ impl Usage {
             Outcome::Result(_) => return,
         };
         asked.is_answered = true;
-        if let Ok(report) = &answer {
+        let answer = answer.map(|report| {
             let harnesses = report.by_harness.iter().map(|it| it.harness.clone());
             self.harnesses.extend(harnesses);
-        }
+            // Merged on arrival (and across Environments once more connect) rather than per frame.
+            cost::merge([&report])
+        });
         self.answer = Some((asked.query.clone(), answer));
     }
 }
@@ -145,6 +153,11 @@ impl ViewState<'_> {
             .map(|(harness, name)| (*harness, name.as_str()))
             .collect();
         vec![range, Filter::many(HARNESS, "Harness", &harnesses)]
+    }
+
+    fn harness_color(&self, harness: &str) -> Option<Color> {
+        let look = self.loaded.config.harness.get(harness);
+        look.and_then(|look| look.color).map(|color| color.0)
     }
 
     fn harness_name(&self, harness: &str) -> String {
@@ -176,6 +189,15 @@ impl ViewState<'_> {
         }
     }
 
+    /// What the key that switches the breakdown table switches to.
+    pub(super) fn other_breakdown(&self) -> &'static str {
+        if self.usage.by_day {
+            "by model"
+        } else {
+            "by day"
+        }
+    }
+
     /// The tab's figures, or what it says while it has none.
     pub(super) fn cost_figures(&self) -> Result<Figures, String> {
         let query = self.usage_query();
@@ -185,8 +207,7 @@ impl ViewState<'_> {
         };
         let scroll = self.page_state.scroll;
         let report = match answer {
-            // Merged even while there is only the one, as more Environments connect.
-            Ok(report) => cost::merge([report]),
+            Ok(report) => report,
             Err(why) => {
                 let title = "Steady couldn't report usage:".to_owned();
                 let text = vec![(title, Emphasis::Strong), (one_line(why), Emphasis::Plain)];
@@ -204,7 +225,7 @@ impl ViewState<'_> {
             return Err(format!("No Turns in the past {period}."));
         }
         Ok(Figures {
-            blocks: self.cost_blocks(&report, &period),
+            blocks: self.cost_blocks(report, &period),
             scroll,
         })
     }
@@ -237,11 +258,10 @@ impl ViewState<'_> {
 
         let harnesses = report.by_harness.iter().map(|it| {
             let value = if in_tokens { it.tokens } else { it.cost_nanos };
-            let look = self.loaded.config.harness.get(&it.harness);
             Portion {
                 name: self.harness_name(&it.harness),
                 glyph: '█',
-                color: look.and_then(|look| look.color).map(|color| color.0),
+                color: self.harness_color(&it.harness),
                 value,
                 figure: figure(value),
                 percent: String::new(),
@@ -304,16 +324,199 @@ impl ViewState<'_> {
         });
         let title = if in_tokens { "Tokens" } else { "Cost" };
 
-        vec![
+        let mut blocks = vec![
             Block::Text(head),
             Block::Shares(with_percents(harnesses.collect())),
-            Block::Stats(
-                stats
-                    .map(|(label, figure)| (label.to_owned(), figure))
-                    .into(),
-            ),
-            Block::Whole(format!("{title} by type"), with_percents(by_kind.collect())),
-        ]
+        ];
+        if let Some(chart) = self.cost_chart(report, figure) {
+            blocks.push(Block::Chart(chart));
+        }
+        blocks.push(Block::Stats(
+            stats
+                .map(|(label, figure)| (label.to_owned(), figure))
+                .into(),
+        ));
+        blocks.push(Block::Whole(
+            format!("{title} by type"),
+            with_percents(by_kind.collect()),
+        ));
+        if let Some(table) = self.cost_table(report) {
+            blocks.push(Block::Table(table));
+        }
+        blocks
+    }
+
+    fn cost_table(&self, report: &UsageReport) -> Option<Table> {
+        let in_tokens = self.usage.in_tokens;
+        if self.usage.by_day {
+            if report.by_day.is_empty() {
+                return None;
+            }
+            let mut rows: Vec<_> = report.by_day.iter().collect();
+            rows.sort_by_key(|row| {
+                let (primary, secondary) = if in_tokens {
+                    (row.tokens, row.cost_nanos)
+                } else {
+                    (row.cost_nanos, row.tokens)
+                };
+                (
+                    Reverse(primary),
+                    Reverse(secondary),
+                    Reverse(row.day.as_str()),
+                )
+            });
+            return Some(Table {
+                title: "By day".to_owned(),
+                columns: vec![
+                    Column {
+                        header: "Day".to_owned(),
+                        align_right: false,
+                        sorted: false,
+                    },
+                    Column {
+                        header: "Tokens".to_owned(),
+                        align_right: true,
+                        sorted: in_tokens,
+                    },
+                    Column {
+                        header: "Cost".to_owned(),
+                        align_right: true,
+                        sorted: !in_tokens,
+                    },
+                ],
+                rows: rows
+                    .into_iter()
+                    .map(|row| vec![row.day.clone(), count(row.tokens), money(row.cost_nanos)])
+                    .collect(),
+            });
+        }
+        if report.by_model.is_empty() {
+            return None;
+        }
+        let mut rows: Vec<_> = report.by_model.iter().collect();
+        rows.sort_by_key(|row| {
+            let (primary, secondary) = if in_tokens {
+                (row.tokens, row.cost_nanos)
+            } else {
+                (row.cost_nanos, row.tokens)
+            };
+            (
+                Reverse(primary),
+                Reverse(secondary),
+                row.model.as_str(),
+                row.harness.as_str(),
+            )
+        });
+        Some(Table {
+            title: "By model".to_owned(),
+            columns: vec![
+                Column {
+                    header: "Model".to_owned(),
+                    align_right: false,
+                    sorted: false,
+                },
+                Column {
+                    header: "Harness".to_owned(),
+                    align_right: false,
+                    sorted: false,
+                },
+                Column {
+                    header: "Turns".to_owned(),
+                    align_right: true,
+                    sorted: false,
+                },
+                Column {
+                    header: "Tokens".to_owned(),
+                    align_right: true,
+                    sorted: in_tokens,
+                },
+                Column {
+                    header: "Cost".to_owned(),
+                    align_right: true,
+                    sorted: !in_tokens,
+                },
+            ],
+            rows: rows
+                .into_iter()
+                .map(|row| {
+                    let model = if row.model.is_empty() {
+                        "unknown".to_owned()
+                    } else {
+                        one_line(&row.model)
+                    };
+                    vec![
+                        model,
+                        self.harness_name(&row.harness),
+                        row.turns.to_string(),
+                        count(row.tokens),
+                        money(row.cost_nanos),
+                    ]
+                })
+                .collect(),
+        })
+    }
+
+    fn cost_chart(&self, report: &UsageReport, figure: impl Fn(u64) -> String) -> Option<Chart> {
+        let buckets = &report.buckets;
+        if buckets.is_empty() || report.series.is_empty() {
+            return None;
+        }
+        let in_tokens = self.usage.in_tokens;
+        let is_hourly = buckets.first().is_some_and(|b| b.local_hour.is_some());
+        let title = if is_hourly {
+            "Hourly timeline"
+        } else {
+            "Daily timeline"
+        };
+        let x_labels = match buckets.as_slice() {
+            [only] => vec![bucket_label(only), String::new()],
+            [first, last] => vec![bucket_label(first), bucket_label(last)],
+            [first, .., last] => vec![
+                bucket_label(first),
+                bucket_label(&buckets[buckets.len() / 2]),
+                bucket_label(last),
+            ],
+            [] => return None,
+        };
+        let series: Vec<Series> = report
+            .series
+            .iter()
+            .map(|it| Series {
+                name: self.harness_name(&it.harness),
+                color: self.harness_color(&it.harness),
+                values: it
+                    .points
+                    .iter()
+                    .map(|p| if in_tokens { p.tokens } else { p.cost_nanos })
+                    .collect(),
+            })
+            .collect();
+        let max_raw = series
+            .iter()
+            .flat_map(|s| &s.values)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let max_value = if max_raw > 0 {
+            max_raw
+        } else if in_tokens {
+            1
+        } else {
+            10_000_000
+        };
+        let y_labels = if max_raw == 0 || (in_tokens && max_value < 2) {
+            vec![figure(0), figure(max_value)]
+        } else {
+            vec![figure(0), figure(max_value / 2), figure(max_value)]
+        };
+        Some(Chart {
+            title: title.to_owned(),
+            x_labels,
+            y_labels,
+            buckets: buckets.len(),
+            max_value,
+            series,
+        })
     }
 }
 
@@ -366,6 +569,25 @@ impl App {
         if self.focus == Focus::Page && self.view().tab() == Some(PageTab::CostAndTokens) {
             self.usage.in_tokens = !self.usage.in_tokens;
         }
+    }
+
+    /// Switches the breakdown table between Model and Day, if the tab has the focus.
+    pub(crate) fn toggle_usage_breakdown(&mut self) {
+        if self.focus == Focus::Page && self.view().tab() == Some(PageTab::CostAndTokens) {
+            self.usage.by_day = !self.usage.by_day;
+        }
+    }
+}
+
+/// Formats a bucket boundary for the timeline's horizontal axis.
+fn bucket_label(bucket: &UsageBucketBoundary) -> String {
+    match bucket.local_hour {
+        Some(hour) => format!("{hour:02}:00"),
+        None => bucket
+            .local_date
+            .get(5..)
+            .unwrap_or(&bucket.local_date)
+            .to_owned(),
     }
 }
 
