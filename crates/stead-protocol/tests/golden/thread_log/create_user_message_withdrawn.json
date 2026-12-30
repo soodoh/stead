@@ -1,0 +1,16 @@
+{
+	"seq": 43,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000043",
+			"session_index": 0,
+			"origin": "live",
+			"type": "user_message",
+			"text": "Never mind.",
+			"attachments": [],
+			"withdrawn": true
+		}
+	}
+}

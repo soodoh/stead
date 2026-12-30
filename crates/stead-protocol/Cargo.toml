@@ -45,5 +45,6 @@ ts = ["dep:ts-rs"]
 stead-protocol = { path = ".", features = ["json-schema", "test-support"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 schemars = "1.2.3"
-# `tests/protocol_fixtures` reads the request and response variants from `src/request.rs`.
+# `tests/protocol_fixtures` reads the request and response variants from `src/request.rs`, and
+# `tests/thread_log_golden.rs` the item and patch fields from `src/thread_log.rs`.
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing"] }

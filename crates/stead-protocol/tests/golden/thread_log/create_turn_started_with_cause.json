@@ -1,0 +1,25 @@
+{
+	"seq": 42,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000042",
+			"session_index": 0,
+			"origin": "live",
+			"type": "turn_started",
+			"cause": {
+				"type": "background_work",
+				"finished": [
+					{
+						"id": "bg-1",
+						"kind": "command",
+						"description": "npm test",
+						"started_at": "2026-12-18T09:29:00.000Z"
+					}
+				]
+			}
+		}
+	}
+}
