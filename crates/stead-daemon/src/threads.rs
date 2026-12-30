@@ -162,6 +162,13 @@ pub fn create(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    if let Some(worktree) = crate::worktrees::containing_canonical(tx, Path::new(&new.cwd))?
+        && worktree.stage == crate::database::worktrees::Stage::Removing
+    {
+        return Ok(Outcome::Error(crate::worktrees::worktree_failed(
+            crate::worktrees::removing_message(&worktree.path),
+        )));
+    }
     let project = match resolved_repo {
         Some(repo_path) => db_projects::by_path(tx, repo_path)?,
         None => None,

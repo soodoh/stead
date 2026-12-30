@@ -726,7 +726,6 @@ impl Recovery for Steady {
         );
         self.worktrees_cleanup = Some(worktrees::cleanup::Monitor::start(
             cleaner,
-            self.profiles().settings,
             Arc::clone(&self.options.clock),
             self.options.worktree_cleanup_tick,
         )?);

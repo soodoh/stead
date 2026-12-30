@@ -44,7 +44,6 @@ use crate::forge::{Forge, LinkKind, PullRequest, Reference, Repository};
 use crate::projects::git as project_git;
 use crate::settings::Settings;
 use crate::settings::sections;
-use crate::settings::watch::LiveSettings;
 
 /// Milliseconds in one day (`86_400_000`).
 const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
@@ -108,12 +107,6 @@ impl Cleaner {
     /// monitor do not wait on network timeouts.
     pub fn stop(&self) {
         self.forge_stopping.store(true, Ordering::SeqCst);
-    }
-
-    /// Runs the automatic hourly cleanup sweep, respecting `worktree.cleanup` per repository.
-    pub fn sweep_scheduled(&self) -> rusqlite::Result<PruneReport> {
-        let now = (self.worktrees.context.clock)();
-        self.sweep_scheduled_at(now)
     }
 
     fn sweep_scheduled_at(&self, now: Timestamp) -> rusqlite::Result<PruneReport> {
@@ -201,9 +194,9 @@ impl Cleaner {
         }
 
         // Global lock order: `cleanup_lock` (held by caller) -> `upgrader.hold_off` ->
-        // `bringing_back`. Real runs hold `bringing_back` across inspection and removal so
-        // `bring_back` cannot race with deletion; dry runs never mutate and only hold off
-        // upgrades around git queries.
+        // `bringing_back`. Real runs hold `bringing_back` and set `cleaning_worktree` across
+        // inspection and removal so `bring_back` cannot take its lock-free fast path while this
+        // Worktree is being removed; dry runs never mutate and only hold off upgrades.
         let _holding_off = self.worktrees.context.upgrader.hold_off();
         let _bringing_back = (!dry_run).then(|| {
             self.worktrees
@@ -211,6 +204,7 @@ impl Cleaner {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         });
+        let _cleaning = (!dry_run).then(|| self.worktrees.mark_cleaning(worktree.id));
 
         let Some(latest) = self
             .worktrees
@@ -248,8 +242,9 @@ impl Cleaner {
             }));
         }
 
-        // Persist the Worktree's actual branch / detached commit and mark Harness processes stale
-        // before `git.clear` forgets the worktree, so a stop or crash mid-removal leaves
+        // Re-verify stage and Thread/Terminal/Background-work safety atomically inside SQLite
+        // before running `git.clear`, and persist the Worktree's actual branch / detached commit
+        // plus stale-process markers in the same transaction so a stop or crash mid-removal leaves
         // `bring_back` with accurate metadata.
         let id = latest.id;
         let (recorded_branch, detached_at) = match (&head.branch, &head.commit) {
@@ -258,16 +253,106 @@ impl Cleaner {
             (None, None) => (latest.branch.clone(), None),
         };
         let is_named = latest.is_named || recorded_branch != latest.branch;
-        self.worktrees.context.database.write(move |tx| {
-            if db_worktrees::get(tx, id)?.is_none() {
-                return Ok(());
+        let head_branch_for_pre = head.branch.clone();
+        let inspected_for_pre = inspected_threads.clone();
+        let matching_for_pre = matching_closed_refs.clone();
+        let pre_clear = self.worktrees.context.database.write(move |tx| {
+            let Some(current) = db_worktrees::get(tx, id)? else {
+                return Ok(PreClear::Abort(WorktreeOutcome::Skip));
+            };
+            if current.stage == Stage::Removing {
+                return Ok(PreClear::Abort(WorktreeOutcome::Skip));
             }
-            for thread_id in db_worktrees::threads_in(tx, id)? {
-                harness_sessions::mark_process_stale(tx, &thread_id)?;
+            if !matches!(current.stage, Stage::Ready | Stage::SetupFailed) {
+                return Ok(PreClear::Abort(WorktreeOutcome::Keep(kept(
+                    &current,
+                    head_branch_for_pre,
+                    WorktreeKeepReason::SetupInProgress,
+                    "Worktree is being created, recreated, or running its setup command",
+                ))));
+            }
+            let fresh = load_threads_snapshot(tx, id, &current.path)?;
+            if fresh.has_background_work {
+                return Ok(PreClear::Abort(WorktreeOutcome::Keep(kept(
+                    &current,
+                    head_branch_for_pre,
+                    WorktreeKeepReason::BackgroundWork,
+                    "a Thread using the Worktree has Background work",
+                ))));
+            }
+            if let Some(detail) = fresh.busy_detail {
+                return Ok(PreClear::Abort(WorktreeOutcome::Keep(kept(
+                    &current,
+                    head_branch_for_pre,
+                    WorktreeKeepReason::ThreadBusy,
+                    detail,
+                ))));
+            }
+            if fresh.thread_ids.is_empty() {
+                return Ok(PreClear::Abort(WorktreeOutcome::Keep(kept(
+                    &current,
+                    head_branch_for_pre,
+                    WorktreeKeepReason::NoThreads,
+                    "Worktree has no Threads",
+                ))));
+            }
+            let no_new_threads = fresh
+                .thread_ids
+                .iter()
+                .all(|thread_id| inspected_for_pre.contains(thread_id));
+            let still_archived =
+                archived_eligible && is_archived_due(&fresh, now, cleanup_after_days);
+            let has_open_or_unknown_pr = fresh
+                .owned_pr_links
+                .iter()
+                .any(|link| link.pull_request().is_none_or(PullRequest::is_open));
+            let still_pr_closed = pr_eligible
+                && !has_open_or_unknown_pr
+                && fresh
+                    .owned_pr_links
+                    .iter()
+                    .any(|link| matching_for_pre.contains(&link.reference));
+            if !no_new_threads || (!still_archived && !still_pr_closed) {
+                let (reason, detail) = if !no_new_threads {
+                    (
+                        WorktreeKeepReason::ActiveThreads,
+                        "a new Thread joined the Worktree during cleanup".to_owned(),
+                    )
+                } else if has_open_or_unknown_pr {
+                    (
+                        WorktreeKeepReason::OpenPullRequest,
+                        "an owned pull request is still open or its state is unknown".to_owned(),
+                    )
+                } else if !fresh.all_archived {
+                    (
+                        WorktreeKeepReason::ActiveThreads,
+                        "Worktree still has active Threads".to_owned(),
+                    )
+                } else {
+                    (
+                        WorktreeKeepReason::ArchivedRecently,
+                        format!(
+                            "Threads have been archived for fewer than {cleanup_after_days} days"
+                        ),
+                    )
+                };
+                return Ok(PreClear::Abort(WorktreeOutcome::Keep(kept(
+                    &current,
+                    head_branch_for_pre,
+                    reason,
+                    detail,
+                ))));
+            }
+            for thread_id in &fresh.thread_ids {
+                harness_sessions::mark_process_stale(tx, thread_id)?;
             }
             db_worktrees::set_branch(tx, id, &recorded_branch, is_named)?;
-            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())
+            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())?;
+            Ok(PreClear::Proceed)
         })?;
+        if let PreClear::Abort(outcome) = pre_clear {
+            return Ok(outcome);
+        }
 
         let path = Path::new(&latest.path);
         let cleared = self.worktrees.with_git(&latest.repo, |git| git.clear(path));
@@ -291,6 +376,8 @@ impl Cleaner {
         // Reconcile SQLite before deleting any merged local branch. If a Thread concurrently
         // became busy, unarchived, joined, or gained an open/unknown PR while `git.clear` ran,
         // keep the row (already updated above) and branch so `bring_back` can recreate it.
+        let profiles = self.worktrees.context.profiles.current();
+        let path_for_post = latest.path.clone();
         let row_deleted = self.worktrees.context.database.write(move |tx| {
             let remaining = db_worktrees::threads_in(tx, id)?;
             for thread_id in &remaining {
@@ -300,8 +387,11 @@ impl Cleaner {
                 db_worktrees::delete(tx, id)?;
                 return Ok(true);
             }
-            if should_delete_branch {
-                let fresh = load_threads_snapshot(tx, id)?;
+            if should_delete_branch
+                && db_worktrees::get(tx, id)?
+                    .is_some_and(|wt| matches!(wt.stage, Stage::Ready | Stage::SetupFailed))
+            {
+                let fresh = load_threads_snapshot(tx, id, &path_for_post)?;
                 let no_new_threads = fresh
                     .thread_ids
                     .iter()
@@ -324,6 +414,13 @@ impl Cleaner {
                 {
                     db_worktrees::clear_threads(tx, id)?;
                     db_worktrees::delete(tx, id)?;
+                    // Recompute and publish each detached Thread's state so a `SetupFailed`
+                    // Worktree does not leave its Threads permanently stuck in `setup_failed`.
+                    for thread_id in &remaining {
+                        let state = harness_sessions::mapping(tx, thread_id)?.thread_state();
+                        db_threads::set_state(tx, thread_id, state)?;
+                        crate::threads::index::publish(tx, thread_id, &profiles, now)?;
+                    }
                     return Ok(true);
                 }
             }
@@ -422,11 +519,10 @@ impl Cleaner {
             }
         };
 
-        let snapshot = self
-            .worktrees
-            .context
-            .database
-            .read(|connection| load_threads_snapshot(connection, worktree.id))?;
+        let snapshot =
+            self.worktrees.context.database.read(|connection| {
+                load_threads_snapshot(connection, worktree.id, &worktree.path)
+            })?;
 
         // Check Background work before everything else so `worktree_prune` always reports
         // `background_work` when any Thread using the Worktree has Background work.
@@ -619,9 +715,12 @@ impl Cleaner {
             if self.is_stopping(mode) {
                 return Ok(());
             }
-            let Some(closed_at) = self.pull_request_closed_at(&repository, number)? else {
+            let Some(closed_at) = self.pull_request_closed_at(&repository, number, mode)? else {
                 continue;
             };
+            if self.is_stopping(mode) {
+                return Ok(());
+            }
             let due = closed_at
                 .unix_millis()
                 .saturating_add(PR_REF_RETENTION_DAYS * MILLIS_PER_DAY);
@@ -674,11 +773,12 @@ impl Cleaner {
     /// When pull request `number` in `repository` closed (if it is currently closed or merged).
     /// Merged PRs recorded in `thread_links` can never reopen and skip the forge call; otherwise
     /// asks the forge (using REST-only summary with ETag caching) and falls back to `thread_links`
-    /// only when the forge cannot be reached.
+    /// only when the forge cannot be reached (never when shutting down).
     fn pull_request_closed_at(
         &self,
         repository: &Repository,
         number: u64,
+        mode: SweepMode,
     ) -> rusqlite::Result<Option<Timestamp>> {
         let stored = self
             .worktrees
@@ -691,9 +791,15 @@ impl Cleaner {
         {
             return Ok(pr.closed_at);
         }
+        if self.is_stopping(mode) {
+            return Ok(None);
+        }
         match self.forge.pull_request_summary(repository, number) {
             Ok(pr) => Ok((!pr.is_open()).then_some(pr.closed_at).flatten()),
             Err(error) => {
+                if self.is_stopping(mode) {
+                    return Ok(None);
+                }
                 tracing::debug!(
                     %repository,
                     number,
@@ -721,6 +827,7 @@ pub fn remove_marked(worktrees: &Worktrees, worktree_id: i64) -> rusqlite::Resul
         .bringing_back
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let _cleaning = worktrees.mark_cleaning(worktree_id);
 
     let Some(worktree) = worktrees
         .context
@@ -837,18 +944,9 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// Starts the hourly cleanup monitor and subscribes it to live settings changes.
-    pub fn start(
-        cleaner: Arc<Cleaner>,
-        settings: LiveSettings,
-        clock: Clock,
-        tick: Duration,
-    ) -> io::Result<Self> {
+    /// Starts the hourly cleanup monitor.
+    pub fn start(cleaner: Arc<Cleaner>, clock: Clock, tick: Duration) -> io::Result<Self> {
         let (wake, inbox) = mpsc::channel();
-        let settings_wake = wake.clone();
-        settings.subscribe(move |_| {
-            let _ = settings_wake.send(());
-        });
         let is_stopping = Arc::clone(&cleaner.monitor_stopping);
         let state = MonitorState {
             cleaner,
@@ -929,6 +1027,11 @@ fn after(at: Timestamp, interval: Duration) -> Timestamp {
     Timestamp::from_unix_millis(at.unix_millis().saturating_add(millis)).unwrap_or(at)
 }
 
+enum PreClear {
+    Proceed,
+    Abort(WorktreeOutcome),
+}
+
 enum WorktreeOutcome {
     Skip,
     Keep(KeptWorktree),
@@ -986,6 +1089,7 @@ struct ThreadsSnapshot {
 fn load_threads_snapshot(
     connection: &Connection,
     worktree_id: i64,
+    worktree_path: &str,
 ) -> rusqlite::Result<ThreadsSnapshot> {
     let thread_ids: Vec<ThreadId> = db_worktrees::threads_in(connection, worktree_id)?;
     let mut snapshot = ThreadsSnapshot {
@@ -1040,6 +1144,11 @@ fn load_threads_snapshot(
             }
         }
         snapshot.thread_ids.push(thread_id);
+    }
+    if snapshot.busy_detail.is_none()
+        && db_terminals::path_has_running_program(connection, Path::new(worktree_path))?
+    {
+        snapshot.busy_detail = Some("a Terminal in the Worktree is running a program".to_owned());
     }
     Ok(snapshot)
 }
@@ -1097,12 +1206,15 @@ fn evaluate_owned_prs(
             eval.has_open_or_unknown = true;
             continue;
         }
-        if !matches_worktree || !pr_covers_head(link, pr, head, git) {
+        if !matches_worktree {
             continue;
         }
+        let Some(proved_by_head_sha) = pr_head_coverage(link, pr, head, git) else {
+            continue;
+        };
         eval.has_matching_closed = true;
         eval.matching_closed_refs.insert(link.reference.clone());
-        if pr.state == PullRequestState::Merged && pr_proves_merged(pr, head, git) {
+        if pr.state == PullRequestState::Merged && proved_by_head_sha {
             eval.has_matching_merged = true;
         }
     }
@@ -1127,35 +1239,30 @@ fn owned_pr_matches_worktree(link: &StoredLink, pr: &PullRequest, head: &Worktre
     }
 }
 
-/// Whether `head`'s tip commit is included in the closed/merged PR (so the user did not add new
-/// commits or amend/rebase onto diverged commits after the PR closed).
-fn pr_covers_head(
+/// Checks whether `head`'s tip commit is included in the closed/merged PR (so the user did not add
+/// new commits or amend/rebase onto diverged commits after the PR closed). Returns `Some(true)`
+/// when `pr.head_sha` itself proves coverage (allowing squash/rebase merges to delete the local
+/// branch), `Some(false)` when covered only via fallback ref or legacy link without `head_sha`,
+/// and `None` when not covered.
+fn pr_head_coverage(
     link: &StoredLink,
     pr: &PullRequest,
     head: &WorktreeHead,
     git: &git::Git<'_>,
-) -> bool {
-    let pr_tip = pr.head_sha.clone().or_else(|| {
-        git.commit(&format!(
-            "{}{}",
-            git::PULL_REF_PREFIX,
-            link.reference.number
-        ))
-    });
-    match (pr_tip.as_deref(), head.commit.as_deref()) {
-        (Some(pr_sha), Some(hc)) => hc == pr_sha || git.is_ancestor(hc, pr_sha),
-        (Some(_), None) => false,
-        (None, _) => head.branch.is_some(),
+) -> Option<bool> {
+    if let Some(pr_sha) = pr.head_sha.as_deref() {
+        let hc = head.commit.as_deref()?;
+        return (hc == pr_sha || git.is_ancestor(hc, pr_sha)).then_some(true);
     }
-}
-
-/// Whether a merged PR's recorded `head_sha` proves every commit on `head` was part of the merge
-/// (needed for squash/rebase merges where `git.is_branch_merged` returns `false`).
-fn pr_proves_merged(pr: &PullRequest, head: &WorktreeHead, git: &git::Git<'_>) -> bool {
-    match (pr.head_sha.as_deref(), head.commit.as_deref()) {
-        (Some(pr_sha), Some(hc)) => hc == pr_sha || git.is_ancestor(hc, pr_sha),
-        _ => false,
+    if let Some(pull_ref_sha) = git.commit(&format!(
+        "{}{}",
+        git::PULL_REF_PREFIX,
+        link.reference.number
+    )) {
+        let hc = head.commit.as_deref()?;
+        return (hc == pull_ref_sha || git.is_ancestor(hc, &pull_ref_sha)).then_some(false);
     }
+    head.branch.is_some().then_some(false)
 }
 
 fn push_pr_refs(out: &mut Vec<String>, number: u64, head_sha: Option<&str>) {

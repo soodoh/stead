@@ -3014,3 +3014,447 @@ fn thread_delete_worktree_removal_recovers_after_holder_exit_and_during_bringing
         },
     );
 }
+
+#[test]
+fn worktree_removing_stage_refuses_thread_create_and_terminal_open_or_restart() {
+    let world = World::new();
+    let (steady, client) = world.start_with_project();
+    let project_id = steady
+        .database()
+        .read(|c| {
+            stead_daemon::database::projects::by_path(c, utf8(&world.repo)).map(|p| p.unwrap().id)
+        })
+        .unwrap();
+
+    let checkout_thread = world.create(&client, Some(WorkspaceStrategy::Checkout));
+    let wt_thread = world.create(&client, new_worktree(None, Some("removing-guard")));
+    let wt = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &wt_thread.id))
+        .unwrap()
+        .unwrap();
+
+    // Open a non-ephemeral Terminal (owned by the checkout Thread, with explicit cwd in the
+    // Worktree) that exits immediately, so we can test `TerminalRestart` once the Worktree enters
+    // `Stage::Removing`.
+    let Outcome::Result(ResponseBody::TerminalOpened {
+        terminal_id: ended_terminal_id,
+    }) = outcome(
+        &client,
+        client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            project_id: Some(project_id.clone()),
+            thread_id: Some(checkout_thread.id.clone()),
+            cwd: Some(wt_thread.cwd.clone()),
+            command: Some("true".to_owned()),
+            ephemeral: false,
+            on_exit: stead_protocol::terminal::TerminalOnExit::Keep,
+            placement: Some(TerminalOpenPlacement::NewTab {
+                position: stead_protocol::terminal::NewTabPosition::End,
+            }),
+            input_file: None,
+        }))),
+    )
+    else {
+        panic!("expected TerminalOpened");
+    };
+    wait_for("project terminal exited", || {
+        let state = steady
+            .database()
+            .read(|c| db_terminals::get(c, &ended_terminal_id))
+            .unwrap()
+            .map(|t| t.state);
+        matches!(
+            state,
+            Some(stead_protocol::terminal::TerminalState::Ended { .. })
+        )
+        .then_some(())
+    });
+
+    // Simulate the window after `ThreadDelete { remove_worktree: true }` marks `Stage::Removing`
+    // while `Harnesses::end_deleted` is still stopping holders and the directory is still on disk.
+    steady
+        .database()
+        .write({
+            let wt_id = wt.id;
+            move |tx| db_worktrees::mark_removing(tx, wt_id)
+        })
+        .unwrap();
+    let threads_before = steady.database().read(db_threads::all).unwrap().len();
+
+    // 1. `ThreadCreate` via `ExistingWorktree` is refused with `WorktreeFailed`.
+    let existing_err = outcome(
+        &client,
+        client.request(RequestBody::ThreadCreate {
+            cwd: utf8(&world.repo).to_owned(),
+            title: None,
+            options: None,
+            workspace: Some(Box::new(WorkspaceStrategy::ExistingWorktree {
+                path: wt_thread.cwd.clone(),
+            })),
+        }),
+    );
+    assert!(
+        matches!(
+            existing_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for ExistingWorktree on Stage::Removing, got {existing_err:?}"
+    );
+
+    // 2. `ThreadCreate` with `workspace: None` and `cwd` inside the removing Worktree is refused.
+    let implicit_err = outcome(
+        &client,
+        client.request(RequestBody::ThreadCreate {
+            cwd: wt_thread.cwd.clone(),
+            title: None,
+            options: None,
+            workspace: None,
+        }),
+    );
+    assert!(
+        matches!(
+            implicit_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for workspace: None on Stage::Removing, got {implicit_err:?}"
+    );
+    assert_eq!(
+        steady.database().read(db_threads::all).unwrap().len(),
+        threads_before,
+        "no Thread row may be created inside a Stage::Removing Worktree"
+    );
+
+    // 3. `TerminalOpen` inside the removing Worktree (both ephemeral Project-level and
+    // non-ephemeral from another Thread) is refused.
+    let open_ephemeral_err = outcome(
+        &client,
+        client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            project_id: Some(project_id.clone()),
+            thread_id: None,
+            cwd: Some(wt_thread.cwd.clone()),
+            command: Some("true".to_owned()),
+            ephemeral: true,
+            on_exit: stead_protocol::terminal::TerminalOnExit::Keep,
+            placement: None,
+            input_file: None,
+        }))),
+    );
+    assert!(
+        matches!(
+            open_ephemeral_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for ephemeral TerminalOpen on Stage::Removing, got {open_ephemeral_err:?}"
+    );
+    let open_err = outcome(
+        &client,
+        client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            project_id: Some(project_id),
+            thread_id: Some(checkout_thread.id),
+            cwd: Some(wt_thread.cwd.clone()),
+            command: Some("true".to_owned()),
+            ephemeral: false,
+            on_exit: stead_protocol::terminal::TerminalOnExit::Keep,
+            placement: Some(TerminalOpenPlacement::NewTab {
+                position: stead_protocol::terminal::NewTabPosition::End,
+            }),
+            input_file: None,
+        }))),
+    );
+    assert!(
+        matches!(
+            open_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for TerminalOpen on Stage::Removing, got {open_err:?}"
+    );
+
+    // 4. `TerminalRestart` for a Terminal whose `launch_cwd` is in the removing Worktree is refused.
+    let restart_err = outcome(
+        &client,
+        client.request(RequestBody::TerminalRestart {
+            terminal_id: ended_terminal_id,
+        }),
+    );
+    assert!(
+        matches!(
+            restart_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for TerminalRestart on Stage::Removing, got {restart_err:?}"
+    );
+
+    // 5. Non-canonical symlink `cwd` pointing into the `Stage::Removing` Worktree is also refused
+    // for both `ThreadCreate` and `TerminalOpen`.
+    let symlink_wt = world.root.join("removing-wt-link");
+    std::os::unix::fs::symlink(&wt_thread.cwd, &symlink_wt).unwrap();
+    let symlink_thread_err = outcome(
+        &client,
+        client.request(RequestBody::ThreadCreate {
+            cwd: utf8(&symlink_wt).to_owned(),
+            title: None,
+            options: None,
+            workspace: None,
+        }),
+    );
+    assert!(
+        matches!(
+            symlink_thread_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for symlink ThreadCreate on Stage::Removing, got {symlink_thread_err:?}"
+    );
+    let symlink_term_err = outcome(
+        &client,
+        client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            project_id: None,
+            thread_id: None,
+            cwd: Some(utf8(&symlink_wt).to_owned()),
+            command: Some("true".to_owned()),
+            ephemeral: true,
+            on_exit: stead_protocol::terminal::TerminalOnExit::Keep,
+            placement: None,
+            input_file: None,
+        }))),
+    );
+    assert!(
+        matches!(
+            symlink_term_err,
+            Outcome::Error(RequestError {
+                code: ErrorCode::WorktreeFailed,
+                ..
+            })
+        ),
+        "expected WorktreeFailed for symlink TerminalOpen on Stage::Removing, got {symlink_term_err:?}"
+    );
+}
+
+#[test]
+fn worktree_cleanup_recomputes_setup_failed_state_fails_closed_on_head_error_and_checks_upstream_default()
+ {
+    // Part A: `SetupFailed` Thread archived past `cleanup_after_days` whose merged Worktree is
+    // removed must transition out of `ThreadState::SetupFailed` in SQLite and Environment index.
+    let world_setup = World::new();
+    world_setup.configure(&format!(
+        "[archive]\nafter_days = 0\n\
+         [projects.\"{}\".worktree]\nsetup_command = \"exit 1\"\n",
+        utf8(&world_setup.repo)
+    ));
+    let (steady_setup, client_setup) = world_setup.start_with_project();
+    let failed_thread = world_setup.create(&client_setup, new_worktree(None, Some("setup-fail")));
+    let failed_wt = steady_setup
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &failed_thread.id))
+        .unwrap()
+        .unwrap();
+    wait_for("worktree setup fails and thread enters SetupFailed", || {
+        let wt_failed = steady_setup
+            .database()
+            .read(|c| db_worktrees::get(c, failed_wt.id))
+            .unwrap()
+            .is_some_and(|w| w.stage == db_worktrees::Stage::SetupFailed);
+        let thread_failed = steady_setup
+            .database()
+            .read(|c| db_threads::state(c, &failed_thread.id))
+            .unwrap()
+            == Some(ThreadState::SetupFailed);
+        (wt_failed && thread_failed).then_some(())
+    });
+    archive_thread_via_client(&client_setup, &failed_thread.id);
+    world_setup.home.advance_clock(8 * DAY);
+
+    let pruned = prune(&client_setup, false);
+    let removed_entry = pruned
+        .removed
+        .iter()
+        .find(|entry| entry.path == failed_thread.cwd)
+        .expect("archived SetupFailed Worktree at origin/main should be removed");
+    assert!(removed_entry.branch_deleted);
+    assert!(
+        steady_setup
+            .database()
+            .read(|c| db_worktrees::get(c, failed_wt.id))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        steady_setup
+            .database()
+            .read(|c| db_threads::state(c, &failed_thread.id))
+            .unwrap(),
+        Some(ThreadState::Idle),
+        "detached Thread must not remain stuck in SetupFailed in SQLite"
+    );
+    let indexed_state: ThreadState = steady_setup
+        .database()
+        .read(|c| {
+            let record = stead_daemon::database::environment_index::get(
+                c,
+                stead_protocol::thread::THREAD_RECORD_KIND,
+                failed_thread.id.as_str(),
+            )?
+            .expect("thread index record exists");
+            Ok(serde_json::from_value(record["state"].clone()).unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        indexed_state,
+        ThreadState::Idle,
+        "detached Thread must not remain stuck in SetupFailed in Environment index"
+    );
+
+    // Part B + C + D on a clean repo with an `upstream` remote (without `upstream/HEAD` symref).
+    let world = World::new();
+    world.configure("[archive]\nafter_days = 0\n");
+    let upstream = world.root.join("upstream.git");
+    git(
+        &world.root,
+        &["clone", "-q", "--bare", utf8(&world.repo), utf8(&upstream)],
+    );
+    git(&world.repo, &["remote", "add", "upstream", utf8(&upstream)]);
+    git(&world.repo, &["fetch", "-q", "upstream"]);
+    let (steady, client) = world.start_with_project();
+    let project_id = steady
+        .database()
+        .read(|c| {
+            stead_daemon::database::projects::by_path(c, utf8(&world.repo)).map(|p| p.unwrap().id)
+        })
+        .unwrap();
+
+    // Part B: Corrupt `.git` gitdir on an archived Worktree with unpushed commit must fail closed
+    // (`InspectionFailed`), never skipping `has_unpushed_commits` and removing it.
+    let broken = world.create(&client, new_worktree(None, Some("corrupt-head")));
+    let broken_branch = branch(&broken.cwd);
+    commit(
+        Path::new(&broken.cwd),
+        "unpushed commit on corrupt worktree",
+    );
+    archive_thread_via_client(&client, &broken.id);
+    fs::write(
+        Path::new(&broken.cwd).join(".git"),
+        "gitdir: /nonexistent/broken/worktree/gitdir\n",
+    )
+    .unwrap();
+
+    // Part C: Local branch merged into `upstream/main` (ahead of `origin/main`, no `upstream/HEAD`)
+    // is recognized as merged and its local branch is deleted on cleanup.
+    let upstream_merged = world.create(&client, new_worktree(None, Some("upstream-merged")));
+    let upstream_branch = branch(&upstream_merged.cwd);
+    commit(Path::new(&upstream_merged.cwd), "merged into upstream");
+    git(
+        Path::new(&upstream_merged.cwd),
+        &["push", "-q", "-u", "origin", &upstream_branch],
+    );
+    git(
+        Path::new(&upstream_merged.cwd),
+        &[
+            "push",
+            "-q",
+            "upstream",
+            &format!("{upstream_branch}:refs/heads/main"),
+        ],
+    );
+    git(&world.repo, &["fetch", "-q", "upstream"]);
+    assert!(
+        !has_ref(&world.repo, "refs/remotes/upstream/HEAD"),
+        "upstream/HEAD should be absent to exercise fallback"
+    );
+    archive_thread_via_client(&client, &upstream_merged.id);
+
+    // Part D: Running command Terminal owned by another Thread with a symlink cwd pointing into an
+    // archived Worktree blocks cleanup (proving `path_has_running_program` handles symlinks too).
+    let checkout_owner = world.create(&client, Some(WorkspaceStrategy::Checkout));
+    let proj_term_wt = world.create(&client, new_worktree(None, Some("proj-term-busy")));
+    let proj_term_branch = branch(&proj_term_wt.cwd);
+    commit(Path::new(&proj_term_wt.cwd), "pushed commit");
+    git(
+        Path::new(&proj_term_wt.cwd),
+        &["push", "-q", "-u", "origin", &proj_term_branch],
+    );
+    archive_thread_via_client(&client, &proj_term_wt.id);
+    let proj_term_symlink = world.root.join("proj-term-wt-link");
+    std::os::unix::fs::symlink(&proj_term_wt.cwd, &proj_term_symlink).unwrap();
+    let Outcome::Result(ResponseBody::TerminalOpened {
+        terminal_id: running_proj_term,
+    }) = outcome(
+        &client,
+        client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            project_id: Some(project_id),
+            thread_id: Some(checkout_owner.id),
+            cwd: Some(utf8(&proj_term_symlink).to_owned()),
+            command: Some("exec sleep 60".to_owned()),
+            ephemeral: false,
+            on_exit: stead_protocol::terminal::TerminalOnExit::Keep,
+            placement: Some(TerminalOpenPlacement::NewTab {
+                position: stead_protocol::terminal::NewTabPosition::End,
+            }),
+            input_file: None,
+        }))),
+    )
+    else {
+        panic!("expected TerminalOpened");
+    };
+
+    world.home.advance_clock(8 * DAY);
+
+    let result = prune(&client, false);
+    assert_eq!(
+        result
+            .kept
+            .iter()
+            .find(|entry| entry.path == broken.cwd)
+            .map(|entry| entry.reason),
+        Some(WorktreeKeepReason::InspectionFailed),
+        "corrupt git HEAD must fail closed with InspectionFailed"
+    );
+    assert!(Path::new(&broken.cwd).is_dir());
+    assert!(has_local_branch(&world.repo, &broken_branch));
+
+    let upstream_removed = result
+        .removed
+        .iter()
+        .find(|entry| entry.path == upstream_merged.cwd)
+        .expect("upstream-merged Worktree should be removed");
+    assert!(
+        upstream_removed.branch_deleted,
+        "branch merged into upstream/main should delete local branch"
+    );
+    assert!(!has_local_branch(&world.repo, &upstream_branch));
+
+    assert_eq!(
+        result
+            .kept
+            .iter()
+            .find(|entry| entry.path == proj_term_wt.cwd)
+            .map(|entry| entry.reason),
+        Some(WorktreeKeepReason::ThreadBusy),
+        "Project-level running command Terminal in Worktree must block cleanup"
+    );
+    assert!(Path::new(&proj_term_wt.cwd).is_dir());
+
+    // Clean up running sleep terminal so test teardown is fast.
+    let _ = outcome(
+        &client,
+        client.request(RequestBody::TerminalClose {
+            terminal_id: running_proj_term,
+        }),
+    );
+}

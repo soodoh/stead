@@ -40,6 +40,14 @@ pub fn fork(
     let Some(parent) = threads::get(tx, parent_id)? else {
         return Ok(unknown_thread());
     };
+    if let Some(worktree) =
+        crate::worktrees::containing_canonical(tx, std::path::Path::new(&parent.cwd))?
+        && worktree.stage == crate::database::worktrees::Stage::Removing
+    {
+        return Ok(Outcome::Error(crate::worktrees::worktree_failed(
+            crate::worktrees::removing_message(&worktree.path),
+        )));
+    }
     let Some((_, parent_items)) = thread_log::snapshot(tx, parent_id)? else {
         return Ok(unknown_thread());
     };

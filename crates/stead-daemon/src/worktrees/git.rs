@@ -316,8 +316,13 @@ impl Git<'_> {
 
     /// Deletes a local branch forcefully, after the caller has confirmed it is merged or unused.
     pub fn delete_branch(&self, branch: &str) -> Result<(), String> {
+        if (self.is_stopping)() {
+            return Err("Steady is stopping".to_owned());
+        }
         if self.has_branch(branch) {
             self.run(self.repo, &["branch", "-D", "--", branch], QUERY_TIMEOUT)?;
+        } else if (self.is_stopping)() {
+            return Err("Steady is stopping".to_owned());
         }
         Ok(())
     }
@@ -335,63 +340,63 @@ impl Git<'_> {
     }
 
     /// What the Worktree at `path` currently has checked out. Prefers inspecting the directory
-    /// directly when it exists as a linked worktree, and falls back to `worktree list --porcelain`
-    /// when the directory is missing. Returns `Ok(None)` when the directory is missing and git has
-    /// no worktree entry for `path`.
+    /// directly via `git status --porcelain=v2 --branch -z --untracked-files=no` when it exists as
+    /// a linked worktree (propagating all git errors and distinguishing explicit `(detached)` /
+    /// `(initial)` headers), and falls back to `worktree list --porcelain` when the directory is
+    /// missing. Returns `Ok(None)` when the directory is missing and git has no worktree entry for
+    /// `path`.
     pub fn worktree_head(&self, path: &Path) -> Result<Option<WorktreeHead>, String> {
         if is_worktree(path) {
-            // Confirm `path` is a valid git working tree before treating symbolic-ref / rev-parse
-            // non-zero exits as detached / unborn HEAD.
-            self.run_raw(path, true, &["rev-parse", "--git-dir"], QUERY_TIMEOUT)?;
-            let branch = self
-                .run_raw(
-                    path,
-                    true,
-                    &["symbolic-ref", "--quiet", "--short", HEAD],
-                    QUERY_TIMEOUT,
-                )
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
-                .filter(|name| !name.is_empty());
-            if (self.is_stopping)() {
-                return Err("Steady is stopping".to_owned());
+            let stdout = self.run_raw(
+                path,
+                true,
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "-z",
+                    "--untracked-files=no",
+                ],
+                QUERY_TIMEOUT,
+            )?;
+            let mut branch = None;
+            let mut commit = None;
+            let mut seen_head = false;
+            let mut seen_oid = false;
+            for field in stdout.split(|&byte| byte == 0).filter(|f| !f.is_empty()) {
+                if !field.starts_with(b"# ") {
+                    break;
+                }
+                if let Some(oid) = field.strip_prefix(b"# branch.oid ") {
+                    seen_oid = true;
+                    if oid != b"(initial)" && !oid.is_empty() {
+                        commit = Some(String::from_utf8_lossy(oid).into_owned());
+                    }
+                } else if let Some(head) = field.strip_prefix(b"# branch.head ") {
+                    seen_head = true;
+                    if head != b"(detached)" && !head.is_empty() {
+                        branch = Some(String::from_utf8_lossy(head).into_owned());
+                    }
+                }
             }
-            let commit = self
-                .run_raw(
-                    path,
-                    true,
-                    &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                    QUERY_TIMEOUT,
-                )
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
-                .filter(|oid| !oid.is_empty());
-            if (self.is_stopping)() {
-                return Err("Steady is stopping".to_owned());
+            if !seen_oid || !seen_head {
+                return Err(
+                    "unexpected `git status` output: missing branch.oid or branch.head header"
+                        .to_owned(),
+                );
             }
             return Ok(Some(WorktreeHead { branch, commit }));
         }
+        let path_str = utf8(path)?;
         let list = self.run(
             self.repo,
             &["worktree", "list", "--porcelain"],
             QUERY_TIMEOUT,
         )?;
-        let Some(head) = parse_worktree_head(&list, path) else {
-            return Ok(None);
-        };
-        Ok(Some(match head {
-            Head::Branch(branch) => {
-                let commit = self.commit(&format!("refs/heads/{branch}"));
-                WorktreeHead {
-                    branch: Some(branch),
-                    commit,
-                }
-            }
-            Head::Commit(commit) => WorktreeHead {
-                branch: None,
-                commit: Some(commit),
-            },
-        }))
+        if (self.is_stopping)() {
+            return Err("Steady is stopping".to_owned());
+        }
+        Ok(parse_worktree_head_entry(&list, path_str))
     }
 
     /// Whether `head_commit` has any commits reachable from it that are present on neither any
@@ -455,6 +460,8 @@ impl Git<'_> {
             }
         }
         for candidate in [
+            "refs/remotes/upstream/main",
+            "refs/remotes/upstream/master",
             "refs/remotes/origin/main",
             "refs/remotes/origin/master",
             "refs/heads/main",
@@ -462,6 +469,7 @@ impl Git<'_> {
         ] {
             if candidate != own_local
                 && candidate != own_origin
+                && candidate != own_upstream
                 && !targets.iter().any(|existing| existing == candidate)
             {
                 targets.push(candidate.to_owned());
@@ -486,6 +494,7 @@ impl Git<'_> {
             && main_branch != branch
         {
             for candidate in [
+                format!("refs/remotes/upstream/{main_branch}"),
                 format!("refs/remotes/origin/{main_branch}"),
                 format!("refs/heads/{main_branch}"),
             ] {
@@ -567,19 +576,30 @@ impl Git<'_> {
     }
 }
 
-fn parse_worktree_head(list: &str, path: &Path) -> Option<Head> {
-    let path = path.to_str()?;
+fn parse_worktree_head_entry(list: &str, path: &str) -> Option<WorktreeHead> {
     let entry = list.split("\n\n").find(|entry| {
         let first = entry.lines().next();
         first.and_then(|line| line.strip_prefix("worktree ")) == Some(path)
     })?;
     let field = |name: &str| entry.lines().find_map(|line| line.strip_prefix(name));
-    if let Some(branch) = field("branch refs/heads/") {
-        return Some(Head::Branch(branch.to_owned()));
+    let branch = field("branch refs/heads/").map(str::to_owned);
+    // Git writes all zeros while making a worktree or for an unborn branch.
+    let commit = field("HEAD ")
+        .filter(|commit| commit.bytes().any(|byte| byte != b'0'))
+        .map(str::to_owned);
+    if branch.is_none() && commit.is_none() {
+        return None;
     }
-    // Git writes zeros at first for one that it is making.
-    let commit = field("HEAD ").filter(|commit| commit.bytes().any(|byte| byte != b'0'));
-    commit.map(|commit| Head::Commit(commit.to_owned()))
+    Some(WorktreeHead { branch, commit })
+}
+
+fn parse_worktree_head(list: &str, path: &Path) -> Option<Head> {
+    let entry = parse_worktree_head_entry(list, path.to_str()?)?;
+    match (entry.branch, entry.commit) {
+        (Some(branch), _) => Some(Head::Branch(branch)),
+        (None, Some(commit)) => Some(Head::Commit(commit)),
+        (None, None) => None,
+    }
 }
 
 fn utf8(path: &Path) -> Result<&str, String> {

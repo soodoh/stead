@@ -122,12 +122,11 @@ pub fn get(connection: &Connection, id: i64) -> rusqlite::Result<Option<StoredWo
         .optional()
 }
 
-/// The Worktree that `dir` is, or is inside (excluding ones marked [`Stage::Removing`]).
+/// The Worktree that `dir` is, or is inside.
 pub fn containing(connection: &Connection, dir: &Path) -> rusqlite::Result<Option<StoredWorktree>> {
-    let removing = json::encode(&Stage::Removing)?;
-    let mut by_path = connection.prepare_cached(select!("WHERE path = ?1 AND stage <> ?2"))?;
+    let mut by_path = connection.prepare_cached(select!("WHERE path = ?1"))?;
     for path in dir.ancestors().filter_map(Path::to_str) {
-        if let Some(worktree) = by_path.query_row([path, &removing], decode).optional()? {
+        if let Some(worktree) = by_path.query_row([path], decode).optional()? {
             return Ok(Some(worktree));
         }
     }
