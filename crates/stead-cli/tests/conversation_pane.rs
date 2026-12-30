@@ -541,8 +541,14 @@ fn a_terminal_that_another_device_opened_and_hid_is_shown_when_steady_refuses() 
 fn a_terminal_that_opens_late_leaves_the_focus_where_it_went() {
     let steady = a_steady("$ here");
     put_layout(&steady, layout(1, Value::Null));
+    steady.respond_with(|body, _| {
+        let terminal_id = pane();
+        let opened = ResponseBody::TerminalOpened { terminal_id };
+        matches!(body, RequestBody::TerminalOpen(_)).then_some(Outcome::Result(opened))
+    });
     let mut driver = open(&steady);
     prefix(&mut driver, 't');
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     put_and_tell(&steady, &mut driver, shown(2));
     driver.wait_for(is_attached);
