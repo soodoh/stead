@@ -275,6 +275,7 @@ pub(crate) fn write_and_send(
         mapping.user_message_accepted(command.id, id);
     }
     harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+    harness_sessions::set_suggested_reply(tx, thread_id, None)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
     threads::set_resets_at(tx, thread_id, None)
 }

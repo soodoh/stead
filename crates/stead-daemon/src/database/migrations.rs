@@ -693,6 +693,12 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE threads ADD COLUMN pr_close_cancelled_at INTEGER;
     ALTER TABLE threads ADD COLUMN pending_step_archive INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- Latest Suggested reply offered by the Harness for this session, if any (#480). Never in
+    -- the Thread log. Cleared when a message is sent, a Turn starts, or the Harness session
+    -- changes.
+    ALTER TABLE harness_sessions ADD COLUMN suggested_reply TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

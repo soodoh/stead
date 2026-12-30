@@ -34,6 +34,8 @@ const WIRE_FLAGS: &[&str] = &[
     "stdio",
     // Without it Claude refuses to switch to full access later. It changes no other level.
     "--allow-dangerously-skip-permissions",
+    // Without it Claude emits no `prompt_suggestion` message after a Turn.
+    "--prompt-suggestions",
 ];
 
 /// The variable that makes the ask tool tell the model when to give options a preview, and in

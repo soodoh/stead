@@ -1722,3 +1722,19 @@ fn a_model_option_takes_only_its_own_values() {
     assert_eq!(one_of.standard(), text("plain"));
     assert!(switch.is_speed() && !one_of.is_speed());
 }
+
+#[test]
+fn suggested_reply_event_and_capability_roundtrip() {
+    let caps = Capabilities::from_iter([Capability::SuggestedReplies]);
+    assert_json_roundtrip(&caps, json!(["suggested_replies"]));
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::SuggestedReply {
+            text: "Write tests for hello.txt".to_owned(),
+        }),
+        json!({
+            "type": "suggested_reply",
+            "text": "Write tests for hello.txt"
+        }),
+    );
+}

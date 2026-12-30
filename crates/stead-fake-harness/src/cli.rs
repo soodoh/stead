@@ -395,6 +395,7 @@ fn is_known_harness_bool_flag(arg: &str) -> bool {
             | "--safe-mode"
             | "--dangerously-skip-permissions"
             | "--allow-dangerously-skip-permissions"
+            | "--prompt-suggestions"
             | "--no-session-persistence"
             | "--strict-mcp-config"
             | "--await-initialize"

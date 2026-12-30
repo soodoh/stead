@@ -53,6 +53,8 @@ pub struct HarnessSession {
     pub capabilities: Option<Capabilities>,
     /// Slash commands and skills advertised by the running Harness.
     pub commands: Vec<HarnessCommand>,
+    /// Latest Suggested reply offered by the Harness for this session, if any.
+    pub suggested_reply: Option<String>,
     /// The model options that the Harness last said it offers. They can be for a profile or model
     /// that the Thread no longer runs on, and stay when the process ends.
     pub model_options: Option<Report>,
@@ -90,6 +92,19 @@ pub enum SessionStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<Anchor>,
     },
+}
+
+impl SessionStart {
+    /// Whether this pending session transition is a profile-switch Handoff that can still be
+    /// cancelled with [`stay`] before the running process ends.
+    pub fn is_reversible_profile_switch(&self) -> bool {
+        matches!(
+            self,
+            Self::Handoff {
+                reason: HandoffReason::ProfileSwitch
+            }
+        )
+    }
 }
 
 /// The process that runs a Harness session.
@@ -260,7 +275,7 @@ pub fn get(
         .prepare_cached(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
-                 runs_with, process_stale, model_options, fork_anchor_limit
+                 runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply
              FROM harness_sessions
              WHERE thread_id = ?1 AND session_index = ?2",
         )?
@@ -277,7 +292,7 @@ pub fn current_optional(
         .prepare_cached(current!(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
-                 runs_with, process_stale, model_options, fork_anchor_limit
+                 runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], decode_session)
@@ -306,6 +321,7 @@ fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
         continuation_key: json::get_optional(row, 4)?,
         capabilities: json::get_optional(row, 5)?,
         commands: json::get_optional::<Vec<HarnessCommand>>(row, 6)?.unwrap_or_default(),
+        suggested_reply: row.get(16)?,
         model_options: json::get_optional(row, 14)?,
         background_work: json::get_optional::<BackgroundWorkReport>(row, 7)?.unwrap_or_default(),
         last_anchor: json::get_optional(row, 8)?,
@@ -454,6 +470,24 @@ pub fn set_commands(
     tx.prepare_cached(current!("UPDATE harness_sessions SET commands = ?2"))?
         .execute(params![thread_id.as_str(), encoded])?;
     Ok(())
+}
+
+/// Sets or clears the latest Suggested reply for a Thread's current Harness session, returning
+/// whether the stored value changed.
+pub fn set_suggested_reply(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    suggested_reply: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let updated = tx
+        .prepare_cached(
+            "UPDATE harness_sessions SET suggested_reply = ?2
+             WHERE thread_id = ?1 AND session_index =
+             (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)
+             AND suggested_reply IS NOT ?2",
+        )?
+        .execute(params![thread_id.as_str(), suggested_reply])?;
+    Ok(updated > 0)
 }
 
 /// Records the model options that the running Harness says it offers.

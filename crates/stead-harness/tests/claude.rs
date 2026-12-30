@@ -31,7 +31,7 @@ use stead_harness::launch::{
 const PROMPT_1: &str = "bd4ad887-f4e0-5b3f-87a4-43ff72d3095e";
 const PROMPT_2: &str = "119b1ed2-8eff-5d9f-a2fc-fd9ba6660613";
 
-const WIRE_FLAGS: [&str; 14] = [
+const WIRE_FLAGS: [&str; 15] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -46,6 +46,7 @@ const WIRE_FLAGS: [&str; 14] = [
     "--permission-prompt-tool",
     "stdio",
     "--allow-dangerously-skip-permissions",
+    "--prompt-suggestions",
 ];
 
 #[test]
@@ -253,6 +254,7 @@ fn all_capabilities() -> Capabilities {
         Capability::StopBackgroundWork,
         Capability::Rewind,
         Capability::Fork,
+        Capability::SuggestedReplies,
     ])
 }
 
@@ -2287,4 +2289,58 @@ fn api_retry_emits_a_warning_notice_inside_the_turn() {
             outcome: TurnOutcome::Completed,
         })
     ));
+}
+
+#[test]
+fn prompt_suggestion_maps_to_suggested_reply_and_drops_subagent_or_blank() {
+    let mut adapter = ready();
+    feed(
+        &mut adapter,
+        &[
+            json!({
+                "type": "prompt_suggestion",
+                "suggestion": "Write tests for hello.txt",
+                "uuid": "00000000-0000-4000-8000-000000000020",
+                "session_id": SESSION,
+                "written_at": "2026-12-30T03:07:35.548Z",
+            }),
+            json!({
+                "type": "prompt_suggestion",
+                "suggestion": "Subagent via parent_tool_use_id",
+                "parent_tool_use_id": "toolu_parent",
+                "uuid": "00000000-0000-4000-8000-000000000021",
+                "session_id": SESSION,
+            }),
+            json!({
+                "type": "prompt_suggestion",
+                "suggestion": "Subagent via agent_id",
+                "agent_id": "agent-1",
+                "uuid": "00000000-0000-4000-8000-000000000022",
+                "session_id": SESSION,
+            }),
+            json!({
+                "type": "prompt_suggestion",
+                "suggestion": "   ",
+                "uuid": "00000000-0000-4000-8000-000000000023",
+                "session_id": SESSION,
+            }),
+            json!({
+                "type": "prompt_suggestion",
+                "suggestion": "Add a README",
+                "uuid": "00000000-0000-4000-8000-000000000024",
+                "session_id": SESSION,
+            }),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::SuggestedReply {
+                text: "Write tests for hello.txt".to_owned(),
+            }),
+            Event::new(EventKind::SuggestedReply {
+                text: "Add a README".to_owned(),
+            }),
+        ]
+    );
 }
