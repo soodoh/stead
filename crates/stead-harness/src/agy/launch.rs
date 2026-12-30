@@ -84,13 +84,16 @@ pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, Launc
     Ok(spec)
 }
 
-/// Points `spec` at the profile's home with `flag`, and has the profile's settings written there.
+/// Points `spec` at the profile's home with `flag`, when the profile has one, and has the
+/// profile's settings written there.
 fn add_home_and_settings(
     spec: &mut LaunchSpec,
     profile: &LaunchProfile,
     flag: &str,
 ) -> Result<(), LaunchError> {
-    add_home(spec, profile, flag)?;
+    if let Some(home) = &profile.home_dir {
+        spec.args.extend([flag.to_owned(), utf8(home)?.to_owned()]);
+    }
     if let Some(settings) = settings_object(profile)? {
         if profile.home_dir.is_none() {
             return Err(LaunchError::InvalidRequest(
@@ -105,28 +108,13 @@ fn add_home_and_settings(
     Ok(())
 }
 
-/// Points `spec` at the profile's home with `flag`, when the profile has one.
-fn add_home(spec: &mut LaunchSpec, profile: &LaunchProfile, flag: &str) -> Result<(), LaunchError> {
-    if let Some(home) = &profile.home_dir {
-        spec.args.extend([flag.to_owned(), utf8(home)?.to_owned()]);
-    }
-    Ok(())
-}
-
-/// It takes the profile's settings inline, so it writes no file and needs no home for them. It
-/// gets none of the profile's arguments, for the reason that [`sign_in`] gets none.
+/// `agy -p` refuses `auth` in `--settings`, so it reads the profile's settings from its home, and
+/// a profile that has some needs one. It gets none of the profile's arguments, for the reason that
+/// [`sign_in`] gets none.
 pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
-    add_home(&mut spec, profile, HOME_FLAG)?;
-    if let Some(mut settings) = settings_object(profile)? {
-        strip_nulls(&mut settings);
-        if !settings.is_empty() {
-            let json = serde_json::to_string(&Value::Object(settings))
-                .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
-            spec.args.extend(["--settings".to_owned(), json]);
-        }
-    }
+    add_home_and_settings(&mut spec, profile, HOME_FLAG)?;
     spec.args.extend([
         format!("-p={}", request.prompt),
         "--output-format".to_owned(),
@@ -241,17 +229,6 @@ fn settings_object(profile: &LaunchProfile) -> Result<Option<Map<String, Value>>
     );
     root.insert("gcp".to_owned(), Value::Object(gcp));
     Ok(Some(root))
-}
-
-fn strip_nulls(map: &mut Map<String, Value>) {
-    map.retain(|_, value| match value {
-        Value::Null => false,
-        Value::Object(child) => {
-            strip_nulls(child);
-            !child.is_empty()
-        }
-        _ => true,
-    });
 }
 
 #[derive(Deserialize)]
