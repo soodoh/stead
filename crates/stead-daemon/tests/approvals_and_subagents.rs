@@ -1471,6 +1471,7 @@ while IFS= read -r line; do
                 printf '{{"type":"prompt_suggestion","suggestion":"Second suggestion","uuid":"ps-2","session_id":"s-1"}}\n'
                 printf '{{"type":"prompt_suggestion","suggestion":"Subagent suggestion","parent_tool_use_id":"toolu_sub","uuid":"ps-3","session_id":"s-1"}}\n'
                 printf '{{"type":"prompt_suggestion","suggestion":"Agent suggestion","agent_id":"agent-1","uuid":"ps-4","session_id":"s-1"}}\n'
+                printf '{{"type":"system","subtype":"session_title_changed","title":"After subagent drops"}}\n'
                 while [ ! -f "{emit_turn}" ]; do sleep 0.02; done
                 printf '{{"type":"system","subtype":"init","session_id":"s-1","claude_code_version":"2.1.348","user_message_uuids":[]}}\n'
                 printf '{{"type":"assistant","uuid":"a3","session_id":"s-1","message":{{"id":"m3","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Auto turn"}}],"stop_reason":"end_turn"}}}}\n'
@@ -1534,12 +1535,15 @@ done
     let head_seq_before = after_t1["head_seq"].as_u64().unwrap();
     let updated_at_before = after_t1["updated_at"].clone();
 
-    // 2. A newer suggestion overwrites the previous one; subagent suggestions are dropped;
+    // 2. A newer suggestion overwrites the previous one; subagent suggestions are dropped
+    //    (wait on the title barrier emitted after ps-3/ps-4 so both have been ingested);
     //    head_seq, state, updated_at, and notifications remain untouched.
     fs::write(&emit_s2, "").unwrap();
-    let after_s2 = wait_for_thread_index(&home, &thread.thread_id, "second suggestion", |rec| {
-        (rec["suggested_reply"] == "Second suggestion").then(|| rec.clone())
-    });
+    let after_s2 =
+        wait_for_thread_index(&home, &thread.thread_id, "subagent drop barrier", |rec| {
+            (rec["title"] == "After subagent drops").then(|| rec.clone())
+        });
+    assert_eq!(after_s2["suggested_reply"], "Second suggestion");
     assert_eq!(after_s2["state"], "idle");
     assert_eq!(after_s2["head_seq"].as_u64().unwrap(), head_seq_before);
     assert_eq!(after_s2["updated_at"], updated_at_before);

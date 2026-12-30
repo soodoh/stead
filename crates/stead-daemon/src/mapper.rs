@@ -1759,7 +1759,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 }
             }
             EventKind::SuggestedReply { text } => {
-                if self.event.scope.is_none() && !text.trim().is_empty() {
+                if self.event.scope.is_none()
+                    && !self.state.is_working()
+                    && !self.state.has_scheduled_resume()
+                    && !text.trim().is_empty()
+                {
                     self.updates.suggested_reply = Some(text.clone());
                 }
             }

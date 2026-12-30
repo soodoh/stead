@@ -3244,3 +3244,62 @@ fn suggested_reply_updates_only_unscoped_non_blank_and_is_ignored_on_external_ca
     );
     assert!(ext.entries.is_empty());
 }
+
+#[test]
+fn late_suggested_reply_is_ignored_while_working_pending_or_in_scheduled_resume() {
+    let mut new_id = sequential_ids();
+    let suggestion = Event::new(EventKind::SuggestedReply {
+        text: "Stale suggestion".to_owned(),
+    });
+
+    // Pending sent message (`is_working() == true` via `accepted`).
+    let mut with_pending = MappingState::new(0);
+    with_pending.user_message_accepted(CommandId::new("cmd-1"), ItemId::new("item-1"));
+    let mapped = map_event(with_pending, &suggestion, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.updates.is_empty());
+
+    // Active Turn (`is_working() == true` via `turn_id`).
+    let in_turn = map_event(
+        MappingState::new(0),
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let mapped = map_event(in_turn, &suggestion, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.updates.is_empty());
+
+    // Scheduled resume probe active (`has_scheduled_resume() == true`).
+    let mut with_probe = MappingState::new(0);
+    with_probe.begin_scheduled_resume(
+        CommandId::new("cmd-probe"),
+        ItemId::new("item-probe"),
+        stead_daemon::mapper::MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new("item-probe"),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::UserMessage {
+                        text: "Resume".to_owned(),
+                        attachments: Vec::new(),
+                        withdrawn: false,
+                        sender: None,
+                    },
+                },
+            },
+        },
+    );
+    let mapped = map_event(with_probe, &suggestion, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.updates.is_empty());
+}

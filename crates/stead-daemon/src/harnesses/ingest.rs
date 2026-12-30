@@ -552,7 +552,19 @@ fn apply_updates(
         threads::set_title_from_harness(tx, thread_id, title)?;
     }
     if let Some(suggested_reply) = &updates.suggested_reply {
-        harness_sessions::set_suggested_reply(tx, thread_id, Some(suggested_reply))?;
+        let leaving_session = matches!(
+            threads::next_session(tx, thread_id)?,
+            Some(start)
+                if !matches!(
+                    start,
+                    SessionStart::Handoff {
+                        reason: HandoffReason::ProfileSwitch
+                    }
+                )
+        );
+        if !leaving_session {
+            harness_sessions::set_suggested_reply(tx, thread_id, Some(suggested_reply))?;
+        }
     }
     if let Some(mode) = &updates.mode {
         apply_mode_update(tx, thread_id, mode)?;
@@ -3376,5 +3388,142 @@ mod tests {
             .unwrap()
             .expect("thread index record");
         assert_eq!(rec["head_seq"].as_u64(), Some(after_fork));
+    }
+
+    #[test]
+    fn late_suggested_reply_is_ignored_when_leaving_session_and_kept_for_profile_switch() {
+        let fixture = Fixture::new();
+
+        for start in [
+            SessionStart::Fresh,
+            SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            },
+        ] {
+            let label = format!("{start:?}");
+            fixture.write(move |tx, thread_id, profiles| {
+                harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+                threads::set_next_session(tx, thread_id, Some(start))?;
+                index::publish(tx, thread_id, profiles, at(1_500))
+            });
+            fixture.record(vec![EventKind::SuggestedReply {
+                text: format!("late-{label}"),
+            }]);
+            let tid = fixture.thread_id.clone();
+            let stored = fixture
+                .database
+                .read(move |c| harness_sessions::current(c, &tid))
+                .unwrap()
+                .suggested_reply;
+            assert_eq!(stored, None, "must ignore late suggestion during {label}");
+            let tid = fixture.thread_id.clone();
+            let rec = fixture
+                .database
+                .read(move |c| environment_index::get(c, THREAD_RECORD_KIND, tid.as_str()))
+                .unwrap()
+                .expect("thread index record");
+            assert!(
+                rec.get("suggested_reply").is_none(),
+                "index must not repopulate during {label}: {rec}"
+            );
+        }
+
+        // Reversible ProfileSwitch keeps the current session's suggestion until `begin` runs.
+        fixture.write(|tx, thread_id, _| {
+            threads::set_next_session(
+                tx,
+                thread_id,
+                Some(SessionStart::Handoff {
+                    reason: HandoffReason::ProfileSwitch,
+                }),
+            )
+        });
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "kept-on-profile-switch".to_owned(),
+        }]);
+        let tid = fixture.thread_id.clone();
+        let stored = fixture
+            .database
+            .read(move |c| harness_sessions::current(c, &tid))
+            .unwrap()
+            .suggested_reply;
+        assert_eq!(stored.as_deref(), Some("kept-on-profile-switch"));
+    }
+
+    #[test]
+    fn resume_now_clears_suggested_reply_when_promoting_or_unwinding_probe() {
+        for suppress in [false, true] {
+            let fixture = Fixture::new();
+            let cmd_id = CommandId::new("cmd-probe");
+            let item_id = ItemId::new("item-probe");
+            let probe_entry = MappedEntry {
+                turn_id: None,
+                body: EntryBody::Create {
+                    item: Item {
+                        id: item_id.clone(),
+                        turn_id: None,
+                        scope: None,
+                        session_index: 0,
+                        anchor: None,
+                        origin: Origin::Live,
+                        rewound_by: None,
+                        resolution: None,
+                        kind: ItemKind::UserMessage {
+                            text: "Resume".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    },
+                },
+            };
+            fixture.write(move |tx, thread_id, profiles| {
+                harness_sessions::set_suggested_reply(tx, thread_id, Some("Stale suggestion"))?;
+                outbox::push(
+                    tx,
+                    thread_id,
+                    &Command::prompt_text(cmd_id.clone(), "Resume"),
+                )?;
+                outbox::give(tx, std::slice::from_ref(&cmd_id))?;
+                let state = harness_sessions::mapping(tx, thread_id)?;
+                let state = mapper::map_event(
+                    state,
+                    &Event::new(EventKind::UsageLimit {
+                        limit: Some("five_hour".to_owned()),
+                        resets_at: Some(stead_harness::Timestamp::from_unix_millis(50_000)),
+                    }),
+                    || Ulid::from_u128(10),
+                )
+                .state;
+                let mut state = state;
+                state.begin_scheduled_resume(cmd_id, item_id, probe_entry);
+                if suppress {
+                    state.cancel_scheduled_resume();
+                }
+                harness_sessions::set_mapping(tx, thread_id, &state)?;
+                threads::set_state(tx, thread_id, ThreadState::WaitingForReset)?;
+                index::publish(tx, thread_id, profiles, at(2_000))?;
+                let outcome = usage_limits::resume_now(tx, thread_id, profiles, at(3_000))?;
+                assert_eq!(outcome, Outcome::Result(ResponseBody::ThreadResumed));
+                Ok(())
+            });
+            let tid = fixture.thread_id.clone();
+            let stored = fixture
+                .database
+                .read(move |c| harness_sessions::current(c, &tid))
+                .unwrap()
+                .suggested_reply;
+            assert_eq!(stored, None, "suppress={suppress}");
+            let tid = fixture.thread_id.clone();
+            let rec = fixture
+                .database
+                .read(move |c| environment_index::get(c, THREAD_RECORD_KIND, tid.as_str()))
+                .unwrap()
+                .expect("thread index record");
+            assert!(
+                rec.get("suggested_reply").is_none(),
+                "suppress={suppress}: {rec}"
+            );
+        }
     }
 }

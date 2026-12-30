@@ -2,8 +2,8 @@
 //!
 //! Each Thread has one record under [`THREAD_RECORD_KIND`] keyed by its [`ThreadId`]. Its shape
 //! matches `stead`'s `ThreadRecord` and also carries the Thread's live capabilities, Background
-//! work report (beside its state, never replacing `idle`), options, slash commands and usage
-//! limit reset time.
+//! work report (beside its state, never replacing `idle`), options, slash commands, Suggested
+//! reply and usage limit reset time.
 
 use serde::Serialize;
 use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
@@ -207,7 +207,8 @@ pub fn publish_all(
 }
 
 /// Builds an [`IndexRecord`] that fits within [`MAX_RECORD_LEN`], shedding optional details of
-/// commands and model options and long background-work descriptions before failing.
+/// commands and model options, the Suggested reply, and long background-work descriptions before
+/// failing.
 fn bounded_record(thread_id: &ThreadId, payload: &mut ThreadIndexRecord) -> IndexRecord {
     let make = |payload: &ThreadIndexRecord| IndexRecord {
         kind: THREAD_RECORD_KIND.to_owned(),

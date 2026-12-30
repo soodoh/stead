@@ -695,7 +695,7 @@ const SCENARIOS: &[Scenario] = &[
         processes: &[&[turn("/context"), turn("Reply with the single word: ok")]],
         ..BASIC
     },
-    // A second Turn followed by a prompt suggestion.
+    // A second Turn followed by a Suggested reply (`prompt_suggestion`).
     Scenario {
         name: "prompt_suggestion",
         processes: &[&[
