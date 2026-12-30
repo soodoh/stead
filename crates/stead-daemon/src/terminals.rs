@@ -1867,6 +1867,24 @@ impl Terminals {
         }
     }
 
+    /// Waits until `terminal_id`'s runner has processed every command sent before this call.
+    /// Returns `false` if the Terminal has no live runner or the runner exits before replying.
+    #[cfg(feature = "test-support")]
+    pub fn sync_runner(&self, terminal_id: &TerminalId) -> bool {
+        let reply = {
+            let entries = self.inner.entries();
+            let Some(TerminalEntry::Live(handle)) = entries.get(terminal_id) else {
+                return false;
+            };
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if !handle.send(RunnerCommand::Sync { reply: reply_tx }) {
+                return false;
+            }
+            reply_rx
+        };
+        reply.recv().is_ok()
+    }
+
     /// Records the outer terminal palette for `conn` and pushes it to every PTY holder if `conn`
     /// currently wins the Environment's palette selection.
     pub fn set_client_palette(

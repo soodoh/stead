@@ -113,6 +113,10 @@ pub(super) enum RunnerCommand {
         conn: ConnectionId,
         view: TerminalViewId,
     },
+    #[cfg(feature = "test-support")]
+    Sync {
+        reply: SyncSender<()>,
+    },
     ConnectionClosed {
         conn: ConnectionId,
     },
@@ -571,6 +575,11 @@ impl PtyRunner {
             RunnerCommand::Detach { conn, view } => {
                 self.remove_view(conn, view);
                 self.after_view_removed();
+                LoopAction::Continue
+            }
+            #[cfg(feature = "test-support")]
+            RunnerCommand::Sync { reply } => {
+                let _ = reply.send(());
                 LoopAction::Continue
             }
             RunnerCommand::ConnectionClosed { conn } => {
