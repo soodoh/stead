@@ -87,7 +87,11 @@ use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
 use pointer::{Click, ProgramPress, Selecting};
-pub(crate) use popup::{Choice, PickerKind, Popup};
+pub use popup::PaletteCommand;
+pub(crate) use popup::{
+    Choice, PaletteFilter, PaletteState, PickerKind, Popup, item_kind_label, origin_label,
+    parse_file_query,
+};
 pub(crate) use quit::CancelStep;
 use resize::{BorderDrag, resize_of};
 pub use settings::SettingsTab;
@@ -422,6 +426,8 @@ pub struct ViewState<'a> {
     /// What each page's tab lists.
     lists: &'a BTreeMap<PageTab, Vec<Group>>,
     pub(crate) popup: Option<&'a Popup>,
+    pub(crate) palette_commands: &'a [PaletteCommand],
+    pub(crate) command_palette: &'a PaletteState,
     settings: &'a Settings,
     /// The note that shows over the View, if one does.
     pub(crate) tip: Option<&'a str>,
@@ -654,6 +660,8 @@ pub struct App {
     /// The keys of a sequence that isn't complete.
     pending: Pending,
     popup: Option<Popup>,
+    palette_commands: Vec<PaletteCommand>,
+    command_palette: PaletteState,
     settings: Settings,
     tip: Option<Tip>,
     /// The action whose key asked, just before, to be pressed again to quit, and where that was.
@@ -748,6 +756,8 @@ impl App {
             selection: None,
             pending: Pending::default(),
             popup: None,
+            palette_commands: popup::default_palette_commands(),
+            command_palette: PaletteState::default(),
             settings: Settings::default(),
             tip: None,
             quit_asked: None,
@@ -786,6 +796,20 @@ impl App {
         self
     }
 
+    /// Registers an entry in the Command Palette, replacing any existing entry with the same id.
+    pub fn register_palette_command(&mut self, command: PaletteCommand) {
+        if let Some(existing) = self
+            .palette_commands
+            .iter_mut()
+            .find(|existing| existing.id == command.id)
+        {
+            *existing = command;
+        } else {
+            self.palette_commands.push(command);
+        }
+        self.changed = true;
+    }
+
     /// What to draw now.
     pub fn view(&self) -> ViewState<'_> {
         let thread = self.thread.as_ref();
@@ -812,6 +836,8 @@ impl App {
             remembered: &self.state,
             lists: &self.lists,
             popup: self.popup.as_ref(),
+            palette_commands: &self.palette_commands,
+            command_palette: &self.command_palette,
             settings: &self.settings,
             tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
             page_state: &self.page_state,
@@ -907,7 +933,7 @@ impl App {
                     && let Some(thread) = &mut self.thread
                 {
                     // Having gone on to something else, the user isn't taken back to it.
-                    thread.sought_request = None;
+                    thread.sought = None;
                     thread.recalling = false;
                 }
                 if was_writing && matches!(event, Event::Key(_) | Event::Paste(_)) {
@@ -1060,6 +1086,7 @@ impl App {
             self.awaited = Some(id);
         }
         self.diff_requested(id, &body);
+        self.palette_requested(id, &body);
         self.unanswered.insert(id, body);
     }
 
@@ -1498,6 +1525,25 @@ impl App {
                 self.diff_answered(request_id, outcome);
                 Vec::new()
             }
+            (RequestBody::ThreadSearch { .. } | RequestBody::FileSearch { .. }, outcome) => {
+                self.palette_answered(request_id, outcome);
+                Vec::new()
+            }
+            (RequestBody::ThreadRename { .. }, Outcome::Result(ResponseBody::ThreadRenamed)) => {
+                self.inform("Renamed the Thread".to_owned());
+                Vec::new()
+            }
+            (RequestBody::ThreadArchive { .. }, Outcome::Result(ResponseBody::ThreadArchived)) => {
+                self.inform("Archived the Thread".to_owned());
+                Vec::new()
+            }
+            (
+                RequestBody::ThreadUnarchive { .. },
+                Outcome::Result(ResponseBody::ThreadUnarchived),
+            ) => {
+                self.inform("Unarchived the Thread".to_owned());
+                Vec::new()
+            }
             (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
                 self.popup_answered(open, outcome).into_iter().collect()
             }
@@ -1794,7 +1840,7 @@ impl App {
             Event::Paste(text) => {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
-                    self.paste_in_popup(&text);
+                    return self.paste_in_popup(&text);
                 } else if self.is_typing_find() {
                     self.write_find(|query| query.push_str(one_line(&text).trim()));
                 } else if self.page_state.is_searching {
@@ -2128,6 +2174,7 @@ impl App {
             Action::NextProject => return self.step_project(false),
             Action::PreviousProject => return self.step_project(true),
             Action::PickProject => self.open_picker(PickerKind::Projects),
+            Action::PickFile => return self.open_file_picker(),
             Action::Help => self.toggle_help(),
             Action::NewThread => return self.new_thread(),
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],

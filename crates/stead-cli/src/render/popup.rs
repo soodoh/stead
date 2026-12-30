@@ -3,16 +3,20 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Margin, Position, Rect, Size};
-use ratatui::style::Stylize;
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use stead_protocol::layout::TabId;
 use stead_protocol::terminal::TerminalId;
+use stead_protocol::thread_log::Origin;
 use unicode_width::UnicodeWidthStr;
 
 use super::sidebar::status;
 use super::{ACCENT, gutter, settings, spread};
-use crate::app::{Choice, Hit, Mode, PickerKind, Popup, ViewState};
+use crate::app::{
+    Choice, Hit, Mode, PaletteFilter, PaletteState, PickerKind, Popup, ViewState, item_kind_label,
+    origin_label, parse_file_query,
+};
 use crate::config::ProjectKey;
 use crate::copy_mode;
 use crate::keymap::{Action, Context};
@@ -87,24 +91,66 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 PickerKind::Threads => "Threads",
                 PickerKind::Projects => "Projects",
                 PickerKind::Commands => "Command Palette",
+                PickerKind::Files => "Files",
             };
-            draw_frame(frame, picker.outer, title, "Enter opens · Esc closes");
+            let footer_text = if *kind == PickerKind::Files {
+                "Enter edits · file:line · Esc closes"
+            } else if picker.is_search {
+                "Enter opens · Tab filters · Esc closes"
+            } else {
+                "Enter opens · Esc closes"
+            };
+            draw_frame(frame, picker.outer, title, footer_text);
             let inner = inside(picker.outer);
             let room = usize::from(inner.width).saturating_sub(3);
             // The end of a long query is what is being typed.
-            let query = truncate_start(query, room);
-            let mut lines = vec![
-                Line::from(vec![gutter("›").fg(ACCENT), query.clone().into()]),
-                Line::default(),
-            ];
-            if picker.choices.is_empty() {
-                lines.push(Line::from("  No match").dim());
+            let shown_query = truncate_start(query, room);
+            let mut lines = vec![Line::from(vec![
+                gutter("›").fg(ACCENT),
+                shown_query.clone().into(),
+            ])];
+            if picker.is_search {
+                let (chip_line, _) = filter_bar(view, query, inner.width);
+                lines.push(chip_line);
             }
-            let rows = picker.choices.iter().enumerate().skip(picker.first);
-            lines.extend(rows.map(|(at, choice)| row(view, choice, at == picker.at, inner.width)));
+            lines.push(Line::default());
+            if picker.choices.is_empty() {
+                let status = if *kind == PickerKind::Files {
+                    file_status(view)
+                } else if picker.is_search {
+                    search_status(view, query)
+                } else {
+                    "No match".to_owned()
+                };
+                lines.push(Line::from(format!("  {status}")).dim());
+            } else {
+                let file_line = (*kind == PickerKind::Files)
+                    .then(|| parse_file_query(query).1)
+                    .flatten();
+                let rows = picker
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .skip(picker.first)
+                    .take(picker.visible_items);
+                for (at, choice) in rows {
+                    lines.extend(row_lines(
+                        view,
+                        choice,
+                        at == picker.at,
+                        inner.width,
+                        file_line,
+                    ));
+                }
+                if picker.is_search && view.command_palette.search_truncated {
+                    lines.push(Line::from("  More matches; narrow query or filters").dim());
+                } else if *kind == PickerKind::Files && view.command_palette.file_truncated {
+                    lines.push(Line::from("  More files; narrow your query").dim());
+                }
+            }
             frame.render_widget(Paragraph::new(lines), inner);
             if !inner.is_empty() {
-                let column = u16::try_from(query.width()).unwrap_or(u16::MAX);
+                let column = u16::try_from(shown_query.width()).unwrap_or(u16::MAX);
                 frame.set_cursor_position(Position {
                     x: inner.x.saturating_add(2).saturating_add(column),
                     y: inner.y,
@@ -130,23 +176,38 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             draw_question(frame, view, area, "Close the Tab?", lines);
         }
         Popup::RenameTab { name, .. } => {
-            let outer = frame_of(area, 1);
-            let footer = footer(view, "renames it", "keeps it");
-            draw_frame(frame, outer, "Rename the Tab", &footer);
-            let inner = inside(outer);
-            // The end of a long name is what is being typed.
-            let room = usize::from(inner.width).saturating_sub(3);
-            let name = truncate_start(name, room);
-            let line = Line::from(vec![gutter("›").fg(ACCENT), name.clone().into()]);
-            frame.render_widget(Paragraph::new(line), inner);
-            if !inner.is_empty() {
-                let column = u16::try_from(name.width()).unwrap_or(u16::MAX);
-                frame.set_cursor_position(Position {
-                    x: inner.x.saturating_add(2).saturating_add(column),
-                    y: inner.y,
-                });
-            }
+            draw_rename(frame, view, area, "Rename the Tab", "renames it", name);
         }
+        Popup::RenameThread { title, .. } => {
+            draw_rename(frame, view, area, "Rename the Thread", "renames it", title);
+        }
+    }
+}
+
+/// Draws a single-line rename prompt with the cursor at the end of `value`.
+fn draw_rename(
+    frame: &mut Frame<'_>,
+    view: &ViewState<'_>,
+    area: Rect,
+    title: &str,
+    confirm: &str,
+    value: &str,
+) {
+    let outer = frame_of(area, 1);
+    let footer = footer(view, confirm, "keeps it");
+    draw_frame(frame, outer, title, &footer);
+    let inner = inside(outer);
+    // The end of a long name is what is being typed.
+    let room = usize::from(inner.width).saturating_sub(3);
+    let value = truncate_start(value, room);
+    let line = Line::from(vec![gutter("›").fg(ACCENT), value.clone().into()]);
+    frame.render_widget(Paragraph::new(line), inner);
+    if !inner.is_empty() {
+        let column = u16::try_from(value.width()).unwrap_or(u16::MAX);
+        frame.set_cursor_position(Position {
+            x: inner.x.saturating_add(2).saturating_add(column),
+            y: inner.y,
+        });
     }
 }
 
@@ -220,11 +281,22 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
         } => {
             let mut picker = Picker::new(view, *kind, query, selected.as_ref(), area);
             let inner = inside(picker.outer);
-            // The query and the line under it come before the rows.
-            let rows = inner.y.saturating_add(2);
+            if picker.is_search && at.y == inner.y.saturating_add(1) && inner.contains(at) {
+                let (_, spans) = filter_bar(view, query, inner.width);
+                let col = at.x.saturating_sub(inner.x);
+                if let Some((filter, _, _)) = spans
+                    .into_iter()
+                    .find(|(_, start, end)| col >= *start && col < *end)
+                {
+                    return Hit::PaletteFilter(filter);
+                }
+            }
+            // The query, optional filter bar, and the blank line come before the rows.
+            let rows = inner.y.saturating_add(picker.header_lines as u16);
             if inner.contains(at) && at.y >= rows {
-                let row = picker.first + usize::from(at.y - rows);
-                if row < picker.choices.len() {
+                let offset = usize::from(at.y - rows) / picker.item_height;
+                let row = picker.first + offset;
+                if offset < picker.visible_items && row < picker.choices.len() {
                     return Hit::Choice(picker.choices.swap_remove(row));
                 }
             }
@@ -257,7 +329,7 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
         }
         Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
         Popup::CloseTab(tab) => frame_of(area, close_tab_question(view, tab).len()),
-        Popup::RenameTab { .. } => frame_of(area, 1),
+        Popup::RenameTab { .. } | Popup::RenameThread { .. } => frame_of(area, 1),
     };
     if outer.contains(at) {
         Hit::Popup
@@ -321,10 +393,18 @@ fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
 struct Picker {
     outer: Rect,
     choices: Vec<Choice>,
+    /// Whether this picker is showing Thread search results.
+    is_search: bool,
+    /// Rows reserved above the items (query, optional filter bar, blank line).
+    header_lines: usize,
+    /// Height in lines of one item (2 for Thread search hits, 1 otherwise).
+    item_height: usize,
     /// The selected one.
     at: usize,
     /// The first one that shows.
     first: usize,
+    /// How many items fit at once.
+    visible_items: usize,
 }
 
 impl Picker {
@@ -335,17 +415,34 @@ impl Picker {
         selected: Option<&Choice>,
         area: Rect,
     ) -> Self {
+        let is_search = PaletteState::is_thread_search(kind, query);
         let choices = view.choices(kind, query);
         let at = ViewState::chosen(&choices, selected);
-        // The query, the line under it, and the rows or what says that there are none.
-        let outer = frame_of(area, choices.len().max(1) + 2);
-        let room = usize::from(inside(outer).height.saturating_sub(2));
-        let first = (at + 1).saturating_sub(room);
+        let header_lines = if is_search { 3 } else { 2 };
+        let item_height = if is_search { 2 } else { 1 };
+        let has_more_line = usize::from(
+            !choices.is_empty()
+                && ((is_search && view.command_palette.search_truncated)
+                    || (kind == PickerKind::Files && view.command_palette.file_truncated)),
+        );
+        let body_lines = if choices.is_empty() {
+            1
+        } else {
+            choices.len().saturating_mul(item_height) + has_more_line
+        };
+        let outer = frame_of(area, header_lines + body_lines);
+        let room = usize::from(inside(outer).height).saturating_sub(header_lines + has_more_line);
+        let visible_items = (room / item_height).max(1);
+        let first = (at + 1).saturating_sub(visible_items);
         Self {
             outer,
             choices,
+            is_search,
+            header_lines,
+            item_height,
             at,
             first,
+            visible_items,
         }
     }
 }
@@ -419,7 +516,207 @@ pub(super) fn mark(is_selected: bool) -> Span<'static> {
     }
 }
 
-fn row(view: &ViewState<'_>, choice: &Choice, is_selected: bool, width: u16) -> Line<'static> {
+fn file_status(view: &ViewState<'_>) -> String {
+    if let Some(error) = &view.command_palette.file_error {
+        return one_line(error);
+    }
+    if view.command_palette.file_loading {
+        return "Searching…".to_owned();
+    }
+    "No matching files".to_owned()
+}
+
+fn search_status(view: &ViewState<'_>, query: &str) -> String {
+    let parsed = view.command_palette.parse_search(query, view.index);
+    if let Some(invalid) = parsed.invalid_filter {
+        return invalid;
+    }
+    if let Some(error) = &view.command_palette.search_error {
+        return one_line(error);
+    }
+    if parsed.query.is_empty() {
+        return "Type to search matching Threads".to_owned();
+    }
+    if view.command_palette.search_loading {
+        return "Searching…".to_owned();
+    }
+    "No match".to_owned()
+}
+
+fn filter_bar(
+    view: &ViewState<'_>,
+    query: &str,
+    width: u16,
+) -> (Line<'static>, Vec<(PaletteFilter, u16, u16)>) {
+    let parsed = view.command_palette.parse_search(query, view.index);
+    let compact = width < 68;
+    let labels = [
+        (
+            PaletteFilter::Project,
+            if compact { "Proj" } else { "Project" },
+            parsed.filters.project_id.as_ref().map(|id| {
+                if view.index.has_project(id.as_str()) && !view.index.is_by_directory() {
+                    view.index.project_name(id.as_str())
+                } else {
+                    id.as_str().to_owned()
+                }
+            }),
+        ),
+        (
+            PaletteFilter::Harness,
+            if compact { "Harn" } else { "Harness" },
+            parsed.filters.harness.clone(),
+        ),
+        (
+            PaletteFilter::Kind,
+            "Kind",
+            (!parsed.filters.kinds.is_empty()).then(|| {
+                parsed
+                    .filters
+                    .kinds
+                    .iter()
+                    .copied()
+                    .map(item_kind_label)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
+        ),
+        (
+            PaletteFilter::Origin,
+            if compact { "Orig" } else { "Origin" },
+            parsed.filters.origin.map(|o| origin_label(o).to_owned()),
+        ),
+    ];
+
+    let max_val = usize::from(width)
+        .saturating_sub(28)
+        .div_ceil(4)
+        .clamp(4, 14);
+    let mut spans = vec![Span::raw(" ")];
+    let mut hit_spans = Vec::new();
+    let mut x: u16 = 1;
+    for (index, (filter, label, active)) in labels.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" · ").dim());
+            x = x.saturating_add(3);
+        }
+        let is_active = active.is_some();
+        let is_focused = view.command_palette.focused_filter == Some(filter);
+        let value = truncate(&one_line(active.as_deref().unwrap_or("all")), max_val);
+        let text = format!("{label}:{value}");
+        let chip_width = u16::try_from(text.width()).unwrap_or(u16::MAX);
+        hit_spans.push((filter, x, x.saturating_add(chip_width)));
+        x = x.saturating_add(chip_width);
+
+        let mut style = Style::new();
+        if is_active {
+            style = style.fg(ACCENT).add_modifier(Modifier::BOLD);
+        } else {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        if is_focused {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        spans.push(Span::styled(text, style));
+    }
+    (Line::from(spans), hit_spans)
+}
+
+fn row_lines(
+    view: &ViewState<'_>,
+    choice: &Choice,
+    is_selected: bool,
+    width: u16,
+    file_line: Option<u32>,
+) -> Vec<Line<'static>> {
+    if let Choice::SearchHit(index) = choice
+        && let Some(hit) = view.command_palette.search_hits.get(*index)
+    {
+        let title = hit
+            .thread_title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| view.index.thread(&hit.thread_id).map(|t| t.name()))
+            .unwrap_or("Untitled thread");
+        let mut meta = Vec::new();
+        if hit.archived {
+            meta.push("archived".to_owned());
+        }
+        if let Some(project_id) = &hit.project_id {
+            let name =
+                if view.index.has_project(project_id.as_str()) && !view.index.is_by_directory() {
+                    view.index.project_name(project_id.as_str())
+                } else {
+                    project_id.as_str().to_owned()
+                };
+            meta.push(one_line(&name));
+        }
+        if let Some(harness) = &hit.harness
+            && !harness.trim().is_empty()
+        {
+            meta.push(one_line(harness));
+        }
+        meta.push(item_kind_label(hit.kind).to_owned());
+        if hit.scope.is_some()
+            && hit.kind != stead_protocol::request::SearchItemKind::SubagentPrompt
+        {
+            meta.push("subagent".to_owned());
+        }
+        if hit.origin != Origin::Live {
+            meta.push(origin_label(hit.origin).to_owned());
+        }
+        let right = truncate(&meta.join(" · "), usize::from(width) * 2 / 3);
+        let right = Span::raw(format!(" {right} ")).dim();
+        let top = spread(
+            vec![mark(is_selected), one_line(title).into()],
+            vec![right],
+            width,
+        );
+        let snippet_room = usize::from(width).saturating_sub(3);
+        let snippet = truncate(&one_line(&hit.snippet), snippet_room);
+        let bottom = spread(vec![gutter(""), snippet.dim()], Vec::new(), width);
+        return if is_selected {
+            vec![top.reversed(), bottom.reversed()]
+        } else {
+            vec![top, bottom]
+        };
+    }
+    vec![row(view, choice, is_selected, width, file_line)]
+}
+
+fn row(
+    view: &ViewState<'_>,
+    choice: &Choice,
+    is_selected: bool,
+    width: u16,
+    file_line: Option<u32>,
+) -> Line<'static> {
+    if let Choice::File(index) = choice {
+        let path = view
+            .command_palette
+            .file_matches
+            .get(*index)
+            .map_or("", |m| m.path.as_str());
+        let right = file_line.map_or_else(String::new, |line| format!("line {line}"));
+        let right_width = if right.is_empty() {
+            0
+        } else {
+            right.width() + 2
+        };
+        let path_room = usize::from(width).saturating_sub(2 + right_width);
+        let shown_path = truncate_start(&one_line(path), path_room);
+        let right_span = if right.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::raw(format!(" {right} ")).dim()]
+        };
+        let line = spread(
+            vec![mark(is_selected), shown_path.into()],
+            right_span,
+            width,
+        );
+        return if is_selected { line.reversed() } else { line };
+    }
     let (name, right) = match choice {
         Choice::Thread(id) => {
             let thread = view.index.thread(id);
@@ -443,6 +740,14 @@ fn row(view: &ViewState<'_>, choice: &Choice, is_selected: bool, width: u16) -> 
             view.index.project_path(id).unwrap_or_default(),
         ),
         Choice::Page(route) => (route.title(), "page".to_owned()),
+        Choice::Command(id) => match view.palette_commands.iter().find(|cmd| cmd.id == *id) {
+            Some(cmd) => (
+                cmd.title_for(view).to_owned(),
+                cmd.key_hint(view).unwrap_or_else(|| "command".to_owned()),
+            ),
+            None => ((*id).to_owned(), "command".to_owned()),
+        },
+        Choice::SearchHit(_) | Choice::File(_) => (String::new(), String::new()),
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);
     let right = Span::raw(format!(" {right} ")).dim();

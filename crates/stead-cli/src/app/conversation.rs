@@ -7,6 +7,7 @@ use ratatui::layout::Size;
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{ItemKind, Items};
 
+use super::open_thread::Sought;
 use super::pointer::WHEEL_LINES;
 use super::{App, Effect, Focus};
 use crate::config::Edit;
@@ -191,25 +192,28 @@ impl App {
         }
     }
 
-    /// Puts the cursor on the request that the Thread was opened for, once its log is here, and
-    /// loads back to it if it is older than what is. It leaves the focus where it is by then.
+    /// Puts the cursor on the request or search hit that the Thread was opened for, once its log
+    /// is here, loading older pages if needed and unfolding blocks around a search hit.
     pub(super) fn go_to_request(&mut self) -> Option<Effect> {
         let thread = self.thread.as_mut()?;
         if !thread.loaded {
             return None;
         }
-        let item = thread.sought_request.clone()?;
+        let sought = thread.sought.clone()?;
+        let item = sought.item().clone();
         if thread.items.get(&item).is_none() {
             if thread.older.possible {
                 let subscription = thread.subscription?;
                 return (!thread.older.loading).then(|| self.load_older(subscription));
             }
-            thread.sought_request = None;
-            self.inform("The request isn't in the conversation".to_owned());
+            thread.sought = None;
+            self.inform(sought.missing_message().to_owned());
             return None;
         }
-        thread.sought_request = None;
-        // A request has a block of its own, which nothing folds away.
+        thread.sought = None;
+        if matches!(sought, Sought::Item(_)) {
+            self.reveal_item(&item);
+        }
         let block = BlockId {
             level: Level::Item,
             item,
