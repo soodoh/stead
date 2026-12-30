@@ -185,7 +185,7 @@ pub(super) enum RunnerOutcome {
         /// Told once the Terminal is registered as restarting, if that is why it was parked.
         restart: Option<SyncSender<Result<(), RequestError>>>,
         /// A holder-loss write that failed and must be retried by the supervisor.
-        pending_loss: Option<HolderLoss>,
+        pending_loss: Option<Box<HolderLoss>>,
     },
     /// Its holder is still there, but Steady can't speak to it.
     Unreachable,
@@ -1026,9 +1026,11 @@ impl PtyRunner {
                     holder_id = %self.holder_id,
                     "will retry recording Terminal holder loss"
                 );
-                self.stored.clone().map(|stored| HolderLoss {
-                    stored,
-                    holder_id: self.holder_id.clone(),
+                self.stored.clone().map(|stored| {
+                    Box::new(HolderLoss {
+                        stored,
+                        holder_id: self.holder_id.clone(),
+                    })
                 })
             }
         };

@@ -185,7 +185,7 @@ enum SupervisorEvent {
     /// A runner thread exited; join it to reclaim OS resources.
     RunnerExited(JoinHandle<()>),
     /// A holder-loss database write failed and must be retried while the Terminal stays intact.
-    RetryHolderLoss(HolderLoss),
+    RetryHolderLoss(Box<HolderLoss>),
     /// Steady is shutting down.
     Stop,
 }
@@ -750,7 +750,7 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                 pending_losses.insert(
                     loss.stored.id.clone(),
                     LossRetry {
-                        loss,
+                        loss: *loss,
                         next_attempt,
                         backoff: HOLDER_LOSS_RETRY_INITIAL,
                     },
