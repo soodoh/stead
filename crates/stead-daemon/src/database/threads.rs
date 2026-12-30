@@ -21,8 +21,10 @@ use super::{
 };
 use crate::needs_you::{self, Owner};
 use crate::threads::index::created_at_from_id;
+use crate::threads::lifecycle::DeletedThread;
 
-/// A Thread together with the Steady-side metadata carried in its Environment index record.
+/// A Thread together with the Steady-side metadata carried in its Environment index record or
+/// consulted by Thread lifecycle checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadMetadata {
     /// The Thread itself.
@@ -33,6 +35,18 @@ pub struct ThreadMetadata {
     pub resets_at: Option<Timestamp>,
     /// Scheduled resume or refusal state, while the Thread is `waiting_for_reset`.
     pub usage_limit_resume: Option<UsageLimitResume>,
+    /// Whether the Thread is pinned.
+    pub pinned: bool,
+    /// When the Thread was archived, or `None` while active.
+    pub archived_at: Option<Timestamp>,
+    /// Unsent composer text synced across Devices, if any.
+    pub draft: Option<String>,
+    /// The Thread log seq up to which the user has read.
+    pub read_seq: u64,
+    /// When a Pin, owner message, or unarchive last cancelled a PR-close auto-archive.
+    pub pr_close_cancelled_at: Option<Timestamp>,
+    /// Whether #84's end-of-step archive hook asked to archive this Thread once blockers clear.
+    pub pending_step_archive: bool,
 }
 
 /// Selects the columns that [`decode`] reads.
@@ -116,7 +130,8 @@ pub fn metadata(
     connection
         .prepare_cached(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
-                 plan_mode, parent, model_options, owner_activity_at, resets_at
+                 plan_mode, parent, model_options, owner_activity_at, resets_at,
+                 pinned, archived_at, draft, read_seq, pr_close_cancelled_at, pending_step_archive
              FROM threads WHERE id = ?1",
         )?
         .query_row([thread_id.as_str()], |row| {
@@ -125,9 +140,25 @@ pub fn metadata(
                 owner_activity_at: get_optional_timestamp(row, 12)?,
                 resets_at: get_optional_timestamp(row, 13)?,
                 usage_limit_resume: usage_limit_resume.clone(),
+                pinned: row.get(14)?,
+                archived_at: get_optional_timestamp(row, 15)?,
+                draft: row.get(16)?,
+                read_seq: row.get(17).map(from_sql)?,
+                pr_close_cancelled_at: get_optional_timestamp(row, 18)?,
+                pending_step_archive: row.get(19)?,
             })
         })
         .optional()
+}
+
+/// The ids of every active, unpinned Thread, oldest first.
+pub fn active_ids(connection: &Connection) -> rusqlite::Result<Vec<ThreadId>> {
+    connection
+        .prepare_cached(
+            "SELECT id FROM threads WHERE archived_at IS NULL AND pinned = 0 ORDER BY position",
+        )?
+        .query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
 }
 
 /// The ids of every Thread, oldest first.
@@ -163,6 +194,68 @@ pub fn set_title_from_harness(
         worktrees::thread_titled(tx, thread_id)?;
     }
     Ok(updated > 0)
+}
+
+/// Sets or clears a Thread's title on behalf of the user, marking `title_user_set = 1` so Harness
+/// `title_changed` events leave it alone. Triggers Worktree branch naming when a title is set.
+pub fn set_title_by_user(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    title: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let updated = tx
+        .prepare_cached("UPDATE threads SET title = ?2, title_user_set = 1 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), title])?;
+    if updated > 0 && title.is_some() {
+        worktrees::thread_titled(tx, thread_id)?;
+    }
+    Ok(updated > 0)
+}
+
+/// Sets whether a Thread is pinned.
+pub fn set_pinned(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    pinned: bool,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET pinned = ?2 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), pinned])?;
+    if !pinned {
+        tx.archive_changed();
+    }
+    Ok(())
+}
+
+/// Whether a Thread is pinned.
+pub fn is_pinned(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT pinned FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
+/// Stores or clears a Thread's unsent composer Draft text.
+pub fn set_draft(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    draft: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET draft = ?2 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), draft])?;
+    Ok(())
+}
+
+/// Records or clears the durable flag for #84's end-of-step archive hook.
+pub fn set_pending_step_archive(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    pending: bool,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET pending_step_archive = ?2 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), pending])?;
+    if pending {
+        tx.archive_changed();
+    }
+    Ok(())
 }
 
 /// Records or clears when a usage limit resets for a Thread.
@@ -223,6 +316,12 @@ pub fn set_state(
     };
     tx.prepare_cached("UPDATE threads SET state = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), json::encode(&state)?])?;
+    if matches!(
+        state,
+        ThreadState::Idle | ThreadState::Interrupted | ThreadState::WaitingForReset
+    ) {
+        tx.archive_changed();
+    }
     Ok(())
 }
 
@@ -299,19 +398,24 @@ pub fn read_watermark(
 }
 
 /// Archives a Thread, or makes it active again. Either way, it no longer waits to be archived for
-/// its [pull requests](pull_request_closed).
+/// its [pull requests](pull_request_closed) or an end-of-step hook.
 pub fn set_archived_at(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     archived_at: Option<Timestamp>,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(
-        "UPDATE threads SET archived_at = ?2, pull_requests_closed_at = NULL WHERE id = ?1",
+        "UPDATE threads
+         SET archived_at = ?2, pull_requests_closed_at = NULL, pending_step_archive = 0
+         WHERE id = ?1",
     )?
     .execute(params![
         thread_id.as_str(),
         archived_at.map(Timestamp::unix_millis)
     ])?;
+    if archived_at.is_some() {
+        tx.archive_changed();
+    }
     Ok(())
 }
 
@@ -344,17 +448,24 @@ pub fn set_recoveries(
 /// Records that a pull request which a Thread owns merged or closed at `closed_at`, where
 /// `archive.on_pr_close` is on. The Thread is to be archived for it once it owns no open one, which
 /// [`links::pull_requests_closed_at`] says. This survives a restart, so that the archive can wait.
-/// An archived Thread has nothing to wait for.
+/// An archived Thread, or one whose owner already cancelled up to `closed_at`, has nothing to wait
+/// for.
 pub fn pull_request_closed(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     closed_at: Timestamp,
 ) -> rusqlite::Result<()> {
-    tx.prepare_cached(
-        "UPDATE threads SET pull_requests_closed_at = max(ifnull(pull_requests_closed_at, ?2), ?2)
-         WHERE id = ?1 AND archived_at IS NULL",
-    )?
-    .execute(params![thread_id.as_str(), closed_at.unix_millis()])?;
+    let updated = tx
+        .prepare_cached(
+            "UPDATE threads SET pull_requests_closed_at = max(ifnull(pull_requests_closed_at, ?2), ?2)
+             WHERE id = ?1
+               AND archived_at IS NULL
+               AND (pr_close_cancelled_at IS NULL OR ?2 > pr_close_cancelled_at)",
+        )?
+        .execute(params![thread_id.as_str(), closed_at.unix_millis()])?;
+    if updated > 0 {
+        tx.archive_changed();
+    }
     Ok(())
 }
 
@@ -365,6 +476,24 @@ pub fn forget_closed_pull_requests(
 ) -> rusqlite::Result<()> {
     tx.prepare_cached("UPDATE threads SET pull_requests_closed_at = NULL WHERE id = ?1")?
         .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Cancels any pending PR-close or end-of-step auto-archive and records `now` so a close from
+/// before this point discovered later by the forge monitor cannot archive the Thread either.
+pub fn cancel_pr_archive(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads
+         SET pull_requests_closed_at = NULL,
+             pr_close_cancelled_at = max(ifnull(pr_close_cancelled_at, ?2), ?2),
+             pending_step_archive = 0
+         WHERE id = ?1",
+    )?
+    .execute(params![thread_id.as_str(), now.unix_millis()])?;
     Ok(())
 }
 
@@ -582,8 +711,20 @@ pub fn delete(
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    delete_with_options(tx, thread_id, false, now)
+}
+
+/// Like [`delete`], passing `remove_worktree` through to the post-commit cleanup hook event.
+pub fn delete_with_options(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    remove_worktree: bool,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let worktree_id = worktree_id(tx, thread_id)?;
     let affected_project = open_items::remove_thread_rows(tx, thread_id)?;
     terminals::delete_by_thread(tx, thread_id, now)?;
+    terminals::delete_ephemeral_by_thread(tx, thread_id, now)?;
     links::delete_by_thread(tx, thread_id, now)?;
     if let Some(project_id) = affected_project {
         open_items::publish(tx, &project_id, now)?;
@@ -608,7 +749,14 @@ pub fn delete(
         environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;
         needs_you::resolve_all_of(tx, &Owner::Thread(thread_id.clone()), now)?;
+        tx.git_targets_changed();
+        tx.archive_changed();
         tx.thread_deleted(thread_id);
+        tx.thread_deleted_event(DeletedThread {
+            thread_id: thread_id.clone(),
+            worktree_id,
+            remove_worktree,
+        });
         // A request that waits to take one of its messages back looks again.
         tx.withdrawal_settled();
     }

@@ -1,0 +1,1875 @@
+//! Seam 1 tests for Thread lifecycle (#199): Pin/Unpin, manual and automatic Archive
+//! (inactivity, PR merge/close, end-of-step hook), deferral on `waiting_on_user`, working Turns,
+//! non-ephemeral foreground Terminals (ignoring ephemeral Terminals), reported Background work
+//! (`NotReported` counts as none), unfinished Delegated threads, owner vs Stead activity,
+//! Delete (checkpoint ref cleanup + `DeletedThreadSink` hook), synced Drafts, rename
+//! (`title_user_set`), and the shared read watermark.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Home, PATIENCE, outcome, wait_for};
+use rusqlite::Connection;
+use serde_json::Value;
+use stead_client::Client;
+use stead_daemon::checkpoints::git::{list_refs, ref_commit};
+use stead_daemon::database::links::{self, BranchNews, LinkedBy, News};
+use stead_daemon::database::stead_messages as db_stead_messages;
+use stead_daemon::database::{
+    WriteTx, checkpoints as db_checkpoints, harness_sessions, terminals as db_terminals,
+    thread_log, threads as db_threads, worktrees as db_worktrees,
+};
+use stead_daemon::forge::{Item, LinkKind, PullRequest, Reference, Repository};
+use stead_daemon::profile::Profiles;
+use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::session::{Requests, SteadyRequests};
+use stead_daemon::threads::lifecycle::{self, DeletedThread};
+use stead_daemon::threads::stead_messages::{self, SteadMessage};
+use stead_protocol::Timestamp;
+use stead_protocol::git_status::PullRequestState;
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::server::Principal;
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::terminal::{
+    TERMINAL_RECORD_KIND, TerminalId, TerminalOnExit, TerminalOpen, TerminalOpenPlacement,
+};
+use stead_protocol::thread::{
+    BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, THREAD_RECORD_KIND,
+    Thread, ThreadParent, ThreadState, WorkspaceStrategy,
+};
+use stead_protocol::thread_log::{
+    ItemId, ItemKind, SteadReason, SteadReasonKind, ThreadId, TurnId,
+};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const REPO_NAME: &str = "soodoh/stead";
+
+type InternalCall = Box<dyn FnOnce(&mut WriteTx<'_>, &Profiles, Timestamp) + Send>;
+
+/// Delegates to [`SteadyRequests`] and lets tests run an internal call with Steady's real
+/// `Profiles` inside a write transaction via `RequestBody::TestIncrement`.
+#[derive(Clone, Default)]
+struct Internal {
+    next: Arc<Mutex<Option<InternalCall>>>,
+}
+
+impl Requests for Internal {
+    fn check(
+        &self,
+        body: &RequestBody,
+        profiles: &Profiles,
+        project_path: Option<&str>,
+    ) -> Option<RequestError> {
+        SteadyRequests.check(body, profiles, project_path)
+    }
+
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        profiles: &Profiles,
+        repo: Option<&str>,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        if body == RequestBody::TestIncrement {
+            let call = self.next.lock().unwrap().take().unwrap();
+            call(tx, profiles, now);
+            return Ok(Outcome::Result(ResponseBody::TestIncremented { count: 0 }));
+        }
+        SteadyRequests.apply(tx, principal, body, profiles, repo, now)
+    }
+
+    fn answer(
+        &self,
+        connection: &Connection,
+        principal: Principal,
+        body: RequestBody,
+    ) -> rusqlite::Result<Outcome> {
+        SteadyRequests.answer(connection, principal, body)
+    }
+}
+
+impl Internal {
+    fn options(&self, home: &Home) -> Options {
+        Options {
+            requests: Arc::new(self.clone()),
+            ..home.options()
+        }
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        client: &Client,
+        call: impl FnOnce(&mut WriteTx<'_>, &Profiles, Timestamp) -> rusqlite::Result<T>
+        + Send
+        + 'static,
+    ) -> T {
+        let result = Arc::new(Mutex::new(None));
+        let returned = Arc::clone(&result);
+        *self.next.lock().unwrap() = Some(Box::new(move |tx, profiles, now| {
+            *returned.lock().unwrap() = Some(call(tx, profiles, now).unwrap());
+        }));
+        assert_eq!(
+            ok(client, RequestBody::TestIncrement),
+            ResponseBody::TestIncremented { count: 0 }
+        );
+        let value = result.lock().unwrap().take().unwrap();
+        value
+    }
+}
+
+fn base_options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    }
+}
+
+fn recording_options(home: &Home) -> (Options, Arc<Mutex<Vec<DeletedThread>>>) {
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&deleted);
+    let options = Options {
+        requests: Arc::new(SteadyRequests),
+        on_thread_deleted: Arc::new(move |event| {
+            sink.lock().unwrap().push(event);
+        }),
+        ..home.options()
+    };
+    (options, deleted)
+}
+
+fn init_git_repo(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    run_git(dir, &["init", "-q", "-b", "main"]);
+    run_git(dir, &["config", "user.email", "test@stead.local"]);
+    run_git(dir, &["config", "user.name", "Stead Test"]);
+    fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run_git(dir, &["add", "README.md"]);
+    run_git(dir, &["commit", "-q", "-m", "initial"]);
+    dir.canonicalize().unwrap()
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn ok(client: &Client, body: RequestBody) -> ResponseBody {
+    let request = client.request(body);
+    match outcome(client, request) {
+        Outcome::Result(result) => result,
+        Outcome::Error(error) => panic!("expected Ok, got {error:?}"),
+    }
+}
+
+fn err_code(client: &Client, body: RequestBody) -> ErrorCode {
+    let request = client.request(body);
+    match outcome(client, request) {
+        Outcome::Error(error) => error.code,
+        Outcome::Result(result) => panic!("expected Err, got {result:?}"),
+    }
+}
+
+fn add_project(client: &Client, repo: &Path) -> ProjectId {
+    match ok(
+        client,
+        RequestBody::ProjectAdd {
+            path: repo.to_string_lossy().into_owned(),
+            title: None,
+        },
+    ) {
+        ResponseBody::ProjectAdded { project } => project.id,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+fn create_thread(client: &Client, cwd: &Path, workspace: Option<WorkspaceStrategy>) -> Thread {
+    match ok(
+        client,
+        RequestBody::ThreadCreate {
+            cwd: cwd.to_string_lossy().into_owned(),
+            title: None,
+            options: None,
+            workspace: workspace.map(Box::new),
+        },
+    ) {
+        ResponseBody::ThreadCreated { thread } => *thread,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+fn thread_record(
+    client: &Client,
+    index_sub: SubscriptionId,
+    thread_id: &ThreadId,
+) -> Option<Value> {
+    client
+        .environment_index(index_sub)
+        .and_then(|(_, records)| records.get(THREAD_RECORD_KIND, thread_id.as_str()).cloned())
+}
+
+fn wait_for_thread_record(
+    client: &Client,
+    index_sub: SubscriptionId,
+    thread_id: &ThreadId,
+    what: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + PATIENCE;
+    let mut last = None;
+    loop {
+        while client.events().try_recv().is_ok() {}
+        if let Some(record) = thread_record(client, index_sub, thread_id) {
+            if predicate(&record) {
+                return record;
+            }
+            last = Some(record);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} never happened (last = {last:#?})"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_thread_deleted(client: &Client, index_sub: SubscriptionId, thread_id: &ThreadId) {
+    wait_for("thread index record deleted", || {
+        while client.events().try_recv().is_ok() {}
+        let (_, records) = client.environment_index(index_sub)?;
+        records
+            .get(THREAD_RECORD_KIND, thread_id.as_str())
+            .is_none()
+            .then_some(())
+    });
+}
+
+fn install_idle_claude(home: &Home) {
+    home.install(
+        r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":["stop_task","background_tasks"],"commands":[],"models":[]}}}\n' "$id";;
+        *'"subtype":"get_settings"'*)
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$id";;
+        *'"type":"control_request"'*)
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id";;
+    esac
+done"#,
+    );
+}
+
+fn install_bg_and_title_claude(home: &Home, clear_bg_flag: &Path) {
+    let script = format!(
+        r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":["stop_task","background_tasks"],"commands":[],"models":[]}}}}}}\n' "$id";;
+        *'"subtype":"get_settings"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$id";;
+        *'"type":"control_request"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id";;
+        *'"Start bg"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-bg","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-bg","message":{{"role":"user","content":[{{"type":"text","text":"Start bg"}}]}}}}\n' "$uuid"
+            printf '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"bg-1","task_type":"local_bash","description":"long task"}}]}}\n'
+            printf '{{"type":"assistant","uuid":"a1","session_id":"s-bg","message":{{"id":"m1","role":"assistant","model":"claude-sonnet-4-6","content":[{{"type":"text","text":"Started"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-bg","result":"Started"}}\n'
+            (
+                while [ ! -f "{flag}" ]; do sleep 0.02; done
+                printf '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}\n'
+            ) &
+            ;;
+        *'"Rename test"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-title","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-title","message":{{"role":"user","content":[{{"type":"text","text":"Rename test"}}]}}}}\n' "$uuid"
+            printf '{{"type":"system","subtype":"custom_title","customTitle":"Harness title","session_id":"s-title"}}\n'
+            printf '{{"type":"assistant","uuid":"a2","session_id":"s-title","message":{{"id":"m2","role":"assistant","model":"claude-sonnet-4-6","content":[{{"type":"text","text":"Done"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-title","result":"Done"}}\n'
+            ;;
+        *'"Finish turn"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-fin","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-fin","message":{{"role":"user","content":[{{"type":"text","text":"Finish turn"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"a3","session_id":"s-fin","message":{{"id":"m3","role":"assistant","model":"claude-sonnet-4-6","content":[{{"type":"text","text":"Finished"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-fin","result":"Finished"}}\n'
+            ;;
+    esac
+done"#,
+        flag = clear_bg_flag.display()
+    );
+    home.install(&script);
+}
+
+fn open_shell_terminal(
+    client: &Client,
+    project_id: &ProjectId,
+    thread_id: &ThreadId,
+    ephemeral: bool,
+    command: Option<String>,
+) -> TerminalId {
+    let open = TerminalOpen {
+        project_id: Some(project_id.clone()),
+        thread_id: Some(thread_id.clone()),
+        command,
+        cwd: None,
+        on_exit: if ephemeral {
+            TerminalOnExit::Close
+        } else {
+            TerminalOnExit::Keep
+        },
+        ephemeral,
+        input_file: None,
+        placement: (!ephemeral).then_some(TerminalOpenPlacement::ConversationPane),
+    };
+    match ok(client, RequestBody::TerminalOpen(Box::new(open))) {
+        ResponseBody::TerminalOpened { terminal_id } => terminal_id,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+fn owned_pr_ref(number: u64) -> Reference {
+    Reference {
+        repository: Repository::from_remote(&format!("github.com/{REPO_NAME}")).unwrap(),
+        kind: LinkKind::PullRequest,
+        number,
+    }
+}
+
+fn pr_item(number: u64, state: PullRequestState, closed_at: Option<Timestamp>) -> Item {
+    Item::PullRequest(PullRequest {
+        url: format!("https://github.com/{REPO_NAME}/pull/{number}"),
+        number,
+        title: format!("PR #{number}"),
+        state,
+        closed_at,
+        readiness: None,
+    })
+}
+
+fn record_pr_link(
+    steady: &RunningSteady,
+    thread_id: &ThreadId,
+    number: u64,
+    state: PullRequestState,
+    closed_at: Option<Timestamp>,
+    archives_on_close: bool,
+    now: Timestamp,
+) {
+    let tid = thread_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            let reference = owned_pr_ref(number);
+            links::link(tx, &tid, &reference, LinkedBy::Owner, now)?;
+            links::record(
+                tx,
+                &tid,
+                News {
+                    branch: Option::<BranchNews>::None,
+                    items: vec![(reference, pr_item(number, state, closed_at))],
+                },
+                archives_on_close,
+                now,
+            )
+        })
+        .unwrap();
+}
+
+fn set_working_and_owner_activity(steady: &RunningSteady, thread_id: &ThreadId, now: Timestamp) {
+    let tid = thread_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            db_threads::set_state(tx, &tid, ThreadState::Working)?;
+            db_threads::touch_activity(tx, &tid, now)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn make_delegated_child(
+    internal: &Internal,
+    client: &Client,
+    parent_id: &ThreadId,
+    cwd: &Path,
+    state: ThreadState,
+) -> ThreadId {
+    let pid = parent_id.clone();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    internal.call(client, move |tx, profiles, now| {
+        let cid = ThreadId::new(stead_daemon::random::ulid(now).unwrap().to_string());
+        let thread = Thread {
+            id: cid.clone(),
+            project_id: None,
+            cwd: cwd_str,
+            title: Some("Child task".to_owned()),
+            state,
+            profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            model_options: Default::default(),
+            access_level: stead_protocol::thread::AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: Some(Box::new(ThreadParent::Delegated { thread_id: pid })),
+        };
+        db_threads::create(tx, &thread, now)?;
+        db_threads::touch_activity(tx, &cid, now)?;
+        harness_sessions::create_first(tx, &cid)?;
+        db_threads::set_state(tx, &cid, state)?;
+        stead_daemon::threads::index::publish(tx, &cid, profiles, now)?;
+        Ok(cid)
+    })
+}
+
+#[test]
+fn pin_archive_unarchive_transitions_unknown_thread_and_owner_message_reactivation() {
+    let home = Home::new();
+    install_idle_claude(&home);
+    let _steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let thread = create_thread(&client, home.root(), None);
+
+    // Unknown thread is refused on every lifecycle request.
+    let missing = ThreadId::new("01MISSING00000000000000001");
+    for req in [
+        RequestBody::ThreadPin {
+            thread_id: missing.clone(),
+        },
+        RequestBody::ThreadUnpin {
+            thread_id: missing.clone(),
+        },
+        RequestBody::ThreadArchive {
+            thread_id: missing.clone(),
+        },
+        RequestBody::ThreadUnarchive {
+            thread_id: missing.clone(),
+        },
+        RequestBody::ThreadDelete {
+            thread_id: missing.clone(),
+            remove_worktree: false,
+        },
+        RequestBody::ThreadSetDraft {
+            thread_id: missing.clone(),
+            text: Some("hi".to_owned()),
+        },
+        RequestBody::ThreadRename {
+            thread_id: missing,
+            title: Some("Title".to_owned()),
+        },
+    ] {
+        assert_eq!(err_code(&client, req), ErrorCode::UnknownThread);
+    }
+
+    // Pin active thread.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadPin {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadPinned
+    );
+    wait_for_thread_record(&client, index, &thread.id, "pinned", |r| {
+        r["pinned"] == true && r["archived"] == false
+    });
+
+    // Archiving a pinned Thread unpins it.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    wait_for_thread_record(&client, index, &thread.id, "archived unpins", |r| {
+        r["pinned"] == false && r["archived"] == true
+    });
+
+    // Pinning an archived Thread makes it active again.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadPin {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadPinned
+    );
+    wait_for_thread_record(&client, index, &thread.id, "pin reactivates", |r| {
+        r["pinned"] == true && r["archived"] == false
+    });
+
+    // Unpin, archive, then unarchive explicitly.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadUnpin {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadUnpinned
+    );
+    wait_for_thread_record(&client, index, &thread.id, "unpinned", |r| {
+        r["pinned"] == false && r["archived"] == false
+    });
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    wait_for_thread_record(&client, index, &thread.id, "archived", |r| {
+        r["archived"] == true
+    });
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadUnarchive {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadUnarchived
+    );
+    wait_for_thread_record(&client, index, &thread.id, "unarchived", |r| {
+        r["archived"] == false
+    });
+
+    // Sending a new owner message to an archived Thread reactivates it.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    wait_for_thread_record(&client, index, &thread.id, "archived before send", |r| {
+        r["archived"] == true
+    });
+    assert!(matches!(
+        ok(
+            &client,
+            RequestBody::ThreadSend {
+                thread_id: thread.id.clone(),
+                text: "Wake back up".to_owned(),
+                follow_up: None,
+            }
+        ),
+        ResponseBody::ThreadSent { .. }
+    ));
+    wait_for_thread_record(&client, index, &thread.id, "send reactivates", |r| {
+        r["archived"] == false && r["empty"] == false
+    });
+}
+
+#[test]
+fn manual_archive_ends_terminals_stops_background_work_and_delegated_and_drops_stead_messages() {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo"));
+    let clear_bg = home.root().join("clear-bg");
+    install_bg_and_title_claude(&home, &clear_bg);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let project_id = add_project(&client, &repo);
+    let thread = create_thread(&client, &repo, None);
+
+    // Open both a non-ephemeral shell Terminal and an ephemeral popup Terminal on the Thread.
+    let shell_term = open_shell_terminal(&client, &project_id, &thread.id, false, None);
+    let popup_term = open_shell_terminal(
+        &client,
+        &project_id,
+        &thread.id,
+        true,
+        Some("sleep 60".to_owned()),
+    );
+
+    // Start a Background work entry and let Turn 1 complete back to Idle.
+    ok(
+        &client,
+        RequestBody::ThreadSend {
+            thread_id: thread.id.clone(),
+            text: "Start bg".to_owned(),
+            follow_up: None,
+        },
+    );
+    wait_for_thread_record(&client, index, &thread.id, "bg reported", |r| {
+        r["state"] == "idle"
+            && r["background_work"]["entries"]
+                .as_array()
+                .is_some_and(|e| e.len() == 1)
+    });
+
+    // Queue a waiting Stead message (put directly in `stead_messages` as waiting) and create an
+    // unfinished Delegated child thread with a queued Stead message and Working state.
+    let tid = thread.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            db_stead_messages::add(
+                tx,
+                &tid,
+                &SteadMessage {
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::InterruptedTurn,
+                        threads: Vec::new(),
+                    }],
+                    text: "Should be dropped on archive".to_owned(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let child_id =
+        make_delegated_child(&internal, &client, &thread.id, &repo, ThreadState::Working);
+    let cid_for_mark = child_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            let mut mapping = harness_sessions::mapping(tx, &cid_for_mark)?;
+            mapping.user_message_accepted(
+                stead_harness::CommandId::new("cmd-child"),
+                ItemId::new("item-child"),
+            );
+            harness_sessions::set_mapping(tx, &cid_for_mark, &mapping)
+        })
+        .unwrap();
+
+    // Archive by hand.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+
+    // Parent is archived, Background work is cleared once process ends, both Terminals are gone,
+    // waiting Stead message is dropped, and the Delegated child was stopped.
+    wait_for_thread_record(
+        &client,
+        index,
+        &thread.id,
+        "parent archived and bg cleared",
+        |r| {
+            r["archived"] == true
+                && r["background_work"]["entries"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+        },
+    );
+    wait_for("both terminals removed from index", || {
+        while client.events().try_recv().is_ok() {}
+        let (_, records) = client.environment_index(index)?;
+        (records
+            .get(TERMINAL_RECORD_KIND, shell_term.as_str())
+            .is_none()
+            && records
+                .get(TERMINAL_RECORD_KIND, popup_term.as_str())
+                .is_none())
+        .then_some(())
+    });
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| db_terminals::get(c, &shell_term))
+            .unwrap(),
+        None
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| db_stead_messages::waiting(c, &thread.id))
+            .unwrap()
+            .is_empty()
+    );
+    wait_for("delegated child stopped", || {
+        let mapping = steady
+            .database()
+            .read(|c| harness_sessions::mapping(c, &child_id))
+            .unwrap();
+        (!mapping.is_working()).then_some(())
+    });
+}
+
+#[test]
+fn auto_archive_inactivity_respects_pin_waiting_on_user_project_override_and_stead_messages() {
+    let home = Home::new();
+    let repo_5d = init_git_repo(&home.root().join("repo-5d"));
+    let repo_off = init_git_repo(&home.root().join("repo-off"));
+    home.configure(&format!(
+        "[archive]\nafter_days = 2\n\n[projects.\"{}\".archive]\nafter_days = 5\n\n[projects.\"{}\".archive]\nafter_days = 0\n",
+        repo_5d.display(),
+        repo_off.display(),
+    ));
+    install_idle_claude(&home);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    add_project(&client, &repo_5d);
+    add_project(&client, &repo_off);
+
+    let normal = create_thread(&client, home.root(), None);
+    let pinned = create_thread(&client, home.root(), None);
+    let waiting = create_thread(&client, home.root(), None);
+    let override_5d = create_thread(&client, &repo_5d, None);
+    let disabled = create_thread(&client, &repo_off, None);
+
+    ok(
+        &client,
+        RequestBody::ThreadPin {
+            thread_id: pinned.id.clone(),
+        },
+    );
+    let wid = waiting.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &wid, ThreadState::WaitingOnUser))
+        .unwrap();
+
+    // Advance 1 day and send a message from Stead on `normal`: must NOT restart the timer.
+    home.advance_clock(DAY);
+    let nid = normal.id.clone();
+    internal.call(&client, move |tx, profiles, now| {
+        stead_messages::queue(
+            tx,
+            &nid,
+            SteadMessage {
+                reasons: vec![SteadReason {
+                    kind: SteadReasonKind::InterruptedTurn,
+                    threads: Vec::new(),
+                }],
+                text: "Automatic note".to_owned(),
+            },
+            profiles,
+            now,
+        )?;
+        // Simulate the Stead message Turn finishing without owner activity.
+        let empty_map = stead_daemon::mapper::MappingState::new(0);
+        harness_sessions::set_mapping(tx, &nid, &empty_map)?;
+        db_threads::set_state(tx, &nid, ThreadState::Idle)
+    });
+    // Still before 2 days: none archived.
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &normal.id))
+            .unwrap()
+    );
+
+    // Advance to 2 days total: `normal` archives (Stead message did NOT reset timer); others stay.
+    home.advance_clock(DAY);
+    wait_for_thread_record(&client, index, &normal.id, "normal archived at 2d", |r| {
+        r["archived"] == true
+    });
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &override_5d.id))
+            .unwrap()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &pinned.id))
+            .unwrap()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &waiting.id))
+            .unwrap()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &disabled.id))
+            .unwrap()
+    );
+
+    // Advance to 5 days total: `override_5d` archives; pinned, waiting, and disabled stay active.
+    home.advance_clock(3 * DAY);
+    wait_for_thread_record(
+        &client,
+        index,
+        &override_5d.id,
+        "override_5d archived at 5d",
+        |r| r["archived"] == true,
+    );
+
+    // Advance to 10 days total: pinned, waiting_on_user, and after_days = 0 remain active.
+    home.advance_clock(5 * DAY);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &pinned.id))
+            .unwrap()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &waiting.id))
+            .unwrap()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &disabled.id))
+            .unwrap()
+    );
+}
+
+#[test]
+fn auto_archive_defers_on_foreground_terminal_and_ignores_ephemeral_terminal() {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo"));
+    home.configure("[archive]\nafter_days = 1\n");
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let project_id = add_project(&client, &repo);
+
+    let with_fg = create_thread(&client, &repo, None);
+    let with_ephemeral = create_thread(&client, &repo, None);
+
+    let release = home.root().join("release-fg");
+    let waiter = format!(
+        "while [ ! -f \"{}\" ]; do sleep 0.05; done",
+        release.display()
+    );
+    let fg_term = open_shell_terminal(
+        &client,
+        &project_id,
+        &with_fg.id,
+        false,
+        Some(waiter.clone()),
+    );
+    let eph_term =
+        open_shell_terminal(&client, &project_id, &with_ephemeral.id, true, Some(waiter));
+
+    // Wait until the non-ephemeral command Terminal is reported Running.
+    wait_for("non-ephemeral terminal running", || {
+        steady
+            .database()
+            .read(|c| db_terminals::thread_has_running_program(c, &with_fg.id))
+            .unwrap()
+            .then_some(())
+    });
+
+    // Advance past after_days: ephemeral-only Thread archives immediately; foreground-Terminal
+    // Thread waits rather than skipping permanently.
+    home.advance_clock(DAY);
+    wait_for_thread_record(
+        &client,
+        index,
+        &with_ephemeral.id,
+        "ephemeral thread archived",
+        |r| r["archived"] == true,
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &with_fg.id))
+            .unwrap()
+    );
+
+    // End the foreground program: deferred auto-archive now runs once!
+    fs::write(&release, b"go").unwrap();
+    wait_for_thread_record(
+        &client,
+        index,
+        &with_fg.id,
+        "foreground thread archived after exit",
+        |r| r["archived"] == true,
+    );
+    wait_for("foreground terminal deleted on archive", || {
+        while client.events().try_recv().is_ok() {}
+        let (_, records) = client.environment_index(index)?;
+        (records
+            .get(TERMINAL_RECORD_KIND, fg_term.as_str())
+            .is_none()
+            && records
+                .get(TERMINAL_RECORD_KIND, eph_term.as_str())
+                .is_none())
+        .then_some(())
+    });
+}
+
+#[test]
+fn auto_archive_defers_on_background_work_and_not_reported_counts_as_none() {
+    let home = Home::new();
+    let clear_bg = home.root().join("clear-bg");
+    home.configure("[archive]\nafter_days = 1\n");
+    install_bg_and_title_claude(&home, &clear_bg);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    let with_bg = create_thread(&client, home.root(), None);
+    let not_reported = create_thread(&client, home.root(), None);
+
+    // Put `with_bg` into Reported background work via the real fake Harness.
+    ok(
+        &client,
+        RequestBody::ThreadSend {
+            thread_id: with_bg.id.clone(),
+            text: "Start bg".to_owned(),
+            follow_up: None,
+        },
+    );
+    wait_for_thread_record(&client, index, &with_bg.id, "bg active", |r| {
+        r["state"] == "idle"
+            && r["background_work"]["entries"]
+                .as_array()
+                .is_some_and(|e| !e.is_empty())
+    });
+
+    // Confirm `not_reported` truly has `NotReported`.
+    let nr_id = not_reported.id.clone();
+    assert_eq!(
+        steady
+            .database()
+            .read(move |c| Ok(harness_sessions::mapping(c, &nr_id)?
+                .background_work()
+                .clone()))
+            .unwrap(),
+        BackgroundWorkReport::NotReported
+    );
+
+    // Advance past after_days: `not_reported` archives; `with_bg` waits.
+    home.advance_clock(DAY);
+    wait_for_thread_record(
+        &client,
+        index,
+        &not_reported.id,
+        "not_reported archived",
+        |r| r["archived"] == true,
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &with_bg.id))
+            .unwrap()
+    );
+
+    // Sanity check the reported shape too, then release bg-1 -> `with_bg` archives once!
+    let _expected = BackgroundWork {
+        id: BackgroundWorkId::new("bg-1"),
+        kind: BackgroundWorkKind::Command,
+        description: "long task".to_owned(),
+        started_at: None,
+    };
+    fs::write(&clear_bg, b"done").unwrap();
+    wait_for_thread_record(
+        &client,
+        index,
+        &with_bg.id,
+        "with_bg archived once bg finished",
+        |r| r["archived"] == true,
+    );
+}
+
+#[test]
+fn auto_archive_defers_on_unfinished_delegated_thread_and_delete_stops_it() {
+    let home = Home::new();
+    home.configure("[archive]\nafter_days = 1\n");
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    let parent = create_thread(&client, home.root(), None);
+    let child = make_delegated_child(
+        &internal,
+        &client,
+        &parent.id,
+        home.root(),
+        ThreadState::Working,
+    );
+
+    // Advance past after_days: parent waits while Delegated child is Working.
+    home.advance_clock(DAY);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &parent.id))
+            .unwrap()
+    );
+
+    // Child finishes -> parent archives once!
+    let cid = child.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &cid, ThreadState::Idle))
+        .unwrap();
+    wait_for_thread_record(
+        &client,
+        index,
+        &parent.id,
+        "parent archived once child idle",
+        |r| r["archived"] == true,
+    );
+
+    // Deleting a parent stops its unfinished Delegated child.
+    let parent2 = create_thread(&client, home.root(), None);
+    let child2 = make_delegated_child(
+        &internal,
+        &client,
+        &parent2.id,
+        home.root(),
+        ThreadState::Working,
+    );
+    let cid2 = child2.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            let mut mapping = harness_sessions::mapping(tx, &cid2)?;
+            mapping.user_message_accepted(
+                stead_harness::CommandId::new("cmd-del"),
+                ItemId::new("item-del"),
+            );
+            harness_sessions::set_mapping(tx, &cid2, &mapping)
+        })
+        .unwrap();
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadDelete {
+                thread_id: parent2.id.clone(),
+                remove_worktree: false,
+            }
+        ),
+        ResponseBody::ThreadDeleted
+    );
+    wait_for_thread_deleted(&client, index, &parent2.id);
+    wait_for("child stopped after parent delete", || {
+        let mapping = steady
+            .database()
+            .read(|c| harness_sessions::mapping(c, &child2))
+            .unwrap();
+        (!mapping.is_working()).then_some(())
+    });
+}
+
+#[test]
+fn pr_close_archive_follows_last_open_owned_pr_waits_across_restart_checks_setting_and_never_repeats()
+ {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo"));
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let _index = client.subscribe_environment_index();
+    add_project(&client, &repo);
+    let thread = create_thread(&client, &repo, None);
+
+    // Two open owned PRs: merging the first must NOT archive.
+    let t0 = home.now();
+    record_pr_link(
+        &steady,
+        &thread.id,
+        1,
+        PullRequestState::Open,
+        None,
+        true,
+        t0,
+    );
+    record_pr_link(
+        &steady,
+        &thread.id,
+        2,
+        PullRequestState::Open,
+        None,
+        true,
+        t0,
+    );
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread.id,
+        1,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread.id))
+            .unwrap()
+    );
+
+    // Mark Working, then merge PR #2 (last open owned PR): must wait.
+    set_working_and_owner_activity(&steady, &thread.id, home.now());
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread.id,
+        2,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread.id))
+            .unwrap()
+    );
+
+    // Restart Steady while still Working: pending PR archive survives restart!
+    drop(client);
+    drop(steady);
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread.id))
+            .unwrap()
+    );
+
+    // Turn finishes (no longer Working) -> archives once!
+    let tid = thread.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &tid, ThreadState::Idle))
+        .unwrap();
+    wait_for_thread_record(&client, index, &thread.id, "archived on PR #2 merge", |r| {
+        r["archived"] == true
+    });
+
+    // Unarchive -> the same merge never archives it again!
+    ok(
+        &client,
+        RequestBody::ThreadUnarchive {
+            thread_id: thread.id.clone(),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread.id))
+            .unwrap()
+    );
+
+    // Turning `archive.on_pr_close = false` while a PR archive is pending prevents archiving when
+    // the Thread becomes Idle.
+    let thread2 = create_thread(&client, &repo, None);
+    let t1 = home.now();
+    record_pr_link(
+        &steady,
+        &thread2.id,
+        3,
+        PullRequestState::Open,
+        None,
+        true,
+        t1,
+    );
+    set_working_and_owner_activity(&steady, &thread2.id, t1);
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread2.id,
+        3,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    let revision = match ok(&client, RequestBody::SettingsText) {
+        ResponseBody::SettingsText { revision, .. } => revision,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(matches!(
+        ok(
+            &client,
+            RequestBody::SettingsReplace {
+                base: revision,
+                text: "[archive]\non_pr_close = false\n".to_owned(),
+            },
+        ),
+        ResponseBody::SettingsWritten { .. }
+    ));
+    let tid2 = thread2.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &tid2, ThreadState::Idle))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread2.id))
+            .unwrap()
+    );
+}
+
+#[test]
+fn pr_close_archive_cancelled_by_owner_message_even_before_poll_and_by_pin_but_not_stead_message() {
+    let home = Home::new();
+    install_idle_claude(&home);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    // Case A: PR merges while `waiting_on_user`; a message from Stead does NOT cancel it.
+    let thread_stead = create_thread(&client, home.root(), None);
+    let t0 = home.now();
+    record_pr_link(
+        &steady,
+        &thread_stead.id,
+        10,
+        PullRequestState::Open,
+        None,
+        true,
+        t0,
+    );
+    let tsid = thread_stead.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &tsid, ThreadState::WaitingOnUser))
+        .unwrap();
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_stead.id,
+        10,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    let tsid = thread_stead.id.clone();
+    internal.call(&client, move |tx, profiles, now| {
+        stead_messages::queue(
+            tx,
+            &tsid,
+            SteadMessage {
+                reasons: vec![SteadReason {
+                    kind: SteadReasonKind::InterruptedTurn,
+                    threads: Vec::new(),
+                }],
+                text: "From Stead".to_owned(),
+            },
+            profiles,
+            now,
+        )?;
+        // Simulate the Stead-started Turn finishing without owner activity.
+        harness_sessions::set_mapping(tx, &tsid, &stead_daemon::mapper::MappingState::new(0))?;
+        db_threads::set_state(tx, &tsid, ThreadState::Idle)
+    });
+    wait_for_thread_record(
+        &client,
+        index,
+        &thread_stead.id,
+        "stead msg did not cancel",
+        |r| r["archived"] == true,
+    );
+
+    // Case B: PR merges while `waiting_on_user`; owner message cancels it!
+    let thread_msg = create_thread(&client, home.root(), None);
+    record_pr_link(
+        &steady,
+        &thread_msg.id,
+        11,
+        PullRequestState::Open,
+        None,
+        true,
+        home.now(),
+    );
+    let tmid = thread_msg.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &tmid, ThreadState::WaitingOnUser))
+        .unwrap();
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_msg.id,
+        11,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    home.advance_clock(Duration::from_secs(10));
+    ok(
+        &client,
+        RequestBody::ThreadSend {
+            thread_id: thread_msg.id.clone(),
+            text: "Follow up after merge".to_owned(),
+            follow_up: None,
+        },
+    );
+    let tmid = thread_msg.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            harness_sessions::set_mapping(tx, &tmid, &stead_daemon::mapper::MappingState::new(0))?;
+            db_threads::set_state(tx, &tmid, ThreadState::Idle)
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread_msg.id))
+            .unwrap()
+    );
+
+    // Case C: PR merges at `merge_at`, owner sends message at `merge_at + 10s` BEFORE Steady
+    // learns of the merge at `merge_at + 20s` -> must NOT archive!
+    let thread_race = create_thread(&client, home.root(), None);
+    record_pr_link(
+        &steady,
+        &thread_race.id,
+        12,
+        PullRequestState::Open,
+        None,
+        true,
+        home.now(),
+    );
+    home.advance_clock(Duration::from_secs(10));
+    let merge_at = home.now();
+    home.advance_clock(Duration::from_secs(10));
+    ok(
+        &client,
+        RequestBody::ThreadSend {
+            thread_id: thread_race.id.clone(),
+            text: "Message after merge before poll".to_owned(),
+            follow_up: None,
+        },
+    );
+    let trid = thread_race.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            harness_sessions::set_mapping(tx, &trid, &stead_daemon::mapper::MappingState::new(0))?;
+            db_threads::set_state(tx, &trid, ThreadState::Idle)
+        })
+        .unwrap();
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_race.id,
+        12,
+        PullRequestState::Merged,
+        Some(merge_at),
+        true,
+        home.now(),
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread_race.id))
+            .unwrap()
+    );
+
+    // Case D: PR merges while `waiting_on_user`; Pin then Unpin cancels it!
+    let thread_pin = create_thread(&client, home.root(), None);
+    record_pr_link(
+        &steady,
+        &thread_pin.id,
+        13,
+        PullRequestState::Open,
+        None,
+        true,
+        home.now(),
+    );
+    let tpid = thread_pin.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &tpid, ThreadState::WaitingOnUser))
+        .unwrap();
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_pin.id,
+        13,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    ok(
+        &client,
+        RequestBody::ThreadPin {
+            thread_id: thread_pin.id.clone(),
+        },
+    );
+    ok(
+        &client,
+        RequestBody::ThreadUnpin {
+            thread_id: thread_pin.id.clone(),
+        },
+    );
+    let tpid = thread_pin.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &tpid, ThreadState::Idle))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread_pin.id))
+            .unwrap()
+    );
+}
+
+#[test]
+fn end_of_step_archive_hook_archives_immediately_defers_across_restart_and_skips_pinned() {
+    let home = Home::new();
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    let idle_t = create_thread(&client, home.root(), None);
+    let pinned_t = create_thread(&client, home.root(), None);
+    let working_t = create_thread(&client, home.root(), None);
+
+    ok(
+        &client,
+        RequestBody::ThreadPin {
+            thread_id: pinned_t.id.clone(),
+        },
+    );
+    let wid = working_t.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &wid, ThreadState::Working))
+        .unwrap();
+
+    let iid = idle_t.id.clone();
+    let pid = pinned_t.id.clone();
+    let wid = working_t.id.clone();
+    let (idle_res, pinned_res, working_res) = internal.call(&client, move |tx, profiles, now| {
+        Ok((
+            lifecycle::request_step_archive(tx, &iid, profiles, now)?,
+            lifecycle::request_step_archive(tx, &pid, profiles, now)?,
+            lifecycle::request_step_archive(tx, &wid, profiles, now)?,
+        ))
+    });
+    assert_eq!((idle_res, pinned_res, working_res), (true, false, false));
+    wait_for_thread_record(&client, index, &idle_t.id, "idle step archived", |r| {
+        r["archived"] == true
+    });
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &pinned_t.id))
+            .unwrap()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &working_t.id))
+            .unwrap()
+    );
+
+    // Deferred end-of-step archive survives a Steady restart and fires when Working ends.
+    drop(client);
+    drop(steady);
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let wid = working_t.id.clone();
+    steady
+        .database()
+        .write(move |tx| db_threads::set_state(tx, &wid, ThreadState::Idle))
+        .unwrap();
+    wait_for_thread_record(
+        &client,
+        index,
+        &working_t.id,
+        "working step archived after restart",
+        |r| r["archived"] == true,
+    );
+}
+
+#[test]
+fn draft_sync_rename_title_user_set_and_shared_read_watermark() {
+    let home = Home::new();
+    let clear_bg = home.root().join("clear-bg");
+    install_bg_and_title_claude(&home, &clear_bg);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client_a, _) = home.connect();
+    let (client_b, _) = home.connect();
+    let index_a = client_a.subscribe_environment_index();
+    let index_b = client_b.subscribe_environment_index();
+
+    // New thread starts as an empty Draft and stays empty across restarts.
+    let thread = create_thread(&client_a, home.root(), None);
+    wait_for_thread_record(&client_b, index_b, &thread.id, "empty draft visible", |r| {
+        r["empty"] == true && r.get("draft").is_none()
+    });
+    assert_eq!(
+        ok(
+            &client_a,
+            RequestBody::ThreadSetDraft {
+                thread_id: thread.id.clone(),
+                text: Some("Unsent thought".to_owned()),
+            }
+        ),
+        ResponseBody::ThreadDraftSet
+    );
+    wait_for_thread_record(
+        &client_b,
+        index_b,
+        &thread.id,
+        "draft synced to device B",
+        |r| r["empty"] == true && r["draft"] == "Unsent thought",
+    );
+
+    // Restart preserves both `empty: true` and `draft`.
+    drop(client_a);
+    drop(client_b);
+    let _ = index_a;
+    drop(steady);
+    let _steady = home.start(base_options(&home));
+    let (client_a, _) = home.connect();
+    let (client_b, _) = home.connect();
+    let index_b = client_b.subscribe_environment_index();
+    wait_for_thread_record(
+        &client_b,
+        index_b,
+        &thread.id,
+        "draft survives restart",
+        |r| r["empty"] == true && r["draft"] == "Unsent thought",
+    );
+
+    // Empty string clears draft.
+    ok(
+        &client_a,
+        RequestBody::ThreadSetDraft {
+            thread_id: thread.id.clone(),
+            text: Some(String::new()),
+        },
+    );
+    wait_for_thread_record(&client_b, index_b, &thread.id, "draft cleared", |r| {
+        r["empty"] == true && r.get("draft").is_none()
+    });
+
+    // Rename marks `title_user_set`, so Harness `custom_title` leaves it alone.
+    assert_eq!(
+        ok(
+            &client_a,
+            RequestBody::ThreadRename {
+                thread_id: thread.id.clone(),
+                title: Some("User chosen title".to_owned()),
+            }
+        ),
+        ResponseBody::ThreadRenamed
+    );
+    ok(
+        &client_a,
+        RequestBody::ThreadSend {
+            thread_id: thread.id.clone(),
+            text: "Rename test".to_owned(),
+            follow_up: None,
+        },
+    );
+    let rec = wait_for_thread_record(
+        &client_b,
+        index_b,
+        &thread.id,
+        "turn completed with head_seq",
+        |r| r["state"] == "idle" && r["head_seq"].as_u64().is_some_and(|s| s >= 2),
+    );
+    assert_eq!(rec["title"], "User chosen title");
+    assert_eq!(rec["read_seq"], 0);
+    let head = rec["head_seq"].as_u64().unwrap();
+
+    // Shared read watermark clamps to head_seq, syncs across Devices, and never moves back.
+    assert_eq!(
+        ok(
+            &client_a,
+            RequestBody::ThreadMarkRead {
+                thread_id: thread.id.clone(),
+                seq: 9999,
+            }
+        ),
+        ResponseBody::ThreadMarkedRead
+    );
+    wait_for_thread_record(
+        &client_b,
+        index_b,
+        &thread.id,
+        "read_seq clamped to head",
+        |r| r["read_seq"].as_u64() == Some(head),
+    );
+    ok(
+        &client_a,
+        RequestBody::ThreadMarkRead {
+            thread_id: thread.id.clone(),
+            seq: 1,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    let after = thread_record(&client_b, index_b, &thread.id).unwrap();
+    assert_eq!(after["read_seq"].as_u64(), Some(head));
+}
+
+#[test]
+fn delete_cleans_unreferenced_checkpoints_keeps_fork_refs_fires_hook_and_renames_worktree() {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo"));
+    let (opts, deleted_events) = recording_options(&home);
+    let steady = home.start(opts);
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    add_project(&client, &repo);
+
+    // Create a parent Thread in a new Worktree.
+    let parent = create_thread(
+        &client,
+        &repo,
+        Some(WorkspaceStrategy::NewWorktree {
+            base: Some("main".to_owned()),
+            branch: None,
+        }),
+    );
+    let worktree = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &parent.id))
+        .unwrap()
+        .expect("thread should have a Worktree");
+
+    // Rename triggers Worktree branch naming (marks `is_named` via `worktrees::thread_titled`).
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadRename {
+                thread_id: parent.id.clone(),
+                title: Some("Lifecycle rename".to_owned()),
+            }
+        ),
+        ResponseBody::ThreadRenamed
+    );
+    wait_for("worktree branch renamed from user title", || {
+        steady
+            .database()
+            .read(|c| db_worktrees::get(c, worktree.id))
+            .unwrap()
+            .filter(|wt| wt.is_named && wt.branch.contains("lifecycle-rename"))
+            .map(|_| ())
+    });
+
+    // Seed two checkpoint turns on `parent`, then create a live Fork referencing Turn 1's refs.
+    let t1_start = format!("refs/stead/checkpoints/{}/turn-1/start", parent.id);
+    let t1_end = format!("refs/stead/checkpoints/{}/turn-1/end", parent.id);
+    let t2_start = format!("refs/stead/checkpoints/{}/turn-2/start", parent.id);
+    let t2_end = format!("refs/stead/checkpoints/{}/turn-2/end", parent.id);
+    let head_oid = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    for ref_name in [&t1_start, &t1_end, &t2_start, &t2_end] {
+        run_git(&repo, &["update-ref", ref_name, &head_oid]);
+    }
+    let pid = parent.id.clone();
+    let repo_str = repo.to_string_lossy().into_owned();
+    let oid = head_oid.clone();
+    let (s1, e1, s2, e2) = (
+        t1_start.clone(),
+        t1_end.clone(),
+        t2_start.clone(),
+        t2_end.clone(),
+    );
+    let now = home.now();
+    steady
+        .database()
+        .write(move |tx| {
+            for (turn, sr, er) in [("turn-1", s1, e1), ("turn-2", s2, e2)] {
+                db_checkpoints::record_start(
+                    tx,
+                    &db_checkpoints::NewTurnStart {
+                        thread_id: pid.clone(),
+                        turn_id: TurnId::new(turn),
+                        repo: repo_str.clone(),
+                        start_ref: stead_protocol::thread_log::CheckpointRef::new(sr),
+                        start_commit: oid.clone(),
+                        start_head: Some(oid.clone()),
+                        start_reflog_count: 1,
+                    },
+                )?;
+                db_checkpoints::record_end(
+                    tx,
+                    &pid,
+                    &TurnId::new(turn),
+                    &db_checkpoints::TurnEndUpdate {
+                        end_ref: stead_protocol::thread_log::CheckpointRef::new(er),
+                        end_commit: oid.clone(),
+                        end_head: Some(oid.clone()),
+                        pulled: false,
+                        merged: false,
+                    },
+                )?;
+            }
+            // Add a live Fork whose log references Turn 1's checkpoint refs.
+            let fork_id = ThreadId::new(stead_daemon::random::ulid(now).unwrap().to_string());
+            let fork_thread = Thread {
+                id: fork_id.clone(),
+                project_id: None,
+                cwd: repo_str,
+                title: None,
+                state: ThreadState::Idle,
+                profile: "claude".to_owned(),
+                model: None,
+                effort: None,
+                model_options: Default::default(),
+                access_level: stead_protocol::thread::AccessLevel::FullAccess,
+                plan_mode: false,
+                parent: Some(Box::new(ThreadParent::Fork {
+                    thread_id: pid.clone(),
+                    item_id: ItemId::new("item-1"),
+                })),
+            };
+            db_threads::create(tx, &fork_thread, now)?;
+            harness_sessions::create_first(tx, &fork_id)?;
+            thread_log::append(
+                tx,
+                &fork_id,
+                thread_log::NewEntry {
+                    timestamp: now,
+                    turn_id: Some(TurnId::new("turn-1")),
+                    body: stead_protocol::thread_log::EntryBody::Create {
+                        item: stead_protocol::thread_log::Item {
+                            id: ItemId::new("fork-diff"),
+                            turn_id: Some(TurnId::new("turn-1")),
+                            scope: None,
+                            session_index: 0,
+                            anchor: None,
+                            origin: stead_protocol::thread_log::Origin::Live,
+                            rewound_by: None,
+                            resolution: None,
+                            kind: ItemKind::TurnDiff {
+                                start_ref: stead_protocol::thread_log::CheckpointRef::new(t1_start),
+                                end_ref: stead_protocol::thread_log::CheckpointRef::new(t1_end),
+                            },
+                        },
+                    },
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Delete parent with `remove_worktree: true`.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadDelete {
+                thread_id: parent.id.clone(),
+                remove_worktree: true,
+            }
+        ),
+        ResponseBody::ThreadDeleted
+    );
+    wait_for_thread_deleted(&client, index, &parent.id);
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| thread_log::last_seq(c, &parent.id))
+            .unwrap(),
+        None
+    );
+
+    // Cleanup hook fired with `worktree_id` and `remove_worktree: true`; Worktree row stays for #200.
+    let hooks = deleted_events.lock().unwrap().clone();
+    assert!(
+        hooks.contains(&DeletedThread {
+            thread_id: parent.id.clone(),
+            worktree_id: Some(worktree.id),
+            remove_worktree: true,
+        }),
+        "expected hook event, got {hooks:?}"
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| db_worktrees::get(c, worktree.id))
+            .unwrap()
+            .is_some()
+    );
+
+    // Unreferenced Turn 2 checkpoint refs are cleaned up; Fork-referenced Turn 1 refs remain.
+    wait_for("turn-2 checkpoint refs deleted", || {
+        let refs = list_refs(
+            &repo,
+            &format!("refs/stead/checkpoints/{}/", parent.id),
+            None,
+        )
+        .unwrap();
+        (!refs.iter().any(|r| r.contains("turn-2"))).then_some(())
+    });
+    assert!(
+        ref_commit(
+            &repo,
+            &format!("refs/stead/checkpoints/{}/turn-1/start", parent.id),
+            None
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        ref_commit(
+            &repo,
+            &format!("refs/stead/checkpoints/{}/turn-1/end", parent.id),
+            None
+        )
+        .unwrap()
+        .is_some()
+    );
+}

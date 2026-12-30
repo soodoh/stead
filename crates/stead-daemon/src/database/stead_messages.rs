@@ -111,3 +111,10 @@ pub fn withdraw(tx: &mut WriteTx<'_>, id: SteadMessageId) -> rusqlite::Result<bo
         .execute([id.0])?;
     Ok(dropped > 0)
 }
+
+/// Drops every message waiting to go out for a Thread (such as when archiving by hand).
+pub fn clear_waiting(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM stead_messages WHERE thread_id = ?1 AND item_id IS NULL")?
+        .execute([thread_id.as_str()])?;
+    Ok(())
+}

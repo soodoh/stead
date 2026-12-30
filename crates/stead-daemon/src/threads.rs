@@ -43,6 +43,7 @@ use crate::{handoff, random};
 
 mod fork;
 pub mod index;
+pub mod lifecycle;
 pub(crate) mod messages;
 mod options;
 pub mod queue;
@@ -88,9 +89,15 @@ pub fn check(
                     options::check_for_new_thread(options, project_path, profiles).err()
                 })
         }
-        RequestBody::ThreadFork { title, .. } => title
+        RequestBody::ThreadFork { title, .. } | RequestBody::ThreadRename { title, .. } => title
             .as_deref()
             .and_then(|it| check_text(it, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle)),
+        RequestBody::ThreadSetDraft {
+            text: Some(text), ..
+        } => (text.len() > MAX_MESSAGE_LEN).then(|| RequestError {
+            code: ErrorCode::InvalidMessage,
+            message: format!("a draft can't be longer than {MAX_MESSAGE_LEN} bytes"),
+        }),
         RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
         RequestBody::ThreadSend { text, .. }
         | RequestBody::ThreadInterruptAndSend { text, .. }
@@ -744,16 +751,19 @@ fn add_item_as(
 }
 
 /// Answers `thread_mark_read`: it moves the Thread's read watermark up to `seq`, but not past
-/// the end of its log.
+/// the end of its log, and publishes the updated `thread` Environment index record.
 pub fn mark_read(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     seq: u64,
+    profiles: &Profiles,
+    now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
     let Some(last_seq) = thread_log::last_seq(tx, thread_id)? else {
         return Ok(unknown_thread());
     };
     threads::mark_read(tx, thread_id, seq.min(last_seq))?;
+    index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadMarkedRead))
 }
 

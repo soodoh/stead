@@ -475,6 +475,13 @@ pub fn set_background_work(
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(current!("UPDATE harness_sessions SET background_work = ?2"))?
         .execute(params![thread_id.as_str(), json::encode(report)?])?;
+    let has_entries = matches!(
+        report,
+        BackgroundWorkReport::Reported { entries } if !entries.is_empty()
+    );
+    if !has_entries {
+        tx.archive_changed();
+    }
     Ok(())
 }
 

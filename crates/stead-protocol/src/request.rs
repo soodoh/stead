@@ -422,6 +422,60 @@ pub enum RequestBody {
         /// The seq of the last entry that was read.
         seq: u64,
     },
+    /// Pins a Thread to the top of its list. A pinned Thread is never archived automatically, and
+    /// pinning an archived Thread makes it active again. Any pending pull-request-close or
+    /// end-of-step auto-archive is cancelled. Steady answers [`ResponseBody::ThreadPinned`].
+    ThreadPin {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Unpins a Thread. Steady answers [`ResponseBody::ThreadUnpinned`].
+    ThreadUnpin {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Archives a Thread by hand: marks it archived, unpins it, ends all of its Terminals, stops
+    /// its Background work and unfinished Delegated threads, and drops waiting messages from Stead.
+    /// Steady answers [`ResponseBody::ThreadArchived`].
+    ThreadArchive {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Makes an archived Thread active again. Steady answers [`ResponseBody::ThreadUnarchived`].
+    ThreadUnarchive {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Permanently deletes a Thread: removes its log and index records, stops unfinished
+    /// Delegated threads, ends its Terminals, removes unreferenced checkpoint refs, and fires the
+    /// deletion cleanup hook (for search rows and optional Worktree removal). Steady answers
+    /// [`ResponseBody::ThreadDeleted`].
+    ThreadDelete {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// Whether to request optional removal of the Thread's Worktree in the cleanup hook.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        remove_worktree: bool,
+    },
+    /// Stores or clears a Thread's unsent composer Draft, synced across Devices. An omitted or
+    /// empty `text` clears the Draft. Steady answers [`ResponseBody::ThreadDraftSet`].
+    ThreadSetDraft {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The unsent composer text, at most [`MAX_MESSAGE_LEN`] bytes long, or `None` to clear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Sets or clears a Thread's title on behalf of the user, marking `title_user_set` so Harness
+    /// title updates leave it alone. Steady answers [`ResponseBody::ThreadRenamed`].
+    ThreadRename {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// Its new title: not blank and at most [`MAX_TITLE_LEN`] bytes long, or `None` to clear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     /// Links a pull request or an issue to a Thread by hand. A pull request that is linked so is
     /// [owned](crate::forge::PullRequestCard::owned) by the Thread from then on, even if an agent
     /// or a workflow had linked it already. Steady answers [`ResponseBody::ThreadLinked`] before
@@ -725,6 +779,13 @@ impl RequestBody {
             | Self::ThreadResumeNow { .. }
             | Self::ThreadResumeAtReset { .. }
             | Self::ThreadMarkRead { .. }
+            | Self::ThreadPin { .. }
+            | Self::ThreadUnpin { .. }
+            | Self::ThreadArchive { .. }
+            | Self::ThreadUnarchive { .. }
+            | Self::ThreadDelete { .. }
+            | Self::ThreadSetDraft { .. }
+            | Self::ThreadRename { .. }
             | Self::ThreadLink { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
@@ -1091,6 +1152,20 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadMarkRead`].
     ThreadMarkedRead,
+    /// The answer to [`RequestBody::ThreadPin`].
+    ThreadPinned,
+    /// The answer to [`RequestBody::ThreadUnpin`].
+    ThreadUnpinned,
+    /// The answer to [`RequestBody::ThreadArchive`].
+    ThreadArchived,
+    /// The answer to [`RequestBody::ThreadUnarchive`].
+    ThreadUnarchived,
+    /// The answer to [`RequestBody::ThreadDelete`].
+    ThreadDeleted,
+    /// The answer to [`RequestBody::ThreadSetDraft`].
+    ThreadDraftSet,
+    /// The answer to [`RequestBody::ThreadRename`].
+    ThreadRenamed,
     /// The answer to [`RequestBody::ThreadLink`].
     ThreadLinked,
     /// The answer to [`RequestBody::SubagentStop`].

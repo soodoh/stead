@@ -276,6 +276,9 @@ pub fn update_live(
         if matches!(terminal.state, TerminalState::Ended { .. }) {
             worktrees::terminal_ended(tx, &terminal.id)?;
         }
+        if !terminal.is_running_program() && terminal.thread_id.is_some() {
+            tx.archive_changed();
+        }
     }
     Ok(updated > 0)
 }
@@ -288,15 +291,19 @@ pub fn delete(
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
     open_items::remove_terminal(tx, terminal_id, now)?;
-    let deleted = tx
-        .prepare_cached("DELETE FROM terminals WHERE id = ?1")?
-        .execute([terminal_id.as_str()])?;
-    if deleted > 0 {
+    let deleted: Option<Option<String>> = tx
+        .prepare_cached("DELETE FROM terminals WHERE id = ?1 RETURNING thread_id")?
+        .query_row([terminal_id.as_str()], |row| row.get(0))
+        .optional()?;
+    if let Some(ref thread_id) = deleted {
         delete_index_record(tx, terminal_id, now)?;
         tx.terminal_deleted(terminal_id);
         worktrees::terminal_ended(tx, terminal_id)?;
+        if thread_id.is_some() {
+            tx.archive_changed();
+        }
     }
-    Ok(deleted > 0)
+    Ok(deleted.is_some())
 }
 
 /// Deletes every persisted Terminal belonging to `project_id`.
@@ -396,6 +403,30 @@ pub fn delete_ephemeral(
     delete_index_record(tx, terminal_id, now)?;
     tx.terminal_deleted(terminal_id);
     Ok(true)
+}
+
+/// Deletes every ephemeral Terminal belonging to `thread_id` (found via its `terminal`
+/// Environment index record) and notifies the Terminals supervisor so its PTY holder is ended.
+pub fn delete_ephemeral_by_thread(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let records: Vec<(String, serde_json::Value)> = tx
+        .prepare_cached("SELECT key, value FROM index_records WHERE kind = ?1")?
+        .query_map([TERMINAL_RECORD_KIND], |row| {
+            Ok((row.get(0)?, json::get(row, 1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (key, value) in records {
+        let Ok(record) = serde_json::from_value::<TerminalRecord>(value) else {
+            continue;
+        };
+        if record.ephemeral && record.thread_id.as_ref() == Some(thread_id) {
+            delete_ephemeral(tx, &TerminalId::new(key), now)?;
+        }
+    }
+    Ok(())
 }
 
 /// Deletes the Environment index record for `terminal_id`.
