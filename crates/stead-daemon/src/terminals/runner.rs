@@ -4,6 +4,7 @@
 //! 10-minute idle timeout on ephemeral Terminals.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -214,7 +215,7 @@ pub(super) fn spawn_runner(
         tx: tx.clone(),
     };
     let (reader, writer) = init.client.split();
-    let reader = spawn_reader(reader, &tx)?;
+    let reader = spawn_reader(reader, &tx, init.record.id.clone())?;
     let holder_size = init.record.size;
     let next_activity = init
         .initial_views
@@ -282,14 +283,62 @@ struct Reader {
 }
 
 /// What became of a holder whose connection dropped.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Dropped {
     /// Steady is connected to it again.
     Reconnected,
     /// It has ended.
     Gone,
     /// It is there, but Steady can't speak to it.
-    Unreachable,
+    Unreachable(UnreachableReason),
+}
+
+/// Why [`PtyRunner::reconnect`] gave up on reaching a PTY holder.
+enum UnreachableReason {
+    ProtocolVersion {
+        got: u32,
+    },
+    Connect {
+        error: ClientError,
+        attempts: u32,
+        elapsed: Duration,
+    },
+    TooManyReconnects(u32),
+    SpawnReader(io::Error),
+}
+
+impl fmt::Display for UnreachableReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProtocolVersion { got } => write!(
+                f,
+                "holder speaks protocol v{got}, expected v{PROTOCOL_VERSION}"
+            ),
+            Self::Connect {
+                error,
+                attempts,
+                elapsed,
+            } => {
+                write!(
+                    f,
+                    "connect failed after {attempts} attempt(s) in {elapsed:?}: {error}"
+                )?;
+                if let ClientError::Io(err) = error {
+                    write!(
+                        f,
+                        " (kind={:?}, raw_os_error={:?})",
+                        err.kind(),
+                        err.raw_os_error()
+                    )?;
+                }
+                Ok(())
+            }
+            Self::TooManyReconnects(count) => write!(
+                f,
+                "reconnected {count} times without receiving a snapshot (limit {MAX_RECONNECTS})"
+            ),
+            Self::SpawnReader(err) => write!(f, "cannot spawn PTY holder reader thread: {err}"),
+        }
+    }
 }
 
 /// A snapshot that the holder was asked for.
@@ -405,6 +454,11 @@ impl PtyRunner {
                     }
                 }
                 RunnerEvent::HolderDisconnected => {
+                    tracing::debug!(
+                        terminal_id = %self.record.id,
+                        holder_id = %self.holder_id,
+                        "PTY holder disconnected; attempting reconnect"
+                    );
                     match self.reconnect() {
                         Dropped::Reconnected => continue,
                         dropped => finish_outcome = self.handle_disconnected(dropped),
@@ -814,31 +868,65 @@ impl PtyRunner {
         }
     }
 
+    fn unreachable(&self, reason: UnreachableReason) -> Dropped {
+        tracing::debug!(
+            terminal_id = %self.record.id,
+            holder_id = %self.holder_id,
+            %reason,
+            "PTY holder reconnect gave up"
+        );
+        Dropped::Unreachable(reason)
+    }
+
     /// Connects to the holder anew after the connection dropped, if the holder is still there.
     fn reconnect(&mut self) -> Dropped {
-        let until = Instant::now() + TEARDOWN_TIMEOUT;
+        let started = Instant::now();
+        let until = started + TEARDOWN_TIMEOUT;
+        let mut attempts: u32 = 0;
         let client = loop {
+            attempts += 1;
             match HolderClient::connect(&self.holder_paths.socket) {
                 Ok(client) if client.protocol_version() == PROTOCOL_VERSION => break client,
-                Err(error) if is_gone(&error) => return Dropped::Gone,
+                Ok(client) => {
+                    return self.unreachable(UnreachableReason::ProtocolVersion {
+                        got: client.protocol_version(),
+                    });
+                }
+                Err(error) if is_gone(&error) => {
+                    tracing::debug!(
+                        terminal_id = %self.record.id,
+                        holder_id = %self.holder_id,
+                        attempts,
+                        elapsed = ?started.elapsed(),
+                        %error,
+                        "PTY holder is gone"
+                    );
+                    return Dropped::Gone;
+                }
                 // One that is ending may still take a connection, and drop it.
                 Err(ClientError::Io(_) | ClientError::UnexpectedEof) if Instant::now() < until => {
                     thread::sleep(SPAWN_POLL);
                 }
-                Ok(_) | Err(_) => return Dropped::Unreachable,
+                Err(error) => {
+                    return self.unreachable(UnreachableReason::Connect {
+                        error,
+                        attempts,
+                        elapsed: started.elapsed(),
+                    });
+                }
             }
         };
         self.reconnects += 1;
         if self.reconnects > MAX_RECONNECTS {
-            return Dropped::Unreachable;
+            return self.unreachable(UnreachableReason::TooManyReconnects(self.reconnects));
         }
         self.disconnect();
         let (reader, writer) = client.split();
-        match spawn_reader(reader, &self.events) {
+        match spawn_reader(reader, &self.events, self.record.id.clone()) {
             Ok(reader) => self.reader = Some(reader),
             Err(error) => {
                 tracing::error!(terminal_id = %self.record.id, %error, "cannot read from a PTY holder");
-                return Dropped::Unreachable;
+                return self.unreachable(UnreachableReason::SpawnReader(error));
             }
         }
         tracing::warn!(terminal_id = %self.record.id, "connected to a PTY holder anew");
@@ -878,15 +966,15 @@ impl PtyRunner {
             );
             self.remove_input_file();
             if self.remove_terminal(&reason, &mut closers) {
-                let ended = dropped == Dropped::Gone
+                let ended = matches!(dropped, Dropped::Gone)
                     || stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
                 self.forget_holder(ended);
             }
             self.tell_removed(reason, closers);
             return RunnerOutcome::Removed;
         }
-        if dropped == Dropped::Unreachable {
-            return self.leave_holder();
+        if let Dropped::Unreachable(reason) = dropped {
+            return self.leave_holder(&reason);
         }
         let now = (self.context.clock)();
         let already_ended = matches!(self.record.state, TerminalState::Ended { .. });
@@ -902,6 +990,12 @@ impl PtyRunner {
             holders::ended(tx, &holder_id, HolderState::Lost)?;
             db_terminals::update_live(tx, stored, now)
         });
+        tracing::debug!(
+            terminal_id = %self.record.id,
+            holder_id = %self.holder_id,
+            exists,
+            "recorded Terminal holder loss"
+        );
         if !already_ended {
             self.fire_on_ended(TerminalEndReason::HolderLost);
         }
@@ -918,7 +1012,7 @@ impl PtyRunner {
 
     /// Leaves a holder running that Steady can't speak to, as recovery does. The next Steady
     /// tries it again.
-    fn leave_holder(&mut self) -> RunnerOutcome {
+    fn leave_holder(&mut self, reason: &UnreachableReason) -> RunnerOutcome {
         let now = (self.context.clock)();
         self.record.attachable = false;
         let holder_id = self.holder_id.clone();
@@ -937,6 +1031,7 @@ impl PtyRunner {
         tracing::error!(
             terminal_id = %self.record.id,
             holder_id = %self.holder_id,
+            %reason,
             "cannot speak to a Terminal's holder; leaving it running as not attachable"
         );
         self.fail_pending_views(not_attachable);
@@ -1394,16 +1489,25 @@ fn sync_stored(stored: &mut StoredTerminal, record: &TerminalRecord) {
     stored.output_count = record.output_count;
 }
 
-fn spawn_reader(reader: HolderReader, events: &Sender<RunnerEvent>) -> io::Result<Reader> {
+fn spawn_reader(
+    reader: HolderReader,
+    events: &Sender<RunnerEvent>,
+    terminal_id: TerminalId,
+) -> io::Result<Reader> {
     let events = events.clone();
     let (slots, waiting) = mpsc::sync_channel(MAX_WAITING_MESSAGES);
     let thread = thread::Builder::new()
         .name("steady-pty-reader".to_owned())
-        .spawn(move || forward_holder(reader, &events, &slots))?;
+        .spawn(move || forward_holder(reader, &events, &slots, &terminal_id))?;
     Ok(Reader { thread, waiting })
 }
 
-fn forward_holder(mut reader: HolderReader, tx: &Sender<RunnerEvent>, slots: &SyncSender<()>) {
+fn forward_holder(
+    mut reader: HolderReader,
+    tx: &Sender<RunnerEvent>,
+    slots: &SyncSender<()>,
+    terminal_id: &TerminalId,
+) {
     loop {
         match reader.next_message() {
             Ok(Some(message)) => {
@@ -1412,9 +1516,12 @@ fn forward_holder(mut reader: HolderReader, tx: &Sender<RunnerEvent>, slots: &Sy
                     return;
                 }
             }
-            Ok(None) => break,
+            Ok(None) => {
+                tracing::debug!(%terminal_id, "PTY holder reader reached EOF");
+                break;
+            }
             Err(error) => {
-                tracing::debug!(%error, "PTY holder reader ended");
+                tracing::debug!(%terminal_id, %error, "PTY holder reader ended");
                 break;
             }
         }
@@ -1680,5 +1787,33 @@ mod tests {
                 .is_none()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreachable_reason_formats_io_kind_and_raw_os_error() {
+        let io_reason = UnreachableReason::Connect {
+            error: ClientError::Io(io::Error::from_raw_os_error(libc::ECONNRESET)),
+            attempts: 12,
+            elapsed: Duration::from_secs(5),
+        }
+        .to_string();
+        assert!(io_reason.contains("12 attempt(s)"), "{io_reason}");
+        assert!(io_reason.contains("kind=ConnectionReset"), "{io_reason}");
+        assert!(
+            io_reason.contains(&format!("raw_os_error=Some({})", libc::ECONNRESET)),
+            "{io_reason}"
+        );
+
+        let version_reason = UnreachableReason::ProtocolVersion {
+            got: PROTOCOL_VERSION + 1,
+        }
+        .to_string();
+        assert!(
+            version_reason.contains(&format!("v{}", PROTOCOL_VERSION + 1)),
+            "{version_reason}"
+        );
+
+        let reconnects_reason = UnreachableReason::TooManyReconnects(4).to_string();
+        assert!(reconnects_reason.contains("4 times"), "{reconnects_reason}");
     }
 }
