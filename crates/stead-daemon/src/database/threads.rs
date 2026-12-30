@@ -587,15 +587,16 @@ pub fn link_to_project_at(
     let updated = tx
         .prepare_cached("UPDATE threads SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL")?
         .execute([thread_id.as_str(), project_id.as_str()])?;
-    if updated > 0
-        && let Err(error) = open_items::open_thread(tx, &project_id, thread_id, now)?
-    {
-        tracing::error!(
-            %thread_id,
-            %project_id,
-            %error,
-            "cannot add linked Thread to Open items"
-        );
+    if updated > 0 {
+        tx.recheck_archive();
+        if let Err(error) = open_items::open_thread(tx, &project_id, thread_id, now)? {
+            tracing::error!(
+                %thread_id,
+                %project_id,
+                %error,
+                "cannot add linked Thread to Open items"
+            );
+        }
     }
     Ok(updated > 0)
 }
@@ -610,6 +611,7 @@ pub fn unlink_project(
     if !affected.is_empty() {
         tx.prepare_cached("UPDATE threads SET project_id = NULL WHERE project_id = ?1")?
             .execute([project_id.as_str()])?;
+        tx.recheck_archive();
     }
     Ok(affected)
 }

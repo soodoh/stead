@@ -185,7 +185,7 @@ pub fn apply(
         fork_appended = apply_fork_anchor_translation(tx, thread_id, translation, now)?;
     }
     let mut ref_syncs = Vec::new();
-    record_events_with_checkpoints(
+    let published = record_events_with_checkpoints(
         tx,
         thread_id,
         &batch.events,
@@ -195,7 +195,7 @@ pub fn apply(
         profiles,
         now,
     )?;
-    if fork_appended && batch.events.is_empty() && batch.end.is_none() {
+    if fork_appended && !published && batch.end.is_none() {
         index::publish(tx, thread_id, profiles, now)?;
     }
     if let PendingRewindChange::Cleared(previous) = &batch.pending_rewind
@@ -293,7 +293,8 @@ pub fn record_events(
         &mut ref_syncs,
         profiles,
         now,
-    )
+    )?;
+    Ok(())
 }
 
 #[expect(
@@ -309,9 +310,9 @@ fn record_events_with_checkpoints(
     ref_syncs: &mut Vec<PendingRefSync>,
     profiles: &Profiles,
     now: Timestamp,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     if events.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut state = harness_sessions::mapping(tx, thread_id)?;
     let state_before = threads::state(tx, thread_id)?;
@@ -421,13 +422,14 @@ fn record_events_with_checkpoints(
     ids.check()?;
     save(tx, thread_id, &state)?;
     // Most batches only stream text while Working, which isn't in the record.
-    if is_record_changed
+    let published = is_record_changed
         || state_before != Some(state.thread_state())
-        || (entries_appended && state.thread_state() != ThreadState::Working)
-    {
+        || (entries_appended && state.thread_state() != ThreadState::Working);
+    if published {
         index::publish(tx, thread_id, profiles, now)?;
     }
-    queue::advance(tx, thread_id, &state, profiles, now)
+    queue::advance(tx, thread_id, &state, profiles, now)?;
+    Ok(published)
 }
 
 /// Settles a Thread that the user stopped before its Harness had a process.
@@ -3245,5 +3247,114 @@ mod tests {
         let after_fork = log_last_seq(&fixture);
         assert!(after_fork > limit);
         assert_eq!(read_head_seq(&fixture), after_fork);
+    }
+
+    #[test]
+    fn head_seq_updates_when_fork_translation_accompanies_zero_entry_events() {
+        let fixture = Fixture::new();
+        let holder_id = HolderId::new(random::ulid(at(3_000)).unwrap().to_string()).unwrap();
+        let session_id = NativeSessionId::new("new-session-unrecognized");
+        let adapter_state =
+            HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(session_id.clone())))
+                .save_state()
+                .unwrap();
+        let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+        let limit = fixture.write({
+            let holder_id = holder_id.clone();
+            let adapter_state = adapter_state.clone();
+            move |tx, thread_id, profiles| {
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        protocol_version: None,
+                        pid: None,
+                        cursor: 0,
+                        state: HolderState::Running,
+                    },
+                )?;
+                let entry = thread_log::append(
+                    tx,
+                    thread_id,
+                    NewEntry {
+                        timestamp: at(3_000),
+                        turn_id: None,
+                        body: EntryBody::Create {
+                            item: Item {
+                                id: ItemId::new("forked-item-unrecognized"),
+                                turn_id: None,
+                                scope: None,
+                                session_index: 0,
+                                anchor: Some(HarnessAnchor::new("old-uuid-2".to_owned())),
+                                origin: Origin::Live,
+                                rewound_by: None,
+                                resolution: None,
+                                kind: ItemKind::AssistantMessage {
+                                    text: "copied".to_owned(),
+                                },
+                            },
+                        },
+                    },
+                )?;
+                let process = SessionProcess {
+                    holder_id,
+                    adapter_state,
+                    runs_with: None,
+                    stale: false,
+                };
+                let key = profiles.continuation_key(&profiles.find("claude").unwrap());
+                harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
+                harness_sessions::set_fork_anchor_limit(tx, thread_id, Some(entry.seq))?;
+                index::publish(tx, thread_id, profiles, at(3_000))?;
+                Ok(entry.seq)
+            }
+        });
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            Anchor::claude_uuid("old-uuid-2"),
+            Anchor::claude_uuid("new-uuid-2"),
+        );
+        let batch = Batch {
+            cursor: 0,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: false,
+            events: vec![Event::new(EventKind::Unrecognized {
+                wire_type: Some("noop".to_owned()),
+                raw: serde_json::json!({"type": "noop"}),
+            })],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state,
+            pending_rewind: PendingRewindChange::Unchanged,
+            fork_translation: Some(ForkAnchorTranslation { limit, map }),
+            checkpoints: CheckpointSnapshots::default(),
+            end: None,
+            exit_request: None,
+        };
+        fixture.write(move |tx, thread_id, profiles| {
+            apply(tx, thread_id, &holder_id, &batch, profiles, at(4_000))?;
+            Ok(())
+        });
+
+        let tid = fixture.thread_id.clone();
+        let after_fork = fixture
+            .database
+            .read(move |c| thread_log::last_seq(c, &tid))
+            .unwrap()
+            .unwrap_or(0);
+        assert!(after_fork > limit);
+        let tid = fixture.thread_id.clone();
+        let rec = fixture
+            .database
+            .read(move |c| environment_index::get(c, THREAD_RECORD_KIND, tid.as_str()))
+            .unwrap()
+            .expect("thread index record");
+        assert_eq!(rec["head_seq"].as_u64(), Some(after_fork));
     }
 }

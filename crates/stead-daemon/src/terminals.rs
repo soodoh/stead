@@ -1175,6 +1175,12 @@ impl Terminals {
         // ghost Terminal or alters split weights.
         let preflight = self.inner.context.database.write(
             move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                if let Some(thread_id) = &preflight_thread
+                    && let Err(req_err) = check_thread_not_archived(tx, thread_id)?
+                {
+                    record_answer(tx, dedupe, &Outcome::Error(req_err.clone()))?;
+                    return Ok(Err(req_err));
+                }
                 if let Some(project_id) = &preflight_project
                     && let Err(error) = open_items::check_terminal_open(
                         tx,
@@ -1313,9 +1319,16 @@ impl Terminals {
         let to_create = stored.clone();
         let placement = request.placement;
         let ephemeral = request.ephemeral.then(|| record.clone());
+        let commit_thread = request.thread_id.clone();
         let opened_id = terminal_id.clone();
         let committed = self.inner.context.database.write(
             move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                if let Some(thread_id) = &commit_thread
+                    && let Err(req_err) = check_thread_not_archived(tx, thread_id)?
+                {
+                    record_answer(tx, dedupe, &Outcome::Error(req_err.clone()))?;
+                    return Ok(Err(req_err));
+                }
                 match &to_create {
                     Some(stored) => {
                         let opened = open_items::open_terminal_atomically(
@@ -1338,35 +1351,6 @@ impl Terminals {
                     }
                     None => {
                         if let Some(record) = &ephemeral {
-                            if let Some(thread_id) = &record.thread_id {
-                                match db_threads::metadata(tx, thread_id)? {
-                                    None => {
-                                        let req_err = RequestError {
-                                            code: ErrorCode::UnknownThread,
-                                            message: "there is no such Thread".to_owned(),
-                                        };
-                                        record_answer(
-                                            tx,
-                                            dedupe,
-                                            &Outcome::Error(req_err.clone()),
-                                        )?;
-                                        return Ok(Err(req_err));
-                                    }
-                                    Some(meta) if meta.archived_at.is_some() => {
-                                        let req_err = spawn_failed(
-                                            "cannot open a Terminal on an archived Thread"
-                                                .to_owned(),
-                                        );
-                                        record_answer(
-                                            tx,
-                                            dedupe,
-                                            &Outcome::Error(req_err.clone()),
-                                        )?;
-                                        return Ok(Err(req_err));
-                                    }
-                                    Some(_) => {}
-                                }
-                            }
                             db_terminals::publish_record(tx, record, now)?;
                         }
                     }
@@ -2240,6 +2224,25 @@ fn not_attachable() -> RequestError {
     RequestError {
         code: ErrorCode::TerminalNotAttachable,
         message: "this Terminal's holder speaks an incompatible protocol version".to_owned(),
+    }
+}
+
+/// Refusal message returned when attempting to open or spawn a Terminal on an archived Thread.
+pub(crate) const ARCHIVED_THREAD_REFUSAL: &str = "cannot open a Terminal on an archived Thread";
+
+fn check_thread_not_archived(
+    connection: &rusqlite::Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Result<(), RequestError>> {
+    match db_threads::metadata(connection, thread_id)? {
+        None => Ok(Err(RequestError {
+            code: ErrorCode::UnknownThread,
+            message: "there is no such Thread".to_owned(),
+        })),
+        Some(meta) if meta.archived_at.is_some() => {
+            Ok(Err(spawn_failed(ARCHIVED_THREAD_REFUSAL.to_owned())))
+        }
+        Some(_) => Ok(Ok(())),
     }
 }
 

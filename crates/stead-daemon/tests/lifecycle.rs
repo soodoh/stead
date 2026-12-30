@@ -19,9 +19,11 @@ use serde_json::Value;
 use stead_client::Client;
 use stead_daemon::checkpoints::git::{list_refs, ref_commit};
 use stead_daemon::database::links::{self, BranchNews, LinkedBy, News};
+use stead_daemon::database::open_items::{self, TerminalPlacement};
 use stead_daemon::database::stead_messages as db_stead_messages;
+use stead_daemon::database::terminals::TerminalCommand;
 use stead_daemon::database::{
-    WriteTx, checkpoints as db_checkpoints, environment_index, harness_sessions,
+    WriteTx, checkpoints as db_checkpoints, environment_index, harness_sessions, outbox,
     terminals as db_terminals, thread_log, thread_queue, threads as db_threads,
     usage_limit_resumes, worktrees as db_worktrees,
 };
@@ -29,6 +31,7 @@ use stead_daemon::forge::{Item, LinkKind, PullRequest, Reference, Repository};
 use stead_daemon::profile::Profiles;
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::{Requests, SteadyRequests};
+use stead_daemon::terminals::{SpawnTerminal, SpawnWorktreeSetup};
 use stead_daemon::threads::lifecycle::{self, DeletedThread};
 use stead_daemon::threads::stead_messages::{self, SteadMessage};
 use stead_protocol::Timestamp;
@@ -39,7 +42,8 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, Res
 use stead_protocol::server::Principal;
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
-    TERMINAL_RECORD_KIND, TerminalId, TerminalOnExit, TerminalOpen, TerminalOpenPlacement,
+    NewTabPosition, TERMINAL_RECORD_KIND, TerminalId, TerminalKind, TerminalOnExit, TerminalOpen,
+    TerminalOpenPlacement,
 };
 use stead_protocol::thread::{
     BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, THREAD_RECORD_KIND,
@@ -2887,5 +2891,732 @@ fn archive_clears_auto_stead_messages_and_reactivation_releases_empty_queue() {
             .messages
             .len(),
         1
+    );
+}
+
+#[test]
+fn non_ephemeral_terminal_open_spawn_and_worktree_setup_guard_archived_threads() {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo-term-arch"));
+    home.configure(&format!(
+        "[projects.\"{}\".worktree]\nsetup_command = \"exit 1\"\n",
+        repo.display()
+    ));
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let project_id = add_project(&client, &repo);
+    let thread = create_thread(&client, &repo, None);
+
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+
+    // 1. Direct non-ephemeral `terminal_open` on an archived Thread is refused without creating
+    // a persisted Terminal or mutating the Thread's Open items layout.
+    for placement in [
+        TerminalOpenPlacement::ConversationPane,
+        TerminalOpenPlacement::NewTab {
+            position: NewTabPosition::End,
+        },
+    ] {
+        let req = client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            project_id: Some(project_id.clone()),
+            thread_id: Some(thread.id.clone()),
+            command: None,
+            cwd: None,
+            on_exit: TerminalOnExit::Close,
+            ephemeral: false,
+            input_file: None,
+            placement: Some(placement),
+        })));
+        let err = match outcome(&client, req) {
+            Outcome::Error(err) => err,
+            other => {
+                panic!("expected refusal for non-ephemeral open on archived Thread, got {other:?}")
+            }
+        };
+        assert_eq!(err.code, ErrorCode::TerminalSpawnFailed);
+        assert!(
+            err.message.contains("archived"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 2. Direct internal `Terminals::spawn` (persisted and ephemeral) and `spawn_worktree_setup`
+    // against an archived Thread are also refused inside `spawn_inner`.
+    let persisted_err = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: Some(thread.id.clone()),
+            cwd: repo.clone(),
+            kind: TerminalKind::Shell,
+            command: TerminalCommand::Shell,
+            ephemeral: false,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            placement: Some(TerminalPlacement::ConversationPane),
+            on_ended: None,
+        })
+        .expect_err("persisted spawn on archived Thread must fail");
+    assert_eq!(persisted_err.code, ErrorCode::TerminalSpawnFailed);
+    assert!(persisted_err.message.contains("archived"));
+
+    let eph_err = steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: Some(project_id.clone()),
+            thread_id: Some(thread.id.clone()),
+            cwd: repo.clone(),
+            kind: TerminalKind::Shell,
+            command: TerminalCommand::Shell,
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            placement: None,
+            on_ended: None,
+        })
+        .expect_err("ephemeral spawn on archived Thread must fail");
+    assert_eq!(eph_err.code, ErrorCode::TerminalSpawnFailed);
+    assert!(eph_err.message.contains("archived"));
+
+    let setup_err = steady
+        .terminals()
+        .spawn_worktree_setup(SpawnWorktreeSetup {
+            project_id: project_id.clone(),
+            thread_id: Some(thread.id.clone()),
+            worktree_id: None,
+            cwd: repo.clone(),
+            command: "true".to_owned(),
+            on_exit: TerminalOnExit::Keep,
+            tab_name: Some("setup".to_owned()),
+            size: None,
+            on_ended: None,
+        })
+        .expect_err("spawn_worktree_setup on archived Thread must fail");
+    assert_eq!(setup_err.code, ErrorCode::TerminalSpawnFailed);
+    assert!(setup_err.message.contains("archived"));
+
+    let stored_for_thread: Vec<_> = steady
+        .database()
+        .read(db_terminals::all)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.thread_id.as_ref() == Some(&thread.id))
+        .collect();
+    assert!(stored_for_thread.is_empty());
+    let layout = steady
+        .database()
+        .read(|c| open_items::thread_layout(c, &project_id, &thread.id))
+        .unwrap()
+        .expect("archived thread layout remains present");
+    assert!(layout.conversation_pane.is_none());
+    assert!(layout.tabs.is_empty());
+
+    // 3. Worktree setup retried while `setup_thread_id` is archived must run setup without
+    // attaching a setup Terminal or Tab to the archived Thread.
+    let wt_thread = create_thread(
+        &client,
+        &repo,
+        Some(WorkspaceStrategy::NewWorktree {
+            base: None,
+            branch: None,
+        }),
+    );
+    let wt_id = steady
+        .database()
+        .read(|c| db_threads::worktree_id(c, &wt_thread.id))
+        .unwrap()
+        .expect("thread has worktree");
+    wait_for("initial failing worktree setup settles", || {
+        steady
+            .database()
+            .read(|c| db_worktrees::get(c, wt_id))
+            .unwrap()
+            .filter(|wt| wt.stage == db_worktrees::Stage::SetupFailed)
+    });
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: wt_thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    let revision = match ok(&client, RequestBody::SettingsText) {
+        ResponseBody::SettingsText { revision, .. } => revision,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(matches!(
+        ok(
+            &client,
+            RequestBody::SettingsReplace {
+                base: revision,
+                text: format!(
+                    "[projects.\"{}\".worktree]\nsetup_command = \"echo ok\"\n",
+                    repo.display()
+                ),
+            }
+        ),
+        ResponseBody::SettingsWritten { .. }
+    ));
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadSetupRetry {
+                thread_id: wt_thread.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadSetupRetried
+    );
+    let settled = wait_for("retried worktree setup succeeds", || {
+        steady
+            .database()
+            .read(|c| db_worktrees::get(c, wt_id))
+            .unwrap()
+            .filter(|wt| wt.stage == db_worktrees::Stage::Ready)
+    });
+    assert!(
+        steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &wt_thread.id))
+            .unwrap()
+    );
+    let setup_tid = settled
+        .setup_terminal_id
+        .expect("setup ran in a Project-level Terminal");
+    let setup_term = steady
+        .database()
+        .read(|c| db_terminals::get(c, &setup_tid))
+        .unwrap()
+        .expect("setup terminal stored");
+    assert_eq!(
+        setup_term.thread_id, None,
+        "setup Terminal must not attach to an archived Thread"
+    );
+    let wt_layout = steady
+        .database()
+        .read(|c| open_items::thread_layout(c, &project_id, &wt_thread.id))
+        .unwrap()
+        .expect("layout present");
+    assert!(
+        wt_layout.tabs.is_empty(),
+        "archived Thread layout must not gain a setup Tab: {wt_layout:?}"
+    );
+}
+
+#[test]
+fn resume_now_and_resume_at_reset_reactivate_archived_threads_and_fire_one_skips_archived() {
+    let home = Home::new();
+    install_idle_claude(&home);
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    let t0 = home.now();
+    let future_reset = Timestamp::from_unix_millis(t0.unix_millis() + 3_600_000).unwrap();
+    let mark_waiting_for_reset = |thread_id: &ThreadId, resets_at: Option<Timestamp>| {
+        let tid = thread_id.clone();
+        internal.call(&client, move |tx, profiles, now| {
+            let mapping = harness_sessions::mapping(tx, &tid)?;
+            let event = stead_harness::Event::new(stead_harness::EventKind::UsageLimit {
+                limit: Some("five_hour".to_owned()),
+                resets_at: resets_at.map(|ts| stead_harness::Timestamp(ts.unix_millis())),
+            });
+            let mapped = stead_daemon::mapper::map_event(mapping, &event, || {
+                stead_daemon::random::ulid(now).unwrap()
+            });
+            harness_sessions::set_mapping(tx, &tid, &mapped.state)?;
+            db_threads::set_state(tx, &tid, mapped.state.thread_state())?;
+            db_threads::set_resets_at(tx, &tid, resets_at)?;
+            stead_daemon::threads::index::publish(tx, &tid, profiles, now)
+        });
+    };
+
+    // 1. `ThreadResumeNow` on an archived `WaitingForReset` Thread reactivates it, cancels any
+    // pending PR/step archive, and publishes `archived: false, state: "working"`.
+    let resume_now_t = create_thread(&client, home.root(), None);
+    mark_waiting_for_reset(&resume_now_t.id, Some(future_reset));
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: resume_now_t.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    wait_for_thread_record(&client, index, &resume_now_t.id, "archived", |r| {
+        r["archived"] == true
+    });
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadResumeNow {
+                thread_id: resume_now_t.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadResumed
+    );
+    let rec = wait_for_thread_record(
+        &client,
+        index,
+        &resume_now_t.id,
+        "resumed and unarchived",
+        |r| r["archived"] == false && r["state"] == "working",
+    );
+    assert_eq!(rec["archived"], false);
+    let meta = steady
+        .database()
+        .read(|c| db_threads::metadata(c, &resume_now_t.id))
+        .unwrap()
+        .unwrap();
+    assert!(meta.archived_at.is_none());
+    assert!(meta.pr_close_cancelled_at.is_some());
+
+    // 2. `ThreadResumeAtReset` on an archived `WaitingForReset` Thread reactivates it, releases
+    // an empty held queue, schedules the timer, and keeps a non-empty held queue held.
+    let reset_empty = create_thread(&client, home.root(), None);
+    mark_waiting_for_reset(&reset_empty.id, Some(future_reset));
+    let reid = reset_empty.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            thread_queue::set(
+                tx,
+                &reid,
+                &stead_protocol::thread::ThreadQueue {
+                    messages: Vec::new(),
+                    held: true,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: reset_empty.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadResumeAtReset {
+                thread_id: reset_empty.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadResumeScheduled {
+            resume_at: future_reset,
+        }
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &reset_empty.id,
+        "reset_empty unarchived",
+        |r| r["archived"] == false,
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| thread_queue::get(c, &reset_empty.id))
+            .unwrap()
+            .held
+    );
+    assert!(matches!(
+        steady
+            .database()
+            .read(|c| usage_limit_resumes::get(c, &reset_empty.id))
+            .unwrap(),
+        Some(stead_protocol::thread::UsageLimitResume::Scheduled { resume_at, .. })
+            if resume_at == future_reset
+    ));
+
+    let reset_queued = create_thread(&client, home.root(), None);
+    mark_waiting_for_reset(&reset_queued.id, Some(future_reset));
+    let rqid = reset_queued.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            thread_queue::set(
+                tx,
+                &rqid,
+                &stead_protocol::thread::ThreadQueue {
+                    messages: vec![stead_protocol::thread::QueuedMessage {
+                        id: ItemId::new("queued-while-limited"),
+                        text: "wait for reset".to_owned(),
+                    }],
+                    held: true,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: reset_queued.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadResumeAtReset {
+                thread_id: reset_queued.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadResumeScheduled {
+            resume_at: future_reset,
+        }
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &reset_queued.id,
+        "reset_queued unarchived",
+        |r| r["archived"] == false,
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| thread_queue::get(c, &reset_queued.id))
+            .unwrap()
+            .held,
+        "non-empty queued messages must remain held until the reset resume succeeds"
+    );
+
+    // 3. `fire_one` clears any scheduled resume timer on an archived Thread without starting a Turn.
+    let archived_timer = create_thread(&client, home.root(), None);
+    let past_reset = Timestamp::from_unix_millis(t0.unix_millis() - 1_000).unwrap();
+    mark_waiting_for_reset(&archived_timer.id, Some(past_reset));
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: archived_timer.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    let atid = archived_timer.id.clone();
+    steady
+        .database()
+        .write(move |tx| usage_limit_resumes::set_scheduled(tx, &atid, past_reset, 0))
+        .unwrap();
+    wait_for(
+        "archived Thread's due resume timer cleared by monitor",
+        || {
+            steady
+                .database()
+                .read(|c| usage_limit_resumes::get(c, &archived_timer.id))
+                .unwrap()
+                .is_none()
+                .then_some(())
+        },
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &archived_timer.id))
+            .unwrap()
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| outbox::unsent(c, &archived_timer.id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| harness_sessions::mapping(c, &archived_timer.id))
+            .unwrap()
+            .has_scheduled_resume()
+    );
+
+    // 4. `ThreadResumeNow` on the suppressed-probe branch reactivates an archived Thread before
+    // queueing the UsageLimitReset Stead message so it isn't silently dropped by `queue::advance`.
+    let suppressed_t = create_thread(&client, home.root(), None);
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: suppressed_t.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    let stid = suppressed_t.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            let mut mapping = harness_sessions::mapping(tx, &stid)?;
+            mapping.begin_scheduled_resume(
+                stead_harness::CommandId::new("cmd-suppressed-archived"),
+                ItemId::new("item-suppressed-archived"),
+                stead_daemon::mapper::MappedEntry {
+                    turn_id: None,
+                    body: stead_protocol::thread_log::EntryBody::Create {
+                        item: stead_protocol::thread_log::Item {
+                            id: ItemId::new("item-suppressed-archived"),
+                            turn_id: None,
+                            scope: None,
+                            session_index: 0,
+                            anchor: None,
+                            origin: stead_protocol::thread_log::Origin::Live,
+                            rewound_by: None,
+                            resolution: None,
+                            kind: ItemKind::UserMessage {
+                                text: "probe".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
+                        },
+                    },
+                },
+            );
+            mapping.cancel_scheduled_resume();
+            harness_sessions::set_mapping(tx, &stid, &mapping)?;
+            db_threads::set_state(tx, &stid, ThreadState::WaitingForReset)
+        })
+        .unwrap();
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadResumeNow {
+                thread_id: suppressed_t.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadResumed
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &suppressed_t.id,
+        "suppressed-probe Thread reactivated",
+        |r| r["archived"] == false,
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_stead_messages::waiting(c, &suppressed_t.id))
+            .unwrap()
+            .is_empty(),
+        "suppressed-probe ResumeNow must queue the UsageLimitReset Stead message"
+    );
+    // Once the unwinding probe finishes, `queue::advance` dispatches the queued resume onto the
+    // reactivated Thread.
+    let stid = suppressed_t.id.clone();
+    internal.call(&client, move |tx, profiles, now| {
+        let mut mapping = harness_sessions::mapping(tx, &stid)?;
+        mapping.discard_scheduled_resume();
+        harness_sessions::set_mapping(tx, &stid, &mapping)?;
+        stead_daemon::threads::queue::advance(tx, &stid, &mapping, profiles, now)
+    });
+    assert!(
+        steady
+            .database()
+            .read(|c| db_stead_messages::waiting(c, &suppressed_t.id))
+            .unwrap()
+            .is_empty()
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &suppressed_t.id,
+        "suppressed-probe Thread starts Working after probe settles",
+        |r| r["archived"] == false && r["state"] == "working",
+    );
+}
+
+#[test]
+fn manual_archive_drops_delegated_stead_message_without_holding_empty_queue() {
+    let home = Home::new();
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+
+    let parent = create_thread(&client, home.root(), None);
+    let stead_only_child = make_delegated_child(
+        &internal,
+        &client,
+        &parent.id,
+        home.root(),
+        ThreadState::Idle,
+    );
+    let user_queued_child = make_delegated_child(
+        &internal,
+        &client,
+        &parent.id,
+        home.root(),
+        ThreadState::Idle,
+    );
+    let scid = stead_only_child.clone();
+    let ucid = user_queued_child.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            db_stead_messages::add(
+                tx,
+                &scid,
+                &SteadMessage {
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::InterruptedTurn,
+                        threads: Vec::new(),
+                    }],
+                    text: "child stead message".to_owned(),
+                },
+            )?;
+            thread_queue::set(
+                tx,
+                &ucid,
+                &stead_protocol::thread::ThreadQueue {
+                    messages: vec![stead_protocol::thread::QueuedMessage {
+                        id: ItemId::new("child-user-msg"),
+                        text: "queued user message".to_owned(),
+                    }],
+                    held: false,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: parent.id,
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+
+    assert!(
+        steady
+            .database()
+            .read(|c| db_stead_messages::waiting(c, &stead_only_child))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| thread_queue::get(c, &stead_only_child))
+            .unwrap()
+            .held,
+        "idle Delegated child with no user messages must not be left with an empty held queue"
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| thread_queue::get(c, &user_queued_child))
+            .unwrap()
+            .held,
+        "idle Delegated child with queued user messages must have its queue held"
+    );
+}
+
+#[test]
+fn project_link_and_unlink_wake_idle_archive_monitor() {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo-link-wake"));
+    // Global after_days = 0 keeps the Monitor blocked in inbox.recv() unless woken.
+    home.configure(&format!(
+        "[archive]\nafter_days = 0\n\n[projects.\"{}\".archive]\nafter_days = 1\n",
+        repo.display()
+    ));
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let project_id = add_project(&client, &repo);
+
+    // 1. Linking an old unlinked Thread to a Project with a stricter `after_days` override wakes
+    // the idle monitor immediately without advancing the clock further.
+    let unlinked = create_thread(&client, home.root(), None);
+    assert!(unlinked.project_id.is_none());
+    home.advance_clock(2 * DAY);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &unlinked.id))
+            .unwrap()
+    );
+
+    let uid = unlinked.id.clone();
+    let repo_str = repo.to_string_lossy().into_owned();
+    let now = home.now();
+    let linked = steady
+        .database()
+        .write(move |tx| db_threads::link_to_project_at(tx, &uid, &repo_str, now))
+        .unwrap();
+    assert!(linked);
+    wait_for_thread_record(
+        &client,
+        index,
+        &unlinked.id,
+        "linked Thread archived by Project override",
+        |r| r["archived"] == true,
+    );
+
+    // 2. Unlinking an old Thread from a Project with `after_days = 0` back to global
+    // `after_days = 1` wakes the idle monitor immediately as well.
+    let revision = match ok(&client, RequestBody::SettingsText) {
+        ResponseBody::SettingsText { revision, .. } => revision,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(matches!(
+        ok(
+            &client,
+            RequestBody::SettingsReplace {
+                base: revision,
+                text: format!(
+                    "[archive]\nafter_days = 1\n\n[projects.\"{}\".archive]\nafter_days = 0\n",
+                    repo.display()
+                ),
+            }
+        ),
+        ResponseBody::SettingsWritten { .. }
+    ));
+
+    let in_project = create_thread(&client, &repo, None);
+    assert_eq!(in_project.project_id, Some(project_id.clone()));
+    home.advance_clock(2 * DAY);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &in_project.id))
+            .unwrap()
+    );
+
+    let pid = project_id.clone();
+    let unlinked_ids = steady
+        .database()
+        .write(move |tx| db_threads::unlink_project(tx, &pid))
+        .unwrap();
+    assert!(unlinked_ids.contains(&in_project.id));
+    wait_for_thread_record(
+        &client,
+        index,
+        &in_project.id,
+        "unlinked Thread archived by global after_days",
+        |r| r["archived"] == true,
     );
 }

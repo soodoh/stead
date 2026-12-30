@@ -538,9 +538,7 @@ fn stop_delegated_below(
         if needs_stop(session.as_ref(), &mapping) {
             stop::end_all(tx, &delegated, profiles, now)?;
             stopped = true;
-        } else if thread_queue::has_messages(tx, &delegated)?
-            || db_stead_messages::any_waiting(tx, &delegated)?
-        {
+        } else if thread_queue::has_messages(tx, &delegated)? {
             queue::hold(tx, &delegated, now)?;
         }
         db_stead_messages::clear_waiting(tx, &delegated)?;

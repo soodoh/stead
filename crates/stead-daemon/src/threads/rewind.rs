@@ -412,12 +412,14 @@ fn apply_conversation_rewind(
                     outbox::push(tx, thread_id, &command)?;
                 }
             }
-            Some(NativeRewind::Command(anchor)) => {
+            Some(NativeRewind::Command(anchor))
+                if current_session.process.is_some() || !threads::is_archived(tx, thread_id)? =>
+            {
                 let command =
                     Command::new(fresh_command_id(now)?, CommandBody::RewindTo { anchor });
                 outbox::push(tx, thread_id, &command)?;
             }
-            None => {
+            Some(NativeRewind::Command(_)) | None => {
                 harness_sessions::set_pending_rewind(tx, thread_id, None)?;
                 leave_session(
                     tx,
