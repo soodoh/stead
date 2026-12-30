@@ -42,7 +42,7 @@ pub use ingest::settle_stopped;
 pub(crate) use ingest::{ProcessEnd, end_process, record_events};
 mod launch;
 pub use launch::{can_resume, sign_in};
-pub(crate) use launch::{stage as stage_state_file, write_home_files};
+pub(crate) use launch::{direct_command, stage as stage_state_file, write_home_files};
 mod recovery;
 pub mod replacement;
 mod runner;
