@@ -15,6 +15,9 @@ use crate::event::{
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
+/// Notice text emitted for a `Checkpoint` (conversation compaction) record.
+pub(super) const COMPACTED_NOTICE: &str = "Antigravity compacted the conversation.";
+
 /// Maps the records of one conversation, in order.
 ///
 /// Every record goes through one mapper, also those before the anchor of a read, because the
@@ -36,6 +39,16 @@ pub(super) struct Mapper<'a> {
     /// Subagents whose latest completion was a direct message from the Subagent, so a trailing
     /// idle report for that same run is ignored.
     completed_by_message: BTreeSet<SubagentScope>,
+    /// Subagents whose next new (`is_new`) `sender=system` idle report after `completed_by_message`
+    /// is allowed through because another conversation woke or resumed them without an intervening
+    /// `send_message` in this transcript.
+    allow_idle_for: BTreeSet<SubagentScope>,
+    /// Subagents whose new (`is_new`) `sender=system` idle report was suppressed by
+    /// `completed_by_message` during this read.
+    suppressed_idle: BTreeSet<NativeSessionId>,
+    /// Step anchors of new (`is_new`) stop notices whose preceding `UserInput` already closed the
+    /// interrupted Turn (`stop_handled_by_prompt == true`).
+    handled_prompt_stops: BTreeSet<Anchor>,
     /// Whether the preceding `UserInput` already ended the previous Turn using trailing stop
     /// notice(s) in the current run of `SystemMessage` records.
     stop_handled_by_prompt: bool,
@@ -72,6 +85,9 @@ impl<'a> Mapper<'a> {
             subagents: BTreeSet::new(),
             running: BTreeSet::new(),
             completed_by_message: BTreeSet::new(),
+            allow_idle_for: BTreeSet::new(),
+            suppressed_idle: BTreeSet::new(),
+            handled_prompt_stops: BTreeSet::new(),
             stop_handled_by_prompt: false,
             usage: Usage::default(),
             anchor: None,
@@ -80,8 +96,21 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// Returns the events of the next record, which `later` follow.
-    pub fn map(&mut self, record: Record, later: &[Record]) -> Vec<SessionEvent> {
+    pub fn with_allow_idle_for(mut self, allow_idle_for: &BTreeSet<NativeSessionId>) -> Self {
+        self.allow_idle_for = allow_idle_for
+            .iter()
+            .map(|id| SubagentScope::new(id.as_str()))
+            .collect();
+        self
+    }
+
+    pub fn into_adapter_notes(self) -> (BTreeSet<NativeSessionId>, BTreeSet<Anchor>) {
+        (self.suppressed_idle, self.handled_prompt_stops)
+    }
+
+    /// Returns the events of the next record, which `later` follow. `is_new` is true for records
+    /// strictly after the read anchor.
+    pub fn map(&mut self, record: Record, later: &[Record], is_new: bool) -> Vec<SessionEvent> {
         self.anchor = Some(anchor(record.step_index));
         self.timestamp = happened_at(&record);
         if record.kind != RecordKind::SystemMessage {
@@ -99,11 +128,10 @@ impl<'a> Mapper<'a> {
             }
             RecordKind::PlannerResponse => self.planner_response(&record),
             RecordKind::Generic => self.tool_result(record),
-            RecordKind::SystemMessage => self.system_message(&record),
+            RecordKind::SystemMessage => self.system_message(&record, is_new),
             RecordKind::Checkpoint => {
                 self.add_usage(&record);
-                let text = "Antigravity compacted the conversation.";
-                self.notice(NoticeLevel::Info, text);
+                self.notice(NoticeLevel::Info, COMPACTED_NOTICE);
             }
             RecordKind::ErrorMessage => self.notice(NoticeLevel::Error, &record.content),
             RecordKind::Unknown => self.unrecognized(record),
@@ -316,7 +344,7 @@ impl<'a> Mapper<'a> {
     }
 
     /// A message from another conversation, a background task or agy itself.
-    fn system_message(&mut self, record: &Record) {
+    fn system_message(&mut self, record: &Record, is_new: bool) {
         let Some((sender, text)) = message(&record.content) else {
             return self.notice(NoticeLevel::Info, &record.content);
         };
@@ -328,8 +356,13 @@ impl<'a> Mapper<'a> {
             .map(|(id, response)| (SubagentScope::new(id), response))
             .filter(|(subagent, _)| self.subagents.contains(subagent))
         {
-            if !self.completed_by_message.remove(&subagent) {
+            if !self.completed_by_message.remove(&subagent)
+                || (is_new && self.allow_idle_for.contains(&subagent))
+            {
                 self.complete_subagent(subagent, response);
+            } else if is_new {
+                self.suppressed_idle
+                    .insert(NativeSessionId::new(subagent.as_str()));
             }
         } else if self.scope.is_some() && is_conversation(sender) {
             // The conversation that started this one, giving it its task.
@@ -340,8 +373,14 @@ impl<'a> Mapper<'a> {
                 self.stop_subagents(|_| true);
             }
             self.notice(NoticeLevel::Info, text);
-            if is_stop && !self.stop_handled_by_prompt {
-                self.finish_turn(TurnOutcome::Interrupted);
+            if is_stop {
+                if self.stop_handled_by_prompt {
+                    if is_new && let Some(anchor) = self.anchor.clone() {
+                        self.handled_prompt_stops.insert(anchor);
+                    }
+                } else {
+                    self.finish_turn(TurnOutcome::Interrupted);
+                }
             }
         }
     }
@@ -488,10 +527,17 @@ fn is_first_after_stop(later: &[Record]) -> bool {
         .any(|(sender, text)| stops_everything(sender, text))
 }
 
+/// Whether a `system` message's text is agy's notice that it was started again, or that the user
+/// stopped everything (excluding Subagent idle reports whose response happens to mention that
+/// phrase).
+pub(super) fn is_stop_notice_text(text: &str) -> bool {
+    idle_report("system", text).is_none() && text.contains("All your subagents")
+}
+
 /// Whether a message is agy's notice that it was started again, or that the user stopped
 /// everything.
 fn stops_everything(sender: &str, text: &str) -> bool {
-    sender == "system" && idle_report(sender, text).is_none() && text.contains("All your subagents")
+    sender == "system" && is_stop_notice_text(text)
 }
 
 /// Whether a message's sender is a conversation rather than agy or a background task.
