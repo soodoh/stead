@@ -29,8 +29,9 @@ use crate::database::{Database, checkpoints as db_checkpoints, holders, outbox};
 use crate::mcp::McpServer;
 use crate::paths::Paths;
 use crate::profile::ProfileSource;
+use crate::threads::lifecycle::DeletedThread;
 use crate::upgrade::Upgrader;
-use crate::worktrees::Worktrees;
+use crate::worktrees::{self, Worktrees};
 
 pub mod adapter;
 pub mod catch_up;
@@ -109,8 +110,9 @@ enum Event {
     CommandAccepted(ThreadId),
     /// The settings changed.
     SettingsChanged,
-    /// A Thread was permanently deleted, so its runner and its holders are to end.
-    ThreadDeleted(ThreadId),
+    /// A Thread was permanently deleted, so its runner and its holders are to end (and its
+    /// Worktree removed if requested and unused).
+    ThreadDeleted(DeletedThread),
     /// A Thread's runner is done.
     RunnerEnded(ThreadId),
     /// Steady is stopping.
@@ -133,10 +135,10 @@ impl Notifier {
         let _ = self.0.send(Event::SettingsChanged);
     }
 
-    /// Says that a Thread was permanently deleted, so its runner and its holders are to end. It
-    /// never blocks.
-    pub fn thread_deleted(&self, thread_id: &ThreadId) {
-        let _ = self.0.send(Event::ThreadDeleted(thread_id.clone()));
+    /// Says that a Thread was permanently deleted, so its runner and its holders are to end (and
+    /// its Worktree removed if requested and unused). It never blocks.
+    pub fn thread_deleted(&self, deleted: DeletedThread) {
+        let _ = self.0.send(Event::ThreadDeleted(deleted));
     }
 }
 
@@ -202,7 +204,11 @@ impl Harnesses {
         }
         drop(recovering);
         for thread_id in deleted {
-            supervisor.end_deleted(thread_id);
+            supervisor.end_deleted(DeletedThread {
+                thread_id,
+                worktree_id: None,
+                remove_worktree: false,
+            });
         }
         let supervisor = thread::Builder::new()
             .name("steady-harnesses".to_owned())
@@ -266,7 +272,7 @@ impl Supervisor {
                         runner.control.settings_changed();
                     }
                 }
-                Event::ThreadDeleted(thread_id) => self.end_deleted(thread_id),
+                Event::ThreadDeleted(deleted) => self.end_deleted(deleted),
                 Event::RunnerEnded(thread_id) => self.runner_ended(thread_id),
                 Event::Stop => break,
             }
@@ -329,11 +335,12 @@ impl Supervisor {
         }
     }
 
-    /// Ends a deleted Thread's runner, then its holders, on a thread of its own. A holder leaves the
-    /// registry only once it has ended, so what this can't finish, the next Steady does.
-    fn end_deleted(&mut self, thread_id: ThreadId) {
+    /// Ends a deleted Thread's runner, then its holders, checkpoint refs, and (when requested and
+    /// unused) its Worktree, on a thread of its own. A holder leaves the registry only once it has
+    /// ended, so what this can't finish, the next Steady does.
+    fn end_deleted(&mut self, deleted: DeletedThread) {
         self.cleanups.retain(|cleanup| !cleanup.is_finished());
-        let runner = self.runners.remove(&thread_id);
+        let runner = self.runners.remove(&deleted.thread_id);
         if let Some(runner) = &runner {
             runner.control.stop();
         }
@@ -341,6 +348,7 @@ impl Supervisor {
         let cleanup = thread::Builder::new()
             .name("steady-cleanup".to_owned())
             .spawn(move || {
+                let thread_id = deleted.thread_id;
                 if let Some(runner) = runner {
                     let _ = runner.thread.join();
                 }
@@ -353,6 +361,18 @@ impl Supervisor {
                     Some(&context.upgrader),
                 ) {
                     tracing::warn!(%thread_id, %error, "cannot clean up a deleted Thread's checkpoint refs");
+                }
+                if deleted.remove_worktree
+                    && let Some(worktree_id) = deleted.worktree_id
+                    && let Err(error) =
+                        worktrees::cleanup::remove_marked(&context.worktrees, worktree_id)
+                {
+                    tracing::warn!(
+                        %thread_id,
+                        worktree_id,
+                        %error,
+                        "cannot remove deleted Thread's Worktree"
+                    );
                 }
             });
         match cleanup {

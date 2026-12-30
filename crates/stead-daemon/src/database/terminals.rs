@@ -5,7 +5,7 @@
 //! [`publish_record`] and [`delete_index_record`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -226,6 +226,19 @@ pub fn thread_has_running_program(
         .query_map([thread_id.as_str()], decode)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(terminals.iter().any(StoredTerminal::is_running_program))
+}
+
+/// Whether any persisted non-ephemeral Terminal running a program has its launch or current
+/// working directory inside `dir` (including Project-level Terminals with `thread_id = NULL` and
+/// symlinks / non-canonical paths pointing into `dir`).
+pub fn path_has_running_program(connection: &Connection, dir: &Path) -> rusqlite::Result<bool> {
+    let in_dir = |candidate: &str| {
+        let path = Path::new(candidate);
+        path.starts_with(dir) || std::fs::canonicalize(path).is_ok_and(|p| p.starts_with(dir))
+    };
+    Ok(all(connection)?.iter().any(|terminal| {
+        terminal.is_running_program() && (in_dir(&terminal.cwd) || in_dir(&terminal.launch_cwd))
+    }))
 }
 
 /// The persisted Terminal with this id, if there is one.

@@ -44,6 +44,9 @@ pub struct StoredLink {
     id: i64,
     /// What it leads to.
     pub reference: Reference,
+    /// Whether somebody linked it explicitly (owner, agent, or workflow), rather than only
+    /// branch detection.
+    pub is_linked: bool,
     /// Whether it is a pull request from the branch that the Thread is on.
     pub is_on_branch: bool,
     /// Since when the Thread owns the pull request, if it does.
@@ -54,7 +57,7 @@ pub struct StoredLink {
 
 impl StoredLink {
     /// What the forge last said about the pull request, if it is one.
-    fn pull_request(&self) -> Option<&PullRequest> {
+    pub fn pull_request(&self) -> Option<&PullRequest> {
         match &self.item {
             Some(Item::PullRequest(pull_request)) => Some(pull_request),
             _ => None,
@@ -94,11 +97,39 @@ pub fn of_thread(
 ) -> rusqlite::Result<Vec<StoredLink>> {
     connection
         .prepare_cached(
-            "SELECT id, repository, kind, number, is_on_branch, owned_since, item
+            "SELECT id, repository, kind, number, is_linked, is_on_branch, owned_since, item
              FROM thread_links WHERE thread_id = ?1 ORDER BY id",
         )?
         .query_map([thread_id.as_str()], decode)?
         .collect()
+}
+
+/// What the forge last recorded in `thread_links` for pull request `number` in `repository`, if
+/// any Thread has a cached record of it.
+pub fn stored_pull_request(
+    connection: &Connection,
+    repository: &Repository,
+    number: u64,
+) -> rusqlite::Result<Option<PullRequest>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT item FROM thread_links
+         WHERE repository = ?1 AND kind = ?2 AND number = ?3 AND item IS NOT NULL
+         ORDER BY id DESC",
+    )?;
+    let rows = statement.query_map(
+        params![
+            repository.to_string(),
+            json::encode(&LinkKind::PullRequest)?,
+            to_sql(number),
+        ],
+        |row| json::get::<Item>(row, 0),
+    )?;
+    for row in rows {
+        if let Item::PullRequest(pr) = row? {
+            return Ok(Some(pr));
+        }
+    }
+    Ok(None)
 }
 
 /// What the forge says about a Thread's links and branch.
@@ -422,8 +453,9 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<StoredLink> {
             kind: json::get(row, 2)?,
             number: row.get(3).map(from_sql)?,
         },
-        is_on_branch: row.get(4)?,
-        owned_since: get_optional_timestamp(row, 5)?,
-        item: json::get_optional(row, 6)?,
+        is_linked: row.get(4)?,
+        is_on_branch: row.get(5)?,
+        owned_since: get_optional_timestamp(row, 6)?,
+        item: json::get_optional(row, 7)?,
     })
 }

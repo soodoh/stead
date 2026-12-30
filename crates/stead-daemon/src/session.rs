@@ -42,6 +42,7 @@ use crate::upgrade::{self, Upgrader};
 use crate::usage_limits;
 use crate::usage_report;
 use crate::view_activity::ViewActivityTracker;
+use crate::worktrees::cleanup::Cleaner;
 use crate::worktrees::{self, Placement, Worktrees};
 
 /// The requests Steady answers.
@@ -503,6 +504,8 @@ pub struct SteadyCore {
     pub terminals: Arc<Terminals>,
     /// Makes Worktrees.
     pub worktrees: Arc<Worktrees>,
+    /// Runs on-demand `worktree_prune` sweeps.
+    pub cleaner: Arc<Cleaner>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// This connection's unique id inside Steady.
@@ -629,6 +632,34 @@ impl RequestHandler for SteadyCore {
                         &upgrader,
                         now,
                     )
+                });
+                None
+            }
+            RequestBody::WorktreePrune { dry_run } => {
+                let database = Arc::clone(&self.database);
+                let cleaner = Arc::clone(&self.cleaner);
+                let requests = Arc::clone(&self.projects.clones);
+                self.begun.begin(id, move || {
+                    let _under_way = requests.begin(key);
+                    if let Some(recorded) =
+                        database.write(move |tx| dedupe::current(tx, &key, now))?
+                    {
+                        return Ok(recorded);
+                    }
+                    let report = cleaner.prune(dry_run)?;
+                    if requests.is_stopping() {
+                        return Ok(Outcome::Error(RequestError {
+                            code: ErrorCode::WorktreeFailed,
+                            message: "Steady is stopping".to_owned(),
+                        }));
+                    }
+                    let outcome = Outcome::Result(ResponseBody::WorktreePruned {
+                        dry_run,
+                        removed: report.removed,
+                        kept: report.kept,
+                        pruned_pull_refs: report.pruned_pull_refs,
+                    });
+                    database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
                 });
                 None
             }

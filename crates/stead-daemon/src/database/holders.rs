@@ -205,6 +205,9 @@ pub fn abandoned_by_terminals(connection: &Connection) -> rusqlite::Result<Vec<H
 pub fn delete(tx: &mut WriteTx<'_>, id: &HolderId) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM holders WHERE id = ?1")?
         .execute([id.as_str()])?;
+    if super::worktrees::has_removing(tx)? {
+        tx.worktrees_changed();
+    }
     Ok(())
 }
 

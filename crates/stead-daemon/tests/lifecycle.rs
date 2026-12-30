@@ -369,6 +369,8 @@ fn pr_item(number: u64, state: PullRequestState, closed_at: Option<Timestamp>) -
         title: format!("PR #{number}"),
         state,
         closed_at,
+        head_branch: None,
+        head_sha: None,
         readiness: None,
     })
 }
@@ -1849,7 +1851,8 @@ fn delete_cleans_unreferenced_checkpoints_keeps_fork_refs_fires_hook_and_renames
         None
     );
 
-    // Cleanup hook fired with `worktree_id` and `remove_worktree: true`; Worktree row stays for #200.
+    // Cleanup hook fired with `worktree_id` and `remove_worktree: true`, and because no other
+    // Thread uses the Worktree, Steady removes its directory and SQLite row.
     let hooks = deleted_events.lock().unwrap().clone();
     assert!(
         hooks.contains(&DeletedThread {
@@ -1859,13 +1862,14 @@ fn delete_cleans_unreferenced_checkpoints_keeps_fork_refs_fires_hook_and_renames
         }),
         "expected hook event, got {hooks:?}"
     );
-    assert!(
-        steady
+    wait_for("deleted Thread's Worktree removed", || {
+        let gone_in_db = steady
             .database()
             .read(|c| db_worktrees::get(c, worktree.id))
             .unwrap()
-            .is_some()
-    );
+            .is_none();
+        (gone_in_db && !Path::new(&worktree.path).exists()).then_some(())
+    });
 
     // Unreferenced Turn 2 checkpoint refs are cleaned up; Fork-referenced Turn 1 refs remain.
     wait_for("turn-2 checkpoint refs deleted", || {
