@@ -90,6 +90,7 @@ jobs:
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
             crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/file_search.rs
             crates/stead-daemon/src/forge/github.rs
             crates/stead-daemon/src/git_status.rs
             crates/stead-daemon/src/harness_list.rs

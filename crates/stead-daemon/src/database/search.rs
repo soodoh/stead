@@ -60,6 +60,21 @@ pub struct SearchResults {
     pub truncated: bool,
 }
 
+const SELECT_CANDIDATES: &str =
+    "SELECT s.thread_id, t.title, t.project_id, t.archived_at IS NOT NULL,
+            s.item_id, s.kind, s.origin, s.scope,
+            hs.continuation_key ->> '$.harness', t.profile";
+
+/// Metadata stored in `thread_search_items` alongside each contentless FTS5 row.
+struct SearchItemMeta<'a> {
+    thread_id: &'a ThreadId,
+    item_id: &'a ItemId,
+    session_index: u32,
+    kind: SearchItemKind,
+    origin: Origin,
+    scope: Option<&'a SubagentId>,
+}
+
 /// Updates the FTS5 index for a single newly appended Thread log entry, inside the same write
 /// transaction.
 ///
@@ -89,12 +104,14 @@ pub fn index_entry(
             if matches!(created.kind, ItemKind::Plan { .. }) {
                 upsert(
                     tx,
-                    thread_id,
-                    item_id,
-                    created.session_index,
-                    SearchItemKind::Plan,
-                    created.origin,
-                    created.scope.as_ref(),
+                    &SearchItemMeta {
+                        thread_id,
+                        item_id,
+                        session_index: created.session_index,
+                        kind: SearchItemKind::Plan,
+                        origin: created.origin,
+                        scope: created.scope.as_ref(),
+                    },
                     text,
                 )?;
             }
@@ -112,12 +129,14 @@ pub fn index_entry(
                     let text = extract_json_text(input);
                     upsert(
                         tx,
-                        thread_id,
-                        item_id,
-                        created.session_index,
-                        SearchItemKind::ToolCall,
-                        created.origin,
-                        created.scope.as_ref(),
+                        &SearchItemMeta {
+                            thread_id,
+                            item_id,
+                            session_index: created.session_index,
+                            kind: SearchItemKind::ToolCall,
+                            origin: created.origin,
+                            scope: created.scope.as_ref(),
+                        },
                         &text,
                     )
                 }
@@ -128,12 +147,14 @@ pub fn index_entry(
                     if let ItemKind::AssistantMessage { text } = &folded.kind {
                         upsert(
                             tx,
-                            thread_id,
-                            item_id,
-                            folded.session_index,
-                            SearchItemKind::AssistantMessage,
-                            folded.origin,
-                            folded.scope.as_ref(),
+                            &SearchItemMeta {
+                                thread_id,
+                                item_id,
+                                session_index: folded.session_index,
+                                kind: SearchItemKind::AssistantMessage,
+                                origin: folded.origin,
+                                scope: folded.scope.as_ref(),
+                            },
                             text,
                         )?;
                     }
@@ -175,7 +196,9 @@ pub fn backfill(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
             continue;
         };
         for item in items.as_slice() {
-            index_snapshot_item(tx, thread_id, item)?;
+            // In folded snapshots, `AssistantMessage` carries no status field, so any non-empty
+            // one is indexed (matching `index_created_item`).
+            index_created_item(tx, thread_id, item)?;
         }
     }
     tx.prepare_cached(
@@ -203,8 +226,9 @@ pub fn query(
             truncated: false,
         });
     }
-    if trimmed.chars().count() < 3 {
-        query_short_fallback(connection, profiles, params, trimmed, limit)
+    let folded_query = fold_string(trimmed);
+    if folded_query.chars().count() < 3 {
+        query_short_fallback(connection, profiles, params, trimmed, &folded_query, limit)
     } else {
         query_fts(connection, profiles, params, trimmed, limit)
     }
@@ -217,16 +241,14 @@ fn query_fts(
     trimmed: &str,
     limit: usize,
 ) -> rusqlite::Result<SearchResults> {
-    let mut sql = String::from(
-        "SELECT s.thread_id, t.title, t.project_id, t.archived_at IS NOT NULL,
-                s.item_id, s.kind, s.origin, s.scope,
-                hs.continuation_key ->> '$.harness', t.profile
+    let mut sql = format!(
+        "{SELECT_CANDIDATES}
          FROM thread_search_fts f
          JOIN thread_search_items s ON s.id = f.rowid
          JOIN threads t ON t.id = s.thread_id
          LEFT JOIN harness_sessions hs
            ON hs.thread_id = s.thread_id AND hs.session_index = s.session_index
-         WHERE thread_search_fts MATCH ?",
+         WHERE thread_search_fts MATCH ?"
     );
     let fts_match = fts_phrase_query(trimmed);
     let mut values: Vec<SqlValue> = vec![SqlValue::Text(fts_match)];
@@ -248,28 +270,10 @@ fn query_fts(
             truncated = true;
             break;
         }
-        let Some(kind) = decode_kind(&row.kind) else {
+        let Some((kind, origin, text)) = load_candidate_text(connection, &row)? else {
             continue;
         };
-        let Some(origin) = decode_origin(&row.origin) else {
-            continue;
-        };
-        let Some(text) = load_item_text(connection, &row.thread_id, &row.item_id, kind)? else {
-            continue;
-        };
-        let harness = resolve_harness(row.session_harness, &row.thread_profile, profiles);
-        hits.push(ThreadSearchHit {
-            thread_id: row.thread_id,
-            thread_title: row.thread_title,
-            project_id: row.project_id,
-            archived: row.archived,
-            item_id: row.item_id,
-            scope: row.scope,
-            kind,
-            origin,
-            harness,
-            snippet: build_snippet(&text, trimmed),
-        });
+        hits.push(build_hit(row, kind, origin, &text, trimmed, profiles));
     }
     Ok(SearchResults { hits, truncated })
 }
@@ -279,17 +283,16 @@ fn query_short_fallback(
     profiles: &Profiles,
     params: &SearchQuery<'_>,
     trimmed: &str,
+    folded_query: &str,
     limit: usize,
 ) -> rusqlite::Result<SearchResults> {
-    let mut sql = String::from(
-        "SELECT s.thread_id, t.title, t.project_id, t.archived_at IS NOT NULL,
-                s.item_id, s.kind, s.origin, s.scope,
-                hs.continuation_key ->> '$.harness', t.profile
+    let mut sql = format!(
+        "{SELECT_CANDIDATES}
          FROM thread_search_items s
          JOIN threads t ON t.id = s.thread_id
          LEFT JOIN harness_sessions hs
            ON hs.thread_id = s.thread_id AND hs.session_index = s.session_index
-         WHERE 1 = 1",
+         WHERE 1 = 1"
     );
     let mut values: Vec<SqlValue> = Vec::new();
     append_filters(&mut sql, &mut values, profiles, params);
@@ -303,7 +306,6 @@ fn query_short_fallback(
         .query_map(params_from_iter(values), decode_candidate)?
         .collect::<rusqlite::Result<_>>()?;
 
-    let folded_query = fold_string(trimmed);
     let mut hits = Vec::with_capacity(limit);
     let mut scanned = 0usize;
     let mut truncated = false;
@@ -313,37 +315,58 @@ fn query_short_fallback(
             break;
         }
         scanned += 1;
-        let Some(kind) = decode_kind(&row.kind) else {
+        let Some((kind, origin, text)) = load_candidate_text(connection, &row)? else {
             continue;
         };
-        let Some(origin) = decode_origin(&row.origin) else {
-            continue;
-        };
-        let Some(text) = load_item_text(connection, &row.thread_id, &row.item_id, kind)? else {
-            continue;
-        };
-        if !fold_string(&text).contains(&folded_query) {
+        if !fold_string(&text).contains(folded_query) {
             continue;
         }
         if hits.len() == limit {
             truncated = true;
             break;
         }
-        let harness = resolve_harness(row.session_harness, &row.thread_profile, profiles);
-        hits.push(ThreadSearchHit {
-            thread_id: row.thread_id,
-            thread_title: row.thread_title,
-            project_id: row.project_id,
-            archived: row.archived,
-            item_id: row.item_id,
-            scope: row.scope,
-            kind,
-            origin,
-            harness,
-            snippet: build_snippet(&text, trimmed),
-        });
+        hits.push(build_hit(row, kind, origin, &text, trimmed, profiles));
     }
     Ok(SearchResults { hits, truncated })
+}
+
+fn load_candidate_text(
+    connection: &Connection,
+    row: &CandidateRow,
+) -> rusqlite::Result<Option<(SearchItemKind, Origin, String)>> {
+    let Some(kind) = decode_kind(&row.kind) else {
+        return Ok(None);
+    };
+    let Some(origin) = decode_origin(&row.origin) else {
+        return Ok(None);
+    };
+    let Some(text) = load_item_text(connection, &row.thread_id, &row.item_id, kind)? else {
+        return Ok(None);
+    };
+    Ok(Some((kind, origin, text)))
+}
+
+fn build_hit(
+    row: CandidateRow,
+    kind: SearchItemKind,
+    origin: Origin,
+    text: &str,
+    trimmed_query: &str,
+    profiles: &Profiles,
+) -> ThreadSearchHit {
+    let harness = resolve_harness(row.session_harness, &row.thread_profile, profiles);
+    ThreadSearchHit {
+        thread_id: row.thread_id,
+        thread_title: row.thread_title,
+        project_id: row.project_id,
+        archived: row.archived,
+        item_id: row.item_id,
+        scope: row.scope,
+        kind,
+        origin,
+        harness,
+        snippet: build_snippet(text, trimmed_query),
+    }
 }
 
 struct CandidateRow {
@@ -440,105 +463,48 @@ fn index_created_item(
     thread_id: &ThreadId,
     item: &Item,
 ) -> rusqlite::Result<()> {
+    let meta = |kind| SearchItemMeta {
+        thread_id,
+        item_id: &item.id,
+        session_index: item.session_index,
+        kind,
+        origin: item.origin,
+        scope: item.scope.as_ref(),
+    };
     match &item.kind {
-        ItemKind::UserMessage { text, .. } => upsert(
-            tx,
-            thread_id,
-            &item.id,
-            item.session_index,
-            SearchItemKind::UserMessage,
-            item.origin,
-            item.scope.as_ref(),
-            text,
-        ),
-        ItemKind::AssistantMessage { text } if !text.is_empty() => upsert(
-            tx,
-            thread_id,
-            &item.id,
-            item.session_index,
-            SearchItemKind::AssistantMessage,
-            item.origin,
-            item.scope.as_ref(),
-            text,
-        ),
-        ItemKind::Plan { text } => upsert(
-            tx,
-            thread_id,
-            &item.id,
-            item.session_index,
-            SearchItemKind::Plan,
-            item.origin,
-            item.scope.as_ref(),
-            text,
-        ),
+        ItemKind::UserMessage { text, .. } => upsert(tx, &meta(SearchItemKind::UserMessage), text),
+        ItemKind::AssistantMessage { text } if !text.is_empty() => {
+            upsert(tx, &meta(SearchItemKind::AssistantMessage), text)
+        }
+        ItemKind::Plan { text } => upsert(tx, &meta(SearchItemKind::Plan), text),
         ItemKind::SubagentStarted {
             description,
             prompt,
             ..
         } => {
             let text = subagent_prompt_text(description, prompt.as_deref());
-            upsert(
-                tx,
-                thread_id,
-                &item.id,
-                item.session_index,
-                SearchItemKind::SubagentPrompt,
-                item.origin,
-                item.scope.as_ref(),
-                &text,
-            )
+            upsert(tx, &meta(SearchItemKind::SubagentPrompt), &text)
         }
         ItemKind::ToolCall { input, status, .. } if is_terminal_status(*status) => {
             let text = extract_json_text(input);
-            upsert(
-                tx,
-                thread_id,
-                &item.id,
-                item.session_index,
-                SearchItemKind::ToolCall,
-                item.origin,
-                item.scope.as_ref(),
-                &text,
-            )
+            upsert(tx, &meta(SearchItemKind::ToolCall), &text)
         }
         _ => Ok(()),
     }
 }
 
-fn index_snapshot_item(
-    tx: &mut WriteTx<'_>,
-    thread_id: &ThreadId,
-    item: &Item,
-) -> rusqlite::Result<()> {
-    // In folded snapshots, `AssistantMessage` carries no status field, so any non-empty one is
-    // indexed (matching `index_created_item`).
-    index_created_item(tx, thread_id, item)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "maps directly onto the thread_search_items columns plus the indexed text"
-)]
-fn upsert(
-    tx: &mut WriteTx<'_>,
-    thread_id: &ThreadId,
-    item_id: &ItemId,
-    session_index: u32,
-    kind: SearchItemKind,
-    origin: Origin,
-    scope: Option<&SubagentId>,
-    text: &str,
-) -> rusqlite::Result<()> {
-    let Some(kind_str) = encode_kind(kind) else {
+fn upsert(tx: &mut WriteTx<'_>, meta: &SearchItemMeta<'_>, text: &str) -> rusqlite::Result<()> {
+    let Some(kind_str) = encode_kind(meta.kind) else {
         return Ok(());
     };
-    let origin_str = encode_origin(origin);
-    let scope_str = scope.map(SubagentId::as_str);
+    let origin_str = encode_origin(meta.origin);
+    let scope_str = meta.scope.map(SubagentId::as_str);
     let existing: Option<i64> = tx
         .prepare_cached("SELECT id FROM thread_search_items WHERE thread_id = ?1 AND item_id = ?2")?
-        .query_row(params![thread_id.as_str(), item_id.as_str()], |row| {
-            row.get(0)
-        })
+        .query_row(
+            params![meta.thread_id.as_str(), meta.item_id.as_str()],
+            |row| row.get(0),
+        )
         .optional()?;
     if text.trim().is_empty() {
         if let Some(rowid) = existing {
@@ -561,7 +527,7 @@ fn upsert(
             )?
             .execute(params![
                 rowid,
-                session_index,
+                meta.session_index,
                 kind_str,
                 origin_str,
                 scope_str
@@ -576,9 +542,9 @@ fn upsert(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
             .execute(params![
-                thread_id.as_str(),
-                item_id.as_str(),
-                session_index,
+                meta.thread_id.as_str(),
+                meta.item_id.as_str(),
+                meta.session_index,
                 kind_str,
                 origin_str,
                 scope_str

@@ -586,6 +586,38 @@ impl RequestHandler for SteadyCore {
                     });
                     return None;
                 }
+                RequestBody::ThreadSearch {
+                    query,
+                    project_id,
+                    harness,
+                    kinds,
+                    origin,
+                    limit,
+                } => {
+                    let database = Arc::clone(&self.database);
+                    let profiles = self.profiles.current();
+                    self.begun.begin(id, move || {
+                        let results = database.read(|connection| {
+                            search::query(
+                                connection,
+                                &profiles,
+                                &search::SearchQuery {
+                                    query: &query,
+                                    project_id: project_id.as_ref(),
+                                    harness: harness.as_deref(),
+                                    kinds: &kinds,
+                                    origin,
+                                    limit,
+                                },
+                            )
+                        })?;
+                        Ok(Outcome::Result(ResponseBody::ThreadSearchResults {
+                            hits: results.hits,
+                            truncated: results.truncated,
+                        }))
+                    });
+                    return None;
+                }
                 RequestBody::FileSearch {
                     project_id,
                     cwd,
@@ -785,36 +817,6 @@ impl RequestHandler for SteadyCore {
             if let RequestBody::ViewClose { object } = body {
                 self.view_activity.close(self.connection_id, &object);
                 return Outcome::Result(ResponseBody::ViewClosed);
-            }
-            if let RequestBody::ThreadSearch {
-                query,
-                project_id,
-                harness,
-                kinds,
-                origin,
-                limit,
-            } = body
-            {
-                let profiles = self.profiles.current();
-                let outcome = self.database.read(|connection| {
-                    let results = search::query(
-                        connection,
-                        &profiles,
-                        &search::SearchQuery {
-                            query: &query,
-                            project_id: project_id.as_ref(),
-                            harness: harness.as_deref(),
-                            kinds: &kinds,
-                            origin,
-                            limit,
-                        },
-                    )?;
-                    Ok(Outcome::Result(ResponseBody::ThreadSearchResults {
-                        hits: results.hits,
-                        truncated: results.truncated,
-                    }))
-                });
-                return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
             }
             if let Some(outcome) = settings_requests::answer(&self.settings, &body) {
                 return outcome;

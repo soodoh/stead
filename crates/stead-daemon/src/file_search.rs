@@ -201,15 +201,22 @@ pub fn list_files(
             code: ErrorCode::InvalidCwd,
             message: format!("cannot run `git ls-files --deleted`: {error}"),
         })?;
-    let deleted: HashSet<&[u8]> = if deleted_output.status.success() {
-        deleted_output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|field| !field.is_empty())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    if !deleted_output.status.success() {
+        let stderr = String::from_utf8_lossy(&deleted_output.stderr);
+        let reason = stderr
+            .lines()
+            .next()
+            .unwrap_or("git ls-files --deleted failed");
+        return Err(RequestError {
+            code: ErrorCode::InvalidCwd,
+            message: reason.to_owned(),
+        });
+    }
+    let deleted: HashSet<&[u8]> = deleted_output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
 
     let mut seen: HashSet<&[u8]> = HashSet::new();
     let mut files = Vec::new();

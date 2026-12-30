@@ -297,6 +297,7 @@ fn indexes_completed_items_subagents_and_inputs_while_excluding_output_and_reaso
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].kind, SearchItemKind::ToolCall);
     assert!(hits[0].snippet.contains("toolinput_needle"));
+    assert!(!hits[0].snippet.contains("secret_tool_output_never_indexed"));
 
     // Subagent prompt via tool call input.
     let (hits, _) = search(
@@ -665,6 +666,28 @@ fn filters_short_queries_archived_workflow_migrated_and_deletion_cleanup() {
     );
     assert_eq!(short_pi.len(), 1);
     assert_eq!(short_pi[0].thread_id, pi_thread.thread_id);
+
+    // Decomposed 3-scalar-value query that folds to 2 characters (`e\u{0301}a` -> `ea`) must
+    // route through the short-query fallback instead of returning 0 FTS5 trigram hits.
+    append_item(
+        steady.database(),
+        &pi_thread.thread_id,
+        "pi-decomp-1",
+        Origin::Live,
+        None,
+        ItemKind::UserMessage {
+            text: "éa".to_owned(),
+            attachments: Vec::new(),
+            withdrawn: false,
+            sender: None,
+        },
+    );
+    let (decomp_hits, _) = search(&client, "e\u{0301}a", None, None, vec![], None, None);
+    assert!(
+        decomp_hits
+            .iter()
+            .any(|h| h.item_id.as_str() == "pi-decomp-1")
+    );
 
     // Deleting a Thread removes its FTS5 rows and hits while leaving others intact.
     let del_req = client.request(RequestBody::ThreadDelete {
