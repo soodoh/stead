@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use stead_harness::LaunchError;
 use stead_harness::launch::OneShotLaunchRequest;
-use stead_harness::{LaunchError, OutputError};
 use stead_holder::client::{ClientError, HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
@@ -407,15 +407,6 @@ fn run_holder(
         None => Err(Error::Failed(
             "one-shot holder closed before reporting exit".to_owned(),
         )),
-    }
-}
-
-/// Converts a non-zero exit's stdout error message when the Harness prints a structured JSON
-/// error before exiting non-zero (used by callers that want the richest error detail).
-pub fn parse_error_detail(adapter: &HarnessAdapter, stdout: &[u8]) -> Option<String> {
-    match adapter.parse_one_shot(stdout) {
-        Err(OutputError::Failed(message)) => Some(message),
-        _ => None,
     }
 }
 

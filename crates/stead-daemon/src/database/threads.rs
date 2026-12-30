@@ -389,57 +389,49 @@ pub fn set_title_pending(
     Ok(updated > 0)
 }
 
-/// Commits a generated or fallback title if `expected_pending` is still active (and, except for
-/// an explicit `Regenerate`, the title is not user-set). Triggers Worktree branch naming in the
-/// same transaction. Returns whether the row was updated.
+/// Fields written when committing an automatic, fallback, or regenerated title.
+pub struct GeneratedTitle<'a> {
+    /// Durable pending job expected to still be active.
+    pub expected_pending: TitlePending,
+    /// Title text to store.
+    pub title: &'a str,
+    /// Origin recorded in `title_source`.
+    pub source: TitleSource,
+    /// Whether this write marks `title_refined = 1` (never clears an existing `1`).
+    pub refined: bool,
+    /// Number of eligible user messages considered for this title.
+    pub checked_count: u64,
+}
+
+/// Commits a generated or fallback title if `update.expected_pending` is still active (and,
+/// except for an explicit `Regenerate`, the title is not user-set). Triggers Worktree branch
+/// naming in the same transaction. Returns whether the row was updated.
 pub fn set_generated_title(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    expected_pending: TitlePending,
-    title: &str,
-    source: TitleSource,
-    refined: bool,
-    checked_count: u64,
+    update: GeneratedTitle<'_>,
 ) -> rusqlite::Result<bool> {
-    let updated = if expected_pending == TitlePending::Regenerate {
-        tx.prepare_cached(
-            "UPDATE threads
-             SET title = ?2,
-                 title_user_set = 0,
-                 title_source = ?3,
-                 title_refined = ?4,
-                 title_checked_count = ?5,
-                 title_pending = NULL
-             WHERE id = ?1 AND title_pending = ?6",
-        )?
-        .execute(params![
-            thread_id.as_str(),
-            title,
-            source.as_str(),
-            refined,
-            to_sql(checked_count),
-            expected_pending.as_str(),
-        ])?
-    } else {
-        tx.prepare_cached(
+    let is_regenerate = update.expected_pending == TitlePending::Regenerate;
+    let updated = tx
+        .prepare_cached(
             "UPDATE threads
              SET title = ?2,
                  title_user_set = 0,
                  title_source = ?3,
                  title_refined = (title_refined OR ?4),
-                 title_checked_count = max(title_checked_count, ?5),
+                 title_checked_count = CASE WHEN ?7 THEN ?5 ELSE max(title_checked_count, ?5) END,
                  title_pending = NULL
-             WHERE id = ?1 AND title_pending = ?6 AND title_user_set = 0",
+             WHERE id = ?1 AND title_pending = ?6 AND (?7 OR title_user_set = 0)",
         )?
         .execute(params![
             thread_id.as_str(),
-            title,
-            source.as_str(),
-            refined,
-            to_sql(checked_count),
-            expected_pending.as_str(),
-        ])?
-    };
+            update.title,
+            update.source.as_str(),
+            update.refined,
+            to_sql(update.checked_count),
+            update.expected_pending.as_str(),
+            is_regenerate,
+        ])?;
     if updated > 0 {
         worktrees::thread_titled(tx, thread_id)?;
     }

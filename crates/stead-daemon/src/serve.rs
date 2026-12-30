@@ -754,12 +754,14 @@ impl Recovery for Steady {
         self.titles = Some(titles::Monitor::start(
             titles::Context {
                 database: Arc::clone(database),
-                clock: Arc::clone(&self.options.clock),
-                paths: self.paths.clone(),
-                steady_binary: self.options.steady_binary.clone(),
-                profiles: self.profiles(),
-                upgrader: Arc::clone(&self.upgrader),
-                timeout: self.options.text_generation_timeout,
+                generation: text_generation::Context {
+                    paths: self.paths.clone(),
+                    steady_binary: self.options.steady_binary.clone(),
+                    profiles: self.profiles(),
+                    upgrader: Arc::clone(&self.upgrader),
+                    clock: Arc::clone(&self.options.clock),
+                    timeout: self.options.text_generation_timeout,
+                },
             },
             &self.titles_notifier,
             titles_notifications,

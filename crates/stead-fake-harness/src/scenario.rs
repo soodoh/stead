@@ -1193,13 +1193,6 @@ impl OneShotSpec {
         self.delay_ms = delay_ms;
         self
     }
-
-    /// Exits with `code`.
-    #[must_use]
-    pub fn with_exit_code(mut self, code: i32) -> Self {
-        self.exit_code = code;
-        self
-    }
 }
 
 /// Top-level scenario script driving deterministic `stead-fake-harness` responses over stdio.

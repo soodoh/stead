@@ -10,12 +10,10 @@
 //! unfinished work without losing it.
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use rusqlite::Connection;
 use stead_harness::{Capability, Command, CommandBody, CommandId};
@@ -23,15 +21,11 @@ use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, MAX_TITLE_LEN, Outcome, ResponseBody};
 use stead_protocol::thread_log::{ItemKind, NoticeLevel, ThreadId};
 
-use crate::connections::Clock;
-use crate::database::threads::{TitlePending, TitleSource, TitleState};
+use crate::database::threads::{GeneratedTitle, TitlePending, TitleSource, TitleState};
 use crate::database::{Database, WriteTx, harness_sessions, projects, thread_log, threads};
-use crate::paths::Paths;
-use crate::profile::ProfileSource;
 use crate::settings::sections::{Refine, Titles};
 use crate::text_generation::{self, Purpose, Target};
 use crate::threads::{add_notice, fresh_id, index, refuse, unknown_thread};
-use crate::upgrade::Upgrader;
 
 /// Minimum eligible user messages before auto-refinement checks a generated title.
 pub const REFINE_AFTER_REQUESTS: usize = 3;
@@ -72,18 +66,8 @@ pub fn notifier() -> (Notifier, Notifications) {
 pub struct Context {
     /// Steady's database.
     pub database: Arc<Database>,
-    /// Tells the current time.
-    pub clock: Clock,
-    /// Steady's runtime and state directories.
-    pub paths: Paths,
-    /// Path to the `steady` binary invoked as `steady hold`.
-    pub steady_binary: PathBuf,
-    /// Live Harness profiles and settings.
-    pub profiles: ProfileSource,
-    /// Held off while spawning a one-shot holder.
-    pub upgrader: Arc<Upgrader>,
-    /// Maximum runtime of one text-generation call.
-    pub timeout: Duration,
+    /// Shared dependencies for one-shot text generation.
+    pub generation: text_generation::Context,
 }
 
 /// Background thread that executes durable `title_pending` jobs one at a time.
@@ -170,6 +154,7 @@ impl Worker {
         };
         let titles_settings = self
             .context
+            .generation
             .profiles
             .settings
             .current()
@@ -216,23 +201,20 @@ impl Worker {
                 )
             }
         };
-        let gen_ctx = text_generation::Context {
-            paths: self.context.paths.clone(),
-            steady_binary: self.context.steady_binary.clone(),
-            profiles: self.context.profiles.clone(),
-            upgrader: Arc::clone(&self.context.upgrader),
-            clock: Arc::clone(&self.context.clock),
-            timeout: self.context.timeout,
-        };
-        let generated =
-            text_generation::generate(&gen_ctx, &job.target, purpose, &input, &self.is_stopping);
+        let generated = text_generation::generate(
+            &self.context.generation,
+            &job.target,
+            purpose,
+            &input,
+            &self.is_stopping,
+        );
         if self.is_stopping.load(Ordering::SeqCst) {
             // Leave `title_pending` intact so the next Steady resumes this job.
             return Ok(());
         }
 
-        let now = (self.context.clock)();
-        let profiles = self.context.profiles.current();
+        let now = (self.context.generation.clock)();
+        let profiles = self.context.generation.profiles.current();
         let tid = thread_id.clone();
         self.context
             .database
@@ -299,14 +281,19 @@ fn apply_result(
                 threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
                 return Ok(());
             };
+            // A regenerated title produced from >=3 requests shouldn't immediately auto-refine.
+            let refined = job.pending == TitlePending::Regenerate
+                && job.messages.len() >= REFINE_AFTER_REQUESTS;
             commit_title(
                 tx,
                 thread_id,
-                job.pending,
-                &title,
-                source,
-                false,
-                count,
+                GeneratedTitle {
+                    expected_pending: job.pending,
+                    title: &title,
+                    source,
+                    refined,
+                    checked_count: count,
+                },
                 profiles,
                 now,
             )
@@ -327,18 +314,27 @@ fn apply_result(
             commit_title(
                 tx,
                 thread_id,
-                job.pending,
-                &title,
-                TitleSource::Generated,
-                true,
-                count,
+                GeneratedTitle {
+                    expected_pending: job.pending,
+                    title: &title,
+                    source: TitleSource::Generated,
+                    refined: true,
+                    checked_count: count,
+                },
                 profiles,
                 now,
             )
         }
-        (TitlePending::Initial, Err(text_generation::Error::Unsupported(reason))) => {
-            tracing::debug!(%thread_id, %reason, "one-shot title generation unsupported");
-            // A Harness with no one-shot generation keeps its own title if it sent one.
+        (TitlePending::Initial, Err(error)) => {
+            match &error {
+                text_generation::Error::Unsupported(reason) => {
+                    tracing::debug!(%thread_id, %reason, "one-shot title generation unsupported");
+                }
+                text_generation::Error::Failed(reason) => {
+                    tracing::warn!(%thread_id, %reason, "automatic title generation failed; using fallback");
+                }
+            }
+            // Keep a Harness-supplied title rather than replacing it on unsupported or failed generation.
             if job.state.source == Some(TitleSource::Harness) && job.state.title.is_some() {
                 threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
                 return Ok(());
@@ -347,30 +343,13 @@ fn apply_result(
                 commit_title(
                     tx,
                     thread_id,
-                    job.pending,
-                    &title,
-                    TitleSource::Fallback,
-                    false,
-                    count,
-                    profiles,
-                    now,
-                )?;
-            } else {
-                threads::finish_title_job(tx, thread_id, job.pending, Some(count))?;
-            }
-            Ok(())
-        }
-        (TitlePending::Initial, Err(text_generation::Error::Failed(reason))) => {
-            tracing::warn!(%thread_id, %reason, "automatic title generation failed; using fallback");
-            if let Some(title) = fallback_title(first_message) {
-                commit_title(
-                    tx,
-                    thread_id,
-                    job.pending,
-                    &title,
-                    TitleSource::Fallback,
-                    false,
-                    count,
+                    GeneratedTitle {
+                        expected_pending: job.pending,
+                        title: &title,
+                        source: TitleSource::Fallback,
+                        refined: false,
+                        checked_count: count,
+                    },
                     profiles,
                     now,
                 )?;
@@ -398,11 +377,13 @@ fn apply_result(
                 return commit_title(
                     tx,
                     thread_id,
-                    job.pending,
-                    &title,
-                    TitleSource::Fallback,
-                    false,
-                    count,
+                    GeneratedTitle {
+                        expected_pending: job.pending,
+                        title: &title,
+                        source: TitleSource::Fallback,
+                        refined: false,
+                        checked_count: count,
+                    },
                     profiles,
                     now,
                 );
@@ -423,31 +404,16 @@ fn apply_result(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single transaction helper committing title state, push, and index publish"
-)]
 fn commit_title(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    expected_pending: TitlePending,
-    title: &str,
-    source: TitleSource,
-    refined: bool,
-    checked_count: u64,
+    update: GeneratedTitle<'_>,
     profiles: &crate::profile::Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    if threads::set_generated_title(
-        tx,
-        thread_id,
-        expected_pending,
-        title,
-        source,
-        refined,
-        checked_count,
-    )? {
-        push_to_harness(tx, thread_id, title, now)?;
+    let title = update.title.to_owned();
+    if threads::set_generated_title(tx, thread_id, update)? {
+        push_to_harness(tx, thread_id, &title, now)?;
         index::publish(tx, thread_id, profiles, now)?;
     }
     Ok(())
@@ -476,7 +442,7 @@ pub(crate) fn on_turn_finished(
     }
     match state.source {
         None | Some(TitleSource::Harness) => {
-            if settings.auto {
+            if settings.auto && state.checked_count == 0 {
                 threads::set_title_pending(tx, thread_id, Some(TitlePending::Initial))?;
             }
         }

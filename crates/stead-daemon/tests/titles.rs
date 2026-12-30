@@ -535,6 +535,19 @@ binary_path = "{acp_a}"
         .unwrap()
         .unwrap();
     assert_eq!(state_a.source, Some(TitleSource::Harness));
+    // Turn 2 must not re-queue Initial generation or overwrite the Harness's title.
+    follower_a.send("Second ACP request");
+    follower_a.wait_for_turns(2);
+    std::thread::sleep(Duration::from_millis(120));
+    let state_a2 = steady_a
+        .database()
+        .read(|c| db_threads::title_state(c, &thread_a.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(state_a2.title.as_deref(), Some("Agent chosen title"));
+    assert_eq!(state_a2.source, Some(TitleSource::Harness));
+    assert_eq!(state_a2.checked_count, 1);
+    assert_eq!(state_a2.pending, None);
     let launches_a = fs::read_to_string(home_a.root().join("acp-a.jsonl.launches")).unwrap();
     assert_eq!(
         launches_a.lines().count(),
@@ -647,6 +660,45 @@ fn failure_fallback_uses_truncated_first_user_message_on_error_malformed_and_tim
             (home.holder_sockets().len() == 1).then_some(())
         });
     }
+
+    // A transient one-shot failure preserves an existing Harness-supplied title.
+    let home = Home::new();
+    let mut scenario = Scenario::claude()
+        .with_turn(says("ok"))
+        .with_one_shot(OneShotSpec::err("temporary failure"));
+    scenario.turns[0] =
+        scenario.turns[0]
+            .clone()
+            .with_action(stead_fake_harness::Action::RawJson {
+                value: serde_json::json!({
+                    "type": "system",
+                    "subtype": "session_title_changed",
+                    "title": "Harness kept title",
+                }),
+            });
+    let _claude = FakeClaude::install(&home, &scenario);
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let thread = create_thread(&client, home.root(), None, None, None);
+    let follower = Follower::follow(client, thread.id.clone());
+    follower.send("Should not overwrite harness title");
+    follower.wait_for_turns(1);
+    wait_for_title(&follower.client, index, &thread.id, "Harness kept title");
+    wait_for("failed initial job settled", || {
+        steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .filter(|state| state.pending.is_none() && state.checked_count == 1)
+    });
+    let state = steady
+        .database()
+        .read(|c| db_threads::title_state(c, &thread.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.title.as_deref(), Some("Harness kept title"));
+    assert_eq!(state.source, Some(TitleSource::Harness));
 }
 
 #[test]
@@ -1032,6 +1084,39 @@ fn regenerate_overrides_user_title_refuses_empty_and_pending_resumes_on_restart(
         .unwrap();
     assert!(!state.user_set);
     assert_eq!(state.source, Some(TitleSource::Generated));
+    assert!(!state.refined);
+    // Regenerating an already-refined thread must keep `refined = true`.
+    let tid_ref = thread.id.clone();
+    drop(follower);
+    let conn = Connection::open(home.paths().database()).unwrap();
+    conn.execute(
+        "UPDATE threads SET title_refined = 1 WHERE id = ?1",
+        [tid_ref.as_str()],
+    )
+    .unwrap();
+    drop(conn);
+    let (client_r, _) = home.connect();
+    let index_r = client_r.subscribe_environment_index();
+    let _claude_r = FakeClaude::install(
+        &home,
+        &Scenario::claude().with_one_shot(OneShotSpec::ok("Regenerated again")),
+    );
+    let _ = fs::remove_file(home.root().join("fake/stdin.jsonl.one-shots"));
+    let regen_r = client_r.request(RequestBody::ThreadRegenerateTitle {
+        thread_id: tid_ref.clone(),
+    });
+    assert_eq!(
+        outcome(&client_r, regen_r),
+        Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested)
+    );
+    wait_for_title(&client_r, index_r, &tid_ref, "Regenerated again");
+    let after_r = steady
+        .database()
+        .read(|c| db_threads::title_state(c, &tid_ref))
+        .unwrap()
+        .unwrap();
+    assert!(after_r.refined);
+    let follower = Follower::follow(client_r, tid_ref);
     wait_for("regenerated rename_session pushed", || {
         rename_entries(&stdin_log)
             .into_iter()
