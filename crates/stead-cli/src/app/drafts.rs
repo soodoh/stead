@@ -135,10 +135,10 @@ impl App {
         asked.unwrap_or_else(|| refs(self.index.draft_attachments(id)))
     }
 
-    /// Asks Steady to save the text and the files that it doesn't have: the open Thread's once the user has
-    /// stopped typing, emptied the composer or left it, and any other Thread's at once.
-    /// `was_writing` is whether the user was in the composer before this input, whose `effects`
-    /// the requests go in front of.
+    /// Asks Steady to save the text and the files that it doesn't have: the open Thread's once
+    /// the user has stopped typing, emptied the composer or left it, and any other Thread's at
+    /// once. `was_writing` is whether the user was in the composer before this input, whose
+    /// `effects` the requests go in front of.
     pub(super) fn save_drafts(&mut self, was_writing: bool, effects: &mut Vec<Effect>) {
         if self.connection != ConnectionState::Connected {
             return;
@@ -256,7 +256,7 @@ impl App {
     /// Changes the record of a Thread, and takes the Draft that another Device has saved in it.
     pub(super) fn change_thread(&mut self, id: &ThreadId, change: impl FnOnce(&mut Index)) {
         let before = self.index.draft(id).unwrap_or_default().to_owned();
-        let files = self.index.draft_attachments(id).to_vec();
+        let files = refs(self.index.draft_attachments(id));
         change(&mut self.index);
         self.take_draft(id, &before);
         self.take_files(id, &files);
@@ -275,7 +275,11 @@ impl App {
                 None => self.index.draft(&id).unwrap_or_default(),
             };
             let draft = draft.to_owned();
-            let files = self.index.draft_attachments(&id).to_vec();
+            // Likewise the files that all of its answers were about.
+            let saving = self.saving.get(&id);
+            let answered = saving.filter(|it| it.asked.iter().all(Asked::is_answered));
+            let filed = answered.and_then(|it| it.filed.clone());
+            let files = filed.unwrap_or_else(|| refs(self.index.draft_attachments(&id)));
             (id, draft, files)
         });
         let before: Vec<_> = before.collect();
@@ -294,18 +298,17 @@ impl App {
     }
 
     /// Takes the files of a Thread's record if another Device has changed them from `before`.
-    fn take_files(&mut self, id: &ThreadId, before: &[StoredAttachment]) {
-        let now = self.index.draft_attachments(id);
-        if now == before {
+    fn take_files(&mut self, id: &ThreadId, before: &[ContentRef]) {
+        let now = self.index.draft_attachments(id).to_vec();
+        if refs(&now) == before {
             return;
         }
-        let now = now.to_vec();
         if let Some(saving) = self.saving.get_mut(id)
             && let Some(filed) = &saving.filed
         {
             // The record of what was asked from here is here now, or was before this one, or is
             // still to come.
-            let is_new = *filed != refs(before);
+            let is_new = filed.as_slice() != before;
             if *filed == refs(&now) {
                 saving.filed = None;
                 return;
@@ -320,7 +323,7 @@ impl App {
         } else {
             self.composers.get_mut(id)
         };
-        if let Some(composer) = composer.filter(|it| it.attachments() == before) {
+        if let Some(composer) = composer.filter(|it| refs(it.attachments()) == before) {
             composer.set_attachments(now);
             self.changed = true;
         }

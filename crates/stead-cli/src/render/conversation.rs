@@ -476,7 +476,6 @@ struct ThoughtView {
     all: bool,
 }
 
-/// What the blocks are drawn from.
 /// Rows under the last block of the log, which are one more block if they have an id.
 struct Below {
     id: Option<BlockId>,
@@ -484,6 +483,7 @@ struct Below {
     rows: Vec<Row>,
 }
 
+/// What the blocks are drawn from.
 struct Conversation<'a> {
     view: &'a ViewState<'a>,
     items: &'a [Item],
@@ -513,29 +513,44 @@ impl<'a> Conversation<'a> {
         }
     }
 
-    /// What shows under the last block, from the top: the cards of the Thread's pull requests,
-    /// and what the agent is doing.
+    /// What shows under the last block, from the top: what the agent is doing, and then the
+    /// cards of the Thread's pull requests. The one that the header's badge names shows whole, and
+    /// any other in a line, so that they leave room for the conversation.
     fn below(&self) -> Vec<Below> {
-        let cards = self.view.open_thread().filter(|_| {
+        let mut below = vec![Below {
+            id: None,
+            blank: Vec::new(),
+            rows: self.footer(),
+        }];
+        let thread = self.view.open_thread().filter(|_| {
             self.view.open_subagent().is_none() && self.view.status != ThreadStatus::Opening
         });
-        let cards = cards.map_or(&[][..], |id| self.view.index.pull_requests(id));
-        let mut below: Vec<Below> = cards
-            .iter()
-            .map(|card| Below {
+        let Some(thread) = thread else {
+            return below;
+        };
+        let cards = self.view.index.pull_requests(thread);
+        let badge = self.view.index.badge_card(thread);
+        for (at, card) in cards.iter().enumerate() {
+            let is_whole = badge.map_or(at == 0, |badge| badge == card);
+            let follows_line = at > 0 && !is_whole && badge != cards.get(at - 1);
+            below.push(Below {
                 id: Some(BlockId {
                     level: Level::PullRequest,
                     item: ItemId::new(card.url.as_str()),
                 }),
-                blank: vec![Row::default()],
-                rows: cards::pull_request(card, self.width),
-            })
-            .collect();
-        below.push(Below {
-            id: None,
-            blank: Vec::new(),
-            rows: self.footer(),
-        });
+                // Lines go together.
+                blank: if follows_line {
+                    Vec::new()
+                } else {
+                    vec![Row::default()]
+                },
+                rows: if is_whole {
+                    cards::pull_request(card, self.width)
+                } else {
+                    vec![cards::pull_request_line(card, self.width)]
+                },
+            });
+        }
         below
     }
 

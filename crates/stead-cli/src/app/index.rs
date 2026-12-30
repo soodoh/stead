@@ -168,6 +168,8 @@ pub(crate) struct PullRequestCard {
     /// As `owner/name`.
     pub(crate) repository: String,
     pub(crate) number: u64,
+    /// Whether the Thread owns it. Any other is only context.
+    pub(crate) owned: bool,
     pub(crate) title: Option<String>,
     pub(crate) state: Option<PullRequestState>,
     pub(crate) failing_checks: Vec<String>,
@@ -430,7 +432,7 @@ impl Index {
         Some(thread.draft.as_deref().unwrap_or_default())
     }
 
-    /// The files of the unsent message that Steady has of this Thread.
+    /// The files that Steady has of this Thread's Draft.
     pub(crate) fn draft_attachments(&self, id: &ThreadId) -> &[StoredAttachment] {
         let thread = self.threads.get(id);
         thread.map_or(&[], |thread| &thread.draft_attachments)
@@ -585,6 +587,15 @@ impl Index {
     /// The git status of this Thread's directory, if Steady has told it.
     pub(crate) fn git_status(&self, id: &ThreadId) -> Option<&GitStatusRecord> {
         self.git_status.get(id.as_str())
+    }
+
+    /// The card of the pull request that the Thread's badge names. The badge has only a number,
+    /// which one that is only context may have in another repository.
+    pub(crate) fn badge_card(&self, id: &ThreadId) -> Option<&PullRequestCard> {
+        let number = self.pull_request(id)?.number;
+        let cards = self.pull_requests(id).iter().rev();
+        let named = cards.filter(|card| card.number == number);
+        named.max_by_key(|card| card.owned)
     }
 
     /// The pull requests that this Thread is linked to.

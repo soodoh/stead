@@ -98,11 +98,12 @@ impl App {
     /// there is none, or if Steady refuses.
     pub(super) fn fork_last_reply(&mut self, typed: &str) -> Vec<Effect> {
         let reply = self.thread.as_ref().and_then(|thread| {
-            let kept = |item: &&Item| item.scope.is_none() && item.rewound_by.is_none();
+            let kept = |item: &&Item| is_kept(item);
             let items = thread.items.as_slice().iter();
+            // A Rewind to a reply takes back the end of its Turn, which did complete.
             let completed: Vec<_> = items
                 .clone()
-                .filter(kept)
+                .filter(|item| item.scope.is_none())
                 .filter(|item| {
                     matches!(
                         item.kind,
@@ -147,7 +148,7 @@ impl App {
         self.restore_in(id, typed);
     }
 
-    fn restore_in(&mut self, id: ThreadId, typed: &str) {
+    pub(super) fn restore_in(&mut self, id: ThreadId, typed: &str) {
         let known = self.compute_known_chips_for(&id, false);
         let composer = self.composer_of(id);
         composer.restore(typed);
@@ -168,12 +169,15 @@ impl App {
             return None;
         }
         match self.block_items()? {
+            BlockItems::Card => {
+                self.inform("That is a pull request's card, not an item".to_owned());
+                None
+            }
             BlockItems::One(item) => Some(item),
             BlockItems::Many(items) => {
                 let items_held = self.thread.as_ref()?.items.as_slice().iter().rev();
-                let mut in_block = items_held.filter(|item| {
-                    item.scope.is_none() && item.rewound_by.is_none() && items.contains(&item.id)
-                });
+                let mut in_block =
+                    items_held.filter(|item| is_kept(item) && items.contains(&item.id));
                 in_block.next().map(|item| item.id.clone())
             }
         }
@@ -206,12 +210,7 @@ impl App {
                 attachments,
                 withdrawn: false,
                 sender: None,
-            } if message.scope.is_none()
-                && message.rewound_by.is_none()
-                && !text.starts_with(RELAY) =>
-            {
-                Some((text.clone(), attachments))
-            }
+            } if is_kept(message) && !text.starts_with(RELAY) => Some((text.clone(), attachments)),
             _ => None,
         };
         let Some((text, attachments)) = owned else {
@@ -222,7 +221,7 @@ impl App {
             // The start of the message's own Turn goes with it.
             let starts_it = matches!(item.kind, ItemKind::TurnStarted { .. })
                 && item.turn_id == message.turn_id;
-            item.scope.is_none() && item.rewound_by.is_none() && !starts_it
+            is_kept(item) && !starts_it
         });
         let Some(target) = before.map(|item| item.id.clone()) else {
             if thread.older.possible {
@@ -401,6 +400,11 @@ impl App {
             self.set_focus(Focus::Composer);
         }
     }
+}
+
+/// Whether the item is the Thread's own, and no Rewind left it behind.
+fn is_kept(item: &Item) -> bool {
+    item.scope.is_none() && item.rewound_by.is_none()
 }
 
 /// What is written in a composer, if anything is.

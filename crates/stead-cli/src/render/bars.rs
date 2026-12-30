@@ -106,24 +106,20 @@ pub(super) fn draw_header(
         names.extend(view.view.map(|page| page.title().to_owned()));
     }
     let mut names: Vec<String> = names.iter().map(|name| one_line(name)).collect();
-    // Without room for all of it, the title is what counts, and then the git status.
+    // The git status goes beside the names only if all of them leave it room.
     let git = git_status(view, usize::MAX);
     let beside = git.as_ref().map_or(0, |git| width_of(&git.spans) + 2);
-    let wide =
-        |names: &[String], beside: usize| Span::raw(names.join(" / ")).width() + beside > width;
-    let title_alone = names
-        .last()
-        .map_or(0, |title| Span::raw(title.as_str()).width());
-    let in_header = title_alone + beside <= width;
-    let beside = if in_header { beside } else { 0 };
-    while names.len() > 1 && wide(&names, beside) {
+    let wide = |names: &[String]| Span::raw(names.join(" / ")).width();
+    let in_header = wide(&names) + beside <= width;
+    // Without room for all of it, the title is what counts.
+    while names.len() > 1 && wide(&names) > width {
         // A parent Thread gives way first, and else the Project.
         let has_parent = names.len() == 3 && subagent.is_none();
         names.remove(usize::from(has_parent));
     }
     let title = names.pop().unwrap_or_default();
     let before: String = names.iter().map(|name| format!("{name} / ")).collect();
-    let room = width.saturating_sub(Span::raw(before.as_str()).width() + beside);
+    let room = width.saturating_sub(Span::raw(before.as_str()).width());
     let mut spans = vec![
         SIDEBAR_BUTTON.dim(),
         before.dim(),
@@ -218,9 +214,7 @@ fn git_status(view: &ViewState<'_>, room: usize) -> Option<GitSpans> {
     }
     let badge = status.pull_request.map(|pull_request| {
         let color = pull_request_color(pull_request.state);
-        let cards = view.index.pull_requests(id).iter();
-        let mut cards = cards.filter(|card| card.number == pull_request.number);
-        let url = cards.next().map(|card| card.url.clone());
+        let url = view.index.badge_card(id).map(|card| card.url.clone());
         (format!("#{}", pull_request.number).fg(color), url)
     });
     let badge_width = badge.as_ref().map_or(0, |(badge, _)| badge.width() + 1);

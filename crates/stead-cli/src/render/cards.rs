@@ -8,10 +8,13 @@ use stead_protocol::thread_log::{
     Resolution, Todo, TodoStatus,
 };
 
+use super::GUTTER;
 use super::composer::chip_style;
 use super::highlight::Colors;
+use super::hyperlink::Link;
 use super::markdown;
 use super::rows::{Piece, Row, boxed, cut, gutter_of, marked, plain, wrapped};
+use super::sidebar::pull_request_color;
 use super::tool_calls::Call;
 use crate::app::{Hit, PullRequestCard, PullRequestState};
 use crate::composer::{Composer, KnownChips, chip_ranges};
@@ -146,16 +149,40 @@ pub(super) fn pull_request(card: &PullRequestCard, width: usize) -> Vec<Row> {
         rows.extend(wrapped(&pieces.collect::<Vec<_>>(), room));
     }
     rows.extend(wrapped(&[Piece::address(url, Style::new())], room));
-    let state = match card.state {
-        Some(PullRequestState::Open) => "open".green(),
-        Some(PullRequestState::Draft) => "draft".dim(),
-        Some(PullRequestState::Merged) => "merged".magenta(),
-        Some(PullRequestState::Closed) => "closed".red(),
-        Some(PullRequestState::Unknown) | None => "".into(),
-    };
-    let state = (!state.content.is_empty()).then_some((state, None));
+    let state = state_of(card).map(|state| (state, None));
     let title = format!("Pull request #{}", card.number).bold();
     boxed(title, state, rows, Style::new().dim(), width)
+}
+
+/// A pull request in one line, which links to it.
+pub(super) fn pull_request_line(card: &PullRequestCard, width: usize) -> Row {
+    let title = card.title.as_deref().unwrap_or(&card.repository);
+    let text = format!("#{} {}", card.number, title.trim());
+    let state = state_of(card).map(|state| {
+        let text = format!(" · {}", state.content);
+        Span::styled(text, state.style)
+    });
+    let taken = state.as_ref().map_or(0, Span::width) + usize::from(GUTTER);
+    let room = width.saturating_sub(taken);
+    let line = cut(&text, Style::new(), room);
+    let mut line = state.into_iter().fold(line, Row::then);
+    line.links = Link::new(0..line.line.width(), &card.url)
+        .into_iter()
+        .collect();
+    line.after(super::gutter(""))
+}
+
+/// Where a pull request stands, as far as the forge has said.
+fn state_of(card: &PullRequestCard) -> Option<Span<'static>> {
+    let state = card.state?;
+    let name = match state {
+        PullRequestState::Open => "open",
+        PullRequestState::Draft => "draft",
+        PullRequestState::Merged => "merged",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Unknown => return None,
+    };
+    Some(name.fg(pull_request_color(state)))
 }
 
 /// An approval request. What it would do shows in full until it is answered, or longer if it is

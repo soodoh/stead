@@ -22,6 +22,8 @@ pub(super) enum BlockItems {
     One(ItemId),
     /// The block folds these.
     Many(Vec<ItemId>),
+    /// The block is a pull request's card, which is no item.
+    Card,
 }
 
 /// The most lines of output that a key sets. `config.toml` can have more.
@@ -93,7 +95,7 @@ impl App {
         Some(screen.blocks.swap_remove(at))
     }
 
-    /// The items of the block that has the cursor. A pull request's card has none.
+    /// The items of the block that has the cursor.
     pub(super) fn block_items(&self) -> Option<BlockItems> {
         let block = self.block_at_cursor()?.id;
         match block.level {
@@ -103,7 +105,7 @@ impl App {
                 items.push(block.item);
                 Some(BlockItems::Many(items))
             }
-            Level::PullRequest => None,
+            Level::PullRequest => Some(BlockItems::Card),
         }
     }
 

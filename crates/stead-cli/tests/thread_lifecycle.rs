@@ -4,17 +4,19 @@
 mod common;
 
 use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
-use common::fake_steady::{FakeSteady, a_thread};
+use common::fake_steady::{ENVIRONMENT_ID, FakeSteady, a_thread};
 use common::open_thread::{
     CWD, THREAD, asked, assert_hides, assert_shows, click_on, completed, control, create,
-    is_response, is_snapshot, set_turn, started, text, type_text, user,
+    is_response, is_snapshot, patch, set_turn, started, text, type_text, user,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use stead_client::ClientEvent;
+use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::request::{
     ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
 };
+use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::thread::ThreadState;
 use stead_protocol::thread_log::{ContentRef, Entry, ItemId, RewindId, ThreadId};
 
@@ -367,7 +369,7 @@ fn edit_from_here_rewinds_to_before_the_message_and_puts_it_back() {
         lifecycle(&steady),
         [rewind_to("done1", RewindMode::ConversationOnly)]
     );
-    assert_shows(&driver, "attached: shot.png");
+    assert_shows(&driver, "attached: shot.png ━");
     assert_shows(&driver, "1 file not put back");
     assert_app_snapshots!(driver, "edit_from_here");
     // The Draft keeps the files.
@@ -387,7 +389,7 @@ fn edit_from_here_rewinds_to_before_the_message_and_puts_it_back() {
     };
     steady.wait_for_request(|body| *body == sent);
     driver.wait_for(is_response);
-    assert_hides(&driver, "attached: shot.png\"");
+    assert_hides(&driver, "shot.png ━");
 }
 
 #[test]
@@ -476,16 +478,16 @@ fn the_files_of_a_draft_show_and_are_dropped_after_its_text() {
     accept_all(&steady);
     steady.upsert_index_record("thread", THREAD, drafted(Some("look"), &["a.png"]));
     let mut driver = open(&steady);
-    assert_shows(&driver, "attached: a.png");
+    assert_shows(&driver, "a.png ━");
     // Another Device adds one.
     let both = drafted(Some("look"), &["a.png", "b.png"]);
     steady.upsert_index_record("thread", THREAD, both);
     driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
-    assert_shows(&driver, "attached: a.png, b.png");
+    assert_shows(&driver, "a.png, b.png ━");
     // The first press leaves INSERT, the next clears the text, and the one after that the files.
     driver.key(control('c'));
     driver.key(control('c'));
-    assert_shows(&driver, "attached: a.png, b.png");
+    assert_shows(&driver, "a.png, b.png ━");
     driver.tick_at(1_000);
     let kept = set_draft(None, Some(&["a.png-ref", "b.png-ref"]));
     steady.wait_for_request(|body| *body == kept);
@@ -522,8 +524,71 @@ fn the_files_of_a_refused_message_go_back_into_the_composer() {
         )
     });
     assert_shows(&driver, "that file is gone");
-    assert_shows(&driver, "attached: a.png");
+    assert_shows(&driver, "a.png ━");
     assert_shows(&driver, "› look");
+}
+
+#[test]
+fn slash_fork_counts_a_reply_that_a_rewind_kept_without_the_end_of_its_turn() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    let rewound = json!({ "type": "mark_rewound", "rewind_id": "r" });
+    log.append(None, [patch("done2", rewound)]);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(lifecycle(&steady), [fork_at("a2")]);
+}
+
+#[test]
+fn what_another_device_did_to_the_files_holds_after_connecting_again() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Now add tests");
+    driver.key(KeyCode::Char('e'));
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_shows(&driver, "shot.png ━");
+    // Steady saves it, and the connection is lost before the record of that comes.
+    driver.tick_at(1_000);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadDraftSet),
+                ..
+            }
+        )
+    });
+    driver.client_event(ClientEvent::Disconnected);
+    let environment_id = ENVIRONMENT_ID.parse().unwrap();
+    driver.client_event(ClientEvent::Connected { environment_id });
+    // Meanwhile another Device has taken the file out.
+    let record = |kind: &str, key: &str, value| IndexRecord {
+        kind: kind.to_owned(),
+        key: key.to_owned(),
+        value,
+    };
+    let records = [
+        record("project", "stead", json!({ "path": CWD })),
+        record("thread", THREAD, drafted(Some("Now add tests"), &[])),
+    ];
+    driver.client_event(ClientEvent::EnvironmentIndexSnapshot {
+        subscription_id: 1,
+        cursor: Cursor {
+            epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+            seq: 100,
+        },
+        records: records.into_iter().collect(),
+    });
+    assert_hides(&driver, "shot.png ━");
 }
 
 #[test]
@@ -603,6 +668,46 @@ fn enter_on_the_pull_request_card_opens_its_address() {
     driver.key(KeyCode::Char('j'));
     driver.key(KeyCode::Enter);
     assert_eq!(driver.opened(), [PULL_REQUEST, PULL_REQUEST]);
+}
+
+#[test]
+fn further_pull_requests_take_a_line_each_and_the_badge_names_the_owned_one() {
+    let steady = a_steady();
+    with_pull_request(&steady);
+    let other = "https://github.com/soodoh/lib/pull/42";
+    let links = json!({
+        "pull_requests": [
+            {
+                "url": other,
+                "repository": "soodoh/lib",
+                "number": 42,
+                "owned": false,
+                "title": "The library's",
+                "state": "merged",
+            },
+            {
+                "url": PULL_REQUEST,
+                "repository": "soodoh/stead",
+                "number": 42,
+                "owned": true,
+                "title": "Fork and Rewind",
+                "state": "open",
+            },
+        ],
+    });
+    steady.upsert_index_record("thread_links", THREAD, links);
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    assert_shows(&driver, "#42 The library's · merged");
+    assert_shows(&driver, "Pull request #42");
+    assert_hides(&driver, "soodoh/lib ");
+    let badge = driver.links().into_iter().find(|(shown, _)| shown == "#42");
+    assert_eq!(badge, Some(("#42".to_owned(), PULL_REQUEST.to_owned())));
+    click_on(&mut driver, "The library's");
+    driver.key(KeyCode::Char('f'));
+    assert_shows(&driver, "a pull request's card");
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.opened(), [other]);
 }
 
 #[test]

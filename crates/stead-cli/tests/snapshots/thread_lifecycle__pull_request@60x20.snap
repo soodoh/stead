@@ -1,8 +1,8 @@
 ---
 source: crates/stead-cli/tests/thread_lifecycle.rs
 ---
-" ≡ Fix the build  t3/issue-238 ●3 ↑2 ↓1 #42      i   >_   ± "
-"────────────────────────────────────────────────────────────"
+" ≡ stead / Fix the build                         i   >_   ± "
+"─ t3/issue-238 ●3 ↑2 ↓1 #42 ────────────────────────────────"
 "                                │ Now add tests            │"
 "                                │ attached: shot.png       │"
 "                                │ attached: /tmp/notes.txt │"

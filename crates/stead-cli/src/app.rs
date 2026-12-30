@@ -1652,18 +1652,12 @@ impl App {
                 if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
                     thread.forget_sent(&text);
                 }
-                let known = self.compute_known_chips_for(&thread_id, false);
-                let composer = self.composer_of(thread_id);
-                composer.restore(&text);
-                composer.recognize_chips(&known, false);
+                self.restore_in(thread_id, &text);
                 self.fail(error.message);
                 Vec::new()
             }
             (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
-                let known = self.compute_known_chips_for(&thread_id, false);
-                let composer = self.composer_of(thread_id);
-                composer.restore("/clear");
-                composer.recognize_chips(&known, false);
+                self.restore_in(thread_id, "/clear");
                 self.fail(error.message);
                 Vec::new()
             }
