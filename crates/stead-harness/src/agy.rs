@@ -81,6 +81,13 @@ const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
 /// without a write. The index alone isn't enough: it still says so after agy was killed.
 const RUNNING_WITHIN: Duration = Duration::from_secs(60 * 60);
 
+/// Result of [`AgyReader::read_for_adapter`].
+struct AdapterRead {
+    events: Vec<SessionEvent>,
+    suppressed_idle: BTreeSet<NativeSessionId>,
+    handled_prompt_stops: BTreeSet<Anchor>,
+}
+
 /// Reads the conversations in one agy data directory.
 #[derive(Debug, Clone)]
 pub struct AgyReader {
@@ -204,14 +211,16 @@ impl AgyReader {
             .any(|path| changed_within(path, within));
         session
     }
-}
-
-impl SessionReader for AgyReader {
-    fn read(
+    /// Reads new events from `session` for [`AgyAdapter`], allowing `sender=system` idle reports
+    /// for Subagents in `allow_idle_for` to bypass `completed_by_message` deduplication on new
+    /// steps, and returning any Subagents whose new idle report was suppressed plus anchors of
+    /// trailing stop notices already handled by their preceding `UserInput`.
+    fn read_for_adapter(
         &self,
         session: &NativeSessionId,
         after: Option<&Anchor>,
-    ) -> Result<Vec<SessionEvent>, ReaderError> {
+        allow_idle_for: &BTreeSet<NativeSessionId>,
+    ) -> Result<AdapterRead, ReaderError> {
         let transcript = self.existing_transcript(session)?;
         let after = after
             .map(|anchor| Ok((step(anchor)?, anchor)))
@@ -222,17 +231,35 @@ impl SessionReader for AgyReader {
         {
             return Err(ReaderError::AnchorNotFound(anchor.clone()));
         }
-        let mut mapper = Mapper::new(session, self.scope(session, &records)?);
+        let mut mapper = Mapper::new(session, self.scope(session, &records)?)
+            .with_allow_idle_for(allow_idle_for);
         let mut events = Vec::new();
         let mut records = records.into_iter();
         while let Some(record) = records.next() {
             let is_new = after.is_none_or(|(after, _)| record.step_index > after);
-            let mapped = mapper.map(record, records.as_slice());
+            let mapped = mapper.map(record, records.as_slice(), is_new);
             if is_new {
                 events.extend(mapped);
             }
         }
-        Ok(events)
+        let (suppressed_idle, handled_prompt_stops) = mapper.into_adapter_notes();
+        Ok(AdapterRead {
+            events,
+            suppressed_idle,
+            handled_prompt_stops,
+        })
+    }
+}
+
+impl SessionReader for AgyReader {
+    fn read(
+        &self,
+        session: &NativeSessionId,
+        after: Option<&Anchor>,
+    ) -> Result<Vec<SessionEvent>, ReaderError> {
+        let empty = BTreeSet::new();
+        self.read_for_adapter(session, after, &empty)
+            .map(|read| read.events)
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
