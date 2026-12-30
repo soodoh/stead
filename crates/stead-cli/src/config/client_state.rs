@@ -37,6 +37,8 @@ pub struct ClientState {
     pub sidebar_hidden: bool,
     /// How each Thread's Tabs and Panes were left. A Thread that isn't here is as it comes.
     pub thread_panes: BTreeMap<ThreadId, ThreadPanes>,
+    /// The Suggested reply text that the user dismissed in each Thread on this Device.
+    pub dismissed_suggestions: BTreeMap<ThreadId, String>,
     /// The one-time hints that were shown, by name.
     pub hints_shown: BTreeSet<String>,
     /// Whether the welcome wizard was finished or skipped.
@@ -327,6 +329,7 @@ fn parse(read: io::Result<Option<String>>) -> io::Result<ClientState> {
             .into_iter()
             .filter_map(|(id, panes)| Some((id, serde_json::from_value(panes).ok()?)))
             .collect(),
+        dismissed_suggestions: take(&mut fields, "dismissed_suggestions"),
         hints_shown: take(&mut fields, "hints_shown"),
         welcome_done: take(&mut fields, "welcome_done"),
         pending_click: take(&mut fields, "pending_click"),

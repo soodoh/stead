@@ -1052,6 +1052,10 @@ fn client_state() -> ClientState {
         last_views: BTreeMap::from([(project, thread.clone()), (ProjectKey::All, View::NeedsYou)]),
         sidebar_hidden: true,
         thread_panes: BTreeMap::from([(ThreadId::new("thread-1"), panes)]),
+        dismissed_suggestions: BTreeMap::from([(
+            ThreadId::new("thread-1"),
+            "Run the test suite".to_owned(),
+        )]),
         hints_shown: BTreeSet::from(["option_as_alt".to_owned()]),
         welcome_done: true,
         pending_click: Some(PendingClick {
