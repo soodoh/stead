@@ -112,12 +112,18 @@ impl Cleaner {
 
     /// Runs the automatic hourly cleanup sweep, respecting `worktree.cleanup` per repository.
     pub fn sweep_scheduled(&self) -> rusqlite::Result<PruneReport> {
-        self.run_sweep(SweepMode::Scheduled, false)
+        let now = (self.worktrees.context.clock)();
+        self.sweep_scheduled_at(now)
+    }
+
+    fn sweep_scheduled_at(&self, now: Timestamp) -> rusqlite::Result<PruneReport> {
+        self.run_sweep(SweepMode::Scheduled, false, now)
     }
 
     /// Runs an on-demand `worktree_prune` sweep (or dry run when `dry_run` is `true`).
     pub fn prune(&self, dry_run: bool) -> rusqlite::Result<PruneReport> {
-        self.run_sweep(SweepMode::Manual, dry_run)
+        let now = (self.worktrees.context.clock)();
+        self.run_sweep(SweepMode::Manual, dry_run, now)
     }
 
     fn is_stopping(&self, mode: SweepMode) -> bool {
@@ -126,8 +132,12 @@ impl Cleaner {
             || (mode == SweepMode::Scheduled && self.monitor_stopping.load(Ordering::SeqCst))
     }
 
-    fn run_sweep(&self, mode: SweepMode, dry_run: bool) -> rusqlite::Result<PruneReport> {
-        let now = (self.worktrees.context.clock)();
+    fn run_sweep(
+        &self,
+        mode: SweepMode,
+        dry_run: bool,
+        now: Timestamp,
+    ) -> rusqlite::Result<PruneReport> {
         let settings = self.worktrees.context.profiles.settings.current();
         let mut report = PruneReport::default();
 
@@ -888,14 +898,14 @@ impl MonitorState {
                 last_sweep = now;
                 next_sweep = after(now, DEFAULT_SWEEP_INTERVAL);
             } else if now >= next_sweep {
-                if let Err(error) = self.cleaner.sweep_scheduled() {
+                if let Err(error) = self.cleaner.sweep_scheduled_at(now) {
                     tracing::error!(%error, "Worktree cleanup sweep failed");
                 }
                 if self.is_stopping.load(Ordering::SeqCst) {
                     return;
                 }
-                last_sweep = (self.clock)();
-                next_sweep = after(last_sweep, DEFAULT_SWEEP_INTERVAL);
+                last_sweep = now;
+                next_sweep = after(now, DEFAULT_SWEEP_INTERVAL);
             }
 
             let remaining = next_sweep
