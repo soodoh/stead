@@ -2124,7 +2124,7 @@ where
         && (cli.output_format.as_deref() == Some("json")
             || (scenario.wire == WireProtocol::Pi && cli.mode.as_deref() == Some("json")))
     {
-        return run_one_shot(cli, scenario, env, stdout, stderr);
+        return run_one_shot(cli, scenario, env, stdin, stdout, stderr);
     }
     if scenario.wire == WireProtocol::Pi {
         return crate::pi::run_pi(cli, scenario, env, stdin, stdout, stderr);
@@ -2372,13 +2372,17 @@ fn build_initialize_response(
     })
 }
 
-fn run_one_shot<W: Write, E: Write>(
+fn run_one_shot<R: Read, W: Write, E: Write>(
     cli: &CliOptions,
     scenario: &Scenario,
     env: &BTreeMap<String, String>,
+    mut stdin: R,
     mut stdout: W,
     mut stderr: E,
 ) -> Result<i32, RunError> {
+    // Drain stdin to EOF before handling the invocation so tests catch callers that leave piped
+    // stdin open (real `pi --print` blocks until EOF, and real `claude -p` stalls for 3 s).
+    io::copy(&mut stdin, &mut io::sink())?;
     let prompt = cli.prompt.clone().unwrap_or_default();
     let model = cli.model.clone().unwrap_or_default();
     let log_path = cli.resolve_stdin_log(scenario, env);
