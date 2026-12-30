@@ -12,7 +12,7 @@ use stead_protocol::thread_log::{ThreadId, TurnId};
 use stead_vt::MouseTracking;
 
 use super::outline::Move;
-use super::popup::{Choice, PickerKind};
+use super::popup::{Choice, PaletteFilter, PickerKind};
 use super::sidebar::Entry;
 use super::{App, CopySource, Effect, Focus, Mode, Toggle};
 use crate::config::View;
@@ -66,6 +66,8 @@ pub(crate) enum Hit {
     CloseSheet,
     /// A row of the open picker.
     Choice(Choice),
+    /// A filter chip in the Command Palette's Thread search.
+    PaletteFilter(PaletteFilter),
     /// The option at this place in the filters popup.
     FilterOption(usize),
     /// This cell of the open form.
@@ -579,6 +581,7 @@ impl App {
             Hit::Page(part, line) => return self.click_page(part, line),
             Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),
+            Hit::PaletteFilter(filter) => return self.cycle_palette_filter(filter, false),
             Hit::FilterOption(at) => return self.toggle_filter(at).into_iter().collect(),
             Hit::FormCell(cell) => return self.click_form(cell),
             Hit::ConversationSetting(part, line) => {

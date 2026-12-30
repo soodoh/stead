@@ -1838,3 +1838,44 @@ fn a_same_poll_root_message_after_child_answer_wakes_child_even_with_unread_star
         Poll,
     ]);
 }
+
+#[test]
+fn a_left_out_parent_stop_after_child_answered_stops_nested_once() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write,
+        Write,
+        Poll,
+        Do(Start(Nested)),
+        Do(Answer(Child)),
+        Write,
+        Write,
+        Do(KillAll(Parent)),
+        LeaveOut,
+        Write,
+        Write,
+        Write,
+        Poll,
+    ]);
+    for stop in [KillAll(Parent), Kill(Parent, Child)] {
+        play(&[
+            Do(Start(Child)),
+            Live,
+            Write,
+            Write,
+            Poll,
+            Do(Start(Nested)),
+            Do(Answer(Child)),
+            Write,
+            Write,
+            Write,
+            Poll,
+            Do(stop),
+            LeaveOut,
+            Write,
+            Write,
+            Poll,
+        ]);
+    }
+}

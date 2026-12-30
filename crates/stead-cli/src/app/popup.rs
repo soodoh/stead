@@ -3,17 +3,133 @@
 //! edited in. A popup takes every key but the global layer's, and a click outside it closes it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_client::RequestId;
 use stead_protocol::layout::{LayoutOp, TabId};
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{
+    FileSearchMatch, Outcome, RequestBody, ResponseBody, SearchItemKind, ThreadSearchHit,
+};
 use stead_protocol::terminal::TerminalId;
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{Origin, ThreadId};
 
+use super::index::Index;
+use super::open_thread::Sought;
 use super::outline::Move;
 use super::pages::{self, route::PageRoute};
-use super::{App, Effect, Form, Sidebar, ViewState};
+use super::{App, Effect, Focus, Form, Sidebar, ViewState};
 use crate::config::ProjectKey;
 use crate::keymap::{Action, Context, Pending, Resolution};
 use crate::render;
 use crate::text::one_line;
+
+/// An entry registered in the Command Palette, such as Rename, Archive, or another ticket's
+/// `"Attach file…"`.
+#[derive(Clone, Debug)]
+pub struct PaletteCommand {
+    /// Stable identifier; registering a command with the same id replaces the earlier entry.
+    pub id: &'static str,
+    /// Label shown in the palette and matched when filtering commands.
+    pub title: &'static str,
+    /// Extra words matched when filtering commands, separated by spaces.
+    pub keywords: &'static str,
+    /// Optional action whose keybinding is shown as a hint on the right.
+    pub action: Option<Action>,
+    /// Optional dynamic label (for example `"Unarchive Thread"` when the open Thread is archived).
+    label: Option<fn(&ViewState<'_>) -> &'static str>,
+    /// Runs after the palette closes when the user chooses this command.
+    pub run: fn(&mut App) -> Vec<Effect>,
+}
+
+impl PaletteCommand {
+    /// A Command Palette entry with `id`, `title`, and callback `run`.
+    pub const fn new(
+        id: &'static str,
+        title: &'static str,
+        run: fn(&mut App) -> Vec<Effect>,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            keywords: "",
+            action: None,
+            label: None,
+            run,
+        }
+    }
+
+    /// Adds space-separated search keywords for filtering this command.
+    pub const fn with_keywords(mut self, keywords: &'static str) -> Self {
+        self.keywords = keywords;
+        self
+    }
+
+    /// Associates a keymap [`Action`] so its binding shows as a hint on the right.
+    pub const fn with_action(mut self, action: Action) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    const fn with_label(mut self, label: fn(&ViewState<'_>) -> &'static str) -> Self {
+        self.label = Some(label);
+        self
+    }
+
+    pub(crate) fn title_for(&self, view: &ViewState<'_>) -> &'static str {
+        self.label.map_or(self.title, |label| label(view))
+    }
+
+    pub(crate) fn key_hint(&self, view: &ViewState<'_>) -> Option<String> {
+        let action = self.action?;
+        let context = match action {
+            Action::Help => Context::Global,
+            _ => Context::Conversation,
+        };
+        view.loaded.keymap.key_for(context, action)
+    }
+}
+
+/// Built-in Command Palette actions that have no `/` composer command.
+pub(super) fn default_palette_commands() -> Vec<PaletteCommand> {
+    vec![
+        PaletteCommand::new("rename_thread", "Rename Thread", App::ask_thread_rename)
+            .with_keywords("rename title thread"),
+        PaletteCommand::new(
+            "archive_thread",
+            "Archive Thread",
+            App::archive_or_unarchive_thread,
+        )
+        .with_keywords("archive unarchive done thread")
+        .with_label(|view| {
+            let is_archived = view
+                .open_thread()
+                .and_then(|id| view.index.thread(id))
+                .is_some_and(|thread| thread.archived);
+            if is_archived {
+                "Unarchive Thread"
+            } else {
+                "Archive Thread"
+            }
+        }),
+        PaletteCommand::new("open_diff", "Open diff", App::open_diff_from_palette)
+            .with_keywords("diff changes patch"),
+        PaletteCommand::new("thread_options", "Thread options", |app| {
+            app.act(Action::ThreadOptions, None)
+        })
+        .with_keywords("options model effort harness profile mode")
+        .with_action(Action::ThreadOptions),
+        PaletteCommand::new("help", "Help", |app| {
+            app.toggle_help();
+            Vec::new()
+        })
+        .with_keywords("help keys shortcuts keybindings")
+        .with_action(Action::Help),
+        PaletteCommand::new("rewind_thread", "Rewind Thread", |app| {
+            app.act(Action::RewindThread, None)
+        })
+        .with_keywords("rewind restore checkpoint")
+        .with_action(Action::RewindThread),
+    ]
+}
 
 /// How many rows PageUp and PageDown move in a popup.
 const PAGE: usize = 10;
@@ -36,6 +152,8 @@ pub(crate) enum Popup {
     ClosePane(TerminalId),
     /// The new name of this Tab, as far as it is typed.
     RenameTab { tab: TabId, name: String },
+    /// The new title of this Thread, as far as it is typed.
+    RenameThread { thread_id: ThreadId, title: String },
     /// Whether to close this Tab, in which a program runs.
     CloseTab(TabId),
     /// The form that a setting is edited in.
@@ -49,8 +167,10 @@ pub(crate) enum Popup {
 pub(crate) enum PickerKind {
     Threads,
     Projects,
-    /// What the Command Palette can do. Threads and the other commands are #240's.
+    /// What the Command Palette can do: commands, pages, and Thread search.
     Commands,
+    /// Fuzzy Project file picker opened from `@` or `prefix F`.
+    Files,
 }
 
 /// A row of a picker.
@@ -61,6 +181,384 @@ pub(crate) enum Choice {
     Project(String),
     /// A page, or a tab of it.
     Page(PageRoute),
+    /// A registered Command Palette entry, by its [`PaletteCommand::id`].
+    Command(&'static str),
+    /// A Thread search hit at this index in [`PaletteState::search`].
+    SearchHit(usize),
+    /// A file search match at this index in [`PaletteState::files`].
+    File(usize),
+}
+
+/// Which filter chip of the Command Palette's Thread search is selected or clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaletteFilter {
+    Project,
+    Harness,
+    Kind,
+    Origin,
+}
+
+impl PaletteFilter {
+    pub(crate) const ALL: [Self; 4] = [Self::Project, Self::Harness, Self::Kind, Self::Origin];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Harness => "harness",
+            Self::Kind => "kind",
+            Self::Origin => "origin",
+        }
+    }
+
+    fn step(self, back: bool) -> Option<Self> {
+        let index = Self::ALL.iter().position(|it| *it == self)?;
+        if back {
+            index.checked_sub(1).map(|i| Self::ALL[i])
+        } else {
+            Self::ALL.get(index + 1).copied()
+        }
+    }
+}
+
+/// Filter values chosen via the Command Palette's filter chips.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchFilters {
+    pub(crate) project_id: Option<ProjectId>,
+    pub(crate) harness: Option<String>,
+    pub(crate) kinds: Vec<SearchItemKind>,
+    pub(crate) origin: Option<Origin>,
+}
+
+impl SearchFilters {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.project_id.is_none()
+            && self.harness.is_none()
+            && self.kinds.is_empty()
+            && self.origin.is_none()
+    }
+}
+
+/// Parsed Thread search query and merged filters (inline tokens override chip values).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedSearch {
+    pub(crate) query: String,
+    pub(crate) filters: SearchFilters,
+    pub(crate) invalid_filter: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrackedRequest {
+    Queued(RequestBody),
+    InFlight(RequestId),
+}
+
+const SEARCH_KINDS: [(SearchItemKind, &str, &str); 5] = [
+    (SearchItemKind::UserMessage, "user", "user_message"),
+    (
+        SearchItemKind::AssistantMessage,
+        "assistant",
+        "assistant_message",
+    ),
+    (SearchItemKind::Plan, "plan", "plan"),
+    (
+        SearchItemKind::SubagentPrompt,
+        "subagent",
+        "subagent_prompt",
+    ),
+    (SearchItemKind::ToolCall, "tool", "tool_call"),
+];
+
+const SEARCH_ORIGINS: [(Origin, &str); 3] = [
+    (Origin::Live, "live"),
+    (Origin::External, "external"),
+    (Origin::Migrated, "migrated"),
+];
+
+/// In-flight state and results for one Command Palette query channel (`ThreadSearch` or
+/// `FileSearch`).
+#[derive(Clone, Debug)]
+pub(crate) struct QuerySlot<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) truncated: bool,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+    request: Option<TrackedRequest>,
+    last_body: Option<RequestBody>,
+}
+
+impl<T> Default for QuerySlot<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            truncated: false,
+            loading: false,
+            error: None,
+            request: None,
+            last_body: None,
+        }
+    }
+}
+
+impl<T> QuerySlot<T> {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn fail(&mut self, message: String) {
+        self.clear();
+        self.error = Some(message);
+    }
+
+    fn begin(&mut self, body: RequestBody) -> Option<Effect> {
+        if self.last_body.as_ref() == Some(&body) {
+            return None;
+        }
+        self.items.clear();
+        self.truncated = false;
+        self.error = None;
+        self.loading = true;
+        self.request = Some(TrackedRequest::Queued(body.clone()));
+        self.last_body = Some(body.clone());
+        Some(Effect::Request(body))
+    }
+
+    fn requested(&mut self, id: RequestId, body: &RequestBody) {
+        if matches!(&self.request, Some(TrackedRequest::Queued(queued)) if queued == body) {
+            self.request = Some(TrackedRequest::InFlight(id));
+        }
+    }
+
+    fn take_if_in_flight(&mut self, request_id: RequestId) -> bool {
+        if matches!(self.request, Some(TrackedRequest::InFlight(id)) if id == request_id) {
+            self.request = None;
+            self.loading = false;
+            return true;
+        }
+        false
+    }
+
+    fn finish(&mut self, items: Vec<T>, truncated: bool) {
+        self.items = items;
+        self.truncated = truncated;
+        self.error = None;
+    }
+
+    fn finish_error(&mut self, message: String) {
+        self.items.clear();
+        self.truncated = false;
+        self.error = Some(message);
+    }
+}
+
+/// Transient state for the Command Palette's Thread search and the fuzzy file picker.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaletteState {
+    pub(crate) chip_filters: SearchFilters,
+    pub(crate) focused_filter: Option<PaletteFilter>,
+    /// Keeps the palette in Thread search mode after cycling a chip strips an inline token.
+    search_mode: bool,
+    pub(crate) search: QuerySlot<ThreadSearchHit>,
+    pub(crate) files: QuerySlot<FileSearchMatch>,
+}
+
+/// Splits an optional `:line` suffix (1-based) from a file picker query.
+pub(crate) fn parse_file_query(query: &str) -> (&str, Option<u32>) {
+    let Some((path, suffix)) = query.rsplit_once(':') else {
+        return (query, None);
+    };
+    if path.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return (query, None);
+    }
+    match suffix.parse::<u32>() {
+        Ok(line) if line >= 1 => (path, Some(line)),
+        _ => (query, None),
+    }
+}
+
+impl PaletteState {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether a Command Palette query is a Thread search (non-empty and without `>` or `@`,
+    /// or kept in search mode by active chip filters or filter interaction).
+    pub(crate) fn is_thread_search(&self, kind: PickerKind, query: &str) -> bool {
+        kind == PickerKind::Commands
+            && (self.search_mode
+                || !self.chip_filters.is_empty()
+                || (!query.is_empty() && !query.starts_with('>') && !query.starts_with('@')))
+    }
+
+    /// Parses inline `project:`, `harness:`, `kind:`, and `origin:` tokens and merges them with
+    /// [`Self::chip_filters`].
+    pub(crate) fn parse_search(&self, raw: &str, index: &Index) -> ParsedSearch {
+        let mut filters = self.chip_filters.clone();
+        let mut inline_kinds = Vec::new();
+        let mut invalid_filter = None;
+        let mut terms = Vec::new();
+
+        for token in raw.split_whitespace() {
+            let Some((key, value)) = token.split_once(':') else {
+                terms.push(token);
+                continue;
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "project" => {
+                    if !value.is_empty() {
+                        filters.project_id = Some(resolve_project_filter(index, value));
+                    }
+                }
+                "harness" => {
+                    if !value.is_empty() {
+                        filters.harness = Some(resolve_harness_filter(index, value));
+                    }
+                }
+                "kind" => {
+                    if value.is_empty() {
+                        continue;
+                    }
+                    match parse_item_kind(value) {
+                        Some(kind) if !inline_kinds.contains(&kind) => inline_kinds.push(kind),
+                        Some(_) => {}
+                        None => {
+                            invalid_filter.get_or_insert_with(|| {
+                                format!(
+                                    "Unknown kind `{value}` (user, assistant, plan, subagent, tool)"
+                                )
+                            });
+                        }
+                    }
+                }
+                "origin" => {
+                    if value.is_empty() {
+                        continue;
+                    }
+                    match parse_origin(value) {
+                        Some(origin) => filters.origin = Some(origin),
+                        None => {
+                            invalid_filter.get_or_insert_with(|| {
+                                format!("Unknown origin `{value}` (live, external, migrated)")
+                            });
+                        }
+                    }
+                }
+                _ => terms.push(token),
+            }
+        }
+
+        if !inline_kinds.is_empty() {
+            filters.kinds = inline_kinds;
+        }
+
+        ParsedSearch {
+            query: terms.join(" "),
+            filters,
+            invalid_filter,
+        }
+    }
+}
+
+fn resolve_project_filter(index: &Index, value: &str) -> ProjectId {
+    if !index.is_by_directory() {
+        let projects = index.projects();
+        if let Some(id) = projects.iter().find(|id| id.as_str() == value) {
+            return ProjectId::new(id.clone());
+        }
+        let lower = value.to_lowercase();
+        if let Some(id) = projects
+            .iter()
+            .find(|id| index.project_name(id).to_lowercase() == lower)
+        {
+            return ProjectId::new(id.clone());
+        }
+    }
+    ProjectId::new(value.to_owned())
+}
+
+fn resolve_harness_filter(index: &Index, value: &str) -> String {
+    let harnesses = available_harnesses(index);
+    if let Some(exact) = harnesses.iter().find(|harness| harness.as_str() == value) {
+        return exact.clone();
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(matched) = harnesses
+        .iter()
+        .find(|harness| harness.to_ascii_lowercase() == lower)
+    {
+        return matched.clone();
+    }
+    lower
+}
+
+fn parse_item_kind(value: &str) -> Option<SearchItemKind> {
+    let lower = value.to_ascii_lowercase();
+    SEARCH_KINDS
+        .into_iter()
+        .find(|(_, short, wire)| lower == *short || lower == *wire)
+        .map(|(kind, _, _)| kind)
+}
+
+fn parse_origin(value: &str) -> Option<Origin> {
+    let lower = value.to_ascii_lowercase();
+    SEARCH_ORIGINS
+        .into_iter()
+        .find(|(_, label)| lower == *label)
+        .map(|(origin, _)| origin)
+}
+
+pub(crate) fn item_kind_label(kind: SearchItemKind) -> &'static str {
+    SEARCH_KINDS
+        .into_iter()
+        .find(|(candidate, _, _)| *candidate == kind)
+        .map_or("item", |(_, label, _)| label)
+}
+
+pub(crate) fn origin_label(origin: Origin) -> &'static str {
+    SEARCH_ORIGINS
+        .into_iter()
+        .find(|(candidate, _)| *candidate == origin)
+        .map_or("live", |(_, label)| label)
+}
+
+fn available_harnesses(index: &Index) -> Vec<String> {
+    let mut harnesses: Vec<String> = index
+        .thread_ids()
+        .filter_map(|id| {
+            let harness = index.thread(id)?.harness();
+            (!harness.is_empty()).then(|| harness.to_owned())
+        })
+        .collect();
+    harnesses.sort();
+    harnesses.dedup();
+    harnesses
+}
+
+fn cycle_option<T: Clone + PartialEq>(options: &[T], current: Option<&T>, back: bool) -> Option<T> {
+    if options.is_empty() {
+        return None;
+    }
+    let at = current.and_then(|value| options.iter().position(|it| it == value));
+    match (at, back) {
+        (None, false) => Some(options[0].clone()),
+        (None, true) => Some(options[options.len() - 1].clone()),
+        (Some(0), true) => None,
+        (Some(index), true) => Some(options[index - 1].clone()),
+        (Some(index), false) => options.get(index + 1).cloned(),
+    }
+}
+
+/// Removes inline `<key>:...` tokens for `filter` so cycling a chip takes effect immediately.
+fn strip_inline_filter(query: &str, filter: PaletteFilter) -> String {
+    let key = filter.key();
+    query
+        .split_whitespace()
+        .filter(|token| {
+            token
+                .split_once(':')
+                .is_none_or(|(prefix, _)| !prefix.eq_ignore_ascii_case(key))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// How well `name` answers `query`, where less is better: it has the query in one piece, or else
@@ -74,6 +572,17 @@ fn rank(name: &str, query: &str) -> Option<u8> {
     let mut letters = name.chars();
     let is_in_order = query.chars().all(|wanted| letters.any(|it| it == wanted));
     is_in_order.then_some(1)
+}
+
+/// Scores a command by its visible title before falling back to its keywords.
+fn rank_with_keywords(title: &str, keywords: &str, query: &str) -> Option<u8> {
+    if let Some(score) = rank(title, query) {
+        return Some(score * 2);
+    }
+    if keywords.is_empty() {
+        return None;
+    }
+    rank(&format!("{title} {keywords}"), query).map(|score| score * 2 + 1)
 }
 
 /// The choices that answer `query`, best first and otherwise in the order they had.
@@ -117,13 +626,34 @@ impl ViewState<'_> {
                     (Choice::Project(id), name)
                 })
                 .collect(),
-            PickerKind::Commands => PageRoute::all()
-                .into_iter()
-                .map(|route| {
-                    let name = route.title();
-                    (Choice::Page(route), name)
-                })
-                .collect(),
+            PickerKind::Commands => {
+                if self.command_palette.is_thread_search(kind, query) {
+                    return (0..self.command_palette.search.items.len())
+                        .map(Choice::SearchHit)
+                        .collect();
+                }
+                let query = query.strip_prefix('>').map_or(query, str::trim_start);
+                let mut ranked: Vec<(u8, Choice)> = self
+                    .palette_commands
+                    .iter()
+                    .filter_map(|command| {
+                        let title = command.title_for(self);
+                        let score = rank_with_keywords(title, command.keywords, query)?;
+                        Some((score, Choice::Command(command.id)))
+                    })
+                    .chain(PageRoute::all().into_iter().filter_map(|route| {
+                        let score = rank(&route.title(), query)? * 2;
+                        Some((score, Choice::Page(route)))
+                    }))
+                    .collect();
+                ranked.sort_by_key(|(score, _)| *score);
+                return ranked.into_iter().map(|(_, choice)| choice).collect();
+            }
+            PickerKind::Files => {
+                return (0..self.command_palette.files.items.len())
+                    .map(Choice::File)
+                    .collect();
+            }
         };
         matching(choices, query)
     }
@@ -146,13 +676,23 @@ impl App {
                 }
                 _ => None,
             },
-            PickerKind::Commands => None,
+            PickerKind::Commands | PickerKind::Files => None,
         };
         self.open_popup(Popup::Picker {
             kind,
             query: String::new(),
             selected,
         });
+    }
+
+    /// Opens the fuzzy file picker for the open Thread's Project directory or Worktree.
+    pub(super) fn open_file_picker(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() {
+            self.inform("No Thread is open".to_owned());
+            return Vec::new();
+        }
+        self.open_picker(PickerKind::Files);
+        self.sync_palette_query()
     }
 
     /// Opens the help for what has the focus, or closes it.
@@ -165,12 +705,14 @@ impl App {
     }
 
     pub(super) fn open_popup(&mut self, popup: Popup) {
+        self.command_palette.reset();
         self.popup = Some(popup);
         self.page_state.is_searching = false;
         self.pending = Default::default();
     }
 
     pub(super) fn close_popup(&mut self) {
+        self.command_palette.reset();
         self.popup = None;
         self.pending = Default::default();
     }
@@ -213,21 +755,77 @@ impl App {
                 _ => self.close_popup(),
             },
             Some(Popup::Picker {
-                query, selected, ..
-            }) => match (key.code, typed) {
-                (KeyCode::Char('c'), _) if control => self.close_popup(),
-                (KeyCode::PageDown, _) => self.move_in_popup(PAGE as isize),
-                (KeyCode::PageUp, _) => self.move_in_popup(-(PAGE as isize)),
-                (KeyCode::Backspace, _) => {
-                    query.pop();
-                    *selected = None;
+                kind,
+                query,
+                selected,
+            }) => {
+                let is_search = self.command_palette.is_thread_search(*kind, query);
+                let focused_filter = self.command_palette.focused_filter;
+                match (key.code, typed) {
+                    (KeyCode::Char('c'), _) if control => self.close_popup(),
+                    (KeyCode::Char('u'), _) if control => {
+                        query.clear();
+                        *selected = None;
+                        self.command_palette.focused_filter = None;
+                        self.command_palette.search_mode = false;
+                        return self.sync_palette_query();
+                    }
+                    (KeyCode::PageDown, _) => self.move_in_popup(PAGE as isize),
+                    (KeyCode::PageUp, _) => self.move_in_popup(-(PAGE as isize)),
+                    (KeyCode::Tab, _) if is_search => {
+                        self.command_palette.focused_filter = match focused_filter {
+                            None => Some(PaletteFilter::ALL[0]),
+                            Some(current) => current.step(false),
+                        };
+                    }
+                    (KeyCode::BackTab, _) if is_search => {
+                        self.command_palette.focused_filter = match focused_filter {
+                            None => Some(PaletteFilter::ALL[PaletteFilter::ALL.len() - 1]),
+                            Some(current) => current.step(true),
+                        };
+                    }
+                    (KeyCode::Right, _) if is_search && focused_filter.is_some() => {
+                        let filter = focused_filter.expect("checked Some");
+                        return self.cycle_palette_filter(filter, false);
+                    }
+                    (KeyCode::Left, _) if is_search && focused_filter.is_some() => {
+                        let filter = focused_filter.expect("checked Some");
+                        return self.cycle_palette_filter(filter, true);
+                    }
+                    (_, Some(' ')) if is_search && focused_filter.is_some() => {
+                        let filter = focused_filter.expect("checked Some");
+                        return self.cycle_palette_filter(filter, false);
+                    }
+                    (KeyCode::Backspace, _) => {
+                        let popped = query.pop();
+                        if popped.is_none() {
+                            self.command_palette.search_mode = false;
+                            self.command_palette.chip_filters = SearchFilters::default();
+                        } else if query.is_empty() && self.command_palette.chip_filters.is_empty() {
+                            self.command_palette.search_mode = false;
+                        }
+                        *selected = None;
+                        self.command_palette.focused_filter = None;
+                        return self.sync_palette_query();
+                    }
+                    (_, Some('@'))
+                        if *kind == PickerKind::Commands && query.is_empty() && !is_search =>
+                    {
+                        *kind = PickerKind::Files;
+                        query.clear();
+                        *selected = None;
+                        self.command_palette.focused_filter = None;
+                        return self.sync_palette_query();
+                    }
+                    (_, Some(typed)) => {
+                        query.push(typed);
+                        *selected = None;
+                        self.command_palette.focused_filter = None;
+                        return self.sync_palette_query();
+                    }
+                    _ => {}
                 }
-                (_, Some(typed)) => {
-                    query.push(typed);
-                    *selected = None;
-                }
-                _ => {}
-            },
+            }
             Some(Popup::Filters { at }) => match (key.code, typed) {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (_, Some('j')) => self.move_in_popup(1),
@@ -260,15 +858,17 @@ impl App {
                     _ => {}
                 }
             }
-            Some(Popup::RenameTab { name, .. }) => match (key.code, typed) {
-                (KeyCode::Char('c'), _) if control => self.close_popup(),
-                (KeyCode::Char('u'), _) if control => name.clear(),
-                (KeyCode::Backspace, _) => {
-                    name.pop();
+            Some(Popup::RenameTab { name, .. } | Popup::RenameThread { title: name, .. }) => {
+                match (key.code, typed) {
+                    (KeyCode::Char('c'), _) if control => self.close_popup(),
+                    (KeyCode::Char('u'), _) if control => name.clear(),
+                    (KeyCode::Backspace, _) => {
+                        name.pop();
+                    }
+                    (_, Some(typed)) => name.push(typed),
+                    _ => {}
                 }
-                (_, Some(typed)) => name.push(typed),
-                _ => {}
-            },
+            }
             None => {}
         }
         Vec::new()
@@ -287,28 +887,55 @@ impl App {
 
     /// Gives the Tab the name that was typed, or takes its name away if nothing was.
     fn confirm_name(&mut self) -> Vec<Effect> {
-        let Some(Popup::RenameTab { tab, name }) = self.popup.take() else {
-            return Vec::new();
-        };
-        self.close_popup();
-        let name = Some(name.trim().to_owned()).filter(|name| !name.is_empty());
-        let rename = LayoutOp::RenameTab { tab, name };
-        self.edit_layout(rename).into_iter().collect()
+        match self.popup.take() {
+            Some(Popup::RenameTab { tab, name }) => {
+                self.close_popup();
+                let name = Some(name.trim().to_owned()).filter(|name| !name.is_empty());
+                let rename = LayoutOp::RenameTab { tab, name };
+                self.edit_layout(rename).into_iter().collect()
+            }
+            Some(Popup::RenameThread { thread_id, title }) => {
+                self.close_popup();
+                let title = Some(title.trim().to_owned()).filter(|title| !title.is_empty());
+                vec![Effect::Request(
+                    stead_protocol::request::RequestBody::ThreadRename { thread_id, title },
+                )]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Adds pasted text to a picker's query.
-    pub(super) fn paste_in_popup(&mut self, text: &str) {
+    pub(super) fn paste_in_popup(&mut self, text: &str) -> Vec<Effect> {
         match &mut self.popup {
             Some(Popup::Picker {
-                query, selected, ..
+                kind,
+                query,
+                selected,
             }) => {
-                query.push_str(one_line(text).trim());
+                let pasted = one_line(text);
+                let pasted = pasted.trim();
+                if *kind == PickerKind::Commands
+                    && query.is_empty()
+                    && !self.command_palette.is_thread_search(*kind, query)
+                    && let Some(rest) = pasted.strip_prefix('@')
+                {
+                    *kind = PickerKind::Files;
+                    query.push_str(rest);
+                } else {
+                    query.push_str(pasted);
+                }
                 *selected = None;
+                self.command_palette.focused_filter = None;
+                return self.sync_palette_query();
             }
-            Some(Popup::RenameTab { name, .. }) => name.push_str(one_line(text).trim()),
+            Some(Popup::RenameTab { name, .. } | Popup::RenameThread { title: name, .. }) => {
+                name.push_str(one_line(text).trim())
+            }
             Some(Popup::Form(form)) => form.paste(text),
             _ => {}
         }
+        Vec::new()
     }
 
     /// Moves a popup's selection or a form's cursor, or scrolls the help, by this many lines.
@@ -347,7 +974,13 @@ impl App {
             Some(Popup::ConversationSettings) => {
                 self.move_over_conversation(if by < 0 { Move::Previous } else { Move::Next });
             }
-            Some(Popup::ClosePane(_) | Popup::RenameTab { .. } | Popup::CloseTab(_)) | None => {}
+            Some(
+                Popup::ClosePane(_)
+                | Popup::RenameTab { .. }
+                | Popup::RenameThread { .. }
+                | Popup::CloseTab(_),
+            )
+            | None => {}
         }
     }
 
@@ -357,7 +990,7 @@ impl App {
         if let Some(Popup::ClosePane(_) | Popup::CloseTab(_)) = self.popup {
             return self.confirm_close();
         }
-        if let Some(Popup::RenameTab { .. }) = self.popup {
+        if let Some(Popup::RenameTab { .. } | Popup::RenameThread { .. }) = self.popup {
             return self.confirm_name();
         }
         if let Some(Popup::Form(_)) = self.popup {
@@ -390,11 +1023,280 @@ impl App {
 
     /// Closes the picker and opens what was chosen in it.
     pub(super) fn choose(&mut self, choice: Choice) -> Vec<Effect> {
+        let hit = match &choice {
+            Choice::SearchHit(index) => self.command_palette.search.items.get(*index).cloned(),
+            _ => None,
+        };
+        let file = match &choice {
+            Choice::File(index) => self
+                .command_palette
+                .files
+                .items
+                .get(*index)
+                .map(|m| m.path.clone()),
+            _ => None,
+        };
+        let line = match &self.popup {
+            Some(Popup::Picker {
+                kind: PickerKind::Files,
+                query,
+                ..
+            }) => parse_file_query(query).1,
+            _ => None,
+        };
         self.close_popup();
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
             Choice::Project(id) => self.switch_project(&id),
             Choice::Page(route) => self.open_page(route),
+            Choice::Command(id) => self
+                .palette_commands
+                .iter()
+                .find(|command| command.id == id)
+                .map(|command| command.run)
+                .map_or_else(Vec::new, |run| run(self)),
+            Choice::SearchHit(_) => hit.map_or_else(Vec::new, |hit| self.open_search_hit(hit)),
+            Choice::File(_) => file.map_or_else(Vec::new, |path| self.open_picked_file(path, line)),
         }
+    }
+
+    /// Opens a file picked in the fuzzy file picker in `$EDITOR` (with `+line` when given) in a
+    /// one-shot Tab on the Thread's Environment.
+    fn open_picked_file(&mut self, path: String, line: Option<u32>) -> Vec<Effect> {
+        let launch = match line {
+            Some(line) => {
+                let plus = format!("+{line}");
+                super::Launch::editor([plus.as_str(), path.as_str()])
+            }
+            None => super::Launch::editor([path.as_str()]),
+        };
+        self.open_one_shot_tab(launch)
+    }
+
+    /// Opens the Thread of a search hit and positions the conversation at the matching item.
+    fn open_search_hit(&mut self, hit: ThreadSearchHit) -> Vec<Effect> {
+        if self.index.thread(&hit.thread_id).is_none() {
+            self.inform("That Thread isn't available".to_owned());
+            return Vec::new();
+        }
+        let mut effects = self.open_thread_anywhere(&hit.thread_id);
+        if let Some(open) = self.thread.as_mut().filter(|open| open.id == hit.thread_id) {
+            open.sought = Some(Sought::Item(hit.item_id));
+            self.set_focus(Focus::Conversation);
+            effects.extend(self.go_to_sought());
+        }
+        effects
+    }
+
+    /// Refreshes the active Command Palette or file picker request after its query or filters
+    /// change.
+    pub(super) fn sync_palette_query(&mut self) -> Vec<Effect> {
+        let Some(Popup::Picker { kind, query, .. }) = &self.popup else {
+            return Vec::new();
+        };
+        if *kind == PickerKind::Files {
+            return self.sync_file_search(query.clone());
+        }
+        if !self.command_palette.is_thread_search(*kind, query) {
+            self.command_palette.search.clear();
+            return Vec::new();
+        }
+        let parsed = self.command_palette.parse_search(query, &self.index);
+        if parsed.invalid_filter.is_some() || parsed.query.is_empty() {
+            self.command_palette.search.clear();
+            return Vec::new();
+        }
+        let body = RequestBody::ThreadSearch {
+            query: parsed.query,
+            project_id: parsed.filters.project_id,
+            harness: parsed.filters.harness,
+            kinds: parsed.filters.kinds,
+            origin: parsed.filters.origin,
+            limit: None,
+        };
+        self.command_palette
+            .search
+            .begin(body)
+            .into_iter()
+            .collect()
+    }
+
+    fn sync_file_search(&mut self, raw_query: String) -> Vec<Effect> {
+        let Some(thread) = &self.thread else {
+            self.command_palette
+                .files
+                .fail("No Thread is open".to_owned());
+            return Vec::new();
+        };
+        let record = self.index.thread(&thread.id);
+        let project_id = record
+            .and_then(|record| record.project_id.clone())
+            .map(ProjectId::new);
+        let cwd = record
+            .map(|record| record.cwd.clone())
+            .filter(|cwd| !cwd.is_empty());
+        if project_id.is_none() && cwd.is_none() {
+            self.command_palette
+                .files
+                .fail("The Thread has no Project or directory to search".to_owned());
+            return Vec::new();
+        }
+        let (query, _) = parse_file_query(&raw_query);
+        let body = RequestBody::FileSearch {
+            project_id,
+            cwd,
+            query: query.to_owned(),
+            limit: None,
+        };
+        self.command_palette.files.begin(body).into_iter().collect()
+    }
+
+    /// Cycles one Thread search filter chip and re-runs the search.
+    pub(super) fn cycle_palette_filter(
+        &mut self,
+        filter: PaletteFilter,
+        back: bool,
+    ) -> Vec<Effect> {
+        let current = match &self.popup {
+            Some(Popup::Picker { query, .. }) => {
+                self.command_palette
+                    .parse_search(query, &self.index)
+                    .filters
+            }
+            _ => self.command_palette.chip_filters.clone(),
+        };
+        if let Some(Popup::Picker {
+            query, selected, ..
+        }) = &mut self.popup
+        {
+            *query = strip_inline_filter(query, filter);
+            *selected = None;
+        }
+        self.command_palette.search_mode = true;
+        self.command_palette.focused_filter = Some(filter);
+        let filters = &mut self.command_palette.chip_filters;
+        match filter {
+            PaletteFilter::Project => {
+                let options: Vec<ProjectId> = if self.index.is_by_directory() {
+                    Vec::new()
+                } else {
+                    self.index
+                        .projects()
+                        .into_iter()
+                        .map(ProjectId::new)
+                        .collect()
+                };
+                filters.project_id = cycle_option(&options, current.project_id.as_ref(), back);
+            }
+            PaletteFilter::Harness => {
+                let options = available_harnesses(&self.index);
+                filters.harness = cycle_option(&options, current.harness.as_ref(), back);
+            }
+            PaletteFilter::Kind => {
+                let options: [SearchItemKind; 5] = SEARCH_KINDS.map(|(kind, _, _)| kind);
+                let current_kind = current.kinds.first().copied();
+                filters.kinds = cycle_option(&options, current_kind.as_ref(), back)
+                    .into_iter()
+                    .collect();
+            }
+            PaletteFilter::Origin => {
+                let options: [Origin; 3] = SEARCH_ORIGINS.map(|(origin, _)| origin);
+                filters.origin = cycle_option(&options, current.origin.as_ref(), back);
+            }
+        }
+        self.sync_palette_query()
+    }
+
+    /// Records the request id assigned to the latest queued Command Palette or file picker request.
+    pub(super) fn palette_requested(&mut self, id: RequestId, body: &RequestBody) {
+        self.command_palette.search.requested(id, body);
+        self.command_palette.files.requested(id, body);
+    }
+
+    /// Applies a `ThreadSearch` or `FileSearch` response if it belongs to the latest in-flight
+    /// query.
+    pub(super) fn palette_answered(&mut self, request_id: RequestId, outcome: Outcome) {
+        if self.command_palette.search.take_if_in_flight(request_id) {
+            self.changed = true;
+            match outcome {
+                Outcome::Result(ResponseBody::ThreadSearchResults { hits, truncated }) => {
+                    self.command_palette.search.finish(hits, truncated);
+                }
+                Outcome::Error(error) => self.command_palette.search.finish_error(error.message),
+                Outcome::Result(_) => {}
+            }
+            return;
+        }
+        if self.command_palette.files.take_if_in_flight(request_id) {
+            self.changed = true;
+            match outcome {
+                Outcome::Result(ResponseBody::FileSearchResults { matches, truncated }) => {
+                    self.command_palette.files.finish(matches, truncated);
+                }
+                Outcome::Error(error) => self.command_palette.files.finish_error(error.message),
+                Outcome::Result(_) => {}
+            }
+        }
+    }
+
+    /// Opens the rename prompt for the open Thread, prefilled with its current title.
+    pub(super) fn ask_thread_rename(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.view().open_thread().cloned() else {
+            self.inform("No Thread is open".to_owned());
+            return Vec::new();
+        };
+        let title = self
+            .index
+            .thread(&thread_id)
+            .and_then(|thread| thread.title.as_deref())
+            .map(one_line)
+            .unwrap_or_default();
+        self.open_popup(Popup::RenameThread { thread_id, title });
+        Vec::new()
+    }
+
+    /// Archives the open Thread, or unarchives it if it is already archived.
+    pub(super) fn archive_or_unarchive_thread(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.view().open_thread().cloned() else {
+            self.inform("No Thread is open".to_owned());
+            return Vec::new();
+        };
+        let is_archived = self
+            .index
+            .thread(&thread_id)
+            .is_some_and(|thread| thread.archived);
+        let body = if is_archived {
+            stead_protocol::request::RequestBody::ThreadUnarchive { thread_id }
+        } else {
+            stead_protocol::request::RequestBody::ThreadArchive { thread_id }
+        };
+        vec![Effect::Request(body)]
+    }
+
+    /// Opens and focuses the diff panel for the open Thread.
+    pub(super) fn open_diff_from_palette(&mut self) -> Vec<Effect> {
+        if self.view().open_thread().is_none() {
+            self.inform("No Thread is open".to_owned());
+            return Vec::new();
+        }
+        self.open_diff_panel().into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_file_query;
+
+    #[test]
+    fn parse_file_query_handles_optional_positive_line_suffix() {
+        assert_eq!(parse_file_query("src/app.rs:42"), ("src/app.rs", Some(42)));
+        assert_eq!(parse_file_query("src/app.rs"), ("src/app.rs", None));
+        assert_eq!(parse_file_query("src/app.rs:0"), ("src/app.rs:0", None));
+        assert_eq!(parse_file_query(":42"), (":42", None));
+        assert_eq!(parse_file_query("foo:bar"), ("foo:bar", None));
+        assert_eq!(
+            parse_file_query("src/app.rs:999999999999"),
+            ("src/app.rs:999999999999", None)
+        );
     }
 }
