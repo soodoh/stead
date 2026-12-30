@@ -932,7 +932,7 @@ impl World {
         !ordered_by_parent_message
     }
 
-    /// Collects the defects that a poll runs into that read on from `before`.
+    /// Collects the rules for the defects that a poll runs into that read on from `before`.
     fn defects_of_poll(&self, before: Cursors, defects: &mut BTreeSet<Rule>) {
         let read = self.read();
         for act in &self.acts {
@@ -1255,8 +1255,8 @@ impl World {
             })
     }
 
-    /// Collects the defects that a poll runs into that has yet to read lines from before `stop`,
-    /// which live output reported.
+    /// Collects the rules for the defects that a poll runs into that has yet to read lines from
+    /// before `stop`, which live output reported.
     fn defects_of_overtaking(&self, stop: &Act, defects: &mut BTreeSet<Rule>) {
         let before = &self.acts[..stop.index];
         let read = self.read();
