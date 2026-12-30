@@ -8450,7 +8450,6 @@ fn a_nested_run_that_live_output_never_reported_is_stopped_with_the_rest() {
 fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
     let kill_all = json!({ "Action": "kill_all" });
     let start = json!({ "Role": "W", "Prompt": "Go" });
-    let more = json!({ "Recipient": "child", "Message": "More" });
     for text_first in [false, true] {
         let temp = home::Home::empty();
         let reader = temp.reader();
@@ -8516,30 +8515,25 @@ fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
             ["child stopped"]
         );
 
-        feed_live_tool(
-            &mut adapter,
-            "parent",
-            "send",
-            "send_message",
-            &more,
-            "Sent.",
-        );
-        append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
-        let _ = drain_events(&mut adapter);
-        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
-
-        // The same call in the next Turn must not pair with the failed one.
+        // The same call in the next Turn must not pair with the failed one, so the poll waits for
+        // its live report and holds what the child's transcript says in the meantime.
         append_steps(
             &temp,
             "parent",
             &tool_steps("manage_subagents", &kill_all, "Killed."),
         );
-        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
-        assert_eq!(
-            LiveStop::KillAll.feed(&mut adapter, "kill"),
-            ["child stopped"]
+        append_steps(&temp, "child", &[message_step("parent", "Go")]);
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("invoke_subagent", &start, &started_output("nested")),
         );
         assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+        assert_eq!(LiveStop::KillAll.feed(&mut adapter, "kill"), [""; 0]);
+        assert_eq!(
+            lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+            ["nested started", "nested stopped"]
+        );
     }
 }
 
@@ -8556,7 +8550,7 @@ fn a_canceled_record_alone_stops_a_running_subagent() {
         "tool_calls": [{ "name": "run_command", "args": command }]
     });
     let result = json!({ "type": "GENERIC", "status": "CANCELED", "content": "canceled" });
-    for records in [vec![response], vec![call, result]] {
+    for (records, runs_command) in [(vec![response], false), (vec![call, result], true)] {
         let temp = home::Home::empty();
         let reader = temp.reader();
         let (mut adapter, _) = open_session("1.6.4", None, "parent");
@@ -8573,7 +8567,7 @@ fn a_canceled_record_alone_stops_a_running_subagent() {
         let _ = drain_events(&mut adapter);
         assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
 
-        if records.len() > 1 {
+        if runs_command {
             feed_live_tool(
                 &mut adapter,
                 "parent",

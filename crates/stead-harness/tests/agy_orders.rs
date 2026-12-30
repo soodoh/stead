@@ -871,18 +871,6 @@ impl World {
                 .is_some_and(|p| read[Parent] > p.start)
     }
 
-    /// Whether `AgyAdapter` considers `Child` stopped by `stop` at `read` (live `Interrupt` or
-    /// `STOPPED_NOTICE` read; standalone `CANCELED` leaves `stops_subagents = false`).
-    fn child_stopped_in_adapter(&self, stop: &Act, read: Cursors) -> bool {
-        if stop.action != Interrupt {
-            return self.is_stop_known(stop, read);
-        }
-        stop.live == LiveReport::Reported
-            || self
-                .stop_notice_prompt(stop)
-                .is_some_and(|p| p.is_read(read))
-    }
-
     /// Whether `Parent` has read `stop`'s boundary AND `Child` has already read a post-interrupt
     /// `sender=parent` delivery line before `before_idx`, proving any unread `Message(Child,
     /// Nested)` could not have preceded `stop` in `Child`'s FIFO transcript.
@@ -1039,8 +1027,7 @@ impl World {
                             //   pre-interrupt `Message(Parent, Child)` + `act`.
                             defects.insert(Rule::PostStopCallUnproven);
                         } else {
-                            let starter_stopped =
-                                by == Nested || self.child_stopped_in_adapter(stop, read);
+                            let starter_stopped = by == Nested || self.is_stop_known(stop, read);
                             let answered_by_read = self.acts[act.index + 1..]
                                 .iter()
                                 .any(|end| end.action == Answer(target) && end.is_read(read));

@@ -2220,8 +2220,8 @@ impl ChildPollState {
     /// `interrupted_nested` and left-out direct runs, without re-cutting off post-interrupt
     /// Subagents), pops a matching leading unread live interrupt in place without skipping past an
     /// upcoming Turn's prompt, ignores trailing `TurnFinished(Interrupted)` events before the
-    /// post-interrupt boundary, or stops and cuts off active and idle Subagents for a genuinely
-    /// transcript-only interrupt.
+    /// post-interrupt boundary, or, for a genuinely transcript-only interrupt, stops active and
+    /// idle Subagents and cuts off the nested ones.
     fn handle_transcript_interrupt(
         &mut self,
         step_prompt: Option<&str>,
