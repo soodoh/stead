@@ -18,8 +18,13 @@
 					"text": "",
 					"rest": []
 				},
-				"requests_sent": 2,
-				"pending": {}
+				"requests_sent": 4,
+				"pending": {
+					"3": {
+						"type": "prompt",
+						"command_id": "p2"
+					}
+				}
 			},
 			"agent": {
 				"name": "Antigravity ACP Server",
@@ -39,9 +44,9 @@
 			"waiting": [],
 			"early": [],
 			"in_flight": [],
-			"open_prompts": [],
+			"open_prompts": ["p2"],
 			"deferred_turn_outcome": null,
-			"harness_turn_active": true,
+			"harness_turn_active": false,
 			"is_cancelled": false,
 			"reported": [],
 			"unmatched": [],
@@ -54,14 +59,14 @@
 				"open": null,
 				"unnamed": 0,
 				"calls": [],
-				"finished_calls": ["c-invoke-1", "c-invoke-2", "c-kill"],
+				"finished_calls": ["c-invoke-1", "c-invoke-2", "c-send-b", "c-kill"],
 				"terminals": []
 			},
 			"meter": {
 				"reported": null,
 				"session_cost": null,
 				"cost_before": null,
-				"is_unused": true,
+				"is_unused": false,
 				"cost_reported": false,
 				"model": null
 			},
@@ -69,7 +74,7 @@
 			"context_size": null,
 			"requests": [],
 			"requests_opened": 0,
-			"process_id": null,
+			"process_id": "p1",
 			"config": {
 				"mode": {
 					"option_id": null,
@@ -131,9 +136,13 @@
 			},
 			"00000000-0000-4000-8000-000000000043": {
 				"kind": "agy_step_index",
-				"value": "3"
+				"value": "6"
 			},
 			"00000000-0000-4000-8000-000000000044": {
+				"kind": "agy_step_index",
+				"value": "6"
+			},
+			"00000000-0000-4000-8000-000000000045": {
 				"kind": "agy_step_index",
 				"value": "0"
 			}
@@ -147,50 +156,132 @@
 			"00000000-0000-4000-8000-000000000041",
 			"00000000-0000-4000-8000-000000000042",
 			"00000000-0000-4000-8000-000000000043",
-			"00000000-0000-4000-8000-000000000044"
+			"00000000-0000-4000-8000-000000000044",
+			"00000000-0000-4000-8000-000000000045"
 		],
 		"started_subagents": [
 			"00000000-0000-4000-8000-000000000041",
 			"00000000-0000-4000-8000-000000000042",
 			"00000000-0000-4000-8000-000000000043",
-			"00000000-0000-4000-8000-000000000044"
+			"00000000-0000-4000-8000-000000000044",
+			"00000000-0000-4000-8000-000000000045"
 		],
-		"running_subagents": ["00000000-0000-4000-8000-000000000043"],
+		"running_subagents": [],
 		"running_nested": [],
 		"subagent_parents": {
 			"00000000-0000-4000-8000-000000000041": "00000000-0000-4000-8000-000000000040",
 			"00000000-0000-4000-8000-000000000042": "00000000-0000-4000-8000-000000000041",
 			"00000000-0000-4000-8000-000000000043": "00000000-0000-4000-8000-000000000040",
-			"00000000-0000-4000-8000-000000000044": "00000000-0000-4000-8000-000000000043"
+			"00000000-0000-4000-8000-000000000044": "00000000-0000-4000-8000-000000000043",
+			"00000000-0000-4000-8000-000000000045": "00000000-0000-4000-8000-000000000044"
 		},
-		"suppress_nested_completed": ["00000000-0000-4000-8000-000000000042"],
+		"suppress_nested_completed": [
+			"00000000-0000-4000-8000-000000000042",
+			"00000000-0000-4000-8000-000000000044",
+			"00000000-0000-4000-8000-000000000045"
+		],
 		"stopped_by_starter": [],
 		"stopped_nested_runs": {
 			"00000000-0000-4000-8000-000000000042": {
 				"balance": 1,
 				"is_awaited": true,
-				"from_idle_starter_send": true
+				"from_idle_starter_send": true,
+				"post_clear": false
+			},
+			"00000000-0000-4000-8000-000000000044": {
+				"balance": 1,
+				"is_awaited": true,
+				"from_idle_starter_send": false,
+				"post_clear": true
+			},
+			"00000000-0000-4000-8000-000000000045": {
+				"balance": 0,
+				"is_awaited": false,
+				"from_idle_starter_send": false,
+				"post_clear": true
 			}
 		},
-		"cut_off_nested": ["00000000-0000-4000-8000-000000000042"],
+		"cut_off_nested": [
+			"00000000-0000-4000-8000-000000000042",
+			"00000000-0000-4000-8000-000000000044",
+			"00000000-0000-4000-8000-000000000045"
+		],
 		"interrupted_nested": [],
 		"popped_interrupts": [],
 		"popped_interrupt_awaiting_boundary": false,
 		"pending_cleared_cut_off_nested": [],
 		"resumed_nested": [],
-		"unread_live": [],
+		"unread_live": [
+			{
+				"call": {
+					"call_id": "c-send-b",
+					"call": {
+						"tool": "send_message",
+						"input": {
+							"Recipient": "00000000-0000-4000-8000-000000000043",
+							"Message": "Turn 2"
+						}
+					},
+					"succeeded": true,
+					"started": null,
+					"settled_by_child": false,
+					"ignored_cut_off": false
+				},
+				"prompt": null,
+				"stopped": [],
+				"stopped_nested": [],
+				"cut_off_nested": [],
+				"cleared_cut_off_nested": [
+					"00000000-0000-4000-8000-000000000044",
+					"00000000-0000-4000-8000-000000000045"
+				],
+				"seen_by_poll": true
+			},
+			{
+				"call": {
+					"call_id": "c-kill",
+					"call": {
+						"tool": "manage_subagents",
+						"input": {
+							"Action": "kill_all"
+						}
+					},
+					"succeeded": true,
+					"started": null,
+					"settled_by_child": false,
+					"ignored_cut_off": false
+				},
+				"prompt": null,
+				"stopped": ["00000000-0000-4000-8000-000000000043"],
+				"stopped_nested": [
+					"00000000-0000-4000-8000-000000000044",
+					"00000000-0000-4000-8000-000000000045"
+				],
+				"cut_off_nested": [
+					"00000000-0000-4000-8000-000000000042",
+					"00000000-0000-4000-8000-000000000044",
+					"00000000-0000-4000-8000-000000000045"
+				],
+				"cleared_cut_off_nested": [],
+				"seen_by_poll": true
+			}
+		],
 		"live_step": null,
-		"stopped_subagents": [],
-		"transcript_running": ["00000000-0000-4000-8000-000000000043"],
-		"answered_since_told": [],
+		"stopped_subagents": [
+			"00000000-0000-4000-8000-000000000041",
+			"00000000-0000-4000-8000-000000000043"
+		],
+		"transcript_running": [],
+		"answered_since_told": ["00000000-0000-4000-8000-000000000045"],
 		"interrupted_subagents": [],
 		"child_transcript_send_calls": {},
 		"child_transcript_stop_calls": {},
-		"stopped_while_idle": [
-			"00000000-0000-4000-8000-000000000041",
-			"00000000-0000-4000-8000-000000000042"
+		"stopped_while_idle": ["00000000-0000-4000-8000-000000000041"],
+		"woken_for_idle_report": [
+			"00000000-0000-4000-8000-000000000043",
+			"00000000-0000-4000-8000-000000000044"
 		],
-		"woken_for_idle_report": ["00000000-0000-4000-8000-000000000043"],
+		"last_prompt_handled_interrupt": true,
 		"pending_calls": {},
 		"buffered": []
 	}
