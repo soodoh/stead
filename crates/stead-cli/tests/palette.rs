@@ -294,7 +294,7 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
         }),
     );
 
-    let hits = vec![
+    let hits = [
         ThreadSearchHit {
             thread_id: ThreadId::new("arch"),
             thread_title: Some("Old deploy notes".to_owned()),
