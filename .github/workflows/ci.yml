@@ -295,7 +295,8 @@ jobs:
 
   # Runs each changed integration test binary 20 times, so a racy test fails here. One run of them can
   # use every core for 45 seconds, so the runs are shared out over jobs. macOS stress-runs every night
-  # instead, in macos.yml: its runners are scarce, and 20 runs there can take 25 minutes.
+  # instead, in macos.yml: its runners are scarce, and 10 passes of every integration test there take
+  # about an hour.
   stress:
     name: Stress (${{ matrix.shard }}/4)
     needs: scope
