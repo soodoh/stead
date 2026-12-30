@@ -2183,10 +2183,10 @@ impl ChildPollState {
     }
 
     /// Settles any pre-interrupt left-out direct-Subagent runs still in `transcript_running` when
-    /// a popped live interrupt's transcript stop notice is reached, emitting `Stopped` only when
-    /// live output did not already report it (or a later answer replaced that live stop). Skips a
-    /// Subagent that a report woke and that an unread live stop still ends, as that stop settles
-    /// it.
+    /// the transcript reaches a popped live interrupt's boundary (a `CANCELED` record or stop
+    /// notice), emitting `Stopped` only when live output did not already report it (or a later
+    /// answer replaced that live stop). Skips a Subagent that a report woke and that an unread live
+    /// stop still ends, as that stop settles it.
     fn settle_interrupted_direct(&mut self, parent_finished: &mut Vec<Event>) {
         let direct: Vec<NativeSessionId> = self
             .transcript_running
@@ -2217,23 +2217,20 @@ impl ChildPollState {
     /// Handles a transcript-recorded Turn interrupt in the parent transcript. Consumes an
     /// already-popped live interrupt whose preceding prompts have all been passed, or are absent
     /// from the rest of the read while `step_prompt` is a later live prompt (settling only
-    /// `interrupted_nested`, and left-out direct runs when `stops_subagents`, without re-cutting
-    /// off post-interrupt Subagents), pops a matching leading unread live interrupt in place
-    /// without skipping past an upcoming Turn's prompt, ignores trailing
-    /// `TurnFinished(Interrupted)` events before the post-interrupt boundary, or stops and cuts off
-    /// active and idle nested Subagents for a genuinely transcript-only interrupt.
+    /// `interrupted_nested` and left-out direct runs, without re-cutting off post-interrupt
+    /// Subagents), pops a matching leading unread live interrupt in place without skipping past an
+    /// upcoming Turn's prompt, ignores trailing `TurnFinished(Interrupted)` events before the
+    /// post-interrupt boundary, or stops and cuts off active and idle Subagents for a genuinely
+    /// transcript-only interrupt.
     fn handle_transcript_interrupt(
         &mut self,
         step_prompt: Option<&str>,
-        stops_subagents: bool,
         parent_finished: &mut Vec<Event>,
         killed_descendants: &mut Vec<NativeSessionId>,
     ) {
         if self.popped_interrupt_awaiting_boundary {
             self.settle_interrupted_nested(parent_finished, killed_descendants);
-            if stops_subagents {
-                self.settle_interrupted_direct(parent_finished);
-            }
+            self.settle_interrupted_direct(parent_finished);
             return;
         }
         // That agy can leave a prompt out of the transcript is a defensive assumption: no
@@ -2266,9 +2263,7 @@ impl ChildPollState {
             }
             self.popped_interrupt_awaiting_boundary = true;
             self.settle_interrupted_nested(parent_finished, killed_descendants);
-            if stops_subagents {
-                self.settle_interrupted_direct(parent_finished);
-            }
+            self.settle_interrupted_direct(parent_finished);
             return;
         }
         let leading_non_prompt = self
@@ -2300,21 +2295,15 @@ impl ChildPollState {
             self.settle_interrupted_nested(parent_finished, killed_descendants);
             return;
         }
-        self.apply_transcript_only_interrupt(
-            step_prompt,
-            stops_subagents,
-            parent_finished,
-            killed_descendants,
-        );
+        self.apply_transcript_only_interrupt(step_prompt, parent_finished, killed_descendants);
     }
 
     /// Applies a genuinely transcript-only Turn interrupt (without consuming or popping any live
-    /// interrupt from `popped_interrupts` or `unread_live`), stopping and cutting off active and
-    /// idle nested Subagents and direct Subagents (when `stops_subagents` is true).
+    /// interrupt from `popped_interrupts` or `unread_live`), stopping active and idle Subagents and
+    /// cutting off the nested ones.
     fn apply_transcript_only_interrupt(
         &mut self,
         step_prompt: Option<&str>,
-        stops_subagents: bool,
         parent_finished: &mut Vec<Event>,
         killed_descendants: &mut Vec<NativeSessionId>,
     ) {
@@ -2392,50 +2381,48 @@ impl ChildPollState {
             );
             self.fold_unawaited_nested_into_stop(&desc, emitted);
         }
-        if stops_subagents {
-            let direct_targets: Vec<NativeSessionId> = self
-                .started_subagents
+        let direct_targets: Vec<NativeSessionId> = self
+            .started_subagents
+            .iter()
+            .filter(|id| {
+                !is_nested(id, &self.subagent_parents)
+                    && !self.scratch.unread_child_starts.contains(*id)
+                    && !self.unread_live.iter().any(|step| {
+                        step.call.as_ref().and_then(|live| live.started.as_ref()) == Some(*id)
+                    })
+            })
+            .cloned()
+            .collect();
+        for id in direct_targets {
+            let resumed_later = self.unread_live.iter().any(|live| live.resumes(&id));
+            let has_same_turn_unread_interrupt = self
+                .unread_live
                 .iter()
-                .filter(|id| {
-                    !is_nested(id, &self.subagent_parents)
-                        && !self.scratch.unread_child_starts.contains(*id)
-                        && !self.unread_live.iter().any(|step| {
-                            step.call.as_ref().and_then(|live| live.started.as_ref()) == Some(*id)
+                .take_while(|live| {
+                    !live.resumes(&id)
+                        && live.prompt.as_deref().is_none_or(|prompt| {
+                            step_prompt != Some(prompt)
+                                && !self.scratch.pending_parent_prompts.contains_key(prompt)
                         })
                 })
-                .cloned()
-                .collect();
-            for id in direct_targets {
-                let resumed_later = self.unread_live.iter().any(|live| live.resumes(&id));
-                let has_same_turn_unread_interrupt = self
-                    .unread_live
-                    .iter()
-                    .take_while(|live| {
-                        !live.resumes(&id)
-                            && live.prompt.as_deref().is_none_or(|prompt| {
-                                step_prompt != Some(prompt)
-                                    && !self.scratch.pending_parent_prompts.contains_key(prompt)
-                            })
-                    })
-                    .any(|live| live.is_interrupt() && live.ends(&id, &self.subagent_parents));
-                let woken_for_later_live_stop = self.has_popped_interrupt()
-                    && self.woken_for_idle_report.contains(&id)
-                    && self.has_unread_stop_before_resume(&id);
-                if !self.is_stopped_before_resume(&id)
-                    && !has_same_turn_unread_interrupt
-                    && !woken_for_later_live_stop
-                {
-                    let was_already_stopped = self.stopped_subagents.contains(&id);
-                    self.stop_direct_subagent(
-                        id,
-                        DirectStop {
-                            resumed_later,
-                            record_while_idle: !was_already_stopped,
-                            already_told: false,
-                        },
-                        parent_finished,
-                    );
-                }
+                .any(|live| live.is_interrupt() && live.ends(&id, &self.subagent_parents));
+            let woken_for_later_live_stop = self.has_popped_interrupt()
+                && self.woken_for_idle_report.contains(&id)
+                && self.has_unread_stop_before_resume(&id);
+            if !self.is_stopped_before_resume(&id)
+                && !has_same_turn_unread_interrupt
+                && !woken_for_later_live_stop
+            {
+                let was_already_stopped = self.stopped_subagents.contains(&id);
+                self.stop_direct_subagent(
+                    id,
+                    DirectStop {
+                        resumed_later,
+                        record_while_idle: !was_already_stopped,
+                        already_told: false,
+                    },
+                    parent_finished,
+                );
             }
         }
         self.queue_stopped_parent_descendants(settled, parent_finished, killed_descendants);
@@ -4702,13 +4689,8 @@ impl AgyAdapter {
                                         } => {
                                             if !handled_interrupt_in_step {
                                                 handled_interrupt_in_step = true;
-                                                let stops_subagents = step_prompt.is_some()
-                                                    || step
-                                                        .iter()
-                                                        .any(|se| is_stop_notice_event(&se.event));
                                                 next.handle_transcript_interrupt(
                                                     step_prompt.as_deref(),
-                                                    stops_subagents,
                                                     &mut parent_finished,
                                                     &mut killed_descendants,
                                                 );
@@ -4750,14 +4732,12 @@ impl AgyAdapter {
                                                         {
                                                             next.handle_transcript_interrupt(
                                                                 None,
-                                                                true,
                                                                 &mut parent_finished,
                                                                 &mut killed_descendants,
                                                             );
                                                         } else {
                                                             next.apply_transcript_only_interrupt(
                                                                 None,
-                                                                true,
                                                                 &mut parent_finished,
                                                                 &mut killed_descendants,
                                                             );
@@ -4767,7 +4747,6 @@ impl AgyAdapter {
                                                 } else {
                                                     next.handle_transcript_interrupt(
                                                         None,
-                                                        true,
                                                         &mut parent_finished,
                                                         &mut killed_descendants,
                                                     );
@@ -4790,7 +4769,6 @@ impl AgyAdapter {
                                                 handled_interrupt_in_step = true;
                                                 next.handle_transcript_interrupt(
                                                     step_prompt.as_deref(),
-                                                    true,
                                                     &mut parent_finished,
                                                     &mut killed_descendants,
                                                 );

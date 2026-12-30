@@ -8450,6 +8450,7 @@ fn a_nested_run_that_live_output_never_reported_is_stopped_with_the_rest() {
 fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
     let kill_all = json!({ "Action": "kill_all" });
     let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child", "Message": "More" });
     for text_first in [false, true] {
         let temp = home::Home::empty();
         let reader = temp.reader();
@@ -8509,6 +8510,22 @@ fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
             );
         }
         let _ = drain_events(&mut adapter);
+        // The interrupted Turn stopped the Subagent.
+        assert_eq!(
+            lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+            ["child stopped"]
+        );
+
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "send",
+            "send_message",
+            &more,
+            "Sent.",
+        );
+        append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+        let _ = drain_events(&mut adapter);
         assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
 
         // The same call in the next Turn must not pair with the failed one.
@@ -8523,6 +8540,56 @@ fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
             ["child stopped"]
         );
         assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+    }
+}
+
+/// A `CANCELED` record ends the Turn as interrupted, which stops the Subagents, also when no stop
+/// notice follows it.
+#[test]
+fn a_canceled_record_alone_stops_a_running_subagent() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let command = json!({ "CommandLine": "sleep 60" });
+    let response = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let call = json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{ "name": "run_command", "args": command }]
+    });
+    let result = json!({ "type": "GENERIC", "status": "CANCELED", "content": "canceled" });
+    for records in [vec![response], vec![call, result]] {
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "call",
+            "invoke_subagent",
+            &start,
+            "",
+        );
+        let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        append_steps(&temp, "parent", &start_steps);
+        let _ = drain_events(&mut adapter);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+        if records.len() > 1 {
+            feed_live_tool(
+                &mut adapter,
+                "parent",
+                "command",
+                "run_command",
+                &command,
+                "canceled",
+            );
+            let _ = drain_events(&mut adapter);
+        }
+        append_steps(&temp, "parent", &records);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child stopped"],
+            "{records:?}"
+        );
     }
 }
 
