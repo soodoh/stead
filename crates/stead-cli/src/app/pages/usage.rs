@@ -13,7 +13,7 @@ use stead_protocol::request::{Outcome, Page, RequestBody, ResponseBody};
 use stead_protocol::usage_report::{UsageBucket, UsageReport, UsageReportRequest};
 use stead_protocol::{Timestamp, Ulid};
 
-use super::cost;
+use super::cost::{self, apportion};
 use super::route::PageTab;
 use crate::app::filter_bar::Filter;
 use crate::app::outline::{Block, Emphasis, Figures, Portion};
@@ -128,7 +128,7 @@ impl ViewState<'_> {
     /// that reports have had, and the ones that are chosen.
     pub(super) fn cost_filters(&self) -> Vec<Filter> {
         let ranges = RANGES.map(|(name, title, _)| (name, title));
-        let range = Filter::one(RANGE, "Range", &ranges).or_else_it_is(RANGES[0].0);
+        let range = Filter::one(RANGE, "Range", &ranges).with_default(RANGES[0].0);
         let looks = self.loaded.config.harness.keys();
         let filters = self.filters(PageTab::CostAndTokens);
         let chosen = filters.chosen.get(HARNESS);
@@ -262,8 +262,13 @@ impl ViewState<'_> {
             ]
         };
         let [uncached, cached, output] = stats.map(figure);
+        let processed = if in_tokens {
+            "Processed tokens"
+        } else {
+            "Processed"
+        };
         let stats = [
-            ("Processed tokens", figure(total)),
+            (processed, figure(total)),
             ("Cached input", cached),
             ("Uncached input", uncached),
             ("Output", output),
@@ -374,26 +379,6 @@ fn with_percents(mut portions: Vec<Portion>) -> Vec<Portion> {
         };
     }
     portions
-}
-
-/// Splits `units` in proportion to `values`, so that the parts add up to `units`: each gets its
-/// whole units, and the ones with the largest remainders one more. Of nothing, all get none.
-pub(crate) fn apportion(values: &[u64], units: u64) -> Vec<u64> {
-    let total: u128 = values.iter().map(|it| u128::from(*it)).sum();
-    if total == 0 {
-        return vec![0; values.len()];
-    }
-    let exact = values.iter().map(|it| u128::from(*it) * u128::from(units));
-    let (mut parts, remainders): (Vec<u64>, Vec<u128>) = exact
-        .map(|it| (u64::try_from(it / total).unwrap_or(units), it % total))
-        .unzip();
-    let left = units.saturating_sub(parts.iter().sum());
-    let mut largest: Vec<usize> = (0..values.len()).collect();
-    largest.sort_by_key(|at| std::cmp::Reverse(remainders[*at]));
-    for at in largest.into_iter().take(usize::try_from(left).unwrap_or(0)) {
-        parts[at] += 1;
-    }
-    parts
 }
 
 /// Billionths of a US dollar as dollars and cents.

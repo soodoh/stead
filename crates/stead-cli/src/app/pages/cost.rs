@@ -1,31 +1,22 @@
-//! Merges the `usage_report`s of several Environments into one. Each counts its own Turns, so
-//! the merged report adds them up.
+//! The arithmetic of Cost & tokens: merging the `usage_report`s of several Environments into
+//! one, and splitting a whole into shares. Each Environment counts its own Turns, so the merged
+//! report adds them up.
 
 use std::collections::BTreeMap;
 
 use stead_protocol::usage_report::{
     UsageBucketPoint, UsageDayTotal, UsageHarnessSeries, UsageHarnessTotal, UsageModelTotal,
-    UsageReport,
+    UsageReport, UsageTotals,
 };
-
-/// Turns, tokens and cost in billionths of a US dollar.
-#[derive(Clone, Copy, Default)]
-struct Sum {
-    turns: u64,
-    tokens: u64,
-    cost_nanos: u64,
-}
-
-impl Sum {
-    fn add(&mut self, turns: u64, tokens: u64, cost_nanos: u64) {
-        add(&mut self.turns, turns);
-        add(&mut self.tokens, tokens);
-        add(&mut self.cost_nanos, cost_nanos);
-    }
-}
 
 fn add(sum: &mut u64, more: u64) {
     *sum = sum.saturating_add(more);
+}
+
+fn add_totals(sum: &mut UsageTotals, turns: u64, tokens: u64, cost_nanos: u64) {
+    add(&mut sum.turns, turns);
+    add(&mut sum.tokens, tokens);
+    add(&mut sum.cost_nanos, cost_nanos);
 }
 
 /// The report of all of `reports` together. Timeline buckets are matched by when they start, and
@@ -34,9 +25,9 @@ pub fn merge<'a>(reports: impl IntoIterator<Item = &'a UsageReport>) -> UsageRep
     let mut merged = UsageReport::default();
     let mut buckets = BTreeMap::new();
     let mut series: BTreeMap<&str, BTreeMap<_, UsageBucketPoint>> = BTreeMap::new();
-    let mut harnesses: BTreeMap<&str, Sum> = BTreeMap::new();
-    let mut models: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
-    let mut days: BTreeMap<&str, Sum> = BTreeMap::new();
+    let mut harnesses: BTreeMap<&str, UsageTotals> = BTreeMap::new();
+    let mut models: BTreeMap<(&str, &str), UsageTotals> = BTreeMap::new();
+    let mut days: BTreeMap<&str, UsageTotals> = BTreeMap::new();
 
     for report in reports {
         for bucket in &report.buckets {
@@ -53,9 +44,13 @@ pub fn merge<'a>(reports: impl IntoIterator<Item = &'a UsageReport>) -> UsageRep
             }
         }
 
-        add(&mut merged.totals.turns, report.totals.turns);
-        add(&mut merged.totals.tokens, report.totals.tokens);
-        add(&mut merged.totals.cost_nanos, report.totals.cost_nanos);
+        let totals = report.totals;
+        add_totals(
+            &mut merged.totals,
+            totals.turns,
+            totals.tokens,
+            totals.cost_nanos,
+        );
 
         let tokens = &mut merged.tokens_by_type;
         add(&mut tokens.input, report.tokens_by_type.input);
@@ -75,15 +70,15 @@ pub fn merge<'a>(reports: impl IntoIterator<Item = &'a UsageReport>) -> UsageRep
 
         for it in &report.by_harness {
             let sum = harnesses.entry(&it.harness).or_default();
-            sum.add(it.turns, it.tokens, it.cost_nanos);
+            add_totals(sum, it.turns, it.tokens, it.cost_nanos);
         }
         for it in &report.by_model {
             let sum = models.entry((&it.model, &it.harness)).or_default();
-            sum.add(it.turns, it.tokens, it.cost_nanos);
+            add_totals(sum, it.turns, it.tokens, it.cost_nanos);
         }
         for it in &report.by_day {
             let sum = days.entry(&it.day).or_default();
-            sum.add(it.turns, it.tokens, it.cost_nanos);
+            add_totals(sum, it.turns, it.tokens, it.cost_nanos);
         }
     }
 
@@ -127,4 +122,24 @@ pub fn merge<'a>(reports: impl IntoIterator<Item = &'a UsageReport>) -> UsageRep
         })
         .collect();
     merged
+}
+
+/// Splits `units` in proportion to `values`, so that the parts add up to `units`: each gets its
+/// whole units, and the ones with the largest remainders one more. Of nothing, all get none.
+pub(crate) fn apportion(values: &[u64], units: u64) -> Vec<u64> {
+    let total: u128 = values.iter().map(|it| u128::from(*it)).sum();
+    if total == 0 {
+        return vec![0; values.len()];
+    }
+    let exact = values.iter().map(|it| u128::from(*it) * u128::from(units));
+    let (mut parts, remainders): (Vec<u64>, Vec<u128>) = exact
+        .map(|it| (u64::try_from(it / total).unwrap_or(units), it % total))
+        .unzip();
+    let left = units.saturating_sub(parts.iter().sum());
+    let mut largest: Vec<usize> = (0..values.len()).collect();
+    largest.sort_by_key(|at| std::cmp::Reverse(remainders[*at]));
+    for at in largest.into_iter().take(usize::try_from(left).unwrap_or(0)) {
+        parts[at] += 1;
+    }
+    parts
 }

@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{GUTTER, gutter, width_of};
 use crate::app::outline::{Block, Emphasis, Figures, Portion};
-use crate::app::pages::apportion;
+use crate::app::pages::cost::apportion;
 use crate::text::{truncate, wrap};
 
 /// The longest that a bar gets.

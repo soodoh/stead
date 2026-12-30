@@ -696,6 +696,7 @@ pub struct App {
     page_state: PageState,
     /// What each page's tab lists.
     lists: BTreeMap<PageTab, Vec<Group>>,
+    /// What the Usage page's Cost & tokens tab has asked for and got.
     usage: Usage,
     /// The tab whose search has changed since it was last remembered.
     unsaved_search: Option<PageTab>,

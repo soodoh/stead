@@ -15,8 +15,8 @@ pub struct Filter {
     pub options: Vec<FilterOption>,
     /// Whether several options can be chosen at once.
     pub takes_many: bool,
-    /// The option that holds while nothing is chosen. It filters nothing out of
-    /// [`Filters::chosen`], so it has no chip.
+    /// The option that holds while nothing is chosen. Choosing it takes any other choice back, so
+    /// it is never in [`Filters::chosen`] and has no chip.
     pub default: Option<String>,
 }
 
@@ -54,7 +54,7 @@ impl Filter {
     }
 
     /// The same, with the option of this name for its default.
-    pub fn or_else_it_is(self, option: &str) -> Self {
+    pub fn with_default(self, option: &str) -> Self {
         Self {
             default: Some(option.to_owned()),
             ..self

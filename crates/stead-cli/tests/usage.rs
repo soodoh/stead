@@ -181,7 +181,7 @@ fn the_tab_asks_for_the_past_day_and_shows_what_it_came_to() {
     assert!(line_with(&driver, "claude").ends_with("$8.00 65%"));
     assert!(line_with(&driver, "pi ").ends_with("$4.34 35%"));
     for (label, figure) in [
-        ("Processed tokens", "$12.34"),
+        ("Processed", "$12.34"),
         ("Cached input", "$1.00"),
         ("Uncached input", "$5.00"),
         ("Output ", "$5.84"),

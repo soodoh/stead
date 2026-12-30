@@ -9,7 +9,6 @@ pub mod cost;
 pub mod route;
 pub mod schema_form;
 pub(super) mod usage;
-pub(crate) use usage::apportion;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::request::{Page, RequestBody, ViewedObject};
