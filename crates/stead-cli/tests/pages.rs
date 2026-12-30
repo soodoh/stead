@@ -1,6 +1,6 @@
 //! What Workflows, Pull requests, Issues and Usage have in common, against the scripted fake
-//! Steady: page routes, tabs, folds and filters that last, links, keys and narrow screens. No page
-//! has content of its own yet, so where rows are needed, the test lists them.
+//! Steady: page routes, tabs, folds and filters that last, links, keys and narrow screens. Where
+//! rows are needed, the test lists them. What a page shows of its own is in a file of its own.
 
 mod common;
 
@@ -310,9 +310,9 @@ fn a_route_selects_its_record_once_the_page_lists_it() {
 fn the_tab_the_folds_and_the_filters_last_across_a_restart() {
     let steady = a_steady();
     let mut driver = open(&steady, PageRoute::page(Page::Usage));
-    driver.key(KeyCode::Tab);
     press(&mut driver, "/opus");
     driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Tab);
 
     driver.open_page(PageRoute::page(Page::PullRequests));
     driver.list(PageTab::PullRequests, pull_requests());
@@ -323,12 +323,12 @@ fn the_tab_the_folds_and_the_filters_last_across_a_restart() {
 
     let mut driver = start(&steady, driver.app().remembered());
     driver.open_page(PageRoute::page(Page::Usage));
-    assert_shows(&driver, " /opus ");
     let state = driver.app().remembered();
     assert_eq!(state.page_tabs["usage"], "cost_and_tokens");
     // Each tab has its own filters.
-    driver.key(KeyCode::Tab);
     assert_hides(&driver, "opus");
+    driver.key(KeyCode::Tab);
+    assert_shows(&driver, " /opus ");
 
     driver.open_page(PageRoute::page(Page::PullRequests));
     driver.list(PageTab::PullRequests, pull_requests());

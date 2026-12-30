@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hyperlink::{self, Link};
-use super::{ACCENT, GUTTER, filter_bar, gutter, spread, width_of};
+use super::{ACCENT, GUTTER, filter_bar, gutter, spread, usage, width_of};
 use crate::app::outline::{Group, Hint, Outline, Part, Row, Sheet, Target};
 use crate::text::{one_line, truncate, truncate_start, wrap};
 
@@ -41,9 +41,31 @@ pub fn draw(frame: &mut Frame<'_>, outline: &Outline, selection: Option<&Target>
     let tabs: Vec<Span<'static>> = tabs.map(|(span, _)| span).collect();
     frame.render_widget(Line::from(tabs), areas.tabs);
     filter_bar::draw(frame, &outline.filter_bar, areas.filter_bar);
-    let lines = body(outline, selected.as_ref(), areas.body);
-    draw_lines(frame, lines, areas.body);
+    match &outline.figures {
+        Some(figures) => {
+            let lines = usage::lines(figures, areas.body.width);
+            let last = lines.len().saturating_sub(areas.body.height.into());
+            let shown = lines.into_iter().skip(figures.scroll.min(last));
+            frame.render_widget(Paragraph::new(shown.collect::<Vec<_>>()), areas.body);
+        }
+        None => {
+            let lines = body(outline, selected.as_ref(), areas.body);
+            draw_lines(frame, lines, areas.body);
+        }
+    }
     frame.render_widget(Paragraph::new(hints), areas.hints);
+}
+
+/// How far `outline`'s figures scroll in `area`.
+pub(crate) fn max_figures_scroll(outline: &Outline, area: Rect) -> usize {
+    let Some(figures) = &outline.figures else {
+        return 0;
+    };
+    // Nothing is selected among figures.
+    let hints = hints(outline, None, area.width);
+    let body = Areas::new(outline, None, &hints, area).body;
+    let lines = usage::lines(figures, body.width).len();
+    lines.saturating_sub(body.height.into())
 }
 
 /// Draws `sheet` in `area`.
