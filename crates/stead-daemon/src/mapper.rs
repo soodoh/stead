@@ -562,6 +562,9 @@ pub struct Resent {
     pub refused: CommandId,
     /// The command that sends it from now on. A holder writes each only once.
     pub command: Command,
+    /// The message's item, if it has one.
+    #[serde(skip)]
+    pub item_id: Option<ItemId>,
 }
 
 /// Non-log Thread and session state updates produced while mapping an event.
@@ -2690,6 +2693,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             self.updates.resent.push(Resent {
                 refused: command.id.clone(),
                 command: again,
+                item_id: None,
             });
             return;
         }
@@ -2698,10 +2702,13 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return;
         };
         let again = Command::new(CommandId::new(self.id()), command.body.clone());
-        self.state.accepted.insert(again.id.clone(), item_id);
+        self.state
+            .accepted
+            .insert(again.id.clone(), item_id.clone());
         self.updates.resent.push(Resent {
             refused: command.id.clone(),
             command: again,
+            item_id: Some(item_id),
         });
     }
 

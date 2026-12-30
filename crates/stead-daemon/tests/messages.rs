@@ -108,6 +108,7 @@ fn send(thread: &Follower, text: &str, follow_up: Option<FollowUp>) -> (ItemId, 
             thread_id: thread.thread_id.clone(),
             text: text.to_owned(),
             follow_up,
+            attachments: Vec::new(),
         },
     );
     match sent {
@@ -286,6 +287,7 @@ fn queued_messages_can_be_edited_cancelled_and_moved() {
                 thread_id: thread_id(),
                 item_id: item_id.clone(),
                 text: text.to_owned(),
+                attachments: None,
             },
         )
     };
@@ -358,6 +360,7 @@ fn a_queue_takes_no_more_than_clients_can_be_told_of() {
         thread_id: thread.thread_id.clone(),
         text: long.clone(),
         follow_up: Some(FollowUp::Queue),
+        attachments: Vec::new(),
     };
     assert_eq!(ask(&thread, body).unwrap_err().code, ErrorCode::QueueFull);
     assert_eq!(queued_texts(&home, &thread.thread_id), [long]);
@@ -397,6 +400,7 @@ fn a_message_is_refused_while_the_agent_waits_for_an_answer() {
         thread_id: thread.thread_id.clone(),
         text: "Prod".to_owned(),
         follow_up: None,
+        attachments: Vec::new(),
     };
     let refused = ask(&thread, steer.clone()).unwrap_err();
     assert_eq!(refused.code, ErrorCode::QuestionPending);
@@ -478,6 +482,7 @@ fn interrupt_and_send_answers_the_unread_steer_as_well() {
         RequestBody::ThreadInterruptAndSend {
             thread_id: thread.thread_id.clone(),
             text: "Do this instead".to_owned(),
+            attachments: Vec::new(),
         },
     );
     let Ok(ResponseBody::ThreadSent {

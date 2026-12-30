@@ -1969,12 +1969,14 @@ fn a_refused_message_keeps_its_item_and_goes_out_as_another_command() {
         Resent {
             refused,
             command: again,
+            item_id,
         },
     ] = &mapped.updates.resent[..]
     else {
         panic!("not sent again: {:?}", mapped.updates);
     };
     assert_eq!(*refused, command.id);
+    assert_eq!(*item_id, Some(ItemId::new("message")));
     assert_ne!(again.id, command.id);
     assert_eq!(again.body, command.body);
 

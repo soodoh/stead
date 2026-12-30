@@ -1,0 +1,782 @@
+//! Seam 1 tests for Attachments (#481): `attachment_upload`, the size limit, storing the same
+//! content once, synced Drafts, the queue, Forks and Rewind, what the agent gets, and deleting what
+//! nothing uses. They go through `stead-client` against a real Steady.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
+use common::claude::{FakeClaude, Follower, on_profile, read_complete_stdin_log, says, turns};
+use common::pi::{FakePi, pi_scenario};
+use common::{Home, outcome, wait_for, write_script};
+use serde_json::{Value, json};
+use stead_client::Client;
+use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::session::SteadyRequests;
+use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
+use stead_protocol::request::{
+    ErrorCode, FollowUp, MAX_ATTACHMENT_LEN, MAX_MESSAGE_ATTACHMENTS, Outcome, RequestBody,
+    ResponseBody, RewindMode,
+};
+use stead_protocol::thread::{THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND};
+use stead_protocol::thread_log::{
+    ApprovalOptionId, Attachment, ContentRef, HarnessRequestId, ImageDimensions, Item, ItemId,
+    ItemKind, StoredAttachment, ThreadId,
+};
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        attachment_sweep_tick: Duration::from_millis(10),
+        ..home.options()
+    }
+}
+
+fn start(home: &Home) -> RunningSteady {
+    home.start(options(home))
+}
+
+/// The start of a PNG that is 3 pixels wide and 2 high, with `mark` to tell it from others.
+fn png(mark: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0".to_vec();
+    png.push(mark);
+    png
+}
+
+fn ask(client: &Client, body: RequestBody) -> Result<ResponseBody, ErrorCode> {
+    let request = client.request(body);
+    match outcome(client, request) {
+        Outcome::Result(result) => Ok(result),
+        Outcome::Error(error) => Err(error.code),
+    }
+}
+
+fn try_upload(client: &Client, name: &str, bytes: &[u8]) -> Result<StoredAttachment, ErrorCode> {
+    let body = RequestBody::AttachmentUpload {
+        name: name.to_owned(),
+        bytes: bytes.to_vec(),
+    };
+    match ask(client, body)? {
+        ResponseBody::AttachmentUploaded { attachment } => Ok(attachment),
+        other => panic!("not an uploaded file: {other:?}"),
+    }
+}
+
+fn upload(client: &Client, name: &str, bytes: &[u8]) -> StoredAttachment {
+    try_upload(client, name, bytes).unwrap()
+}
+
+fn path_of(client: &Client, attachment: &StoredAttachment) -> Result<PathBuf, ErrorCode> {
+    let content_ref = attachment.content_ref.clone();
+    match ask(client, RequestBody::AttachmentPath { content_ref })? {
+        ResponseBody::AttachmentPath { path } => Ok(path.into()),
+        other => panic!("not a path: {other:?}"),
+    }
+}
+
+fn refs(attachments: &[&StoredAttachment]) -> Vec<ContentRef> {
+    let refs = attachments.iter().map(|it| it.content_ref.clone());
+    refs.collect()
+}
+
+fn try_send(
+    thread: &Follower,
+    text: &str,
+    follow_up: Option<FollowUp>,
+    attachments: Vec<ContentRef>,
+) -> Result<ItemId, ErrorCode> {
+    let body = RequestBody::ThreadSend {
+        thread_id: thread.thread_id.clone(),
+        text: text.to_owned(),
+        follow_up,
+        attachments,
+    };
+    match ask(&thread.client, body)? {
+        ResponseBody::ThreadSent { item_id, .. } => Ok(item_id),
+        other => panic!("not a sent message: {other:?}"),
+    }
+}
+
+fn send(thread: &Follower, text: &str, attachments: &[&StoredAttachment]) -> ItemId {
+    try_send(thread, text, None, refs(attachments)).unwrap()
+}
+
+fn set_draft(
+    client: &Client,
+    thread_id: &ThreadId,
+    text: &str,
+    attachments: Option<Vec<ContentRef>>,
+) -> Result<ResponseBody, ErrorCode> {
+    let body = RequestBody::ThreadSetDraft {
+        thread_id: thread_id.clone(),
+        text: Some(text.to_owned()),
+        attachments,
+    };
+    ask(client, body)
+}
+
+fn delete(client: &Client, thread_id: &ThreadId) {
+    let body = RequestBody::ThreadDelete {
+        thread_id: thread_id.clone(),
+        remove_worktree: false,
+    };
+    assert_eq!(ask(client, body), Ok(ResponseBody::ThreadDeleted));
+}
+
+/// The files that the log has for the message with this text.
+fn files_of(items: &[Item], message: &str) -> Vec<Attachment> {
+    let mut found = items.iter().filter_map(|item| match &item.kind {
+        ItemKind::UserMessage {
+            text, attachments, ..
+        } if text == message => Some(attachments.clone()),
+        _ => None,
+    });
+    found.next().expect("the message is in the log")
+}
+
+/// Waits until the record of this kind that belongs to the Thread passes `done`.
+fn wait_for_record(
+    client: &Client,
+    kind: &str,
+    thread_id: &ThreadId,
+    done: impl Fn(&Value) -> bool,
+) {
+    let index = client.subscribe_environment_index();
+    wait_for("the record", || {
+        while client.events().try_recv().is_ok() {}
+        let (_, records) = client.environment_index(index)?;
+        let record = records.get(kind, thread_id.as_str())?;
+        done(record).then_some(())
+    });
+}
+
+/// The files in Steady's store.
+fn stored(home: &Home) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(home.paths().data.join("attachments")) else {
+        return Vec::new();
+    };
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// The content blocks of the last message that a fake Claude was sent.
+fn claude_was_sent(home: &Home) -> Vec<Value> {
+    let log = read_complete_stdin_log(&home.root().join("fake/stdin.jsonl")).unwrap();
+    let mut messages = log.iter().filter(|entry| entry.prompt_text.is_some());
+    let content = &messages.next_back().unwrap().raw["message"]["content"];
+    content.as_array().expect("it has blocks").clone()
+}
+
+fn mention(path: &Path) -> String {
+    format!("@\"{}\"", path.display())
+}
+
+#[test]
+fn uploading_describes_the_file_and_a_client_can_find_it() {
+    let home = Home::new();
+    let _steady = start(&home);
+    let (client, _) = home.connect();
+
+    let shot = upload(&client, "shot.png", &png(1));
+    assert_eq!(
+        shot,
+        StoredAttachment {
+            content_ref: shot.content_ref.clone(),
+            name: "shot.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            size: 30,
+            dimensions: Some(ImageDimensions {
+                width: 3,
+                height: 2
+            }),
+        }
+    );
+    let path = path_of(&client, &shot).unwrap();
+    assert_eq!(path.extension().unwrap(), "png");
+    assert_eq!(fs::read(&path).unwrap(), png(1));
+    // An agent that gets the path mustn't change what other messages have too.
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+
+    let notes = upload(&client, "notes.md", b"# Notes");
+    assert_eq!(
+        (notes.media_type.as_str(), notes.dimensions),
+        ("text/plain", None)
+    );
+
+    let unknown = StoredAttachment {
+        content_ref: ContentRef::new("nothing"),
+        ..notes
+    };
+    assert_eq!(
+        path_of(&client, &unknown),
+        Err(ErrorCode::UnknownAttachment)
+    );
+}
+
+#[test]
+fn a_file_of_10_mib_is_stored_and_a_larger_one_is_refused() {
+    let home = Home::new();
+    let _steady = start(&home);
+    let (client, _) = home.connect();
+
+    let mut bytes = vec![7; MAX_ATTACHMENT_LEN + 1];
+    assert_eq!(
+        try_upload(&client, "big.bin", &bytes),
+        Err(ErrorCode::AttachmentTooLarge)
+    );
+    // One that fits in no frame gets the same answer.
+    assert_eq!(
+        try_upload(&client, "huge.bin", &vec![7; 13 * 1024 * 1024]),
+        Err(ErrorCode::AttachmentTooLarge)
+    );
+    assert!(stored(&home).is_empty());
+
+    bytes.pop();
+    let largest = upload(&client, "big.bin", &bytes);
+    assert_eq!(largest.size, 10 * 1024 * 1024);
+    let path = path_of(&client, &largest).unwrap();
+    assert!(fs::read(path).unwrap() == bytes);
+}
+
+#[test]
+fn a_name_that_no_file_can_have_is_refused() {
+    let home = Home::new();
+    let _steady = start(&home);
+    let (client, _) = home.connect();
+    for name in ["", "  ", "..", "a/b.txt", "a\nb", &"a".repeat(256)] {
+        assert_eq!(
+            try_upload(&client, name, b"hi"),
+            Err(ErrorCode::InvalidAttachment),
+            "{name:?}"
+        );
+    }
+    assert!(stored(&home).is_empty());
+}
+
+#[test]
+fn the_same_content_is_stored_once_whatever_it_is_called() {
+    let home = Home::new();
+    let steady = start(&home);
+    let (client, _) = home.connect();
+    let first = upload(&client, "a.txt", b"same");
+    assert_eq!(upload(&client, "a.txt", b"same"), first);
+    drop(client);
+    drop(steady);
+
+    let _steady = start(&home);
+    let (client, _) = home.connect();
+    let renamed = upload(&client, "b.txt", b"same");
+    assert_eq!(renamed.name, "b.txt");
+    assert_ne!(renamed.content_ref, first.content_ref);
+    assert_eq!(path_of(&client, &renamed), path_of(&client, &first));
+    assert_eq!(stored(&home).len(), 1);
+
+    // A file that went missing is there again after another upload.
+    fs::remove_file(path_of(&client, &first).unwrap()).unwrap();
+    assert_eq!(upload(&client, "a.txt", b"same"), first);
+    assert_eq!(
+        fs::read(path_of(&client, &first).unwrap()).unwrap(),
+        b"same"
+    );
+}
+
+#[test]
+fn the_agent_gets_the_text_as_typed_and_then_the_files_in_order() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen", "Seen again"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    let report = upload(&thread.client, "report.pdf", b"%PDF-1.7");
+    let log = upload(&thread.client, "build.log", b"it failed");
+
+    let text = "See [build.log], [Image 1]\nand [report.pdf].";
+    send(&thread, text, &[&log, &shot, &report]);
+    let items = thread.wait_for_turns(1);
+
+    let files = [&log, &shot, &report].map(|it| Attachment::Content(it.clone()));
+    assert_eq!(files_of(&items, text), files);
+    let native = |kind: &str, media_type: &str, bytes: &[u8]| {
+        let data = BASE64_STANDARD.encode(bytes);
+        json!({
+            "type": kind,
+            "source": { "type": "base64", "media_type": media_type, "data": data },
+        })
+    };
+    let log_path = path_of(&thread.client, &log).unwrap();
+    assert_eq!(
+        claude_was_sent(&home),
+        [
+            json!({ "type": "text", "text": text }),
+            // Claude takes no such file, so it gets the path.
+            json!({ "type": "text", "text": mention(&log_path) }),
+            native("image", "image/png", &png(1)),
+            native("document", "application/pdf", b"%PDF-1.7"),
+        ]
+    );
+
+    // The same file twice stays two files.
+    send(&thread, "[Image 1] [Image 2]", &[&shot, &shot]);
+    thread.wait_for_turns(2);
+    assert_eq!(claude_was_sent(&home).len(), 3);
+}
+
+#[test]
+fn files_that_do_not_fit_in_one_message_are_sent_as_paths() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let pdf = |mark: u8| {
+        let mut pdf = b"%PDF-1.7".to_vec();
+        pdf.resize(7 * 1024 * 1024, mark);
+        pdf
+    };
+    let (first, second) = (
+        upload(&thread.client, "a.pdf", &pdf(1)),
+        upload(&thread.client, "b.pdf", &pdf(2)),
+    );
+    send(&thread, "[a.pdf] [b.pdf]", &[&first, &second]);
+    thread.wait_for_turns(1);
+    let sent = claude_was_sent(&home);
+    assert_eq!(sent[1]["type"], "document");
+    let path = path_of(&thread.client, &second).unwrap();
+    assert_eq!(sent[2], json!({ "type": "text", "text": mention(&path) }));
+}
+
+#[test]
+fn a_model_that_takes_no_images_gets_the_path_and_one_that_does_gets_the_image() {
+    for takes_images in [true, false] {
+        let home = Home::new();
+        let mut scenario = pi_scenario(&["Seen"]);
+        if !takes_images {
+            scenario.pi.input_modalities = vec!["text".to_owned()];
+        }
+        FakePi::install(&home, &scenario);
+        let _steady = start(&home);
+        let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+        let shot = upload(&thread.client, "Image 1", &png(1));
+        let report = upload(&thread.client, "report.pdf", b"%PDF-1.7");
+        send(&thread, "[Image 1] [report.pdf]", &[&shot, &report]);
+        thread.wait_for_turns(1);
+
+        let log = read_complete_stdin_log(&home.root().join("fake-pi/stdin.jsonl")).unwrap();
+        let mut prompts = log.iter().filter(|entry| entry.raw["type"] == "prompt");
+        let prompt = &prompts.next().unwrap().raw;
+        let report = mention(&path_of(&thread.client, &report).unwrap());
+        if takes_images {
+            assert_eq!(
+                prompt["message"],
+                format!("[Image 1] [report.pdf]\n{report}")
+            );
+            let data = BASE64_STANDARD.encode(png(1));
+            let image = json!({ "type": "image", "data": data, "mimeType": "image/png" });
+            assert_eq!(prompt["images"], json!([image]));
+        } else {
+            let shot = mention(&path_of(&thread.client, &shot).unwrap());
+            assert_eq!(
+                prompt["message"],
+                format!("[Image 1] [report.pdf]\n{shot}\n{report}")
+            );
+            assert_eq!(prompt.get("images"), None);
+        }
+    }
+}
+
+/// The first message is there before the agent has said what it takes.
+#[test]
+fn an_acp_agent_gets_an_image_in_its_first_message_only_if_it_takes_images() {
+    for takes_images in [true, false] {
+        let home = Home::new();
+        let mut scenario = Scenario::acp_v1().with_turn(says("Seen"));
+        scenario.acp.supports_image = takes_images;
+        let scenario_file = home.root().join("scenario.json");
+        scenario.write_to_file(&scenario_file).unwrap();
+        let steady = Path::new(env!("CARGO_BIN_EXE_steady"));
+        let (agent, log) = (home.root().join("agent"), home.root().join("stdin.jsonl"));
+        write_script(
+            &agent,
+            &format!(
+                r#"sleep 0.5
+exec "{}" --scenario "{}" --stdin-log "{}" "$@""#,
+                steady.with_file_name("stead-fake-harness").display(),
+                scenario_file.display(),
+                log.display(),
+            ),
+        );
+        home.configure(&format!(
+            "[profiles.agent]\nharness = \"acp\"\nbinary_path = \"{}\"\n",
+            agent.display()
+        ));
+        let _steady = start(&home);
+        let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("agent")));
+        let shot = upload(&thread.client, "Image 1", &png(1));
+        send(&thread, "[Image 1]", &[&shot]);
+        thread.wait_for_turns(1);
+
+        let log = read_complete_stdin_log(&log).unwrap();
+        let mut prompts = log
+            .iter()
+            .filter(|entry| entry.raw["method"] == "session/prompt");
+        let sent = &prompts.next().unwrap().raw["params"]["prompt"];
+        assert_eq!(sent[0], json!({ "type": "text", "text": "[Image 1]" }));
+        if takes_images {
+            let data = BASE64_STANDARD.encode(png(1));
+            let image = json!({ "type": "image", "data": data, "mimeType": "image/png" });
+            assert_eq!(sent[1], image);
+        } else {
+            let path = path_of(&thread.client, &shot).unwrap();
+            assert_eq!(sent[1]["type"], "resource_link");
+            assert_eq!(sent[1]["uri"], format!("file://{}", path.display()));
+        }
+    }
+}
+
+#[test]
+fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
+    let home = Home::new();
+    let steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    let id = thread.thread_id.clone();
+    let set = set_draft(&thread.client, &id, "See [Image 1]", Some(refs(&[&shot])));
+    assert_eq!(set, Ok(ResponseBody::ThreadDraftSet));
+    let has_draft = |record: &Value| {
+        record["draft"] == "See [Image 1]" && record["draft_attachments"] == json!([shot])
+    };
+    let (other, _) = home.connect();
+    wait_for_record(&other, THREAD_RECORD_KIND, &id, has_draft);
+
+    // A refused one changes nothing.
+    let unknown = vec![ContentRef::new("nothing")];
+    assert_eq!(
+        set_draft(&other, &id, "New", Some(unknown.clone())),
+        Err(ErrorCode::UnknownAttachment)
+    );
+    let too_many = vec![shot.content_ref.clone(); MAX_MESSAGE_ATTACHMENTS + 1];
+    assert_eq!(
+        set_draft(&other, &id, "New", Some(too_many)),
+        Err(ErrorCode::InvalidAttachment)
+    );
+    assert_eq!(
+        try_send(&thread, "Hi", None, unknown),
+        Err(ErrorCode::UnknownAttachment)
+    );
+    drop(other);
+    let unused = upload(&thread.client, "unused.txt", b"unused");
+    let unused = path_of(&thread.client, &unused).unwrap();
+    let id = thread.stop_with(steady);
+
+    home.advance_clock(3 * DAY);
+    let _steady = start(&home);
+    let (client, _) = home.connect();
+    wait_for_record(&client, THREAD_RECORD_KIND, &id, has_draft);
+    wait_for("the end of the unused file", || {
+        (!unused.exists()).then_some(())
+    });
+    assert!(path_of(&client, &shot).unwrap().is_file());
+
+    // A client that only knows the text keeps the files, until it clears the Draft.
+    set_draft(&client, &id, "Look at [Image 1]", None).unwrap();
+    wait_for_record(&client, THREAD_RECORD_KIND, &id, |record| {
+        record["draft"] == "Look at [Image 1]" && record["draft_attachments"] == json!([shot])
+    });
+    let cleared = set_draft(&client, &id, "", None);
+    assert_eq!(cleared, Ok(ResponseBody::ThreadDraftSet));
+    wait_for_record(&client, THREAD_RECORD_KIND, &id, |record| {
+        record.get("draft").is_none() && record.get("draft_attachments").is_none()
+    });
+}
+
+/// A Turn that goes on until its approval request is answered.
+fn held_turn() -> TurnSpec {
+    TurnSpec::new()
+        .with_action(Action::Approval(ApprovalSpec {
+            request_id: Some("hold".to_owned()),
+            tool_use_id: "toolu_hold".to_owned(),
+            tool_name: "Bash".to_owned(),
+            title: Some("Run ls".to_owned()),
+            decision_reason: None,
+            input: json!({ "command": "ls" }),
+            permission_suggestions: Vec::new(),
+            suppress_always_allow_rule: true,
+            auto_mode_unchecked: false,
+            options: Vec::new(),
+            timeout_ms: Some(30_000),
+        }))
+        .with_action(Action::text(["Done"]))
+}
+
+/// The option of the approval request, once there is one.
+fn wait_for_approval(thread: &Follower) -> ApprovalOptionId {
+    let option = |items: &[Item]| {
+        items.iter().find_map(|item| match &item.kind {
+            ItemKind::ApprovalRequest { options, .. } => Some(options[0].id.clone()),
+            _ => None,
+        })
+    };
+    let items = thread.wait_until("the approval request", |items| option(items).is_some());
+    option(&items).unwrap()
+}
+
+#[test]
+fn a_queued_message_keeps_its_files_until_it_goes_out() {
+    let home = Home::new();
+    let scenario = Scenario::claude().with_turn(held_turn());
+    FakeClaude::install(&home, &scenario.with_turn(says("Seen")));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    let other = upload(&thread.client, "Image 2", &png(2));
+    thread.send("Start");
+    let option_id = wait_for_approval(&thread);
+    let queued = try_send(&thread, "[Image 1]", Some(FollowUp::Queue), refs(&[&shot])).unwrap();
+    let edit = |text: &str, attachments| {
+        let body = RequestBody::ThreadQueueEdit {
+            thread_id: thread.thread_id.clone(),
+            item_id: queued.clone(),
+            text: text.to_owned(),
+            attachments,
+        };
+        assert_eq!(
+            ask(&thread.client, body),
+            Ok(ResponseBody::ThreadQueueEdited)
+        );
+    };
+    let wait_for_queue = |text: &str, file: &StoredAttachment| {
+        let expected = json!([{ "id": queued, "text": text, "attachments": [file] }]);
+        let (client, _) = home.connect();
+        wait_for_record(&client, THREAD_QUEUE_RECORD_KIND, &thread.thread_id, |it| {
+            it["messages"] == expected
+        });
+    };
+    // Changing only the text leaves the files.
+    edit("Look: [Image 1]", None);
+    wait_for_queue("Look: [Image 1]", &shot);
+    edit("Look: [Image 2]", Some(refs(&[&other])));
+    wait_for_queue("Look: [Image 2]", &other);
+    // The one that the queue has no more goes, and the one it has stays.
+    let (shot, waiting) = (
+        path_of(&thread.client, &shot).unwrap(),
+        path_of(&thread.client, &other).unwrap(),
+    );
+    home.advance_clock(DAY);
+    wait_for("the end of the first file", || {
+        (!shot.exists()).then_some(())
+    });
+    assert!(waiting.is_file());
+
+    let approve = RequestBody::ApprovalAnswer {
+        thread_id: thread.thread_id.clone(),
+        request_id: HarnessRequestId::new("hold"),
+        option_id,
+        message: None,
+    };
+    ask(&thread.client, approve).unwrap();
+    let items = thread.wait_for_turns(2);
+    assert_eq!(
+        files_of(&items, "Look: [Image 2]"),
+        [Attachment::Content(other)]
+    );
+    assert_eq!(claude_was_sent(&home)[1]["type"], "image");
+}
+
+#[test]
+fn a_message_that_stop_takes_back_keeps_its_files() {
+    let home = Home::new();
+    FakeClaude::install(&home, &Scenario::claude().with_turn(held_turn()));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    thread.send("Start");
+    wait_for_approval(&thread);
+    let steer = refs(&[&shot]);
+    try_send(&thread, "[Image 1]", Some(FollowUp::Steer), steer).unwrap();
+    let stop = RequestBody::ThreadStop {
+        thread_id: thread.thread_id.clone(),
+    };
+    ask(&thread.client, stop).unwrap();
+    let (client, _) = home.connect();
+    wait_for_record(&client, THREAD_QUEUE_RECORD_KIND, &thread.thread_id, |it| {
+        it["messages"][0]["text"] == "[Image 1]"
+            && it["messages"][0]["attachments"] == json!([shot])
+    });
+}
+
+#[test]
+fn a_steer_and_a_message_that_interrupts_carry_their_files() {
+    let home = Home::new();
+    let steered = held_turn().with_action(Action::ConsumeSteers);
+    let scenario = Scenario::claude().with_turn(steered);
+    let scenario = scenario.with_turn(held_turn()).with_turn(says("Seen"));
+    FakeClaude::install(&home, &scenario);
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    thread.send("Start");
+    wait_for_approval(&thread);
+    let steer = refs(&[&shot]);
+    try_send(&thread, "Steer [Image 1]", Some(FollowUp::Steer), steer).unwrap();
+    wait_for("the steer", || {
+        let sent = claude_was_sent(&home);
+        (sent[0]["text"] == "Steer [Image 1]").then_some(())
+    });
+    assert_eq!(claude_was_sent(&home)[1]["type"], "image");
+
+    let instead = RequestBody::ThreadInterruptAndSend {
+        thread_id: thread.thread_id.clone(),
+        text: "Instead [Image 1]".to_owned(),
+        attachments: refs(&[&shot]),
+    };
+    ask(&thread.client, instead).unwrap();
+    wait_for("the message", || {
+        let sent = claude_was_sent(&home);
+        (sent[0]["text"] == "Instead [Image 1]").then_some(())
+    });
+    assert_eq!(claude_was_sent(&home)[1]["type"], "image");
+    let kept = [Attachment::Content(shot)];
+    let items = thread.items();
+    assert_eq!(files_of(&items, "Steer [Image 1]"), kept);
+}
+
+#[test]
+fn a_handoff_tells_the_next_agent_where_the_files_are() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen"]));
+    let pi = FakePi::install(&home, &pi_scenario(&["Hello"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    send(&thread, "[Image 1]", &[&shot]);
+    thread.wait_for_turns(1);
+
+    thread.set(on_profile("pi"));
+    thread.send("Go on");
+    thread.wait_for_turns(2);
+    let path = path_of(&thread.client, &shot).unwrap();
+    let told = format!("[Image 1]\nAttached: {}", path.display());
+    let prompts = pi.prompts();
+    assert!(prompts[0].contains(&told), "{prompts:?}");
+}
+
+#[test]
+fn a_fork_and_a_rewind_keep_the_files() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen", "Done"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    let kept = [Attachment::Content(shot.clone())];
+    let first = send(&thread, "[Image 1]", &[&shot]);
+    thread.wait_for_turns(1);
+
+    let fork = thread.fork(first.clone(), None);
+    let fork = Follower::follow(home.connect().0, fork.id);
+    let items = fork.wait_until("the copied message", |items| {
+        items
+            .iter()
+            .any(|it| matches!(it.kind, ItemKind::UserMessage { .. }))
+    });
+    assert_eq!(files_of(&items, "[Image 1]"), kept);
+
+    let rewind = RequestBody::ThreadRewind {
+        thread_id: thread.thread_id.clone(),
+        target_item_id: first,
+        mode: RewindMode::ConversationOnly,
+    };
+    ask(&thread.client, rewind).unwrap();
+    let items = thread.wait_until("the Rewind", |items| {
+        items
+            .iter()
+            .any(|it| matches!(it.kind, ItemKind::Rewind { .. }))
+    });
+    assert_eq!(files_of(&items, "[Image 1]"), kept);
+
+    // The file goes a day after the last of the two Threads that have it.
+    delete(&thread.client, &thread.thread_id);
+    home.advance_clock(2 * DAY);
+    let path = path_of(&fork.client, &shot).unwrap();
+    assert!(path.is_file());
+    delete(&fork.client, &fork.thread_id);
+    home.advance_clock(23 * HOUR);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(path.is_file());
+    home.advance_clock(HOUR);
+    wait_for("the end of the file", || (!path.exists()).then_some(()));
+    assert_eq!(
+        path_of(&fork.client, &shot),
+        Err(ErrorCode::UnknownAttachment)
+    );
+}
+
+#[test]
+fn a_file_goes_a_day_after_the_draft_that_had_it() {
+    let home = Home::new();
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let (client, id) = (&thread.client, &thread.thread_id);
+    let shot = upload(client, "Image 1", &png(1));
+    let renamed = upload(client, "same.png", &png(1));
+    let path = path_of(client, &shot).unwrap();
+    set_draft(client, id, "[Image 1]", Some(refs(&[&shot]))).unwrap();
+
+    // The other name was never used. The file stays for the first.
+    home.advance_clock(DAY);
+    wait_for("the end of the unused name", || {
+        path_of(client, &renamed).is_err().then_some(())
+    });
+    assert!(path.is_file());
+
+    set_draft(client, id, "Never mind", Some(Vec::new())).unwrap();
+    home.advance_clock(23 * HOUR);
+    // Another upload counts as new.
+    assert_eq!(upload(client, "Image 1", &png(1)), shot);
+    home.advance_clock(23 * HOUR);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(path.is_file());
+    home.advance_clock(HOUR);
+    wait_for("the end of the file", || (!path.exists()).then_some(()));
+}
+
+#[test]
+fn a_file_that_came_due_while_steady_was_away_goes_when_it_starts() {
+    let home = Home::new();
+    let steady = start(&home);
+    let (client, _) = home.connect();
+    let old = upload(&client, "old.txt", b"old");
+    home.advance_clock(12 * HOUR);
+    let new = upload(&client, "new.txt", b"new");
+    let (old_path, new_path) = (
+        path_of(&client, &old).unwrap(),
+        path_of(&client, &new).unwrap(),
+    );
+    drop(client);
+    drop(steady);
+    // As a crash between writing a file and recording it leaves.
+    let unrecorded = home.paths().data.join("attachments").join("unfinished");
+    fs::write(&unrecorded, "half").unwrap();
+
+    home.advance_clock(12 * HOUR);
+    let _steady = start(&home);
+    wait_for("the end of the old file", || {
+        (!old_path.exists() && !unrecorded.exists()).then_some(())
+    });
+    assert!(new_path.is_file());
+    let (client, _) = home.connect();
+    assert_eq!(path_of(&client, &old), Err(ErrorCode::UnknownAttachment));
+    home.advance_clock(12 * HOUR);
+    wait_for("the end of the new file", || {
+        (!new_path.exists()).then_some(())
+    });
+}

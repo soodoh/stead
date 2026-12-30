@@ -7,6 +7,7 @@ import type {
 	Entry,
 	EntryBody,
 	HandoffReason,
+	ImageDimensions,
 	IndexChange,
 	IndexRecord,
 	InterruptReason,
@@ -193,6 +194,36 @@ export function decodeResolution(value: unknown): Resolution | undefined {
 	return out;
 }
 
+function decodeImageDimensions(value: unknown): ImageDimensions | undefined {
+	if (!isRecord(value) || !isU32(value.width) || !isU32(value.height)) {
+		return undefined;
+	}
+	return { width: value.width, height: value.height };
+}
+
+function decodeStoredAttachment(
+	value: Record<string, unknown>,
+): Attachment | undefined {
+	const dimensions = decodeOptional(value.dimensions, decodeImageDimensions);
+	if (
+		typeof value.content_ref !== "string" ||
+		typeof value.name !== "string" ||
+		typeof value.media_type !== "string" ||
+		!isNonNegativeSafeInt(value.size) ||
+		!dimensions.ok
+	) {
+		return undefined;
+	}
+	return {
+		type: "content",
+		content_ref: value.content_ref,
+		name: value.name,
+		media_type: value.media_type,
+		size: value.size,
+		...(dimensions.value !== undefined ? { dimensions: dimensions.value } : {}),
+	};
+}
+
 function decodeAttachment(value: unknown): Attachment | undefined {
 	if (!isRecord(value) || typeof value.type !== "string") {
 		return undefined;
@@ -203,9 +234,7 @@ function decodeAttachment(value: unknown): Attachment | undefined {
 				? { type: "path", path: value.path }
 				: undefined;
 		case "content":
-			return typeof value.content_ref === "string"
-				? { type: "content", content_ref: value.content_ref }
-				: undefined;
+			return decodeStoredAttachment(value);
 		default:
 			return undefined;
 	}

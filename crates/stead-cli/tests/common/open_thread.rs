@@ -316,6 +316,7 @@ pub fn send(text: &str) -> RequestBody {
         thread_id: ThreadId::new(THREAD),
         text: text.to_owned(),
         follow_up: None,
+        attachments: Vec::new(),
     }
 }
 

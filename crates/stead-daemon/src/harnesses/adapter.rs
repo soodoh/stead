@@ -14,8 +14,8 @@ use stead_harness::launch::{
 use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
-    AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
-    CommandId, DeclaredModelOptions, Event, LaunchError, LaunchSettings, LaunchSpec,
+    AcpAdapter, Adapter, AdapterOutput, Anchor, Attachment, Capabilities, ClaudeAdapter, ClockTick,
+    Command, CommandId, DeclaredModelOptions, Event, LaunchError, LaunchSettings, LaunchSpec,
     NativeSessionId, OutputError, OutputStream, PiAdapter, StateBlob, StateError,
     TestedVersionRange,
 };
@@ -395,6 +395,16 @@ impl HarnessAdapter {
     /// [`Adapter::handle_command`].
     pub fn handle_command(&mut self, command: Command) {
         with!(self, adapter => adapter.handle_command(command));
+    }
+
+    /// [`Adapter::native_attachment`].
+    pub fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
+        with!(self, adapter => adapter.native_attachment(media_type, contents))
+    }
+
+    /// [`Adapter::knows_native_attachments`].
+    pub fn knows_native_attachments(&self) -> bool {
+        with!(self, adapter => adapter.knows_native_attachments())
     }
 
     /// [`Adapter::held_commands`].
