@@ -472,6 +472,9 @@ pub enum ItemKind {
         /// The Harness's name for the model it runs on, if the Harness says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// The prompt the Subagent was started with, when the Harness reported one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
         /// Where its work has got to.
         status: ItemStatus,
     },

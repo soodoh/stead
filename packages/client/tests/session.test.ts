@@ -350,6 +350,19 @@ describe("ClientSession (sans-IO core)", () => {
 		expect(isMutatingRequest({ type: "thread_list" })).toBe(false);
 		expect(
 			isMutatingRequest({
+				type: "thread_search",
+				query: "cafe",
+			}),
+		).toBe(false);
+		expect(
+			isMutatingRequest({
+				type: "file_search",
+				cwd: "/code/stead",
+				query: "fsrc",
+			}),
+		).toBe(false);
+		expect(
+			isMutatingRequest({
 				type: "thread_diff",
 				thread_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
 				range: { type: "thread" },

@@ -25,8 +25,8 @@ use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
-    ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, RewindId, SubagentId, ThreadId,
-    TurnId,
+    ApprovalOptionId, HarnessRequestId, Item, ItemId, Origin, PromptAnswer, RewindId, SubagentId,
+    ThreadId, TurnId,
 };
 use crate::usage_report::{UsageReport, UsageReportRequest};
 use crate::{Timestamp, UuidV7};
@@ -45,6 +45,18 @@ pub const MAX_TITLE_LEN: usize = 1024;
 /// The longest unified diff patch a [`ResponseBody::ThreadDiff`] carries before truncating, in
 /// bytes of UTF-8: 4 MiB.
 pub const MAX_DIFF_LEN: usize = 4 * 1024 * 1024;
+
+/// Default maximum number of hits returned by [`RequestBody::ThreadSearch`].
+pub const DEFAULT_SEARCH_LIMIT: u32 = 50;
+
+/// Hard upper bound on hits returned by [`RequestBody::ThreadSearch`].
+pub const MAX_SEARCH_LIMIT: u32 = 200;
+
+/// Default maximum number of matches returned by [`RequestBody::FileSearch`].
+pub const DEFAULT_FILE_SEARCH_LIMIT: u32 = 50;
+
+/// Hard upper bound on matches returned by [`RequestBody::FileSearch`].
+pub const MAX_FILE_SEARCH_LIMIT: u32 = 200;
 
 /// A request from the client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +230,48 @@ pub enum RequestBody {
     },
     /// Asks for every Thread. Steady answers [`ResponseBody::ThreadList`].
     ThreadList,
+    /// Searches across every Thread log (active, archived, migrated, workflow, and Subagent
+    /// content) using SQLite FTS5 trigram search, with a capped scan fallback for queries shorter
+    /// than 3 characters. Steady answers [`ResponseBody::ThreadSearchResults`].
+    ThreadSearch {
+        /// Query text to search for (case- and diacritic-insensitive substring match).
+        query: String,
+        /// Restrict results to Threads belonging to this Project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        /// Restrict results to items recorded under this Harness id (such as `"claude"` or `"pi"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        /// Restrict results to items of these searchable kinds. Empty includes every kind.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<SearchItemKind>>"))]
+        kinds: Vec<SearchItemKind>,
+        /// Restrict results to items with this origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
+        /// Maximum number of hits to return. Defaults to [`DEFAULT_SEARCH_LIMIT`] and is capped
+        /// at [`MAX_SEARCH_LIMIT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Fuzzy-matches file paths across a Project or Worktree while honouring `.gitignore`. Steady
+    /// answers [`ResponseBody::FileSearchResults`].
+    FileSearch {
+        /// The Project to search. Either `project_id` or `cwd` must be given; when both are
+        /// given, `cwd` selects the Worktree (or subdirectory) within that Project to search.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        /// An absolute path to a Project checkout or Worktree directory to search.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Fuzzy query to match against paths relative to the search root. An empty query returns
+        /// paths in sorted order up to `limit`.
+        query: String,
+        /// Maximum number of matches to return. Defaults to [`DEFAULT_FILE_SEARCH_LIMIT`] and is
+        /// capped at [`MAX_FILE_SEARCH_LIMIT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     /// Sends a Thread's agent a message. Steady answers [`ResponseBody::ThreadSent`] once it has
     /// the message, which is before the Harness does.
     ///
@@ -767,6 +821,8 @@ impl RequestBody {
             | Self::TerminalResize { .. }
             | Self::TerminalPalette { .. }
             | Self::ThreadList
+            | Self::ThreadSearch { .. }
+            | Self::FileSearch { .. }
             | Self::ThreadDiff { .. }
             | Self::SettingsSchema
             | Self::SettingsText
@@ -833,6 +889,69 @@ impl RequestBody {
             Self::TestIncrement => true,
         }
     }
+}
+
+/// Which searchable item kind a [`RequestBody::ThreadSearch`] filters by or returns in a hit.
+///
+/// Later work may add kinds, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SearchItemKind {
+    /// A [`UserMessage`](crate::thread_log::ItemKind::UserMessage).
+    UserMessage,
+    /// An [`AssistantMessage`](crate::thread_log::ItemKind::AssistantMessage), including Subagent
+    /// messages and results.
+    AssistantMessage,
+    /// A [`Plan`](crate::thread_log::ItemKind::Plan).
+    Plan,
+    /// A [`SubagentStarted`](crate::thread_log::ItemKind::SubagentStarted) description and prompt.
+    SubagentPrompt,
+    /// A [`ToolCall`](crate::thread_log::ItemKind::ToolCall) input (never its output).
+    ToolCall,
+}
+
+/// One match returned by [`RequestBody::ThreadSearch`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ThreadSearchHit {
+    /// The Thread containing the matching item.
+    pub thread_id: ThreadId,
+    /// The Thread's title, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+    /// The Project the Thread belongs to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    /// Whether the Thread is currently archived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+    pub archived: bool,
+    /// The matching item's id.
+    pub item_id: ItemId,
+    /// The Subagent scope containing the item, if it belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SubagentId>,
+    /// Which searchable kind the item has.
+    pub kind: SearchItemKind,
+    /// How the item entered the Thread log.
+    pub origin: Origin,
+    /// The Harness id that produced the item, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// A short excerpt around the match, drawn from the Thread log (never stored in FTS5).
+    pub snippet: String,
+}
+
+/// One fuzzy file-path match returned by [`RequestBody::FileSearch`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct FileSearchMatch {
+    /// Path relative to the searched Project or Worktree root, using `/` separators.
+    pub path: String,
+    /// Fuzzy match score (higher is better). `0` for an empty query.
+    pub score: i32,
 }
 
 /// What a [`RequestBody::ThreadRewind`] takes back.
@@ -1180,6 +1299,25 @@ pub enum ResponseBody {
         /// Every Thread, in the order they were created in.
         threads: Vec<Thread>,
     },
+    /// The answer to [`RequestBody::ThreadSearch`].
+    ThreadSearchResults {
+        /// Matching items, ranked by relevance (FTS5 BM25) or newest-first for the short-query
+        /// fallback scan.
+        hits: Vec<ThreadSearchHit>,
+        /// Whether the search hit the scan or result cap and more matches may exist.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        truncated: bool,
+    },
+    /// The answer to [`RequestBody::FileSearch`].
+    FileSearchResults {
+        /// Matching file paths ordered by descending score, then lexicographically by path.
+        matches: Vec<FileSearchMatch>,
+        /// Whether more matching files exist past the requested limit or scan cap.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        truncated: bool,
+    },
     /// The answer to [`RequestBody::ThreadSend`], [`RequestBody::ThreadInterruptAndSend`] and
     /// [`RequestBody::ThreadQueueSendNow`].
     ThreadSent {
@@ -1447,8 +1585,9 @@ pub enum ErrorCode {
     /// be used as a fork point or rewind target, such as one that was already rewound or belongs
     /// to a Subagent scope.
     InvalidItem,
-    /// A `thread_create` or `terminal_open` has a `cwd` that isn't an absolute path to a
-    /// directory.
+    /// A `thread_create`, `terminal_open` or `file_search` has a `cwd` that isn't an absolute path
+    /// to a directory (or `file_search` omitted both `project_id` and `cwd`, or failed to list
+    /// files).
     InvalidCwd,
     /// A `thread_create` or `thread_fork` has a title that is blank or longer than
     /// [`MAX_TITLE_LEN`].
@@ -1517,11 +1656,11 @@ pub enum ErrorCode {
     /// A `project_add`, `project_clone` or `project_move` points to a repository that is already
     /// a Project.
     ProjectExists,
-    /// A `project_add`, `project_clone` or `project_move` has a path that isn't an absolute path
-    /// to a directory (or, for `project_clone`, a valid absolute destination path).
+    /// A `project_add`, `project_clone`, `project_move` or `file_search` has a path that isn't an
+    /// absolute path to a directory (or, for `project_clone`, a valid absolute destination path).
     InvalidProjectPath,
-    /// A `project_add`, `project_move`, file-inclusive `thread_rewind` or `thread_diff` points to
-    /// a directory that isn't a git repository.
+    /// A `project_add`, `project_move`, file-inclusive `thread_rewind`, `thread_diff` or
+    /// `file_search` points to a directory that isn't a git repository.
     NotAGitRepository,
     /// A `project_remove` without `force` names a Project that still has Threads.
     ProjectHasThreads,
@@ -1553,7 +1692,8 @@ pub enum ErrorCode {
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
     /// A `thread_create` has a `workspace` that it can't have: its `cwd` is in no Project, or the
-    /// existing Worktree it names isn't one of that Project's.
+    /// existing Worktree it names isn't one of that Project's. Or a `file_search` gives both
+    /// `project_id` and `cwd` for a directory outside that Project.
     InvalidWorkspace,
     /// Steady couldn't make a Worktree for a `thread_create`, such as when its base ref doesn't
     /// exist, or couldn't make a missing one again for a `terminal_open` or `terminal_restart`.

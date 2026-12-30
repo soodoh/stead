@@ -343,6 +343,19 @@ export type Epoch = Ulid;
 export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
 
 /**
+ * One fuzzy file-path match returned by [`RequestBody::FileSearch`].
+ */
+export type FileSearchMatch = { 
+/**
+ * Path relative to the searched Project or Worktree root, using `/` separators.
+ */
+path: string, 
+/**
+ * Fuzzy match score (higher is better). `0` for an empty query.
+ */
+score: number, };
+
+/**
  * What becomes of a message that is sent while a Thread works.
  */
 export type FollowUp = "steer" | "queue";
@@ -815,6 +828,10 @@ harness_ids: Array<HarnessSubagentId>,
  * The Harness's name for the model it runs on, if the Harness says.
  */
 model?: string | null, 
+/**
+ * The prompt the Subagent was started with, when the Harness reported one.
+ */
+prompt?: string | null, 
 /**
  * Where its work has got to.
  */
@@ -1620,7 +1637,51 @@ thread_id: ThreadId, } | { "type": "thread_resume_at_reset",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "thread_list" } | { "type": "thread_send", 
+thread_id: ThreadId, } | { "type": "thread_list" } | { "type": "thread_search", 
+/**
+ * Query text to search for (case- and diacritic-insensitive substring match).
+ */
+query: string, 
+/**
+ * Restrict results to Threads belonging to this Project.
+ */
+project_id?: ProjectId | null, 
+/**
+ * Restrict results to items recorded under this Harness id (such as `"claude"` or `"pi"`).
+ */
+harness?: string | null, 
+/**
+ * Restrict results to items of these searchable kinds. Empty includes every kind.
+ */
+kinds?: Array<SearchItemKind>, 
+/**
+ * Restrict results to items with this origin.
+ */
+origin?: Origin | null, 
+/**
+ * Maximum number of hits to return. Defaults to [`DEFAULT_SEARCH_LIMIT`] and is capped
+ * at [`MAX_SEARCH_LIMIT`].
+ */
+limit?: number | null, } | { "type": "file_search", 
+/**
+ * The Project to search. Either `project_id` or `cwd` must be given; when both are
+ * given, `cwd` selects the Worktree (or subdirectory) within that Project to search.
+ */
+project_id?: ProjectId | null, 
+/**
+ * An absolute path to a Project checkout or Worktree directory to search.
+ */
+cwd?: string | null, 
+/**
+ * Fuzzy query to match against paths relative to the search root. An empty query returns
+ * paths in sorted order up to `limit`.
+ */
+query: string, 
+/**
+ * Maximum number of matches to return. Defaults to [`DEFAULT_FILE_SEARCH_LIMIT`] and is
+ * capped at [`MAX_FILE_SEARCH_LIMIT`].
+ */
+limit?: number | null, } | { "type": "thread_send", 
 /**
  * The Thread.
  */
@@ -2086,7 +2147,24 @@ thread: Thread, } | { "type": "thread_list",
 /**
  * Every Thread, in the order they were created in.
  */
-threads: Array<Thread>, } | { "type": "thread_sent", 
+threads: Array<Thread>, } | { "type": "thread_search_results", 
+/**
+ * Matching items, ranked by relevance (FTS5 BM25) or newest-first for the short-query
+ * fallback scan.
+ */
+hits: Array<ThreadSearchHit>, 
+/**
+ * Whether the search hit the scan or result cap and more matches may exist.
+ */
+truncated?: boolean | null, } | { "type": "file_search_results", 
+/**
+ * Matching file paths ordered by descending score, then lexicographically by path.
+ */
+matches: Array<FileSearchMatch>, 
+/**
+ * Whether more matching files exist past the requested limit or scan cap.
+ */
+truncated?: boolean | null, } | { "type": "thread_sent", 
 /**
  * The message's `user_message` item. One that is `queued` is in the Thread's
  * [queue](crate::thread::ThreadQueue) under this id, and gets the item once it is sent.
@@ -2239,6 +2317,13 @@ export type RewindMode = "conversation_only" | "files_too";
  * The id of a Run: one execution of a Workflow.
  */
 export type RunId = string;
+
+/**
+ * Which searchable item kind a [`RequestBody::ThreadSearch`] filters by or returns in a hit.
+ *
+ * Later work may add kinds, so matches outside this crate need a wildcard arm.
+ */
+export type SearchItemKind = "user_message" | "assistant_message" | "plan" | "subagent_prompt" | "tool_call";
 
 /**
  * The value of a secret. Its `Debug` form doesn't give it away.
@@ -2982,6 +3067,51 @@ held?: boolean | null, };
  * What a linked Thread is to the Thread that links it.
  */
 export type ThreadRelation = "delegated";
+
+/**
+ * One match returned by [`RequestBody::ThreadSearch`].
+ */
+export type ThreadSearchHit = { 
+/**
+ * The Thread containing the matching item.
+ */
+thread_id: ThreadId, 
+/**
+ * The Thread's title, if it has one.
+ */
+thread_title?: string | null, 
+/**
+ * The Project the Thread belongs to, if any.
+ */
+project_id?: ProjectId | null, 
+/**
+ * Whether the Thread is currently archived.
+ */
+archived?: boolean | null, 
+/**
+ * The matching item's id.
+ */
+item_id: ItemId, 
+/**
+ * The Subagent scope containing the item, if it belongs to one.
+ */
+scope?: SubagentId | null, 
+/**
+ * Which searchable kind the item has.
+ */
+kind: SearchItemKind, 
+/**
+ * How the item entered the Thread log.
+ */
+origin: Origin, 
+/**
+ * The Harness id that produced the item, when known.
+ */
+harness?: string | null, 
+/**
+ * A short excerpt around the match, drawn from the Thread log (never stored in FTS5).
+ */
+snippet: string, };
 
 /**
  * What a Thread is doing.

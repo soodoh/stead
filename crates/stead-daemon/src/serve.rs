@@ -672,6 +672,7 @@ impl Recovery for Steady {
         let now = (self.options.clock)();
         database
             .write(move |tx| {
+                crate::database::search::backfill(tx)?;
                 crate::threads::index::publish_all(tx, &profiles, now)?;
                 crate::database::open_requests::publish_all(tx, now)?;
                 crate::database::open_items::publish_all(tx, now)?;
