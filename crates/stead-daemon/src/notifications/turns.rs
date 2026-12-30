@@ -20,7 +20,7 @@
 //! failed instead.
 //!
 //! All of it is in the database, so it goes on after a restart. What starts and ends a hold is noted
-//! as it happens, because it can all be over by the time that [`settle`] looks.
+//! as it happens, because it can all be over by the time that the monitor looks.
 
 use std::time::Duration;
 
