@@ -689,6 +689,51 @@ fn filters_short_queries_archived_workflow_migrated_and_deletion_cleanup() {
             .any(|h| h.item_id.as_str() == "pi-decomp-1")
     );
 
+    // Queries consisting solely of combining marks (or combining marks separated by whitespace)
+    // fold to empty/blank and must return zero hits instead of matching every indexed item.
+    for query in ["\u{0301}", "\u{0300}\u{0301}", "\u{0301} \u{0302}"] {
+        let (hits, truncated) = search(&client, query, None, None, vec![], None, None);
+        assert!(hits.is_empty(), "query {query:?} matched {hits:?}");
+        assert!(!truncated, "query {query:?} reported truncated");
+    }
+
+    // Multi-line / repeated-space matches past char 200 center the snippet on the match.
+    let long_multiline = format!(
+        "{} line_one_marker\nline_two_marker {}",
+        "prefix ".repeat(35),
+        "suffix ".repeat(35)
+    );
+    append_item(
+        steady.database(),
+        &pi_thread.thread_id,
+        "pi-multiline-1",
+        Origin::Live,
+        None,
+        ItemKind::UserMessage {
+            text: long_multiline,
+            attachments: Vec::new(),
+            withdrawn: false,
+            sender: None,
+        },
+    );
+    let (nl_hits, _) = search(
+        &client,
+        "line_one_marker\nline_two_marker",
+        None,
+        None,
+        vec![],
+        None,
+        None,
+    );
+    assert_eq!(nl_hits.len(), 1);
+    assert!(
+        nl_hits[0]
+            .snippet
+            .contains("line_one_marker line_two_marker"),
+        "snippet did not center on match: {:?}",
+        nl_hits[0].snippet
+    );
+
     // Deleting a Thread removes its FTS5 rows and hits while leaving others intact.
     let del_req = client.request(RequestBody::ThreadDelete {
         thread_id: claude_thread.thread_id.clone(),

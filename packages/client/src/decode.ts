@@ -695,11 +695,13 @@ export function decodeItem(value: unknown): Item | undefined {
 		case "subagent_started": {
 			const harnessIds = decodeArray(value.harness_ids, decodeString);
 			const model = decodeOptionalString(value.model);
+			const prompt = decodeOptionalString(value.prompt);
 			if (
 				typeof value.subagent_id !== "string" ||
 				typeof value.description !== "string" ||
 				harnessIds === undefined ||
 				!model.ok ||
+				!prompt.ok ||
 				!isOneOf(ITEM_STATUSES, value.status)
 			) {
 				return undefined;
@@ -711,6 +713,7 @@ export function decodeItem(value: unknown): Item | undefined {
 				description: value.description,
 				harness_ids: harnessIds,
 				...(model.value !== undefined ? { model: model.value } : {}),
+				...(prompt.value !== undefined ? { prompt: prompt.value } : {}),
 				status: value.status,
 			};
 		}

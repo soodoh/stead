@@ -173,7 +173,8 @@ fn file_search_honours_gitignore_worktrees_and_fuzzy_ranking() {
         other => panic!("expected FileSearchResults, got {other:?}"),
     }
 
-    // Truncated flag is set when limit trims matches.
+    // Truncated flag is set when limit trims matches, and limit 0 reports truncated only when at
+    // least one file actually matches.
     let capped_req = client.request(RequestBody::FileSearch {
         project_id: Some(project_id.clone()),
         cwd: None,
@@ -184,6 +185,45 @@ fn file_search_honours_gitignore_worktrees_and_fuzzy_ranking() {
         Outcome::Result(ResponseBody::FileSearchResults { matches, truncated }) => {
             assert!(truncated);
             assert_eq!(matches.len(), 2);
+        }
+        other => panic!("expected FileSearchResults, got {other:?}"),
+    }
+    let zero_no_match = client.request(RequestBody::FileSearch {
+        project_id: Some(project_id.clone()),
+        cwd: None,
+        query: "zzz_nonexistent".to_owned(),
+        limit: Some(0),
+    });
+    match outcome(&client, zero_no_match) {
+        Outcome::Result(ResponseBody::FileSearchResults { matches, truncated }) => {
+            assert!(matches.is_empty());
+            assert!(!truncated);
+        }
+        other => panic!("expected FileSearchResults, got {other:?}"),
+    }
+    let zero_with_match = client.request(RequestBody::FileSearch {
+        project_id: Some(project_id.clone()),
+        cwd: None,
+        query: "main".to_owned(),
+        limit: Some(0),
+    });
+    match outcome(&client, zero_with_match) {
+        Outcome::Result(ResponseBody::FileSearchResults { matches, truncated }) => {
+            assert!(matches.is_empty());
+            assert!(truncated);
+        }
+        other => panic!("expected FileSearchResults, got {other:?}"),
+    }
+    let zero_empty_query = client.request(RequestBody::FileSearch {
+        project_id: Some(project_id.clone()),
+        cwd: None,
+        query: String::new(),
+        limit: Some(0),
+    });
+    match outcome(&client, zero_empty_query) {
+        Outcome::Result(ResponseBody::FileSearchResults { matches, truncated }) => {
+            assert!(matches.is_empty());
+            assert!(truncated);
         }
         other => panic!("expected FileSearchResults, got {other:?}"),
     }

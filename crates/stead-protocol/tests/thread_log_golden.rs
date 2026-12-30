@@ -552,12 +552,9 @@ fn subagent_started_by_another_subagent() {
         "create_subagent_started_with_model",
         started(Some("claude-haiku-5-5".to_owned()), None),
     );
-    let with_prompt = started(None, Some("Check edge cases".to_owned()));
-    let encoded = serde_json::to_value(&with_prompt).unwrap();
-    assert_eq!(encoded["body"]["item"]["prompt"], "Check edge cases");
-    assert_eq!(
-        serde_json::from_value::<Entry>(encoded).unwrap(),
-        with_prompt
+    golden(
+        "create_subagent_started_with_prompt",
+        started(None, Some("Check edge cases".to_owned())),
     );
 }
 

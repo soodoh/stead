@@ -240,11 +240,11 @@ pub fn list_files(
 /// Fuzzy-matches and ranks `files` against `query`, returning at most `limit` matches and whether
 /// additional matches were truncated.
 pub fn match_files(files: &[String], query: &str, limit: usize) -> (Vec<FileSearchMatch>, bool) {
-    if limit == 0 {
-        return (Vec::new(), !files.is_empty());
-    }
     let trimmed = query.trim();
     if trimmed.is_empty() {
+        if limit == 0 {
+            return (Vec::new(), !files.is_empty());
+        }
         let mut sorted: Vec<&str> = files.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         let truncated = sorted.len() > limit;
@@ -260,8 +260,21 @@ pub fn match_files(files: &[String], query: &str, limit: usize) -> (Vec<FileSear
     }
 
     let query_lower: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
+    let needle: String = query_lower.iter().collect();
+    if limit == 0 {
+        let has_match = if query_lower.len() > MAX_FUZZY_QUERY_CHARS {
+            files
+                .iter()
+                .any(|path| path.to_lowercase().contains(&needle))
+        } else {
+            files.iter().any(|path| {
+                let lower_chars: Vec<char> = path.chars().flat_map(char::to_lowercase).collect();
+                is_subsequence(&lower_chars, &query_lower)
+            })
+        };
+        return (Vec::new(), has_match);
+    }
     let mut scored: Vec<(&str, i32)> = if query_lower.len() > MAX_FUZZY_QUERY_CHARS {
-        let needle: String = query_lower.iter().collect();
         files
             .iter()
             .filter_map(|path| {
@@ -272,7 +285,6 @@ pub fn match_files(files: &[String], query: &str, limit: usize) -> (Vec<FileSear
             })
             .collect()
     } else {
-        let needle: String = query_lower.iter().collect();
         files
             .iter()
             .filter_map(|path| {

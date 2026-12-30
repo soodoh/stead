@@ -226,9 +226,16 @@ pub fn query(
             truncated: false,
         });
     }
-    let folded_query = fold_string(trimmed);
+    let folded_owned = fold_string(trimmed);
+    let folded_query = folded_owned.trim();
+    if folded_query.is_empty() {
+        return Ok(SearchResults {
+            hits: Vec::new(),
+            truncated: false,
+        });
+    }
     if folded_query.chars().count() < 3 {
-        query_short_fallback(connection, profiles, params, trimmed, &folded_query, limit)
+        query_short_fallback(connection, profiles, params, trimmed, folded_query, limit)
     } else {
         query_fts(connection, profiles, params, trimmed, limit)
     }
@@ -742,13 +749,15 @@ pub(crate) fn build_snippet(text: &str, query: &str) -> String {
     if total_chars <= MAX_SNIPPET_CHARS {
         return collapsed;
     }
-    let start_char = find_folded_char_range(&collapsed, query).map_or(0, |(start, end)| {
-        let match_len = end.saturating_sub(start);
-        let pad = MAX_SNIPPET_CHARS.saturating_sub(match_len) / 2;
-        start
-            .saturating_sub(pad)
-            .min(total_chars.saturating_sub(MAX_SNIPPET_CHARS))
-    });
+    let collapsed_query = collapse_whitespace(query);
+    let start_char =
+        find_folded_char_range(&collapsed, &collapsed_query).map_or(0, |(start, end)| {
+            let match_len = end.saturating_sub(start);
+            let pad = MAX_SNIPPET_CHARS.saturating_sub(match_len) / 2;
+            start
+                .saturating_sub(pad)
+                .min(total_chars.saturating_sub(MAX_SNIPPET_CHARS))
+        });
     let end_char = (start_char + MAX_SNIPPET_CHARS).min(total_chars);
     let slice: String = collapsed
         .chars()
@@ -1012,6 +1021,20 @@ mod tests {
         assert!(snippet.contains("CAFÉ au lait"), "got: {snippet}");
         assert!(snippet.starts_with('…') && snippet.ends_with('…'));
         assert_eq!(fts_phrase_query("a\"b-c*d"), "\"a\"\"b-c*d\"");
+
+        let multiline = format!(
+            "{} alpha\nbeta {} gamma\t\tdelta {}",
+            "prefix ".repeat(35),
+            "middle ".repeat(35),
+            "suffix ".repeat(35)
+        );
+        let nl_snippet = build_snippet(&multiline, "alpha\nbeta");
+        assert!(nl_snippet.contains("alpha beta"), "got: {nl_snippet}");
+        assert!(nl_snippet.starts_with('…') && nl_snippet.ends_with('…'));
+
+        let ws_snippet = build_snippet(&multiline, "gamma  delta");
+        assert!(ws_snippet.contains("gamma delta"), "got: {ws_snippet}");
+        assert!(ws_snippet.starts_with('…') && ws_snippet.ends_with('…'));
     }
 
     #[test]

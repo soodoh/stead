@@ -1585,8 +1585,9 @@ pub enum ErrorCode {
     /// be used as a fork point or rewind target, such as one that was already rewound or belongs
     /// to a Subagent scope.
     InvalidItem,
-    /// A `thread_create` or `terminal_open` has a `cwd` that isn't an absolute path to a
-    /// directory.
+    /// A `thread_create`, `terminal_open` or `file_search` has a `cwd` that isn't an absolute path
+    /// to a directory (or `file_search` omitted both `project_id` and `cwd`, or failed to list
+    /// files).
     InvalidCwd,
     /// A `thread_create` or `thread_fork` has a title that is blank or longer than
     /// [`MAX_TITLE_LEN`].
@@ -1655,11 +1656,11 @@ pub enum ErrorCode {
     /// A `project_add`, `project_clone` or `project_move` points to a repository that is already
     /// a Project.
     ProjectExists,
-    /// A `project_add`, `project_clone` or `project_move` has a path that isn't an absolute path
-    /// to a directory (or, for `project_clone`, a valid absolute destination path).
+    /// A `project_add`, `project_clone`, `project_move` or `file_search` has a path that isn't an
+    /// absolute path to a directory (or, for `project_clone`, a valid absolute destination path).
     InvalidProjectPath,
-    /// A `project_add`, `project_move`, file-inclusive `thread_rewind` or `thread_diff` points to
-    /// a directory that isn't a git repository.
+    /// A `project_add`, `project_move`, file-inclusive `thread_rewind`, `thread_diff` or
+    /// `file_search` points to a directory that isn't a git repository.
     NotAGitRepository,
     /// A `project_remove` without `force` names a Project that still has Threads.
     ProjectHasThreads,
@@ -1691,7 +1692,8 @@ pub enum ErrorCode {
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
     /// A `thread_create` has a `workspace` that it can't have: its `cwd` is in no Project, or the
-    /// existing Worktree it names isn't one of that Project's.
+    /// existing Worktree it names isn't one of that Project's. Or a `file_search` gives both
+    /// `project_id` and `cwd` for a directory outside that Project.
     InvalidWorkspace,
     /// Steady couldn't make a Worktree for a `thread_create`, such as when its base ref doesn't
     /// exist, or couldn't make a missing one again for a `terminal_open` or `terminal_restart`.

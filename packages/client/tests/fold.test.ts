@@ -125,6 +125,7 @@ const M2_KINDS: readonly ItemKind[] = [
 		description: "Review the diff",
 		harness_ids: ["toolu_2", "task-1"],
 		model: "claude-haiku-5-5",
+		prompt: "Check edge cases",
 		status: "in_progress",
 	},
 	{
@@ -653,6 +654,7 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 			"call_id",
 			"from_session_index",
 			"model",
+			"prompt",
 			"reason",
 			"options",
 			"window_tokens",
@@ -692,6 +694,27 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 			blocking: false,
 		});
 		expect(decodeItem({ ...question, blocking: "no" })).toBeUndefined();
+	});
+
+	test("subagent_started preserves optional prompt and rejects non-string prompt", () => {
+		const started = {
+			id: "a",
+			session_index: 0,
+			origin: "live",
+			type: "subagent_started",
+			subagent_id: "reviewer",
+			description: "Review the diff",
+			harness_ids: ["toolu_2"],
+			status: "in_progress",
+		};
+		expect(decodeItem(started)).not.toHaveProperty("prompt");
+		expect(decodeItem({ ...started, prompt: null })).not.toHaveProperty(
+			"prompt",
+		);
+		expect(
+			decodeItem({ ...started, prompt: "Check edge cases" }),
+		).toMatchObject({ prompt: "Check edge cases" });
+		expect(decodeItem({ ...started, prompt: 123 })).toBeUndefined();
 	});
 
 	test("a user message is the user's unless it names Stead as its sender", () => {
