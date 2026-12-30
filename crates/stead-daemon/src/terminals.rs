@@ -24,10 +24,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use stead_holder::client::{ClientError, HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -70,13 +70,20 @@ use open::{
 };
 use parked::ParkedViews;
 use runner::{
-    AttachedView, Closer, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle, RunnerInit,
-    RunnerOutcome, SPAWN_GRACE, connect_with_grace, is_gone, pty_size, remove_holder_files,
-    spawn_runner, stop_pty_holder, stop_pty_holder_socket, terminal_environment,
+    AttachedView, Closer, HolderLoss, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle,
+    RunnerInit, RunnerOutcome, SPAWN_GRACE, connect_with_grace, is_gone, persist_holder_loss,
+    pty_size, remove_holder_files, spawn_runner, stop_pty_holder, stop_pty_holder_socket,
+    terminal_environment,
 };
 
 /// How long an ephemeral Terminal may stay without any attached View before Steady ends it.
 pub const EPHEMERAL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Initial backoff before retrying a failed holder-loss database write.
+const HOLDER_LOSS_RETRY_INITIAL: Duration = Duration::from_millis(50);
+
+/// Maximum backoff between retries of a failed holder-loss database write.
+const HOLDER_LOSS_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Default PTY size when a spawn caller does not specify one: 80 columns by 24 rows.
 fn default_terminal_size() -> TerminalSize {
@@ -177,6 +184,8 @@ enum SupervisorEvent {
     ReprobeProfile(String),
     /// A runner thread exited; join it to reclaim OS resources.
     RunnerExited(JoinHandle<()>),
+    /// A holder-loss database write failed and must be retried while the Terminal stays intact.
+    RetryHolderLoss(Box<HolderLoss>),
     /// Steady is shutting down.
     Stop,
 }
@@ -478,9 +487,14 @@ impl Inner {
             entries.get(&terminal_id),
             Some(TerminalEntry::Live(handle)) if handle.id() == runner_id
         );
+        let mut retry_loss = None;
         if is_current {
             match outcome {
-                RunnerOutcome::Parked { mut views, restart } => {
+                RunnerOutcome::Parked {
+                    mut views,
+                    restart,
+                    pending_loss,
+                } => {
                     for event in inbox.try_iter() {
                         if let RunnerEvent::Command(command) = event {
                             views.apply(command);
@@ -492,6 +506,7 @@ impl Inner {
                     } else {
                         entries.insert(terminal_id, TerminalEntry::EndedWithoutHolder(views));
                     }
+                    retry_loss = pending_loss;
                 }
                 RunnerOutcome::Unreachable => {
                     for event in inbox.try_iter() {
@@ -507,6 +522,9 @@ impl Inner {
             }
         }
         drop(entries);
+        if let Some(loss) = retry_loss {
+            let _ = self.events.send(SupervisorEvent::RetryHolderLoss(loss));
+        }
         if let Some(thread) = self.runner_threads().remove(&runner_id) {
             let _ = self.events.send(SupervisorEvent::RunnerExited(thread));
         }
@@ -609,19 +627,99 @@ impl Drop for TerminalsRuntime {
     }
 }
 
+struct LossRetry {
+    loss: HolderLoss,
+    next_attempt: Instant,
+    backoff: Duration,
+}
+
+fn next_retry_wait(pending: &BTreeMap<TerminalId, LossRetry>, now: Instant) -> Option<Duration> {
+    pending
+        .values()
+        .map(|entry| entry.next_attempt.saturating_duration_since(now))
+        .min()
+}
+
+fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, LossRetry>) {
+    let now = Instant::now();
+    let due_ids: Vec<TerminalId> = pending
+        .iter()
+        .filter(|(_, entry)| entry.next_attempt <= now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for terminal_id in due_ids {
+        if inner.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(entry) = pending.get(&terminal_id) else {
+            continue;
+        };
+        let loss = entry.loss.clone();
+        let holder_id = loss.holder_id.clone();
+        let clock_now = (inner.context.clock)();
+        match inner
+            .context
+            .database
+            .write(move |tx| persist_holder_loss(tx, &loss, clock_now))
+        {
+            Ok(applied) => {
+                pending.remove(&terminal_id);
+                if applied {
+                    tracing::debug!(
+                        %terminal_id,
+                        %holder_id,
+                        "recorded Terminal holder loss on retry"
+                    );
+                } else {
+                    tracing::debug!(
+                        %terminal_id,
+                        %holder_id,
+                        "dropped pending Terminal holder loss for deleted or restarted Terminal"
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(entry) = pending.get_mut(&terminal_id) {
+                    tracing::warn!(
+                        %terminal_id,
+                        %holder_id,
+                        %error,
+                        "cannot store Terminal holder loss; retrying"
+                    );
+                    entry.backoff = (entry.backoff * 2).min(HOLDER_LOSS_RETRY_MAX);
+                    entry.next_attempt = Instant::now() + entry.backoff;
+                }
+            }
+        }
+    }
+}
+
 fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned: Vec<Holder>) {
     let mut cleanups: Vec<JoinHandle<()>> = Vec::new();
+    let mut pending_losses: BTreeMap<TerminalId, LossRetry> = BTreeMap::new();
     spawn_cleanup(&inner, &mut cleanups, move |inner| {
         end_holders(inner, abandoned);
     });
-    while let Ok(event) = inbox.recv() {
+    loop {
+        let event = match next_retry_wait(&pending_losses, Instant::now()) {
+            Some(wait) => match inbox.recv_timeout(wait) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match inbox.recv() {
+                Ok(event) => Some(event),
+                Err(_) => break,
+            },
+        };
         match event {
-            SupervisorEvent::TerminalDeleted(terminal_id) => {
+            Some(SupervisorEvent::TerminalDeleted(terminal_id)) => {
+                pending_losses.remove(&terminal_id);
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     clean_up_deleted(inner, &terminal_id);
                 });
             }
-            SupervisorEvent::HolderAbandoned(holder_id) => {
+            Some(SupervisorEvent::HolderAbandoned(holder_id)) => {
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     let holder = inner
                         .context
@@ -635,7 +733,7 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                     }
                 });
             }
-            SupervisorEvent::ReprobeProfile(slug) => {
+            Some(SupervisorEvent::ReprobeProfile(slug)) => {
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     let is_stopping = || inner.stopping.load(Ordering::Relaxed);
                     let Context {
@@ -644,11 +742,24 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                     harness_list::reprobe(profiles, upgrader, &slug, &is_stopping);
                 });
             }
-            SupervisorEvent::RunnerExited(thread) => {
+            Some(SupervisorEvent::RunnerExited(thread)) => {
                 let _ = thread.join();
             }
-            SupervisorEvent::Stop => break,
+            Some(SupervisorEvent::RetryHolderLoss(loss)) => {
+                let next_attempt = Instant::now() + HOLDER_LOSS_RETRY_INITIAL;
+                pending_losses.insert(
+                    loss.stored.id.clone(),
+                    LossRetry {
+                        loss: *loss,
+                        next_attempt,
+                        backoff: HOLDER_LOSS_RETRY_INITIAL,
+                    },
+                );
+            }
+            Some(SupervisorEvent::Stop) => break,
+            None => {}
         }
+        retry_due_losses(&inner, &mut pending_losses);
     }
     for cleanup in cleanups {
         let _ = cleanup.join();
