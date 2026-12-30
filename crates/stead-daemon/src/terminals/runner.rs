@@ -314,24 +314,24 @@ impl fmt::Display for UnreachableReason {
                 "holder speaks protocol v{got}, expected v{PROTOCOL_VERSION}"
             ),
             Self::Connect {
-                error: ClientError::Io(err),
-                attempts,
-                elapsed,
-            } => write!(
-                f,
-                "connect failed after {attempts} attempt(s) in {elapsed:?}: \
-                 holder client I/O error: {err} (kind={:?}, raw_os_error={:?})",
-                err.kind(),
-                err.raw_os_error(),
-            ),
-            Self::Connect {
                 error,
                 attempts,
                 elapsed,
-            } => write!(
-                f,
-                "connect failed after {attempts} attempt(s) in {elapsed:?}: {error}"
-            ),
+            } => {
+                write!(
+                    f,
+                    "connect failed after {attempts} attempt(s) in {elapsed:?}: {error}"
+                )?;
+                if let ClientError::Io(err) = error {
+                    write!(
+                        f,
+                        " (kind={:?}, raw_os_error={:?})",
+                        err.kind(),
+                        err.raw_os_error()
+                    )?;
+                }
+                Ok(())
+            }
             Self::TooManyReconnects(count) => write!(
                 f,
                 "reconnected {count} times without receiving a snapshot (limit {MAX_RECONNECTS})"
@@ -868,6 +868,16 @@ impl PtyRunner {
         }
     }
 
+    fn unreachable(&self, reason: UnreachableReason) -> Dropped {
+        tracing::debug!(
+            terminal_id = %self.record.id,
+            holder_id = %self.holder_id,
+            %reason,
+            "PTY holder reconnect gave up"
+        );
+        Dropped::Unreachable(reason)
+    }
+
     /// Connects to the holder anew after the connection dropped, if the holder is still there.
     fn reconnect(&mut self) -> Dropped {
         let started = Instant::now();
@@ -878,16 +888,9 @@ impl PtyRunner {
             match HolderClient::connect(&self.holder_paths.socket) {
                 Ok(client) if client.protocol_version() == PROTOCOL_VERSION => break client,
                 Ok(client) => {
-                    let reason = UnreachableReason::ProtocolVersion {
+                    return self.unreachable(UnreachableReason::ProtocolVersion {
                         got: client.protocol_version(),
-                    };
-                    tracing::debug!(
-                        terminal_id = %self.record.id,
-                        holder_id = %self.holder_id,
-                        %reason,
-                        "PTY holder reconnect gave up"
-                    );
-                    return Dropped::Unreachable(reason);
+                    });
                 }
                 Err(error) if is_gone(&error) => {
                     tracing::debug!(
@@ -905,31 +908,17 @@ impl PtyRunner {
                     thread::sleep(SPAWN_POLL);
                 }
                 Err(error) => {
-                    let reason = UnreachableReason::Connect {
+                    return self.unreachable(UnreachableReason::Connect {
                         error,
                         attempts,
                         elapsed: started.elapsed(),
-                    };
-                    tracing::debug!(
-                        terminal_id = %self.record.id,
-                        holder_id = %self.holder_id,
-                        %reason,
-                        "PTY holder reconnect gave up"
-                    );
-                    return Dropped::Unreachable(reason);
+                    });
                 }
             }
         };
         self.reconnects += 1;
         if self.reconnects > MAX_RECONNECTS {
-            let reason = UnreachableReason::TooManyReconnects(self.reconnects);
-            tracing::debug!(
-                terminal_id = %self.record.id,
-                holder_id = %self.holder_id,
-                %reason,
-                "PTY holder reconnect gave up"
-            );
-            return Dropped::Unreachable(reason);
+            return self.unreachable(UnreachableReason::TooManyReconnects(self.reconnects));
         }
         self.disconnect();
         let (reader, writer) = client.split();
@@ -937,7 +926,7 @@ impl PtyRunner {
             Ok(reader) => self.reader = Some(reader),
             Err(error) => {
                 tracing::error!(terminal_id = %self.record.id, %error, "cannot read from a PTY holder");
-                return Dropped::Unreachable(UnreachableReason::SpawnReader(error));
+                return self.unreachable(UnreachableReason::SpawnReader(error));
             }
         }
         tracing::warn!(terminal_id = %self.record.id, "connected to a PTY holder anew");

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,26 +137,39 @@ fn terminal_record_from_index(
     Some(serde_json::from_value(value.clone()).expect("valid TerminalRecord JSON"))
 }
 
+fn wait_for_index_record_within(
+    client: &Client,
+    index_sub: SubscriptionId,
+    terminal_id: &TerminalId,
+    timeout: Duration,
+    mut predicate: impl FnMut(&TerminalRecord) -> bool,
+) -> Option<TerminalRecord> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(record) = terminal_record_from_index(client, index_sub, terminal_id)
+            && predicate(&record)
+        {
+            return Some(record);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let _ = client
+            .events()
+            .recv_timeout(left.min(Duration::from_millis(50)));
+    }
+}
+
 fn wait_for_index_record(
     client: &Client,
     index_sub: SubscriptionId,
     terminal_id: &TerminalId,
     what: &str,
-    mut predicate: impl FnMut(&TerminalRecord) -> bool,
+    predicate: impl FnMut(&TerminalRecord) -> bool,
 ) -> TerminalRecord {
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        if let Some(record) = terminal_record_from_index(client, index_sub, terminal_id)
-            && predicate(&record)
-        {
-            return record;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "timed out waiting for {what}");
-        let _ = client
-            .events()
-            .recv_timeout(left.min(Duration::from_millis(50)));
-    }
+    wait_for_index_record_within(client, index_sub, terminal_id, PATIENCE, predicate)
+        .unwrap_or_else(|| panic!("timed out waiting for {what}"))
 }
 
 fn wait_for_index_record_absent(
@@ -3139,60 +3152,59 @@ const MAX_CAPTURED_LOG_LINES: usize = 1024;
 #[derive(Default)]
 struct LogBuffer {
     next_seq: u64,
-    partial: String,
     lines: VecDeque<(u64, String)>,
 }
 
 impl LogBuffer {
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        self.partial.push_str(&String::from_utf8_lossy(bytes));
-        while let Some(newline) = self.partial.find('\n') {
-            let line = self.partial[..newline].trim_end_matches('\r').to_owned();
-            self.partial.drain(..=newline);
-            self.push_line(line);
+    fn push_event_bytes(&mut self, bytes: &[u8]) {
+        for raw in String::from_utf8_lossy(bytes).lines() {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() || !is_interesting_runner_log(line) {
+                continue;
+            }
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            if self.lines.len() >= MAX_CAPTURED_LOG_LINES {
+                self.lines.pop_front();
+            }
+            self.lines.push_back((seq, line.to_owned()));
         }
     }
+}
 
-    fn flush_partial(&mut self) {
-        if !self.partial.is_empty() {
-            let line = std::mem::take(&mut self.partial);
-            self.push_line(line);
-        }
-    }
-
-    fn push_line(&mut self, line: String) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        if self.lines.len() >= MAX_CAPTURED_LOG_LINES {
-            self.lines.pop_front();
-        }
-        self.lines.push_back((seq, line));
-    }
+fn is_interesting_runner_log(line: &str) -> bool {
+    line.contains("stead_daemon::terminals") || line.contains(" ERROR ") || line.contains(" WARN ")
 }
 
 static LOG_BUFFER: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
 static TRACING_INSTALLED: OnceLock<bool> = OnceLock::new();
 
+fn lock_log_buffer() -> MutexGuard<'static, LogBuffer> {
+    LOG_BUFFER
+        .get_or_init(|| Mutex::new(LogBuffer::default()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Copy)]
 struct SharedLogWriter;
 
-struct SharedLogLineWriter;
+#[derive(Default)]
+struct SharedLogLineWriter {
+    buf: Vec<u8>,
+}
 
 impl<'a> MakeWriter<'a> for SharedLogWriter {
     type Writer = SharedLogLineWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        SharedLogLineWriter
+        SharedLogLineWriter::default()
     }
 }
 
 impl Write for SharedLogLineWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let buffer = LOG_BUFFER.get_or_init(|| Mutex::new(LogBuffer::default()));
-        buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_bytes(buf);
+        self.buf.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -3203,20 +3215,16 @@ impl Write for SharedLogLineWriter {
 
 impl Drop for SharedLogLineWriter {
     fn drop(&mut self) {
-        if let Some(buffer) = LOG_BUFFER.get() {
-            buffer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .flush_partial();
+        if !self.buf.is_empty() {
+            lock_log_buffer().push_event_bytes(&self.buf);
         }
     }
 }
 
-/// Installs a global `DEBUG`-level `tracing` capture subscriber once per test process so
-/// runner diagnostics from background threads can be printed on timeout.
-fn install_tracing_capture() -> bool {
-    let _ = LOG_BUFFER.get_or_init(|| Mutex::new(LogBuffer::default()));
-    *TRACING_INSTALLED.get_or_init(|| {
+/// Installs a global `DEBUG`-level `tracing` capture subscriber once per test process and
+/// returns the current log mark, or `None` if another global subscriber was already set.
+fn capture_runner_tracing_mark() -> Option<u64> {
+    let installed = *TRACING_INSTALLED.get_or_init(|| {
         tracing_subscriber::registry()
             .with(LevelFilter::DEBUG)
             .with(
@@ -3227,41 +3235,23 @@ fn install_tracing_capture() -> bool {
             )
             .try_init()
             .is_ok()
-    })
+    });
+    installed.then(|| lock_log_buffer().next_seq)
 }
 
-fn tracing_log_mark() -> u64 {
-    LOG_BUFFER
-        .get_or_init(|| Mutex::new(LogBuffer::default()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .next_seq
-}
-
-fn captured_runner_logs_since(
-    mark: u64,
-    terminal: &TerminalId,
-    holder_id: &HolderId,
-) -> Vec<String> {
-    let Some(buffer) = LOG_BUFFER.get() else {
-        return Vec::new();
-    };
-    let guard = buffer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
+fn captured_runner_logs_since(mark: u64) -> (u64, Vec<String>) {
+    let guard = lock_log_buffer();
+    let evicted = guard
+        .lines
+        .front()
+        .map_or(0, |(first_seq, _)| first_seq.saturating_sub(mark));
+    let lines = guard
         .lines
         .iter()
-        .filter(|(seq, line)| {
-            *seq >= mark
-                && (line.contains("stead_daemon::terminals")
-                    || line.contains(terminal.as_str())
-                    || line.contains(holder_id.as_str())
-                    || line.contains(" ERROR ")
-                    || line.contains(" WARN "))
-        })
+        .filter(|(seq, _)| *seq >= mark)
         .map(|(_, line)| line.clone())
-        .collect()
+        .collect();
+    (evicted, lines)
 }
 
 fn describe_holder_pid(pid: Option<u32>) -> String {
@@ -3309,6 +3299,11 @@ fn describe_holder_socket(socket: &Path) -> String {
     }
 }
 
+struct KillResult {
+    rc: libc::c_int,
+    error: Option<io::Error>,
+}
+
 struct HolderLossContext<'a> {
     case: &'a str,
     home: &'a Home,
@@ -3317,9 +3312,8 @@ struct HolderLossContext<'a> {
     index: SubscriptionId,
     terminal: &'a TerminalId,
     holder: &'a Holder,
-    kill_result: Option<(libc::c_int, Option<io::Error>)>,
-    log_installed: bool,
-    log_mark: u64,
+    kill: KillResult,
+    log_mark: Option<u64>,
 }
 
 fn wait_for_holder_loss_within(
@@ -3327,22 +3321,10 @@ fn wait_for_holder_loss_within(
     timeout: Duration,
 ) -> Result<TerminalRecord, String> {
     let started = Instant::now();
-    let deadline = started + timeout;
-    loop {
-        if let Some(record) = terminal_record_from_index(ctx.client, ctx.index, ctx.terminal)
-            && matches!(record.state, TerminalState::Ended { .. })
-        {
-            return Ok(record);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(format_holder_loss_timeout(ctx, started.elapsed(), timeout));
-        }
-        let _ = ctx
-            .client
-            .events()
-            .recv_timeout(left.min(Duration::from_millis(50)));
-    }
+    wait_for_index_record_within(ctx.client, ctx.index, ctx.terminal, timeout, |record| {
+        matches!(record.state, TerminalState::Ended { .. })
+    })
+    .ok_or_else(|| format_holder_loss_timeout(ctx, started.elapsed(), timeout))
 }
 
 fn format_holder_loss_timeout(
@@ -3362,13 +3344,13 @@ fn format_holder_loss_timeout(
         ctx.terminal.as_str(),
         ctx.holder.id.as_str()
     );
-    if let Some((rc, err)) = &ctx.kill_result {
-        let _ = writeln!(
-            out,
-            "  kill(SIGKILL): rc={rc}, err={err:?} (raw_os_error={:?})",
-            err.as_ref().and_then(io::Error::raw_os_error)
-        );
-    }
+    let _ = writeln!(
+        out,
+        "  kill(SIGKILL): rc={}, err={:?} (raw_os_error={:?})",
+        ctx.kill.rc,
+        ctx.kill.error,
+        ctx.kill.error.as_ref().and_then(io::Error::raw_os_error)
+    );
     match ctx.client.environment_index(ctx.index) {
         Some((cursor, records)) => match records.get(TERMINAL_RECORD_KIND, ctx.terminal.as_str()) {
             Some(value) => match serde_json::from_value::<TerminalRecord>(value.clone()) {
@@ -3447,16 +3429,23 @@ fn format_holder_loss_timeout(
         ctx.home.holder_sockets(),
         ctx.home.spools()
     );
-    if !ctx.log_installed {
-        let _ = writeln!(
-            out,
-            "  runner tracing: unavailable (global tracing subscriber already set)"
-        );
-    } else {
-        let logs = captured_runner_logs_since(ctx.log_mark, ctx.terminal, &ctx.holder.id);
-        let _ = writeln!(out, "  runner tracing ({} matching lines):", logs.len());
-        for line in logs {
-            let _ = writeln!(out, "    {line}");
+    match ctx.log_mark {
+        None => {
+            let _ = writeln!(
+                out,
+                "  runner tracing: unavailable (global tracing subscriber already set)"
+            );
+        }
+        Some(mark) => {
+            let (evicted, logs) = captured_runner_logs_since(mark);
+            let _ = writeln!(
+                out,
+                "  runner tracing ({} matching lines, {evicted} evicted):",
+                logs.len()
+            );
+            for line in logs {
+                let _ = writeln!(out, "    {line}");
+            }
         }
     }
     out
@@ -3464,12 +3453,11 @@ fn format_holder_loss_timeout(
 
 #[test]
 fn a_terminal_without_a_holder_is_removed_and_its_close_answered_in_one_transaction() {
-    let log_installed = install_tracing_capture();
     for (case_name, on) in [
         ("REMOVING_A_TERMINAL", REMOVING_A_TERMINAL),
         ("RECORDING_THE_CLOSE", RECORDING_THE_CLOSE),
     ] {
-        let log_mark = tracing_log_mark();
+        let log_mark = capture_runner_tracing_mark();
         let home = Home::new();
         let at = Opened::new(&home, steady_options(&home));
         let terminal = open(&at.client, at.in_new_tab("sleep 60"));
@@ -3488,8 +3476,10 @@ fn a_terminal_without_a_holder_is_removed_and_its_close_answered_in_one_transact
                 index: at.index,
                 terminal: &terminal,
                 holder: &holder,
-                kill_result: Some((kill_rc, kill_err)),
-                log_installed,
+                kill: KillResult {
+                    rc: kill_rc,
+                    error: kill_err,
+                },
                 log_mark,
             },
             PATIENCE,
@@ -3502,12 +3492,11 @@ fn a_terminal_without_a_holder_is_removed_and_its_close_answered_in_one_transact
 
 #[test]
 fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_reason() {
-    let log_installed = install_tracing_capture();
+    let log_mark = capture_runner_tracing_mark();
     assert!(
-        log_installed,
+        log_mark.is_some(),
         "tracing capture should install in test process"
     );
-    let log_mark = tracing_log_mark();
     let (home, project_id) = home_with_project();
     let terminal = TerminalId::new("01TERM000000000DIAGNOSTIC0");
     let scripted = ScriptedHolder::register(&home, &project_id, &terminal);
@@ -3564,8 +3553,7 @@ fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_
             index,
             terminal: &terminal,
             holder: &holder,
-            kill_result: Some((0, None)),
-            log_installed,
+            kill: KillResult { rc: 0, error: None },
             log_mark,
         },
         Duration::from_millis(50),
@@ -3598,7 +3586,7 @@ fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_
     );
 
     // Also verify missing pid and missing socket are reported accurately.
-    let mut exited = Command::new("/bin/true").spawn().unwrap();
+    let mut exited = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
     let dead_pid = exited.id();
     let _ = exited.wait();
     assert!(
