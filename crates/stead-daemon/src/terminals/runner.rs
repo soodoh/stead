@@ -405,8 +405,8 @@ struct PtyRunner {
     last_publish: Option<Instant>,
     /// When to publish the record, if it changed since it last was.
     publish_due: Option<Instant>,
-    /// Set while the program's exit isn't stored. Publishing then stores the exit, so the
-    /// Terminal is never stored as ended without its holder.
+    /// Set while the program's exit isn't stored. Publishing then stores the whole exit rather
+    /// than the Terminal alone, which would leave its holder behind.
     exit_retry: Option<ExitRetry>,
     detached_since: Option<Timestamp>,
     closing: Option<Closing>,

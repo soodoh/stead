@@ -3607,18 +3607,22 @@ fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_
 }
 
 fn fail_terminal_updates(steady: &RunningSteady) {
+    fail_updates(steady, "terminals");
+}
+
+/// Makes every update of `table` fail until [`allow_updates`].
+fn fail_updates(steady: &RunningSteady, table: &str) {
+    let trigger = format!(
+        "CREATE TRIGGER fails BEFORE UPDATE ON {table} \
+         BEGIN SELECT RAISE(ABORT, 'a test fails this'); END"
+    );
     steady
         .database()
-        .write(|tx| {
-            tx.execute_batch(
-                "CREATE TRIGGER fails BEFORE UPDATE ON terminals \
-                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
-            )
-        })
+        .write(move |tx| tx.execute_batch(&trigger))
         .unwrap();
 }
 
-fn allow_terminal_updates(steady: &RunningSteady) {
+fn allow_updates(steady: &RunningSteady) {
     steady
         .database()
         .write(|tx| tx.execute_batch("DROP TRIGGER fails"))
@@ -3684,7 +3688,7 @@ fn a_terminal_whose_holder_died_records_the_loss_once_storage_works_again() {
     let record = terminal_record_from_index(&at.client, at.index, &terminal).unwrap();
     assert_eq!(record.state, TerminalState::Running);
 
-    allow_terminal_updates(&at.steady);
+    allow_updates(&at.steady);
     wait_for_index_record(
         &at.client,
         at.index,
@@ -3717,7 +3721,7 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
 
         close(&at.client, &terminal);
         wait_for_index_record_absent(&at.client, at.index, &terminal, "closed while retrying");
-        allow_terminal_updates(&at.steady);
+        allow_updates(&at.steady);
         thread::sleep(Duration::from_millis(150));
         let (db_terminal, index_row) = at
             .steady
@@ -3745,7 +3749,7 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
             other => panic!("expected TerminalRunning while storage fails, got {other:?}"),
         }
 
-        allow_terminal_updates(&at.steady);
+        allow_updates(&at.steady);
         wait_for_index_record(
             &at.client,
             at.index,
@@ -3798,7 +3802,7 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
         kill_holder(&old_holder);
         wait_for_holder_loss_store_failure(log_mark, &terminal);
 
-        allow_terminal_updates(&at.steady);
+        allow_updates(&at.steady);
         let req = at.client.request(RequestBody::TerminalRestart {
             terminal_id: terminal.clone(),
         });
@@ -3888,7 +3892,7 @@ fn a_terminal_whose_program_exited_records_the_exit_once_storage_works_again() {
         other => panic!("expected TerminalRunning while storage fails, got {other:?}"),
     }
 
-    allow_terminal_updates(&at.steady);
+    allow_updates(&at.steady);
     wait_for_index_record(
         &at.client,
         at.index,
@@ -3921,15 +3925,7 @@ fn a_resize_while_an_exit_is_unstored_does_not_store_the_end_without_the_holder(
     let terminal = open(&at.client, at.in_new_tab(exit_once_created(&marker)));
     let holder = registered(&home, &terminal).pop().unwrap();
     // Only holder updates fail, so a write of the Terminal alone would succeed.
-    at.steady
-        .database()
-        .write(|tx| {
-            tx.execute_batch(
-                "CREATE TRIGGER fails BEFORE UPDATE ON holders \
-                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
-            )
-        })
-        .unwrap();
+    fail_updates(&at.steady, "holders");
     fs::write(&marker, "").unwrap();
     wait_for_exit_store_failure(log_mark, &terminal);
 
@@ -3942,7 +3938,7 @@ fn a_resize_while_an_exit_is_unstored_does_not_store_the_end_without_the_holder(
     assert_eq!(db_terminal.unwrap().state, TerminalState::Running);
     assert_eq!(db_holder.unwrap().state, HolderState::Running);
 
-    allow_terminal_updates(&at.steady);
+    allow_updates(&at.steady);
     wait_for_index_record(
         &at.client,
         at.index,
@@ -3966,7 +3962,7 @@ fn a_pending_exit_retry_does_not_block_close_holder_loss_or_shutdown() {
 
         close(&at.client, &terminal);
         wait_for_index_record_absent(&at.client, at.index, &terminal, "closed while retrying");
-        allow_terminal_updates(&at.steady);
+        allow_updates(&at.steady);
         thread::sleep(Duration::from_millis(150));
         let (db_terminal, index_row) = at
             .steady
@@ -3988,7 +3984,7 @@ fn a_pending_exit_retry_does_not_block_close_holder_loss_or_shutdown() {
 
         kill_holder(&holder);
         wait_for_holder_loss_store_failure(log_mark, &terminal);
-        allow_terminal_updates(&at.steady);
+        allow_updates(&at.steady);
         wait_for_index_record(
             &at.client,
             at.index,
