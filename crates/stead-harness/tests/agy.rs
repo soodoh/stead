@@ -8509,20 +8509,81 @@ fn a_canceled_response_waits_for_the_live_end_of_its_own_calls() {
             );
         }
         let _ = drain_events(&mut adapter);
-        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+        // The interrupted Turn stopped the Subagent.
+        assert_eq!(
+            lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+            ["child stopped"]
+        );
 
-        // The same call in the next Turn must not pair with the failed one.
+        // The same call in the next Turn must not pair with the failed one, so the poll waits for
+        // its live report and holds what the child's transcript says in the meantime.
         append_steps(
             &temp,
             "parent",
             &tool_steps("manage_subagents", &kill_all, "Killed."),
         );
-        assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
-        assert_eq!(
-            LiveStop::KillAll.feed(&mut adapter, "kill"),
-            ["child stopped"]
+        append_steps(&temp, "child", &[message_step("parent", "Go")]);
+        append_steps(
+            &temp,
+            "child",
+            &tool_steps("invoke_subagent", &start, &started_output("nested")),
         );
         assert_eq!(adapter.poll_child_work(&reader).unwrap(), []);
+        assert_eq!(LiveStop::KillAll.feed(&mut adapter, "kill"), [""; 0]);
+        assert_eq!(
+            lifecycle(&adapter.poll_child_work(&reader).unwrap()),
+            ["nested started", "nested stopped"]
+        );
+    }
+}
+
+/// A `CANCELED` record ends the Turn as interrupted, which stops the Subagents, also when no stop
+/// notice follows it.
+#[test]
+fn a_canceled_record_alone_stops_a_running_subagent() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let command = json!({ "CommandLine": "sleep 60" });
+    let response = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let call = json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{ "name": "run_command", "args": command }]
+    });
+    let result = json!({ "type": "GENERIC", "status": "CANCELED", "content": "canceled" });
+    for (records, runs_command) in [(vec![response], false), (vec![call, result], true)] {
+        let temp = home::Home::empty();
+        let reader = temp.reader();
+        let (mut adapter, _) = open_session("1.6.4", None, "parent");
+        feed_live_tool(
+            &mut adapter,
+            "parent",
+            "call",
+            "invoke_subagent",
+            &start,
+            "",
+        );
+        let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+        append_steps(&temp, "parent", &start_steps);
+        let _ = drain_events(&mut adapter);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+        if runs_command {
+            feed_live_tool(
+                &mut adapter,
+                "parent",
+                "command",
+                "run_command",
+                &command,
+                "canceled",
+            );
+            let _ = drain_events(&mut adapter);
+        }
+        append_steps(&temp, "parent", &records);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child stopped"],
+            "{records:?}"
+        );
     }
 }
 
@@ -25155,5 +25216,610 @@ fn parent_resumed_nested_under_untold_kill_all_still_enters_stopped_while_idle()
         &reader,
         &temp,
         "parent-resumed nested untold kill_all",
+    );
+}
+
+/// Agy can flush an answer from before an interrupt after the Turn's `CANCELED` record and ahead of
+/// the stop notice. It must not be lost to the stop that the record brought.
+#[test]
+fn an_answer_from_before_an_interrupt_that_follows_its_canceled_record_is_kept() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let response = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let call = json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "sleep 60" } }]
+    });
+    let result = json!({ "type": "GENERIC", "status": "CANCELED", "content": "canceled" });
+    let notice = json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
+    for live_interrupt in [false, true] {
+        for canceled in [vec![response.clone()], vec![call.clone(), result.clone()]] {
+            for split in [false, true] {
+                let case = format!("live {live_interrupt} split {split} {canceled:?}");
+                let temp = home::Home::empty();
+                let reader = temp.reader();
+                let (mut adapter, _) = open_session("1.6.4", None, "parent");
+                let first = send_prompt(&mut adapter, "first", "Go on");
+                append_steps(&temp, "parent", &[prompt_step("Go on")]);
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "call",
+                    "invoke_subagent",
+                    &start,
+                    "",
+                );
+                let _ = drain_events(&mut adapter);
+                let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+                append_steps(&temp, "parent", &start_steps);
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child started"],
+                    "{case}"
+                );
+                let mut events = Vec::new();
+                if live_interrupt {
+                    events = interrupt_prompts(&mut adapter, &[first]);
+                    events.extend(poll_and_restore(&mut adapter, &reader));
+                    // Live output leaves out the call that started this one.
+                    feed_live_text(&mut adapter, "parent", 40);
+                }
+                let left_out = tool_steps("invoke_subagent", &start, &started_output("child2"));
+                if live_interrupt {
+                    append_steps(&temp, "parent", &left_out);
+                }
+                append_steps(&temp, "parent", &canceled);
+                if split {
+                    events.extend(poll_and_restore(&mut adapter, &reader));
+                }
+                let answerer = if live_interrupt { "child2" } else { "child" };
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[message_step(answerer, "Early done"), notice.clone()],
+                );
+                events.extend(poll_and_restore(&mut adapter, &reader));
+                let answered = format!("{answerer} completed: Early done");
+                assert!(events.contains(&answered), "{case}: {events:?}");
+
+                // After the stop notice, a report of the stopped Subagent is stale.
+                append_steps(&temp, "parent", &[message_step(answerer, "Stale")]);
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    [""; 0],
+                    "{case}: {events:?}"
+                );
+            }
+        }
+    }
+}
+
+/// What the record of one Turn's interrupt stopped doesn't count as told to Steady in the next one,
+/// whose live interrupt is also still ahead of the transcript.
+#[test]
+fn a_run_resumed_after_a_canceled_record_is_stopped_again() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child2", "Message": "More" });
+    let canceled = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    let first = send_prompt(&mut adapter, "first", "Go on");
+    append_steps(&temp, "parent", &[prompt_step("Go on")]);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+    append_steps(&temp, "parent", &start_steps);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+    assert_eq!(interrupt_prompts(&mut adapter, &[first]), ["child stopped"]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    let second = send_prompt(&mut adapter, "second", "And now");
+    feed_live_text(&mut adapter, "parent", 40);
+    assert_eq!(interrupt_prompts(&mut adapter, &[second]), [""; 0]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    // Live output left out both calls of `child2`.
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child2")),
+    );
+    append_steps(&temp, "parent", &[canceled.clone(), prompt_step("And now")]);
+    append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+    append_steps(&temp, "parent", &[canceled]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child2 started", "child2 stopped", "child2 stopped"]
+    );
+}
+
+/// A running direct Subagent whose pre-interrupt Run 1 answer flushes after `CANCELED` becomes
+/// `stopped_while_idle`, so a lagged pre-interrupt nested wake still reports `child stopped`.
+#[test]
+fn a_pre_interrupt_run1_answer_after_canceled_still_stops_child_on_nested_wake() {
+    #[derive(Debug, Clone, Copy)]
+    enum Timing {
+        SamePoll,
+        SplitPolls,
+        Standalone,
+    }
+    let canceled = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let notice = json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
+    for timing in [Timing::SamePoll, Timing::SplitPolls, Timing::Standalone] {
+        let case = format!("{timing:?}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        match timing {
+            Timing::SamePoll => {
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[
+                        canceled.clone(),
+                        message_step("child", "Early done"),
+                        notice.clone(),
+                        prompt_step("P2"),
+                    ],
+                );
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    [
+                        "nested stopped",
+                        "child stopped",
+                        "child completed: Early done"
+                    ],
+                    "{case}"
+                );
+            }
+            Timing::SplitPolls => {
+                append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["nested stopped", "child stopped"],
+                    "{case}"
+                );
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[
+                        message_step("child", "Early done"),
+                        notice.clone(),
+                        prompt_step("P2"),
+                    ],
+                );
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child completed: Early done"],
+                    "{case}"
+                );
+            }
+            Timing::Standalone => {
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[canceled.clone(), message_step("child", "Early done")],
+                );
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    [
+                        "nested stopped",
+                        "child stopped",
+                        "child completed: Early done"
+                    ],
+                    "{case}"
+                );
+            }
+        }
+        append_steps(&temp, "child", &[message_step("nested", "Nested done")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Nested done", "child stopped"],
+            "{case}"
+        );
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
+}
+
+/// An idle direct Subagent whose pre-interrupt Run 2 answer flushes after `CANCELED` records
+/// unawaited direct-answer debt so the lagged nested wake that started Run 2 does not emit a
+/// false `child stopped`.
+#[test]
+fn a_pre_interrupt_run2_answer_after_canceled_does_not_emit_false_stop_on_nested_wake() {
+    let canceled = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let notice = json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
+    for split_after_canceled in [false, true] {
+        for wake_in_same_poll in [false, true] {
+            let case = format!(
+                "split_after_canceled {split_after_canceled}, wake_same {wake_in_same_poll}"
+            );
+            let temp = home::Home::empty();
+            let (mut adapter, reader) = session_with_nested(&temp, true);
+            append_steps(&temp, "parent", &[message_step("child", "Done 1")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child completed: Done 1"],
+                "{case}"
+            );
+            if split_after_canceled {
+                append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["nested stopped"],
+                    "{case}"
+                );
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[
+                        message_step("child", "Done 2"),
+                        notice.clone(),
+                        prompt_step("P2"),
+                    ],
+                );
+                if wake_in_same_poll {
+                    append_steps(&temp, "child", &[message_step("nested", "Nested done")]);
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["nested completed: Nested done", "child completed: Done 2"],
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["child completed: Done 2"],
+                        "{case}"
+                    );
+                    append_steps(&temp, "child", &[message_step("nested", "Nested done")]);
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["nested completed: Nested done"],
+                        "{case}"
+                    );
+                }
+            } else {
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[
+                        canceled.clone(),
+                        message_step("child", "Done 2"),
+                        notice.clone(),
+                        prompt_step("P2"),
+                    ],
+                );
+                if wake_in_same_poll {
+                    append_steps(&temp, "child", &[message_step("nested", "Nested done")]);
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["nested completed: Nested done", "child completed: Done 2"],
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["nested stopped", "child completed: Done 2"],
+                        "{case}"
+                    );
+                    append_steps(&temp, "child", &[message_step("nested", "Nested done")]);
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["nested completed: Nested done"],
+                        "{case}"
+                    );
+                }
+            }
+            assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+        }
+    }
+}
+
+/// A pre-interrupt `sender=system` idle report for a woken direct Subagent after `CANCELED` and
+/// ahead of `STOPPED_NOTICE` is kept, both when the nested wake arrives after `CANCELED` and when
+/// it arrived before `CANCELED`, while a stale idle report after `STOPPED_NOTICE` is dropped.
+#[test]
+fn a_pre_interrupt_idle_report_after_canceled_is_kept() {
+    let canceled = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let notice = json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
+
+    // (a1) Wake after CANCELED, same poll as Run 1 `Bye` (`answered_in_poll` path).
+    {
+        let case = "wake after CANCELED, same poll as Bye";
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+        append_steps(&temp, "child", &[message_step("nested", "Done")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Done", "child completed: Bye"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "parent",
+            &[
+                idle_report_step("child", "After"),
+                notice.clone(),
+                prompt_step("P2"),
+            ],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: After"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[idle_report_step("child", "Stale")]);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, case);
+    }
+
+    // (a2) Wake after CANCELED, split poll after Run 1 `Bye` (`stopped_while_idle` path).
+    {
+        let case = "wake after CANCELED, split poll after Bye";
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: Bye"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "Done")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Done", "child stopped"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "parent",
+            &[
+                idle_report_step("child", "After"),
+                notice.clone(),
+                prompt_step("P2"),
+            ],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: After"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[idle_report_step("child", "Stale")]);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, case);
+    }
+
+    // (a3) Wake after CANCELED before Run 1 `Bye` is polled (`!stopped_while_idle` path).
+    {
+        let case = "wake after CANCELED, before Bye";
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested stopped", "child stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "child", &[message_step("nested", "Done")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["nested completed: Done"],
+            "{case}"
+        );
+        append_steps(
+            &temp,
+            "parent",
+            &[
+                message_step("child", "Bye"),
+                idle_report_step("child", "After"),
+                notice.clone(),
+                prompt_step("P2"),
+            ],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: Bye", "child completed: After"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[idle_report_step("child", "Stale")]);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, case);
+    }
+
+    // (b) Wake before CANCELED (both same-poll and split-poll with `Bye`) preserves
+    //     `woken_for_idle_report` across `CANCELED` until `STOPPED_NOTICE`.
+    for split_bye_and_done in [false, true] {
+        let case = format!("wake before CANCELED, split {split_bye_and_done}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = session_with_nested(&temp, true);
+        if split_bye_and_done {
+            append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child completed: Bye"],
+                "{case}"
+            );
+            append_steps(&temp, "child", &[message_step("nested", "Done")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["nested completed: Done"],
+                "{case}"
+            );
+            append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["child stopped"],
+                "{case}"
+            );
+        } else {
+            append_steps(&temp, "parent", &[message_step("child", "Bye")]);
+            append_steps(&temp, "child", &[message_step("nested", "Done")]);
+            assert_eq!(
+                poll_and_restore(&mut adapter, &reader),
+                ["nested completed: Done", "child completed: Bye"],
+                "{case}"
+            );
+            append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        }
+        append_steps(
+            &temp,
+            "parent",
+            &[
+                idle_report_step("child", "After"),
+                notice.clone(),
+                prompt_step("P2"),
+            ],
+        );
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: After"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &[idle_report_step("child", "Stale")]);
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
+}
+
+/// A left-out `kill`/`kill_all` (with or without an intervening left-out `send_message`) after a
+/// standalone `CANCELED` clears `stopped_by_interrupt_record`, so stale post-kill reports are
+/// dropped, and a left-out `send_message` alone clears `stopped_by_interrupt_record` so later
+/// answers do not trigger `stopped_while_idle`.
+#[test]
+fn a_stale_report_after_left_out_kill_following_canceled_is_dropped() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child", "Message": "More" });
+    let send_child = tool_steps("send_message", &more, "Sent.");
+    let canceled = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+
+    for stop in [LiveStop::Kill, LiveStop::KillAll] {
+        for resumed_before_kill in [false, true] {
+            for answered_before_kill in [false, true] {
+                if resumed_before_kill && answered_before_kill {
+                    continue;
+                }
+                let case = format!(
+                    "{stop:?}, resumed {resumed_before_kill}, answered {answered_before_kill}"
+                );
+                let temp = home::Home::empty();
+                let reader = temp.reader();
+                let (mut adapter, _) = open_session("1.6.4", None, "parent");
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "call",
+                    "invoke_subagent",
+                    &start,
+                    "",
+                );
+                let _ = drain_events(&mut adapter);
+                append_steps(
+                    &temp,
+                    "parent",
+                    &tool_steps("invoke_subagent", &start, &started_output("child")),
+                );
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child started"],
+                    "{case}"
+                );
+                append_steps(&temp, "parent", std::slice::from_ref(&canceled));
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child stopped"],
+                    "{case}"
+                );
+                if answered_before_kill {
+                    append_steps(&temp, "parent", &[message_step("child", "Early done")]);
+                    assert_eq!(
+                        poll_and_restore(&mut adapter, &reader),
+                        ["child completed: Early done"],
+                        "{case}"
+                    );
+                }
+                // Let left-out calls in the parent transcript pass `live_reported`.
+                feed_live_text(&mut adapter, "parent", 40);
+                if resumed_before_kill {
+                    append_steps(&temp, "parent", &send_child);
+                }
+                append_steps(&temp, "parent", &stop.steps());
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[
+                        message_step("child", "Stale"),
+                        idle_report_step("child", "Stale idle"),
+                    ],
+                );
+                let expected: &[&str] = if resumed_before_kill {
+                    &["child stopped"]
+                } else {
+                    &[]
+                };
+                assert_eq!(poll_and_restore(&mut adapter, &reader), expected, "{case}");
+                assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+            }
+        }
+    }
+
+    // Left-out `send_message` after standalone `CANCELED` clears `stopped_by_interrupt_record`,
+    // so a later unawaited answer after `Run 2` does not falsely mark `child` `stopped_while_idle`
+    // (which would otherwise treat a post-resume nested start under `child` as pre-stop).
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+    append_steps(&temp, "parent", &[canceled]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested stopped", "child stopped"]
+    );
+    feed_live_text(&mut adapter, "parent", 40);
+    append_steps(&temp, "parent", &send_child);
+    append_steps(
+        &temp,
+        "parent",
+        &[
+            message_step("child", "Run 2"),
+            message_step("child", "Run 3"),
+        ],
+    );
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child completed: Run 2", "child completed: Run 3"]
+    );
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("invoke_subagent", &start, &started_output("nested2")),
+    );
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["nested2 started"]);
+    append_steps(&temp, "child", &[message_step("nested2", "Nested2 done")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested2 completed: Nested2 done"]
+    );
+    assert_nothing_runs(
+        &mut adapter,
+        &reader,
+        &temp,
+        "left-out send_message after CANCELED clears stopped_by_interrupt_record",
     );
 }
