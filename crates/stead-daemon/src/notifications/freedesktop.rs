@@ -710,7 +710,8 @@ mod tests {
         };
         sink.deliver("local", &question);
         sink.deliver("local", &notification("b", "Turn finished"));
-        (server.asked(), server.asked());
+        assert_eq!(server.asked(), notify(0, "a", "Question"));
+        assert_eq!(server.asked(), notify(0, "b", "Turn finished"));
 
         server.send(Signal::ActivationToken(1, "token"));
         server.send(Signal::ActionInvoked(1, "default"));

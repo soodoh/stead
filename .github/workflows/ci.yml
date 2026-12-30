@@ -101,6 +101,9 @@ jobs:
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
             crates/stead-daemon/src/logging.rs
+            crates/stead-daemon/src/notifications.rs
+            crates/stead-daemon/src/notifications/freedesktop.rs
+            crates/stead-daemon/src/notifications/sink.rs
             crates/stead-daemon/src/paths.rs
             crates/stead-daemon/src/profile.rs
             crates/stead-daemon/src/projects.rs
@@ -144,6 +147,7 @@ jobs:
             crates/stead-daemon/tests/messages.rs
             crates/stead-daemon/tests/model_options.rs
             crates/stead-daemon/tests/needs_you.rs
+            crates/stead-daemon/tests/notifications.rs
             crates/stead-daemon/tests/open_items.rs
             crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/project_roots.rs
