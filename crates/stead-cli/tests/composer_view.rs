@@ -7,15 +7,20 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady};
 use common::open_thread::{
     CWD, Log, THREAD, asked, assert_hides, assert_shows, control, create, is_response, is_snapshot,
-    patch, send, tool, type_text, user,
+    patch, send, started, tool, type_text, user,
 };
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Size;
+use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
 use stead_cli::app::Exit;
+use stead_cli::config::{ClientState, ProjectKey, View};
 use stead_client::ClientEvent;
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, FileSearchMatch, Outcome, RequestBody, RequestError, ResponseBody,
+};
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::thread_log::{ItemId, ThreadId};
 
@@ -1274,4 +1279,537 @@ fn what_is_written_to_a_subagent_is_no_draft_and_recalls_nothing() {
     driver.tick_at(2000);
     driver.focus(false);
     assert_asked(&steady, &[set_draft(THREAD, "for the Thread")]);
+}
+
+fn thread_record_with(
+    profile: &str,
+    harness: &str,
+    capabilities: &[&str],
+    commands: Value,
+    suggested_reply: Option<&str>,
+) -> Value {
+    json!({
+        "cwd": CWD,
+        "title": "Fix the build",
+        "profile": profile,
+        "harness": harness,
+        "project_id": "stead",
+        "capabilities": capabilities,
+        "commands": commands,
+        "suggested_reply": suggested_reply,
+        "updated_at": "2026-12-24T11:00:00.000Z",
+    })
+}
+
+fn sample_commands() -> Value {
+    json!([
+        { "name": "clear", "kind": "command", "description": "Harness clear should lose" },
+        { "name": "compact", "kind": "command", "description": "Summarise the conversation to free up context" },
+        { "name": "goal", "kind": "command", "description": "Keep working across Turns until a condition is met" },
+        { "name": "theme", "kind": "command", "description": "Change TUI theme" },
+        { "name": "vim", "kind": "command", "description": "Toggle vim keys" },
+        { "name": "login", "kind": "command", "description": "Sign in interactively" },
+        { "name": "help", "kind": "command", "description": "Harness help" },
+        { "name": "resume", "kind": "command", "description": "Resume another session" },
+        { "name": "tdd", "kind": "skill", "description": "Test-driven development workflow" },
+        { "name": "review", "kind": "command", "description": "Review a pull request" },
+    ])
+}
+
+fn cell_style_of(driver: &mut Driver, needle: &str) -> (Color, Color, Modifier) {
+    let buffer = driver.buffer();
+    for y in 0..buffer.area.height {
+        let line: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        if let Some(byte) = line.find(needle) {
+            let x = u16::try_from(line[..byte].chars().count()).unwrap();
+            let cell = &buffer[(x, y)];
+            return (cell.fg, cell.bg, cell.modifier);
+        }
+    }
+    panic!("no {needle:?} in:\n{}", driver.screen());
+}
+
+fn open_with_record(steady: &FakeSteady, record: Value) -> Driver {
+    let project = json!({ "path": CWD, "title": "stead" });
+    steady.upsert_index_record("project", "stead", project);
+    steady.upsert_index_record("thread", THREAD, record);
+    steady.append_thread_log(&ThreadId::new(THREAD), []);
+    open(steady)
+}
+
+#[test]
+fn slash_popover_lists_stead_commands_first_wins_clashes_and_hides_tui_only() {
+    let steady = FakeSteady::new();
+    accept_all(&steady);
+    let record = thread_record_with("claude", "claude", &[], sample_commands(), None);
+    let mut driver = open_with_record(&steady, record);
+    type_text(&mut driver, "/");
+
+    driver.resize(Size::new(120, 40));
+    assert_shows(&driver, "Commands and skills");
+    assert_shows(&driver, "1/7");
+    assert_shows(&driver, "Change the model for this Thread");
+    assert_shows(&driver, "Start a Fresh session");
+    assert_shows(&driver, "Stead");
+    assert_shows(&driver, "Claude");
+    assert_shows(&driver, "Claude skill");
+    assert_shows(&driver, "compact");
+    assert_shows(&driver, "goal");
+    assert_hides(&driver, "Harness clear should lose");
+    for hidden in [
+        "Change TUI theme",
+        "Toggle vim keys",
+        "Sign in interactively",
+        "Harness help",
+        "Resume another session",
+    ] {
+        assert_hides(&driver, hidden);
+    }
+
+    // Source column shows at 120x40 (84 cells inside) and hides under 60 cells inside.
+    assert_app_snapshots!(&mut driver, "popover_commands");
+    driver.resize(Size::new(80, 24));
+    assert_hides(&driver, "Claude skill");
+    driver.resize(Size::new(60, 20));
+    assert_hides(&driver, "Claude skill");
+
+    // Filtering highlights matched characters in bold yellow.
+    driver.resize(Size::new(120, 40));
+    type_text(&mut driver, "co");
+    assert_shows(&driver, "1/1");
+    let (fg, _, modifier) = cell_style_of(&mut driver, "compact");
+    assert_eq!(fg, Color::Yellow);
+    assert!(modifier.contains(Modifier::BOLD), "{modifier:?}");
+}
+
+#[test]
+fn popover_keys_navigate_accept_close_and_respect_normal_and_shift_tab() {
+    let steady = FakeSteady::new();
+    accept_all(&steady);
+    let record = thread_record_with("claude", "claude", &[], sample_commands(), None);
+    let mut driver = open_with_record(&steady, record);
+    type_text(&mut driver, "/");
+    assert_shows(&driver, "1/7");
+    driver.key(KeyCode::Down);
+    assert_shows(&driver, "2/7");
+    driver.key(KeyCode::Up);
+    assert_shows(&driver, "1/7");
+    driver.key(KeyCode::Up);
+    assert_shows(&driver, "7/7");
+    driver.key(KeyCode::Down);
+    assert_shows(&driver, "1/7");
+
+    // Shift-Tab still falls through to CycleMode instead of accepting the highlighted item.
+    driver.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_shows(&driver, "Commands and skills");
+    assert_shows(
+        &driver,
+        "Cycle supervised, accept edits and plan: not built yet",
+    );
+    assert_eq!(first_row(&driver), "/");
+
+    // Esc closes the popover and stays in INSERT; leaving and retyping reopens it.
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "Commands and skills");
+    type_text(&mut driver, "c");
+    assert_eq!(first_row(&driver), "/c");
+    assert_hides(&driver, "Commands and skills");
+    press(&mut driver, [KeyCode::Backspace, KeyCode::Backspace]);
+    type_text(&mut driver, "/c");
+    assert_shows(&driver, "Commands and skills");
+
+    // Tab accepts without sending; Enter also accepts without sending.
+    driver.key(KeyCode::Tab);
+    assert_hides(&driver, "Commands and skills");
+    assert_shows(&driver, " \u{f120} clear ");
+    assert_asked(&steady, &[]);
+
+    // First `u` undoes the atomic Tab accept back to `/c`; second `u` clears `/c`.
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('u'));
+    assert_eq!(first_row(&driver), "/c");
+    driver.key(KeyCode::Char('u'));
+    assert_eq!(first_row(&driver), "");
+    type_text(&mut driver, "i/go");
+    assert_shows(&driver, "goal");
+    driver.key(KeyCode::Enter);
+    assert_hides(&driver, "Commands and skills");
+    assert_shows(&driver, " \u{f120} goal ");
+    assert_asked(&steady, &[]);
+
+    // Never shows in NORMAL.
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('u'));
+    driver.key(KeyCode::Char('u'));
+    type_text(&mut driver, "i/");
+    assert_shows(&driver, "Commands and skills");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "Commands and skills");
+
+    // C-n and C-p move inside the popover in emacs mode.
+    driver.save_config("[keys]\npreset = 'emacs'\n");
+    driver.key(control('u'));
+    type_text(&mut driver, "/");
+    assert_shows(&driver, "1/7");
+    driver.key(control('n'));
+    assert_shows(&driver, "2/7");
+    driver.key(control('p'));
+    assert_shows(&driver, "1/7");
+}
+
+#[test]
+fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall() {
+    let steady = FakeSteady::new();
+    accept_all(&steady);
+    let record = thread_record_with("claude", "claude", &[], sample_commands(), None);
+    let mut driver = open_with_record(&steady, record);
+    type_text(&mut driver, "$");
+    assert_shows(&driver, "Skills");
+    assert_shows(&driver, "1/1");
+    assert_shows(&driver, "tdd");
+    assert_hides(&driver, "compact");
+
+    driver.key(KeyCode::Tab);
+    type_text(&mut driver, "fix it");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    let sent = asked(&steady);
+    assert_eq!(
+        sent,
+        [RequestBody::ThreadSend {
+            thread_id: ThreadId::new(THREAD),
+            text: "/tdd fix it".to_owned(),
+            follow_up: None,
+        }]
+    );
+
+    // Log echoes the rewritten text; Up recalls it once and Down returns directly to empty draft.
+    Log::new(&steady).stream(&mut driver, [user("m1", "/tdd fix it")]);
+    driver.key(KeyCode::Up);
+    assert_shows(&driver, " \u{f0eb} tdd ");
+    assert_shows(&driver, "fix it");
+    driver.key(KeyCode::Down);
+    assert_eq!(first_row(&driver), "");
+
+    // `/compact` and `/goal` pass through; `/clear` sends ThreadFreshSession; `/model` and
+    // `/fork` do not send ThreadSend to the Harness.
+    let steady_pi = FakeSteady::new();
+    steady_pi.respond_with(|body, _| {
+        Some(Outcome::Result(match body {
+            RequestBody::ThreadSetDraft { .. } => ResponseBody::ThreadDraftSet,
+            RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
+                item_id: ItemId::new("sent"),
+                queued: false,
+            },
+            RequestBody::ThreadFreshSession { .. } => ResponseBody::ThreadFreshSessionStarted,
+            _ => return None,
+        }))
+    });
+    let pi_record = thread_record_with("pi", "pi", &[], sample_commands(), None);
+    let mut pi_driver = open_with_record(&steady_pi, pi_record);
+    type_text(&mut pi_driver, "$tdd go");
+    pi_driver.key(KeyCode::Enter);
+    pi_driver.wait_for(is_response);
+    type_text(&mut pi_driver, "/compact now");
+    pi_driver.key(KeyCode::Enter);
+    pi_driver.wait_for(is_response);
+    type_text(&mut pi_driver, "/clear");
+    // First Enter accepts the popover item without sending; second Enter sends.
+    pi_driver.key(KeyCode::Enter);
+    assert_asked(
+        &steady_pi,
+        &[
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "/skill:tdd go".to_owned(),
+                follow_up: None,
+            },
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "/compact now".to_owned(),
+                follow_up: None,
+            },
+        ],
+    );
+    pi_driver.key(KeyCode::Enter);
+    pi_driver.wait_for(is_response);
+    type_text(&mut pi_driver, "/model ");
+    pi_driver.key(KeyCode::Enter);
+    assert_shows(&pi_driver, "Thread options: not built yet");
+    type_text(&mut pi_driver, "/fork ");
+    pi_driver.key(KeyCode::Enter);
+    assert_shows(&pi_driver, "Fork from the item: not built yet");
+    assert_eq!(
+        asked(&steady_pi),
+        [
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "/skill:tdd go".to_owned(),
+                follow_up: None,
+            },
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "/compact now".to_owned(),
+                follow_up: None,
+            },
+            RequestBody::ThreadFreshSession {
+                thread_id: ThreadId::new(THREAD),
+            },
+        ]
+    );
+}
+
+#[test]
+fn at_popover_searches_files_truncates_start_and_inserts_chip() {
+    let steady = FakeSteady::new();
+    let long_path = "crates/stead-cli/src/render/very/deep/nested/popover_widget.rs";
+    let short_path = "crates/stead-cli/src/app.rs";
+    steady.respond_with(move |body, _| {
+        Some(Outcome::Result(match body {
+            RequestBody::ThreadSetDraft { .. } => ResponseBody::ThreadDraftSet,
+            RequestBody::FileSearch { query, .. } => {
+                let all = [long_path, short_path];
+                let matches = all
+                    .into_iter()
+                    .filter(|path| path.contains(query.as_str()))
+                    .map(|path| FileSearchMatch {
+                        path: path.to_owned(),
+                        score: 100,
+                    })
+                    .collect();
+                ResponseBody::FileSearchResults {
+                    matches,
+                    truncated: false,
+                }
+            }
+            RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
+                item_id: ItemId::new("sent"),
+                queued: false,
+            },
+            _ => return None,
+        }))
+    });
+    let record = thread_record_with("claude", "claude", &[], json!([]), None);
+    let mut driver = open_with_record(&steady, record);
+    type_text(&mut driver, "@");
+    driver.wait_for(is_response);
+    assert_shows(&driver, "Files");
+    assert_shows(&driver, "1/2");
+    assert_shows(&driver, "popover_widget.rs");
+    assert_shows(&driver, "app.rs");
+    assert_app_snapshots!(&mut driver, "popover_files");
+
+    driver.resize(Size::new(60, 20));
+    assert_shows(&driver, "…");
+    assert_shows(&driver, "popover_widget.rs");
+
+    assert_eq!(
+        asked(&steady),
+        [RequestBody::FileSearch {
+            project_id: Some(stead_protocol::project::ProjectId::new("stead")),
+            cwd: Some(CWD.to_owned()),
+            query: String::new(),
+            limit: None,
+        }]
+    );
+
+    driver.key(KeyCode::Tab);
+    assert_hides(&driver, "Files");
+    assert_shows(&driver, " \u{f15b} popover_widget.rs ");
+}
+
+#[test]
+fn known_chips_render_in_composer_and_sent_message_while_unknown_and_code_stay_plain() {
+    let steady = FakeSteady::new();
+    steady.respond_with(|body, _| {
+        Some(Outcome::Result(match body {
+            RequestBody::ThreadSetDraft { .. } => ResponseBody::ThreadDraftSet,
+            RequestBody::FileSearch { .. } => ResponseBody::FileSearchResults {
+                matches: vec![FileSearchMatch {
+                    path: "src/app.rs".to_owned(),
+                    score: 100,
+                }],
+                truncated: false,
+            },
+            RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
+                item_id: ItemId::new("sent"),
+                queued: false,
+            },
+            _ => return None,
+        }))
+    });
+    let record = thread_record_with("claude", "claude", &[], sample_commands(), None);
+    let mut driver = open_with_record(&steady, record);
+
+    // Open @, wait for search results, then accept src/app.rs as a chip.
+    type_text(&mut driver, "/compact $tdd @");
+    driver.wait_for(is_response);
+    driver.key(KeyCode::Tab);
+    type_text(&mut driver, "/nope $HOME `$tdd`");
+    // Composer shows chips for known command, skill, and file, and plain text for unknown/code.
+    assert_shows(&driver, " \u{f120} compact ");
+    assert_shows(&driver, " \u{f0eb} tdd ");
+    assert_shows(&driver, " \u{f15b} app.rs ");
+    assert_shows(&driver, "/nope $HOME `$tdd`");
+
+    // Log echoes the sent message; sent bubble shows chips for known names and plain for unknown/code.
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    Log::new(&steady).stream(
+        &mut driver,
+        [user("m1", "/compact /tdd @src/app.rs /nope $HOME `$tdd`")],
+    );
+    assert_app_snapshots!(&mut driver, "chips_and_bubble");
+}
+
+#[test]
+fn suggested_reply_shows_only_with_capability_accepts_and_dismisses_on_device() {
+    let steady = FakeSteady::new();
+    accept_all(&steady);
+    // Without `suggested_replies` capability, nothing shows.
+    let without_cap = thread_record_with(
+        "claude",
+        "claude",
+        &[],
+        json!([]),
+        Some("Run the test suite"),
+    );
+    let mut driver = open_with_record(&steady, without_cap);
+    assert_hides(&driver, "Run the test suite");
+    driver.key(KeyCode::Tab);
+    assert_eq!(first_row(&driver), "");
+
+    // With capability, it shows dimmed italic with Tab hint.
+    let with_cap = thread_record_with(
+        "claude",
+        "claude",
+        &["suggested_replies"],
+        json!([]),
+        Some("Run the test suite"),
+    );
+    steady.upsert_index_record("thread", THREAD, with_cap);
+    driver.wait_for(is_index_change);
+    assert_shows(&driver, "Run the test suite");
+    assert_shows(&driver, "Tab");
+    let (_, _, modifier) = cell_style_of(&mut driver, "Run the test suite");
+    assert!(modifier.contains(Modifier::DIM), "{modifier:?}");
+    assert!(modifier.contains(Modifier::ITALIC), "{modifier:?}");
+    assert_app_snapshots!(&mut driver, "suggested_reply");
+
+    // Tab accepts without sending.
+    driver.key(KeyCode::Tab);
+    assert_eq!(first_row(&driver), "Run the test suite");
+    assert_asked(&steady, &[]);
+
+    // Clearing lets the suggestion reappear; Right also accepts without sending.
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('u'));
+    assert_shows(&driver, "Run the test suite");
+    assert_shows(&driver, "Tab");
+    driver.key(KeyCode::Right);
+    assert_eq!(first_row(&driver), "Run the test suite");
+    assert_asked(&steady, &[]);
+
+    // Esc dismisses it on this Device and persists to client-state.json.
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('u'));
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "Run the test suite");
+    assert_eq!(
+        driver
+            .app()
+            .remembered()
+            .dismissed_suggestions
+            .get(&ThreadId::new(THREAD))
+            .map(String::as_str),
+        Some("Run the test suite")
+    );
+
+    // A fresh client started with the saved ClientState still hides the dismissed reply.
+    let state = ClientState {
+        last_project: Some(ProjectKey::One {
+            environment_id: ENVIRONMENT_ID.parse().unwrap(),
+            project_id: "stead".to_owned(),
+        }),
+        last_views: std::collections::BTreeMap::from([(
+            ProjectKey::One {
+                environment_id: ENVIRONMENT_ID.parse().unwrap(),
+                project_id: "stead".to_owned(),
+            },
+            View::Thread {
+                environment_id: ENVIRONMENT_ID.parse().unwrap(),
+                thread_id: ThreadId::new(THREAD),
+            },
+        )]),
+        ..driver.app().remembered()
+    };
+    let mut restarted = AppDriver::new(SteadTui::on_device(CWD, state), steady.client());
+    restarted.wait_for(is_snapshot);
+    assert_hides(&restarted, "Run the test suite");
+
+    // A new suggestion text appears again.
+    let next_suggestion = thread_record_with(
+        "claude",
+        "claude",
+        &["suggested_replies"],
+        json!([]),
+        Some("Open a pull request"),
+    );
+    steady.upsert_index_record("thread", THREAD, next_suggestion);
+    restarted.wait_for(is_index_change);
+    assert_shows(&restarted, "Open a pull request");
+}
+
+#[test]
+fn sending_while_working_steers_or_queues_via_steady() {
+    let steady = FakeSteady::new();
+    let queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let queued_reply = std::sync::Arc::clone(&queued);
+    steady.respond_with(move |body, _| {
+        Some(Outcome::Result(match body {
+            RequestBody::ThreadSetDraft { .. } => ResponseBody::ThreadDraftSet,
+            RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
+                item_id: ItemId::new("sent"),
+                queued: queued_reply.load(std::sync::atomic::Ordering::SeqCst),
+            },
+            _ => return None,
+        }))
+    });
+    let mut log = Log::new(&steady);
+    log.append([user("m1", "start"), started()]);
+    let record = thread_record_with("claude", "claude", &[], json!([]), None);
+    let mut driver = open_with_record(&steady, record);
+    assert_shows(&driver, "working");
+
+    // First send steers (`queued: false`).
+    type_text(&mut driver, "steer me");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_hides(&driver, "Queued until the Turn ends");
+
+    // Second send queues (`queued: true`).
+    queued.store(true, std::sync::atomic::Ordering::SeqCst);
+    type_text(&mut driver, "queue me");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_shows(&driver, "Queued until the Turn ends");
+
+    assert_eq!(
+        asked(&steady),
+        [
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "steer me".to_owned(),
+                follow_up: None,
+            },
+            RequestBody::ThreadSend {
+                thread_id: ThreadId::new(THREAD),
+                text: "queue me".to_owned(),
+                follow_up: None,
+            },
+        ]
+    );
 }

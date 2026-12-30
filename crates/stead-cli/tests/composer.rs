@@ -1,13 +1,17 @@
 //! The composer by itself, as a page has it: keys and text in; text, cursor, mode and actions out,
 //! and what it draws.
 
+use std::collections::BTreeSet;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier};
-use stead_cli::composer::{Chip, ChipKind, Composer, ComposerAction, KeyContext};
+use stead_cli::composer::{
+    Chip, ChipKind, Composer, ComposerAction, KeyContext, KnownChips, rewrite_skills,
+};
 use stead_cli::config::{Chips, Color as ConfigColor};
 use stead_cli::keymap::ComposerMode::{self, Emacs, Insert, Normal};
 use stead_cli::keymap::Preset;
@@ -97,6 +101,7 @@ fn see(composer: &Composer, chips: &Chips, width: u16, height: u16) -> Buffer {
         has_focus: true,
         has_cursor: true,
         label: Some(" comment "),
+        suggestion: None,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
@@ -601,12 +606,12 @@ fn chips_look_as_the_config_says() {
 fn it_grows_to_a_third_and_then_counts_the_rows_that_are_hidden() {
     let chips = Chips::default();
     assert_eq!(text_width(40), 37);
-    assert_eq!(height(&Composer::default(), &chips, 40, 30), 2);
+    assert_eq!(height(&Composer::default(), &chips, None, 40, 30), 2);
     let text: Vec<String> = (1..=9).map(|line| format!("line {line}")).collect();
     let mut composer = Composer::with_text(Preset::Vim, &text.join("\n"));
-    assert_eq!(height(&composer, &chips, 40, 60), 10);
-    assert_eq!(height(&composer, &chips, 40, 12), 4);
-    assert_eq!(height(&composer, &chips, 40, 3), 2);
+    assert_eq!(height(&composer, &chips, None, 40, 60), 10);
+    assert_eq!(height(&composer, &chips, None, 40, 12), 4);
+    assert_eq!(height(&composer, &chips, None, 40, 3), 2);
 
     let line = |composer: &Composer| row(&see(composer, &chips, 40, 4), 0);
     assert_eq!(line(&composer), "━━ comment ━━━━━━━━━━━━━━━━━━━━━━━ ↑ 6 ━");
@@ -632,4 +637,124 @@ fn normal_has_a_block_for_a_cursor() {
     let buffer = see(&composer, &Chips::default(), 40, 3);
     let (.., modifier) = style(&buffer, 1, " \u{f120} clear");
     assert!(modifier.contains(Modifier::REVERSED));
+}
+
+fn known_chips() -> KnownChips {
+    KnownChips {
+        commands: BTreeSet::from(["model".to_owned(), "clear".to_owned(), "compact".to_owned()]),
+        skills: BTreeSet::from(["tdd".to_owned(), "code-review".to_owned()]),
+        files: BTreeSet::from(["src/app.rs".to_owned()]),
+    }
+}
+
+#[test]
+fn replace_range_with_chip_is_atomic_and_preserves_trailing_space() {
+    let mut composer = Composer::with_text(Preset::Vim, "/co");
+    composer.replace_range_with_chip(0..3, &Chip::new(ChipKind::Command, "/compact"));
+    assert_eq!(shown(&composer), "/compact |");
+    let buffer = see(&composer, &Chips::default(), 40, 3);
+    assert_eq!(row(&buffer, 1), "›  \u{f120} compact");
+    press(&mut composer, "<Esc>u");
+    assert_eq!(composer.text(), "/co");
+
+    // Existing whitespace after the replaced range is reused rather than doubled.
+    let mut composer = Composer::with_text(Preset::Vim, "/co hi");
+    press(&mut composer, "<Home><Right><Right><Right>");
+    composer.replace_range_with_chip(0..3, &Chip::new(ChipKind::Command, "/compact"));
+    assert_eq!(shown(&composer), "/compact |hi");
+}
+
+#[test]
+fn chipify_before_cursor_and_recognize_chips_skip_unknown_and_code() {
+    let known = known_chips();
+    let mut composer = Composer::with_text(Preset::Vim, "/model");
+    composer.chipify_before_cursor(&known);
+    let buffer = see(&composer, &Chips::default(), 40, 3);
+    assert_eq!(row(&buffer, 1), "›  \u{f120} model");
+
+    // Mid-sentence command stays plain text; unknown names and code stay plain text.
+    let text = "see /model and /nope $HOME $tdd `/compact` `$tdd` `$tdd @src/app.rs\n$tdd\n```\n$tdd\n```\n~~~\n@src/app.rs\n~~~\n/skill:tdd @missing.rs @src/app.rs";
+    let mut composer = Composer::with_text(Preset::Vim, text);
+    composer.recognize_chips(&known, false);
+    let buffer = see(&composer, &Chips::default(), 80, 12);
+    let screen: String = (0..12)
+        .map(|y| row(&buffer, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("see /model and /nope $HOME"), "{screen}");
+    assert!(
+        screen.contains("`/compact` `$tdd` `$tdd @src/app.rs"),
+        "{screen}"
+    );
+    assert!(screen.contains(" \u{f0eb} tdd "), "{screen}");
+    assert!(screen.contains(" \u{f15b} app.rs"), "{screen}");
+    assert!(screen.contains("@missing.rs"), "{screen}");
+
+    // `skip_cursor = true` leaves a token touching the cursor plain until finished.
+    let mut typing = Composer::with_text(Preset::Vim, "$tdd");
+    typing.recognize_chips(&known, true);
+    let buffer = see(&typing, &Chips::default(), 40, 3);
+    assert_eq!(row(&buffer, 1), "› $tdd");
+    assert_eq!(typing.text(), "$tdd");
+}
+
+#[test]
+fn rewrite_skills_formats_per_harness_and_skips_code_and_unknown() {
+    let skills = BTreeSet::from(["tdd".to_owned(), "skill:custom".to_owned()]);
+    let message = "use $tdd and $HOME and `$tdd` and $unknown\n```\n$tdd\n```\n$skill:custom";
+    assert_eq!(
+        rewrite_skills(message, "claude", &skills),
+        "use /tdd and $HOME and `$tdd` and $unknown\n```\n$tdd\n```\n/skill:custom"
+    );
+    assert_eq!(
+        rewrite_skills(message, "pi", &skills),
+        "use /skill:tdd and $HOME and `$tdd` and $unknown\n```\n$tdd\n```\n/skill:custom"
+    );
+    assert_eq!(rewrite_skills(message, "codex", &skills), message);
+}
+
+#[test]
+fn suggested_reply_renders_dim_italic_with_tab_hint_only_when_empty() {
+    let chips = Chips::default();
+    let suggestion = "run the test suite and open a pull request";
+    let empty = Composer::default();
+    let h = height(&empty, &chips, Some(suggestion), 30, 24);
+    assert!(h >= 3, "expected wrapped suggestion height, got {h}");
+
+    let widget = ComposerWidget {
+        composer: &empty,
+        chips: &chips,
+        has_focus: true,
+        has_cursor: true,
+        label: None,
+        suggestion: Some(suggestion),
+    };
+    let mut terminal = Terminal::new(TestBackend::new(60, 4)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, frame.area(), &widget))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(
+        row(buffer, 1),
+        "› run the test suite and open a pull request   Tab"
+    );
+    let (fg, _, modifier) = style(buffer, 1, "run");
+    assert_eq!(fg, Color::Reset);
+    assert!(modifier.contains(Modifier::DIM), "{modifier:?}");
+    assert!(modifier.contains(Modifier::ITALIC), "{modifier:?}");
+    let (_, bg, _) = style(buffer, 1, " Tab");
+    assert_eq!(bg, Color::DarkGray);
+
+    // Non-empty composer hides the suggestion completely.
+    let written = Composer::with_text(Preset::Vim, "hello");
+    let widget = ComposerWidget {
+        composer: &written,
+        suggestion: Some(suggestion),
+        ..widget
+    };
+    let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, frame.area(), &widget))
+        .unwrap();
+    assert_eq!(row(terminal.backend().buffer(), 1), "› hello");
 }

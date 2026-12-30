@@ -5,8 +5,10 @@
 //! [`render::composer`](crate::render::composer) draws it.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -43,12 +45,14 @@ impl ChipKind {
     }
 
     /// What shows for `text`: an icon and a name.
-    fn label(self, text: &str, chips: &Chips) -> String {
+    pub(crate) fn label(self, text: &str, chips: &Chips) -> String {
         if chips.plain {
             return text.to_owned();
         }
         let name = match self {
-            Self::Command | Self::Skill => text.trim_start_matches(['/', '$']),
+            Self::Command | Self::Skill => text
+                .strip_prefix("/skill:")
+                .unwrap_or_else(|| text.trim_start_matches(['/', '$'])),
             Self::File => {
                 let path = text.trim_start_matches('@').trim_end_matches('/');
                 path.rsplit('/').next().unwrap_or(path)
@@ -76,6 +80,45 @@ impl Chip {
             kind,
             text: one_line(text),
         }
+    }
+}
+
+/// Names that turn into chips when typed by hand or loaded from plain text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownChips {
+    /// Command names without the leading `/` (matched only at the start of the text).
+    pub commands: BTreeSet<String>,
+    /// Skill names without the leading `$`, `/`, or `/skill:`.
+    pub skills: BTreeSet<String>,
+    /// File paths without the leading `@`.
+    pub files: BTreeSet<String>,
+}
+
+impl KnownChips {
+    /// Whether no command, skill, or file names are known.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.skills.is_empty() && self.files.is_empty()
+    }
+
+    /// The chip kind for a whitespace-delimited `token`, if it names something known.
+    /// Commands only match when `at_start` is true.
+    pub fn classify(&self, token: &str, at_start: bool) -> Option<ChipKind> {
+        if let Some(name) = token.strip_prefix("/skill:") {
+            return self.skills.contains(name).then_some(ChipKind::Skill);
+        }
+        if let Some(name) = token.strip_prefix('/') {
+            if at_start && self.commands.contains(name) {
+                return Some(ChipKind::Command);
+            }
+            return self.skills.contains(name).then_some(ChipKind::Skill);
+        }
+        if let Some(name) = token.strip_prefix('$') {
+            return self.skills.contains(name).then_some(ChipKind::Skill);
+        }
+        if let Some(path) = token.strip_prefix('@') {
+            return self.files.contains(path).then_some(ChipKind::File);
+        }
+        None
     }
 }
 
@@ -454,6 +497,139 @@ impl Composer {
             text: chip.text.clone(),
             chips: vec![(0..chip.text.len(), chip.kind)],
         });
+    }
+
+    /// Replaces `range` with `chip` as a single undo step, ensuring a trailing space follows it
+    /// and leaving the cursor immediately after that space.
+    pub fn replace_range_with_chip(&mut self, range: Range<usize>, chip: &Chip) {
+        self.operator = None;
+        let after = &self.content.text[range.end..];
+        let (replace_end, trailing) = match after.chars().next() {
+            Some(ch) if ch.is_whitespace() => (range.end + ch.len_utf8(), ch.to_string()),
+            _ => (range.end, " ".to_owned()),
+        };
+        let mut text = chip.text.clone();
+        let chip_end = text.len();
+        text.push_str(&trailing);
+        let with = Content {
+            text,
+            chips: vec![(0..chip_end, chip.kind)],
+        };
+        self.edit(None, range.start..replace_end, &with);
+    }
+
+    /// Turns a known token ending at the cursor into a chip before a space or newline is typed.
+    /// Does nothing inside code spans or fenced code blocks, or in NORMAL mode.
+    pub fn chipify_before_cursor(&mut self, known: &KnownChips) {
+        if known.is_empty() || self.mode == ComposerMode::Normal {
+            return;
+        }
+        let Some(range) = self.token_ending_at_cursor() else {
+            return;
+        };
+        let blanked = self.text_with_blank_chips();
+        if in_ranges(&code_ranges(&blanked, true), range.start) {
+            return;
+        }
+        let token = self.content.text[range.clone()].to_owned();
+        let Some(kind) = known.classify(&token, range.start == 0) else {
+            return;
+        };
+        let with = Content {
+            chips: vec![(0..token.len(), kind)],
+            text: token,
+        };
+        self.edit(Some(Step::Typed), range, &with);
+    }
+
+    /// Recognizes known commands, skills, and files already present in the text as chips, without
+    /// changing the text bytes or the undo history. Existing chips are kept. When `skip_cursor` is
+    /// true, a token touching the cursor is left plain so typing isn't interrupted.
+    pub fn recognize_chips(&mut self, known: &KnownChips, skip_cursor: bool) {
+        if known.is_empty() {
+            return;
+        }
+        let blanked = self.text_with_blank_chips();
+        let cursor = self.cursor;
+        let mut changed = false;
+        for (range, kind) in chip_ranges(&blanked, known) {
+            if skip_cursor && range.start <= cursor && cursor <= range.end {
+                continue;
+            }
+            let overlaps = self
+                .content
+                .chips
+                .iter()
+                .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
+            if !overlaps {
+                self.content.chips.push((range, kind));
+                changed = true;
+            }
+        }
+        if changed {
+            self.content.chips.sort_by_key(|(range, _)| range.start);
+        }
+    }
+
+    /// The whitespace- and chip-delimited token around the cursor when the cursor is past its
+    /// start and outside code.
+    pub(crate) fn token_at_cursor(&self) -> Option<Range<usize>> {
+        if self.mode == ComposerMode::Normal {
+            return None;
+        }
+        let inside_chip = self
+            .content
+            .chips
+            .iter()
+            .any(|(chip, _)| chip.start < self.cursor && self.cursor < chip.end);
+        if inside_chip {
+            return None;
+        }
+        let left_chip = self
+            .content
+            .chips
+            .iter()
+            .filter(|(chip, _)| chip.end <= self.cursor)
+            .map(|(chip, _)| chip.end)
+            .max()
+            .unwrap_or(0);
+        let right_chip = self
+            .content
+            .chips
+            .iter()
+            .filter(|(chip, _)| chip.start >= self.cursor)
+            .map(|(chip, _)| chip.start)
+            .min()
+            .unwrap_or(self.content.len());
+        let before = &self.content.text[left_chip..self.cursor];
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map_or(left_chip, |(idx, ch)| left_chip + idx + ch.len_utf8());
+        let after = &self.content.text[self.cursor..right_chip];
+        let end = after
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map_or(right_chip, |(idx, _)| self.cursor + idx);
+        if start == self.cursor || start >= end {
+            return None;
+        }
+        let blanked = self.text_with_blank_chips();
+        if in_ranges(&code_ranges(&blanked, true), start) {
+            return None;
+        }
+        Some(start..end)
+    }
+
+    /// Whether a recalled sent message is currently showing.
+    pub(crate) fn is_recalled(&self) -> bool {
+        self.recalled.is_some()
+    }
+
+    fn token_ending_at_cursor(&self) -> Option<Range<usize>> {
+        let range = self.token_at_cursor()?;
+        (range.end == self.cursor).then_some(range)
     }
 
     /// Puts `text` in the place of what is there, which can be undone.
@@ -1116,6 +1292,134 @@ fn hanging_indent(line: &str) -> usize {
         None => "",
     };
     marker.replace('\t', TAB).width()
+}
+
+/// Byte ranges of known command, skill, and file tokens in `text` outside code.
+pub(crate) fn chip_ranges(text: &str, known: &KnownChips) -> Vec<(Range<usize>, ChipKind)> {
+    if known.is_empty() {
+        return Vec::new();
+    }
+    let code = code_ranges(text, true);
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let token = piece.trim_end_matches(char::is_whitespace);
+        if !token.is_empty()
+            && !in_ranges(&code, offset)
+            && let Some(kind) = known.classify(token, offset == 0)
+        {
+            found.push((offset..offset + token.len(), kind));
+        }
+        offset += piece.len();
+    }
+    found
+}
+
+/// Rewrites known `$name` skill mentions outside code into `harness`'s own skill syntax.
+pub fn rewrite_skills(text: &str, harness: &str, skills: &BTreeSet<String>) -> String {
+    if skills.is_empty() || !text.contains('$') {
+        return text.to_owned();
+    }
+    let code = code_ranges(text, true);
+    let mut out = String::with_capacity(text.len());
+    let mut offset = 0;
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let token = piece.trim_end_matches(char::is_whitespace);
+        let tail = &piece[token.len()..];
+        if let Some(name) = token.strip_prefix('$')
+            && !in_ranges(&code, offset)
+            && skills.contains(name)
+        {
+            match harness {
+                "pi" => {
+                    if name.starts_with("skill:") {
+                        out.push('/');
+                        out.push_str(name);
+                    } else {
+                        out.push_str("/skill:");
+                        out.push_str(name);
+                    }
+                }
+                "codex" => out.push_str(token),
+                _ => {
+                    out.push('/');
+                    out.push_str(name);
+                }
+            }
+        } else {
+            out.push_str(token);
+        }
+        out.push_str(tail);
+        offset += piece.len();
+    }
+    out
+}
+
+const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_STRIKETHROUGH);
+
+/// Byte ranges in `text` that lie inside a fenced or indented code block or an inline code span.
+/// When `include_unclosed_backtick` is true, an unmatched backtick run on a line also hides the
+/// remainder of that line so live typing never treats an unclosed code span as prose.
+fn code_ranges(text: &str, include_unclosed_backtick: bool) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut code_block_start: Option<usize> = None;
+    for (event, range) in Parser::new_ext(text, MARKDOWN_OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code_block_start = Some(range.start),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(start) = code_block_start.take() {
+                    ranges.push(start..range.end);
+                }
+            }
+            Event::Code(_) => ranges.push(range),
+            _ => {}
+        }
+    }
+    if let Some(start) = code_block_start {
+        ranges.push(start..text.len());
+    }
+    if include_unclosed_backtick {
+        let mut line_start = 0;
+        for line in text.split('\n') {
+            let line_end = line_start + line.len();
+            if let Some(open) = unclosed_backtick_start(text, line_start..line_end, &ranges) {
+                ranges.push(open..line_end);
+            }
+            line_start = line_end + 1;
+        }
+    }
+    ranges
+}
+
+fn unclosed_backtick_start(
+    text: &str,
+    line: Range<usize>,
+    closed: &[Range<usize>],
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut idx = line.start;
+    while idx < line.end {
+        if let Some(range) = closed
+            .iter()
+            .find(|range| range.start <= idx && idx < range.end)
+        {
+            idx = range.end;
+            continue;
+        }
+        if bytes[idx] == b'`' {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn in_ranges(ranges: &[Range<usize>], byte: usize) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start <= byte && byte < range.end)
 }
 
 /// The fence of the code block that is open after `text`, where `open` was the one before it.

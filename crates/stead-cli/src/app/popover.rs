@@ -1,0 +1,763 @@
+//! The composer's `/`, `$`, and `@` popover and Suggested reply state.
+//!
+//! Commands list Stead's own (`/model`, `/clear`, `/fork`) ahead of the Harness's advertised
+//! commands and skills (`commands_changed`), skipping TUI-only commands and letting Stead win name
+//! clashes. `$` lists skills only. `@` queries `file_search` on the open Thread's workspace.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_client::RequestId;
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{FileSearchMatch, Outcome, RequestBody, ResponseBody};
+use stead_protocol::thread::{HarnessCommand, HarnessCommandKind};
+use stead_protocol::thread_log::ThreadId;
+
+use super::{App, Effect, Focus, Memory};
+use crate::composer::{Chip, ChipKind, KnownChips};
+use crate::keymap::{Action, ComposerMode};
+
+/// Capability name announced by a Harness that emits Suggested replies.
+const SUGGESTED_REPLIES: &str = "suggested_replies";
+
+/// Stead's own slash commands, always listed first and winning any name clash.
+const STEAD_COMMANDS: [(&str, &str); 3] = [
+    ("model", "Change the model for this Thread"),
+    (
+        "clear",
+        "Start a Fresh session; earlier messages stay visible",
+    ),
+    ("fork", "Fork this Thread from the last completed reply"),
+];
+
+/// What kind of popover is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopoverKind {
+    /// `/` at the start of the composer: Stead's commands, then Harness commands and skills.
+    Commands,
+    /// `$`: skills only.
+    Skills,
+    /// `@`: fuzzy file search on the Thread's workspace.
+    Files,
+}
+
+impl PopoverKind {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Commands => " Commands and skills ",
+            Self::Skills => " Skills ",
+            Self::Files => " Files ",
+        }
+    }
+}
+
+/// One row shown in the popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PopoverItem {
+    pub(crate) kind: ChipKind,
+    /// Command/skill name (without sigil) or workspace-relative file path.
+    pub(crate) name: String,
+    /// One-line description for commands and skills (empty for files).
+    pub(crate) description: String,
+    /// Right-aligned source label (empty for files).
+    pub(crate) source: String,
+    /// Character indices in `name` that matched the typed query.
+    pub(crate) matches: Vec<usize>,
+}
+
+/// Snapshot of the popover to draw for the current frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PopoverView {
+    pub(crate) kind: PopoverKind,
+    pub(crate) items: Vec<PopoverItem>,
+    pub(crate) selected: usize,
+    /// True while `@` is awaiting the first `file_search` response for the current query.
+    pub(crate) loading: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrackedFileSearch {
+    Queued(RequestBody),
+    InFlight(RequestId),
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileSearchState {
+    items: Vec<FileSearchMatch>,
+    loading: bool,
+    request: Option<TrackedFileSearch>,
+    last_body: Option<RequestBody>,
+}
+
+impl FileSearchState {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn begin(&mut self, body: RequestBody) -> Option<Effect> {
+        if self.last_body.as_ref() == Some(&body) {
+            return None;
+        }
+        self.items.clear();
+        self.loading = true;
+        self.request = Some(TrackedFileSearch::Queued(body.clone()));
+        self.last_body = Some(body.clone());
+        Some(Effect::Request(body))
+    }
+
+    fn requested(&mut self, id: RequestId, body: &RequestBody) {
+        if matches!(&self.request, Some(TrackedFileSearch::Queued(queued)) if queued == body) {
+            self.request = Some(TrackedFileSearch::InFlight(id));
+        }
+    }
+
+    fn take_if_in_flight(&mut self, request_id: RequestId) -> bool {
+        if matches!(self.request, Some(TrackedFileSearch::InFlight(id)) if id == request_id) {
+            self.request = None;
+            self.loading = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// Transient state for the composer's popover and recognized chip names.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopoverState {
+    /// Start byte of the token whose popover `Esc` closed.
+    dismissed_token: Option<usize>,
+    /// Last `(token_start, trigger, query)` seen, so moving to a new token resets selection.
+    last_token: Option<(usize, char, String)>,
+    selected: usize,
+    files: FileSearchState,
+    /// Workspace paths returned by `file_search` or accepted from `@`, keyed by Thread.
+    known_files: BTreeMap<ThreadId, BTreeSet<String>>,
+    /// Names currently recognized as chips in the open composer and sent messages.
+    pub(crate) known: KnownChips,
+    /// Snapshot of the popover prepared for the current frame.
+    pub(crate) shown: Option<PopoverView>,
+}
+
+impl PopoverState {
+    pub(crate) fn clear_open(&mut self) {
+        self.dismissed_token = None;
+        self.last_token = None;
+        self.selected = 0;
+        self.files.clear();
+        self.shown = None;
+    }
+}
+
+/// Active trigger token around the composer cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Token {
+    range: Range<usize>,
+    kind: PopoverKind,
+    trigger: char,
+    query: String,
+}
+
+impl App {
+    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered).
+    fn popover_allowed(&self) -> bool {
+        self.has_outer_focus
+            && self.focus == Focus::Composer
+            && self.popup.is_none()
+            && self.copying.is_none()
+            && !self.is_covered()
+            && self.thread.is_some()
+            && self.shown_composer().mode() != ComposerMode::Normal
+    }
+
+    /// The active `/`, `$`, or `@` token at the composer cursor, if one applies.
+    fn active_popover_token(&self) -> Option<Token> {
+        if !self.popover_allowed() {
+            return None;
+        }
+        let composer = self.shown_composer();
+        let range = composer.token_at_cursor()?;
+        let text = composer.text();
+        let trigger = text[range.start..].chars().next()?;
+        let in_subagent = self.view().open_subagent().is_some();
+        let kind = match trigger {
+            '/' if range.start == 0 && !in_subagent => PopoverKind::Commands,
+            '$' if !in_subagent => PopoverKind::Skills,
+            '@' => PopoverKind::Files,
+            _ => return None,
+        };
+        let query = text[range.start + trigger.len_utf8()..composer.cursor()].to_owned();
+        Some(Token {
+            range,
+            kind,
+            trigger,
+            query,
+        })
+    }
+
+    /// The Suggested reply to display in the open Thread's empty composer, if live capabilities
+    /// include `suggested_replies` and this exact text hasn't been dismissed on this Device.
+    pub(super) fn active_suggestion(&self) -> Option<&str> {
+        let thread = self.thread.as_ref()?;
+        if !thread.subagents.is_empty() {
+            return None;
+        }
+        let thread_id = &thread.id;
+        let record = self.index.thread(thread_id)?;
+        if !record
+            .capabilities
+            .iter()
+            .any(|cap| cap == SUGGESTED_REPLIES)
+        {
+            return None;
+        }
+        let text = record.suggested_reply.as_deref()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if self
+            .state
+            .dismissed_suggestions
+            .get(thread_id)
+            .map(String::as_str)
+            == Some(text)
+        {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// Builds the popover view for rendering, or `None` when no popover should show.
+    pub(super) fn popover_view(&self) -> Option<PopoverView> {
+        let token = self.active_popover_token()?;
+        if self.popover.dismissed_token == Some(token.range.start) {
+            return None;
+        }
+        let (items, loading) = match token.kind {
+            PopoverKind::Commands => (self.command_items(&token.query, false), false),
+            PopoverKind::Skills => (self.command_items(&token.query, true), false),
+            PopoverKind::Files => {
+                let items = self.file_items(&token.query);
+                let loading = self.popover.files.loading && items.is_empty();
+                (items, loading)
+            }
+        };
+        if items.is_empty() && !loading {
+            return None;
+        }
+        let selected = self.popover.selected.min(items.len().saturating_sub(1));
+        Some(PopoverView {
+            kind: token.kind,
+            items,
+            selected,
+            loading,
+        })
+    }
+
+    fn command_items(&self, query: &str, skills_only: bool) -> Vec<PopoverItem> {
+        let Some(thread) = self.thread.as_ref() else {
+            return Vec::new();
+        };
+        let record = self.index.thread(&thread.id);
+        let harness = record.map_or("", |r| r.harness());
+        let mut seen = BTreeSet::new();
+        let mut raw = Vec::new();
+
+        if !skills_only {
+            for (name, description) in STEAD_COMMANDS {
+                seen.insert(name.to_owned());
+                raw.push((
+                    ChipKind::Command,
+                    name.to_owned(),
+                    description.to_owned(),
+                    "Stead".to_owned(),
+                ));
+            }
+        }
+
+        if let Some(record) = record {
+            for cmd in &record.commands {
+                if skills_only && cmd.kind != HarnessCommandKind::Skill {
+                    continue;
+                }
+                if is_tui_only(cmd) || !seen.insert(cmd.name.clone()) {
+                    continue;
+                }
+                let kind = match cmd.kind {
+                    HarnessCommandKind::Skill => ChipKind::Skill,
+                    _ => ChipKind::Command,
+                };
+                let description = cmd
+                    .description
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .or_else(|| cmd.argument_hint.clone())
+                    .unwrap_or_default();
+                let source = source_label(harness, kind);
+                raw.push((kind, cmd.name.clone(), description, source));
+            }
+        }
+
+        let mut scored: Vec<_> = raw
+            .into_iter()
+            .filter_map(|(kind, name, description, source)| {
+                let (score, matches) = fuzzy_match(query, &name)?;
+                Some((
+                    score,
+                    PopoverItem {
+                        kind,
+                        name,
+                        description,
+                        source,
+                        matches,
+                    },
+                ))
+            })
+            .collect();
+        if !query.is_empty() {
+            scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        }
+        scored.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn file_items(&self, query: &str) -> Vec<PopoverItem> {
+        self.popover
+            .files
+            .items
+            .iter()
+            .map(|entry| {
+                let matches = fuzzy_match(query, &entry.path)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                PopoverItem {
+                    kind: ChipKind::File,
+                    name: entry.path.clone(),
+                    description: String::new(),
+                    source: String::new(),
+                    matches,
+                }
+            })
+            .collect()
+    }
+
+    /// Recomputes `known` chips for the open Thread (or Subagent View), clears stale popover
+    /// dismissal/selection when the cursor leaves its token, dispatches `file_search` when an
+    /// `@` token is active, and snapshots the popover view for rendering.
+    pub(super) fn sync_popover(&mut self) -> Option<Effect> {
+        let prev_known = self.popover.known.clone();
+        self.popover.known = self.compute_known_chips();
+        if self.popover.known != prev_known && self.thread.is_some() {
+            let known = self.popover.known.clone();
+            self.composer_mut().recognize_chips(&known, true);
+        }
+
+        let effect = self.sync_popover_token();
+        self.popover.shown = self.popover_view();
+        effect
+    }
+
+    /// Refreshes `known` chips immediately (for example after opening a Thread so its saved Draft
+    /// can recognize chips right away).
+    pub(super) fn refresh_known_chips(&mut self) {
+        self.popover.known = self.compute_known_chips();
+    }
+
+    fn sync_popover_token(&mut self) -> Option<Effect> {
+        let Some(token) = self.active_popover_token() else {
+            self.popover.dismissed_token = None;
+            self.popover.last_token = None;
+            self.popover.selected = 0;
+            self.popover.files.clear();
+            return None;
+        };
+
+        if self
+            .popover
+            .dismissed_token
+            .is_some_and(|start| start != token.range.start)
+        {
+            self.popover.dismissed_token = None;
+        }
+        let signature = (token.range.start, token.trigger, token.query.clone());
+        if self.popover.last_token.as_ref() != Some(&signature) {
+            self.popover.last_token = Some(signature);
+            self.popover.selected = 0;
+        }
+        if token.kind != PopoverKind::Files
+            || self.popover.dismissed_token == Some(token.range.start)
+        {
+            if token.kind != PopoverKind::Files {
+                self.popover.files.clear();
+            }
+            return None;
+        }
+
+        let thread_id = self.thread.as_ref()?.id.clone();
+        let record = self.index.thread(&thread_id)?;
+        let project_id = record.project_id.clone().map(ProjectId::new);
+        let cwd = (!record.cwd.is_empty()).then(|| record.cwd.clone());
+        if project_id.is_none() && cwd.is_none() {
+            self.popover.files.clear();
+            return None;
+        }
+        let body = RequestBody::FileSearch {
+            project_id,
+            cwd,
+            query: token.query,
+            limit: None,
+        };
+        self.popover.files.begin(body)
+    }
+
+    fn compute_known_chips(&self) -> KnownChips {
+        let Some(thread) = self.thread.as_ref() else {
+            return KnownChips::default();
+        };
+        let thread_id = &thread.id;
+        let mut known = KnownChips::default();
+        if let Some(files) = self.popover.known_files.get(thread_id) {
+            known.files.clone_from(files);
+        }
+        if !thread.subagents.is_empty() {
+            return known;
+        }
+        for (name, _) in STEAD_COMMANDS {
+            known.commands.insert((*name).to_owned());
+        }
+        if let Some(record) = self.index.thread(thread_id) {
+            for cmd in &record.commands {
+                if is_tui_only(cmd) {
+                    continue;
+                }
+                match cmd.kind {
+                    HarnessCommandKind::Skill => {
+                        known.skills.insert(cmd.name.clone());
+                    }
+                    _ => {
+                        if !known.commands.contains(&cmd.name) {
+                            known.commands.insert(cmd.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        known
+    }
+
+    /// Handles keys owned by the open popover or Suggested reply before keymap resolution.
+    /// Returns `Some(effects)` when the key was consumed.
+    pub(super) fn handle_popover_or_suggestion_key(
+        &mut self,
+        key: KeyEvent,
+    ) -> Option<Vec<Effect>> {
+        if !self.has_outer_focus
+            || self.focus != Focus::Composer
+            || self.popup.is_some()
+            || self.copying.is_some()
+            || self.is_covered()
+            || self.thread.is_none()
+        {
+            return None;
+        }
+
+        // 1. An open popover takes navigation, accept, and Esc (Shift-Tab falls through).
+        if let Some(token) = self.active_popover_token()
+            && self.popover.dismissed_token != Some(token.range.start)
+            && let Some(popover) = self.popover_view()
+        {
+            let count = popover.items.len();
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, KeyModifiers::NONE) => {
+                    self.popover.dismissed_token = Some(token.range.start);
+                    return Some(Vec::new());
+                }
+                (KeyCode::Down, KeyModifiers::NONE)
+                | (KeyCode::Char('n'), KeyModifiers::CONTROL)
+                    if count > 0 =>
+                {
+                    self.popover.selected = (popover.selected + 1) % count;
+                    return Some(Vec::new());
+                }
+                (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL)
+                    if count > 0 =>
+                {
+                    self.popover.selected = (popover.selected + count - 1) % count;
+                    return Some(Vec::new());
+                }
+                (KeyCode::Tab | KeyCode::Enter, KeyModifiers::NONE) if count > 0 => {
+                    let item = &popover.items[popover.selected];
+                    self.accept_popover_item(token.range, item);
+                    return Some(Vec::new());
+                }
+                _ => {}
+            }
+        }
+
+        // 2. A Suggested reply in an empty composer accepts on Tab / Right and dismisses on Esc.
+        if self.shown_composer().text().is_empty()
+            && let Some(suggestion) = self.active_suggestion().map(str::to_owned)
+        {
+            match (key.code, key.modifiers) {
+                (KeyCode::Tab | KeyCode::Right, KeyModifiers::NONE) => {
+                    self.start_composer();
+                    let known = self.popover.known.clone();
+                    let composer = self.composer_mut();
+                    composer.replace(&suggestion);
+                    composer.recognize_chips(&known, false);
+                    return Some(Vec::new());
+                }
+                (KeyCode::Esc, KeyModifiers::NONE) => {
+                    let thread_id = self.thread.as_ref()?.id.clone();
+                    return Some(vec![self.remember(Memory::SuggestionDismissed {
+                        thread_id,
+                        text: suggestion,
+                    })]);
+                }
+                _ => {}
+            }
+        }
+
+        None
+    }
+
+    fn accept_popover_item(&mut self, range: Range<usize>, item: &PopoverItem) {
+        let raw = match item.kind {
+            ChipKind::Command => format!("/{}", item.name),
+            ChipKind::Skill => format!("${}", item.name),
+            ChipKind::File => {
+                if let Some(thread_id) = self.view().open_thread() {
+                    self.popover
+                        .known_files
+                        .entry(thread_id.clone())
+                        .or_default()
+                        .insert(item.name.clone());
+                }
+                format!("@{}", item.name)
+            }
+            ChipKind::Image => item.name.clone(),
+        };
+        self.composer_mut()
+            .replace_range_with_chip(range, &Chip::new(item.kind, &raw));
+        self.popover.selected = 0;
+        self.popover.dismissed_token = None;
+        self.popover.last_token = None;
+        self.popover.files.clear();
+    }
+
+    /// Runs a Stead-owned slash command (`/model`, `/clear`, `/fork`) instead of sending it to
+    /// the Harness. Returns `None` for any other message.
+    pub(super) fn send_stead_command(&mut self, text: &str) -> Option<Vec<Effect>> {
+        let trimmed = text.trim();
+        let command = trimmed.split_whitespace().next()?;
+        match command {
+            "/model" => Some(self.act(Action::ThreadOptions, None)),
+            "/fork" => Some(self.act(Action::ForkThread, None)),
+            "/clear" if trimmed == "/clear" => {
+                let thread_id = self.thread.as_ref()?.id.clone();
+                Some(vec![Effect::Request(RequestBody::ThreadFreshSession {
+                    thread_id,
+                })])
+            }
+            _ => None,
+        }
+    }
+
+    /// Rewrites known `$name` skills outside code into the open Thread's Harness skill syntax.
+    pub(super) fn rewrite_skills(&self, text: &str) -> String {
+        let Some(thread) = self.thread.as_ref() else {
+            return text.to_owned();
+        };
+        let harness = self
+            .index
+            .thread(&thread.id)
+            .map_or("", |record| record.harness());
+        crate::composer::rewrite_skills(text, harness, &self.popover.known.skills)
+    }
+
+    /// Records the request id assigned to an outgoing popover `FileSearch`.
+    pub(super) fn popover_requested(&mut self, id: RequestId, body: &RequestBody) {
+        self.popover.files.requested(id, body);
+    }
+
+    /// Whether `request_id` is the popover's latest in-flight `FileSearch` request.
+    pub(super) fn popover_is_in_flight(&self, request_id: RequestId) -> bool {
+        matches!(self.popover.files.request, Some(TrackedFileSearch::InFlight(id)) if id == request_id)
+    }
+
+    /// Applies a `FileSearch` response when it matches the popover's latest in-flight request.
+    pub(super) fn popover_answered(&mut self, request_id: RequestId, outcome: Outcome) -> bool {
+        if !self.popover.files.take_if_in_flight(request_id) {
+            return false;
+        }
+        self.changed = true;
+        match outcome {
+            Outcome::Result(ResponseBody::FileSearchResults { matches, .. }) => {
+                if let Some(thread_id) = self.view().open_thread() {
+                    let known = self
+                        .popover
+                        .known_files
+                        .entry(thread_id.clone())
+                        .or_default();
+                    for entry in &matches {
+                        known.insert(entry.path.clone());
+                    }
+                }
+                self.popover.files.items = matches;
+            }
+            Outcome::Error(_) | Outcome::Result(_) => {
+                self.popover.files.items.clear();
+            }
+        }
+        true
+    }
+}
+
+/// Commands that only a Harness's own TUI can run and are therefore hidden from `/`.
+fn is_tui_only(command: &HarnessCommand) -> bool {
+    if command.kind != HarnessCommandKind::Command {
+        return false;
+    }
+    matches!(
+        command.name.as_str(),
+        "add-dir"
+            | "branch"
+            | "cd"
+            | "chrome"
+            | "color"
+            | "copy"
+            | "desktop"
+            | "diff"
+            | "exit"
+            | "export"
+            | "help"
+            | "hotkeys"
+            | "ide"
+            | "keybindings"
+            | "keymap"
+            | "login"
+            | "logout"
+            | "mobile"
+            | "mouse"
+            | "pets"
+            | "quit"
+            | "radio"
+            | "raw"
+            | "remote-control"
+            | "resume"
+            | "rewind"
+            | "scoped-models"
+            | "scroll-speed"
+            | "settings"
+            | "statusline"
+            | "stickers"
+            | "teleport"
+            | "terminal-setup"
+            | "theme"
+            | "tui"
+            | "vim"
+            | "voice"
+    )
+}
+
+fn source_label(harness: &str, kind: ChipKind) -> String {
+    let short = match harness {
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        "copilot" => "Copilot",
+        "freehand" => "FreeHand",
+        "" => "harness",
+        other => other,
+    };
+    match kind {
+        ChipKind::Skill if harness.is_empty() => "skill".to_owned(),
+        ChipKind::Skill => format!("{short} skill"),
+        _ => short.to_owned(),
+    }
+}
+
+/// Case-insensitive fuzzy match returning `(score, matched_char_indices)` in `name`.
+fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
+    if query.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let name_chars: Vec<char> = name.chars().collect();
+    let mut lower_chars = Vec::with_capacity(name_chars.len());
+    let mut orig_index = Vec::with_capacity(name_chars.len());
+    for (idx, ch) in name_chars.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            lower_chars.push(lower);
+            orig_index.push(idx);
+        }
+    }
+    let qlen = query_lower.len();
+    let base = name_chars
+        .iter()
+        .rposition(|&ch| ch == '/')
+        .map_or(0, |idx| idx + 1);
+
+    let find_slice = |from: usize| -> Option<usize> {
+        lower_chars[from..]
+            .windows(qlen)
+            .position(|window| window == query_lower.as_slice())
+            .map(|offset| from + offset)
+    };
+    let indices_of = |start: usize| -> Vec<usize> {
+        let mut indices = Vec::with_capacity(qlen);
+        for &idx in &orig_index[start..start + qlen] {
+            if indices.last() != Some(&idx) {
+                indices.push(idx);
+            }
+        }
+        indices
+    };
+
+    if let Some(pos) = find_slice(base) {
+        let orig = orig_index[pos];
+        if orig == base {
+            return Some((100, indices_of(pos)));
+        }
+        let is_boundary = orig > 0 && matches!(name_chars[orig - 1], '-' | '_' | '.');
+        return Some((if is_boundary { 90 } else { 70 }, indices_of(pos)));
+    }
+    if let Some(pos) = find_slice(0) {
+        return Some((60, indices_of(pos)));
+    }
+
+    let mut positions = Vec::with_capacity(qlen);
+    let mut from = 0;
+    for target in query_lower {
+        let offset = lower_chars[from..].iter().position(|&ch| ch == target)?;
+        let pos = from + offset;
+        let orig = orig_index[pos];
+        if positions.last() != Some(&orig) {
+            positions.push(orig);
+        }
+        from = pos + 1;
+    }
+    let spread = positions.last().copied().unwrap_or(0) - positions.first().copied().unwrap_or(0);
+    let spread = i32::try_from(spread).unwrap_or(i32::MAX);
+    let limit = i32::try_from(qlen)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(3)
+        .saturating_add(4);
+    (spread < limit).then_some((40 - spread, positions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy_match;
+
+    #[test]
+    fn fuzzy_match_ranks_prefix_boundary_substring_and_subsequence() {
+        let (prefix, p_idx) = fuzzy_match("mod", "model").unwrap();
+        let (boundary, b_idx) = fuzzy_match("rev", "security-review").unwrap();
+        let (sub, _) = fuzzy_match("del", "model").unwrap();
+        let (seq, s_idx) = fuzzy_match("sr", "security-review").unwrap();
+        assert!(prefix > boundary && boundary > sub && sub > seq);
+        assert_eq!(p_idx, [0, 1, 2]);
+        assert_eq!(b_idx, [9, 10, 11]);
+        assert_eq!(s_idx, [0, 4]);
+        assert!(fuzzy_match("zzz", "model").is_none());
+    }
+}

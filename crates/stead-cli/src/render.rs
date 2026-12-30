@@ -22,6 +22,7 @@ pub(crate) mod motion;
 pub mod outline;
 mod output_box;
 mod pane;
+mod popover;
 mod popup;
 mod quick_select;
 mod rows;
@@ -228,7 +229,13 @@ impl ThreadAreas {
         let [edge, inner] =
             Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         let chips = &view.loaded.config.chips;
-        let composer = composer::height(view.composer, chips, inner.width, area.height);
+        let composer = composer::height(
+            view.composer,
+            chips,
+            view.suggestion,
+            inner.width,
+            area.height,
+        );
         // The status line has a row too.
         let output = output_box::height(view, area.height.saturating_sub(composer + 1));
         let [conversation, output, border, composer, status] = Layout::vertical([
@@ -652,8 +659,18 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
                 " via parent "
             }
         }),
+        suggestion: view.suggestion,
     };
     composer::draw_under(frame, areas.border, areas.composer, &widget);
+    if let Some(popover) = view.popover {
+        popover::draw(
+            frame,
+            area.y,
+            areas.border,
+            popover,
+            &view.loaded.config.chips,
+        );
+    }
     draw_status(frame, view, areas.status);
 }
 
