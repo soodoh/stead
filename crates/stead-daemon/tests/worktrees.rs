@@ -74,7 +74,6 @@ impl World {
         fs::write(config.join("steady.toml"), text).unwrap();
     }
 
-    #[track_caller]
     fn start(&self) -> RunningSteady {
         self.home.start(Options {
             requests: Arc::new(SteadyRequests),
@@ -83,7 +82,6 @@ impl World {
     }
 
     /// Starts Steady with the Project, and a client.
-    #[track_caller]
     fn start_with_project(&self) -> (RunningSteady, Client) {
         let steady = self.start();
         let (client, _) = self.home.connect();
@@ -115,12 +113,10 @@ impl World {
         git(&self.repo, &["remote", "set-url", "origin", utf8(&nowhere)]);
     }
 
-    #[track_caller]
     fn create(&self, client: &Client, workspace: Option<WorkspaceStrategy>) -> Thread {
         created(self.try_create(client, &self.repo, None, workspace))
     }
 
-    #[track_caller]
     fn try_create(
         &self,
         client: &Client,
@@ -257,7 +253,6 @@ fn wait_for_state(follower: &Follower, state: ThreadState) {
 }
 
 /// The setup Terminals that have a Tab of the Thread, in order.
-#[track_caller]
 fn setup_tabs(steady: &RunningSteady, thread: &Thread) -> Vec<TerminalId> {
     let project_id = thread.project_id.clone().unwrap();
     let read = |connection: &_| open_items::thread_layout(connection, &project_id, &thread.id);
@@ -862,7 +857,6 @@ fn list_diagnostic_dir(dir: &Path) -> String {
 #[derive(Clone)]
 struct SetupRestartPaths {
     go: PathBuf,
-    setup_log: PathBuf,
     steady_socket: PathBuf,
     steady_lock: PathBuf,
     holder_sockets: PathBuf,
@@ -941,12 +935,6 @@ impl SetupRestartSnapshot {
             );
             let _ = writeln!(
                 out,
-                "  setup log {}:\n{}",
-                paths.setup_log.display(),
-                read_diagnostic_file(&paths.setup_log),
-            );
-            let _ = writeln!(
-                out,
                 "  fake claude launches {}:\n{}",
                 paths.fake_launches.display(),
                 read_diagnostic_file(&paths.fake_launches),
@@ -961,18 +949,23 @@ struct SetupRestartShared {
     wake: Condvar,
 }
 
-fn dump_setup_restart_on_panic(shared: &SetupRestartShared) {
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.dumped_on_panic {
-        return;
+impl SetupRestartShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SetupRestartState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    state.dumped_on_panic = true;
-    let snapshot = state.snapshot();
-    drop(state);
-    snapshot.print("panic");
+
+    fn dump_on_panic(&self) {
+        let mut state = self.lock();
+        if state.dumped_on_panic {
+            return;
+        }
+        state.dumped_on_panic = true;
+        let snapshot = state.snapshot();
+        drop(state);
+        snapshot.print("panic");
+    }
 }
 
 struct SetupRestartPanicSnapshot {
@@ -982,7 +975,7 @@ struct SetupRestartPanicSnapshot {
 impl Drop for SetupRestartPanicSnapshot {
     fn drop(&mut self) {
         if thread::panicking() {
-            dump_setup_restart_on_panic(&self.shared);
+            self.shared.dump_on_panic();
         }
     }
 }
@@ -1010,10 +1003,7 @@ impl SetupRestartDiagnostics {
         let watchdog = thread::Builder::new()
             .name("setup-restart-watchdog".to_owned())
             .spawn(move || {
-                let mut state = watchdog_shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut state = watchdog_shared.lock();
                 let mut next_report = Instant::now() + interval;
                 while !state.done {
                     let wait = next_report.saturating_duration_since(Instant::now());
@@ -1022,10 +1012,7 @@ impl SetupRestartDiagnostics {
                         drop(state);
                         snapshot.print("watchdog");
                         next_report = Instant::now() + interval;
-                        state = watchdog_shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state = watchdog_shared.lock();
                         continue;
                     }
                     let (guard, _) = watchdog_shared
@@ -1042,17 +1029,12 @@ impl SetupRestartDiagnostics {
         }
     }
 
-    fn attach(&self, world: &World, go: PathBuf, setup_log: PathBuf) {
+    fn attach(&self, world: &World, go: PathBuf) {
         let paths = world.home.paths();
         let root = world.home.root();
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.shared.lock();
         state.paths = Some(SetupRestartPaths {
             go,
-            setup_log,
             steady_socket: paths.socket(),
             steady_lock: paths.lock(),
             holder_sockets: root.join("h"),
@@ -1070,11 +1052,7 @@ impl SetupRestartDiagnostics {
     fn enter(&self, phase: &'static str) {
         let now = Instant::now();
         let elapsed = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.shared.lock();
             state.phase = phase;
             state.phase_entered_at = now;
             now.saturating_duration_since(state.started_at)
@@ -1089,14 +1067,10 @@ impl SetupRestartDiagnostics {
 impl Drop for SetupRestartDiagnostics {
     fn drop(&mut self) {
         if thread::panicking() {
-            dump_setup_restart_on_panic(&self.shared);
+            self.shared.dump_on_panic();
         }
         {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.shared.lock();
             state.done = true;
             self.shared.wake.notify_all();
         }
@@ -1112,16 +1086,13 @@ fn a_setup_command_goes_on_while_steady_restarts() {
     diagnostics.enter("world_new");
     let world = World::new();
     let go = world.worktrees().join("go");
-    let setup_log = world.worktrees().join("setup.log");
-    diagnostics.attach(&world, go.clone(), setup_log);
-    let _panic_snapshot = diagnostics.snapshot_on_panic();
+    diagnostics.attach(&world, go.clone());
+    // Declared after `world` so panic unwind dumps filesystem state before `Home::drop` deletes it,
+    // while `diagnostics` itself stays armed through `drop(world)` for teardown hangs.
+    let panic_snapshot = diagnostics.snapshot_on_panic();
 
     diagnostics.enter("configure_and_install");
-    world.configure(&with_setup(
-        "printf \"setup start pid=%s\\n\" \"$$\" >> ../setup.log; \
-         until [ -e ../go ]; do sleep 0.02; done; \
-         printf \"setup exit pid=%s\\n\" \"$$\" >> ../setup.log",
-    ));
+    world.configure(&with_setup("until [ -e ../go ]; do sleep 0.02; done"));
     FakeClaude::install(&world.home, &Scenario::claude().with_turn(says("done")));
 
     diagnostics.enter("start_with_project");
@@ -1171,7 +1142,7 @@ fn a_setup_command_goes_on_while_steady_restarts() {
     drop(follower);
     diagnostics.enter("teardown: drop steady");
     drop(steady);
-    drop(_panic_snapshot);
+    drop(panic_snapshot);
     diagnostics.enter("teardown: drop world");
     drop(world);
     diagnostics.enter("done");
