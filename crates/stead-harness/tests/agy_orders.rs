@@ -18,6 +18,11 @@
 //! - Once a nested Subagent is stopped, a message from the session's own agent doesn't start it. After
 //!   an interrupt, one from the Subagent that started it does. After a kill, nothing does.
 //!
+//! `Step::DoCanceled` also models the `PLANNER_RESPONSE` `status: "CANCELED"` record handled by
+//! `crates/stead-harness/src/agy/events.rs` (modeled alongside the post-interrupt `USER_INPUT` +
+//! stop notice because real `agy` 1.6.1/1.6.4 fixtures only captured `GENERIC` `status: "CANCELED"`
+//! and the stop notice).
+//!
 //! Every call has arguments of its own. With equal ones, nothing could tell which of two calls live
 //! output left out.
 
@@ -289,9 +294,19 @@ defects! {
     ///   and a live stop before a poll reads the stop;
     /// - a poll runs while a live root message to a cut-off nested Subagent is already reported
     ///   and the earlier starter message that cleared its cut-off is still unwritten;
-    /// - a poll reads a post-stop child-transcript `Start` or `Message` before either the stop or
-    ///   a resume of that caller is known, or reads a post-stop `Answer` before an earlier non-live
-    ///   stop of that running Subagent has been read;
+    /// - a poll reads a post-interrupt child-transcript `Start`, `Message`, or `Answer` wake while
+    ///   the transcripts and live output still match a pre-interrupt order: (1) `Nested` flushes
+    ///   `Start(Deep)`, `Message(Nested, Deep)`, or `Answer(Deep)` while `Child` has not yet
+    ///   flushed `Message(Child, Nested)` (and either `Child` has not flushed post-interrupt
+    ///   `sender=parent` or `Parent` has not flushed the interrupt boundary) and the `Interrupt`
+    ///   is known, so all four transcripts match `Message(Child, Nested)` and `Nested`'s record
+    ///   happening before the `Interrupt`; or (2) `Child` flushes `Start(Nested)` or
+    ///   `Message(Child, Nested)` after a live `Interrupt` whose `CANCELED` and `USER_INPUT`
+    ///   records are both still unread on `Parent` and a `Message(Parent, Child)` that is neither
+    ///   live-reported nor read on `Parent`, so `Parent` and `Child` match `Message(Parent,
+    ///   Child)` and `Child`'s call happening before the live `Interrupt`; or a poll reads a
+    ///   post-stop `Answer` before an earlier non-live stop of that running Subagent has been
+    ///   read;
     /// - a single run ended by a nested Subagent's answer received both a root `send_message` and
     ///   a starter `send_message` that was still unread before an ancestor stop (indistinguishable
     ///   from two runs where the root message arrived after the answer);
@@ -315,6 +330,25 @@ defects! {
     /// drops `Child`'s `Stopped` when a pre-interrupt `Answer(Nested)` wake is polled in that
     /// window (since `Nested` is in `stopped_nested` while `Child` is not in `stopped_while_idle`).
     CanceledLeavesDirectRunning,
+    /// A transcript-only `Interrupt` (no live `Interrupt`) whose `CANCELED` or `STOPPED_NOTICE`
+    /// record is read in a poll *after* an earlier poll already read a post-interrupt
+    /// child-transcript `Start`, `Message`, or `Answer` wake causes
+    /// `AgyAdapter::apply_transcript_only_interrupt` to stop and cut off that later run (falsely
+    /// emitting `Stopped` while it runs or on a same-poll answer waking an idle starter, cutting
+    /// it off from a later `Message(Parent, target)` if it already answered, or merging a
+    /// pre-interrupt run with the post-interrupt run so a later answer drops the pre-interrupt
+    /// `Stopped`).
+    TranscriptOnlyInterruptStopsLaterRun,
+    /// After `Parent` has already flushed an `Interrupt`'s stop boundary (`CANCELED`, `USER_INPUT`,
+    /// or `STOPPED_NOTICE`) and `AgyAdapter` considers the starter stopped, a subagent transcript
+    /// flushes a post-resume `Start` or `Message` ahead of the unread caller `send_message`
+    /// (either `Child` ahead of a left-out/unread `Message(Parent, Child)` once `Child` is stopped
+    /// in `AgyAdapter`, or `Nested` ahead of an unread `Message(Child, Nested)` once `Child` has
+    /// already flushed its post-interrupt `sender=parent` message). Even though FIFO transcript
+    /// ordering and the incoming `sender=parent` / `sender=child` `SYSTEM_MESSAGE` prove the call
+    /// is post-resume, `AgyAdapter` ignores incoming parent messages in subagent transcripts and
+    /// treats the call as pre-stop.
+    UnreadResumeReadLate,
 }
 
 /// How live output deals with an action.
@@ -355,6 +389,9 @@ struct Act {
     /// The lines it adds to `transcript` (`start == end` for a plain [`Interrupt`]).
     start: usize,
     end: usize,
+    /// Line count on the recipient's transcript right after this call's delivered `SYSTEM_MESSAGE`
+    /// (0 when the action delivers no message to another actor's transcript).
+    delivery_end: usize,
     /// Whether an [`Interrupt`] wrote a `PLANNER_RESPONSE` with `status: "CANCELED"`.
     canceled: bool,
     was_running: [bool; 4],
@@ -656,9 +693,10 @@ impl World {
                 defects.insert(Defect::MessagedNestedAnswer);
             }
             // A child-transcript stop of an idle nested Subagent and a later root `send_message`
-            // read without a poll in between cannot be ordered across the two transcripts (nor can
-            // a live stop know of an unread non-live stop ahead of a live root `send_message`),
-            // unless a Parent stop of `who` intervened on Parent's own timeline.
+            // read without a poll in between cannot be ordered across the two transcripts (unless
+            // a Parent stop of `who` intervened on Parent's own timeline). Likewise, a live stop
+            // cannot know of an unread non-live stop ahead of a live root `send_message` (unless
+            // Stead already knows of an intervening stop of `who`).
             if !is_running {
                 let no_parent_stop_between = |from: usize, to: usize| {
                     !self.acts[from + 1..to].iter().any(|act| {
@@ -742,6 +780,49 @@ impl World {
         self.reads
             .iter()
             .any(|read| first.is_read(*read) && second.is_unread(*read))
+    }
+
+    /// Whether some transcript record of `stop` (`CANCELED` or `STOPPED_NOTICE`) that is read by
+    /// `read` was still unread in an earlier poll that already read `act`.
+    fn was_read_before_a_stop_record(&self, act: &Act, stop: &Act, read: Cursors) -> bool {
+        (stop.canceled && stop.is_read(read) && self.read_before(act, stop))
+            || self
+                .stop_notice_prompt(stop)
+                .is_some_and(|p| p.is_read(read) && self.read_before(act, p))
+    }
+
+    /// Whether `Parent` has read at least the interrupt boundary of `stop` (`CANCELED` or the
+    /// follow-up `Prompt`'s `USER_INPUT` / `STOPPED_NOTICE`), proving no earlier `send_message`
+    /// can appear before it in `Parent`'s FIFO transcript.
+    fn parent_stop_boundary_read(&self, stop: &Act, read: Cursors) -> bool {
+        (stop.canceled && stop.is_read(read))
+            || self
+                .stop_notice_prompt(stop)
+                .is_some_and(|p| read[Parent] > p.start)
+    }
+
+    /// Whether `AgyAdapter` considers `Child` stopped by `stop` at `read` (live `Interrupt` or
+    /// `STOPPED_NOTICE` read; standalone `CANCELED` leaves `stops_subagents = false`).
+    fn child_stopped_in_adapter(&self, stop: &Act, read: Cursors) -> bool {
+        if stop.action != Interrupt {
+            return self.is_stop_known(stop, read);
+        }
+        stop.live == LiveReport::Reported
+            || self
+                .stop_notice_prompt(stop)
+                .is_some_and(|p| p.is_read(read))
+    }
+
+    /// Whether `Parent` has read `stop`'s boundary AND `Child` has already read a post-interrupt
+    /// `sender=parent` delivery line before `before_idx`, proving any unread `Message(Child,
+    /// Nested)` could not have preceded `stop` in `Child`'s FIFO transcript.
+    fn child_proves_nested_post_stop(&self, stop: &Act, before_idx: usize, read: Cursors) -> bool {
+        self.parent_stop_boundary_read(stop, read)
+            && self.acts[stop.index + 1..before_idx].iter().any(|it| {
+                it.action == Message(Parent, Child)
+                    && it.delivery_end > 0
+                    && read[Child] >= it.delivery_end
+            })
     }
 
     /// Whether `wake` (`Answer(sub)`) woke `who` without a poll reading `who`'s preceding
@@ -842,18 +923,196 @@ impl World {
             }
             if act.is_newly_read(before, read)
                 && let Some(by) = act.action.caller().filter(|by| *by != Parent)
-                && matches!(act.action, Start(_) | Message(..))
+                && let Start(target) | Message(_, target) = act.action
             {
                 let earlier = &self.acts[..act.index];
-                if let Some(stop_idx) = earlier.iter().rposition(|it| it.action.stops(by)) {
+                if let Some(stop_idx) = earlier
+                    .iter()
+                    .rposition(|it| it.action.stops(by) && self.is_stop_known(it, read))
+                {
                     let stop = &earlier[stop_idx];
-                    let stop_known = self.is_stop_known(stop, read);
                     let resume_known = earlier[stop_idx + 1..].iter().any(|it| {
-                        it.action.begins() == Some(by)
+                        is_starter_resume(it.action, by)
                             && (it.live == LiveReport::Reported || it.is_read(read))
                     });
-                    if !stop_known || !resume_known {
-                        defects.insert(Defect::UntellableOrder);
+                    if !resume_known {
+                        let is_untellable = if by == Nested {
+                            !self.child_proves_nested_post_stop(stop, act.index, read)
+                        } else {
+                            !self.parent_stop_boundary_read(stop, read)
+                        };
+                        if is_untellable {
+                            // Untellable because every read file and live call still fits an
+                            // alternate order where the resume and `act` happened before `stop`:
+                            // - for `by == Nested`, `Child` has not flushed `Message(Child,
+                            //   Nested)` (nor proved it is post-stop via a flushed post-interrupt
+                            //   `sender=parent` delivery after `Parent`'s stop boundary), so
+                            //   `Nested`'s `[msgCN, act]` matches pre-interrupt `Message(Child,
+                            //   Nested)` + `act`;
+                            // - for `by == Child` with a live `Interrupt` whose `CANCELED` and
+                            //   `USER_INPUT` records are still unread on `Parent`, `Parent` has
+                            //   flushed neither the stop boundary nor the un-reported
+                            //   `Message(Parent, Child)`, so `Child`'s `[msgPC, act]` matches
+                            //   pre-interrupt `Message(Parent, Child)` + `act`.
+                            defects.insert(Defect::UntellableOrder);
+                        } else {
+                            let starter_stopped =
+                                by == Nested || self.child_stopped_in_adapter(stop, read);
+                            let answered_by_read = self.acts[act.index + 1..]
+                                .iter()
+                                .any(|end| end.action == Answer(target) && end.is_read(read));
+                            let stopped_by_read = self.acts[act.index + 1..].iter().any(|end| {
+                                end.action.stops(target) && self.is_stop_known(end, read)
+                            });
+                            let fails_this_poll = !(answered_by_read || stopped_by_read)
+                                || (answered_by_read
+                                    && (stop.was_running[target as usize]
+                                        || (!stop.was_running[by as usize]
+                                            && matches!(act.action, Message(..)))));
+                            if starter_stopped && fails_this_poll {
+                                // `Parent` already flushed `stop`'s boundary (and for `by ==
+                                // Nested`, `Child` already flushed its post-interrupt
+                                // `sender=parent` delivery), so FIFO order plus the incoming
+                                // `SYSTEM_MESSAGE` proves `act` is post-resume; `AgyAdapter`
+                                // ignores incoming parent messages in subagent transcripts.
+                                defects.insert(Defect::UnreadResumeReadLate);
+                            }
+                        }
+                    }
+                }
+            }
+            if act.action == Interrupt
+                && act.live == LiveReport::LeftOut
+                && self.is_stop_newly_read(act, before, read)
+            {
+                let notice_newly_read = self
+                    .stop_notice_prompt(act)
+                    .is_some_and(|p| p.is_newly_read(before, read));
+                for later in &self.acts[act.index + 1..] {
+                    if !later.is_read(before) {
+                        continue;
+                    }
+                    match later.action {
+                        Start(target) | Message(_, target) if later.transcript != Parent => {
+                            let by = later.transcript;
+                            let resume_unread_on_child = by == Nested
+                                && !self.acts[act.index + 1..later.index].iter().any(|it| {
+                                    is_starter_resume(it.action, Nested) && it.is_read(read)
+                                });
+                            if resume_unread_on_child {
+                                if !self.child_proves_nested_post_stop(act, later.index, read) {
+                                    // `Child` still has not flushed `Message(Child, Nested)` (nor
+                                    // post-interrupt `sender=parent`), so all four transcripts
+                                    // match `Message(Child, Nested)` and `later` before `act`.
+                                    defects.insert(Defect::UntellableOrder);
+                                } else {
+                                    defects.insert(Defect::UnreadResumeReadLate);
+                                }
+                                continue;
+                            }
+                            let answered_before = self.acts[later.index + 1..]
+                                .iter()
+                                .any(|end| end.action == Answer(target) && end.is_read(before));
+                            let answered_this_poll =
+                                self.acts[later.index + 1..].iter().any(|end| {
+                                    end.action == Answer(target) && end.is_newly_read(before, read)
+                                });
+                            let stopped_by_read = self.acts[later.index + 1..].iter().any(|end| {
+                                end.action.stops(target) && self.is_stop_known(end, read)
+                            });
+                            let child_resume_known = by == Child
+                                && self.acts[act.index + 1..later.index].iter().any(|it| {
+                                    it.action == Message(Parent, Child)
+                                        && (it.live == LiveReport::Reported || it.is_read(read))
+                                });
+                            if !(answered_before || answered_this_poll || stopped_by_read)
+                                || (act.was_running[target as usize]
+                                    && (answered_before || answered_this_poll))
+                                || (answered_this_poll
+                                    && !act.was_running[by as usize]
+                                    && (by == Nested || (notice_newly_read && !child_resume_known)))
+                            {
+                                defects.insert(Defect::TranscriptOnlyInterruptStopsLaterRun);
+                            }
+                        }
+                        Answer(sub) if sub.starter() != Parent => {
+                            let target = sub.starter();
+                            if target == Child && !notice_newly_read {
+                                continue;
+                            }
+                            let resume_unread_on_child = target == Nested
+                                && !self.acts[act.index + 1..later.index].iter().any(|it| {
+                                    is_starter_resume(it.action, Nested) && it.is_read(read)
+                                });
+                            if resume_unread_on_child {
+                                if !self.child_proves_nested_post_stop(act, later.index, read) {
+                                    defects.insert(Defect::UntellableOrder);
+                                } else {
+                                    defects.insert(Defect::UnreadResumeReadLate);
+                                }
+                                continue;
+                            }
+                            let answered_by_read = self.acts[later.index + 1..]
+                                .iter()
+                                .any(|end| end.action == Answer(target) && end.is_read(read));
+                            let stopped_by_read = self.acts[later.index + 1..].iter().any(|end| {
+                                end.action.stops(target) && self.is_stop_known(end, read)
+                            });
+                            if (!act.was_running[target as usize]
+                                && !(answered_by_read || stopped_by_read))
+                                || (act.was_running[target as usize] && answered_by_read)
+                            {
+                                defects.insert(Defect::TranscriptOnlyInterruptStopsLaterRun);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Message(Parent, target @ (Nested | Deep)) = act.action
+                && (act.live == LiveReport::Reported || act.is_newly_read(before, read))
+            {
+                let earlier = &self.acts[..act.index];
+                if let Some(stop_idx) = earlier.iter().rposition(|it| it.action.stops(target)) {
+                    let stop = &earlier[stop_idx];
+                    if stop.action == Interrupt && self.is_stop_read(stop, read) {
+                        let by = target.starter();
+                        if stop.live == LiveReport::LeftOut
+                            && earlier[stop_idx + 1..].iter().any(|later| {
+                                matches!(later.action, Start(who) | Message(_, who) if who == target)
+                                    && later.transcript != Parent
+                                    && self.was_read_before_a_stop_record(later, stop, read)
+                                    && !earlier[later.index + 1..].iter().any(|clear| {
+                                        clear.action == Message(by, target)
+                                            && !self.was_read_before_a_stop_record(
+                                                clear, stop, read,
+                                            )
+                                    })
+                            })
+                        {
+                            defects.insert(Defect::TranscriptOnlyInterruptStopsLaterRun);
+                        }
+                        let read_while_resume_unread = |item: &Act| {
+                            self.reads.iter().any(|r| {
+                                item.is_read(*r)
+                                    && (by == Nested || self.child_stopped_in_adapter(stop, *r))
+                                    && !earlier[stop_idx + 1..item.index].iter().any(|res| {
+                                        is_starter_resume(res.action, by)
+                                            && (res.live == LiveReport::Reported || res.is_read(*r))
+                                    })
+                            })
+                        };
+                        if earlier[stop_idx + 1..].iter().any(|later| {
+                            matches!(later.action, Start(who) | Message(_, who) if who == target)
+                                && later.transcript != Parent
+                                && read_while_resume_unread(later)
+                                && !earlier[later.index + 1..].iter().any(|clear| {
+                                    clear.action == Message(by, target)
+                                        && !read_while_resume_unread(clear)
+                                })
+                        }) {
+                            defects.insert(Defect::UnreadResumeReadLate);
+                        }
                     }
                 }
             }
@@ -1004,18 +1263,20 @@ impl World {
         let transcript = action.transcript();
         let start = self.line_counts[transcript];
         self.truth.apply(action);
+        let mut delivery_end = 0;
         match action {
             Start(who) => {
                 let args = json!({ "Role": who.id(), "Prompt": "Go" });
                 let output = format!("Started {{\"conversationId\":\"{}\"}}.", who.id());
                 let task = (who, message(who.starter().id(), "Go"));
-                self.call(who.starter(), "invoke_subagent", args, &output, Some(task));
+                delivery_end =
+                    self.call(who.starter(), "invoke_subagent", args, &output, Some(task));
             }
             Message(by, to) => {
                 let args = json!({ "Recipient": to.id(), "Message": "More" });
                 let received = (to, message(by.id(), "More"));
                 let received = self.truth.running[to as usize].then_some(received);
-                self.call(by, "send_message", args, "Sent.", received);
+                delivery_end = self.call(by, "send_message", args, "Sent.", received);
             }
             Answer(who) => {
                 let text = format!("Answer {}", self.truth.answers);
@@ -1062,6 +1323,7 @@ impl World {
             transcript,
             start,
             end: self.line_counts[transcript],
+            delivery_end,
             canceled,
             was_running,
             live: if is_live {
@@ -1091,7 +1353,7 @@ impl World {
         mut args: Value,
         output: &str,
         with_result: Option<(Actor, Value)>,
-    ) {
+    ) -> usize {
         args["toolSummary"] = json!(format!("Call {}", self.acts.len()));
         if by == Parent {
             let result = self.line_counts[Parent] + 1;
@@ -1105,8 +1367,17 @@ impl World {
         self.line(by, result);
         if let Some((to, record)) = with_result {
             self.line(to, record);
+            self.line_counts[to]
+        } else {
+            0
         }
     }
+}
+
+/// Whether `action` starts `by` or messages `by` from `by`'s own starter (excluding cut-off
+/// `Message(Parent, Nested|Deep)` and child-answer wakes).
+fn is_starter_resume(action: Action, by: Actor) -> bool {
+    action == Start(by) || action == Message(by.starter(), by)
 }
 
 /// Whether `acts` have an `action` that `is_match` accepts.
@@ -1175,8 +1446,6 @@ struct Player {
     reader: AgyReader,
     adapter: AgyAdapter,
     world: World,
-    /// How many records each transcript has.
-    written: [usize; 4],
     open_prompts: Vec<Value>,
     /// How many of the reports in [`Truth::reports`] Steady was told of.
     told: [usize; 4],
@@ -1196,7 +1465,6 @@ impl Player {
             home,
             adapter: open_session(),
             world: World::default(),
-            written: [0; 4],
             open_prompts: Vec::new(),
             told: [0; 4],
             early_stops: [0; 4],
@@ -1279,8 +1547,7 @@ impl Player {
     }
 
     fn write(&mut self, of: Actor, mut record: Value) {
-        record["step_index"] = json!(self.written[of as usize]);
-        self.written[of as usize] += 1;
+        record["step_index"] = json!(self.world.written[of] - 1);
         let path = self.home.transcript(of.id());
         let mut options = OpenOptions::new();
         let mut file = options.create(true).append(true).open(path).unwrap();
