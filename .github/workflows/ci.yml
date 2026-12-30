@@ -19,12 +19,17 @@ concurrency:
 jobs:
   # GitHub's macOS runners are scarce, and a PR can't merge while its job waits for one. macOS runs
   # only for PRs that touch code whose behaviour depends on the operating system, and on dispatch.
+  # A base update doesn't repeat it once it has passed: see scripts/macos-already-passed.sh.
   # When no runner takes a PR's job, the CI gate passes without it; macos.yml tests main every night.
   # Run this workflow by hand before a release that ships a macOS build.
   scope:
     name: Test scope
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      # To read how macOS did on a PR's earlier heads.
+      actions: read
+      contents: read
     outputs:
       test-os: ${{ steps.scope.outputs.test-os }}
       stress: ${{ steps.stress.outputs.stress }}
@@ -33,13 +38,14 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          # A PR's merge commit and its first parent, the base.
-          fetch-depth: 2
+          # The whole history: a PR's merge commit, the base and the PR's earlier heads.
+          fetch-depth: 0
 
       - name: Choose the operating systems to test on
         id: scope
         env:
           EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Processes, sockets, file locks, terminals and native code, with the tests that drive them.
           os_paths=(
@@ -193,6 +199,8 @@ jobs:
             crates/stead-vt # native code
             scripts/ghostty-src.test.ts
             scripts/ghostty-src.ts
+            scripts/macos-already-passed.sh
+            scripts/macos-already-passed.test.ts
             scripts/probe-agy.test.ts
             scripts/probe-agy.ts
             scripts/probe-claude.test.ts
@@ -212,6 +220,10 @@ jobs:
           # If git can't compare the commits, macOS runs.
           if [[ $EVENT == push ]] ||
             { [[ $EVENT == pull_request ]] && git diff --quiet HEAD^1 HEAD -- "${os_paths[@]}"; }; then
+            test_os='["ubuntu-latest"]'
+          # The script says why macOS does or doesn't run. It runs if the script fails or hangs.
+          elif [[ $EVENT == pull_request ]] &&
+            timeout 120 bash scripts/macos-already-passed.sh "${os_paths[@]}"; then
             test_os='["ubuntu-latest"]'
           fi
           echo "Testing on $test_os"
