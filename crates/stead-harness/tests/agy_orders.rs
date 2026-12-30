@@ -313,16 +313,6 @@ enum Defect {
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
-    /// A transcript-only `PLANNER_RESPONSE` with `status: "CANCELED"` (no live `Interrupt` and no
-    /// follow-up `Prompt` stop notice read yet) stops and cuts off already-known nested Subagents
-    /// in `AgyAdapter` but leaves direct Subagents (`Child`) unstopped (`stops_subagents` is false
-    /// on `CANCELED` in `adapter.rs`). That drops `Child`'s `Stopped` (and any nested Subagent's
-    /// `Stopped` whose starter-transcript `Start`/`Message` was still unread before `CANCELED`)
-    /// when no `STOPPED_NOTICE` follows, lets a pre-interrupt `Child` `Start`/`Message` polled
-    /// between `CANCELED` and `STOPPED_NOTICE` clear `cut_off_nested` and resurrect `Nested`, and
-    /// drops `Child`'s `Stopped` when a pre-interrupt `Answer(Nested)` wake is polled in that
-    /// window (since `Nested` is in `stopped_nested` while `Child` is not in `stopped_while_idle`).
-    CanceledLeavesDirectRunning,
     /// A transcript-only `Interrupt` (no live `Interrupt`) whose `CANCELED` or `STOPPED_NOTICE`
     /// record is read in a poll *after* an earlier poll already read a post-interrupt
     /// child-transcript `Start` or `Message` causes
@@ -333,14 +323,13 @@ enum Defect {
     /// `Stopped`).
     TranscriptOnlyInterruptStopsLaterRun,
     /// After `Parent` has already flushed an `Interrupt`'s stop boundary (`CANCELED`, `USER_INPUT`,
-    /// or `STOPPED_NOTICE`) and `AgyAdapter` considers the starter stopped, a subagent transcript
-    /// flushes a post-resume `Start` or `Message` ahead of the unread caller `send_message`
-    /// (either `Child` ahead of a left-out/unread `Message(Parent, Child)` once `Child` is stopped
-    /// in `AgyAdapter`, or `Nested` ahead of an unread `Message(Child, Nested)` once `Child` has
-    /// already flushed its post-interrupt `sender=parent` message). Even though FIFO transcript
-    /// ordering and the incoming `sender=parent` / `sender=child` `SYSTEM_MESSAGE` prove the call
-    /// is post-resume, `AgyAdapter` ignores incoming parent messages in subagent transcripts and
-    /// treats the call as pre-stop.
+    /// or `STOPPED_NOTICE`), a subagent transcript flushes a post-resume `Start` or `Message`
+    /// ahead of the unread caller `send_message` (either `Child` ahead of a left-out/unread
+    /// `Message(Parent, Child)`, or `Nested` ahead of an unread `Message(Child, Nested)` once
+    /// `Child` has already flushed its post-interrupt `sender=parent` message). Even though FIFO
+    /// transcript ordering and the incoming `sender=parent` / `sender=child` `SYSTEM_MESSAGE`
+    /// prove the call is post-resume, `AgyAdapter` ignores incoming parent messages in subagent
+    /// transcripts and treats the call as pre-stop.
     UnreadResumeReadLate,
     /// A nested Subagent whose `Start` and completing `Answer` are read only at or after a parent
     /// stop (`kill`/`kill_all`/interrupt) that has already been read from `Parent` is recorded in
@@ -394,8 +383,6 @@ rules! {
     LateInterruptAfterLaterTask => TranscriptOnlyInterruptStopsLaterRun,
     LateInterruptRecordAfterResumedCall => TranscriptOnlyInterruptStopsLaterRun,
     StoppedRunUndone => RunAfterStop,
-    CanceledReadWithEarlierNestedRecord => CanceledLeavesDirectRunning,
-    CanceledNeverGetsStopNotice => CanceledLeavesDirectRunning,
     LiveStopOvertakesUnreadLines => RunAfterStop,
 }
 
@@ -883,18 +870,6 @@ impl World {
                 .is_some_and(|p| read[Parent] > p.start)
     }
 
-    /// Whether `AgyAdapter` considers `Child` stopped by `stop` at `read` (live `Interrupt` or
-    /// `STOPPED_NOTICE` read; standalone `CANCELED` leaves `stops_subagents = false`).
-    fn child_stopped_in_adapter(&self, stop: &Act, read: Cursors) -> bool {
-        if stop.action != Interrupt {
-            return self.is_stop_known(stop, read);
-        }
-        stop.live == LiveReport::Reported
-            || self
-                .stop_notice_prompt(stop)
-                .is_some_and(|p| p.is_read(read))
-    }
-
     /// Whether `Parent` has read `stop`'s boundary AND `Child` has already read a post-interrupt
     /// `sender=parent` delivery line before `before_idx`, proving any unread `Message(Child,
     /// Nested)` could not have preceded `stop` in `Child`'s FIFO transcript.
@@ -1051,8 +1026,6 @@ impl World {
                             //   pre-interrupt `Message(Parent, Child)` + `act`.
                             defects.insert(Rule::PostStopCallUnproven);
                         } else {
-                            let starter_stopped =
-                                by == Nested || self.child_stopped_in_adapter(stop, read);
                             let answered_by_read = self.acts[act.index + 1..]
                                 .iter()
                                 .any(|end| end.action == Answer(target) && end.is_read(read));
@@ -1064,7 +1037,7 @@ impl World {
                                     && (stop.was_running[target as usize]
                                         || (!stop.was_running[by as usize]
                                             && matches!(act.action, Message(..)))));
-                            if starter_stopped && fails_this_poll {
+                            if fails_this_poll {
                                 // `Parent` already flushed `stop`'s boundary (and for `by ==
                                 // Nested`, `Child` already flushed its post-interrupt
                                 // `sender=parent` delivery), so FIFO order plus the incoming
@@ -1080,9 +1053,6 @@ impl World {
                 && act.live == LiveReport::LeftOut
                 && self.is_stop_newly_read(act, before, read)
             {
-                let notice_newly_read = self
-                    .stop_notice_prompt(act)
-                    .is_some_and(|p| p.is_newly_read(before, read));
                 for later in &self.acts[act.index + 1..] {
                     let (Start(target) | Message(_, target)) = later.action else {
                         continue;
@@ -1125,7 +1095,7 @@ impl World {
                             && (answered_before || answered_this_poll))
                         || (answered_this_poll
                             && !act.was_running[by as usize]
-                            && (by == Nested || (notice_newly_read && !child_resume_known)))
+                            && (by == Nested || !child_resume_known))
                     {
                         defects.insert(Rule::LateInterruptAfterLaterTask);
                     }
@@ -1176,44 +1146,6 @@ impl World {
             {
                 defects.insert(Rule::StoppedRunUndone);
             }
-            if act.action == Interrupt
-                && act.canceled
-                && act.live == LiveReport::LeftOut
-                && act.is_read(read)
-                && !self
-                    .stop_notice_prompt(act)
-                    .is_some_and(|prompt| prompt.is_read(read))
-                && self.acts[..act.index].iter().any(|pre| {
-                    ((act.is_read(before)
-                        && matches!(pre.action, Start(Nested) | Message(Child, Nested)))
-                        || (pre.action == Answer(Nested) && act.was_running[Child as usize]))
-                        && pre.is_newly_read(before, read)
-                })
-            {
-                defects.insert(Rule::CanceledReadWithEarlierNestedRecord);
-            }
-        }
-        if self.is_settled()
-            && self.truth.is_interrupted
-            && self
-                .acts
-                .iter()
-                .rfind(|act| act.action == Interrupt)
-                .is_some_and(|act| {
-                    act.canceled
-                        && act.live == LiveReport::LeftOut
-                        && (act.was_running[Child as usize]
-                            || [Nested, Deep].into_iter().any(|who| {
-                                act.was_running[who as usize]
-                                    && self.last_run(who, act).is_some_and(|run| {
-                                        matches!(run.action, Start(_) | Message(..))
-                                            && run.transcript != Parent
-                                            && self.not_read_before(run, act)
-                                    })
-                            }))
-                })
-        {
-            defects.insert(Rule::CanceledNeverGetsStopNotice);
         }
     }
 
@@ -3021,4 +2953,157 @@ fn a_left_out_parent_stop_after_child_answered_stops_nested_once() {
             Poll,
         ]);
     }
+}
+
+#[test]
+fn a_canceled_response_without_a_stop_notice_stops_a_running_subagent() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        DoCanceled,
+        LeaveOut,
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_canceled_response_stops_the_nested_subagent_of_an_idle_child_whose_start_is_unread() {
+    play(&[
+        Do(Start(Child)),
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Nested),
+        Write(Child),
+        Do(Answer(Child)),
+        DoCanceled,
+        Write(Parent),
+        LeaveOut,
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_canceled_response_stops_a_nested_subagent_whose_message_from_an_idle_child_is_unread() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Child),
+        Poll,
+        Do(Message(Child, Nested)),
+        Do(Answer(Child)),
+        DoCanceled,
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_start_from_before_a_canceled_response_that_is_read_after_it_starts_a_stopped_subagent() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Start(Nested)),
+        DoCanceled,
+        LeaveOut,
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(Prompt),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_message_from_before_a_canceled_response_that_is_read_after_it_leaves_its_recipient_stopped() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(Message(Child, Nested)),
+        DoCanceled,
+        LeaveOut,
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(Prompt),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_nested_answer_from_before_a_canceled_response_that_is_read_after_it_stops_the_woken_child() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(Answer(Child)),
+        Write(Parent),
+        Poll,
+        Do(Answer(Nested)),
+        DoCanceled,
+        LeaveOut,
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Poll,
+        Do(Prompt),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
 }
