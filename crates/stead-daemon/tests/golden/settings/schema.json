@@ -429,6 +429,35 @@
 				}
 			}
 		},
+		"workflows": {
+			"description": "Workflows.",
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean",
+					"description": "Run Workflows, fire Triggers, and allow new Runs to start.",
+					"default": false
+				},
+				"typecheck": {
+					"type": "boolean",
+					"description": "Type-check Workflows with `tsc --noEmit` before activating a new version.",
+					"default": true
+				},
+				"tsc": {
+					"type": ["string", "null"],
+					"description": "Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.",
+					"default": null
+				},
+				"resume_after": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/Span"
+					},
+					"description": "How long to wait before each retry of a paused Run whose Workflow sets no `resumeAfter`.",
+					"default": ["5m", "10m", "30m", "1h"]
+				}
+			}
+		},
 		"profiles": {
 			"description": "The Harness profiles, by their slugs.",
 			"type": "object",
