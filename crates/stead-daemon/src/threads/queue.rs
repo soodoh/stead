@@ -84,6 +84,7 @@ fn insert_queued(
         return Ok(queue_full());
     }
     save(tx, thread_id, &queue, now)?;
+    harness_sessions::set_suggested_reply(tx, thread_id, None)?;
     lifecycle::on_owner_message(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadSent {

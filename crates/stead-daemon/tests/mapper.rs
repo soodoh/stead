@@ -3187,3 +3187,60 @@ fn step_with(
     let mapped = map_event(state, &event, new_id);
     (mapped.state, mapped.updates)
 }
+
+#[test]
+fn suggested_reply_updates_only_unscoped_non_blank_and_is_ignored_on_external_catch_up() {
+    let mut new_id = sequential_ids();
+    let state = MappingState::new(0);
+    let state_before = state.thread_state();
+
+    let mapped = map_event(
+        state.clone(),
+        &Event::new(EventKind::SuggestedReply {
+            text: "Write tests".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.session.is_none());
+    assert_eq!(mapped.state.thread_state(), state_before);
+    assert_eq!(
+        mapped.updates.suggested_reply.as_deref(),
+        Some("Write tests")
+    );
+    assert!(!mapped.updates.owner_activity);
+
+    let scoped = map_event(
+        mapped.state.clone(),
+        &Event::new(EventKind::SuggestedReply {
+            text: "From subagent".to_owned(),
+        })
+        .with_scope(SubagentScope::new("sub-1")),
+        &mut new_id,
+    );
+    assert!(scoped.entries.is_empty());
+    assert!(scoped.updates.is_empty());
+
+    let blank = map_event(
+        mapped.state,
+        &Event::new(EventKind::SuggestedReply {
+            text: " \t\n ".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert!(blank.entries.is_empty());
+    assert!(blank.updates.is_empty());
+
+    let ext = map_external_events(
+        state,
+        &[SessionEvent {
+            timestamp: None,
+            event: Event::new(EventKind::SuggestedReply {
+                text: "External suggestion".to_owned(),
+            }),
+        }],
+        Timestamp::from_unix_millis(1_000).unwrap(),
+        &mut new_id,
+    );
+    assert!(ext.entries.is_empty());
+}

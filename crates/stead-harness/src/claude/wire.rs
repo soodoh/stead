@@ -53,11 +53,20 @@ pub(super) enum Message {
     RateLimitEvent {
         rate_limit_info: Option<RateLimitInfo>,
     },
+    /// A predicted next user prompt, emitted after a Turn when prompt suggestions are enabled.
+    PromptSuggestion {
+        suggestion: String,
+        /// Set if emitted for a Subagent, which Stead drops.
+        #[serde(default)]
+        parent_tool_use_id: Option<String>,
+        /// Set if emitted for a Subagent, which Stead drops.
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
     // Known, with no event yet.
     ActiveGoal,
     AuthStatus,
     KeepAlive,
-    PromptSuggestion,
     ToolProgress,
     ToolUseSummary,
 }

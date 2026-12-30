@@ -349,6 +349,18 @@ fn record_events_with_checkpoints(
             });
         }
         entries_appended |= !mapped.entries.is_empty();
+        let turn_started = mapped.entries.iter().any(|entry| {
+            matches!(
+                entry.body,
+                EntryBody::Create {
+                    item: Item {
+                        scope: None,
+                        kind: ItemKind::TurnStarted { .. },
+                        ..
+                    }
+                }
+            )
+        });
         append_with_checkpoints(
             tx,
             thread_id,
@@ -373,6 +385,9 @@ fn record_events_with_checkpoints(
             profiles,
             now,
         )?;
+        if turn_started {
+            is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+        }
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
         }
@@ -381,7 +396,11 @@ fn record_events_with_checkpoints(
                 harness_sessions::set_resumable(tx, thread_id)?;
             }
             EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {
+                let had_suggestion = harness_sessions::current_optional(tx, thread_id)?
+                    .and_then(|s| s.suggested_reply)
+                    .is_some();
                 harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
+                is_record_changed |= had_suggestion;
             }
             _ => {}
         }
@@ -399,6 +418,7 @@ fn record_events_with_checkpoints(
                 })
             )
         {
+            is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
             crate::threads::leave_session(
                 tx,
                 thread_id,
@@ -533,6 +553,9 @@ fn apply_updates(
     }
     if let Some(title) = &updates.title {
         threads::set_title_from_harness(tx, thread_id, title)?;
+    }
+    if let Some(suggested_reply) = &updates.suggested_reply {
+        harness_sessions::set_suggested_reply(tx, thread_id, Some(suggested_reply))?;
     }
     if let Some(mode) = &updates.mode {
         apply_mode_update(tx, thread_id, mode)?;

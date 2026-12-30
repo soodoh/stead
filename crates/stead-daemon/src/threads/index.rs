@@ -78,6 +78,9 @@ pub struct ThreadIndexRecord {
     /// Slash commands and skills advertised by the running Harness.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<HarnessCommand>,
+    /// The latest Suggested reply offered by the Harness, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_reply: Option<String>,
     /// When a usage limit resets, while `state == WaitingForReset`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<Timestamp>,
@@ -134,6 +137,7 @@ pub fn publish(
         .filter(|s| s.process.is_some())
         .map(|s| s.commands.clone())
         .unwrap_or_default();
+    let suggested_reply = session.as_ref().and_then(|s| s.suggested_reply.clone());
     let parent_id = thread.parent.as_deref().and_then(|parent| match parent {
         ThreadParent::Fork { thread_id, .. } | ThreadParent::Delegated { thread_id } => {
             Some(thread_id.clone())
@@ -173,6 +177,7 @@ pub fn publish(
         access_level: thread.access_level,
         plan_mode: thread.plan_mode,
         commands,
+        suggested_reply,
         resets_at,
         usage_limit_resume,
         updated_at,
@@ -245,7 +250,13 @@ fn bounded_record(thread_id: &ThreadId, payload: &mut ThreadIndexRecord) -> Inde
     if fits(&record) {
         return record;
     }
-    // 4. Trim background-work descriptions, then entries, if still over the limit.
+    // 4. Drop the optional Suggested reply before trimming Background work.
+    payload.suggested_reply = None;
+    let record = make(payload);
+    if fits(&record) {
+        return record;
+    }
+    // 5. Trim background-work descriptions, then entries, if still over the limit.
     if let BackgroundWorkReport::Reported { entries } = &mut payload.background_work {
         for entry in entries.iter_mut() {
             if entry.description.len() > 256 {
