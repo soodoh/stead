@@ -568,38 +568,6 @@ impl Default for Notifications {
     }
 }
 
-/// Workflows.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct Workflows {
-    /// Run Workflows, fire Triggers, and allow new Runs to start.
-    pub enabled: bool,
-    /// Type-check Workflows with `tsc --noEmit` before activating a new version.
-    pub typecheck: bool,
-    /// Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.
-    pub tsc: Option<String>,
-    /// How long to wait before each retry of a paused Run whose Workflow sets no `resumeAfter`.
-    pub resume_after: Vec<Span>,
-}
-
-impl Section for Workflows {
-    const TABLE: Option<&'static str> = Some("workflows");
-}
-
-impl Default for Workflows {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            typecheck: true,
-            tsc: None,
-            resume_after: stead_engine::DEFAULT_RESUME_AFTER
-                .into_iter()
-                .map(Span)
-                .collect(),
-        }
-    }
-}
-
 /// `[notifications.webhook]`: a web address that gets notifications too.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct Webhook {
@@ -654,6 +622,38 @@ choices! {
         RunFailed,
         /// A workflow Run finished.
         RunFinished,
+    }
+}
+
+/// Workflows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Workflows {
+    /// Run Workflows, fire Triggers, and allow new Runs to start.
+    pub enabled: bool,
+    /// Type-check Workflows with `tsc --noEmit` before activating a new version.
+    pub typecheck: bool,
+    /// Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.
+    pub tsc: Option<String>,
+    /// How long to wait before each retry of a paused Run whose Workflow sets no `resumeAfter`.
+    pub resume_after: Vec<Span>,
+}
+
+impl Section for Workflows {
+    const TABLE: Option<&'static str> = Some("workflows");
+}
+
+impl Default for Workflows {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            typecheck: true,
+            tsc: None,
+            resume_after: stead_engine::DEFAULT_RESUME_AFTER
+                .into_iter()
+                .map(Span)
+                .collect(),
+        }
     }
 }
 

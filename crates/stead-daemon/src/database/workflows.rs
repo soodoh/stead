@@ -21,9 +21,36 @@ use stead_engine::{
 
 use super::{WriteTx, json};
 
-/// Replaces the persisted active Workflow definitions with `folder`, saving each entry point's
-/// version source closure into `workflow_versions` first. Historical version sources remain in
-/// `workflow_versions` so existing pinned Runs continue to replay after reloads.
+/// Selects the columns that [`decode_registered_workflow`] reads.
+macro_rules! select_definitions {
+    ($rest:literal) => {
+        concat!(
+            "SELECT entry_path, version, definition FROM workflow_definitions ",
+            $rest
+        )
+    };
+}
+
+/// Selects the columns that [`decode_run`] reads.
+const SELECT_RUNS: &str =
+    "SELECT id, workflow, key, version, upgrade_to, payload, title, tags, subject,
+        state, end_json, stop_agents, result, error, resumes,
+        created_at, started_at, finished_at
+ FROM workflow_runs";
+
+/// Selects the columns that [`decode_pool_place`] reads.
+macro_rules! select_pool_places {
+    ($rest:literal) => {
+        concat!(
+            "SELECT pool, run_id, call, held FROM workflow_pool_places ",
+            $rest
+        )
+    };
+}
+
+/// Replaces the persisted active Workflow entry points and definitions with `folder`, saving each
+/// entry point's version source closure into `workflow_versions` first. Historical version sources
+/// remain in `workflow_versions` so existing pinned Runs continue to replay after reloads.
 pub fn replace_definitions(tx: &mut WriteTx<'_>, folder: &LoadedFolder) -> rusqlite::Result<()> {
     for entry in folder.entries() {
         tx.put_version(&VersionSource {
@@ -34,14 +61,21 @@ pub fn replace_definitions(tx: &mut WriteTx<'_>, folder: &LoadedFolder) -> rusql
     }
     tx.prepare_cached("DELETE FROM workflow_definitions")?
         .execute([])?;
-    let mut insert = tx.prepare_cached(
+    tx.prepare_cached("DELETE FROM workflow_entries")?
+        .execute([])?;
+    let mut insert_entry = tx.prepare_cached(
+        "INSERT INTO workflow_entries (entry_path, version)
+         VALUES (?1, ?2)",
+    )?;
+    let mut insert_def = tx.prepare_cached(
         "INSERT INTO workflow_definitions (name, entry_path, version, position, definition)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     for entry in folder.entries() {
+        insert_entry.execute(params![entry.path, entry.version.as_str()])?;
         for (position, definition) in entry.definitions.iter().enumerate() {
             let position = u64_to_sql(position as u64)?;
-            insert.execute(params![
+            insert_def.execute(params![
                 definition.name,
                 entry.path,
                 entry.version.as_str(),
@@ -56,11 +90,7 @@ pub fn replace_definitions(tx: &mut WriteTx<'_>, folder: &LoadedFolder) -> rusql
 /// Reads every persisted active Workflow definition, ordered by entry path and declaration order.
 pub fn definitions(connection: &Connection) -> rusqlite::Result<Vec<RegisteredWorkflow>> {
     connection
-        .prepare_cached(
-            "SELECT entry_path, version, definition
-             FROM workflow_definitions
-             ORDER BY entry_path ASC, position ASC",
-        )?
+        .prepare_cached(select_definitions!("ORDER BY entry_path ASC, position ASC"))?
         .query_map([], decode_registered_workflow)?
         .collect()
 }
@@ -71,34 +101,33 @@ pub fn definition(
     name: &str,
 ) -> rusqlite::Result<Option<RegisteredWorkflow>> {
     connection
-        .prepare_cached(
-            "SELECT entry_path, version, definition
-             FROM workflow_definitions
-             WHERE name = ?1",
-        )?
+        .prepare_cached(select_definitions!("WHERE name = ?1"))?
         .query_row([name], decode_registered_workflow)
         .optional()
 }
 
 /// Reads the persisted active entry points together with their version source closures and
-/// Workflow definitions, ordered by canonical entry path.
+/// Workflow definitions (including entry points exporting `[]`), ordered by canonical entry path.
 pub fn loaded_entries(connection: &Connection) -> rusqlite::Result<Vec<LoadedEntry>> {
     let mut stmt = connection.prepare_cached(
-        "SELECT d.entry_path, d.version, v.sources, d.definition
-         FROM workflow_definitions AS d
-         JOIN workflow_versions AS v ON v.version = d.version
-         ORDER BY d.entry_path ASC, d.position ASC",
+        "SELECT e.entry_path, e.version, v.sources, d.definition
+         FROM workflow_entries AS e
+         JOIN workflow_versions AS v ON v.version = e.version
+         LEFT JOIN workflow_definitions AS d ON d.entry_path = e.entry_path
+         ORDER BY e.entry_path ASC, d.position ASC",
     )?;
     let mut rows = stmt.query([])?;
     let mut entries: Vec<LoadedEntry> = Vec::new();
     while let Some(row) = rows.next()? {
         let entry_path: String = row.get(0)?;
         let version = decode_version_hash(row, 1)?;
-        let definition: WorkflowDefinition = json::get(row, 3)?;
+        let definition: Option<WorkflowDefinition> = json::get_optional(row, 3)?;
         if let Some(last) = entries.last_mut()
             && last.path == entry_path
         {
-            last.definitions.push(definition);
+            if let Some(definition) = definition {
+                last.definitions.push(definition);
+            }
             continue;
         }
         let sources: BTreeMap<String, String> = json::get(row, 2)?;
@@ -106,7 +135,7 @@ pub fn loaded_entries(connection: &Connection) -> rusqlite::Result<Vec<LoadedEnt
             path: entry_path,
             version,
             sources,
-            definitions: vec![definition],
+            definitions: definition.into_iter().collect(),
         });
     }
     Ok(entries)
@@ -115,13 +144,7 @@ pub fn loaded_entries(connection: &Connection) -> rusqlite::Result<Vec<LoadedEnt
 /// Reads a Run by its id.
 pub fn run(connection: &Connection, id: &RunId) -> rusqlite::Result<Option<Run>> {
     connection
-        .prepare_cached(
-            "SELECT id, workflow, key, version, upgrade_to, payload, title, tags, subject,
-                    state, end_json, stop_agents, result, error, resumes,
-                    created_at, started_at, finished_at
-             FROM workflow_runs
-             WHERE id = ?1",
-        )?
+        .prepare_cached(&format!("{SELECT_RUNS} WHERE id = ?1"))?
         .query_row([id.as_str()], decode_run)
         .optional()
 }
@@ -133,13 +156,7 @@ pub fn run_by_key(
     key: &str,
 ) -> rusqlite::Result<Option<Run>> {
     connection
-        .prepare_cached(
-            "SELECT id, workflow, key, version, upgrade_to, payload, title, tags, subject,
-                    state, end_json, stop_agents, result, error, resumes,
-                    created_at, started_at, finished_at
-             FROM workflow_runs
-             WHERE workflow = ?1 AND key = ?2",
-        )?
+        .prepare_cached(&format!("{SELECT_RUNS} WHERE workflow = ?1 AND key = ?2"))?
         .query_row([workflow, key], decode_run)
         .optional()
 }
@@ -211,12 +228,7 @@ pub fn list_runs(connection: &Connection, filter: &RunsFilter) -> rusqlite::Resu
         SqlValue::Integer(i64::try_from(filter.effective_limit()).unwrap_or(i64::MAX)),
     );
 
-    let mut sql = String::from(
-        "SELECT id, workflow, key, version, upgrade_to, payload, title, tags, subject,
-                state, end_json, stop_agents, result, error, resumes,
-                created_at, started_at, finished_at
-         FROM workflow_runs",
-    );
+    let mut sql = String::from(SELECT_RUNS);
     if !clauses.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
@@ -318,12 +330,7 @@ pub fn metadata_updates(
 /// Reads the places in a Pool, held and waited for, in FIFO arrival order.
 pub fn pool_places(connection: &Connection, pool: &str) -> rusqlite::Result<Vec<PoolPlace>> {
     connection
-        .prepare_cached(
-            "SELECT pool, run_id, call, held
-             FROM workflow_pool_places
-             WHERE pool = ?1
-             ORDER BY position ASC",
-        )?
+        .prepare_cached(select_pool_places!("WHERE pool = ?1 ORDER BY position ASC"))?
         .query_map([pool], decode_pool_place)?
         .collect()
 }
@@ -331,12 +338,9 @@ pub fn pool_places(connection: &Connection, pool: &str) -> rusqlite::Result<Vec<
 /// Reads every Pool place a Run holds or waits for, across all Pools.
 pub fn run_pool_places(connection: &Connection, run: &RunId) -> rusqlite::Result<Vec<PoolPlace>> {
     connection
-        .prepare_cached(
-            "SELECT pool, run_id, call, held
-             FROM workflow_pool_places
-             WHERE run_id = ?1
-             ORDER BY pool ASC, position ASC",
-        )?
+        .prepare_cached(select_pool_places!(
+            "WHERE run_id = ?1 ORDER BY pool ASC, position ASC"
+        ))?
         .query_map([run.as_str()], decode_pool_place)?
         .collect()
 }

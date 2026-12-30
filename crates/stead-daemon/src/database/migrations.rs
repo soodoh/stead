@@ -713,10 +713,18 @@ pub const MIGRATIONS: &[&str] = &[
         sources TEXT NOT NULL
     ) STRICT;
 
+    -- Active top-level entry points from the last good folder load, including files that export
+    -- `export default []` (0 definitions), so startup/execve recovery restores `LoadedEntry`s
+    -- losslessly.
+    CREATE TABLE workflow_entries (
+        entry_path TEXT PRIMARY KEY,
+        version TEXT NOT NULL REFERENCES workflow_versions (version)
+    ) STRICT;
+
     -- Active Workflow definitions from the last good folder load, for startup/execve recovery.
     CREATE TABLE workflow_definitions (
         name TEXT PRIMARY KEY,
-        entry_path TEXT NOT NULL,
+        entry_path TEXT NOT NULL REFERENCES workflow_entries (entry_path),
         version TEXT NOT NULL REFERENCES workflow_versions (version),
         -- Declaration order within the entry point.
         position INTEGER NOT NULL,
@@ -725,7 +733,11 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX workflow_definitions_by_entry ON workflow_definitions (entry_path, position);
 
-    -- Workflow Runs.
+    -- Workflow Runs. This table and the per-Run journal tables below intentionally omit
+    -- `REFERENCES` foreign keys: `stead-engine` writes `concurrency` places before `put_run` when
+    -- starting a capped Run, `JournalStore` permits independent writes, and `remove_run` cleans up
+    -- all per-Run rows explicitly while leaving receipts, version sources, Store entries, and
+    -- Trigger timers intact.
     CREATE TABLE workflow_runs (
         id TEXT PRIMARY KEY,
         workflow TEXT NOT NULL,

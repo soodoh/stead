@@ -140,10 +140,10 @@ async fn load_folder_from_files(files: &[(&str, &str)]) -> stead_engine::LoadedF
 
 #[tokio::test]
 async fn migration_upgrades_existing_database_and_persists_definitions_across_reopen() {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
     // Open at schema version 25 (immediately before workflow tables) and close.
     {
-        let _old = store.open_migrations(&MIGRATIONS[..25]);
+        let _old = db_dir.open_migrations(&MIGRATIONS[..25]);
     }
 
     let folder = load_folder_from_files(&[
@@ -151,6 +151,7 @@ async fn migration_upgrades_existing_database_and_persists_definitions_across_re
             "_lib/helper.ts",
             "export const label: string = 'needs-approval';\n",
         ),
+        ("empty.ts", "export default [];\n"),
         (
             "suite.ts",
             r#"import { workflow, every, daily, s } from "stead";
@@ -177,14 +178,14 @@ export default [first, second];
     .await;
 
     {
-        let db = store.open();
+        let db = db_dir.open();
         let saved = folder.clone();
         db.write(move |tx| workflows::replace_definitions(tx, &saved))
             .unwrap();
     }
 
     // Reopen and verify definitions, order, and full source closure survived.
-    let db = store.open();
+    let db = db_dir.open();
     let loaded_entries = db.read(workflows::loaded_entries).unwrap();
     assert_eq!(loaded_entries, folder.entries());
 
@@ -203,8 +204,10 @@ export default [first, second];
         None
     );
 
-    // Replacing definitions drops removed ones while keeping historical version sources.
-    let old_version = folder.entries()[0].version.clone();
+    // Replacing definitions drops removed ones (including empty entries) while keeping historical
+    // version sources.
+    let old_version = folder.entry("suite.ts").unwrap().version.clone();
+    let empty_version = folder.entry("empty.ts").unwrap().version.clone();
     let smaller = load_folder_from_files(&[(
         "only.ts",
         r#"import { workflow } from "stead";
@@ -229,12 +232,17 @@ export default workflow("gamma", {}, async () => {});
         .read(|conn| workflows::version(conn, &old_version))
         .unwrap();
     assert!(kept_source.is_some());
+    assert!(
+        db.read(|conn| workflows::version(conn, &empty_version))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
 fn journal_store_round_trips_runs_calls_clocks_metadata_pools_concurrency_store_and_timers_across_reopen()
  {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
 
     let version_source = VersionSource {
         version: hash("v1-hash"),
@@ -465,7 +473,7 @@ fn journal_store_round_trips_runs_calls_clocks_metadata_pools_concurrency_store_
 
     // Write everything in one database open, then drop and reopen.
     {
-        let db = store.open();
+        let db = db_dir.open();
         let vs = version_source.clone();
         let ru = run_undef.clone();
         let rn = run_null.clone();
@@ -634,7 +642,7 @@ fn journal_store_round_trips_runs_calls_clocks_metadata_pools_concurrency_store_
     }
 
     // Reopen and verify every single record and invariant.
-    let db = store.open();
+    let db = db_dir.open();
     db.write(move |tx| {
         assert_eq!(tx.version(&version_source.version)?, Some(version_source));
         assert_eq!(tx.run(&run_undef.id)?, Some(run_undef.clone()));
@@ -805,8 +813,8 @@ fn journal_store_round_trips_runs_calls_clocks_metadata_pools_concurrency_store_
 
 #[test]
 fn list_runs_filters_orders_clamps_and_paginates_like_memory_store() {
-    let store = DbDir::new();
-    let db = store.open();
+    let db_dir = DbDir::new();
+    let db = db_dir.open();
 
     db.write(|tx| {
         // r1: effective_started_at = 200 (started_at beats created_at)
@@ -953,8 +961,8 @@ fn list_runs_filters_orders_clamps_and_paginates_like_memory_store() {
 
 #[test]
 fn journal_writes_commit_and_roll_back_atomically_with_thread_outbox_needs_you_and_index() {
-    let store = DbDir::new();
-    let db = store.open();
+    let db_dir = DbDir::new();
+    let db = db_dir.open();
     let now = ts(START_MS);
 
     // 1. Failing transaction rolls back ALL five subsystems together.
@@ -1055,7 +1063,7 @@ fn journal_writes_commit_and_roll_back_atomically_with_thread_outbox_needs_you_a
     .unwrap();
     drop(db);
 
-    let reopened = store.open();
+    let reopened = db_dir.open();
     reopened
         .read(|conn| {
             assert!(workflows::run(conn, &RunId::new("run-atomic"))?.is_some());
@@ -1294,7 +1302,7 @@ async fn drive_until_pool_queued(
 
 #[tokio::test]
 async fn engine_atomic_step_store_and_start_commits_and_replays_across_reopen() {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
     let folder = load_folder_from_files(&[(
         "suite.ts",
         r#"import { workflow, step, sleep, exec, start, runs, store, title, tags, subject, s } from "stead";
@@ -1380,7 +1388,7 @@ export default [parent, child];
     // First verify that a failing Step commits NEITHER its Store write NOR its `start()`.
     let failed_id = RunId::new("parent-fail");
     {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         let engine = Engine::new(Rc::clone(&host));
         engine
             .start(NewRun {
@@ -1396,7 +1404,7 @@ export default [parent, child];
     }
     // Reopen DB and verify nothing from the failed Step committed.
     {
-        let db = store.open();
+        let db = db_dir.open();
         db.read(|conn| {
             assert_eq!(workflows::store_entry(conn, "should-not-exist")?, None);
             assert_eq!(workflows::store_revision(conn, "should-not-exist")?, 0);
@@ -1412,7 +1420,7 @@ export default [parent, child];
     // Now run the succeeding Step + `sleep`, then drop Engine + Database and reopen.
     let parent_id = RunId::new("parent-1");
     let (clock_t0, clock_r0, child_id) = {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         let engine = Engine::new(Rc::clone(&host));
         engine
             .start(NewRun {
@@ -1452,7 +1460,7 @@ export default [parent, child];
 
     // Reopen SQLite completely fresh (different random seed and later clock) and resume replay.
     let reopened_now = START_MS + 5 * 60_000;
-    let host = Rc::new(SqliteHost::new(store.open(), reopened_now, folder.clone()));
+    let host = Rc::new(SqliteHost::new(db_dir.open(), reopened_now, folder.clone()));
     host.random.set(999_999); // Different PRNG state: replay MUST use journaled `r0`!
     let engine = Engine::new(Rc::clone(&host));
 
@@ -1516,7 +1524,7 @@ export default [parent, child];
 
 #[tokio::test]
 async fn engine_store_revisions_and_delete_recreate_aba_protection_survive_reopen() {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
     let folder = load_folder_from_files(&[(
         "store_ops.ts",
         r#"import { workflow, step, sleep, exec, store, s } from "stead";
@@ -1557,7 +1565,7 @@ export default [lifecycle, aba];
     // 1. Revision monotonically increases across delete + DB reopen + recreate.
     let run_id = RunId::new("store-1");
     {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         let engine = Engine::new(Rc::clone(&host));
         engine
             .start(NewRun {
@@ -1574,7 +1582,7 @@ export default [lifecycle, aba];
 
     {
         let host = Rc::new(SqliteHost::new(
-            store.open(),
+            db_dir.open(),
             START_MS + 60_000,
             folder.clone(),
         ));
@@ -1600,7 +1608,7 @@ export default [lifecycle, aba];
     // 2. ABA test: concurrent delete-and-recreate between `update()` read and Step commit forces
     // retry against the fresh value instead of silently overwriting rev 2.
     {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         // Seed `counter = 10` at revision 1.
         host.db
             .write(|tx| {
@@ -1666,7 +1674,7 @@ export default [lifecycle, aba];
     }
 
     // Reopen and verify the final committed value and revision.
-    let db = store.open();
+    let db = db_dir.open();
     let final_counter = db
         .read(|c| workflows::store_entry(c, "counter"))
         .unwrap()
@@ -1677,7 +1685,7 @@ export default [lifecycle, aba];
 
 #[tokio::test]
 async fn engine_deleted_key_receipts_survive_reopen_and_reject_reuse() {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
     let folder = load_folder_from_files(&[(
         "keys.ts",
         r#"import { workflow, step, start, DeletedKeyError, s } from "stead";
@@ -1717,7 +1725,7 @@ export default [worker, other, caller];
 
     let run_id = RunId::new("worker-1");
     {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         let engine = Engine::new(Rc::clone(&host));
         let started = engine
             .start(NewRun {
@@ -1750,7 +1758,7 @@ export default [worker, other, caller];
     }
 
     // Reopen SQLite and verify the receipt survived and blocks reuse from both Rust and JS.
-    let host = Rc::new(SqliteHost::new(store.open(), START_MS + 1000, folder));
+    let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS + 1000, folder));
     let engine = Engine::new(Rc::clone(&host));
 
     assert_eq!(host.db.read(|c| workflows::run(c, &run_id)).unwrap(), None);
@@ -1827,7 +1835,7 @@ export default [worker, other, caller];
 
 #[tokio::test]
 async fn engine_pool_and_concurrency_fifo_queues_survive_reopen() {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
     let folder = load_folder_from_files(&[(
         "queues.ts",
         r#"import { workflow, step, sleep, within, store, s } from "stead";
@@ -1871,7 +1879,7 @@ export default [pooled, capped];
 
     // Start all 3 pooled Runs and all 3 concurrency-capped Runs, let r1 hold and r2/r3 queue.
     {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         let engine = Engine::new(Rc::clone(&host));
         for (id, label) in [(&p1, "first"), (&p2, "second"), (&p3, "third")] {
             engine
@@ -1906,7 +1914,7 @@ export default [pooled, capped];
 
     // Reopen SQLite and verify queues survived in strict FIFO order and drain in exact FIFO order.
     let host = Rc::new(SqliteHost::new(
-        store.open(),
+        db_dir.open(),
         START_MS + 60_000,
         folder.clone(),
     ));
@@ -1994,7 +2002,7 @@ export default [pooled, capped];
 
 #[tokio::test]
 async fn engine_timers_resume_after_settings_and_triggers_survive_reopen() {
-    let store = DbDir::new();
+    let db_dir = DbDir::new();
     let folder = load_folder_from_files(&[(
         "timers.ts",
         r#"import { workflow, step, exec, every, daily, s } from "stead";
@@ -2041,7 +2049,7 @@ export default [flaky, poller];
 
     let flaky_id = RunId::new("flaky-1");
     {
-        let host = Rc::new(SqliteHost::new(store.open(), START_MS, folder.clone()));
+        let host = Rc::new(SqliteHost::new(db_dir.open(), START_MS, folder.clone()));
         host.set_resume_after(configured_waits.clone());
         host.script_exec(|_| async {
             Ok(ExecOutput {
@@ -2071,7 +2079,7 @@ export default [flaky, poller];
 
     // Reopen SQLite at `START_MS + 2m`: both `every:60000` Trigger and `flaky` Resume are due!
     let host = Rc::new(SqliteHost::new(
-        store.open(),
+        db_dir.open(),
         START_MS + 120_000,
         folder.clone(),
     ));
