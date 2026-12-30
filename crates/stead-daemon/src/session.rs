@@ -27,7 +27,8 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
-use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
+use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
 use crate::harnesses::catch_up;
@@ -582,6 +583,60 @@ impl RequestHandler for SteadyCore {
                         let is_stopping = || requests.is_stopping();
                         let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
                         Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+                    });
+                    return None;
+                }
+                RequestBody::ThreadSearch {
+                    query,
+                    project_id,
+                    harness,
+                    kinds,
+                    origin,
+                    limit,
+                } => {
+                    let database = Arc::clone(&self.database);
+                    let profiles = self.profiles.current();
+                    self.begun.begin(id, move || {
+                        let results = database.read(|connection| {
+                            search::query(
+                                connection,
+                                &profiles,
+                                &search::SearchQuery {
+                                    query: &query,
+                                    project_id: project_id.as_ref(),
+                                    harness: harness.as_deref(),
+                                    kinds: &kinds,
+                                    origin,
+                                    limit,
+                                },
+                            )
+                        })?;
+                        Ok(Outcome::Result(ResponseBody::ThreadSearchResults {
+                            hits: results.hits,
+                            truncated: results.truncated,
+                        }))
+                    });
+                    return None;
+                }
+                RequestBody::FileSearch {
+                    project_id,
+                    cwd,
+                    query,
+                    limit,
+                } => {
+                    let database = Arc::clone(&self.database);
+                    let upgrader = Arc::clone(&self.upgrader);
+                    self.begun.begin(id, move || {
+                        file_search::answer(
+                            &database,
+                            FileSearchParams {
+                                project_id,
+                                cwd,
+                                query,
+                                limit,
+                            },
+                            Some(&upgrader),
+                        )
                     });
                     return None;
                 }

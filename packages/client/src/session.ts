@@ -376,6 +376,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "terminal_resize":
 		case "terminal_palette":
 		case "thread_list":
+		case "thread_search":
+		case "file_search":
 		case "thread_diff":
 		case "settings_schema":
 		case "settings_text":
