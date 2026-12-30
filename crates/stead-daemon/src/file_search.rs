@@ -152,7 +152,7 @@ fn resolve_root(
 }
 
 /// Lists tracked and untracked non-ignored files under `root`, excluding deleted tracked files
-/// and stopping at [`MAX_SCANNED_FILES`].
+/// and stopping at `MAX_SCANNED_FILES`.
 pub fn list_files(
     root: &Path,
     upgrader: Option<&Upgrader>,

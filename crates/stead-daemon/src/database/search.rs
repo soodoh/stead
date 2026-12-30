@@ -1,7 +1,7 @@
 //! Full-text search over Thread logs via SQLite FTS5 (`trigram remove_diacritics 1`,
 //! `contentless_delete=1`).
 //!
-//! Because the FTS5 table is contentless, [`thread_search_items`] holds each indexed item's
+//! Because the FTS5 table is contentless, `thread_search_items` holds each indexed item's
 //! metadata and shares its integer primary key with `thread_search_fts.rowid`. Indexing runs
 //! inside the write transaction that records each completed item, deletion removes a Thread's
 //! FTS5 rows inside the delete transaction, and snippets are always drawn from `thread_log`.
@@ -307,14 +307,12 @@ fn query_short_fallback(
         .collect::<rusqlite::Result<_>>()?;
 
     let mut hits = Vec::with_capacity(limit);
-    let mut scanned = 0usize;
     let mut truncated = false;
-    for row in rows {
+    for (scanned, row) in rows.into_iter().enumerate() {
         if scanned >= SHORT_QUERY_SCAN_CAP {
             truncated = true;
             break;
         }
-        scanned += 1;
         let Some((kind, origin, text)) = load_candidate_text(connection, &row)? else {
             continue;
         };
