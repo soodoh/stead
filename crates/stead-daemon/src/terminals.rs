@@ -79,11 +79,11 @@ use runner::{
 /// How long an ephemeral Terminal may stay without any attached View before Steady ends it.
 pub const EPHEMERAL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Initial backoff before retrying a failed holder-loss database write.
-const HOLDER_LOSS_RETRY_INITIAL: Duration = Duration::from_millis(50);
+/// Initial backoff before retrying a failed database write of a program's exit or a lost holder.
+const END_RETRY_INITIAL: Duration = Duration::from_millis(50);
 
-/// Maximum backoff between retries of a failed holder-loss database write.
-const HOLDER_LOSS_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Maximum backoff between those retries.
+const END_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Default PTY size when a spawn caller does not specify one: 80 columns by 24 rows.
 fn default_terminal_size() -> TerminalSize {
@@ -686,7 +686,7 @@ fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, LossRetry>
                         %error,
                         "cannot store Terminal holder loss; retrying"
                     );
-                    entry.backoff = (entry.backoff * 2).min(HOLDER_LOSS_RETRY_MAX);
+                    entry.backoff = (entry.backoff * 2).min(END_RETRY_MAX);
                     entry.next_attempt = Instant::now() + entry.backoff;
                 }
             }
@@ -746,13 +746,13 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                 let _ = thread.join();
             }
             Some(SupervisorEvent::RetryHolderLoss(loss)) => {
-                let next_attempt = Instant::now() + HOLDER_LOSS_RETRY_INITIAL;
+                let next_attempt = Instant::now() + END_RETRY_INITIAL;
                 pending_losses.insert(
                     loss.stored.id.clone(),
                     LossRetry {
                         loss: *loss,
                         next_attempt,
-                        backoff: HOLDER_LOSS_RETRY_INITIAL,
+                        backoff: END_RETRY_INITIAL,
                     },
                 );
             }
