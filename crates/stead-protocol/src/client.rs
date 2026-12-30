@@ -48,6 +48,7 @@ use crate::handshake::{
     Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, RejectReason,
     ServerHello, device_auth_challenge,
 };
+use crate::notification::NotificationClicked;
 use crate::request::{Outcome, Request, RequestBody, RequestError, Response, ResponseBody};
 use crate::stream::{
     Cursor, EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
@@ -309,6 +310,13 @@ pub enum ClientEvent {
         /// The whole snapshot, for `stead-vt`. It serializes as lowercase hex.
         #[serde(serialize_with = "hex")]
         snapshot: Vec<u8>,
+    },
+    /// The user clicked a notification, and the app is to show what it was about. It comes only to
+    /// a client with the [`CLICKS_CAPABILITY`](crate::notification::CLICKS_CAPABILITY).
+    NotificationClicked {
+        /// What was clicked.
+        #[serde(flatten)]
+        click: NotificationClicked,
     },
     /// An attached Terminal's live output, which the app feeds to its mirror.
     TerminalOutput {
@@ -640,6 +648,9 @@ impl ClientSession {
             }
             (State::Open, ControlFrame::TerminalResync(resync)) => {
                 self.handle_terminal_resync(resync);
+            }
+            (State::Open, ControlFrame::NotificationClicked(click)) => {
+                self.event(ClientEvent::NotificationClicked { click });
             }
             // The server is closing the connection, and the transport will drop.
             (_, ControlFrame::ProtocolError { .. }) => {}

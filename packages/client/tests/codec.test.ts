@@ -6,7 +6,10 @@ import {
 	type Frame,
 	MAX_FRAME_LEN,
 } from "../src/codec.ts";
-import type { ControlFrame } from "../src/generated/protocol.ts";
+import type {
+	ControlFrame,
+	NotificationObject,
+} from "../src/generated/protocol.ts";
 
 // Spelled out independently of MAX_FRAME_LEN so the test pins the spec's 16 MiB cap.
 const MIB_16 = 16 * 1024 * 1024;
@@ -104,6 +107,50 @@ describe("wire codec", () => {
 				"stream frame of 3 bytes is too short for its 4-byte stream id",
 			);
 		}
+	});
+
+	test("decodes a notification_clicked, and refuses one without an object", () => {
+		const frame: ControlFrame = {
+			type: "notification_clicked",
+			object: { type: "thread", thread_id: "t" },
+			needs_you_id: "item",
+		};
+		expect(decodeFrame(JSON.stringify(frame))).toEqual({
+			kind: "control",
+			frame,
+		});
+		for (const broken of [
+			{ type: "notification_clicked" },
+			{ ...frame, object: "t" },
+			{ ...frame, object: { thread_id: "t" } },
+			{ ...frame, object: { type: "thread" } },
+			{ ...frame, object: { type: "run", run_id: 1 } },
+			{ ...frame, object: { type: "needs_you" } },
+			{ ...frame, needs_you_id: 1 },
+			{ ...frame, activation_token: {} },
+		]) {
+			expect(() => decodeFrame(JSON.stringify(broken))).toThrow(CodecError);
+		}
+	});
+
+	test("decodes each kind of clicked object, and an unknown one as unsupported", () => {
+		const decoded = (object: unknown) =>
+			decodeFrame(JSON.stringify({ type: "notification_clicked", object }));
+		const clicked = (object: NotificationObject) => ({
+			kind: "control" as const,
+			frame: { type: "notification_clicked" as const, object },
+		});
+		for (const object of [
+			{ type: "thread", thread_id: "t" },
+			{ type: "run", run_id: "r" },
+			{ type: "needs_you", item_id: "settings_error" },
+			{ type: "unsupported" },
+		] satisfies NotificationObject[]) {
+			expect(decoded(object)).toStrictEqual(clicked(object));
+		}
+		expect(decoded({ type: "project", project_id: "p1" })).toStrictEqual(
+			clicked({ type: "unsupported" }),
+		);
 	});
 
 	test("decodes a terminal_resync with the Terminal's size and snapshot length", () => {

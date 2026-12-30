@@ -7,6 +7,8 @@
 //! new kind names it with [`Kind::new`], puts what only that kind has in [`Content::details`],
 //! and resolves the item once the user no longer has to act.
 //!
+//! The user is [notified](crate::notifications) of each new item, until it is resolved.
+//!
 //! A record has `kind`, `title`, `created_at` and `state`, a `summary` when there is one, the
 //! [`Owner`]'s `thread_id` or `run_id` when it has one, and the details beside them.
 //!
@@ -26,6 +28,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::database::environment_index::{self, RecordTooLarge};
 use crate::database::{WriteTx, needs_you as table};
+use crate::notifications::NotificationFact;
 
 /// The [kind](IndexRecord::kind) of the Environment index records of Needs you items.
 pub const RECORD_KIND: &str = "needs_you";
@@ -159,7 +162,18 @@ pub fn create(
         created_at: now,
         state: State::OPEN,
     };
-    write(tx, item, now)
+    let is_new = table::get(tx, &item.id)?.is_none();
+    let id = item.id.clone();
+    let written = write(tx, item, now)?;
+    if written.is_ok()
+        && is_new
+        && let Some(item) = table::get(tx, &id)?
+    {
+        tx.notify(NotificationFact::NeedsYouCreated {
+            item: Box::new(item),
+        });
+    }
+    Ok(written)
 }
 
 /// Changes what the item with this id says, and how far it has got. Returns `false` when there
@@ -186,7 +200,11 @@ pub fn update(
 /// one.
 pub fn resolve(tx: &mut WriteTx<'_>, id: &str, now: Timestamp) -> rusqlite::Result<bool> {
     environment_index::delete(tx, RECORD_KIND, id, now)?;
-    table::delete(tx, id)
+    let was_there = table::delete(tx, id)?;
+    if was_there {
+        tx.notify(NotificationFact::NeedsYouResolved { id: id.to_owned() });
+    }
+    Ok(was_there)
 }
 
 /// Removes every item that belongs to `owner`.

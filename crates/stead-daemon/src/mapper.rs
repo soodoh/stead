@@ -48,6 +48,7 @@ use stead_protocol::{Timestamp, Ulid};
 use self::options::ModelChangeKind;
 pub use self::options::{AskedOption, ModelOptionsUpdate, OptionsState};
 use crate::harnesses::adapter::wire_access_level;
+use crate::notifications::StillRunning;
 use crate::threads::stead_messages::OPENING;
 
 /// A change of the model or effort that Steady asked the Harness for.
@@ -1126,16 +1127,52 @@ impl MappingState {
         &self.background_work
     }
 
-    /// Whether the Harness is known to have Background work. A Subagent that runs between two Turns
-    /// is some, also on a Harness that doesn't report it as such.
+    /// Whether the Harness is known to have Background work. A Subagent that outlived the Turn
+    /// that started it is some, also on a Harness that doesn't report it as such.
     pub fn has_background_work(&self) -> bool {
-        let has_entries = matches!(
-            &self.background_work,
-            BackgroundWorkReport::Reported { entries } if !entries.is_empty()
-        );
-        let mut subagents = self.subagents.values();
-        has_entries
-            || self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
+        !self.background_entries().is_empty() || self.has_earlier_turn_subagent()
+    }
+
+    /// Whether agents work in the background: Subagents, or anything else that isn't just a command
+    /// or a monitor. A Subagent that outlived the Turn that started it is among them, also on a
+    /// Harness that doesn't report it as such.
+    pub fn has_background_agents(&self) -> bool {
+        let is_agent = |entry: &BackgroundWork| {
+            !matches!(
+                entry.kind,
+                BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
+            )
+        };
+        self.background_entries().iter().any(is_agent) || self.has_earlier_turn_subagent()
+    }
+
+    /// Whether a running Subagent has outlived the Turn that started it (either no visible Turn
+    /// runs, or another visible Turn does).
+    fn has_earlier_turn_subagent(&self) -> bool {
+        let turn_id = self.visible_turn_id();
+        let is_from_earlier = |subagent: &TrackedSubagent| {
+            subagent.is_running() && (turn_id.is_none() || subagent.turn_id.as_ref() != turn_id)
+        };
+        self.subagents.values().any(is_from_earlier)
+    }
+
+    /// The commands and monitors that run in the background, as far as the Harness says.
+    pub fn still_running(&self) -> StillRunning {
+        let count = |kind| {
+            let entries = self.background_entries().iter();
+            entries.filter(|entry| entry.kind == kind).count()
+        };
+        StillRunning {
+            commands: count(BackgroundWorkKind::Command),
+            monitors: count(BackgroundWorkKind::Monitor),
+        }
+    }
+
+    fn background_entries(&self) -> &[BackgroundWork] {
+        match &self.background_work {
+            BackgroundWorkReport::Reported { entries } => entries,
+            BackgroundWorkReport::NotReported => &[],
+        }
     }
 
     /// Whether a Turn is running.

@@ -1510,7 +1510,12 @@ done
     let make_options = || Options {
         on_notification_fact: {
             let sink = Arc::clone(&notifications);
-            Arc::new(move |fact| sink.lock().unwrap().push(fact))
+            Arc::new(move |fact| {
+                // That of the Turn itself is meant to come.
+                if !matches!(fact, NotificationFact::TurnFinished { .. }) {
+                    sink.lock().unwrap().push(fact);
+                }
+            })
         },
         ..options(&home)
     };
