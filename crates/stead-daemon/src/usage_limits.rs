@@ -306,20 +306,15 @@ pub fn resume_at_reset(
         ));
     };
     if let Some(UsageLimitResume::Scheduled { resume_at, .. }) = meta.usage_limit_resume {
-        if meta.archived_at.is_some() {
-            lifecycle::on_owner_message(tx, thread_id, now)?;
-            if !thread_queue::has_messages(tx, thread_id)? {
-                queue::release(tx, thread_id, now)?;
-            }
+        if lifecycle::reactivate_if_archived(tx, thread_id, now)? {
             index::publish(tx, thread_id, profiles, now)?;
         }
         return Ok(Outcome::Result(ResponseBody::ThreadResumeScheduled {
             resume_at,
         }));
     }
-    lifecycle::on_owner_message(tx, thread_id, now)?;
-    if meta.archived_at.is_some() && !thread_queue::has_messages(tx, thread_id)? {
-        queue::release(tx, thread_id, now)?;
+    if !lifecycle::reactivate_if_archived(tx, thread_id, now)? {
+        lifecycle::on_owner_message(tx, thread_id, now)?;
     }
     usage_limit_resumes::set_scheduled(tx, thread_id, resets_at, 0)?;
     index::publish(tx, thread_id, profiles, now)?;

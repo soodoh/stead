@@ -31,7 +31,7 @@ use super::runner::{Error, Process};
 use super::{Context, ingest};
 use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
-use crate::database::{outbox, thread_log, threads, untested_notices};
+use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
 use crate::profile::{ContinuationKey, Profiles};
 use crate::settings::atomic;
@@ -42,10 +42,93 @@ use crate::{handoff, model_options, random};
 const MAX_PREPARE_RETRIES: usize = 4;
 
 /// Whether the launch transaction claimed the process slot for the prepared session.
+#[derive(Debug, PartialEq, Eq)]
 enum Claim {
     Claimed,
     Aborted,
     Retry,
+}
+
+/// Prepared process-slot state committed atomically by [`claim_slot`].
+struct PendingClaim {
+    holder: Holder,
+    expected_session: ExpectedSession,
+    native_id: Option<NativeSessionId>,
+    continuation_key: ContinuationKey,
+    session_process: SessionProcess,
+    launched_with: BTreeMap<String, ModelOptionValue>,
+    awaits_options: bool,
+    changes: Vec<CommandBody>,
+    opening_inputs: Vec<outbox::Input>,
+    opening_events: Vec<stead_harness::Event>,
+    opening_saves_session: bool,
+}
+
+/// Whether `thread_id` still exists, is active (not archived), and wants a Harness process.
+fn should_launch(
+    connection: &rusqlite::Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<bool> {
+    Ok(threads::get(connection, thread_id)?.is_some()
+        && !threads::is_archived(connection, thread_id)?
+        && outbox::wants_process(connection, thread_id)?)
+}
+
+/// Claims `thread_id`'s process slot inside a write transaction if the Thread is still active,
+/// still wants a process, has no live process, and still matches `claim.expected_session`.
+fn claim_slot(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    claim: PendingClaim,
+    profiles: &Profiles,
+    now: stead_protocol::Timestamp,
+) -> rusqlite::Result<Claim> {
+    if !should_launch(tx, thread_id)? {
+        return Ok(Claim::Aborted);
+    }
+    let current = harness_sessions::current(tx, thread_id)?;
+    if current.process.is_some() {
+        return Ok(Claim::Aborted);
+    }
+    if current.index != claim.expected_session.index
+        || current.start != claim.expected_session.start
+        || current.resumable != claim.expected_session.resumable
+        || current.native_id != claim.expected_session.native_id
+        || current.last_anchor != claim.expected_session.last_anchor
+        || current.pending_rewind != claim.expected_session.pending_rewind
+    {
+        return Ok(Claim::Retry);
+    }
+    holders::insert(tx, &claim.holder)?;
+    harness_sessions::start_process(
+        tx,
+        thread_id,
+        claim.native_id.as_ref(),
+        &claim.continuation_key,
+        &claim.session_process,
+    )?;
+    harness_sessions::update_mapping(tx, thread_id, |mapping| {
+        mapping
+            .options_mut()
+            .launched(claim.launched_with, claim.awaits_options);
+        claim
+            .changes
+            .iter()
+            .for_each(|change| mapping.expect_change(change));
+    })?;
+    for input in &claim.opening_inputs {
+        outbox::record_input(tx, thread_id, input)?;
+    }
+    ingest::record_events(
+        tx,
+        thread_id,
+        &claim.opening_events,
+        claim.opening_saves_session,
+        profiles,
+        now,
+    )?;
+    crate::threads::index::publish(tx, thread_id, profiles, now)?;
+    Ok(Claim::Claimed)
 }
 
 /// Starts a process for a Thread's current Harness session: a new session until the Harness
@@ -61,6 +144,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
     let database = &context.database;
     let mut attempt = 0;
     let (now, holder_id, paths, spawn, tested_versions, profile_slug, harness, process) = loop {
+        if !database.read(|connection| should_launch(connection, thread_id))? {
+            return Ok(None);
+        }
         let now = (context.clock)();
         let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
         let paths =
@@ -82,7 +168,12 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             expected_session,
         } = match prepare(context, thread_id, &holder_id)? {
             Ok(prepared) => prepared,
-            Err(problem) => return give_up(context, thread_id, None, &*problem),
+            Err(problem) => {
+                if !database.read(|connection| should_launch(connection, thread_id))? {
+                    return Ok(None);
+                }
+                return give_up(context, thread_id, None, &*problem);
+            }
         };
         let tested_versions = adapter.tested_versions();
         let mut process = Process::new(holder_id.clone(), paths.socket.clone(), adapter, 0);
@@ -107,61 +198,27 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             cursor: 0,
         };
         let current_profiles = context.profiles.current();
-        let claimed = database.write({
-            let thread_id = thread_id.clone();
-            let session_process = SessionProcess {
+        let claim = PendingClaim {
+            holder,
+            expected_session,
+            native_id,
+            continuation_key,
+            session_process: SessionProcess {
                 holder_id: holder_id.clone(),
                 adapter_state: opening.adapter_state,
                 runs_with: Some(runs_with),
                 stale: false,
-            };
-            move |tx| {
-                if threads::get(tx, &thread_id)?.is_none() {
-                    return Ok(Claim::Aborted);
-                }
-                let current = harness_sessions::current(tx, &thread_id)?;
-                if current.process.is_some() {
-                    return Ok(Claim::Aborted);
-                }
-                if current.index != expected_session.index
-                    || current.start != expected_session.start
-                    || current.resumable != expected_session.resumable
-                    || current.native_id != expected_session.native_id
-                    || current.last_anchor != expected_session.last_anchor
-                    || current.pending_rewind != expected_session.pending_rewind
-                {
-                    return Ok(Claim::Retry);
-                }
-                holders::insert(tx, &holder)?;
-                harness_sessions::start_process(
-                    tx,
-                    &thread_id,
-                    native_id.as_ref(),
-                    &continuation_key,
-                    &session_process,
-                )?;
-                harness_sessions::update_mapping(tx, &thread_id, |mapping| {
-                    mapping
-                        .options_mut()
-                        .launched(launched_with, awaits_options);
-                    changes
-                        .iter()
-                        .for_each(|change| mapping.expect_change(change));
-                })?;
-                for input in &opening.inputs {
-                    outbox::record_input(tx, &thread_id, input)?;
-                }
-                ingest::record_events(
-                    tx,
-                    &thread_id,
-                    &opening.events,
-                    opening.saves_session,
-                    &current_profiles,
-                    now,
-                )?;
-                crate::threads::index::publish(tx, &thread_id, &current_profiles, now)?;
-                Ok(Claim::Claimed)
-            }
+            },
+            launched_with,
+            awaits_options,
+            changes,
+            opening_inputs: opening.inputs,
+            opening_events: opening.events,
+            opening_saves_session: opening.saves_session,
+        };
+        let claimed = database.write({
+            let thread_id = thread_id.clone();
+            move |tx| claim_slot(tx, &thread_id, claim, &current_profiles, now)
         })?;
         match claimed {
             Claim::Claimed => {
@@ -2699,6 +2756,325 @@ mod tests {
                 ..
             }
         )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wants_process_and_launch_claim_abort_when_archived_during_prepare_window() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS, harness_sessions, holders, outbox, threads};
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+        use crate::threads::lifecycle;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-launch-archive-race-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_binary = dir.join("fake-claude");
+        fs::write(&fake_binary, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.claude]\nharness = \"claude\"\nbinary_path = \"{}\"\nhome = \"{}\"\n",
+                fake_binary.display(),
+                dir.join("claude-home").display()
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let now = Timestamp::from_unix_millis(10_000).unwrap();
+        let thread_id = ThreadId::new("thread-archive-race");
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                outbox::push(
+                    tx,
+                    &thread_id,
+                    &Command::prompt_text(CommandId::new("cmd-1"), "hello"),
+                )
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context::for_test(db, profile_source, paths, lock, now);
+
+        assert!(
+            context
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap()
+        );
+        assert!(
+            !context
+                .database
+                .read(|c| outbox::wants_process(c, &ThreadId::new("missing-thread")))
+                .unwrap(),
+            "wants_process must return false without error for missing/deleted Threads"
+        );
+
+        let build_pending_claim = |prepared: Prepared, holder_id: HolderId| {
+            let paths =
+                HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
+            let Prepared {
+                built:
+                    Built {
+                        adapter,
+                        opening: bodies,
+                        launched_with,
+                        ..
+                    },
+                native_id,
+                continuation_key,
+                runs_with,
+                awaits_options,
+                expected_session,
+                ..
+            } = prepared;
+            let mut process = Process::new(holder_id.clone(), paths.socket.clone(), adapter, 0);
+            let changes = bodies.clone();
+            let opening_cmds = bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| Command::new(CommandId::new(format!("open-{i}")), body))
+                .collect();
+            let opening = process.digest(Vec::new(), opening_cmds, now, None).unwrap();
+            PendingClaim {
+                holder: Holder {
+                    id: holder_id.clone(),
+                    kind: HolderKind::Pipe,
+                    owner: HolderOwner::Thread(thread_id.clone()),
+                    paths,
+                    pid: None,
+                    protocol_version: None,
+                    state: HolderState::Spawning,
+                    cursor: 0,
+                },
+                expected_session,
+                native_id,
+                continuation_key,
+                session_process: SessionProcess {
+                    holder_id,
+                    adapter_state: opening.adapter_state,
+                    runs_with: Some(runs_with),
+                    stale: false,
+                },
+                launched_with,
+                awaits_options,
+                changes,
+                opening_inputs: opening.inputs,
+                opening_events: opening.events,
+                opening_saves_session: opening.saves_session,
+            }
+        };
+
+        // 1. Prepare succeeds while the Thread is active and has a Prompt in outbox.
+        let holder_1 = HolderId::new("01JFQ0000000000000000000A1").unwrap();
+        let prepared = prepare(&context, &thread_id, &holder_1)
+            .unwrap()
+            .expect("prepare succeeds on active Thread");
+
+        // 2. Concurrent `ThreadArchive` commits before the claim write transaction: `stop::end_all`
+        //    clears `outbox` and synchronously runs `settle_stopped`, resetting `stopping = false`
+        //    without changing `expected_session` fields.
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| lifecycle::archive(tx, &thread_id, &profiles, now)
+            })
+            .unwrap();
+        assert!(
+            context
+                .database
+                .read(|c| threads::is_archived(c, &thread_id))
+                .unwrap()
+        );
+        assert!(
+            !context
+                .database
+                .read(|c| harness_sessions::mapping(c, &thread_id))
+                .unwrap()
+                .is_stopping(),
+            "settle_stopped already cleared mapping.stopping before claim runs"
+        );
+        assert!(
+            !context
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap()
+        );
+
+        // 3. Claim transaction must abort rather than inserting a holder / starting a process.
+        let claim = build_pending_claim(prepared, holder_1);
+        let claimed = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| claim_slot(tx, &thread_id, claim, &profiles, now)
+            })
+            .unwrap();
+        assert_eq!(claimed, Claim::Aborted);
+        assert!(
+            context
+                .database
+                .read(|c| holders::of_thread(c, &thread_id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            context
+                .database
+                .read(|c| harness_sessions::current(c, &thread_id))
+                .unwrap()
+                .process
+                .is_none()
+        );
+
+        // 4. Even with a stray command in `outbox` on the archived Thread, `wants_process` is
+        //    false, `claim_slot` aborts, and `launch::launch` returns `Ok(None)` without spawning.
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                move |tx| {
+                    outbox::push(
+                        tx,
+                        &thread_id,
+                        &Command::prompt_text(CommandId::new("cmd-stray"), "stale"),
+                    )
+                }
+            })
+            .unwrap();
+        assert!(
+            !context
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap(),
+            "wants_process must return false on an archived Thread even with outbox rows"
+        );
+        let holder_2 = HolderId::new("01JFQ0000000000000000000A2").unwrap();
+        let prepared_2 = prepare(&context, &thread_id, &holder_2)
+            .unwrap()
+            .expect("prepare builds spec");
+        let claim_2 = build_pending_claim(prepared_2, holder_2);
+        let claimed_2 = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| claim_slot(tx, &thread_id, claim_2, &profiles, now)
+            })
+            .unwrap();
+        assert_eq!(claimed_2, Claim::Aborted);
+        assert!(launch(&context, &thread_id).unwrap().is_none());
+        assert!(
+            context
+                .database
+                .read(|c| holders::of_thread(c, &thread_id))
+                .unwrap()
+                .is_empty()
+        );
+
+        // 5. On an active Thread whose outbox was cleared during `prepare` (e.g. withdrawn prompt
+        //    or archive + unarchive without a new message), `claim_slot` also aborts.
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| {
+                    lifecycle::unarchive(tx, &thread_id, &profiles, now)?;
+                    outbox::clear(tx, &thread_id)
+                }
+            })
+            .unwrap();
+        assert!(
+            !context
+                .database
+                .read(|c| outbox::wants_process(c, &thread_id))
+                .unwrap()
+        );
+        let holder_3 = HolderId::new("01JFQ0000000000000000000A3").unwrap();
+        let prepared_3 = prepare(&context, &thread_id, &holder_3)
+            .unwrap()
+            .expect("prepare builds spec");
+        let claim_3 = build_pending_claim(prepared_3, holder_3);
+        let claimed_3 = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| claim_slot(tx, &thread_id, claim_3, &profiles, now)
+            })
+            .unwrap();
+        assert_eq!(claimed_3, Claim::Aborted);
+        assert!(
+            context
+                .database
+                .read(|c| holders::of_thread(c, &thread_id))
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

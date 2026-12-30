@@ -13,6 +13,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::pi::{FakePi, pi_scenario};
 use common::{Home, PATIENCE, outcome, wait_for};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -23,7 +24,7 @@ use stead_daemon::database::open_items::{self, TerminalPlacement};
 use stead_daemon::database::stead_messages as db_stead_messages;
 use stead_daemon::database::terminals::TerminalCommand;
 use stead_daemon::database::{
-    WriteTx, checkpoints as db_checkpoints, environment_index, harness_sessions, outbox,
+    WriteTx, checkpoints as db_checkpoints, environment_index, harness_sessions, holders, outbox,
     terminals as db_terminals, thread_log, thread_queue, threads as db_threads,
     usage_limit_resumes, worktrees as db_worktrees,
 };
@@ -38,7 +39,9 @@ use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexChange;
 use stead_protocol::git_status::PullRequestState;
 use stead_protocol::project::ProjectId;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
+};
 use stead_protocol::server::Principal;
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
@@ -3243,6 +3246,73 @@ fn resume_now_and_resume_at_reset_reactivate_archived_threads_and_fire_one_skips
             if resume_at == future_reset
     ));
 
+    // Calling `ThreadResumeAtReset` on an already-scheduled archived Thread reactivates it,
+    // releases an empty held queue, and keeps the scheduled timer intact.
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: reset_empty.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &reset_empty.id,
+        "reset_empty archived again",
+        |r| r["archived"] == true,
+    );
+    let reid = reset_empty.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            usage_limit_resumes::set_scheduled(tx, &reid, future_reset, 0)?;
+            thread_queue::set(
+                tx,
+                &reid,
+                &stead_protocol::thread::ThreadQueue {
+                    messages: Vec::new(),
+                    held: true,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadResumeAtReset {
+                thread_id: reset_empty.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadResumeScheduled {
+            resume_at: future_reset,
+        }
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &reset_empty.id,
+        "already-scheduled reset_empty unarchived",
+        |r| r["archived"] == false,
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| thread_queue::get(c, &reset_empty.id))
+            .unwrap()
+            .held
+    );
+    assert!(matches!(
+        steady
+            .database()
+            .read(|c| usage_limit_resumes::get(c, &reset_empty.id))
+            .unwrap(),
+        Some(stead_protocol::thread::UsageLimitResume::Scheduled { resume_at, .. })
+            if resume_at == future_reset
+    ));
+
     let reset_queued = create_thread(&client, home.root(), None);
     mark_waiting_for_reset(&reset_queued.id, Some(future_reset));
     let rqid = reset_queued.id.clone();
@@ -3618,5 +3688,205 @@ fn project_link_and_unlink_wake_idle_archive_monitor() {
         &in_project.id,
         "unlinked Thread archived by global after_days",
         |r| r["archived"] == true,
+    );
+}
+
+#[test]
+fn rewind_while_archived_pi_thread_is_stopping_and_resume_skip_archived_outbox() {
+    let home = Home::new();
+    let pi = FakePi::install(&home, &pi_scenario(&["Reply one", "Reply two"]));
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    let thread = match ok(
+        &client,
+        RequestBody::ThreadCreate {
+            cwd: home.root().to_string_lossy().into_owned(),
+            title: None,
+            options: Some(Box::new(stead_protocol::thread::ThreadOptions {
+                profile: Some("pi".to_owned()),
+                ..stead_protocol::thread::ThreadOptions::default()
+            })),
+            workspace: None,
+        },
+    ) {
+        ResponseBody::ThreadCreated { thread } => *thread,
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    // Run two completed Turns so the Pi Thread has a live process and `PiEntryId` anchors.
+    for text in ["First prompt", "Second prompt"] {
+        ok(
+            &client,
+            RequestBody::ThreadSend {
+                thread_id: thread.id.clone(),
+                text: text.to_owned(),
+                follow_up: None,
+            },
+        );
+        wait_for("turn finishes", || {
+            let (_, items) = steady
+                .database()
+                .read(|c| thread_log::snapshot(c, &thread.id))
+                .unwrap()?;
+            let expected_turns = if text == "First prompt" { 1 } else { 2 };
+            let finished = items
+                .as_slice()
+                .iter()
+                .filter(|item| matches!(item.kind, ItemKind::TurnFinished { .. }))
+                .count();
+            (finished == expected_turns).then_some(())
+        });
+    }
+    assert_eq!(pi.launches().len(), 1);
+    assert!(
+        steady
+            .database()
+            .read(|c| harness_sessions::current(c, &thread.id))
+            .unwrap()
+            .process
+            .is_some(),
+        "Pi process must still be live before archiving"
+    );
+    let turn1_asst_id = steady
+        .database()
+        .read(|c| thread_log::snapshot(c, &thread.id))
+        .unwrap()
+        .unwrap()
+        .1
+        .as_slice()
+        .iter()
+        .find(|item| {
+            matches!(
+                &item.kind,
+                ItemKind::AssistantMessage { text } if text == "Reply one"
+            )
+        })
+        .expect("Turn 1 assistant message")
+        .id
+        .clone();
+
+    // Archive and immediately rewind in the teardown window while `current_session.process` is
+    // still `Some` and `mapping.stopping` is `true`.
+    let tid = thread.id.clone();
+    let target = turn1_asst_id.clone();
+    internal.call(&client, move |tx, profiles, now| {
+        assert_eq!(
+            lifecycle::archive(tx, &tid, profiles, now)?,
+            Outcome::Result(ResponseBody::ThreadArchived)
+        );
+        assert!(harness_sessions::current(tx, &tid)?.process.is_some());
+        assert!(harness_sessions::mapping(tx, &tid)?.is_stopping());
+        let outcome = stead_daemon::threads::rewind(
+            tx,
+            &tid,
+            &target,
+            RewindMode::ConversationOnly,
+            profiles,
+            now,
+        )?;
+        assert!(matches!(
+            outcome,
+            Outcome::Result(ResponseBody::ThreadRewound { .. })
+        ));
+        Ok(())
+    });
+
+    // The stopping holder exits cleanly, transitions to a Rewind Handoff session, leaves the
+    // outbox empty, and never launches a replacement live Harness holder on the archived Thread.
+    wait_for("stopping Pi holder exits", || {
+        let session = steady
+            .database()
+            .read(|c| harness_sessions::current(c, &thread.id))
+            .unwrap();
+        let open = steady.database().read(holders::open_for_threads).unwrap();
+        (session.process.is_none() && open.is_empty()).then_some(())
+    });
+    wait_for_thread_record(&client, index, &thread.id, "stays archived", |r| {
+        r["archived"] == true
+    });
+    let session = steady
+        .database()
+        .read(|c| harness_sessions::current(c, &thread.id))
+        .unwrap();
+    assert_eq!(session.index, 1);
+    assert_eq!(
+        session.start,
+        Some(
+            stead_daemon::database::harness_sessions::SessionStart::Handoff {
+                reason: stead_protocol::thread_log::HandoffReason::Rewind,
+            }
+        )
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| outbox::unsent(c, &thread.id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !steady
+            .database()
+            .read(|c| outbox::wants_process(c, &thread.id))
+            .unwrap()
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        pi.launches().len(),
+        1,
+        "rewinding an archived stopping Pi Thread must never spawn a new Harness holder"
+    );
+
+    // Even if a stale command exists in `outbox` on the archived Thread across a Steady restart,
+    // `Harnesses::resume` / `outbox::wants_process` must not spawn a Harness holder.
+    let tid = thread.id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            outbox::push(
+                tx,
+                &tid,
+                &stead_harness::Command::new(
+                    stead_harness::CommandId::new("stale-archived-rewind"),
+                    stead_harness::CommandBody::RewindTo {
+                        anchor: stead_harness::Anchor::pi_entry_id("stale"),
+                    },
+                ),
+            )
+        })
+        .unwrap();
+    drop(client);
+    drop(steady);
+
+    let steady = home.start(internal.options(&home));
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !steady
+            .database()
+            .read(|c| outbox::wants_process(c, &thread.id))
+            .unwrap()
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| harness_sessions::current(c, &thread.id))
+            .unwrap()
+            .process
+            .is_none()
+    );
+    assert!(
+        steady
+            .database()
+            .read(holders::open_for_threads)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        pi.launches().len(),
+        1,
+        "restarting Steady with a stale outbox command on an archived Thread must not launch a holder"
     );
 }

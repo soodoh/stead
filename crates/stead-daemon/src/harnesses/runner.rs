@@ -338,7 +338,17 @@ impl Runner {
     /// is none.
     fn bring_back_worktree(&self) -> Result<bool, Error> {
         let database = &self.context.database;
-        let Some(thread) = database.read(|connection| threads::get(connection, &self.thread_id))?
+        let Some(thread) = database.read(|connection| {
+            let Some(thread) = threads::get(connection, &self.thread_id)? else {
+                return Ok(None);
+            };
+            if threads::is_archived(connection, &self.thread_id)?
+                || !outbox::wants_process(connection, &self.thread_id)?
+            {
+                return Ok(None);
+            }
+            Ok(Some(thread))
+        })?
         else {
             return Ok(false);
         };

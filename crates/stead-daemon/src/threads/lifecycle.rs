@@ -215,17 +215,12 @@ pub fn pin(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let Some(meta) = threads::metadata(tx, thread_id)? else {
+    if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
-    };
+    }
     threads::set_pinned(tx, thread_id, true)?;
-    threads::cancel_pending_auto_archive(tx, thread_id, now)?;
-    if meta.archived_at.is_some() {
-        threads::set_archived_at(tx, thread_id, None)?;
-        threads::touch_activity(tx, thread_id, now)?;
-        if !thread_queue::has_messages(tx, thread_id)? {
-            queue::release(tx, thread_id, now)?;
-        }
+    if !reactivate_if_archived(tx, thread_id, now)? {
+        threads::cancel_pending_auto_archive(tx, thread_id, now)?;
     }
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadPinned))
@@ -273,17 +268,10 @@ pub fn unarchive(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let Some(meta) = threads::metadata(tx, thread_id)? else {
+    if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
-    };
-    if meta.archived_at.is_some() {
-        threads::set_archived_at(tx, thread_id, None)?;
-        threads::cancel_pending_auto_archive(tx, thread_id, now)?;
-        threads::touch_activity(tx, thread_id, now)?;
-        if !thread_queue::has_messages(tx, thread_id)? {
-            queue::release(tx, thread_id, now)?;
-        }
     }
+    reactivate_if_archived(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadUnarchived))
 }
@@ -365,6 +353,26 @@ pub fn request_step_archive(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Reactivates an archived Thread, cancels any pending auto-archive, records owner activity, and
+/// releases an empty held queue left behind by archiving. Returns `true` when the Thread was
+/// archived and reactivated, and does nothing when it is already active.
+pub(crate) fn reactivate_if_archived(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    if !threads::is_archived(tx, thread_id)? {
+        return Ok(false);
+    }
+    threads::set_archived_at(tx, thread_id, None)?;
+    threads::cancel_pending_auto_archive(tx, thread_id, now)?;
+    threads::touch_activity(tx, thread_id, now)?;
+    if !thread_queue::has_messages(tx, thread_id)? {
+        queue::release(tx, thread_id, now)?;
+    }
+    Ok(true)
 }
 
 /// Handles a new message from the owner (never called for messages from Stead): makes an archived
