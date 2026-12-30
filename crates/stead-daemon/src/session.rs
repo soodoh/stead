@@ -24,7 +24,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
-use crate::attachments::{self, Files};
+use crate::attachments::{self, AttachmentFiles};
 use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
@@ -205,7 +205,14 @@ impl Requests for SteadyRequests {
                 thread_id,
                 text,
                 attachments,
-            } => threads::lifecycle::set_draft(tx, &thread_id, text, &attachments, profiles, now),
+            } => threads::lifecycle::set_draft(
+                tx,
+                &thread_id,
+                text,
+                attachments.as_deref(),
+                profiles,
+                now,
+            ),
             RequestBody::ThreadRename { thread_id, title } => {
                 threads::lifecycle::rename(tx, &thread_id, title, profiles, now)
             }
@@ -521,7 +528,7 @@ pub struct SteadyCore {
     /// Runs on-demand `worktree_prune` sweeps.
     pub cleaner: Arc<Cleaner>,
     /// The Attachments' files.
-    pub files: Arc<Files>,
+    pub attachment_files: Arc<AttachmentFiles>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// This connection's unique id inside Steady.
@@ -747,7 +754,7 @@ impl RequestHandler for SteadyCore {
                 None
             }
             RequestBody::AttachmentUpload { name, bytes } => {
-                let files = Arc::clone(&self.files);
+                let files = Arc::clone(&self.attachment_files);
                 self.begun
                     .begin(id, move || files.upload(key, name, &bytes, now));
                 None

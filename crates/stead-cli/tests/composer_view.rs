@@ -103,7 +103,7 @@ fn set_draft(id: &str, text: &str) -> RequestBody {
     RequestBody::ThreadSetDraft {
         thread_id: ThreadId::new(id),
         text: (!text.is_empty()).then(|| text.to_owned()),
-        attachments: Vec::new(),
+        attachments: None,
     }
 }
 

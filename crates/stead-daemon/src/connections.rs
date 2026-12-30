@@ -28,7 +28,7 @@ use stead_protocol::server::{
 };
 use stead_protocol::thread_log::ThreadId;
 
-use crate::attachments::Files;
+use crate::attachments::AttachmentFiles;
 use crate::database::Database;
 use crate::notifications::clicks::{ClickRouter, ConnectedClient};
 use crate::profile::ProfileSource;
@@ -263,7 +263,7 @@ pub struct Context {
     /// Runs on-demand `worktree_prune` sweeps.
     pub cleaner: Arc<Cleaner>,
     /// The Attachments' files.
-    pub files: Arc<Files>,
+    pub attachment_files: Arc<AttachmentFiles>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// Passes clicks on notifications to the client that the user used last.
@@ -340,7 +340,7 @@ impl Sessions {
         let terminals = Arc::clone(&context.terminals);
         let worktrees = Arc::clone(&context.worktrees);
         let cleaner = Arc::clone(&context.cleaner);
-        let files = Arc::clone(&context.files);
+        let files = Arc::clone(&context.attachment_files);
         let view_activity = Arc::clone(&context.view_activity);
         let begun = self.begun.clone();
         let withdrawals = Arc::clone(&context.withdrawals);
@@ -402,7 +402,7 @@ impl Sessions {
                     terminals,
                     worktrees,
                     cleaner,
-                    files,
+                    attachment_files: files,
                     view_activity,
                     connection_id,
                     view_sink,

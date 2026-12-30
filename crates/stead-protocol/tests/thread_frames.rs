@@ -332,7 +332,7 @@ fn an_uploaded_file_is_described_and_then_named_by_its_reference() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread_id.clone(),
                 text: Some("[Image 1]".to_owned()),
-                attachments: vec![content_ref.clone()],
+                attachments: Some(vec![content_ref.clone()]),
             },
             json!({ "type": "thread_set_draft", "text": "[Image 1]" }),
         ),
@@ -1204,7 +1204,7 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread_id.clone(),
                 text: Some("Next thought".to_owned()),
-                attachments: Vec::new(),
+                attachments: None,
             },
             json!({ "type": "thread_set_draft", "thread_id": THREAD_ID, "text": "Next thought" }),
         ),
@@ -1212,7 +1212,7 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread_id.clone(),
                 text: None,
-                attachments: Vec::new(),
+                attachments: None,
             },
             json!({ "type": "thread_set_draft", "thread_id": THREAD_ID }),
         ),

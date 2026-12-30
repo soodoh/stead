@@ -1761,8 +1761,8 @@ name: string,
 /**
  * What is in the file, carried on the wire as canonical standard RFC 4648 base64 (with `=`
  * padding). More than [`MAX_ATTACHMENT_LEN`] bytes are refused with
- * [`ErrorCode::AttachmentTooLarge`]. A client checks that itself first, because a much
- * larger file fits in no frame.
+ * [`ErrorCode::AttachmentTooLarge`]. The client library answers that itself for a file that
+ * fits in no frame.
  */
 bytes: string, } | { "type": "attachment_path", 
 /**
@@ -1932,10 +1932,10 @@ thread_id: ThreadId,
  */
 text?: string | null, 
 /**
- * The Draft's files, as in a [`ThreadSend`](Self::ThreadSend). They take the place of the
- * ones it had.
+ * The Draft's Attachments, as in a [`ThreadSend`](Self::ThreadSend). They take the place of
+ * the ones it had. Without this, it keeps those, unless `text` is omitted or empty too.
  */
-attachments?: Array<ContentRef>, } | { "type": "thread_rename", 
+attachments?: Array<ContentRef> | null, } | { "type": "thread_rename", 
 /**
  * The Thread.
  */
@@ -2590,8 +2590,8 @@ threads?: Array<ThreadId> | null, };
 export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | "usage_limit_reset" | string;
 
 /**
- * A file sent with a message, as Steady stores it. It says enough to show the file without having
- * it.
+ * An Attachment that Steady stores, for a message or a Draft. It says enough to show the file
+ * without having it.
  */
 export type StoredAttachment = { 
 /**

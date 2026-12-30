@@ -735,7 +735,7 @@ impl Runner {
                 handoff::add_digest(connection, &self.thread_id, &mut commands)
             })?;
         }
-        // Only the copies that the adapter gets have the files in them, not the outbox.
+        // Only what the adapter gets has the files in it, not what waits in the outbox.
         attachments::embed(&process.adapter, &mut commands);
         let mut batch = process.digest(records, commands, now, agy)?;
         if let Some(before) = state_before

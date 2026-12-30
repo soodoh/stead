@@ -764,7 +764,7 @@ fn a_proposed_plan_can_be_implemented() {
     let draft = RequestBody::ThreadSetDraft {
         thread_id: ThreadId::new(THREAD),
         text: Some("Later".to_owned()),
-        attachments: Vec::new(),
+        attachments: None,
     };
     assert_eq!(asked(&steady)[1..], [draft.clone(), implement.clone()]);
     assert_shows(&driver, "› Later");

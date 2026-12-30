@@ -311,14 +311,11 @@ pub fn put_back(
             Some(ItemKind::UserMessage {
                 text, attachments, ..
             }) => {
-                let stored = attachments.into_iter().filter_map(|it| match it {
-                    Attachment::Content(stored) => Some(stored),
-                    Attachment::Path { .. } => None,
-                });
+                let stored = attachments.iter().filter_map(Attachment::stored);
                 let message = QueuedMessage {
                     id: ItemId::new(fresh_id(now)?.to_string()),
                     text,
-                    attachments: stored.collect(),
+                    attachments: stored.cloned().collect(),
                 };
                 queue.messages.insert(0, message);
             }

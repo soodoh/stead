@@ -481,7 +481,7 @@ fn pin_archive_unarchive_transitions_unknown_thread_and_owner_message_reactivati
         RequestBody::ThreadSetDraft {
             thread_id: missing.clone(),
             text: Some("hi".to_owned()),
-            attachments: Vec::new(),
+            attachments: None,
         },
         RequestBody::ThreadRename {
             thread_id: missing,
@@ -1584,7 +1584,7 @@ fn draft_sync_rename_title_user_set_and_shared_read_watermark() {
             RequestBody::ThreadSetDraft {
                 thread_id: thread.id.clone(),
                 text: Some("Unsent thought".to_owned()),
-                attachments: Vec::new(),
+                attachments: None,
             }
         ),
         ResponseBody::ThreadDraftSet
@@ -1620,7 +1620,7 @@ fn draft_sync_rename_title_user_set_and_shared_read_watermark() {
         RequestBody::ThreadSetDraft {
             thread_id: thread.id.clone(),
             text: Some(String::new()),
-            attachments: Vec::new(),
+            attachments: None,
         },
     );
     wait_for_thread_record(&client_b, index_b, &thread.id, "draft cleared", |r| {

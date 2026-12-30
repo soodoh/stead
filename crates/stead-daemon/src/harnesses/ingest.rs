@@ -22,6 +22,7 @@ use stead_protocol::thread_log::{
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, adapter, recovery};
+use crate::attachments;
 use crate::checkpoints::git::{self as checkpoint_git, RefOp};
 use crate::database::checkpoints::{
     self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
@@ -645,11 +646,20 @@ fn apply_updates(
         // The next process mustn't get it.
         outbox::remove(tx, command_id)?;
     }
-    for Resent { refused, command } in &updates.resent {
+    for Resent {
+        refused,
+        command,
+        item_id,
+    } in updates.resent
+    {
         // The holder may not have said yet that it wrote the first one, which must not go to another
         // process as well.
-        outbox::remove(tx, refused)?;
-        outbox::push(tx, thread_id, command)?;
+        outbox::remove(tx, &refused)?;
+        let command = match item_id {
+            Some(item_id) => attachments::with_paths(tx, thread_id, &item_id, command)?,
+            None => command,
+        };
+        outbox::push(tx, thread_id, &command)?;
     }
     queue::put_back(tx, thread_id, &updates.requeued, now)?;
     if updates.withdrawal_settled {
@@ -1398,8 +1408,8 @@ mod tests {
 
     use stead_harness::request::{OptionId, Question, QuestionId, QuestionOption, RequestId};
     use stead_harness::{
-        Capabilities, Capability, ClaudeAdapter, Command, CommandBody, NativeSessionId,
-        SubagentScope, TurnCause, TurnOutcome as HarnessOutcome,
+        Capabilities, Capability, ClaudeAdapter, Command, CommandBody, ContentBlock,
+        NativeSessionId, SubagentScope, TurnCause, TurnOutcome as HarnessOutcome,
     };
     use stead_holder::paths::HolderPaths;
     use stead_protocol::request::Outcome;
@@ -1407,10 +1417,11 @@ mod tests {
     use stead_protocol::server::Principal;
     use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadState};
     use stead_protocol::thread_log::{
-        ChoiceId, HarnessRequestId, ItemKind, PromptAnswer, PromptId,
+        ChoiceId, ContentRef, HarnessRequestId, ItemKind, PromptAnswer, PromptId, StoredAttachment,
     };
 
     use super::*;
+    use crate::database::attachments as db_attachments;
     use crate::database::harness_sessions::SessionProcess;
     use crate::database::holders::{Holder, HolderKind, HolderOwner};
     use crate::database::{Database, MIGRATIONS, environment_index};
@@ -1421,6 +1432,7 @@ mod tests {
     use crate::settings::registry;
     use crate::settings::watch::Watcher;
     use crate::threads as requests;
+    use crate::threads::messages::{Delivery, Message, write_and_send};
 
     /// A Steady's database with one Thread, and no Harness.
     struct Fixture {
@@ -1590,6 +1602,37 @@ mod tests {
             choices: choices.iter().map(|id| ChoiceId::new(*id)).collect(),
             other: other.map(str::to_owned),
         }
+    }
+
+    /// It comes back with the files as one Harness takes them, and may go to another.
+    #[test]
+    fn a_refused_message_waits_with_the_paths_of_its_files() {
+        let fixture = Fixture::new();
+        let stored = StoredAttachment {
+            content_ref: ContentRef::new("file-1"),
+            name: "Image 1".to_owned(),
+            media_type: "image/png".to_owned(),
+            size: 2,
+            dimensions: None,
+        };
+        fixture.write(move |tx, thread_id, _| {
+            let stored = db_attachments::add(tx, &stored, "hash", "hash.png", at(0))?;
+            let id = ItemId::new("message");
+            let message = Message::from_user(id, "See [Image 1]".to_owned(), vec![stored]);
+            write_and_send(tx, thread_id, message, Delivery::Prompt, at(1_000))
+        });
+        let sent = fixture
+            .database
+            .read(|connection| outbox::accepted(connection, &fixture.thread_id))
+            .unwrap();
+        let mut refused = sent[0].clone();
+        let CommandBody::Prompt { content } = &mut refused.body else {
+            panic!("not a prompt: {refused:?}");
+        };
+        let block = serde_json::json!({ "type": "image", "data": "aGk=" });
+        content[1] = ContentBlock::attachment(stead_harness::Attachment::native(block));
+        fixture.record(vec![EventKind::MessageRefused { command: refused }]);
+        assert_eq!(fixture.queued(), [sent[0].body.clone()]);
     }
 
     #[test]

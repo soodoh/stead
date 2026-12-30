@@ -55,13 +55,8 @@ fn stored_in(item: &Item) -> Vec<&ContentRef> {
     let ItemKind::UserMessage { attachments, .. } = &item.kind else {
         return Vec::new();
     };
-    let stored = attachments
-        .iter()
-        .filter_map(|attachment| match attachment {
-            Attachment::Content(stored) => Some(&stored.content_ref),
-            Attachment::Path { .. } => None,
-        });
-    stored.collect()
+    let stored = attachments.iter().filter_map(Attachment::stored);
+    stored.map(|stored| &stored.content_ref).collect()
 }
 
 /// Has the item `item_id` of a Thread's log, which has no Turn yet, belong to the Harness session

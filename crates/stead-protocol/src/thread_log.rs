@@ -648,8 +648,8 @@ pub enum SteadReasonKind {
     Unknown(String),
 }
 
-/// A file sent with a message, as Steady stores it. It says enough to show the file without having
-/// it.
+/// An Attachment that Steady stores, for a message or a Draft. It says enough to show the file
+/// without having it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct StoredAttachment {
@@ -691,6 +691,16 @@ pub enum Attachment {
     },
     /// A file that Steady stores.
     Content(StoredAttachment),
+}
+
+impl Attachment {
+    /// The file, if Steady stores it.
+    pub fn stored(&self) -> Option<&StoredAttachment> {
+        match self {
+            Self::Content(stored) => Some(stored),
+            Self::Path { .. } => None,
+        }
+    }
 }
 
 /// What sort of tool a tool call used.

@@ -3,11 +3,11 @@
 //!
 //! Each file is named after the hash of its content, so the same content is stored once, whatever it
 //! was called. Files that no row in the [database](crate::database::attachments) names are deleted
-//! when Steady starts and with every sweep, so a crash between the two leaves nothing behind.
+//! when Steady starts, and along with those that came due, so a crash between writing a file and its
+//! row leaves nothing behind.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,12 +25,15 @@ use stead_protocol::request::{
     RequestError, ResponseBody,
 };
 use stead_protocol::server::DedupeKey;
-use stead_protocol::thread_log::{ContentRef, ImageDimensions, StoredAttachment};
+use stead_protocol::thread_log::{
+    self as log, ContentRef, ImageDimensions, ItemId, ItemKind, StoredAttachment, ThreadId,
+};
 
 use crate::connections::Clock;
-use crate::database::{Database, attachments, dedupe};
+use crate::database::{Database, attachments, dedupe, thread_log};
 use crate::harnesses::adapter::HarnessAdapter;
 use crate::paths;
+use crate::settings::atomic::{self, Access};
 use crate::threads::{fresh_id, refuse};
 
 /// How long a file is kept once nothing uses it.
@@ -50,21 +53,22 @@ const AROUND_A_FILE: usize = 512;
 const MAX_EXTENSION_LEN: usize = 16;
 
 /// The files of a database's Attachments.
-pub struct Files {
+pub struct AttachmentFiles {
     database: Arc<Database>,
     directory: PathBuf,
     /// Held while files are written or deleted, together with the rows that go with them.
     changing: Mutex<()>,
 }
 
-impl Files {
-    /// The files in `directory`, which is made when the first is stored.
-    pub fn new(database: Arc<Database>, directory: PathBuf) -> Self {
-        Self {
+impl AttachmentFiles {
+    /// The files that go with `database`. Their directory is made when the first is stored.
+    pub fn new(database: Arc<Database>) -> rusqlite::Result<Self> {
+        let directory = database.read(|connection| Ok(attachments::directory(connection)))?;
+        Ok(Self {
             database,
             directory,
             changing: Mutex::default(),
-        }
+        })
     }
 
     /// Answers an `attachment_upload`.
@@ -189,14 +193,14 @@ impl Files {
 }
 
 /// Deletes the files that nothing uses any more, as long as it is there.
-pub struct Sweeper {
+pub struct Monitor {
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Sweeper {
+impl Monitor {
     /// Starts looking for files to delete, at once and then every `tick`.
-    pub fn start(files: Arc<Files>, clock: Clock, tick: Duration) -> io::Result<Self> {
+    pub fn start(files: Arc<AttachmentFiles>, clock: Clock, tick: Duration) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("steady-attachments".to_owned())
@@ -220,7 +224,7 @@ impl Sweeper {
     }
 }
 
-impl Drop for Sweeper {
+impl Drop for Monitor {
     fn drop(&mut self) {
         drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
@@ -243,7 +247,7 @@ pub fn answer_path(connection: &Connection, content_ref: &ContentRef) -> rusqlit
 pub(crate) fn check_refs(content_refs: &[ContentRef]) -> Option<RequestError> {
     (content_refs.len() > MAX_MESSAGE_ATTACHMENTS).then(|| RequestError {
         code: ErrorCode::InvalidAttachment,
-        message: format!("a message can't have more than {MAX_MESSAGE_ATTACHMENTS} files"),
+        message: format!("a message can't have more than {MAX_MESSAGE_ATTACHMENTS} Attachments"),
     })
 }
 
@@ -287,6 +291,41 @@ pub(crate) fn content(
     Ok(content)
 }
 
+/// Where the files of a message are that Steady stores, in its order.
+pub(crate) fn paths(
+    connection: &Connection,
+    files: &[log::Attachment],
+) -> rusqlite::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for stored in files.iter().filter_map(log::Attachment::stored) {
+        paths.extend(attachments::path(connection, &stored.content_ref)?);
+    }
+    Ok(paths)
+}
+
+/// A message that an adapter gave back, with its files as paths again. It had them as one Harness
+/// takes them, and may go to another. `item_id` is the message's item in the log.
+pub(crate) fn with_paths(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+    mut command: Command,
+) -> rusqlite::Result<Command> {
+    let item = thread_log::item(connection, thread_id, item_id)?;
+    if let Some(ItemKind::UserMessage {
+        text, attachments, ..
+    }) = item.map(|item| item.kind)
+        && let CommandBody::Prompt { content } | CommandBody::Steer { content } = &mut command.body
+    {
+        let stored = attachments.iter().filter_map(log::Attachment::stored);
+        let stored: Vec<_> = stored.cloned().collect();
+        if !stored.is_empty() {
+            *content = self::content(connection, &text, &stored)?;
+        }
+    }
+    Ok(command)
+}
+
 /// Whether [`embed`] could put a file into this command, which it can only tell once the adapter
 /// [knows](stead_harness::Adapter::knows_native_attachments) what the Harness takes.
 pub(crate) fn may_embed(command: &Command) -> bool {
@@ -313,7 +352,8 @@ pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) {
         {
             continue;
         }
-        let around: usize = content.iter().map(encoded_len).sum();
+        let around = content.iter().map(encoded_len);
+        let around = around.fold(0_usize, usize::saturating_add);
         let mut room = MAX_MESSAGE_WITH_FILES.saturating_sub(around);
         for block in content {
             let Some((path, media_type)) = native_candidate(block) else {
@@ -352,7 +392,7 @@ fn embed_file(
         .map(|attachment| (attachment, len)))
 }
 
-/// The file of a block, if it is one that some Harness takes in a message itself.
+/// The file of a block, if it is an image or a PDF. Nothing else is put into a message itself.
 fn native_candidate(block: &ContentBlock) -> Option<(&Path, &str)> {
     match block {
         ContentBlock::Attachment {
@@ -370,7 +410,7 @@ fn native_candidate(block: &ContentBlock) -> Option<(&Path, &str)> {
 
 /// About what a block takes up in a message, or more.
 fn encoded_len(block: &ContentBlock) -> usize {
-    serde_json::to_string(block).map_or(0, |encoded| encoded.len())
+    serde_json::to_string(block).map_or(usize::MAX, |encoded| encoded.len())
 }
 
 const PDF: &str = "application/pdf";
@@ -462,30 +502,15 @@ fn extension(name: &str) -> Option<&str> {
     is_ordinary.then_some(extension)
 }
 
-/// Writes a file in one step, unless it is there. Nobody may write to it afterwards: other messages
-/// can have the same one.
+/// Writes a file in one step, unless one of its size is there: its name says what is in it. Nobody
+/// may write to it afterwards, because other messages can have the same one.
 fn write(directory: &Path, file: &str, bytes: &[u8]) -> io::Result<()> {
     let path = directory.join(file);
     if fs::metadata(&path).is_ok_and(|there| there.len() == bytes.len() as u64) {
         return Ok(());
     }
     paths::ensure_private_dir(directory)?;
-    // Only one is written at a time. One that a crash left goes.
-    let unfinished = directory.join("unfinished");
-    match fs::remove_file(&unfinished) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut writing = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&unfinished)?;
-    writing.write_all(bytes)?;
-    writing.set_permissions(fs::Permissions::from_mode(0o400))?;
-    writing.sync_all()?;
-    fs::rename(&unfinished, &path)?;
-    File::open(directory)?.sync_all()
+    atomic::prepare(&path, bytes, Access::Mode(0o400))?.put_in_place()
 }
 
 #[cfg(test)]
@@ -522,7 +547,7 @@ mod tests {
             ("application/octet-stream", None)
         );
         // The signature alone.
-        assert_eq!(kind(b"\x89PNG\r\n\x1a\n"), ("image/png", None));
+        assert_eq!(kind(b"\x89PNG\r\n\x1a\n\0\0\0\0"), ("image/png", None));
     }
 
     #[test]

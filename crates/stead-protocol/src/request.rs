@@ -318,8 +318,8 @@ pub enum RequestBody {
         name: String,
         /// What is in the file, carried on the wire as canonical standard RFC 4648 base64 (with `=`
         /// padding). More than [`MAX_ATTACHMENT_LEN`] bytes are refused with
-        /// [`ErrorCode::AttachmentTooLarge`]. A client checks that itself first, because a much
-        /// larger file fits in no frame.
+        /// [`ErrorCode::AttachmentTooLarge`]. The client library answers that itself for a file that
+        /// fits in no frame.
         #[serde(with = "crate::base64_bytes")]
         #[cfg_attr(feature = "ts", ts(type = "string"))]
         bytes: Vec<u8>,
@@ -387,7 +387,7 @@ pub enum RequestBody {
         /// The message's `user_message` item.
         item_id: ItemId,
     },
-    /// Changes the text of a message in a Thread's [queue](crate::thread::ThreadQueue). Steady
+    /// Changes a message in a Thread's [queue](crate::thread::ThreadQueue). Steady
     /// answers [`ResponseBody::ThreadQueueEdited`].
     ThreadQueueEdit {
         /// The Thread.
@@ -561,18 +561,18 @@ pub enum RequestBody {
         remove_worktree: bool,
     },
     /// Stores or clears a Thread's unsent composer Draft, synced across Devices. An omitted or
-    /// empty `text` clears the Draft. Steady answers [`ResponseBody::ThreadDraftSet`].
+    /// empty `text` clears the Draft, unless there are `attachments`. Steady answers
+    /// [`ResponseBody::ThreadDraftSet`].
     ThreadSetDraft {
         /// The Thread.
         thread_id: ThreadId,
         /// The unsent composer text, at most [`MAX_MESSAGE_LEN`] bytes long, or `None` to clear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
-        /// The Draft's files, as in a [`ThreadSend`](Self::ThreadSend). They take the place of the
-        /// ones it had.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<ContentRef>>"))]
-        attachments: Vec<ContentRef>,
+        /// The Draft's Attachments, as in a [`ThreadSend`](Self::ThreadSend). They take the place of
+        /// the ones it had. Without this, it keeps those, unless `text` is omitted or empty too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<ContentRef>>,
     },
     /// Sets or clears a Thread's title on behalf of the user, marking `title_user_set` so Harness
     /// and automatic title updates leave it alone, and pushes the new title to the Harness when

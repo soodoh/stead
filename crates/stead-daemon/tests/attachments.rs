@@ -114,7 +114,7 @@ fn set_draft(
     client: &Client,
     thread_id: &ThreadId,
     text: &str,
-    attachments: Vec<ContentRef>,
+    attachments: Option<Vec<ContentRef>>,
 ) -> Result<ResponseBody, ErrorCode> {
     let body = RequestBody::ThreadSetDraft {
         thread_id: thread_id.clone(),
@@ -161,7 +161,7 @@ fn wait_for_record(
 
 /// The files in Steady's store.
 fn stored(home: &Home) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(home.paths().attachments()) else {
+    let Ok(entries) = fs::read_dir(home.paths().data.join("attachments")) else {
         return Vec::new();
     };
     entries.map(|entry| entry.unwrap().path()).collect()
@@ -180,7 +180,7 @@ fn mention(path: &Path) -> String {
 }
 
 #[test]
-fn an_upload_describes_the_file_and_a_client_can_find_it() {
+fn uploading_describes_the_file_and_a_client_can_find_it() {
     let home = Home::new();
     let _steady = start(&home);
     let (client, _) = home.connect();
@@ -233,6 +233,11 @@ fn a_file_of_10_mib_is_stored_and_a_larger_one_is_refused() {
     let mut bytes = vec![7; MAX_ATTACHMENT_LEN + 1];
     assert_eq!(
         try_upload(&client, "big.bin", &bytes),
+        Err(ErrorCode::AttachmentTooLarge)
+    );
+    // One that fits in no frame gets the same answer.
+    assert_eq!(
+        try_upload(&client, "huge.bin", &vec![7; 13 * 1024 * 1024]),
         Err(ErrorCode::AttachmentTooLarge)
     );
     assert!(stored(&home).is_empty());
@@ -445,7 +450,7 @@ fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
     let thread = Follower::of_a_new_thread(&home);
     let shot = upload(&thread.client, "Image 1", &png(1));
     let id = thread.thread_id.clone();
-    let set = set_draft(&thread.client, &id, "See [Image 1]", refs(&[&shot]));
+    let set = set_draft(&thread.client, &id, "See [Image 1]", Some(refs(&[&shot])));
     assert_eq!(set, Ok(ResponseBody::ThreadDraftSet));
     let has_draft = |record: &Value| {
         record["draft"] == "See [Image 1]" && record["draft_attachments"] == json!([shot])
@@ -456,12 +461,12 @@ fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
     // A refused one changes nothing.
     let unknown = vec![ContentRef::new("nothing")];
     assert_eq!(
-        set_draft(&other, &id, "New", unknown.clone()),
+        set_draft(&other, &id, "New", Some(unknown.clone())),
         Err(ErrorCode::UnknownAttachment)
     );
     let too_many = vec![shot.content_ref.clone(); MAX_MESSAGE_ATTACHMENTS + 1];
     assert_eq!(
-        set_draft(&other, &id, "New", too_many),
+        set_draft(&other, &id, "New", Some(too_many)),
         Err(ErrorCode::InvalidAttachment)
     );
     assert_eq!(
@@ -469,15 +474,25 @@ fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
         Err(ErrorCode::UnknownAttachment)
     );
     drop(other);
+    let unused = upload(&thread.client, "unused.txt", b"unused");
+    let unused = path_of(&thread.client, &unused).unwrap();
     let id = thread.stop_with(steady);
 
     home.advance_clock(3 * DAY);
     let _steady = start(&home);
     let (client, _) = home.connect();
     wait_for_record(&client, THREAD_RECORD_KIND, &id, has_draft);
+    wait_for("the end of the unused file", || {
+        (!unused.exists()).then_some(())
+    });
     assert!(path_of(&client, &shot).unwrap().is_file());
 
-    let cleared = set_draft(&client, &id, "", Vec::new());
+    // A client that only knows the text keeps the files, until it clears the Draft.
+    set_draft(&client, &id, "Look at [Image 1]", None).unwrap();
+    wait_for_record(&client, THREAD_RECORD_KIND, &id, |record| {
+        record["draft"] == "Look at [Image 1]" && record["draft_attachments"] == json!([shot])
+    });
+    let cleared = set_draft(&client, &id, "", None);
     assert_eq!(cleared, Ok(ResponseBody::ThreadDraftSet));
     wait_for_record(&client, THREAD_RECORD_KIND, &id, |record| {
         record.get("draft").is_none() && record.get("draft_attachments").is_none()
@@ -551,6 +566,16 @@ fn a_queued_message_keeps_its_files_until_it_goes_out() {
     wait_for_queue("Look: [Image 1]", &shot);
     edit("Look: [Image 2]", Some(refs(&[&other])));
     wait_for_queue("Look: [Image 2]", &other);
+    // The one that the queue has no more goes, and the one it has stays.
+    let (shot, waiting) = (
+        path_of(&thread.client, &shot).unwrap(),
+        path_of(&thread.client, &other).unwrap(),
+    );
+    home.advance_clock(DAY);
+    wait_for("the end of the first file", || {
+        (!shot.exists()).then_some(())
+    });
+    assert!(waiting.is_file());
 
     let approve = RequestBody::ApprovalAnswer {
         thread_id: thread.thread_id.clone(),
@@ -587,6 +612,42 @@ fn a_message_that_stop_takes_back_keeps_its_files() {
         it["messages"][0]["text"] == "[Image 1]"
             && it["messages"][0]["attachments"] == json!([shot])
     });
+}
+
+#[test]
+fn a_steer_and_a_message_that_interrupts_carry_their_files() {
+    let home = Home::new();
+    let steered = held_turn().with_action(Action::ConsumeSteers);
+    let scenario = Scenario::claude().with_turn(steered);
+    let scenario = scenario.with_turn(held_turn()).with_turn(says("Seen"));
+    FakeClaude::install(&home, &scenario);
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let shot = upload(&thread.client, "Image 1", &png(1));
+    thread.send("Start");
+    wait_for_approval(&thread);
+    let steer = refs(&[&shot]);
+    try_send(&thread, "Steer [Image 1]", Some(FollowUp::Steer), steer).unwrap();
+    wait_for("the steer", || {
+        let sent = claude_was_sent(&home);
+        (sent[0]["text"] == "Steer [Image 1]").then_some(())
+    });
+    assert_eq!(claude_was_sent(&home)[1]["type"], "image");
+
+    let instead = RequestBody::ThreadInterruptAndSend {
+        thread_id: thread.thread_id.clone(),
+        text: "Instead [Image 1]".to_owned(),
+        attachments: refs(&[&shot]),
+    };
+    ask(&thread.client, instead).unwrap();
+    wait_for("the message", || {
+        let sent = claude_was_sent(&home);
+        (sent[0]["text"] == "Instead [Image 1]").then_some(())
+    });
+    assert_eq!(claude_was_sent(&home)[1]["type"], "image");
+    let kept = [Attachment::Content(shot)];
+    let items = thread.items();
+    assert_eq!(files_of(&items, "Steer [Image 1]"), kept);
 }
 
 #[test]
@@ -668,7 +729,7 @@ fn a_file_goes_a_day_after_the_draft_that_had_it() {
     let shot = upload(client, "Image 1", &png(1));
     let renamed = upload(client, "same.png", &png(1));
     let path = path_of(client, &shot).unwrap();
-    set_draft(client, id, "[Image 1]", refs(&[&shot])).unwrap();
+    set_draft(client, id, "[Image 1]", Some(refs(&[&shot]))).unwrap();
 
     // The other name was never used. The file stays for the first.
     home.advance_clock(DAY);
@@ -677,7 +738,7 @@ fn a_file_goes_a_day_after_the_draft_that_had_it() {
     });
     assert!(path.is_file());
 
-    set_draft(client, id, "Never mind", Vec::new()).unwrap();
+    set_draft(client, id, "Never mind", Some(Vec::new())).unwrap();
     home.advance_clock(23 * HOUR);
     // Another upload counts as new.
     assert_eq!(upload(client, "Image 1", &png(1)), shot);
@@ -703,7 +764,7 @@ fn a_file_that_came_due_while_steady_was_away_goes_when_it_starts() {
     drop(client);
     drop(steady);
     // As a crash between writing a file and recording it leaves.
-    let unrecorded = home.paths().attachments().join("unfinished");
+    let unrecorded = home.paths().data.join("attachments").join("unfinished");
     fs::write(&unrecorded, "half").unwrap();
 
     home.advance_clock(12 * HOUR);

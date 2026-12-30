@@ -100,7 +100,7 @@ pub fn check(
                 code: ErrorCode::InvalidMessage,
                 message: format!("a draft can't be longer than {MAX_MESSAGE_LEN} bytes"),
             });
-            too_long.or_else(|| attachments::check_refs(attachments))
+            too_long.or_else(|| attachments::check_refs(attachments.as_deref().unwrap_or_default()))
         }
         RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
         RequestBody::ThreadSend {

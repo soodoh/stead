@@ -302,18 +302,22 @@ pub fn set_draft(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: Option<String>,
-    files: &[ContentRef],
+    files: Option<&[ContentRef]>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    if threads::state(tx, thread_id)?.is_none() {
+    let Some(before) = threads::metadata(tx, thread_id)? else {
         return Ok(unknown_thread());
-    }
-    let files = match attachments::find(tx, files)? {
-        Ok(files) => files,
-        Err(refusal) => return Ok(refusal),
     };
     let draft = text.filter(|text| !text.is_empty());
+    let files = match files {
+        Some(files) => match attachments::find(tx, files)? {
+            Ok(files) => files,
+            Err(refusal) => return Ok(refusal),
+        },
+        None if draft.is_none() => Vec::new(),
+        None => before.draft_attachments,
+    };
     threads::set_draft(tx, thread_id, draft.as_deref(), &files, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadDraftSet))

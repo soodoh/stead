@@ -37,21 +37,21 @@ source: crates/stead-cli/tests/conversation.rs
  ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
- ┆                                  ╭──────────────────────╮
- ┆                                  │ From another program │
- ┆                                  ╰──────────────────────╯
+ ┆                              ╭──────────────────────────╮
+ ┆                              │ From another program     │
+ ┆                              │ attached: screenshot.png │
+ ┆                              │ attached: report.pdf     │
+ ┆                              ╰──────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────
 
- ── Handoff to the new Harness profile ─────────────────────
-
 ~~~ next page ~~~
- ── Another program wrote to the Harness session ───────────
-
  ┆ External: from another program
- ┆                                  ╭──────────────────────╮
- ┆                                  │ From another program │
- ┆                                  ╰──────────────────────╯
+ ┆                              ╭──────────────────────────╮
+ ┆                              │ From another program     │
+ ┆                              │ attached: screenshot.png │
+ ┆                              │ attached: report.pdf     │
+ ┆                              ╰──────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────
 

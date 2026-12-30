@@ -4,7 +4,7 @@
 //!
 //! - the **runtime directory**, `$XDG_RUNTIME_DIR/stead/`, or `${TMPDIR:-/tmp}/stead-<uid>/`
 //!   without one, holds `steady.sock`, the single-instance lock and the holder sockets;
-//! - the **data directory**, `$XDG_DATA_HOME/stead/`, holds `steady.db`, the secret store
+//! - the **data directory**, `$XDG_DATA_HOME/stead/`, holds `steady.db`, the secret store,
 //!   the Attachments and the Worktrees;
 //! - the **state directory**, `$XDG_STATE_HOME/stead/`, holds the logs, the holder spools and
 //!   the note of the database's progress;
@@ -167,11 +167,6 @@ impl Paths {
     /// Steady's log file. Rotated copies sit beside it as `steady.log.1`, `steady.log.2`, …
     pub fn log(&self) -> PathBuf {
         self.state.join(LOG_NAME)
-    }
-
-    /// Where the files of Attachments are, beside the database.
-    pub fn attachments(&self) -> PathBuf {
-        self.data.join(crate::database::attachments::DIRECTORY)
     }
 
     /// Where Worktrees go, unless `worktree.dir` says otherwise.
