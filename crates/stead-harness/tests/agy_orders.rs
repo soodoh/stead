@@ -23,6 +23,10 @@
 //! stop notice because real `agy` 1.6.1/1.6.4 fixtures only captured `GENERIC` `status: "CANCELED"`
 //! and the stop notice).
 //!
+//! `Step::DoIdleAnswer` emits agy's plain-text `sender=system` idle report instead of a
+//! `send_message` record (`sender=<id>`), exercising both completion forms and mixed runs across
+//! wakes and messages.
+//!
 //! Every call has arguments of its own. With equal ones, nothing could tell which of two calls live
 //! output left out.
 
@@ -45,7 +49,7 @@ use stead_harness::launch::HeadlessSession;
 
 use Action::{Answer, Interrupt, Kill, KillAll, Message, Prompt, Start};
 use Actor::{Child, Deep, Nested, Parent};
-use Step::{Do, DoCanceled, LeaveOut, Live, Poll, Write};
+use Step::{Do, DoCanceled, DoIdleAnswer, LeaveOut, Live, Poll, Write};
 
 /// A conversation. Each one starts the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +162,9 @@ enum Step {
     /// An [`Interrupt`] happens and also writes a `PLANNER_RESPONSE` with `status: "CANCELED"` to
     /// `Parent`'s transcript.
     DoCanceled,
+    /// An [`Action::Answer`] happens and writes agy's plain-text `sender=system` idle report to
+    /// the starter's transcript instead of a `send_message` record.
+    DoIdleAnswer(Actor),
     /// Live output reports the next call that it hasn't yet, or Stead sends the prompt or interrupt.
     Live,
     /// Live output leaves out the next call (showing text from after it) or the next interrupt.
@@ -173,6 +180,7 @@ impl Step {
         match self {
             Do(action) => Some(action),
             DoCanceled => Some(Interrupt),
+            DoIdleAnswer(who) => Some(Answer(who)),
             Live | LeaveOut | Write(_) | Poll => None,
         }
     }
@@ -349,6 +357,12 @@ defects! {
     /// is post-resume, `AgyAdapter` ignores incoming parent messages in subagent transcripts and
     /// treats the call as pre-stop.
     UnreadResumeReadLate,
+    /// A nested Subagent whose `Start` and completing `Answer` are read only at or after a parent
+    /// stop (`kill`/`kill_all`/interrupt) that has already been read from `Parent` is recorded in
+    /// `cut_off_nested` but never in `stopped_while_idle` (`adapter.rs:4377-4384` only checks
+    /// `has_pending_live_stop` and `stopped_while_idle`), so a later poll reading a pre-stop wake
+    /// from its own Subagent drops `Stopped` at `adapter.rs:3199`.
+    UnreadStartStoppedWhileIdle,
 }
 
 /// How live output deals with an action.
@@ -470,11 +484,20 @@ struct World {
     defects: BTreeSet<Defect>,
 }
 
+/// Transcript encoding variant for an [`Action`] recorded by [`World::act`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActKind {
+    Normal,
+    Canceled,
+    IdleReport,
+}
+
 impl World {
     fn allows(&self, step: Step) -> bool {
         match step {
             Do(action) => self.truth.allows(action),
             DoCanceled => self.truth.allows(Interrupt),
+            DoIdleAnswer(who) => self.truth.allows(Answer(who)),
             Live => !self.live.is_empty(),
             LeaveOut => matches!(
                 self.live.front(),
@@ -531,8 +554,9 @@ impl World {
         let (mut item, mut line) = (None, None);
         let mut defects = BTreeSet::new();
         match step {
-            Do(action) => self.act(action, false),
-            DoCanceled => self.act(Interrupt, true),
+            Do(action) => self.act(action, ActKind::Normal),
+            DoCanceled => self.act(Interrupt, ActKind::Canceled),
+            DoIdleAnswer(who) => self.act(Answer(who), ActKind::IdleReport),
             Live | LeaveOut => {
                 item = self.live.pop_front();
                 self.prompts_sent += usize::from(matches!(item, Some(LiveItem::Prompt(_))));
@@ -700,7 +724,9 @@ impl World {
             if !is_running {
                 let no_parent_stop_between = |from: usize, to: usize| {
                     !self.acts[from + 1..to].iter().any(|act| {
-                        act.action.caller().unwrap_or(Parent) == Parent && act.action.stops(who)
+                        act.action.caller().unwrap_or(Parent) == Parent
+                            && act.action.stops(who)
+                            && self.is_stop_known(act, self.read())
                     })
                 };
                 if !is_live
@@ -905,6 +931,28 @@ impl World {
                     {
                         defects.insert(Defect::UntellableOrder);
                     }
+                }
+                if who != Child
+                    && let Some(start) = self.acts[..act.index]
+                        .iter()
+                        .find(|pre| pre.action == Start(who))
+                    && let Some(prev_answer) = self.acts[..act.index]
+                        .iter()
+                        .rfind(|pre| pre.action == Answer(who))
+                    && self.read_before(prev_answer, act)
+                    && self.acts[act.index + 1..].iter().any(|stop| {
+                        stop.action.stops(who)
+                            && stop.was_running[who as usize]
+                            && stop.action.caller().unwrap_or(Parent) == Parent
+                            && self.is_stop_read(stop, read)
+                            && self.not_read_before(start, stop)
+                            && self.not_read_before(prev_answer, stop)
+                            && self
+                                .last_run(who, stop)
+                                .is_some_and(|wake| wake.index == act.index)
+                    })
+                {
+                    defects.insert(Defect::UnreadStartStoppedWhileIdle);
                 }
                 if let Some(who_answer) = self.acts[act.index + 1..]
                     .iter()
@@ -1257,7 +1305,8 @@ impl World {
         }
     }
 
-    fn act(&mut self, action: Action, canceled: bool) {
+    fn act(&mut self, action: Action, kind: ActKind) {
+        let canceled = kind == ActKind::Canceled;
         let is_first_after_stop = self.truth.is_interrupted;
         let was_running = self.truth.running;
         let transcript = action.transcript();
@@ -1280,7 +1329,12 @@ impl World {
             }
             Answer(who) => {
                 let text = format!("Answer {}", self.truth.answers);
-                self.line(who.starter(), message(who.id(), &text));
+                let record = if kind == ActKind::IdleReport {
+                    idle_report_message(who, &text)
+                } else {
+                    message(who.id(), &text)
+                };
+                self.line(who.starter(), record);
             }
             Kill(by, target) => {
                 let args = json!({ "Action": "kill", "ConversationIds": [target.id()] });
@@ -1389,6 +1443,14 @@ fn message(sender: &str, text: &str) -> Value {
     let content =
         format!("<SYSTEM_MESSAGE>[Message] sender={sender} content={text}</SYSTEM_MESSAGE>");
     json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": content })
+}
+
+fn idle_report_message(who: Actor, text: &str) -> Value {
+    let text = format!(
+        "Subagent {} has gone idle. This was the subagent's most recent response: {text}",
+        who.id()
+    );
+    message("system", &text)
 }
 
 /// An adapter with an open session in which no prompt was sent yet.
@@ -1834,8 +1896,12 @@ fn some_history(
         let mut step = numbers.pick(&steps);
         if step == Do(Interrupt) && numbers.below(2) == 1 {
             step = DoCanceled;
+        } else if let Do(Answer(who)) = step
+            && numbers.below(2) == 1
+        {
+            step = DoIdleAnswer(who);
         }
-        if matches!(step, Do(_) | DoCanceled) {
+        if step.action().is_some() {
             order.next();
         }
         if pacing == Pacing::PollBeforeInterrupt && step == Poll && before_first_interrupt {
@@ -2039,6 +2105,23 @@ fn orders_after_interrupt_and_resume() -> Suite {
     }
 }
 
+fn orders_after_a_nested_wake() -> Suite {
+    let orders = every_order(
+        &[
+            Start(Child),
+            Start(Nested),
+            Start(Deep),
+            Answer(Nested),
+            Answer(Deep),
+        ],
+        1,
+    );
+    Suite {
+        orders,
+        histories: 16,
+    }
+}
+
 fn post_interrupt_nested_orders() -> Suite {
     // Fixed seed distinct from the other suites.
     let mut numbers = Numbers(859);
@@ -2113,6 +2196,11 @@ fn every_order_of_two_actions_after_interrupt_and_resume() {
 }
 
 #[test]
+fn every_order_of_one_action_after_a_nested_wake() {
+    play_orders(&orders_after_a_nested_wake());
+}
+
+#[test]
 fn some_post_interrupt_nested_orders() {
     play_orders(&post_interrupt_nested_orders());
 }
@@ -2134,6 +2222,7 @@ const SUITES: &[fn() -> Suite] = &[
     orders_after_a_message_to_a_nested_subagent,
     orders_after_an_interrupt,
     orders_after_interrupt_and_resume,
+    orders_after_a_nested_wake,
     post_interrupt_nested_orders,
     orders_of_six_actions,
     orders_of_ten_actions,
@@ -2406,6 +2495,189 @@ fn suites_cover_per_transcript_flushes_canceled_and_transcript_only_interrupts()
         covered.transcript_only_canceled_interrupt,
         "no played history exercised a transcript-only Interrupt with CANCELED followed by USER_INPUT + STOPPED_NOTICE"
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerForm {
+    SendMessage,
+    IdleReport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeTrigger {
+    Message,
+    Wake,
+}
+
+// Kept independent of `idle_report_message` to check against `events.rs::idle_report`'s format.
+fn answer_form(who: Actor, record: &Value) -> AnswerForm {
+    let content = record["content"].as_str().expect("system message content");
+    let rest = content
+        .strip_prefix("<SYSTEM_MESSAGE>[Message] ")
+        .and_then(|rest| rest.strip_suffix("</SYSTEM_MESSAGE>"))
+        .unwrap_or_else(|| panic!("unexpected answer wrapper for {who:?}: {record}"));
+    let send_prefix = format!("sender={} content=Answer ", who.id());
+    let idle_prefix = format!(
+        "sender=system content=Subagent {} has gone idle. This was the subagent's most recent response: Answer ",
+        who.id()
+    );
+    if rest.starts_with(&send_prefix) {
+        AnswerForm::SendMessage
+    } else if rest.starts_with(&idle_prefix) {
+        AnswerForm::IdleReport
+    } else {
+        panic!("unexpected answer transcript record for {who:?}: {record}");
+    }
+}
+
+#[derive(Default)]
+struct AnswerFormCoverage {
+    send_message: bool,
+    idle_only: bool,
+    mixed_send_wake_idle: [bool; 4],
+    mixed_send_message_idle: [bool; 4],
+}
+
+impl AnswerFormCoverage {
+    fn merge(&mut self, other: Self) {
+        self.send_message |= other.send_message;
+        self.idle_only |= other.idle_only;
+        for who in [Child, Nested] {
+            let idx = who as usize;
+            self.mixed_send_wake_idle[idx] |= other.mixed_send_wake_idle[idx];
+            self.mixed_send_message_idle[idx] |= other.mixed_send_message_idle[idx];
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.send_message
+            && self.idle_only
+            && [Child, Nested].into_iter().all(|who| {
+                let idx = who as usize;
+                self.mixed_send_wake_idle[idx] && self.mixed_send_message_idle[idx]
+            })
+    }
+}
+
+fn answer_form_coverage(history: &[Step]) -> AnswerFormCoverage {
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    let mut forms = BTreeMap::new();
+    for &step in history {
+        let (_, line) = world.step(step);
+        if let Some((of, popped)) = line {
+            let end = world.written[of];
+            if let Some(act) = world.acts.iter().find(|act| {
+                act.transcript == of && act.end == end && matches!(act.action, Answer(_))
+            }) && let Answer(who) = act.action
+            {
+                forms.insert(act.index, answer_form(who, &popped.record));
+            }
+        }
+    }
+    let read = world.read();
+    let answers: Vec<_> = world
+        .acts
+        .iter()
+        .filter(|act| matches!(act.action, Answer(_)))
+        .collect();
+    let mut cov = AnswerFormCoverage {
+        send_message: answers.iter().any(|act| {
+            act.is_read(read) && forms.get(&act.index) == Some(&AnswerForm::SendMessage)
+        }),
+        idle_only: !answers.is_empty()
+            && answers.iter().all(|act| {
+                act.is_read(read) && forms.get(&act.index) == Some(&AnswerForm::IdleReport)
+            }),
+        ..AnswerFormCoverage::default()
+    };
+    for who in [Child, Nested] {
+        let idx = who as usize;
+        let mut pending_send = false;
+        let mut resumed_via = None;
+        for act in &world.acts {
+            if act.action.stops(who) {
+                pending_send = false;
+                resumed_via = None;
+            } else if matches!(act.action, Message(_, target) if target == who) && pending_send {
+                resumed_via.get_or_insert(ResumeTrigger::Message);
+            } else if let Answer(sub) = act.action
+                && sub.starter() == who
+                && pending_send
+            {
+                resumed_via.get_or_insert(ResumeTrigger::Wake);
+            } else if act.action == Answer(who) {
+                if act.is_read(read)
+                    && let Some(&form) = forms.get(&act.index)
+                {
+                    match form {
+                        AnswerForm::SendMessage => {
+                            pending_send = true;
+                            resumed_via = None;
+                        }
+                        AnswerForm::IdleReport => {
+                            if pending_send && let Some(trigger) = resumed_via {
+                                match trigger {
+                                    ResumeTrigger::Wake => {
+                                        cov.mixed_send_wake_idle[idx] = true;
+                                    }
+                                    ResumeTrigger::Message => {
+                                        cov.mixed_send_message_idle[idx] = true;
+                                    }
+                                }
+                            }
+                            pending_send = false;
+                            resumed_via = None;
+                        }
+                    }
+                } else {
+                    pending_send = false;
+                    resumed_via = None;
+                }
+            }
+        }
+    }
+    cov
+}
+
+#[test]
+fn suites_cover_idle_reports_and_mixed_completion_forms() {
+    let mut covered = AnswerFormCoverage::default();
+    for suite in SUITES {
+        for_each_case(&suite(), |order, stopped, pacing, numbers| {
+            let mut ignore = |_: &[Step], _: &BTreeSet<Defect>| {};
+            let Ok((_, history)) = find_case_history(order, stopped, pacing, numbers, &mut ignore)
+            else {
+                return true;
+            };
+            covered.merge(answer_form_coverage(&history));
+            !covered.is_complete()
+        });
+        if covered.is_complete() {
+            break;
+        }
+    }
+    assert!(
+        covered.send_message,
+        "no played history read a send_message completion record"
+    );
+    assert!(
+        covered.idle_only,
+        "no played history exercised pure sender=system idle-report completions"
+    );
+    for who in [Child, Nested] {
+        let idx = who as usize;
+        assert!(
+            covered.mixed_send_wake_idle[idx],
+            "no played history exercised run 1 send_message -> child answer wake -> run 2 sender=system idle report for {who:?}"
+        );
+        assert!(
+            covered.mixed_send_message_idle[idx],
+            "no played history exercised run 1 send_message -> message -> run 2 sender=system idle report for {who:?}"
+        );
+    }
 }
 
 #[test]
