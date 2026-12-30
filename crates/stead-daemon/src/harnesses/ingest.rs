@@ -33,7 +33,10 @@ use crate::database::outbox::{self, Input, Keep};
 use crate::database::quota::{self, HARNESS_STALE_AFTER_SECS};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::turn_usage::{self, TurnUsageRow};
-use crate::database::{WriteTx, harness_sessions, threads, usage_limit_resumes};
+use crate::database::{
+    WriteTx, harness_sessions, stead_messages as db_stead_messages, thread_queue, threads,
+    usage_limit_resumes,
+};
 use crate::mapper::{
     self, MappedEntry, MappingState, ModeUpdate, ModelOptionsUpdate, ModelUpdate, RequestChange,
     Resent, ScheduledResumeEvent, StateUpdates, TurnUsageUpdate,
@@ -184,20 +187,6 @@ pub fn apply(
     if let Some(translation) = &batch.fork_translation {
         fork_appended = apply_fork_anchor_translation(tx, thread_id, translation, now)?;
     }
-    let mut ref_syncs = Vec::new();
-    let published = record_events_with_checkpoints(
-        tx,
-        thread_id,
-        &batch.events,
-        batch.saves_session,
-        &batch.checkpoints,
-        &mut ref_syncs,
-        profiles,
-        now,
-    )?;
-    if fork_appended && !published && batch.end.is_none() {
-        index::publish(tx, thread_id, profiles, now)?;
-    }
     if let PendingRewindChange::Cleared(previous) = &batch.pending_rewind
         && harness_sessions::current_optional(tx, thread_id)?
             .and_then(|session| session.pending_rewind)
@@ -205,6 +194,21 @@ pub fn apply(
             == Some(previous)
     {
         harness_sessions::set_pending_rewind(tx, thread_id, None)?;
+    }
+    let mut ref_syncs = Vec::new();
+    let published = record_events_with_checkpoints(
+        tx,
+        thread_id,
+        &batch.events,
+        batch.saves_session,
+        batch.end.is_some(),
+        &batch.checkpoints,
+        &mut ref_syncs,
+        profiles,
+        now,
+    )?;
+    if fork_appended && !published && batch.end.is_none() {
+        index::publish(tx, thread_id, profiles, now)?;
     }
     if let Some(end) = batch.end {
         settle(
@@ -289,6 +293,7 @@ pub fn record_events(
         thread_id,
         events,
         saves_session,
+        false,
         &CheckpointSnapshots::default(),
         &mut ref_syncs,
         profiles,
@@ -306,6 +311,7 @@ fn record_events_with_checkpoints(
     thread_id: &ThreadId,
     events: &[Event],
     saves_session: bool,
+    process_ending: bool,
     checkpoints: &CheckpointSnapshots,
     ref_syncs: &mut Vec<PendingRefSync>,
     profiles: &Profiles,
@@ -349,6 +355,18 @@ fn record_events_with_checkpoints(
             });
         }
         entries_appended |= !mapped.entries.is_empty();
+        let turn_started = mapped.entries.iter().any(|entry| {
+            matches!(
+                entry.body,
+                EntryBody::Create {
+                    item: Item {
+                        scope: None,
+                        kind: ItemKind::TurnStarted { .. },
+                        ..
+                    }
+                }
+            )
+        });
         append_with_checkpoints(
             tx,
             thread_id,
@@ -370,9 +388,13 @@ fn record_events_with_checkpoints(
             thread_id,
             updates,
             state.has_uncancelled_scheduled_resume(),
+            process_ending,
             profiles,
             now,
         )?;
+        if turn_started {
+            is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+        }
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
         }
@@ -382,6 +404,7 @@ fn record_events_with_checkpoints(
             }
             EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {
                 harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
+                is_record_changed = true;
             }
             _ => {}
         }
@@ -392,12 +415,8 @@ fn record_events_with_checkpoints(
         }
         if event.scope.is_none()
             && is_rewind_refusal_notice(&event.kind)
-            && matches!(
-                threads::next_session(tx, thread_id)?,
-                None | Some(SessionStart::Handoff {
-                    reason: HandoffReason::ProfileSwitch
-                })
-            )
+            && threads::next_session(tx, thread_id)?
+                .is_none_or(|start| start.is_reversible_profile_switch())
         {
             crate::threads::leave_session(
                 tx,
@@ -407,6 +426,7 @@ fn record_events_with_checkpoints(
                 },
                 now,
             )?;
+            is_record_changed = true;
         }
     }
     if interrupt_cancelled_probe
@@ -517,6 +537,7 @@ fn apply_updates(
     thread_id: &ThreadId,
     updates: StateUpdates,
     has_uncancelled_scheduled_resume: bool,
+    process_ending: bool,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -533,6 +554,11 @@ fn apply_updates(
     }
     if let Some(title) = &updates.title {
         threads::set_title_from_harness(tx, thread_id, title)?;
+    }
+    if let Some(suggested_reply) = &updates.suggested_reply
+        && can_accept_suggested_reply(tx, thread_id, process_ending)?
+    {
+        harness_sessions::set_suggested_reply(tx, thread_id, Some(suggested_reply))?;
     }
     if let Some(mode) = &updates.mode {
         apply_mode_update(tx, thread_id, mode)?;
@@ -604,6 +630,39 @@ fn apply_updates(
         threads::touch_activity(tx, thread_id, now)?;
     }
     Ok(())
+}
+
+/// Whether a late `SuggestedReply` from the current process still matches the Thread's latest
+/// conversation state and may populate `harness_sessions.suggested_reply`.
+fn can_accept_suggested_reply(
+    tx: &WriteTx<'_>,
+    thread_id: &ThreadId,
+    process_ending: bool,
+) -> rusqlite::Result<bool> {
+    if threads::next_session(tx, thread_id)?
+        .is_some_and(|start| process_ending || !start.is_reversible_profile_switch())
+    {
+        return Ok(false);
+    }
+    let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+        return Ok(false);
+    };
+    if session
+        .process
+        .as_ref()
+        .is_some_and(|process| process.stale)
+        || session.pending_rewind.is_some()
+    {
+        return Ok(false);
+    }
+    if outbox::has_rewind(tx, thread_id)? {
+        return Ok(false);
+    }
+    let queue = thread_queue::get(tx, thread_id)?;
+    Ok(
+        queue.held
+            || (queue.messages.is_empty() && !db_stead_messages::any_waiting(tx, thread_id)?),
+    )
 }
 
 /// Resolves `(profile_slug, harness_id, billing_account)` for the running (or current) process
@@ -990,6 +1049,7 @@ fn settle(
         thread_id,
         mapped.updates,
         mapped.state.has_uncancelled_scheduled_resume(),
+        true,
         profiles,
         now,
     )?;
@@ -3356,5 +3416,708 @@ mod tests {
             .unwrap()
             .expect("thread index record");
         assert_eq!(rec["head_seq"].as_u64(), Some(after_fork));
+    }
+
+    #[test]
+    fn late_suggested_reply_is_ignored_when_leaving_session_and_kept_for_profile_switch() {
+        let fixture = Fixture::new();
+
+        for start in [
+            SessionStart::Fresh,
+            SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            },
+        ] {
+            let label = format!("{start:?}");
+            fixture.write(move |tx, thread_id, profiles| {
+                harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+                threads::set_next_session(tx, thread_id, Some(start))?;
+                index::publish(tx, thread_id, profiles, at(1_500))
+            });
+            fixture.record(vec![EventKind::SuggestedReply {
+                text: format!("late-{label}"),
+            }]);
+            let tid = fixture.thread_id.clone();
+            let stored = fixture
+                .database
+                .read(move |c| harness_sessions::current(c, &tid))
+                .unwrap()
+                .suggested_reply;
+            assert_eq!(stored, None, "must ignore late suggestion during {label}");
+            let tid = fixture.thread_id.clone();
+            let rec = fixture
+                .database
+                .read(move |c| environment_index::get(c, THREAD_RECORD_KIND, tid.as_str()))
+                .unwrap()
+                .expect("thread index record");
+            assert!(
+                rec.get("suggested_reply").is_none(),
+                "index must not repopulate during {label}: {rec}"
+            );
+        }
+
+        // Reversible ProfileSwitch keeps the current session's suggestion until `begin` runs.
+        fixture.write(|tx, thread_id, _| {
+            threads::set_next_session(
+                tx,
+                thread_id,
+                Some(SessionStart::Handoff {
+                    reason: HandoffReason::ProfileSwitch,
+                }),
+            )
+        });
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "kept-on-profile-switch".to_owned(),
+        }]);
+        let tid = fixture.thread_id.clone();
+        let stored = fixture
+            .database
+            .read(move |c| harness_sessions::current(c, &tid))
+            .unwrap()
+            .suggested_reply;
+        assert_eq!(stored.as_deref(), Some("kept-on-profile-switch"));
+    }
+
+    #[test]
+    fn resume_now_clears_suggested_reply_when_promoting_or_unwinding_probe() {
+        for suppress in [false, true] {
+            let fixture = Fixture::new();
+            let cmd_id = CommandId::new("cmd-probe");
+            let item_id = ItemId::new("item-probe");
+            let probe_entry = MappedEntry {
+                turn_id: None,
+                body: EntryBody::Create {
+                    item: Item {
+                        id: item_id.clone(),
+                        turn_id: None,
+                        scope: None,
+                        session_index: 0,
+                        anchor: None,
+                        origin: Origin::Live,
+                        rewound_by: None,
+                        resolution: None,
+                        kind: ItemKind::UserMessage {
+                            text: "Resume".to_owned(),
+                            attachments: Vec::new(),
+                            withdrawn: false,
+                            sender: None,
+                        },
+                    },
+                },
+            };
+            fixture.write(move |tx, thread_id, profiles| {
+                harness_sessions::set_suggested_reply(tx, thread_id, Some("Stale suggestion"))?;
+                outbox::push(
+                    tx,
+                    thread_id,
+                    &Command::prompt_text(cmd_id.clone(), "Resume"),
+                )?;
+                outbox::give(tx, std::slice::from_ref(&cmd_id))?;
+                let state = harness_sessions::mapping(tx, thread_id)?;
+                let state = mapper::map_event(
+                    state,
+                    &Event::new(EventKind::UsageLimit {
+                        limit: Some("five_hour".to_owned()),
+                        resets_at: Some(stead_harness::Timestamp::from_unix_millis(50_000)),
+                    }),
+                    || Ulid::from_u128(10),
+                )
+                .state;
+                let mut state = state;
+                state.begin_scheduled_resume(cmd_id, item_id, probe_entry);
+                if suppress {
+                    state.cancel_scheduled_resume();
+                }
+                harness_sessions::set_mapping(tx, thread_id, &state)?;
+                threads::set_state(tx, thread_id, ThreadState::WaitingForReset)?;
+                index::publish(tx, thread_id, profiles, at(2_000))?;
+                let outcome = usage_limits::resume_now(tx, thread_id, profiles, at(3_000))?;
+                assert_eq!(outcome, Outcome::Result(ResponseBody::ThreadResumed));
+                Ok(())
+            });
+            let tid = fixture.thread_id.clone();
+            let stored = fixture
+                .database
+                .read(move |c| harness_sessions::current(c, &tid))
+                .unwrap()
+                .suggested_reply;
+            assert_eq!(stored, None, "suppress={suppress}");
+            let tid = fixture.thread_id.clone();
+            let rec = fixture
+                .database
+                .read(move |c| environment_index::get(c, THREAD_RECORD_KIND, tid.as_str()))
+                .unwrap()
+                .expect("thread index record");
+            assert!(
+                rec.get("suggested_reply").is_none(),
+                "suppress={suppress}: {rec}"
+            );
+        }
+    }
+
+    fn start_test_claude_process(fixture: &Fixture, session_name: &str) -> (HolderId, StateBlob) {
+        let holder_id = HolderId::new(random::ulid(at(1_200)).unwrap().to_string()).unwrap();
+        let session_id = NativeSessionId::new(session_name);
+        let adapter_state =
+            HarnessAdapter::Claude(Box::new(ClaudeAdapter::new(session_id.clone())))
+                .save_state()
+                .unwrap();
+        let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+        fixture.write({
+            let holder_id = holder_id.clone();
+            let adapter_state = adapter_state.clone();
+            move |tx, thread_id, profiles| {
+                holders::insert(
+                    tx,
+                    &Holder {
+                        id: holder_id.clone(),
+                        kind: HolderKind::Pipe,
+                        owner: HolderOwner::Thread(thread_id.clone()),
+                        paths,
+                        protocol_version: None,
+                        pid: None,
+                        cursor: 0,
+                        state: HolderState::Running,
+                    },
+                )?;
+                let process = SessionProcess {
+                    holder_id,
+                    adapter_state,
+                    runs_with: None,
+                    stale: false,
+                };
+                let key = profiles.continuation_key(&profiles.find("claude").unwrap());
+                harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
+                index::publish(tx, thread_id, profiles, at(1_200))
+            }
+        });
+        (holder_id, adapter_state)
+    }
+
+    fn read_suggested_reply_and_index(fixture: &Fixture) -> (Option<String>, serde_json::Value) {
+        let tid = fixture.thread_id.clone();
+        let stored = fixture
+            .database
+            .read(move |c| harness_sessions::current(c, &tid))
+            .unwrap()
+            .suggested_reply;
+        let tid = fixture.thread_id.clone();
+        let rec = fixture
+            .database
+            .read(move |c| environment_index::get(c, THREAD_RECORD_KIND, tid.as_str()))
+            .unwrap()
+            .expect("thread index record");
+        (stored, rec)
+    }
+
+    fn assert_no_suggested_reply_in_index_changes(fixture: &Fixture, after_seq: u64) {
+        use stead_protocol::environment_index::IndexChange;
+
+        let tid = fixture.thread_id.clone();
+        let changes = fixture
+            .database
+            .read(move |c| environment_index::changes_after(c, after_seq, 100))
+            .unwrap()
+            .expect("index changes retained");
+        for recorded in changes {
+            if let IndexChange::Upsert { record } = recorded.change
+                && record.kind == THREAD_RECORD_KIND
+                && record.key == tid.as_str()
+            {
+                assert!(
+                    record.value.get("suggested_reply").is_none(),
+                    "unexpected suggested_reply published in index_changes: {record:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn late_suggested_reply_is_ignored_for_stale_process() {
+        let fixture = Fixture::new();
+        let (holder_id, adapter_state) = start_test_claude_process(&fixture, "sess-stale");
+        fixture.write(|tx, thread_id, profiles| {
+            harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+            harness_sessions::mark_process_stale(tx, thread_id)?;
+            index::publish(tx, thread_id, profiles, at(1_500))
+        });
+
+        // Spooled late suggestion before the stale process exits is dropped.
+        let batch = Batch {
+            cursor: 1,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: false,
+            events: vec![Event::new(EventKind::SuggestedReply {
+                text: "late-from-stale".to_owned(),
+            })],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state: adapter_state.clone(),
+            pending_rewind: PendingRewindChange::Unchanged,
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end: None,
+            exit_request: None,
+        };
+        fixture.write({
+            let holder_id = holder_id.clone();
+            move |tx, thread_id, profiles| {
+                apply(tx, thread_id, &holder_id, &batch, profiles, at(2_000))?;
+                Ok(())
+            }
+        });
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // A late suggestion arriving in the stale process's exit batch does not survive end_process.
+        let exit_batch = Batch {
+            cursor: 2,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: false,
+            events: vec![Event::new(EventKind::SuggestedReply {
+                text: "late-from-stale-exit".to_owned(),
+            })],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state,
+            pending_rewind: PendingRewindChange::Unchanged,
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end: Some(ProcessEnd::Replaced),
+            exit_request: None,
+        };
+        fixture.write(move |tx, thread_id, profiles| {
+            apply(tx, thread_id, &holder_id, &exit_batch, profiles, at(2_500))?;
+            Ok(())
+        });
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+    }
+
+    #[test]
+    fn late_suggested_reply_respects_pending_rewind_until_settled() {
+        let fixture = Fixture::new();
+        let (holder_id, adapter_state) = start_test_claude_process(&fixture, "sess-rewind");
+        let anchor = Anchor::claude_uuid("a1");
+        fixture.write({
+            let anchor = anchor.clone();
+            move |tx, thread_id, profiles| {
+                harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+                harness_sessions::set_pending_rewind(tx, thread_id, Some(&anchor))?;
+                index::publish(tx, thread_id, profiles, at(1_500))
+            }
+        });
+
+        // Dropped while `pending_rewind` is unchanged.
+        let pending_batch = Batch {
+            cursor: 1,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: false,
+            events: vec![Event::new(EventKind::SuggestedReply {
+                text: "late-pre-rewind".to_owned(),
+            })],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state: adapter_state.clone(),
+            pending_rewind: PendingRewindChange::Unchanged,
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end: None,
+            exit_request: None,
+        };
+        fixture.write({
+            let holder_id = holder_id.clone();
+            move |tx, thread_id, profiles| {
+                apply(
+                    tx,
+                    thread_id,
+                    &holder_id,
+                    &pending_batch,
+                    profiles,
+                    at(2_000),
+                )?;
+                Ok(())
+            }
+        });
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Still dropped when a batch tries to clear an older/mismatched `pending_rewind`.
+        let mismatched_batch = Batch {
+            cursor: 2,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: false,
+            events: vec![Event::new(EventKind::SuggestedReply {
+                text: "late-mismatched-rewind".to_owned(),
+            })],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state: adapter_state.clone(),
+            pending_rewind: PendingRewindChange::Cleared(Anchor::claude_uuid("a0")),
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end: None,
+            exit_request: None,
+        };
+        fixture.write({
+            let holder_id = holder_id.clone();
+            move |tx, thread_id, profiles| {
+                apply(
+                    tx,
+                    thread_id,
+                    &holder_id,
+                    &mismatched_batch,
+                    profiles,
+                    at(2_200),
+                )?;
+                Ok(())
+            }
+        });
+        let tid = fixture.thread_id.clone();
+        let current_rewind = fixture
+            .database
+            .read(move |c| harness_sessions::current(c, &tid))
+            .unwrap()
+            .pending_rewind;
+        assert_eq!(current_rewind, Some(anchor.clone()));
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Kept when a single batch settles `pending_rewind`, completes the new Turn, and emits
+        // the new Turn's Suggested reply.
+        let settled_batch = Batch {
+            cursor: 3,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: true,
+            events: vec![
+                Event::new(EventKind::TurnStarted {
+                    cause: TurnCause::Message,
+                }),
+                Event::new(EventKind::TurnFinished {
+                    outcome: HarnessOutcome::Completed,
+                }),
+                Event::new(EventKind::SuggestedReply {
+                    text: "fresh-after-rewind".to_owned(),
+                }),
+            ],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state,
+            pending_rewind: PendingRewindChange::Cleared(anchor),
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end: None,
+            exit_request: None,
+        };
+        fixture.write(move |tx, thread_id, profiles| {
+            apply(
+                tx,
+                thread_id,
+                &holder_id,
+                &settled_batch,
+                profiles,
+                at(3_000),
+            )?;
+            Ok(())
+        });
+        let tid = fixture.thread_id.clone();
+        let current_rewind = fixture
+            .database
+            .read(move |c| harness_sessions::current(c, &tid))
+            .unwrap()
+            .pending_rewind;
+        assert_eq!(current_rewind, None);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored.as_deref(), Some("fresh-after-rewind"));
+        assert_eq!(rec["suggested_reply"], "fresh-after-rewind");
+    }
+
+    #[test]
+    fn late_suggested_reply_is_ignored_while_rewind_to_is_in_outbox() {
+        let fixture = Fixture::new();
+        let cmd_id = CommandId::new("cmd-rewind-to");
+        fixture.write({
+            let cmd_id = cmd_id.clone();
+            move |tx, thread_id, profiles| {
+                outbox::push(
+                    tx,
+                    thread_id,
+                    &Command::new(
+                        cmd_id,
+                        CommandBody::RewindTo {
+                            anchor: Anchor::claude_uuid("a1"),
+                        },
+                    ),
+                )?;
+                index::publish(tx, thread_id, profiles, at(1_500))
+            }
+        });
+
+        // Dropped while `RewindTo` is unsent in the outbox.
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "late-unsent-rewind".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Still dropped while `RewindTo` is serialized and awaiting holder write confirmation.
+        fixture.write({
+            let cmd_id = cmd_id.clone();
+            move |tx, thread_id, _| {
+                outbox::give(tx, std::slice::from_ref(&cmd_id))?;
+                outbox::record_input(
+                    tx,
+                    thread_id,
+                    &Input {
+                        command_id: cmd_id,
+                        bytes: b"rewind\n".to_vec(),
+                    },
+                )
+            }
+        });
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "late-serialized-rewind".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Accepted once the `RewindTo` command leaves the outbox.
+        fixture.write(move |tx, _, _| outbox::remove(tx, &cmd_id));
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "after-rewind-written".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored.as_deref(), Some("after-rewind-written"));
+        assert_eq!(rec["suggested_reply"], "after-rewind-written");
+    }
+
+    #[test]
+    fn late_suggested_reply_is_ignored_with_unheld_queued_messages() {
+        use stead_protocol::request::FollowUp;
+
+        let fixture = Fixture::new();
+        // Open a blocking question between Turns so `FollowUp::Queue` queues while idle.
+        fixture.record(vec![question("q-between", true)]);
+        fixture.write(|tx, thread_id, profiles| {
+            harness_sessions::set_suggested_reply(tx, thread_id, Some("Old suggestion"))?;
+            index::publish(tx, thread_id, profiles, at(2_200))?;
+            let outcome = requests::send(
+                tx,
+                thread_id,
+                "Queued while question open".to_owned(),
+                Some(FollowUp::Queue),
+                profiles,
+                at(2_500),
+            )?;
+            assert!(matches!(
+                outcome,
+                Outcome::Result(ResponseBody::ThreadSent { queued: true, .. })
+            ));
+            Ok(())
+        });
+
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Late suggestion arriving while the unheld queued message waits must be ignored.
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "late-while-queued".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Holding the queue stops automatic dispatch, so a subsequent suggestion is accepted.
+        fixture.write(|tx, thread_id, _| queue::hold(tx, thread_id, at(3_000)));
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "accepted-when-held".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored.as_deref(), Some("accepted-when-held"));
+        assert_eq!(rec["suggested_reply"], "accepted-when-held");
+    }
+
+    #[test]
+    fn late_suggested_reply_is_ignored_with_unheld_waiting_stead_messages() {
+        use stead_protocol::thread_log::{SteadReason, SteadReasonKind};
+
+        use crate::threads::stead_messages::{self, SteadMessage};
+
+        // Case 1: unheld waiting Stead message held back by a blocking question between Turns.
+        let fixture = Fixture::new();
+        fixture.record(vec![question("q-stead", true)]);
+        fixture.write(|tx, thread_id, profiles| {
+            harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+            stead_messages::queue(
+                tx,
+                thread_id,
+                SteadMessage {
+                    text: "Resume now.".to_owned(),
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::UsageLimitReset,
+                        threads: Vec::new(),
+                    }],
+                },
+                profiles,
+                at(2_200),
+            )?;
+            index::publish(tx, thread_id, profiles, at(2_200))
+        });
+
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "late-while-stead-waiting".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+
+        // Holding the queue stops automatic dispatch of waiting Stead messages too.
+        fixture.write(|tx, thread_id, _| queue::hold(tx, thread_id, at(2_500)));
+        fixture.record(vec![EventKind::SuggestedReply {
+            text: "accepted-when-stead-held".to_owned(),
+        }]);
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored.as_deref(), Some("accepted-when-stead-held"));
+        assert_eq!(rec["suggested_reply"], "accepted-when-stead-held");
+
+        // Case 2: unwinding suppressed probe + `resume_now` queues a Stead message; a single batch
+        // ending the probe and carrying a late suggestion must not emit a phantom `index_changes`
+        // entry before `queue::advance` dispatches the Stead message.
+        let fixture = Fixture::new();
+        let cmd_id = CommandId::new("cmd-probe-stead");
+        let item_id = ItemId::new("item-probe-stead");
+        let probe_entry = MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: item_id.clone(),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::UserMessage {
+                        text: "Resume".to_owned(),
+                        attachments: Vec::new(),
+                        withdrawn: false,
+                        sender: None,
+                    },
+                },
+            },
+        };
+        let seq_before = fixture.write(move |tx, thread_id, profiles| {
+            harness_sessions::set_suggested_reply(tx, thread_id, Some("Stale suggestion"))?;
+            outbox::push(
+                tx,
+                thread_id,
+                &Command::prompt_text(cmd_id.clone(), "Resume"),
+            )?;
+            outbox::give(tx, std::slice::from_ref(&cmd_id))?;
+            let state = harness_sessions::mapping(tx, thread_id)?;
+            let mut state = mapper::map_event(
+                state,
+                &Event::new(EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: Some(stead_harness::Timestamp::from_unix_millis(50_000)),
+                }),
+                || Ulid::from_u128(11),
+            )
+            .state;
+            state.begin_scheduled_resume(cmd_id, item_id, probe_entry);
+            state.cancel_scheduled_resume();
+            let state = mapper::map_event(
+                state,
+                &Event::new(EventKind::TurnStarted {
+                    cause: TurnCause::Message,
+                }),
+                || Ulid::from_u128(12),
+            )
+            .state;
+            harness_sessions::set_mapping(tx, thread_id, &state)?;
+            threads::set_state(tx, thread_id, ThreadState::WaitingForReset)?;
+            index::publish(tx, thread_id, profiles, at(2_000))?;
+            let outcome = usage_limits::resume_now(tx, thread_id, profiles, at(3_000))?;
+            assert_eq!(outcome, Outcome::Result(ResponseBody::ThreadResumed));
+            Ok(environment_index::head(tx)?.last_seq)
+        });
+
+        fixture.record(vec![
+            EventKind::TurnFinished {
+                outcome: HarnessOutcome::Completed,
+            },
+            EventKind::SuggestedReply {
+                text: "phantom-from-probe".to_owned(),
+            },
+        ]);
+
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+        assert_no_suggested_reply_in_index_changes(&fixture, seq_before);
+    }
+
+    #[test]
+    fn late_suggested_reply_in_profile_switch_exit_batch_emits_no_index_blip() {
+        let fixture = Fixture::new();
+        let (holder_id, adapter_state) = start_test_claude_process(&fixture, "sess-profile-exit");
+        let seq_before = fixture.write(|tx, thread_id, profiles| {
+            harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+            threads::set_next_session(
+                tx,
+                thread_id,
+                Some(SessionStart::Handoff {
+                    reason: HandoffReason::ProfileSwitch,
+                }),
+            )?;
+            index::publish(tx, thread_id, profiles, at(1_500))?;
+            Ok(environment_index::head(tx)?.last_seq)
+        });
+
+        let exit_batch = Batch {
+            cursor: 1,
+            written: vec![],
+            given: vec![],
+            held: vec![],
+            saves_session: false,
+            events: vec![Event::new(EventKind::SuggestedReply {
+                text: "late-on-profile-switch-exit".to_owned(),
+            })],
+            inputs: vec![],
+            link_frames: vec![],
+            adapter_state,
+            pending_rewind: PendingRewindChange::Unchanged,
+            fork_translation: None,
+            checkpoints: CheckpointSnapshots::default(),
+            end: Some(ProcessEnd::Replaced),
+            exit_request: None,
+        };
+        fixture.write(move |tx, thread_id, profiles| {
+            apply(tx, thread_id, &holder_id, &exit_batch, profiles, at(2_000))?;
+            Ok(())
+        });
+
+        let (stored, rec) = read_suggested_reply_and_index(&fixture);
+        assert_eq!(stored, None);
+        assert!(rec.get("suggested_reply").is_none(), "{rec}");
+        assert_no_suggested_reply_in_index_changes(&fixture, seq_before);
     }
 }

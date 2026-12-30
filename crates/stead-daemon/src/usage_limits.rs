@@ -190,6 +190,7 @@ pub fn resume_now(
     }
 
     lifecycle::on_owner_message(tx, thread_id, now)?;
+    harness_sessions::set_suggested_reply(tx, thread_id, None)?;
     usage_limit_resumes::clear(tx, thread_id)?;
     let mut promoted = false;
     if let Some(cmd_id) = mapping.scheduled_resume_command().cloned() {

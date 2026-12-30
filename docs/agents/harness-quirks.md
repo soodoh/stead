@@ -123,6 +123,7 @@ All of these are **[docs]**.
 - A scheduled wake-up is in no list of running work, only in its own tool result. **[tested]** 2.1.348
 - The `command_lifecycle` of a scheduled wake-up says `completed` after the `result` of its Turn. **[tested]** 2.1.348, against a fake API
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
+- With `--prompt-suggestions` (requires `-p`, `--output-format stream-json`, and `--verbose`), Claude emits `{"type":"prompt_suggestion","suggestion":"…","uuid":"…","session_id":"…","written_at":"…"}` after a Turn's `result`, outside any Turn, with no `parent_tool_use_id` or `agent_id` for top-level suggestions. It is usually skipped on the first Turn, and emitted on the second Turn even against a fake API. **[tested]** 2.1.348, against a fake API
 
 ### Stored transcripts
 

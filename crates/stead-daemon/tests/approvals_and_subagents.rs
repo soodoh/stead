@@ -1429,3 +1429,223 @@ fn thread_index_tracks_titles_commands_usage_limits_projects_and_startup_backfil
     assert_eq!(rec["state"], "idle");
     assert_eq!(rec["harness"], "claude");
 }
+
+#[test]
+fn suggested_reply_reaches_client_stays_out_of_log_and_clears_on_send_turn_and_session_change() {
+    use std::sync::Mutex;
+    use stead_daemon::notifications::NotificationFact;
+
+    let home = Home::new();
+    let emit_s2 = home.paths().state.join("emit-s2");
+    let emit_turn = home.paths().state.join("emit-turn");
+    let emit_turn_s = home.paths().state.join("emit-turn-s");
+    let emit_reset = home.paths().state.join("emit-reset");
+    let release_t2 = home.paths().state.join("release-t2");
+    let exit_flag = home.paths().state.join("exit-flag");
+    let control_arms = r#"
+        *'"subtype":"initialize"'*)
+            req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":[],"commands":[],"models":[]}}}\n' "$req_id"
+            ;;
+        *'"subtype":"get_settings"'*)
+            req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$req_id"
+            ;;
+        *'"type":"control_request"'*)
+            req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
+            ;;"#;
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+    case "$line" in{control_arms}
+        *'"First"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-1","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-1","message":{{"role":"user","content":[{{"type":"text","text":"First"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"a1","session_id":"s-1","message":{{"id":"m1","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Done 1"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-1","result":"Done 1"}}\n'
+            printf '{{"type":"prompt_suggestion","suggestion":"First suggestion","uuid":"ps-1","session_id":"s-1"}}\n'
+            (
+                while [ ! -f "{emit_s2}" ]; do sleep 0.02; done
+                printf '{{"type":"prompt_suggestion","suggestion":"Second suggestion","uuid":"ps-2","session_id":"s-1"}}\n'
+                printf '{{"type":"prompt_suggestion","suggestion":"Subagent suggestion","parent_tool_use_id":"toolu_sub","uuid":"ps-3","session_id":"s-1"}}\n'
+                printf '{{"type":"prompt_suggestion","suggestion":"Agent suggestion","agent_id":"agent-1","uuid":"ps-4","session_id":"s-1"}}\n'
+                printf '{{"type":"system","subtype":"session_title_changed","title":"After subagent drops"}}\n'
+                while [ ! -f "{emit_turn}" ]; do sleep 0.02; done
+                printf '{{"type":"system","subtype":"init","session_id":"s-1","claude_code_version":"2.1.348","user_message_uuids":[]}}\n'
+                printf '{{"type":"assistant","uuid":"a3","session_id":"s-1","message":{{"id":"m3","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Auto turn"}}],"stop_reason":"end_turn"}}}}\n'
+                printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-1","result":"Auto turn"}}\n'
+                while [ ! -f "{emit_turn_s}" ]; do sleep 0.02; done
+                printf '{{"type":"prompt_suggestion","suggestion":"After auto turn","uuid":"ps-5","session_id":"s-1"}}\n'
+                while [ ! -f "{emit_reset}" ]; do sleep 0.02; done
+                printf '{{"type":"conversation_reset","new_conversation_id":"ignored"}}\n'
+                printf '{{"type":"system","subtype":"init","session_id":"s-2","claude_code_version":"2.1.348","user_message_uuids":[]}}\n'
+                while [ ! -f "{exit_flag}" ]; do sleep 0.02; done
+                kill $$ 2>/dev/null || true
+            ) &
+            ;;
+        *'"Second"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            while [ ! -f "{release_t2}" ]; do sleep 0.02; done
+            printf '{{"type":"system","subtype":"init","session_id":"s-1","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-1","message":{{"role":"user","content":[{{"type":"text","text":"Second"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"a2","session_id":"s-1","message":{{"id":"m2","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Done 2"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-1","result":"Done 2"}}\n'
+            printf '{{"type":"prompt_suggestion","suggestion":"Third suggestion","uuid":"ps-6","session_id":"s-1"}}\n'
+            ;;
+    esac
+done
+"#,
+        control_arms = control_arms,
+        emit_s2 = emit_s2.display(),
+        emit_turn = emit_turn.display(),
+        emit_turn_s = emit_turn_s.display(),
+        emit_reset = emit_reset.display(),
+        release_t2 = release_t2.display(),
+        exit_flag = exit_flag.display(),
+    );
+    home.install(&script);
+    let notifications: Arc<Mutex<Vec<NotificationFact>>> = Arc::new(Mutex::new(Vec::new()));
+    let make_options = || Options {
+        on_notification_fact: {
+            let sink = Arc::clone(&notifications);
+            Arc::new(move |fact| sink.lock().unwrap().push(fact))
+        },
+        ..options(&home)
+    };
+    let steady = home.start(make_options());
+    let thread = Follower::of_a_new_thread(&home);
+
+    // 1. After Turn 1 finishes, `First suggestion` reaches the client on the index record.
+    thread.send("First");
+    thread.wait_for_turns(1);
+    let after_t1 = wait_for_thread_index(&home, &thread.thread_id, "first suggestion", |rec| {
+        (rec["suggested_reply"] == "First suggestion").then(|| rec.clone())
+    });
+    assert_eq!(after_t1["state"], "idle");
+    assert!(
+        after_t1["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cap| cap == "suggested_replies"),
+        "expected suggested_replies capability: {after_t1}"
+    );
+    let head_seq_before = after_t1["head_seq"].as_u64().unwrap();
+    let updated_at_before = after_t1["updated_at"].clone();
+
+    // 2. A newer suggestion overwrites the previous one; subagent suggestions are dropped
+    //    (wait on the title barrier emitted after ps-3/ps-4 so both have been ingested);
+    //    head_seq, state, updated_at, and notifications remain untouched.
+    fs::write(&emit_s2, "").unwrap();
+    let after_s2 =
+        wait_for_thread_index(&home, &thread.thread_id, "subagent drop barrier", |rec| {
+            (rec["title"] == "After subagent drops").then(|| rec.clone())
+        });
+    assert_eq!(after_s2["suggested_reply"], "Second suggestion");
+    assert_eq!(after_s2["state"], "idle");
+    assert_eq!(after_s2["head_seq"].as_u64().unwrap(), head_seq_before);
+    assert_eq!(after_s2["updated_at"], updated_at_before);
+    assert!(
+        notifications.lock().unwrap().is_empty(),
+        "suggested replies must never trigger notifications: {:?}",
+        *notifications.lock().unwrap()
+    );
+
+    // 3. Suggestion survives a Steady restart on the same Harness session.
+    drop(steady);
+    let _steady = home.start(make_options());
+    let after_restart = thread_index_record(&home, &thread.thread_id);
+    assert_eq!(after_restart["suggested_reply"], "Second suggestion");
+    assert_eq!(after_restart["head_seq"].as_u64().unwrap(), head_seq_before);
+
+    // 4. Sending a message clears the suggestion immediately, before the Turn finishes.
+    let (client, _) = home.connect();
+    let thread = Follower::follow(client, thread.thread_id);
+    thread.send("Second");
+    wait_for_thread_index(
+        &home,
+        &thread.thread_id,
+        "suggestion cleared on send",
+        |rec| rec.get("suggested_reply").is_none().then_some(()),
+    );
+    fs::write(&release_t2, "").unwrap();
+    thread.wait_for_turns(2);
+    wait_for_thread_index(&home, &thread.thread_id, "third suggestion", |rec| {
+        (rec["suggested_reply"] == "Third suggestion").then_some(())
+    });
+
+    // 5. A Harness-started Turn (without sending a user message) clears the suggestion.
+    fs::write(&emit_turn, "").unwrap();
+    thread.wait_for_turns(3);
+    wait_for_thread_index(
+        &home,
+        &thread.thread_id,
+        "suggestion cleared on TurnStarted",
+        |rec| rec.get("suggested_reply").is_none().then_some(()),
+    );
+
+    // 6. An autonomous Harness session switch (`conversation_reset` + `init`) clears it.
+    fs::write(&emit_turn_s, "").unwrap();
+    wait_for_thread_index(
+        &home,
+        &thread.thread_id,
+        "suggestion after auto turn",
+        |rec| (rec["suggested_reply"] == "After auto turn").then_some(()),
+    );
+    fs::write(&emit_reset, "").unwrap();
+    wait_for_thread_index(
+        &home,
+        &thread.thread_id,
+        "suggestion cleared on session switch",
+        |rec| rec.get("suggested_reply").is_none().then_some(()),
+    );
+
+    // 7. `thread_fresh_session` clears a pending suggestion immediately.
+    let fresh_db_home = Home::new();
+    let fresh_script = format!(
+        r#"
+while IFS= read -r line; do
+    case "$line" in{control_arms}
+        *'"Hello"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-fresh-1","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-fresh-1","message":{{"role":"user","content":[{{"type":"text","text":"Hello"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"af1","session_id":"s-fresh-1","message":{{"id":"mf1","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Hi"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-fresh-1","result":"Hi"}}\n'
+            printf '{{"type":"prompt_suggestion","suggestion":"Follow up","uuid":"psf1","session_id":"s-fresh-1"}}\n'
+            ;;
+    esac
+done
+"#
+    );
+    fresh_db_home.install(&fresh_script);
+    let _fresh_steady = fresh_db_home.start(options(&fresh_db_home));
+    let fresh_thread = Follower::of_a_new_thread(&fresh_db_home);
+    fresh_thread.send("Hello");
+    fresh_thread.wait_for_turns(1);
+    wait_for_thread_index(
+        &fresh_db_home,
+        &fresh_thread.thread_id,
+        "fresh suggestion",
+        |rec| (rec["suggested_reply"] == "Follow up").then_some(()),
+    );
+    assert_eq!(
+        result(
+            &fresh_thread.client,
+            RequestBody::ThreadFreshSession {
+                thread_id: fresh_thread.thread_id.clone(),
+            },
+        ),
+        ResponseBody::ThreadFreshSessionStarted
+    );
+    wait_for_thread_index(
+        &fresh_db_home,
+        &fresh_thread.thread_id,
+        "suggestion cleared on fresh session",
+        |rec| rec.get("suggested_reply").is_none().then_some(()),
+    );
+
+    fs::write(&exit_flag, "").unwrap();
+}

@@ -51,6 +51,7 @@ scenarios!(
     goal,
     interrupt,
     plan_mode,
+    prompt_suggestion,
     question_previews,
     questions,
     resume,
@@ -937,6 +938,31 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 );
                 let reply = assistant_text(&events);
                 assert!(reply.contains("49"), "{name}: {reply:?}");
+            }
+            "prompt_suggestion" => {
+                assert_eq!(
+                    outcomes(&events),
+                    [TurnOutcome::Completed, TurnOutcome::Completed],
+                    "{name}"
+                );
+                let suggestions: Vec<&str> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::SuggestedReply { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(suggestions.len(), 1, "{name}: {suggestions:?}");
+                assert!(!suggestions[0].trim().is_empty(), "{name}: {suggestions:?}");
+                let finished = events
+                    .iter()
+                    .rposition(|e| matches!(e.kind, EventKind::TurnFinished { .. }))
+                    .unwrap();
+                let suggested = events
+                    .iter()
+                    .position(|e| matches!(e.kind, EventKind::SuggestedReply { .. }))
+                    .unwrap();
+                assert!(finished < suggested, "{name}");
             }
             other => panic!("unknown scenario {other}"),
         }

@@ -148,6 +148,7 @@ pub fn check_thread(
         harness_sessions::set_last_anchor(tx, &thread_id, new_anchor)?;
         if has_entries {
             outbox::remove_rewinds(tx, &thread_id)?;
+            harness_sessions::set_suggested_reply(tx, &thread_id, None)?;
             if session.pending_rewind.is_some() {
                 harness_sessions::set_pending_rewind(tx, &thread_id, None)?;
             }
@@ -694,6 +695,7 @@ mod tests {
             let thread_id = claude_thread_id.clone();
             let holder_id = claude_holder_id.clone();
             let native_id = claude_session_id.clone();
+            let profiles = profile_source.current();
             let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
             move |tx| {
                 threads::create(
@@ -751,6 +753,15 @@ mod tests {
                 )?;
                 harness_sessions::set_resumable(tx, &thread_id)?;
                 harness_sessions::set_last_anchor(tx, &thread_id, &Anchor::claude_uuid("a1"))?;
+                harness_sessions::set_suggested_reply(tx, &thread_id, Some("Obsolete suggestion"))?;
+                crate::threads::index::publish(tx, &thread_id, &profiles, now)?;
+                let before = crate::database::environment_index::get(
+                    tx,
+                    stead_protocol::thread::THREAD_RECORD_KIND,
+                    thread_id.as_str(),
+                )?
+                .expect("published thread index record");
+                assert_eq!(before["suggested_reply"], "Obsolete suggestion");
                 harness_sessions::set_pending_rewind(
                     tx,
                     &thread_id,
@@ -778,6 +789,21 @@ mod tests {
             .unwrap();
         assert!(claude_session.process.as_ref().unwrap().stale);
         assert_eq!(claude_session.pending_rewind, None);
+        assert_eq!(claude_session.suggested_reply, None);
+        let rec = db
+            .read(|conn| {
+                crate::database::environment_index::get(
+                    conn,
+                    stead_protocol::thread::THREAD_RECORD_KIND,
+                    claude_thread_id.as_str(),
+                )
+            })
+            .unwrap()
+            .expect("thread index record");
+        assert!(
+            rec.get("suggested_reply").is_none(),
+            "external catch-up must clear suggested_reply from index record: {rec}"
+        );
         assert!(
             db.read(|conn| outbox::unsent(conn, &claude_thread_id))
                 .unwrap()
