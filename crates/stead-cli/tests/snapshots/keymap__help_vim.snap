@@ -122,6 +122,7 @@ S-Tab, Left, H          Previous tab of the page
 F                       Filter the page
 o                       Open the link in the browser
 t                       Switch between cost and tokens
+m                       Switch between Model and Day
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
