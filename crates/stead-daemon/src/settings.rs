@@ -63,6 +63,7 @@ pub fn registry() -> &'static Registry {
             .section::<sections::Worktree>()
             .section::<sections::Usage>()
             .section::<sections::Notifications>()
+            .section::<sections::Workflows>()
             .renamed("settle.after_days", "archive.after_days")
             .renamed("settle.on_pr_close", "archive.on_pr_close")
             .build()

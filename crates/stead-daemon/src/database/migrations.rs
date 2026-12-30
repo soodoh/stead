@@ -699,6 +699,190 @@ pub const MIGRATIONS: &[&str] = &[
     -- changes.
     ALTER TABLE harness_sessions ADD COLUMN suggested_reply TEXT;
 ",
+    "
+    -- Workflow persistence (#286): version source closures, active Workflow definitions, Runs,
+    -- durable calls, journaled clock/random reads, metadata updates, deleted-Run key receipts,
+    -- Pool and concurrency FIFO queues, Store entries with ABA-safe revision tombstones, and
+    -- workflow timers.
+
+    -- Source closure of one version of a Workflow entry point, kept so pinned Runs survive reloads.
+    CREATE TABLE workflow_versions (
+        version TEXT PRIMARY KEY,
+        entry_path TEXT NOT NULL,
+        -- JSON object mapping canonical relative path to TypeScript source.
+        sources TEXT NOT NULL
+    ) STRICT;
+
+    -- Active top-level entry points from the last good folder load, including files that export
+    -- `export default []` (0 definitions), so startup/execve recovery restores `LoadedEntry`s
+    -- losslessly.
+    CREATE TABLE workflow_entries (
+        entry_path TEXT PRIMARY KEY,
+        version TEXT NOT NULL REFERENCES workflow_versions (version)
+    ) STRICT;
+
+    -- Active Workflow definitions from the last good folder load, for startup/execve recovery.
+    CREATE TABLE workflow_definitions (
+        name TEXT PRIMARY KEY,
+        entry_path TEXT NOT NULL REFERENCES workflow_entries (entry_path),
+        version TEXT NOT NULL REFERENCES workflow_versions (version),
+        -- Declaration order within the entry point.
+        position INTEGER NOT NULL,
+        -- `stead_engine::WorkflowDefinition` as JSON.
+        definition TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX workflow_definitions_by_entry ON workflow_definitions (entry_path, position);
+
+    -- Workflow Runs. This table and the per-Run journal tables below intentionally omit
+    -- `REFERENCES` foreign keys: `stead-engine` writes `concurrency` places before `put_run` when
+    -- starting a capped Run, `JournalStore` permits independent writes, and `remove_run` cleans up
+    -- all per-Run rows explicitly while leaving receipts, version sources, Store entries, and
+    -- Trigger timers intact.
+    CREATE TABLE workflow_runs (
+        id TEXT PRIMARY KEY,
+        workflow TEXT NOT NULL,
+        key TEXT,
+        version TEXT NOT NULL,
+        upgrade_to TEXT,
+        -- JSON payload value.
+        payload TEXT NOT NULL,
+        title TEXT,
+        -- JSON array of tag strings.
+        tags TEXT NOT NULL,
+        -- `stead_engine::RunSubject` as JSON, or NULL.
+        subject TEXT,
+        state TEXT NOT NULL,
+        -- `stead_engine::RunEnd` as JSON, or NULL.
+        end_json TEXT,
+        stop_agents INTEGER NOT NULL,
+        -- JSON return value (`null` is `\"null\"`), or NULL for JavaScript `undefined`.
+        result TEXT,
+        -- `stead_engine::JsError` as JSON, or NULL.
+        error TEXT,
+        resumes INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER
+    ) STRICT;
+    CREATE UNIQUE INDEX workflow_runs_by_key
+        ON workflow_runs (workflow, key)
+        WHERE key IS NOT NULL;
+    CREATE INDEX workflow_runs_by_order
+        ON workflow_runs (coalesce(started_at, created_at) DESC, id DESC);
+    CREATE INDEX workflow_runs_by_workflow_order
+        ON workflow_runs (workflow, coalesce(started_at, created_at) DESC, id DESC);
+    CREATE INDEX workflow_runs_by_state ON workflow_runs (state);
+    CREATE INDEX workflow_runs_by_subject
+        ON workflow_runs (subject)
+        WHERE subject IS NOT NULL;
+
+    -- Receipts left behind when a keyed Run is deleted so its `(workflow, key)` cannot be reused.
+    CREATE TABLE workflow_deleted_keys (
+        workflow TEXT NOT NULL,
+        key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        deleted_at INTEGER NOT NULL,
+        PRIMARY KEY (workflow, key)
+    ) STRICT;
+
+    -- Durable calls of each Run, keyed by `(run_id, name)`.
+    CREATE TABLE workflow_calls (
+        run_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        on_end INTEGER NOT NULL,
+        started_at INTEGER NOT NULL,
+        due_at INTEGER,
+        entered_order INTEGER,
+        -- `stead_engine::Retrying` as JSON, or NULL.
+        retrying TEXT,
+        -- `stead_engine::Settled` as JSON, or NULL.
+        settled TEXT,
+        -- `stead_engine::ConsoleLog` as JSON.
+        console TEXT NOT NULL,
+        PRIMARY KEY (run_id, name)
+    ) STRICT;
+
+    -- Journaled `Date.now()` and `Math.random()` reads outside Steps.
+    -- `has_after` avoids SQLite NULL-distinctness in the primary key and keeps `None` distinct
+    -- from `Some(\"\")`.
+    CREATE TABLE workflow_clock_reads (
+        run_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        on_end INTEGER NOT NULL,
+        has_after INTEGER NOT NULL,
+        after TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        value REAL NOT NULL,
+        PRIMARY KEY (run_id, source, on_end, has_after, after, ordinal)
+    ) STRICT;
+
+    -- Journaled metadata updates (`title`, `tags`, `subject`) per Run, ordered by `sequence`.
+    CREATE TABLE workflow_metadata_updates (
+        run_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        on_end INTEGER NOT NULL,
+        step TEXT,
+        after TEXT,
+        ordinal INTEGER NOT NULL,
+        -- `stead_engine::MetadataChange` as JSON.
+        change TEXT NOT NULL,
+        PRIMARY KEY (run_id, sequence)
+    ) STRICT;
+
+    -- Named Pool places (held and waiting) in strict FIFO arrival order.
+    CREATE TABLE workflow_pool_places (
+        position INTEGER PRIMARY KEY AUTOINCREMENT,
+        pool TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        call TEXT NOT NULL,
+        held INTEGER NOT NULL,
+        UNIQUE (pool, run_id, call)
+    ) STRICT;
+    CREATE INDEX workflow_pool_places_by_pool ON workflow_pool_places (pool, position);
+    CREATE INDEX workflow_pool_places_by_run ON workflow_pool_places (run_id, position);
+
+    -- Workflow `concurrency` cap places (held and waiting) in strict FIFO arrival order.
+    CREATE TABLE workflow_concurrency_places (
+        position INTEGER PRIMARY KEY AUTOINCREMENT,
+        workflow TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        held INTEGER NOT NULL,
+        UNIQUE (workflow, run_id)
+    ) STRICT;
+    CREATE INDEX workflow_concurrency_places_by_workflow
+        ON workflow_concurrency_places (workflow, position);
+    CREATE INDEX workflow_concurrency_places_by_run
+        ON workflow_concurrency_places (run_id);
+
+    -- Shared workflow Store entries. Deleting an entry sets `value = NULL` (a tombstone) while
+    -- retaining `high_revision` so deleted-and-recreated keys never repeat an older revision.
+    CREATE TABLE workflow_store (
+        key TEXT PRIMARY KEY,
+        -- JSON value (`null` is `\"null\"`), or NULL when deleted.
+        value TEXT,
+        revision INTEGER NOT NULL,
+        high_revision INTEGER NOT NULL,
+        writer TEXT,
+        updated_at INTEGER NOT NULL
+    ) STRICT;
+
+    -- Durable workflow timers (`call`, `resume`, and `trigger`).
+    CREATE TABLE workflow_timers (
+        kind TEXT NOT NULL,
+        -- Run id for `call` and `resume`; Workflow name for `trigger`.
+        owner TEXT NOT NULL,
+        -- Call name for `call`, empty string for `resume`, canonical Trigger key for `trigger`.
+        subkey TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        PRIMARY KEY (kind, owner, subkey)
+    ) STRICT;
+    CREATE INDEX workflow_timers_by_due ON workflow_timers (due_at, kind, owner, subkey);
+    CREATE INDEX workflow_timers_by_owner
+        ON workflow_timers (owner)
+        WHERE kind IN ('call', 'resume');
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after
