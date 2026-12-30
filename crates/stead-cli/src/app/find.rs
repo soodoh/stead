@@ -181,20 +181,7 @@ impl App {
         let query = find.query.clone();
         find.at = Some(at.clone());
         let (item, nth) = at;
-        let found = self.with_its_subagents(&item);
-        if let Some(thread) = &mut self.thread {
-            thread.reading_mut().folds.found = found.into_iter().collect();
-        }
-        for _ in 0..DEEPEST {
-            let Some((block, inside)) = conversation::hiding(&self.view(), &item) else {
-                break;
-            };
-            // What it is in stays open.
-            self.keep_open();
-            if let Some(thread) = &mut self.thread {
-                thread.reading_mut().folds.set(&block, &inside, true);
-            }
-        }
+        self.reveal_item(&item);
         let size = self.conversation_size();
         let found = conversation::match_of(&self.view(), size, &item, &query, nth);
         let Some(Match { placed, row, nth }) = found else {
@@ -207,8 +194,26 @@ impl App {
         self.bring_on_screen(placed.start.saturating_sub(row));
     }
 
+    /// Marks `item` and its enclosing Subagents as found and unfolds any blocks hiding it.
+    pub(super) fn reveal_item(&mut self, item: &ItemId) {
+        let found = self.with_its_subagents(item);
+        if let Some(thread) = &mut self.thread {
+            thread.reading_mut().folds.found = found.into_iter().collect();
+        }
+        for _ in 0..DEEPEST {
+            let Some((block, inside)) = conversation::hiding(&self.view(), item) else {
+                break;
+            };
+            // What it is in stays open.
+            self.keep_open();
+            if let Some(thread) = &mut self.thread {
+                thread.reading_mut().folds.set(&block, &inside, true);
+            }
+        }
+    }
+
     /// `item`, and the items that started the Subagents it is in.
-    fn with_its_subagents(&self, item: &ItemId) -> Vec<ItemId> {
+    pub(super) fn with_its_subagents(&self, item: &ItemId) -> Vec<ItemId> {
         let items = self.view().items;
         let start_of = |scope: &SubagentId| {
             items.as_slice().iter().find(|item| {

@@ -7,6 +7,7 @@ use ratatui::layout::Size;
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{ItemKind, Items};
 
+use super::open_thread::Sought;
 use super::pointer::WHEEL_LINES;
 use super::{App, Effect, Focus};
 use crate::config::Edit;
@@ -191,25 +192,46 @@ impl App {
         }
     }
 
-    /// Puts the cursor on the request that the Thread was opened for, once its log is here, and
-    /// loads back to it if it is older than what is. It leaves the focus where it is by then.
-    pub(super) fn go_to_request(&mut self) -> Option<Effect> {
+    /// Puts the cursor on the request or search hit that the Thread was opened for, once its log
+    /// is here, loading older pages if needed and opening enclosing Subagent Views or folded blocks
+    /// around a search hit.
+    pub(super) fn go_to_sought(&mut self) -> Option<Effect> {
         let thread = self.thread.as_mut()?;
         if !thread.loaded {
             return None;
         }
-        let item = thread.sought_request.clone()?;
+        let sought = thread.sought.clone()?;
+        let item = sought.item().clone();
         if thread.items.get(&item).is_none() {
             if thread.older.possible {
                 let subscription = thread.subscription?;
                 return (!thread.older.loading).then(|| self.load_older(subscription));
             }
-            thread.sought_request = None;
-            self.inform("The request isn't in the conversation".to_owned());
+            thread.sought = None;
+            self.inform(sought.missing_message().to_owned());
             return None;
         }
-        thread.sought_request = None;
-        // A request has a block of its own, which nothing folds away.
+        if matches!(sought, Sought::Item(_))
+            && thread.items.get(&item).is_some_and(|it| it.scope.is_some())
+            && thread.lacks_a_start()
+        {
+            return self.load_missing_starts();
+        }
+        thread.sought = None;
+        if matches!(sought, Sought::Item(_)) {
+            let mut chain = self.with_its_subagents(&item);
+            chain.remove(0);
+            chain.reverse();
+            for start_item in chain {
+                self.reveal_item(&start_item);
+                let block = BlockId {
+                    level: Level::Item,
+                    item: start_item,
+                };
+                self.open_subagent(block);
+            }
+            self.reveal_item(&item);
+        }
         let block = BlockId {
             level: Level::Item,
             item,
