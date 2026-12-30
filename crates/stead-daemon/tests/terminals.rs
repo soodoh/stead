@@ -3606,6 +3606,208 @@ fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_
     drop(played.join().unwrap());
 }
 
+fn fail_terminal_updates(steady: &RunningSteady) {
+    steady
+        .database()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fails BEFORE UPDATE ON terminals \
+                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
+            )
+        })
+        .unwrap();
+}
+
+fn allow_terminal_updates(steady: &RunningSteady) {
+    steady
+        .database()
+        .write(|tx| tx.execute_batch("DROP TRIGGER fails"))
+        .unwrap();
+}
+
+fn kill_holder(holder: &Holder) {
+    let killed = Command::new("kill")
+        .args(["-9", &holder.pid.unwrap().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+}
+
+fn wait_for_holder_loss_store_failure(log_mark: u64, terminal: &TerminalId) {
+    wait_for("the failed holder-loss write", || {
+        let (_, lines) = captured_runner_logs_since(log_mark);
+        lines
+            .iter()
+            .any(|line| {
+                line.contains("cannot store a Terminal") && line.contains(terminal.as_str())
+            })
+            .then_some(())
+    });
+}
+
+#[test]
+fn a_terminal_whose_holder_died_records_the_loss_once_storage_works_again() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+    let holder = registered(&home, &terminal).pop().unwrap();
+
+    fail_terminal_updates(&at.steady);
+    kill_holder(&holder);
+    wait_for_holder_loss_store_failure(log_mark, &terminal);
+
+    // Both the Terminal and holder updates rolled back together while storage failed.
+    let (db_terminal, db_holder) = at
+        .steady
+        .database()
+        .read(|conn| {
+            Ok((
+                db_terminals::get(conn, &terminal)?,
+                holders::get(conn, &holder.id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(db_terminal.unwrap().state, TerminalState::Running);
+    assert_eq!(db_holder.unwrap().state, HolderState::Running);
+    let record = terminal_record_from_index(&at.client, at.index, &terminal).unwrap();
+    assert_eq!(record.state, TerminalState::Running);
+
+    allow_terminal_updates(&at.steady);
+    wait_for_index_record(
+        &at.client,
+        at.index,
+        &terminal,
+        "holder loss after storage recovers",
+        |record| {
+            record.state
+                == TerminalState::Ended {
+                    reason: TerminalEndReason::HolderLost,
+                }
+        },
+    );
+    let (db_terminal, db_holder) = at
+        .steady
+        .database()
+        .read(|conn| {
+            Ok((
+                db_terminals::get(conn, &terminal)?,
+                holders::get(conn, &holder.id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        db_terminal.unwrap().state,
+        TerminalState::Ended {
+            reason: TerminalEndReason::HolderLost,
+        }
+    );
+    assert_eq!(db_holder.unwrap().state, HolderState::Lost);
+}
+
+#[test]
+fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+
+    // 1. Close succeeds while the retry is pending and dropping the trigger never resurrects it.
+    {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        let holder = registered(&home, &terminal).pop().unwrap();
+
+        fail_terminal_updates(&at.steady);
+        kill_holder(&holder);
+        wait_for_holder_loss_store_failure(log_mark, &terminal);
+
+        close(&at.client, &terminal);
+        wait_for_index_record_absent(&at.client, at.index, &terminal, "closed while retrying");
+        allow_terminal_updates(&at.steady);
+        thread::sleep(Duration::from_millis(150));
+        let (db_terminal, index_row) = at
+            .steady
+            .database()
+            .read(|conn| {
+                Ok((
+                    db_terminals::get(conn, &terminal)?,
+                    environment_index::get(conn, TERMINAL_RECORD_KIND, terminal.as_str())?,
+                ))
+            })
+            .unwrap();
+        assert!(db_terminal.is_none());
+        assert!(index_row.is_none());
+    }
+
+    // 2. Restart does not block while retrying, and succeeds once storage recovers.
+    {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        let holder = registered(&home, &terminal).pop().unwrap();
+
+        fail_terminal_updates(&at.steady);
+        kill_holder(&holder);
+        wait_for_holder_loss_store_failure(log_mark, &terminal);
+
+        let req = at.client.request(RequestBody::TerminalRestart {
+            terminal_id: terminal.clone(),
+        });
+        match outcome(&at.client, req) {
+            Outcome::Error(error) => assert_eq!(error.code, ErrorCode::TerminalRunning),
+            other => panic!("expected TerminalRunning while storage fails, got {other:?}"),
+        }
+
+        allow_terminal_updates(&at.steady);
+        wait_for_index_record(
+            &at.client,
+            at.index,
+            &terminal,
+            "holder loss before restart",
+            |record| {
+                record.state
+                    == TerminalState::Ended {
+                        reason: TerminalEndReason::HolderLost,
+                    }
+            },
+        );
+        let req = at.client.request(RequestBody::TerminalRestart {
+            terminal_id: terminal.clone(),
+        });
+        assert_eq!(
+            outcome(&at.client, req),
+            Outcome::Result(ResponseBody::TerminalRestarted)
+        );
+        wait_for_index_record(
+            &at.client,
+            at.index,
+            &terminal,
+            "restarted Terminal Running",
+            |record| record.state == TerminalState::Running,
+        );
+        close(&at.client, &terminal);
+    }
+
+    // 3. Steady shutdown returns promptly even while storage still fails and a retry is pending.
+    {
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let terminal = open(&at.client, at.in_new_tab("sleep 60"));
+        let holder = registered(&home, &terminal).pop().unwrap();
+
+        fail_terminal_updates(&at.steady);
+        kill_holder(&holder);
+        wait_for_holder_loss_store_failure(log_mark, &terminal);
+
+        let started = Instant::now();
+        drop(at);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "shutdown waited {elapsed:?} for a pending holder-loss retry"
+        );
+    }
+}
+
 #[test]
 fn an_ephemeral_terminal_is_removed_and_its_close_answered_in_one_transaction() {
     let home = Home::new();
