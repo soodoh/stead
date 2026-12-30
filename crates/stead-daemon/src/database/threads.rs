@@ -102,6 +102,7 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread, now: Timestamp) -> rusqlite
         worktrees::thread_titled(tx, &thread.id)?;
     }
     tx.git_targets_changed();
+    tx.recheck_archive();
     Ok(())
 }
 
@@ -309,10 +310,7 @@ pub fn set_state(
     };
     tx.prepare_cached("UPDATE threads SET state = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), json::encode(&state)?])?;
-    if matches!(
-        state,
-        ThreadState::Idle | ThreadState::Interrupted | ThreadState::WaitingForReset
-    ) {
+    if !matches!(state, ThreadState::Working | ThreadState::WaitingOnUser) {
         tx.recheck_archive();
     }
     Ok(())
@@ -406,9 +404,7 @@ pub fn set_archived_at(
         thread_id.as_str(),
         archived_at.map(Timestamp::unix_millis)
     ])?;
-    if archived_at.is_some() {
-        tx.recheck_archive();
-    }
+    tx.recheck_archive();
     Ok(())
 }
 
@@ -475,7 +471,7 @@ pub fn forget_closed_pull_requests(
 
 /// Cancels any pending PR-close or end-of-step auto-archive and records `now` so a close from
 /// before this point discovered later by the forge monitor cannot archive the Thread either.
-pub fn cancel_pr_archive(
+pub fn cancel_pending_auto_archive(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,

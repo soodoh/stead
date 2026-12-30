@@ -224,6 +224,9 @@ pub fn advance(
     if mapping.is_working() || mapping.has_scheduled_resume() || mapping.has_blocking_request() {
         return Ok(());
     }
+    if threads::is_archived(tx, thread_id)? {
+        return Ok(());
+    }
     let is_from_user = thread_queue::has_messages(tx, thread_id)?;
     if !is_from_user && !db_stead_messages::any_waiting(tx, thread_id)? {
         return Ok(());

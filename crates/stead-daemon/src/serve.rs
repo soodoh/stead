@@ -115,6 +115,8 @@ pub struct Options {
     pub on_thread_deleted: DeletedThreadSink,
     /// How often to run `agy usage` probes while an `agy` profile is enabled.
     pub agy_usage_interval: Duration,
+    /// Maximum wait before re-reading Steady's clock while an auto-archive deadline is armed.
+    pub archive_tick: Duration,
 }
 
 impl Default for Options {
@@ -134,6 +136,7 @@ impl Default for Options {
             on_notification_fact: notifications::log_sink(),
             on_thread_deleted: lifecycle::log_deleted_sink(),
             agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
+            archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
         }
     }
 }
@@ -653,6 +656,7 @@ impl Recovery for Steady {
                 clock: Arc::clone(&self.options.clock),
                 settings: self.profiles().settings,
                 profiles: self.profiles(),
+                tick: self.options.archive_tick,
             },
             &self.archive_notifier,
             archive_notifications,

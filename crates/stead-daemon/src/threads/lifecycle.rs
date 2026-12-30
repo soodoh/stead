@@ -41,9 +41,8 @@ use crate::usage_limits;
 /// Milliseconds in one day (`86_400_000`).
 const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
 
-/// How often the monitor re-reads Steady's clock while an inactivity deadline is armed, so tests
-/// that advance a fake clock fire due archives promptly.
-const TICK: Duration = Duration::from_millis(50);
+/// Default interval for re-reading Steady's clock while an inactivity deadline is armed.
+pub const DEFAULT_ARCHIVE_TICK: Duration = Duration::from_secs(60);
 
 /// Metadata delivered to a [`DeletedThreadSink`] once a Thread deletion transaction commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +102,8 @@ pub struct Context {
     pub settings: LiveSettings,
     /// Current Harness profiles, for Environment index publishing.
     pub profiles: ProfileSource,
+    /// Maximum wait before re-reading Steady's clock while an inactivity deadline is armed.
+    pub tick: Duration,
 }
 
 /// Background thread that runs inactivity, PR-close, and deferred end-of-step auto-archives.
@@ -175,7 +176,17 @@ impl State {
                     return;
                 }
                 let wait = match next {
-                    Some(_) => inbox.recv_timeout(TICK),
+                    Some(due) => {
+                        let remaining = due
+                            .unix_millis()
+                            .saturating_sub((self.context.clock)().unix_millis());
+                        if remaining <= 0 {
+                            break;
+                        }
+                        let timeout =
+                            Duration::from_millis(remaining as u64).min(self.context.tick);
+                        inbox.recv_timeout(timeout)
+                    }
                     None => match inbox.recv() {
                         Ok(()) => Ok(()),
                         Err(_) => Err(RecvTimeoutError::Disconnected),
@@ -208,10 +219,13 @@ pub fn pin(
         return Ok(unknown_thread());
     };
     threads::set_pinned(tx, thread_id, true)?;
-    threads::cancel_pr_archive(tx, thread_id, now)?;
+    threads::cancel_pending_auto_archive(tx, thread_id, now)?;
     if meta.archived_at.is_some() {
         threads::set_archived_at(tx, thread_id, None)?;
         threads::touch_activity(tx, thread_id, now)?;
+        if !thread_queue::has_messages(tx, thread_id)? {
+            queue::release(tx, thread_id, now)?;
+        }
     }
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadPinned))
@@ -229,7 +243,7 @@ pub fn unpin(
         return Ok(unknown_thread());
     }
     threads::set_pinned(tx, thread_id, false)?;
-    threads::cancel_pr_archive(tx, thread_id, now)?;
+    threads::cancel_pending_auto_archive(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadUnpinned))
 }
@@ -264,9 +278,11 @@ pub fn unarchive(
     };
     if meta.archived_at.is_some() {
         threads::set_archived_at(tx, thread_id, None)?;
-        threads::cancel_pr_archive(tx, thread_id, now)?;
+        threads::cancel_pending_auto_archive(tx, thread_id, now)?;
         threads::touch_activity(tx, thread_id, now)?;
-        tx.recheck_archive();
+        if !thread_queue::has_messages(tx, thread_id)? {
+            queue::release(tx, thread_id, now)?;
+        }
     }
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadUnarchived))
@@ -326,7 +342,7 @@ pub fn rename(
 
 /// Internal hook for #84's end-of-step archive: marks `thread_id` for archiving once blockers
 /// clear, archiving immediately when it is already eligible. Returns `true` if archived right
-/// away. Pinned or already-archived Threads are left untouched.
+/// away. Already-archived, pinned, or `waiting_on_user` Threads are left untouched.
 pub fn request_step_archive(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -336,7 +352,11 @@ pub fn request_step_archive(
     let Some(meta) = threads::metadata(tx, thread_id)? else {
         return Ok(false);
     };
-    if meta.archived_at.is_some() || meta.pinned {
+    if meta.archived_at.is_some()
+        || meta.pinned
+        || meta.thread.state == ThreadState::WaitingOnUser
+        || harness_sessions::mapping(tx, thread_id)?.has_blocking_request()
+    {
         return Ok(false);
     }
     threads::set_pending_step_archive(tx, thread_id, true)?;
@@ -358,7 +378,7 @@ pub(crate) fn on_owner_message(
     if threads::is_archived(tx, thread_id)? {
         threads::set_archived_at(tx, thread_id, None)?;
     }
-    threads::cancel_pr_archive(tx, thread_id, now)?;
+    threads::cancel_pending_auto_archive(tx, thread_id, now)?;
     threads::touch_activity(tx, thread_id, now)?;
     Ok(())
 }
@@ -469,17 +489,13 @@ enum ArchiveMode {
     Auto,
 }
 
-fn needs_stop(
-    session: Option<&HarnessSession>,
-    mapping: &MappingState,
-    include_suppressed_probe: bool,
-) -> bool {
+fn needs_stop(session: Option<&HarnessSession>, mapping: &MappingState) -> bool {
     let has_process = session.is_some_and(|session| session.process.is_some());
     has_process
         || mapping.is_working()
         || mapping.has_background_work()
         || mapping.has_open_requests()
-        || (include_suppressed_probe && mapping.is_scheduled_resume_suppressed())
+        || mapping.is_scheduled_resume_suppressed()
 }
 
 fn archive_thread(
@@ -496,14 +512,14 @@ fn archive_thread(
     usage_limits::cancel(tx, thread_id, false, now)?;
     let session = harness_sessions::current_optional(tx, thread_id)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if needs_stop(session.as_ref(), &mapping, false) {
+    if needs_stop(session.as_ref(), &mapping) {
         stop::end_all(tx, thread_id, profiles, now)?;
-    } else {
+    } else if thread_queue::has_messages(tx, thread_id)? {
         queue::hold(tx, thread_id, now)?;
     }
+    // After `end_all`, so any unread Stead message that `end_never_sent` put back is dropped too.
+    db_stead_messages::clear_waiting(tx, thread_id)?;
     if mode == ArchiveMode::Manual {
-        // After `end_all`, so any unread Stead message that `end_never_sent` put back is dropped too.
-        db_stead_messages::clear_waiting(tx, thread_id)?;
         stop_delegated_below(tx, thread_id, profiles, now)?;
     }
     index::publish(tx, thread_id, profiles, now)
@@ -519,7 +535,7 @@ fn stop_delegated_below(
         let mut stopped = usage_limits::cancel(tx, &delegated, false, now)?;
         let session = harness_sessions::current_optional(tx, &delegated)?;
         let mapping = harness_sessions::mapping(tx, &delegated)?;
-        if needs_stop(session.as_ref(), &mapping, true) {
+        if needs_stop(session.as_ref(), &mapping) {
             stop::end_all(tx, &delegated, profiles, now)?;
             stopped = true;
         } else if thread_queue::has_messages(tx, &delegated)?
@@ -535,23 +551,40 @@ fn stop_delegated_below(
     Ok(())
 }
 
+fn is_thread_busy(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    state: ThreadState,
+    usage_limit_resume: Option<&UsageLimitResume>,
+) -> rusqlite::Result<bool> {
+    if matches!(state, ThreadState::Working | ThreadState::WaitingOnUser) {
+        return Ok(true);
+    }
+    let mapping = harness_sessions::mapping(connection, thread_id)?;
+    if mapping.is_working()
+        || mapping.has_open_requests()
+        || mapping.has_background_work()
+        || mapping.has_scheduled_resume()
+    {
+        return Ok(true);
+    }
+    Ok(matches!(
+        usage_limit_resume,
+        Some(UsageLimitResume::Scheduled { .. })
+    ))
+}
+
 fn can_auto_archive(connection: &Connection, meta: &ThreadMetadata) -> rusqlite::Result<bool> {
     if meta.archived_at.is_some() || meta.pinned {
         return Ok(false);
     }
     let thread_id = &meta.thread.id;
-    if matches!(
+    if is_thread_busy(
+        connection,
+        thread_id,
         meta.thread.state,
-        ThreadState::Working | ThreadState::WaitingOnUser
-    ) {
-        return Ok(false);
-    }
-    let mapping = harness_sessions::mapping(connection, thread_id)?;
-    if mapping.is_working()
-        || mapping.has_blocking_request()
-        || mapping.has_open_requests()
-        || mapping.has_background_work()
-    {
+        meta.usage_limit_resume.as_ref(),
+    )? {
         return Ok(false);
     }
     if db_terminals::thread_has_running_program(connection, thread_id)? {
@@ -574,28 +607,15 @@ fn has_unfinished_delegated(
         let Some(state) = threads::state(connection, &delegated)? else {
             continue;
         };
-        if matches!(state, ThreadState::Working | ThreadState::WaitingOnUser) {
-            return Ok(true);
-        }
-        let mapping = harness_sessions::mapping(connection, &delegated)?;
-        if mapping.is_working()
-            || mapping.has_open_requests()
-            || mapping.has_background_work()
-            || mapping.has_scheduled_resume()
-        {
-            return Ok(true);
-        }
-        if matches!(
-            usage_limit_resumes::get(connection, &delegated)?,
-            Some(UsageLimitResume::Scheduled { .. })
-        ) {
-            return Ok(true);
-        }
-        if db_stead_messages::any_waiting(connection, &delegated)? {
+        let resume = usage_limit_resumes::get(connection, &delegated)?;
+        if is_thread_busy(connection, &delegated, state, resume.as_ref())? {
             return Ok(true);
         }
         let queue = thread_queue::get(connection, &delegated)?;
-        if !queue.held && !queue.messages.is_empty() {
+        if !queue.held
+            && (!queue.messages.is_empty()
+                || db_stead_messages::any_waiting(connection, &delegated)?)
+        {
             return Ok(true);
         }
     }

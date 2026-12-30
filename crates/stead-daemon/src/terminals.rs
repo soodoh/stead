@@ -1338,6 +1338,35 @@ impl Terminals {
                     }
                     None => {
                         if let Some(record) = &ephemeral {
+                            if let Some(thread_id) = &record.thread_id {
+                                match db_threads::metadata(tx, thread_id)? {
+                                    None => {
+                                        let req_err = RequestError {
+                                            code: ErrorCode::UnknownThread,
+                                            message: "there is no such Thread".to_owned(),
+                                        };
+                                        record_answer(
+                                            tx,
+                                            dedupe,
+                                            &Outcome::Error(req_err.clone()),
+                                        )?;
+                                        return Ok(Err(req_err));
+                                    }
+                                    Some(meta) if meta.archived_at.is_some() => {
+                                        let req_err = spawn_failed(
+                                            "cannot open a Terminal on an archived Thread"
+                                                .to_owned(),
+                                        );
+                                        record_answer(
+                                            tx,
+                                            dedupe,
+                                            &Outcome::Error(req_err.clone()),
+                                        )?;
+                                        return Ok(Err(req_err));
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
                             db_terminals::publish_record(tx, record, now)?;
                         }
                     }
