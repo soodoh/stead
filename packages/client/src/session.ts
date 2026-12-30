@@ -19,6 +19,7 @@ import type {
 	IndexChange,
 	IndexRecord,
 	Item,
+	NotificationClicked,
 	RejectReason,
 	RequestBody,
 	RequestError,
@@ -195,6 +196,13 @@ export type ClientEvent =
 			size: TerminalSize;
 			snapshot: Uint8Array;
 	  }
+	| ({
+			/**
+			 * The user clicked a notification, and the app is to show what it was about. It comes
+			 * only to a client with the `notification_clicks` capability.
+			 */
+			type: "notification_clicked";
+	  } & NotificationClicked)
 	| {
 			/** An attached Terminal's live output, which the app feeds to its mirror. */
 			type: "terminal_output";
@@ -673,6 +681,9 @@ export class ClientSession {
 					break;
 				case "terminal_resync":
 					this.handleTerminalResync(control);
+					break;
+				case "notification_clicked":
+					this.emitEvent(control);
 					break;
 			}
 		}

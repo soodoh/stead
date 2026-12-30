@@ -107,6 +107,10 @@ fn the_required_fixtures_exist() {
         ("tail", &["snapshot", "page", "patches_outside_the_window"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
         (
+            "notifications",
+            &["clicked", "clicked_without_the_capability"],
+        ),
+        (
             "backpressure",
             &[
                 "terminal_resync",

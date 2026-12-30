@@ -582,6 +582,10 @@ pub fn run(script: &Script) -> Result<(), String> {
                 deliver_terminal_events(&storage, &mut session);
                 continue;
             }
+            Step::NotificationClicked { click } => {
+                session.notification_clicked(click.clone());
+                continue;
+            }
             Step::Append { thread_id, entries } => {
                 change_thread_log(&storage, &mut session, thread_id, line, |log| {
                     log.entries.extend(entries.iter().cloned());

@@ -82,6 +82,8 @@
 //! - `terminal_output`: the program in the Terminal `terminal_id` prints `bytes`.
 //! - `other_view_resizes`: a View on another connection makes the Terminal `terminal_id` this
 //!   `size`, by having its latest input.
+//! - `notification_clicked`: the user clicks a notification, and Steady passes the `click` to the
+//!   session.
 //! - `client_event`: the client state `event` the client emits at this point.
 //! - `client_thread_log`: the `items` that the client's subscription `subscription_id` holds at
 //!   this point, folded from the snapshot and the entries it has received. An event for a live
@@ -115,8 +117,8 @@
 //! and client state events are the expected outputs, and actions drive the client API.
 //! The server run skips `client_event` and `client_thread_log` steps and the actions that only
 //! drive the client; the client run skips `append`, `replace_thread_log`, the three
-//! `_environment_index` steps, `terminal_output` and `other_view_resizes`, which only drive
-//! Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the
+//! `_environment_index` steps, `terminal_output`, `other_view_resizes` and `notification_clicked`,
+//! which only drive Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the
 //! client's clock only paces its reconnects.
 #![allow(
     dead_code,
@@ -128,6 +130,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use stead_protocol::environment_index::IndexChange;
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
+use stead_protocol::notification::NotificationClicked;
 use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -338,6 +341,9 @@ pub enum Step {
     OtherViewResizes {
         terminal_id: TerminalId,
         size: TerminalSize,
+    },
+    NotificationClicked {
+        click: NotificationClicked,
     },
     ClientEvent {
         event: Value,

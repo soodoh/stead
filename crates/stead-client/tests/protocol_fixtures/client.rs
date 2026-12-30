@@ -191,6 +191,7 @@ pub fn run(script: &Script) -> Result<(), String> {
             | Step::ReplaceEnvironmentIndex { .. }
             | Step::TerminalOutput { .. }
             | Step::OtherViewResizes { .. }
+            | Step::NotificationClicked { .. }
             | Step::Action {
                 action: Action::AdvanceClock { .. },
             } => {}

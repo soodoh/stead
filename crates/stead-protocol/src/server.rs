@@ -80,6 +80,7 @@ use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
     device_auth_challenge,
 };
+use crate::notification::{CLICKS_CAPABILITY, NotificationClicked};
 use crate::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
@@ -503,6 +504,8 @@ pub struct ServerSession<S> {
     nonce: Option<Nonce>,
     steady: S,
     state: State,
+    /// Whether the client says that it takes clicks on notifications.
+    takes_clicks: bool,
     queue: OutboundQueue,
     subscriptions: BTreeMap<SubscriptionId, Subscription>,
     /// The subscriptions that fell behind, longest behind first. Nothing is queued for one until
@@ -543,6 +546,7 @@ where
             nonce: Some(nonce),
             steady,
             state: State::AwaitingHello,
+            takes_clicks: false,
             subscriptions: BTreeMap::new(),
             behind: VecDeque::new(),
             view_ids: 0,
@@ -664,6 +668,19 @@ where
         self.send_snapshot_to_view(subscription_id, frames);
     }
 
+    /// Whether the client is connected and [takes clicks](CLICKS_CAPABILITY) on notifications.
+    pub fn takes_notification_clicks(&self) -> bool {
+        self.is_open() && self.takes_clicks
+    }
+
+    /// Passes the client a click on a notification. It does nothing unless the client
+    /// [takes clicks](Self::takes_notification_clicks).
+    pub fn notification_clicked(&mut self, click: NotificationClicked) {
+        if self.takes_notification_clicks() {
+            self.send(ControlFrame::NotificationClicked(click));
+        }
+    }
+
     /// The next thing Steady core must do, or `None` until the session is fed more input.
     ///
     /// Call it only once the client can take the frame. What the session still holds is what
@@ -682,6 +699,7 @@ where
 
     fn handle_hello(&mut self, hello: Hello) {
         let nonce = self.nonce.take();
+        self.takes_clicks = hello.capabilities.contains(CLICKS_CAPABILITY);
         if hello.protocol_major != PROTOCOL_MAJOR {
             return self.reject(RejectReason::MajorMismatch);
         }

@@ -84,6 +84,10 @@ function isTaggedObject(value: unknown): boolean {
 	return isRecord(value) && typeof value.type === "string";
 }
 
+function isOptionalString(value: unknown): boolean {
+	return value === undefined || value === null || typeof value === "string";
+}
+
 function isStringArray(value: unknown): boolean {
 	return (
 		Array.isArray(value) && value.every((entry) => typeof entry === "string")
@@ -311,6 +315,12 @@ const CONTROL_FRAME_DECODERS: Record<
 					size: { columns: frame.size.columns, rows: frame.size.rows },
 					snapshot_len: frame.snapshot_len,
 				}
+			: undefined,
+	notification_clicked: (frame) =>
+		isTaggedObject(frame.object) &&
+		isOptionalString(frame.needs_you) &&
+		isOptionalString(frame.activation_token)
+			? (frame as ControlFrame)
 			: undefined,
 	protocol_error: (frame) =>
 		typeof frame.reason === "string" ? (frame as ControlFrame) : undefined,

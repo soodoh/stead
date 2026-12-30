@@ -168,7 +168,7 @@ export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": 
 /**
  * Why the server refused it.
  */
-reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "protocol_error", 
+reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "notification_clicked" } & NotificationClicked | { "type": "protocol_error", 
 /**
  * Why the connection is closing, for people rather than programs.
  */
@@ -1053,6 +1053,44 @@ export type Nonce = string;
  * How serious an [`ItemKind::Notice`] is.
  */
 export type NoticeLevel = "info" | "warning" | "error";
+
+/**
+ * The user clicked a notification.
+ */
+export type NotificationClicked = { 
+/**
+ * What the notification was about.
+ */
+object: NotificationObject, 
+/**
+ * The key of the Environment index record of the Needs you item that the notification asked
+ * about, if it was for one. The item may be gone by now.
+ */
+needs_you?: string | null, 
+/**
+ * The token by which the client's window may take the focus, as in `XDG_ACTIVATION_TOKEN`, if
+ * the desktop gave one.
+ */
+activation_token?: string | null, };
+
+/**
+ * What a notification is about. Each object has one notification at a time.
+ *
+ * Later work may add more, so matches outside this crate need a wildcard arm.
+ */
+export type NotificationObject = { "type": "thread", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "run", 
+/**
+ * The Run.
+ */
+run_id: RunId, } | { "type": "needs_you", 
+/**
+ * The key of the item's Environment index record.
+ */
+item_id: string, } | { "type": "unsupported" };
 
 /**
  * A Project's Open items in the Environment index, under [`OPEN_ITEMS_RECORD_KIND`].
