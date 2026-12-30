@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -30,7 +29,7 @@ use crate::connections::Clock;
 use crate::database::Database;
 use crate::database::quota::{self as db_quota, QuotaReading};
 use crate::harnesses::adapter::HarnessAdapter;
-use crate::harnesses::write_home_files;
+use crate::harnesses::direct_command;
 use crate::profile::{HarnessProfile, ProfileSource, Profiles};
 use crate::projects::git;
 use crate::settings::sections::{SecretValue, Usage, UsageSource};
@@ -379,39 +378,18 @@ impl State {
                 return (self.context.clock)();
             }
         };
-        if !spec.home_files.is_empty() {
-            let Some(dir) = home_dir.as_deref() else {
-                tracing::warn!(
-                    profile = %profile.slug,
-                    "agy usage probe requested home_files without a home_dir"
-                );
-                return (self.context.clock)();
+        let command =
+            match direct_command(&spec, home_dir.as_deref(), &self.context.profiles.variables) {
+                Ok(command) => command,
+                Err(error) => {
+                    tracing::warn!(
+                        profile = %profile.slug,
+                        %error,
+                        "cannot prepare agy usage probe command"
+                    );
+                    return (self.context.clock)();
+                }
             };
-            if let Err(error) = write_home_files(dir, &spec.home_files) {
-                tracing::warn!(
-                    profile = %profile.slug,
-                    %error,
-                    "cannot write agy home files before usage probe"
-                );
-                return (self.context.clock)();
-            }
-        }
-        let mut command = Command::new(&spec.binary);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::null());
-        for name in crate::MULTIPLEXER_ENV_VARS {
-            command.env_remove(name);
-        }
-        for name in ["HOME", "PATH"] {
-            if let Some(value) =
-                (self.context.profiles.variables)(name).filter(|value| !value.is_empty())
-            {
-                command.env(name, value);
-            }
-        }
-        command.envs(&spec.env);
         let stdout = match git::run_cancellable(
             command,
             &spec.binary.display().to_string(),

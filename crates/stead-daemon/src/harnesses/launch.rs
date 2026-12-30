@@ -33,7 +33,7 @@ use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, Se
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
-use crate::profile::{ContinuationKey, Profiles};
+use crate::profile::{ContinuationKey, Profiles, Variables};
 use crate::settings::atomic;
 use crate::{handoff, model_options, random};
 
@@ -704,6 +704,46 @@ pub(crate) fn stage(state_dir: &Path, file: &StateFile) -> io::Result<()> {
     fs::rename(&unfinished, &path)
 }
 
+/// Ensures any `home_files` required by a launch spec are atomically written into `home_dir`.
+fn ensure_home_files(home_dir: Option<&Path>, home_files: &[HomeFile]) -> Result<(), LaunchError> {
+    if home_files.is_empty() {
+        return Ok(());
+    }
+    let Some(home_dir) = home_dir else {
+        return Err(LaunchError::InvalidRequest(
+            "launch spec has home_files but profile has no home_dir".to_owned(),
+        ));
+    };
+    write_home_files(home_dir, home_files)
+}
+
+/// Builds a direct [`std::process::Command`] for a non-holder Harness launch (such as version or
+/// usage probes). Writes any `home_files` atomically into `home_dir`, removes
+/// [`crate::MULTIPLEXER_ENV_VARS`], sets non-empty `HOME` and `PATH` from `variables`, and applies
+/// `spec.env`.
+pub(crate) fn direct_command(
+    spec: &LaunchSpec,
+    home_dir: Option<&Path>,
+    variables: &Variables,
+) -> Result<std::process::Command, LaunchError> {
+    ensure_home_files(home_dir, &spec.home_files)?;
+    let mut command = std::process::Command::new(&spec.binary);
+    command
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(std::process::Stdio::null());
+    for name in crate::MULTIPLEXER_ENV_VARS {
+        command.env_remove(name);
+    }
+    for name in ["HOME", "PATH"] {
+        if let Some(value) = variables(name).filter(|value| !value.is_empty()) {
+            command.env(name, value);
+        }
+    }
+    command.envs(&spec.env);
+    Ok(command)
+}
+
 /// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
 /// `home_dir` before returning so the Harness starts with the settings it expects.
 fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, LaunchError> {
@@ -716,14 +756,7 @@ fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, 
         // Written already.
         state_files: _,
     } = launch;
-    if !home_files.is_empty() {
-        let Some(home_dir) = home_dir else {
-            return Err(LaunchError::InvalidRequest(
-                "launch spec has home_files but profile has no home_dir".to_owned(),
-            ));
-        };
-        write_home_files(home_dir, &home_files)?;
-    }
+    ensure_home_files(home_dir, &home_files)?;
     let mut spawn = SpawnSpec::new(binary, cwd).args(args);
     spawn.env_remove = crate::MULTIPLEXER_ENV_VARS
         .iter()
@@ -864,6 +897,668 @@ fn strip_null_values(map: &mut Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_command_strips_multiplexer_vars_applies_env_and_nulls_stdin() {
+        let mut launch = LaunchSpec::new("/bin/sh", "/tmp");
+        launch.args = vec![
+            "-c".to_owned(),
+            "if IFS= read -r _; then exit 1; fi; [ -z \"${TMUX+x}\" ] && [ \"$CUSTOM_FLAG\" = enabled ] && [ \"$HOME\" = /user/home ] && [ \"$PATH\" = /spec/bin ]".to_owned(),
+        ];
+        launch.env.insert("PATH".to_owned(), "/spec/bin".to_owned());
+        launch
+            .env
+            .insert("CUSTOM_FLAG".to_owned(), "enabled".to_owned());
+
+        let vars: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("/user/home".into()),
+            "PATH" => Some("/vars/bin".into()),
+            _ => None,
+        });
+        let mut command = direct_command(&launch, None, &vars).expect("build direct command");
+        assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("-c"), OsStr::new(launch.args[1].as_str())]
+        );
+        assert_eq!(command.get_current_dir(), Some(Path::new("/tmp")));
+
+        let envs: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
+            .collect();
+        for removed in [
+            "TMUX",
+            "TMUX_PANE",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "ZELLIJ_PANE_ID",
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_SOCKET_PATH",
+            "STY",
+        ] {
+            assert_eq!(envs.get(removed), Some(&None), "expected {removed} removed");
+        }
+        assert_eq!(envs.get("HOME"), Some(&Some("/user/home".into())));
+        assert_eq!(envs.get("PATH"), Some(&Some("/spec/bin".into())));
+        assert_eq!(envs.get("CUSTOM_FLAG"), Some(&Some("enabled".into())));
+
+        // Empty HOME/PATH values from `variables` are skipped instead of blanking them out.
+        let empty_vars: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("".into()),
+            "PATH" => Some("".into()),
+            _ => None,
+        });
+        let plain = LaunchSpec::new("agy", "/repo");
+        let plain_envs: BTreeMap<_, _> = direct_command(&plain, None, &empty_vars)
+            .expect("build plain direct command")
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
+            .collect();
+        assert!(!plain_envs.contains_key("HOME"));
+        assert!(!plain_envs.contains_key("PATH"));
+
+        // Running with `spawn` (which inherits stdin unless set to null) proves stdin is EOF
+        // and the configured environment reaches the child process.
+        let status = command.spawn().expect("spawn sh").wait().expect("wait sh");
+        assert!(status.success(), "child check failed: {status}");
+    }
+
+    #[test]
+    fn direct_command_writes_home_files_and_requires_home_dir() {
+        let home = std::env::temp_dir().join(format!(
+            "stead-direct-home-files-{}",
+            random::uuid().unwrap()
+        ));
+        let vars: Variables = std::sync::Arc::new(|_| None);
+        let mut launch = LaunchSpec::new("agy", "/repo");
+        launch.home_files.push(
+            HomeFile::utf8(
+                "antigravity-cli/settings.json",
+                r#"{"auth":{"type":"oauth-personal"}}"#,
+            )
+            .with_mode(0o600),
+        );
+
+        let err = direct_command(&launch, None, &vars).expect_err("home_files need home_dir");
+        assert!(matches!(err, LaunchError::InvalidRequest(_)));
+
+        let _command = direct_command(&launch, Some(&home), &vars).expect("write home_files");
+        let target = home.join("antigravity-cli/settings.json");
+        let contents: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(contents["auth"]["type"], "oauth-personal");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum ScanToken {
+        Ident(String),
+        DoubleColon,
+        Punct(char),
+    }
+
+    fn is_ident_start(ch: char) -> bool {
+        ch == '_' || ch.is_ascii_alphabetic()
+    }
+
+    fn is_ident_continue(ch: char) -> bool {
+        ch == '_' || ch.is_ascii_alphanumeric()
+    }
+
+    fn tokenize_rust(source: &str) -> Vec<ScanToken> {
+        let chars: Vec<char> = source.chars().collect();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        let mut prev_was_ident = false;
+
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                i += 1;
+                prev_was_ident = false;
+                continue;
+            }
+            // Line comment.
+            if ch == '/' && chars.get(i + 1) == Some(&'/') {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                prev_was_ident = false;
+                continue;
+            }
+            // Nested block comment.
+            if ch == '/' && chars.get(i + 1) == Some(&'*') {
+                let mut depth = 1usize;
+                i += 2;
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                prev_was_ident = false;
+                continue;
+            }
+            // Raw string literals `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`.
+            let raw_start = if !prev_was_ident && ch == 'r' {
+                Some(i + 1)
+            } else if !prev_was_ident && ch == 'b' && chars.get(i + 1) == Some(&'r') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while chars.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'"') {
+                    j += 1;
+                    while j < chars.len() {
+                        if chars[j] == '"' {
+                            let closing = (0..hashes).all(|k| chars.get(j + 1 + k) == Some(&'#'));
+                            if closing {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    prev_was_ident = false;
+                    continue;
+                }
+            }
+            // Regular or byte string literal.
+            if ch == '"' || (!prev_was_ident && ch == 'b' && chars.get(i + 1) == Some(&'"')) {
+                i += if ch == 'b' { 2 } else { 1 };
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                    } else if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                prev_was_ident = false;
+                continue;
+            }
+            // Char/byte literal (without swallowing Rust lifetimes like `'a`).
+            if ch == '\'' || (!prev_was_ident && ch == 'b' && chars.get(i + 1) == Some(&'\'')) {
+                let quote = if ch == 'b' { i + 1 } else { i };
+                if chars.get(quote + 1) == Some(&'\\') {
+                    i = quote + 2;
+                    while i < chars.len() {
+                        if chars[i] == '\\' {
+                            i += 2;
+                        } else if chars[i] == '\'' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    prev_was_ident = false;
+                    continue;
+                }
+                if chars.get(quote + 2) == Some(&'\'') {
+                    i = quote + 3;
+                    prev_was_ident = false;
+                    continue;
+                }
+                i += 1;
+                prev_was_ident = false;
+                continue;
+            }
+            if is_ident_start(ch) {
+                let start = i;
+                i += 1;
+                while i < chars.len() && is_ident_continue(chars[i]) {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                tokens.push(ScanToken::Ident(ident));
+                prev_was_ident = true;
+                continue;
+            }
+            if ch == ':' && chars.get(i + 1) == Some(&':') {
+                tokens.push(ScanToken::DoubleColon);
+                i += 2;
+            } else {
+                tokens.push(ScanToken::Punct(ch));
+                i += 1;
+            }
+            prev_was_ident = false;
+        }
+
+        tokens
+    }
+
+    fn is_cfg_test_attr(attr_tokens: &[ScanToken]) -> bool {
+        if !matches!(
+            (attr_tokens.first(), attr_tokens.get(1)),
+            (Some(ScanToken::Ident(name)), Some(ScanToken::Punct('('))) if name == "cfg"
+        ) {
+            return false;
+        }
+        let inner = &attr_tokens[2..attr_tokens.len().saturating_sub(1)];
+        if inner == [ScanToken::Ident("test".to_owned())] {
+            return true;
+        }
+        // Handle `cfg(all(..., test, ...))` without treating `cfg(not(test))` as test-only.
+        matches!(
+            (inner.first(), inner.get(1)),
+            (Some(ScanToken::Ident(name)), Some(ScanToken::Punct('('))) if name == "all"
+        ) && !inner
+            .iter()
+            .any(|t| matches!(t, ScanToken::Ident(name) if name == "not"))
+            && inner
+                .iter()
+                .any(|t| matches!(t, ScanToken::Ident(name) if name == "test"))
+    }
+
+    fn matching_delim(tokens: &[ScanToken], open_idx: usize, open: char, close: char) -> usize {
+        let mut depth = 0usize;
+        for (idx, token) in tokens.iter().enumerate().skip(open_idx) {
+            match token {
+                ScanToken::Punct(c) if *c == open => depth += 1,
+                ScanToken::Punct(c) if *c == close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return idx;
+                    }
+                }
+                _ => {}
+            }
+        }
+        tokens.len().saturating_sub(1)
+    }
+
+    fn strip_cfg_test_items(tokens: Vec<ScanToken>) -> Vec<ScanToken> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        let mut brace_depth = 0usize;
+
+        while i < tokens.len() {
+            // Inner attribute `#![cfg(test)]`: skip the remainder of the enclosing block/file.
+            if matches!(
+                (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2)),
+                (
+                    Some(ScanToken::Punct('#')),
+                    Some(ScanToken::Punct('!')),
+                    Some(ScanToken::Punct('['))
+                )
+            ) {
+                let end = matching_delim(&tokens, i + 2, '[', ']');
+                if is_cfg_test_attr(&tokens[i + 3..end]) {
+                    let target_depth = brace_depth;
+                    i = end + 1;
+                    while i < tokens.len() {
+                        match tokens[i] {
+                            ScanToken::Punct('{') => brace_depth += 1,
+                            ScanToken::Punct('}') => {
+                                if brace_depth == target_depth {
+                                    break;
+                                }
+                                brace_depth -= 1;
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            // Outer attribute `#[cfg(test)]`: skip following attributes and the attached item.
+            if matches!(
+                (tokens.get(i), tokens.get(i + 1)),
+                (Some(ScanToken::Punct('#')), Some(ScanToken::Punct('[')))
+            ) {
+                let end = matching_delim(&tokens, i + 1, '[', ']');
+                if is_cfg_test_attr(&tokens[i + 2..end]) {
+                    i = end + 1;
+                    while matches!(
+                        (tokens.get(i), tokens.get(i + 1)),
+                        (Some(ScanToken::Punct('#')), Some(ScanToken::Punct('[')))
+                    ) {
+                        i = matching_delim(&tokens, i + 1, '[', ']') + 1;
+                    }
+                    while i < tokens.len() {
+                        match tokens[i] {
+                            ScanToken::Punct('{') => {
+                                i = matching_delim(&tokens, i, '{', '}') + 1;
+                                break;
+                            }
+                            ScanToken::Punct(';') => {
+                                i += 1;
+                                break;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    continue;
+                }
+            }
+            match &tokens[i] {
+                ScanToken::Punct('{') => brace_depth += 1,
+                ScanToken::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+
+        out
+    }
+
+    fn record_use_binding(
+        path: &[String],
+        alias: Option<&str>,
+        cmd_aliases: &mut std::collections::BTreeSet<String>,
+        mod_aliases: &mut std::collections::BTreeSet<String>,
+        stead_harness_cmd: &mut bool,
+    ) {
+        if path == ["std", "process", "Command"] {
+            let name = alias.unwrap_or("Command");
+            if name != "_" {
+                cmd_aliases.insert(name.to_owned());
+            }
+        } else if path == ["std", "process"] {
+            let name = alias.unwrap_or("process");
+            if name != "_" {
+                mod_aliases.insert(name.to_owned());
+            }
+        } else if path == ["stead_harness", "Command"] && alias.is_none_or(|a| a == "Command") {
+            *stead_harness_cmd = true;
+        }
+    }
+
+    fn parse_use_tree(
+        tokens: &[ScanToken],
+        i: &mut usize,
+        prefix: &[String],
+        cmd_aliases: &mut std::collections::BTreeSet<String>,
+        mod_aliases: &mut std::collections::BTreeSet<String>,
+        glob_process: &mut bool,
+        stead_harness_cmd: &mut bool,
+    ) {
+        let mut path = prefix.to_vec();
+        while *i < tokens.len() {
+            match &tokens[*i] {
+                ScanToken::DoubleColon => *i += 1,
+                ScanToken::Ident(name) if name == "self" => {
+                    *i += 1;
+                    let alias = if matches!(
+                        tokens.get(*i),
+                        Some(ScanToken::Ident(kw)) if kw == "as"
+                    ) {
+                        *i += 1;
+                        let alias = match tokens.get(*i) {
+                            Some(ScanToken::Ident(a)) => Some(a.as_str()),
+                            _ => None,
+                        };
+                        if alias.is_some() {
+                            *i += 1;
+                        }
+                        alias
+                    } else {
+                        None
+                    };
+                    record_use_binding(&path, alias, cmd_aliases, mod_aliases, stead_harness_cmd);
+                    return;
+                }
+                ScanToken::Ident(name) if name == "as" => {
+                    *i += 1;
+                    let alias = match tokens.get(*i) {
+                        Some(ScanToken::Ident(a)) => Some(a.as_str()),
+                        _ => None,
+                    };
+                    if alias.is_some() {
+                        *i += 1;
+                    }
+                    record_use_binding(&path, alias, cmd_aliases, mod_aliases, stead_harness_cmd);
+                    return;
+                }
+                ScanToken::Ident(name) => {
+                    path.push(name.clone());
+                    *i += 1;
+                }
+                ScanToken::Punct('{') => {
+                    *i += 1;
+                    while *i < tokens.len() && !matches!(tokens[*i], ScanToken::Punct('}')) {
+                        if matches!(tokens[*i], ScanToken::Punct(',')) {
+                            *i += 1;
+                            continue;
+                        }
+                        let before = *i;
+                        parse_use_tree(
+                            tokens,
+                            i,
+                            &path,
+                            cmd_aliases,
+                            mod_aliases,
+                            glob_process,
+                            stead_harness_cmd,
+                        );
+                        if *i == before {
+                            *i += 1;
+                        }
+                    }
+                    if matches!(tokens.get(*i), Some(ScanToken::Punct('}'))) {
+                        *i += 1;
+                    }
+                    return;
+                }
+                ScanToken::Punct('*') => {
+                    *i += 1;
+                    if path == ["std", "process"] {
+                        *glob_process = true;
+                    }
+                    return;
+                }
+                ScanToken::Punct(',') | ScanToken::Punct('}') | ScanToken::Punct(';') => {
+                    record_use_binding(&path, None, cmd_aliases, mod_aliases, stead_harness_cmd);
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn direct_launch_spec_command_violation(source: &str) -> Option<&'static str> {
+        use std::collections::BTreeSet;
+
+        let tokens = strip_cfg_test_items(tokenize_rust(source));
+        let mut cmd_aliases = BTreeSet::new();
+        let mut mod_aliases = BTreeSet::new();
+        let mut glob_process = false;
+        let mut stead_harness_cmd = false;
+
+        let mut i = 0;
+        while i < tokens.len() {
+            if matches!(&tokens[i], ScanToken::Ident(name) if name == "use") {
+                i += 1;
+                parse_use_tree(
+                    &tokens,
+                    &mut i,
+                    &[],
+                    &mut cmd_aliases,
+                    &mut mod_aliases,
+                    &mut glob_process,
+                    &mut stead_harness_cmd,
+                );
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut has_launch_spec_call = false;
+        let mut has_raw_process_command_new = false;
+
+        for idx in 0..tokens.len() {
+            let ScanToken::Ident(ident) = &tokens[idx] else {
+                continue;
+            };
+            if ident.ends_with("_launch_spec")
+                && matches!(tokens.get(idx + 1), Some(ScanToken::Punct('(')))
+                && !matches!(
+                    idx.checked_sub(1).and_then(|j| tokens.get(j)),
+                    Some(ScanToken::Ident(prev)) if prev == "fn"
+                )
+            {
+                has_launch_spec_call = true;
+            }
+            if ident != "new"
+                || !matches!(tokens.get(idx + 1), Some(ScanToken::Punct('(')))
+                || !matches!(
+                    idx.checked_sub(1).and_then(|j| tokens.get(j)),
+                    Some(ScanToken::DoubleColon)
+                )
+            {
+                continue;
+            }
+            let Some(ScanToken::Ident(cmd_name)) = idx.checked_sub(2).and_then(|j| tokens.get(j))
+            else {
+                continue;
+            };
+            let is_std_process_cmd = (idx >= 6
+                && matches!(
+                    &tokens[idx - 6..=idx - 2],
+                    [
+                        ScanToken::Ident(a),
+                        ScanToken::DoubleColon,
+                        ScanToken::Ident(b),
+                        ScanToken::DoubleColon,
+                        ScanToken::Ident(c),
+                    ] if a == "std" && b == "process" && c == "Command"
+                ))
+                || (idx >= 4
+                    && cmd_name == "Command"
+                    && matches!(
+                        &tokens[idx - 4..=idx - 3],
+                        [ScanToken::Ident(m), ScanToken::DoubleColon] if mod_aliases.contains(m)
+                    )
+                    && !matches!(
+                        idx.checked_sub(5).and_then(|j| tokens.get(j)),
+                        Some(ScanToken::DoubleColon)
+                    ))
+                || ((cmd_aliases.contains(cmd_name)
+                    || (glob_process && !stead_harness_cmd && cmd_name == "Command"))
+                    && !matches!(
+                        idx.checked_sub(3).and_then(|j| tokens.get(j)),
+                        Some(ScanToken::DoubleColon)
+                    ));
+            if !is_std_process_cmd {
+                continue;
+            }
+            has_raw_process_command_new = true;
+            let close_idx = matching_delim(&tokens, idx + 1, '(', ')');
+            let args = &tokens[idx + 2..close_idx];
+            if args.windows(2).any(|pair| {
+                matches!(
+                    pair,
+                    [ScanToken::Punct('.'), ScanToken::Ident(field)] if field == "binary"
+                )
+            }) {
+                return Some("passes .binary directly to std::process::Command::new");
+            }
+        }
+
+        if has_launch_spec_call && has_raw_process_command_new {
+            return Some("calls *_launch_spec and std::process::Command::new in the same file");
+        }
+        None
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read source dir")
+            .map(|entry| entry.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension() == Some(OsStr::new("rs")) {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn source_scan_detects_direct_launch_spec_bypasses_without_false_positives() {
+        for bad in [
+            "fn f(spec: &LaunchSpec) { let _ = std::process::Command::new(&spec.binary); }",
+            "use std::process::{Command as ProcCmd, Stdio}; fn f(s: &LaunchSpec) { let _ = ProcCmd::new(s.binary); }",
+            "use std::{fs, process::{self, Command as C}}; fn f(s: &LaunchSpec) { let _ = C::new(&s.binary); }",
+            "use std::process; fn f(s: &LaunchSpec) { let _ = process::Command::new(&s.binary); }",
+            "use std::process::*; fn f(a: &Adapter, r: &Req) { let s = a.one_shot_launch_spec(r)?; let _ = Command::new(s.program()); }",
+            "use std::process::Command; fn f(a: &Adapter, r: &Req) { let s = a.probe_launch_spec(r)?; let bin = s.binary; let _ = Command::new(bin); }",
+        ] {
+            assert!(
+                direct_launch_spec_command_violation(bad).is_some(),
+                "expected violation for: {bad}"
+            );
+        }
+
+        for ok in [
+            // `choose_agy_profile` style: only calls `probe_launch_spec(...).is_ok()`.
+            "fn choose(a: &Adapter, r: &Req) -> bool { a.probe_launch_spec(r).is_ok() }",
+            // `text_generation.rs` style: runs `one_shot_launch_spec` through `SpawnSpec`.
+            "fn gen(a: &Adapter, r: &Req) { let s = a.one_shot_launch_spec(r)?; let _ = SpawnSpec::new(s.binary, s.cwd); }",
+            // Unrelated `git` / `gh` commands.
+            "use std::process::Command; fn git() { let _ = Command::new(\"git\"); }",
+            // Qualified `stead_harness::Command::new` alongside `std::process::Command`.
+            "use std::process::Command; fn f(a: &Adapter, r: &Req) { let _ = a.probe_launch_spec(r); let _ = stead_harness::Command::new(id, body); }",
+            // `#[cfg(test)]` code and comments/strings are ignored.
+            "fn f() { /* std::process::Command::new(&spec.binary) */ let _ = r#\"}\" \"std::process::Command::new(&spec.binary)\"#; } #[cfg(test)] mod tests { use std::process::Command; fn t() { let _ = Command::new(&spec.binary); } }",
+        ] {
+            assert_eq!(
+                direct_launch_spec_command_violation(ok),
+                None,
+                "unexpected violation for: {ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_production_file_outside_launch_builds_raw_command_for_launch_spec() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let launch_rs = Path::new("harnesses/launch.rs");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+
+        let mut violations = Vec::new();
+        for path in files {
+            let relative = path.strip_prefix(&src_dir).expect("under src");
+            if relative == launch_rs {
+                continue;
+            }
+            let source = fs::read_to_string(&path).expect("read rs file");
+            if let Some(reason) = direct_launch_spec_command_violation(&source) {
+                violations.push(format!("{}: {reason}", relative.display()));
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "raw std::process::Command construction for LaunchSpec found outside harnesses/launch.rs (use harnesses::direct_command):\n{}",
+            violations.join("\n")
+        );
+    }
 
     #[test]
     fn a_holder_runs_what_the_adapter_asked_for_without_multiplexer_vars() {
