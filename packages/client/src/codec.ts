@@ -13,6 +13,7 @@ import type {
 	Cursor,
 	IndexRecord,
 	Item,
+	NotificationObject,
 	TerminalSize,
 } from "./generated/protocol.ts";
 
@@ -84,8 +85,33 @@ function isTaggedObject(value: unknown): boolean {
 	return isRecord(value) && typeof value.type === "string";
 }
 
-function isOptionalString(value: unknown): boolean {
+function isOptionalString(value: unknown): value is string | null | undefined {
 	return value === undefined || value === null || typeof value === "string";
+}
+
+/** As in `stead-protocol`, a kind that this build doesn't know becomes `unsupported`. */
+function decodeNotificationObject(
+	value: unknown,
+): NotificationObject | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	switch (value.type) {
+		case "thread":
+			return typeof value.thread_id === "string"
+				? { type: "thread", thread_id: value.thread_id }
+				: undefined;
+		case "run":
+			return typeof value.run_id === "string"
+				? { type: "run", run_id: value.run_id }
+				: undefined;
+		case "needs_you":
+			return typeof value.item_id === "string"
+				? { type: "needs_you", item_id: value.item_id }
+				: undefined;
+		default:
+			return { type: "unsupported" };
+	}
 }
 
 function isStringArray(value: unknown): boolean {
@@ -316,12 +342,23 @@ const CONTROL_FRAME_DECODERS: Record<
 					snapshot_len: frame.snapshot_len,
 				}
 			: undefined,
-	notification_clicked: (frame) =>
-		isTaggedObject(frame.object) &&
-		isOptionalString(frame.needs_you_id) &&
-		isOptionalString(frame.activation_token)
-			? (frame as ControlFrame)
-			: undefined,
+	notification_clicked: (frame) => {
+		const { needs_you_id, activation_token } = frame;
+		const object = decodeNotificationObject(frame.object);
+		if (
+			object === undefined ||
+			!isOptionalString(needs_you_id) ||
+			!isOptionalString(activation_token)
+		) {
+			return undefined;
+		}
+		return {
+			type: "notification_clicked",
+			object,
+			...(typeof needs_you_id === "string" && { needs_you_id }),
+			...(typeof activation_token === "string" && { activation_token }),
+		};
+	},
 	protocol_error: (frame) =>
 		typeof frame.reason === "string" ? (frame as ControlFrame) : undefined,
 };

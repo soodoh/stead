@@ -1134,7 +1134,8 @@ impl MappingState {
     }
 
     /// Whether agents work in the background: Subagents, or anything else that isn't just a command
-    /// or a monitor.
+    /// or a monitor. During a Turn, a Subagent of an earlier one is among them, also on a Harness
+    /// that doesn't report it as such.
     pub fn has_background_agents(&self) -> bool {
         let is_agent = |entry: &BackgroundWork| {
             !matches!(
@@ -1142,7 +1143,12 @@ impl MappingState {
                 BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
             )
         };
-        self.background_entries().iter().any(is_agent) || self.has_subagent_between_turns()
+        let turn_id = self.visible_turn_id();
+        let is_from_earlier = |subagent: &TrackedSubagent| {
+            subagent.is_running() && (turn_id.is_none() || subagent.turn_id.as_ref() != turn_id)
+        };
+        self.background_entries().iter().any(is_agent)
+            || self.subagents.values().any(is_from_earlier)
     }
 
     /// Whether a Subagent runs while no Turn does.

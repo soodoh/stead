@@ -182,7 +182,7 @@ impl Backend {
                 Either::Left((Some(command), _)) => self.obey(command).await,
                 Either::Left((None, _)) => return,
                 Either::Right((Some(Heard::Signal(signal)), _)) => {
-                    if let Some(click) = desktop.clicked(&signal) {
+                    if let Some(click) = desktop.showing.clicked(&signal) {
                         (self.on_click)(click);
                     }
                 }
@@ -222,16 +222,19 @@ impl Backend {
         self.desktop.is_some()
     }
 
-    /// Finds out whether there is a notification server, and what it can do.
-    async fn look_at_server(&mut self) {
+    /// Finds out whether there is a notification server, and what it can do. Returns whether one
+    /// answers.
+    async fn look_at_server(&mut self) -> bool {
         let Some(desktop) = &mut self.desktop else {
-            return;
+            return false;
         };
         let state = match desktop.look_at_server().await {
             Ok(server) => BackendState::Ready { server },
             Err(error) => no_server(&error),
         };
+        let answers = matches!(state, BackendState::Ready { .. });
         set(&self.state, state);
+        answers
     }
 
     async fn obey(&mut self, command: Command) {
@@ -240,11 +243,12 @@ impl Backend {
                 if !self.connected().await {
                     return;
                 }
-                if !matches!(
+                let is_ready = matches!(
                     *self.state.lock().unwrap_or_else(PoisonError::into_inner),
                     BackendState::Ready { .. }
-                ) {
-                    self.look_at_server().await;
+                );
+                if !is_ready && !self.look_at_server().await {
+                    return;
                 }
                 let Some(desktop) = &mut self.desktop else {
                     return;
@@ -274,6 +278,54 @@ struct Shown {
     server: Option<String>,
     object: NotificationObject,
     needs_you_id: Option<String>,
+    /// The token that came for it, right before the click on it.
+    activation_token: Option<String>,
+}
+
+/// Every notification that shows, as far as the servers have said.
+///
+/// A signal says which notification it is about by its id. The same id can be another program's, or
+/// one that another server gave out, and those signals come here too. So it takes the id and the
+/// server.
+#[derive(Default)]
+struct Showing(Vec<Shown>);
+
+impl Showing {
+    fn about(&self, object: &NotificationObject) -> Option<&Shown> {
+        self.0.iter().find(|shown| shown.object == *object)
+    }
+
+    /// Takes in a signal of a server's, and returns the click that it stands for, if it does.
+    fn clicked(&mut self, signal: &Message) -> Option<NotificationClicked> {
+        let header = signal.header();
+        let server = header.sender().map(|sender| sender.as_str());
+        let body = signal.body();
+        let is_it = |shown: &Shown, id| shown.id == id && shown.server.as_deref() == server;
+        match header.member()?.as_str() {
+            "ActivationToken" => {
+                let (id, token): (u32, String) = body.deserialize().ok()?;
+                let shown = self.0.iter_mut().find(|shown| is_it(shown, id))?;
+                shown.activation_token = Some(token);
+                None
+            }
+            "ActionInvoked" => {
+                let (id, action): (u32, String) = body.deserialize().ok()?;
+                let shown = self.0.iter_mut().find(|shown| is_it(shown, id))?;
+                let activation_token = shown.activation_token.take();
+                (action == DEFAULT_ACTION).then(|| NotificationClicked {
+                    object: shown.object.clone(),
+                    needs_you_id: shown.needs_you_id.clone(),
+                    activation_token,
+                })
+            }
+            "NotificationClosed" => {
+                let (id, _reason): (u32, u32) = body.deserialize().ok()?;
+                self.0.retain(|shown| !is_it(shown, id));
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A connection to the session bus.
@@ -282,9 +334,7 @@ struct Desktop {
     heard: Pin<Box<dyn stream::Stream<Item = Heard> + Send>>,
     /// Whether the server takes markup in a body, so that plain text has to be escaped.
     takes_markup: bool,
-    shown: Vec<Shown>,
-    /// The token that came for the notification with this id, right before the click on it.
-    activation: Option<(u32, String)>,
+    showing: Showing,
 }
 
 impl Desktop {
@@ -304,8 +354,7 @@ impl Desktop {
             server,
             heard: Box::pin(heard),
             takes_markup: false,
-            shown: Vec::new(),
-            activation: None,
+            showing: Showing::default(),
         })
     }
 
@@ -323,7 +372,7 @@ impl Desktop {
         );
         let answer = bus.await.ok();
         let now: Option<String> = answer.and_then(|answer| answer.body().deserialize().ok());
-        self.shown.retain(|shown| shown.server == now);
+        self.showing.0.retain(|shown| shown.server == now);
         now.is_some()
     }
 
@@ -331,7 +380,9 @@ impl Desktop {
     async fn look_at_server(&mut self) -> zbus::Result<String> {
         let (name, _vendor, version, _spec): (String, String, String, String) =
             self.server.call("GetServerInformation", &()).await?;
-        let capabilities: Vec<String> = self.server.call("GetCapabilities", &()).await?;
+        // One that doesn't say takes plain text.
+        let capabilities = self.server.call("GetCapabilities", &()).await;
+        let capabilities: Vec<String> = capabilities.unwrap_or_default();
         self.takes_markup = capabilities.iter().any(|it| it == "body-markup");
         Ok(format!("{name} {version}"))
     }
@@ -349,8 +400,11 @@ impl Desktop {
         } else {
             body
         };
-        let live = self.shown.iter().find(|shown| shown.object == object);
-        let replaces = live.map_or(0, |shown| shown.id);
+        if self.showing.about(&object).is_some() {
+            // The server may have changed without a word so far.
+            self.keep_what_the_server_shows().await;
+        }
+        let replaces = self.showing.about(&object).map_or(0, |shown| shown.id);
         let hints: HashMap<&str, Variant<'_>> = HashMap::new();
         // The server's own choice of how long it shows.
         let expires = -1_i32;
@@ -372,56 +426,33 @@ impl Desktop {
             .await?;
         let id: u32 = answer.body().deserialize()?;
         let server = answer.header().sender().map(ToString::to_string);
-        self.shown
+        self.showing
+            .0
             .retain(|shown| shown.id != id && shown.object != object);
-        self.shown.push(Shown {
+        self.showing.0.push(Shown {
             id,
             server,
             object,
             needs_you_id,
+            activation_token: None,
         });
         Ok(())
     }
 
     async fn close(&mut self, object: &NotificationObject) {
-        let Some(at) = self.shown.iter().position(|shown| shown.object == *object) else {
+        if self.showing.about(object).is_none() {
+            return;
+        }
+        // The server may have changed without a word so far.
+        self.keep_what_the_server_shows().await;
+        let Some(id) = self.showing.about(object).map(|shown| shown.id) else {
             return;
         };
-        let Shown { id, .. } = self.shown.swap_remove(at);
+        self.showing.0.retain(|shown| shown.id != id);
         let closed: zbus::Result<()> = self.server.call("CloseNotification", &id).await;
         if let Err(error) = closed {
             // Some servers refuse one that the user has closed already.
             tracing::debug!(%error, "cannot take a notification away");
-        }
-    }
-
-    /// Takes in a signal of the server's, and returns the click that it stands for, if it does.
-    fn clicked(&mut self, signal: &Message) -> Option<NotificationClicked> {
-        let header = signal.header();
-        let body = signal.body();
-        match header.member()?.as_str() {
-            "ActivationToken" => {
-                self.activation = body.deserialize().ok();
-                None
-            }
-            "ActionInvoked" => {
-                let (id, action): (u32, String) = body.deserialize().ok()?;
-                let activation = self.activation.take();
-                let shown = self.shown.iter().find(|shown| shown.id == id)?;
-                (action == DEFAULT_ACTION).then(|| NotificationClicked {
-                    object: shown.object.clone(),
-                    needs_you_id: shown.needs_you_id.clone(),
-                    activation_token: activation
-                        .filter(|(for_id, _)| *for_id == id)
-                        .map(|(_, token)| token),
-                })
-            }
-            "NotificationClosed" => {
-                let (id, _reason): (u32, u32) = body.deserialize().ok()?;
-                self.shown.retain(|shown| shown.id != id);
-                None
-            }
-            _ => None,
         }
     }
 }
@@ -738,9 +769,19 @@ mod tests {
             }
         );
 
-        // Another program's, another action, and one that the user closed first are no clicks.
-        server.send(Signal::ActivationToken(1, "for another"));
+        // Another program's in between doesn't get in the way.
+        server.send(Signal::ActivationToken(2, "mine"));
+        server.send(Signal::ActivationToken(7, "another's"));
         server.send(Signal::ActionInvoked(7, "default"));
+        server.send(Signal::NotificationClosed(7));
+        server.send(Signal::ActionInvoked(2, "default"));
+        let click = clicks.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(click.object, thread("b"));
+        assert_eq!(click.activation_token.as_deref(), Some("mine"));
+
+        // Another program's, another action, and one that the user closed first are no clicks.
+        server.send(Signal::ActionInvoked(7, "default"));
+        server.send(Signal::ActivationToken(2, "used up"));
         server.send(Signal::ActionInvoked(2, "other"));
         server.send(Signal::NotificationClosed(1));
         server.send(Signal::ActionInvoked(1, "default"));
@@ -753,6 +794,35 @@ mod tests {
                 activation_token: None,
             }
         );
+    }
+
+    #[test]
+    fn a_signal_of_another_server_is_about_another_notification() {
+        let signal = |server: &'static str, member: &'static str, body: (u32, &str)| {
+            let signal = Message::signal(PATH, NAME, member).sender(server);
+            signal.build(&body).unwrap()
+        };
+        let closed = |server: &'static str| {
+            let signal = Message::signal(PATH, NAME, "NotificationClosed").sender(server);
+            signal.build(&(1_u32, 2_u32)).unwrap()
+        };
+        let mut showing = Showing(vec![Shown {
+            id: 1,
+            server: Some(":1.10".to_owned()),
+            object: thread("a"),
+            needs_you_id: None,
+            activation_token: None,
+        }]);
+        for member in ["ActivationToken", "ActionInvoked"] {
+            let heard = showing.clicked(&signal(":1.20", member, (1, "default")));
+            assert_eq!(heard, None);
+        }
+        assert_eq!(showing.clicked(&closed(":1.20")), None);
+
+        let clicked = showing.clicked(&signal(":1.10", "ActionInvoked", (1, "default")));
+        assert_eq!(clicked.unwrap().activation_token, None);
+        assert_eq!(showing.clicked(&closed(":1.10")), None);
+        assert!(showing.0.is_empty());
     }
 
     #[test]

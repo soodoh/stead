@@ -56,13 +56,17 @@ pub struct Notification {
 
 impl From<&Event> for Notification {
     fn from(event: &Event) -> Self {
-        let subject = first_line(&event.subject).unwrap_or_default();
-        let title = match &event.environment {
-            Some(environment) => format!("{subject} ({environment})"),
-            None => subject,
+        let suffix = match &event.environment {
+            Some(environment) => format!(" ({environment})"),
+            None => String::new(),
         };
+        let left = MAX_LINE_CHARS.saturating_sub(suffix.chars().count());
+        let title = first_line(&event.subject, left).unwrap_or_default() + &suffix;
         let lines = [Some(event.reason.as_str()), event.last_message.as_deref()];
-        let lines: Vec<String> = lines.into_iter().flatten().filter_map(first_line).collect();
+        let lines = lines.into_iter().flatten();
+        let lines: Vec<String> = lines
+            .filter_map(|line| first_line(line, MAX_LINE_CHARS))
+            .collect();
         Self {
             kind: event.kind,
             object: event.object.clone(),
@@ -216,13 +220,13 @@ fn address(sink: usize, recipient: &Recipient) -> Address {
     }
 }
 
-/// The first line of `text` that has something on it, cut short with an ellipsis if it is long.
-fn first_line(text: &str) -> Option<String> {
+/// The first line of `text` that has something on it, cut to `max_chars` with an ellipsis.
+fn first_line(text: &str, max_chars: usize) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    if line.chars().count() <= MAX_LINE_CHARS {
+    if line.chars().count() <= max_chars {
         return Some(line.to_owned());
     }
-    let start: String = line.chars().take(MAX_LINE_CHARS - 1).collect();
+    let start: String = line.chars().take(max_chars.saturating_sub(1)).collect();
     Some(format!("{}…", start.trim_end()))
 }
 
@@ -570,6 +574,11 @@ mod tests {
         assert_eq!(
             text(&finished).1,
             format!("Turn finished\n{}", "é".repeat(200))
+        );
+        finished.subject = "é".repeat(200);
+        assert_eq!(
+            text(&finished).0,
+            format!("{}… (docker-host)", "é".repeat(185))
         );
         finished.last_message = Some(" \n ".to_owned());
         assert_eq!(text(&finished).1, "Turn finished");
