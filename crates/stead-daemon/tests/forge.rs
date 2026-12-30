@@ -829,12 +829,19 @@ fn a_close_that_steady_missed_counts_unless_it_was_before_the_thread() {
     assert_eq!(steady.to_archive(&thread), closed_at);
     let second = steady.create_on("feat/two");
     steady.card_in(&second, 2, PullRequestState::Merged);
-    let second_archived = steady
+    // Read archived and pending-close state in one snapshot so the auto-archive monitor cannot
+    // archive `second` between the two checks.
+    let (second_archived, second_to_archive) = steady
         .steady
         .database()
-        .read(|c| db_threads::is_archived(c, &second.id))
+        .read(|c| {
+            Ok((
+                db_threads::is_archived(c, &second.id)?,
+                links::pull_requests_closed_at(c, &second.id)?,
+            ))
+        })
         .unwrap();
-    assert!(second_archived || steady.to_archive(&second) == closed_at);
+    assert!(second_archived || second_to_archive == closed_at);
     let third = steady.create_on("feat/three");
     assert!(steady.card_in(&third, 3, PullRequestState::Merged).owned);
     assert_eq!(steady.to_archive(&third), None);
