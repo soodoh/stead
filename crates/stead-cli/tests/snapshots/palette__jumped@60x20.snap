@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/palette.rs
+---
+" ≡ docs / Docs retry investigation               i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"┃                                         ╰────────────────╯"
+"┃                                                           "
+"┃  Worked ⌄                                                 "
+"┃    Ran 1 command ⌄                                        "
+"█    ✓ $ rg backoff                                         "
+"█      │ retry_backoff_ms=500                               "
+"┃                                                           "
+"┃  Done checking.                                           "
+"┃                                                           "
+"┃                                        ╭─────────────────╮"
+"┃                                        │ Second question │"
+"┃                                        ╰─────────────────╯"
+"┃                                                           "
+"┃  Final reply.                                             "
+"────────────────────────────────────────────────────────────"
+" ›                                                          "
+" connected · idle                                   C-c quit"
+" docs  ● local  1/1   1 󰍪   Switched to docs        F1 keys "

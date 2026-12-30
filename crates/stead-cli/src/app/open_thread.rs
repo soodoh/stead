@@ -28,6 +28,30 @@ const READ_AFTER: Duration = Duration::from_millis(500);
 /// How long the output of a command stays once it has ended, so that it doesn't blink away.
 const LINGER: Duration = Duration::from_millis(700);
 
+/// What the open Thread was opened to jump to, until it arrives and the cursor lands on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Sought {
+    /// An approval or question request from Needs you.
+    Request(ItemId),
+    /// A matching item from a Thread search hit.
+    Item(ItemId),
+}
+
+impl Sought {
+    pub(super) fn item(&self) -> &ItemId {
+        match self {
+            Self::Request(id) | Self::Item(id) => id,
+        }
+    }
+
+    pub(super) fn missing_message(&self) -> &'static str {
+        match self {
+            Self::Request(_) => "The request isn't in the conversation",
+            Self::Item(_) => "The item isn't in the conversation",
+        }
+    }
+}
+
 /// The Thread whose conversation shows.
 #[derive(Debug)]
 pub(super) struct OpenThread {
@@ -49,8 +73,8 @@ pub(super) struct OpenThread {
     pub(super) subagents: Vec<SubagentReading>,
     /// The seq of the last entry of the log.
     pub(super) head: u64,
-    /// The request that the Thread was opened for, until the cursor is on it.
-    pub(super) sought_request: Option<ItemId>,
+    /// The request or search hit that the Thread was opened for, until the cursor is on it.
+    pub(super) sought: Option<Sought>,
     /// Whether the user went back past the first message that is loaded, for an older one.
     pub(super) recalling: bool,
     /// The messages sent from here that aren't in the log yet.
@@ -107,7 +131,7 @@ impl OpenThread {
             main: Reading::default(),
             subagents: Vec::new(),
             head: 0,
-            sought_request: None,
+            sought: None,
             recalling: false,
             sent: Vec::new(),
             marked: 0,

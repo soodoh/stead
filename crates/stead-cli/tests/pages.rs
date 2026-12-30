@@ -226,7 +226,7 @@ fn the_command_palette_opens_pages_and_tabs() {
     let mut driver = start(&steady, ClientState::default());
     click_on(&mut driver, "Command Palette");
     assert_app_snapshots!(driver, "palette");
-    press(&mut driver, "store");
+    press(&mut driver, ">store");
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "stead / Workflows");
     assert_eq!(driver.app().remembered().page_tabs["workflows"], "store");

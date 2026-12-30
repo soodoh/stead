@@ -6,6 +6,7 @@ use stead_protocol::terminal::TerminalOnExit;
 use stead_protocol::thread_log::{ItemId, ThreadId};
 
 use super::index::NeedsYouRecord;
+use super::open_thread::Sought;
 use super::outline::{Group, Outline, Row};
 use super::{App, Effect, Focus, Launch, PopupPlace, ViewState};
 use crate::config::View;
@@ -122,7 +123,7 @@ impl App {
                 let open = self.thread.as_mut().filter(|open| open.id == thread_id);
                 if let Some(open) = open.filter(|_| is_request) {
                     // Steady keeps the record under the id of the request's item.
-                    open.sought_request = Some(ItemId::new(id));
+                    open.sought = Some(Sought::Request(ItemId::new(id)));
                     self.set_focus(Focus::Conversation);
                 }
                 effects
