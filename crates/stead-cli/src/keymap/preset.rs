@@ -165,6 +165,11 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
         "t",
         Action::ToggleUsageUnit,
     ),
+    (
+        &[Context::OnPage(Page::Usage)],
+        "m",
+        Action::ToggleUsageBreakdown,
+    ),
     (&[Context::Settings], "o", Action::OverrideSetting),
     (&[Context::Settings], "x", Action::ClearSetting),
     (&[Context::Settings], "a", Action::AddProfile),

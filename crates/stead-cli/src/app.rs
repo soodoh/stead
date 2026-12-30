@@ -2298,6 +2298,7 @@ impl App {
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
             Action::ToggleUsageUnit => self.toggle_usage_unit(),
+            Action::ToggleUsageBreakdown => self.toggle_usage_breakdown(),
             Action::EditInEditor => return self.edit_selected_file(),
             Action::Find if self.focus == Focus::Conversation => self.start_find(),
             Action::FindNext => return self.step_find(true).into_iter().collect(),

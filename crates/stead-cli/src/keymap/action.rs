@@ -74,6 +74,7 @@ actions! {
     FilterPage "filter_page" "Filter the page",
     OpenLink "open_link" "Open the link in the browser",
     ToggleUsageUnit "toggle_usage_unit" "Switch between cost and tokens",
+    ToggleUsageBreakdown "toggle_usage_breakdown" "Switch between Model and Day",
 
     // Settings
     ConversationSettings "conversation_settings" "What the conversation shows",
