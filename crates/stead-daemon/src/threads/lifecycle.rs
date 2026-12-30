@@ -323,7 +323,11 @@ pub fn rename(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
-    threads::set_title_by_user(tx, thread_id, title.as_deref())?;
+    if threads::set_title_by_user(tx, thread_id, title.as_deref())?
+        && let Some(title) = title.as_deref()
+    {
+        crate::titles::push_to_harness(tx, thread_id, title, now)?;
+    }
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadRenamed))
 }
@@ -515,6 +519,7 @@ fn archive_thread(
 ) -> rusqlite::Result<()> {
     threads::set_pinned(tx, thread_id, false)?;
     threads::set_archived_at(tx, thread_id, Some(now))?;
+    threads::clear_auto_title_pending(tx, thread_id)?;
     db_terminals::delete_by_thread(tx, thread_id, now)?;
     db_terminals::delete_ephemeral_by_thread(tx, thread_id, now)?;
     usage_limits::cancel(tx, thread_id, false, now)?;

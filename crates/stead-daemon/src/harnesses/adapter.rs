@@ -8,8 +8,8 @@ use stead_harness::catalogue::{Harness, Protocol};
 #[cfg(feature = "test-support")]
 use stead_harness::fake::FakeAdapter;
 use stead_harness::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchProfile, ProbeKind, ProbeLaunchRequest,
-    ProbeReport, SignInLaunchRequest,
+    HeadlessLaunchRequest, HeadlessSession, LaunchProfile, OneShotLaunchRequest, ProbeKind,
+    ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
@@ -354,6 +354,19 @@ impl HarnessAdapter {
         request: &SignInLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         with!(self, adapter => adapter.sign_in_launch_spec(request))
+    }
+
+    /// [`Adapter::one_shot_launch_spec`].
+    pub fn one_shot_launch_spec(
+        &self,
+        request: &OneShotLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        with!(self, adapter => adapter.one_shot_launch_spec(request))
+    }
+
+    /// [`Adapter::parse_one_shot`].
+    pub fn parse_one_shot(&self, stdout: &[u8]) -> Result<String, OutputError> {
+        with!(self, adapter => adapter.parse_one_shot(stdout))
     }
 
     /// [`Adapter::probe_launch_spec`].

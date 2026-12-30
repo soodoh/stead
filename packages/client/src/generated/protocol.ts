@@ -340,7 +340,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
 
 /**
  * One fuzzy file-path match returned by [`RequestBody::FileSearch`].
@@ -1855,7 +1855,11 @@ thread_id: ThreadId,
 /**
  * Its new title: not blank and at most [`MAX_TITLE_LEN`] bytes long, or `None` to clear.
  */
-title?: string | null, } | { "type": "worktree_prune", 
+title?: string | null, } | { "type": "thread_regenerate_title", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "worktree_prune", 
 /**
  * Preview what would be removed and why each remaining Worktree is kept, without
  * deleting anything.
@@ -2209,7 +2213,7 @@ labeled_turns?: Array<DiffTurnLabel> | null, } | { "type": "thread_setup_retried
 /**
  * When Steady will try to resume the Thread.
  */
-resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_linked" } | { "type": "worktree_pruned", 
+resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_title_regenerate_requested" } | { "type": "thread_linked" } | { "type": "worktree_pruned", 
 /**
  * Whether this was a dry run (nothing was deleted).
  */

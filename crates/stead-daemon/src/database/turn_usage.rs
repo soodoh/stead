@@ -1,7 +1,7 @@
 //! Per-Turn token and cost usage stored in SQLite (`turn_usage`) for the Cost & tokens page
 //! (#86). Usage is never written to the Thread log.
 
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
@@ -121,6 +121,23 @@ pub fn in_range(
         )?
         .query_map(params![start.unix_millis(), end.unix_millis()], decode)?
         .collect()
+}
+
+/// The most recent non-empty `model` recorded for `(thread_id, profile)`, if any.
+pub fn latest_model_for_profile(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    profile: &str,
+) -> rusqlite::Result<Option<String>> {
+    connection
+        .prepare_cached(
+            "SELECT model FROM turn_usage
+             WHERE thread_id = ?1 AND profile = ?2 AND trim(model) <> ''
+             ORDER BY id DESC
+             LIMIT 1",
+        )?
+        .query_row(params![thread_id.as_str(), profile], |row| row.get(0))
+        .optional()
 }
 
 /// Every `turn_usage` row in the database, oldest first.

@@ -470,6 +470,7 @@ describe("ClientSession (sans-IO core)", () => {
 			{ type: "thread_set_draft", thread_id },
 			{ type: "thread_rename", thread_id, title: "title" },
 			{ type: "thread_rename", thread_id },
+			{ type: "thread_regenerate_title", thread_id },
 			{ type: "worktree_prune" },
 			{ type: "worktree_prune", dry_run: true },
 		] satisfies RequestBody[]) {

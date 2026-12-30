@@ -15,6 +15,8 @@
 //! - [`needs_you`]: what waits on the user, and its Environment index records;
 //! - [`notifications`]: notification facts emitted by Steady;
 //! - [`terminals`]: Terminals, PTY holders, sizing, palette propagation and Restart;
+//! - [`text_generation`]: one-shot text generation over a short-lived pipe holder;
+//! - [`titles`]: automatic Thread titles, single refinement, fallback and regeneration;
 //! - [`view_activity`]: in-memory tracking of open Views across connected clients;
 //! - [`worktrees`]: where new Threads work, and making, setting up and naming Worktrees;
 //! - [`checkpoints`]: hidden git-ref checkpoints, safe file Rewind, cleanup and unified diffs;
@@ -74,7 +76,9 @@ pub mod start;
 pub mod startup;
 pub mod t3_store;
 pub mod terminals;
+pub mod text_generation;
 pub mod threads;
+pub mod titles;
 pub mod upgrade;
 pub mod usage_limits;
 pub mod usage_report;

@@ -1121,6 +1121,80 @@ impl TurnSpec {
     }
 }
 
+/// One scripted response for a one-shot text-generation invocation (`-p --output-format json` on
+/// Claude or `--print --mode json` on pi).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OneShotSpec {
+    /// Optional substring the received prompt must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_prompt_contains: Option<String>,
+    /// Optional model string expected from `--model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_model: Option<String>,
+    /// Text returned on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    /// Error text returned as an API/generation error (`is_error: true` on Claude, `stopReason: "error"` on pi).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Exit status code (defaults to `0`).
+    #[serde(default)]
+    pub exit_code: i32,
+    /// Optional delay in milliseconds before printing the result.
+    #[serde(default)]
+    pub delay_ms: u64,
+    /// When `true`, prints malformed non-JSON stdout to exercise failure fallback.
+    #[serde(default)]
+    pub malformed: bool,
+}
+
+impl OneShotSpec {
+    /// Creates a successful one-shot response returning `text`.
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            result: Some(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a failing one-shot response reporting `error`.
+    pub fn err(error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a one-shot response printing malformed non-JSON stdout.
+    pub fn malformed() -> Self {
+        Self {
+            malformed: true,
+            ..Self::default()
+        }
+    }
+
+    /// Requires the received prompt to contain `substring`.
+    #[must_use]
+    pub fn expecting_prompt(mut self, substring: impl Into<String>) -> Self {
+        self.expect_prompt_contains = Some(substring.into());
+        self
+    }
+
+    /// Requires `--model` to equal `model`.
+    #[must_use]
+    pub fn expecting_model(mut self, model: impl Into<String>) -> Self {
+        self.expect_model = Some(model.into());
+        self
+    }
+
+    /// Delays printing the result by `delay_ms` milliseconds.
+    #[must_use]
+    pub fn after_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+}
+
 /// Top-level scenario script driving deterministic `stead-fake-harness` responses over stdio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
@@ -1165,6 +1239,9 @@ pub struct Scenario {
     /// (`--resume`, `--session`, or ACP `session/resume`/`session/load`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_turns: Vec<TurnSpec>,
+    /// Ordered scripted responses for one-shot text-generation invocations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_shots: Vec<OneShotSpec>,
     /// Optional JSON file persisting Turn cursor, session entries/history, and settings across
     /// crash-and-resume invocations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1205,6 +1282,7 @@ impl Default for Scenario {
             on_start: Vec::new(),
             turns: Vec::new(),
             resume_turns: Vec::new(),
+            one_shots: Vec::new(),
             state_file: None,
             pi: PiConfigSpec::default(),
             acp: AcpConfigSpec::default(),
@@ -1258,6 +1336,13 @@ impl Scenario {
     #[must_use]
     pub fn with_turn(mut self, turn: TurnSpec) -> Self {
         self.turns.push(turn);
+        self
+    }
+
+    /// Appends a scripted [`OneShotSpec`] to this scenario.
+    #[must_use]
+    pub fn with_one_shot(mut self, one_shot: OneShotSpec) -> Self {
+        self.one_shots.push(one_shot);
         self
     }
 
