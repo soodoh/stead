@@ -95,6 +95,7 @@ impl Internal {
     fn options(&self, home: &Home) -> Options {
         Options {
             requests: Arc::new(self.clone()),
+            auto_titles: true,
             ..home.options()
         }
     }
@@ -116,6 +117,7 @@ impl Internal {
 fn base_options(home: &Home) -> Options {
     Options {
         requests: Arc::new(SteadyRequests),
+        auto_titles: true,
         ..home.options()
     }
 }
@@ -257,6 +259,7 @@ done"#,
 
 #[test]
 fn turn_one_generates_title_on_claude_haiku_pushes_rename_and_renames_worktree() {
+    assert!(Options::default().auto_titles);
     let home = Home::new();
     let repo = init_git_repo(&home.root().join("repo"));
     let scenario = Scenario::claude()
@@ -1442,6 +1445,7 @@ fn one_shot_holder_is_reaped_on_startup_recovery() {
         spawn,
     );
     let spawned = spawn_detached(&request).unwrap();
+    let holder_pid = i32::try_from(spawned.pid).unwrap();
     fs::write(&spool_tmp, b"partial").unwrap();
 
     let stale_id = HolderId::new("01KCRT0000ONESHOT000000002").unwrap();
@@ -1495,11 +1499,15 @@ fn one_shot_holder_is_reaped_on_startup_recovery() {
     let steady = home.start(base_options(&home));
     wait_for("leftover one-shot holder reaped", || {
         let rows = steady.database().read(holders::one_shot).unwrap();
+        // SAFETY: signal 0 only probes whether the holder process still exists.
+        let process_gone = unsafe { libc::kill(holder_pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         (rows.is_empty()
             && home.holder_sockets().is_empty()
             && home.spools().is_empty()
-            && !spool_tmp.exists())
-        .then_some(())
+            && !spool_tmp.exists()
+            && process_gone)
+            .then_some(())
     });
 }
 
@@ -1843,4 +1851,104 @@ fn regenerate_aba_and_archive_during_in_flight_initial() {
             .title,
         None
     );
+}
+
+#[test]
+fn rewind_clears_in_flight_refine_so_stale_result_is_dropped() {
+    for (label, stale_response) in [("new_title", "Stale topic A refine"), ("keep", "KEEP")] {
+        let home = Home::new();
+        let scenario = Scenario::claude()
+            .with_turn(says("t1"))
+            .with_turn(says("t2"))
+            .with_turn(says("t3"))
+            .with_turn(says("t4"))
+            .with_turn(says("t5"))
+            .with_one_shot(OneShotSpec::ok("Topic A initial"))
+            .with_one_shot(OneShotSpec::ok(stale_response).after_ms(450))
+            .with_one_shot(OneShotSpec::ok("Topic B refined"));
+        let _claude = FakeClaude::install(&home, &scenario);
+        let steady = home.start(base_options(&home));
+        let (client, _) = home.connect();
+        let index = client.subscribe_environment_index();
+        let thread = create_thread(&client, home.root(), None, None, None);
+        let follower = Follower::follow(client, thread.id.clone());
+        let stdin_log = home.root().join("fake/stdin.jsonl");
+
+        follower.send("Topic A 1");
+        let after_t1 = follower.wait_for_turns(1);
+        wait_for_title(&follower.client, index, &thread.id, "Topic A initial");
+        let t1_assistant = after_t1
+            .iter()
+            .find(|item| matches!(&item.kind, ItemKind::AssistantMessage { text } if text == "t1"))
+            .unwrap()
+            .id
+            .clone();
+
+        follower.send("Topic A 2");
+        follower.wait_for_turns(2);
+        follower.send("Topic A 3");
+        follower.wait_for_turns(3);
+        wait_for("in-flight refine started", || {
+            (one_shot_entries(&stdin_log).len() >= 2).then_some(())
+        });
+
+        let rewind = follower.client.request(RequestBody::ThreadRewind {
+            thread_id: thread.id.clone(),
+            target_item_id: t1_assistant,
+            mode: RewindMode::ConversationOnly,
+        });
+        assert!(matches!(
+            outcome(&follower.client, rewind),
+            Outcome::Result(ResponseBody::ThreadRewound { .. })
+        ));
+        let right_after = steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(right_after.pending, None, "{label}");
+        assert_eq!(right_after.checked_count, 1, "{label}");
+
+        // Wait until the pre-rewind one-shot holder exits and `apply_result` finishes.
+        wait_for("in-flight refine holder exited", || {
+            let one_shots = steady.database().read(holders::one_shot).unwrap();
+            let thread_sockets = steady
+                .database()
+                .read(|c| holders::of_thread(c, &thread.id))
+                .unwrap()
+                .into_iter()
+                .filter(|h| h.paths.socket.exists())
+                .count();
+            (one_shots.is_empty() && home.holder_sockets().len() == thread_sockets).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+
+        let after_stale = steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_stale.title.as_deref(),
+            Some("Topic A initial"),
+            "{label}"
+        );
+        assert!(!after_stale.refined, "{label}");
+        assert_eq!(after_stale.checked_count, 1, "{label}");
+        assert_eq!(after_stale.pending, None, "{label}");
+
+        // Two new requests on Topic B bring eligible count back to 3 and trigger refinement.
+        follower.send("Topic B rewrite payments");
+        follower.wait_for_turns(4);
+        follower.send("Topic B add billing tests");
+        follower.wait_for_turns(5);
+        wait_for_title(&follower.client, index, &thread.id, "Topic B refined");
+        let final_state = steady
+            .database()
+            .read(|c| db_threads::title_state(c, &thread.id))
+            .unwrap()
+            .unwrap();
+        assert!(final_state.refined, "{label}");
+        assert_eq!(final_state.checked_count, 3, "{label}");
+    }
 }

@@ -261,6 +261,11 @@ struct HolderGuard<'a> {
     holder_id: HolderId,
     paths: HolderPaths,
     client: Option<HolderClient>,
+    /// Whether `read_from(0)` has already been sent on `client`.
+    streaming: bool,
+    /// Whether `Record::Exit` has been observed and `Acknowledge` sent successfully on `client`.
+    exit_acked: bool,
+    /// Whether the holder closed the connection (EOF) and removed its socket after `exit_acked`.
     exited_and_acked: bool,
     spawn_never_started: bool,
 }
@@ -270,15 +275,32 @@ impl HolderGuard<'_> {
         if self.exited_and_acked || self.spawn_never_started {
             return true;
         }
+        let mut fresh_connect = false;
         let mut client = match self.client.take() {
             Some(client) => client,
             None => match HolderClient::connect(&self.paths.socket) {
-                Ok(client) => client,
+                Ok(client) => {
+                    fresh_connect = true;
+                    client
+                }
                 Err(_) => return self.stop_via_socket(),
             },
         };
-        let _ = client.signal(Signal::Kill);
-        let _ = client.read_from(0);
+        if fresh_connect {
+            self.streaming = false;
+            self.exit_acked = false;
+        }
+        if !self.exit_acked {
+            let _ = client.signal(Signal::Kill);
+            if !self.streaming {
+                if client.read_from(0).is_ok() {
+                    self.streaming = true;
+                } else {
+                    client.close();
+                    return self.stop_via_socket();
+                }
+            }
+        }
         let deadline = Instant::now() + KILL_DRAIN_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -287,16 +309,27 @@ impl HolderGuard<'_> {
             }
             match client.next_message_timeout(remaining) {
                 Ok(Some(HolderMessage::Record(rec))) => {
-                    if matches!(rec.record, Record::Exit { .. }) {
-                        let _ = client.acknowledge(rec.seq);
-                        self.exited_and_acked = true;
-                        break;
+                    if !self.exit_acked && matches!(rec.record, Record::Exit { .. }) {
+                        if client.acknowledge(rec.seq).is_ok() {
+                            self.exit_acked = true;
+                        } else {
+                            break;
+                        }
                     }
                 }
                 Ok(Some(HolderMessage::CursorOutOfRange { acknowledged, .. })) => {
-                    let _ = client.read_from(acknowledged);
+                    if client.read_from(acknowledged).is_err() {
+                        break;
+                    }
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => {
+                    if self.exit_acked && !self.paths.socket.exists() {
+                        self.exited_and_acked = true;
+                    }
+                    break;
+                }
+                Err(ClientError::TimedOut) => continue,
+                Err(_) => break,
                 Ok(Some(_)) => {}
             }
         }
@@ -346,6 +379,8 @@ pub(crate) fn reap_one_shot_holders(database: &Database, leftover: Vec<Holder>) 
             holder_id: holder.id,
             paths: holder.paths,
             client: None,
+            streaming: false,
+            exit_acked: false,
             exited_and_acked: false,
             spawn_never_started: false,
         };
@@ -420,6 +455,8 @@ fn run_holder(
         holder_id: holder_id.clone(),
         paths,
         client: None,
+        streaming: false,
+        exit_acked: false,
         exited_and_acked: false,
         spawn_never_started: false,
     };
@@ -454,10 +491,13 @@ fn run_holder(
             .write(move |tx| holders::answered(tx, &id, protocol_version));
     }
 
-    let client = guard.client.as_mut().expect("client just set");
-    client
+    guard
+        .client
+        .as_mut()
+        .expect("client just set")
         .read_from(0)
         .map_err(|error| Error::Failed(format!("cannot read one-shot holder spool: {error}")))?;
+    guard.streaming = true;
 
     let deadline = Instant::now() + context.timeout;
     let mut stdout = Vec::new();
@@ -472,7 +512,12 @@ fn run_holder(
         if remaining.is_zero() {
             return Err(Error::Failed("one-shot generation timed out".to_owned()));
         }
-        match client.next_message_timeout(remaining.min(POLL_SLICE)) {
+        let next = guard
+            .client
+            .as_mut()
+            .expect("client just set")
+            .next_message_timeout(remaining.min(POLL_SLICE));
+        match next {
             Ok(Some(HolderMessage::Record(rec))) => match rec.record {
                 Record::Output {
                     stream: OutputStream::Stdout,
@@ -484,20 +529,43 @@ fn run_holder(
                 } => append_bounded(&mut stderr, &bytes, MAX_STDERR_BYTES),
                 Record::Exit { status } => {
                     exit_status = Some(status);
-                    let _ = client.acknowledge(rec.seq);
-                    guard.exited_and_acked = true;
+                    if guard
+                        .client
+                        .as_mut()
+                        .expect("client just set")
+                        .acknowledge(rec.seq)
+                        .is_ok()
+                    {
+                        guard.exit_acked = true;
+                    } else {
+                        guard.client = None;
+                        break;
+                    }
                 }
                 _ => {}
             },
             Ok(Some(HolderMessage::CursorOutOfRange { acknowledged, .. })) => {
-                client.read_from(acknowledged).map_err(|error| {
-                    Error::Failed(format!("cannot resync one-shot holder spool: {error}"))
-                })?;
+                guard
+                    .client
+                    .as_mut()
+                    .expect("client just set")
+                    .read_from(acknowledged)
+                    .map_err(|error| {
+                        Error::Failed(format!("cannot resync one-shot holder spool: {error}"))
+                    })?;
             }
             Ok(Some(_)) => {}
-            Ok(None) => break,
+            Ok(None) => {
+                if guard.exit_acked && !guard.paths.socket.exists() {
+                    guard.exited_and_acked = true;
+                } else {
+                    guard.client = None;
+                }
+                break;
+            }
             Err(ClientError::TimedOut) => continue,
             Err(error) => {
+                guard.client = None;
                 return Err(Error::Failed(format!(
                     "one-shot holder connection failed: {error}"
                 )));

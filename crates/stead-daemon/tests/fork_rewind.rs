@@ -22,17 +22,12 @@ use stead_protocol::thread::{
 use stead_protocol::thread_log::{HandoffReason, Item, ItemId, ItemKind, ThreadId, TurnOutcome};
 
 const WORK_PROFILE: &str = r#"
-    [titles]
-    auto = false
-    refine = "off"
-
     [profiles.work]
     harness = "claude"
     home = "~/.claude-work"
 "#;
 
 fn options(home: &Home) -> Options {
-    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -75,8 +70,7 @@ fn claude_native_fork_translates_anchors_and_inherits_options() {
     let home = Home::new();
     let claude_home = home.claude().with_file_name("claude-home");
     home.configure(&format!(
-        "{}[profiles.claude]\nharness = \"claude\"\nhome = \"{}\"\n",
-        common::NO_AUTO_TITLES,
+        "[profiles.claude]\nharness = \"claude\"\nhome = \"{}\"\n",
         claude_home.display()
     ));
     let mut initial_scenario = turns(&["First answer", "Second answer"]);
@@ -805,8 +799,7 @@ fn fork_inherits_all_parent_options_including_model_options() {
     scenario.initialize.current_permission_mode = "acceptEdits".to_owned();
     let fake = FakeClaude::install_at(&binary, &scenario);
     home.configure(&format!(
-        "{}[profiles.fake]\nharness = \"fake\"\nbinary_path = \"{}\"\n",
-        common::NO_AUTO_TITLES,
+        "[profiles.fake]\nharness = \"fake\"\nbinary_path = \"{}\"\n",
         binary.display()
     ));
     let _steady = home.start(options(&home));

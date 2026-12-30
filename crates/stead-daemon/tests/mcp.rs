@@ -154,10 +154,6 @@ fn tools_cache_is_sent_on_holder_connect_reconnect_and_profile_change() {
     let claude_path = home.claude();
     home.configure(&format!(
         r#"
-        [titles]
-        auto = false
-        refine = "off"
-
         [profiles.work]
         harness = "claude"
         binary_path = "{}"
@@ -199,10 +195,6 @@ fn tools_cache_is_sent_on_holder_connect_reconnect_and_profile_change() {
     // 3. Renaming and adding Harness profiles pushes a new tools_cache to connected shims.
     home.configure(&format!(
         r#"
-        [titles]
-        auto = false
-        refine = "off"
-
         [profiles.review]
         harness = "claude"
         binary_path = "{0}"

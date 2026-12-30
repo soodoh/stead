@@ -75,6 +75,8 @@ pub fn notifier() -> (Notifier, Notifications) {
 pub struct Context {
     /// Shared dependencies for one-shot text generation (including Steady's database).
     pub generation: text_generation::Context,
+    /// Whether automatic Turn 1 title generation and refinement are enabled.
+    pub auto_titles: bool,
 }
 
 /// Background thread that executes durable `title_pending` jobs one at a time.
@@ -202,13 +204,15 @@ impl Worker {
 
         let should_skip = match job.pending {
             TitlePending::Initial => {
-                !titles_settings.auto
+                !self.context.auto_titles
+                    || !titles_settings.auto
                     || job.state.user_set
                     || job.archived
                     || job.messages.is_empty()
             }
             TitlePending::Refine => {
-                titles_settings.refine != Refine::Once
+                !self.context.auto_titles
+                    || titles_settings.refine != Refine::Once
                     || job.state.user_set
                     || job.state.refined
                     || job.archived

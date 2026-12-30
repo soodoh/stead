@@ -69,6 +69,8 @@ pub struct Context {
     pub worktrees: Arc<Worktrees>,
     /// Steady's caller-bound MCP server.
     pub mcp: Arc<McpServer>,
+    /// Whether automatic Turn 1 title generation and refinement are enabled.
+    pub auto_titles: bool,
 }
 
 #[cfg(test)]
@@ -100,6 +102,7 @@ impl Context {
             upgrader,
             worktrees: Arc::new(worktrees.unwrap()),
             mcp: Arc::new(McpServer::v1()),
+            auto_titles: true,
         }
     }
 }

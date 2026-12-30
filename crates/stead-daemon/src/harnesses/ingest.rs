@@ -162,6 +162,7 @@ pub enum ProcessEnd {
 
 /// Commits a batch from the process that `holder_id` holds, returning any hidden git-ref updates
 /// to write before publishing the committed entries to subscribers.
+#[cfg(test)]
 pub fn apply(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -169,6 +170,21 @@ pub fn apply(
     batch: &Batch,
     profiles: &Profiles,
     now: Timestamp,
+) -> rusqlite::Result<Vec<PendingRefSync>> {
+    apply_with_auto_titles(tx, thread_id, holder_id, batch, profiles, now, true)
+}
+
+/// Commits a batch from the process that `holder_id` holds, controlling whether completed owner
+/// Turns queue automatic titling jobs, and returning any hidden git-ref updates to write before
+/// publishing the committed entries to subscribers.
+pub fn apply_with_auto_titles(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+    batch: &Batch,
+    profiles: &Profiles,
+    now: Timestamp,
+    auto_titles: bool,
 ) -> rusqlite::Result<Vec<PendingRefSync>> {
     for command_id in &batch.written {
         outbox::remove(tx, command_id)?;
@@ -202,6 +218,7 @@ pub fn apply(
         &batch.events,
         batch.saves_session,
         batch.end.is_some(),
+        auto_titles,
         &batch.checkpoints,
         &mut ref_syncs,
         profiles,
@@ -294,6 +311,7 @@ pub fn record_events(
         events,
         saves_session,
         false,
+        true,
         &CheckpointSnapshots::default(),
         &mut ref_syncs,
         profiles,
@@ -312,6 +330,7 @@ fn record_events_with_checkpoints(
     events: &[Event],
     saves_session: bool,
     process_ending: bool,
+    auto_titles: bool,
     checkpoints: &CheckpointSnapshots,
     ref_syncs: &mut Vec<PendingRefSync>,
     profiles: &Profiles,
@@ -393,7 +412,7 @@ fn record_events_with_checkpoints(
             profiles,
             now,
         )?;
-        if has_completed && event.scope.is_none() && turn_was_owner {
+        if auto_titles && has_completed && event.scope.is_none() && turn_was_owner {
             let titles_settings = profiles
                 .settings()
                 .get::<crate::settings::sections::Titles>();

@@ -125,6 +125,10 @@ pub struct Options {
     pub worktree_cleanup_tick: Duration,
     /// Maximum runtime of one text-generation invocation.
     pub text_generation_timeout: Duration,
+    /// Whether automatic Turn 1 title generation and refinement are enabled. Production
+    /// (`Options::default()`) leaves this `true` so `steady.toml` decides; in-process tests that
+    /// don't exercise titling set it to `false`.
+    pub auto_titles: bool,
 }
 
 impl Default for Options {
@@ -147,6 +151,7 @@ impl Default for Options {
             archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
             worktree_cleanup_tick: worktrees::cleanup::DEFAULT_CLEANUP_TICK,
             text_generation_timeout: text_generation::DEFAULT_TIMEOUT,
+            auto_titles: true,
         }
     }
 }
@@ -629,6 +634,7 @@ impl Recovery for Steady {
             upgrader: Arc::clone(&self.upgrader),
             worktrees: Arc::clone(&worktrees),
             mcp: Arc::clone(&self.options.mcp),
+            auto_titles: self.options.auto_titles,
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
         let notifier = self.notifier.clone();
@@ -762,6 +768,7 @@ impl Recovery for Steady {
                     clock: Arc::clone(&self.options.clock),
                     timeout: self.options.text_generation_timeout,
                 },
+                auto_titles: self.options.auto_titles,
             },
             &self.titles_notifier,
             titles_notifications,

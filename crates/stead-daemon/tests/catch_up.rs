@@ -21,7 +21,6 @@ use stead_protocol::thread::ThreadOptions;
 use stead_protocol::thread_log::{Item, ItemKind, Origin, ThreadId};
 
 fn options(home: &Home) -> Options {
-    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()

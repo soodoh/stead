@@ -75,7 +75,6 @@ impl World {
     }
 
     fn start(&self) -> RunningSteady {
-        common::disable_auto_titles(&self.home);
         self.home.start(Options {
             requests: Arc::new(SteadyRequests),
             ..self.home.options()

@@ -1208,7 +1208,6 @@ fn golden_hourly_report_spanning_local_midnight_populates_by_day_and_subhour_dst
 }
 
 fn steady_options(home: &Home) -> Options {
-    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -1229,10 +1228,6 @@ fn steady_usage_report_aggregates_fake_harness_turn_usage_and_applies_filters() 
     let work_home = home.claude().parent().unwrap().join("work-claude");
     home.configure(&format!(
         r#"
-        [titles]
-        auto = false
-        refine = "off"
-
         [profiles.work]
         harness = "claude"
         home = "{}"

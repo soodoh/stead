@@ -1763,6 +1763,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 if self.event.scope.is_none()
                     && !self.state.is_stead_turn
                     && !self.state.last_turn_was_stead
+                    && !self.state.is_stead_message_waiting()
                     && !title.trim().is_empty()
                 {
                     self.updates.title = Some(title.clone());

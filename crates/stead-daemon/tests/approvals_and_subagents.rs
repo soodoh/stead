@@ -33,7 +33,6 @@ use stead_protocol::thread_log::{
 use stead_protocol::{Timestamp, Ulid};
 
 fn options(home: &Home) -> Options {
-    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()

@@ -80,7 +80,7 @@ pub struct Holder {
     pub id: HolderId,
     /// What it holds.
     pub kind: HolderKind,
-    /// The Thread or Terminal this holder runs for.
+    /// The Thread, Terminal, or one-shot invocation this holder runs for.
     pub owner: HolderOwner,
     /// Its socket and its spool.
     pub paths: HolderPaths,

@@ -272,10 +272,6 @@ fn a_newest_plan_too_long_for_the_budget_is_cut_too() {
 
 /// A profile with another Continuation key than `claude`'s, and one of the same key.
 const PROFILES: &str = r#"
-    [titles]
-    auto = false
-    refine = "off"
-
     [profiles.work]
     harness = "claude"
     home = "~/.claude-work"
@@ -291,7 +287,6 @@ const PROFILES: &str = r#"
 "#;
 
 fn options(home: &Home) -> Options {
-    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()

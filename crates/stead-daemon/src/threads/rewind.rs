@@ -384,6 +384,9 @@ fn apply_conversation_rewind(
     let remaining = u64::try_from(crate::titles::eligible_user_messages(tx, thread_id)?.len())
         .unwrap_or(u64::MAX);
     threads::clamp_title_checked_count(tx, thread_id, remaining)?;
+    if !to_mark.is_empty() {
+        threads::set_title_pending(tx, thread_id, None)?;
+    }
 
     if (!to_mark.is_empty() && !stays_in_pending_session) || crosses_session {
         // Supersede any queued Rewind command from an earlier `thread_rewind` before pushing a new
