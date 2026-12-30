@@ -6,7 +6,6 @@
 
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use stead_harness::launch::{ProbeKind, ProbeLaunchRequest, ProbeReport};
 use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo};
 
 use crate::harnesses::adapter::{self, HarnessAdapter};
+use crate::harnesses::direct_command;
 use crate::profile::{HarnessProfile, ProfileError, ProfileSource, Profiles, Variables};
 use crate::projects::git;
 use crate::upgrade::Upgrader;
@@ -218,6 +218,7 @@ fn ask_all<'a>(
 struct Probe {
     adapter: HarnessAdapter,
     spec: LaunchSpec,
+    home_dir: Option<PathBuf>,
 }
 
 impl Probe {
@@ -230,6 +231,7 @@ impl Probe {
         // The catalogue's arguments start the mode that Stead drives the Harness in, in which it
         // may not say its version. So only the profile's own are left.
         launch.extra_args.clone_from(&profile.settings.args);
+        let home_dir = launch.home_dir.clone();
         let request = ProbeLaunchRequest {
             cwd: profiles.user_home(),
             probe: ProbeKind::Version,
@@ -238,7 +240,11 @@ impl Probe {
         let spec = adapter
             .probe_launch_spec(&request)
             .map_err(|error| error.to_string())?;
-        Ok(Self { adapter, spec })
+        Ok(Self {
+            adapter,
+            spec,
+            home_dir,
+        })
     }
 
     fn ask(
@@ -248,20 +254,8 @@ impl Probe {
         is_stopping: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         let spec = &self.spec;
-        let mut command = Command::new(&spec.binary);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::null());
-        for name in crate::MULTIPLEXER_ENV_VARS {
-            command.env_remove(name);
-        }
-        for name in ["HOME", "PATH"] {
-            if let Some(value) = variables(name).filter(|value| !value.is_empty()) {
-                command.env(name, value);
-            }
-        }
-        command.envs(&spec.env);
+        let command = direct_command(spec, self.home_dir.as_deref(), variables)
+            .map_err(|error| error.to_string())?;
         let stdout = git::run_cancellable(
             command,
             // Not its arguments, which go to the log then: a profile's can have a credential.

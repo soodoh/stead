@@ -400,9 +400,9 @@ function hasGlobImport(uses: ParsedUse[], modNames: Set<string>): boolean {
 			if (!item.isGlob) continue;
 			const root = item.segments[0] ?? "";
 			if (EXTERNAL_USE_ROOTS.has(root)) continue;
-			if (item.segments.slice(0, -1).some((seg) => targets.has(seg))) {
-				return true;
-			}
+			// Only the module being globbed: in `common::other::*`, that is `other`, not the hub.
+			const parent = item.segments[item.segments.length - 2];
+			if (parent !== undefined && targets.has(parent)) return true;
 		}
 	}
 	return false;
