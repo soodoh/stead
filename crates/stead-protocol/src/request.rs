@@ -477,6 +477,18 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+    /// Runs Steady's Worktree cleanup sweep and hidden PR head ref pruning on demand. Steady
+    /// answers [`ResponseBody::WorktreePruned`].
+    ///
+    /// When `dry_run` is `true`, nothing is deleted on disk or in git; the response lists what
+    /// would be removed and every kept Worktree with the exact reason it was kept.
+    WorktreePrune {
+        /// Preview what would be removed and why each remaining Worktree is kept, without
+        /// deleting anything.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        dry_run: bool,
+    },
     /// Links a pull request or an issue to a Thread by hand. A pull request that is linked so is
     /// [owned](crate::forge::PullRequestCard::owned) by the Thread from then on, even if an agent
     /// or a workflow had linked it already. Steady answers [`ResponseBody::ThreadLinked`] before
@@ -793,6 +805,7 @@ impl RequestBody {
             | Self::ThreadSetDraft { .. }
             | Self::ThreadRename { .. }
             | Self::ThreadLink { .. }
+            | Self::WorktreePrune { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
             | Self::SubagentSteer { .. }
@@ -906,6 +919,92 @@ pub enum WithdrawalOutcome {
     Withdrawn,
     /// The agent had read it already.
     AlreadyRead,
+}
+
+/// A Steady-created Worktree removed (or eligible for removal in a dry run) by
+/// [`RequestBody::WorktreePrune`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PrunedWorktree {
+    /// The repository's main working tree path.
+    pub repo: String,
+    /// The Worktree's directory path.
+    pub path: String,
+    /// The branch the Worktree was on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whether its local branch was (or would be) deleted because it is merged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+    pub branch_deleted: bool,
+}
+
+/// A Steady-created Worktree kept by [`RequestBody::WorktreePrune`], with the exact reason it was
+/// kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct KeptWorktree {
+    /// The repository's main working tree path.
+    pub repo: String,
+    /// The Worktree's directory path.
+    pub path: String,
+    /// The branch the Worktree is on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Machine-readable reason the Worktree was kept.
+    pub reason: WorktreeKeepReason,
+    /// Human-readable explanation of why the Worktree was kept.
+    pub detail: String,
+}
+
+/// Why a Steady-created Worktree was kept during cleanup.
+///
+/// Later work may add reasons, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorktreeKeepReason {
+    /// The Worktree is being created, recreated, or running its setup command.
+    SetupInProgress,
+    /// At least one Thread using the Worktree has Background work running.
+    BackgroundWork,
+    /// At least one Thread using the Worktree is working, waiting on the user, or has a Terminal
+    /// running a foreground program.
+    ThreadBusy,
+    /// The Worktree has uncommitted changes (staged, unstaged, or untracked non-ignored files).
+    UncommittedChanges,
+    /// The Worktree has commits present on neither its upstream nor its pull request.
+    UnpushedCommits,
+    /// At least one Thread using the Worktree owns a pull request that is still open or whose
+    /// state is not yet known.
+    OpenPullRequest,
+    /// At least one Thread using the Worktree is still active (not archived).
+    ActiveThreads,
+    /// All Threads using the Worktree are archived, but for fewer than
+    /// `worktree.cleanup_after_days`.
+    ArchivedRecently,
+    /// No Thread belongs to the Worktree (for example, a Worktree made for a workflow or kept
+    /// after Thread deletion).
+    NoThreads,
+    /// Steady could not verify the Worktree's git state (for example, the repository is missing
+    /// or git failed), so it kept the Worktree safely.
+    InspectionFailed,
+    /// Removing the Worktree on disk failed, so it remains on disk.
+    RemovalFailed,
+}
+
+/// A hidden `refs/stead/pulls/<n>` ref deleted (or eligible for deletion in a dry run) by
+/// [`RequestBody::WorktreePrune`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PrunedPullRef {
+    /// The repository's main working tree path.
+    pub repo: String,
+    /// Full git ref name, such as `refs/stead/pulls/42`.
+    pub ref_name: String,
+    /// Pull request number.
+    pub number: u64,
 }
 
 /// What a View shows, in a [`RequestBody::ViewActivity`] or [`RequestBody::ViewClose`].
@@ -1174,6 +1273,20 @@ pub enum ResponseBody {
     ThreadRenamed,
     /// The answer to [`RequestBody::ThreadLink`].
     ThreadLinked,
+    /// The answer to [`RequestBody::WorktreePrune`].
+    WorktreePruned {
+        /// Whether this was a dry run (nothing was deleted).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        dry_run: bool,
+        /// Steady-created Worktrees removed by this sweep (or that would be removed in a dry run).
+        removed: Vec<PrunedWorktree>,
+        /// Steady-created Worktrees kept by this sweep, with the exact reason each was kept.
+        kept: Vec<KeptWorktree>,
+        /// Hidden `refs/stead/pulls/<n>` refs deleted by this sweep (or that would be deleted in
+        /// a dry run).
+        pruned_pull_refs: Vec<PrunedPullRef>,
+    },
     /// The answer to [`RequestBody::SubagentStop`].
     SubagentStopRequested,
     /// The answer to [`RequestBody::SubagentBackground`].

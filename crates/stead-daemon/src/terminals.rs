@@ -58,7 +58,7 @@ use crate::profile::{ProfileSource, expand_home};
 use crate::random;
 use crate::settings::sections::{Harness as HarnessSettings, Terminal as TerminalSettings};
 use crate::upgrade::Upgrader;
-use crate::worktrees::{Worktrees, worktree_failed};
+use crate::worktrees::{Worktrees, removing_message, worktree_failed};
 
 mod open;
 mod parked;
@@ -1320,9 +1320,18 @@ impl Terminals {
         let placement = request.placement;
         let ephemeral = request.ephemeral.then(|| record.clone());
         let commit_thread = request.thread_id.clone();
+        let commit_cwd =
+            std::fs::canonicalize(&request.cwd).unwrap_or_else(|_| request.cwd.clone());
         let opened_id = terminal_id.clone();
         let committed = self.inner.context.database.write(
             move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                if let Some(worktree) = db_worktrees::containing(tx, &commit_cwd)?
+                    && worktree.stage == db_worktrees::Stage::Removing
+                {
+                    let req_err = worktree_failed(removing_message(&worktree.path));
+                    record_answer(tx, dedupe, &Outcome::Error(req_err.clone()))?;
+                    return Ok(Err(req_err));
+                }
                 if let Some(thread_id) = &commit_thread
                     && let Err(req_err) = check_thread_not_archived(tx, thread_id)?
                 {
@@ -1559,6 +1568,8 @@ impl Terminals {
                 ))),
             );
         }
+        let canonical_launch_cwd =
+            std::fs::canonicalize(&launch_cwd).unwrap_or_else(|_| launch_cwd.clone());
 
         if let Err(error) = self.park_for_restart(terminal_id, stored.size) {
             return self.record_outcome(key, now, Outcome::Error(error));
@@ -1669,27 +1680,48 @@ impl Terminals {
         let hid_for_tx = new_holder_id.clone();
         let old_id_for_tx = old_holder_id.clone();
         let recorded = outcome.clone();
-        let updated = self.inner.context.database.write(move |tx| {
-            let updated = db_terminals::update_live(tx, &restarted_clone, now)?;
-            if let Some(old_id) = &old_id_for_tx {
-                holders::delete(tx, old_id)?;
-            }
-            if !updated {
-                dedupe::record(tx, &key, now, &Outcome::Error(unknown_terminal()))?;
-                return Ok(false);
-            }
-            holders::started(tx, &hid_for_tx, spawned.pid)?;
-            holders::answered(tx, &hid_for_tx, protocol_version)?;
-            dedupe::record(tx, &key, now, &recorded)?;
-            Ok(true)
-        })?;
-        if !updated {
-            // The Terminal was deleted concurrently while spawning; stop the new holder rather
-            // than resurrecting a deleted Terminal.
+        let updated = self.inner.context.database.write(
+            move |tx| -> rusqlite::Result<Result<(), RequestError>> {
+                if db_terminals::get(tx, &restarted_clone.id)?.is_none() {
+                    if let Some(old_id) = &old_id_for_tx {
+                        holders::delete(tx, old_id)?;
+                    }
+                    let req_err = unknown_terminal();
+                    dedupe::record(tx, &key, now, &Outcome::Error(req_err.clone()))?;
+                    return Ok(Err(req_err));
+                }
+                if let Some(worktree) = db_worktrees::containing(tx, &canonical_launch_cwd)?
+                    && worktree.stage == db_worktrees::Stage::Removing
+                {
+                    let req_err = worktree_failed(removing_message(&worktree.path));
+                    dedupe::record(tx, &key, now, &Outcome::Error(req_err.clone()))?;
+                    return Ok(Err(req_err));
+                }
+                let updated = db_terminals::update_live(tx, &restarted_clone, now)?;
+                if let Some(old_id) = &old_id_for_tx {
+                    holders::delete(tx, old_id)?;
+                }
+                if !updated {
+                    let req_err = unknown_terminal();
+                    dedupe::record(tx, &key, now, &Outcome::Error(req_err.clone()))?;
+                    return Ok(Err(req_err));
+                }
+                holders::started(tx, &hid_for_tx, spawned.pid)?;
+                holders::answered(tx, &hid_for_tx, protocol_version)?;
+                dedupe::record(tx, &key, now, &recorded)?;
+                Ok(Ok(()))
+            },
+        )?;
+        if let Err(req_err) = updated {
+            // The Terminal was deleted or its Worktree began removal concurrently while spawning;
+            // stop the new holder cleanly. For `WorktreeFailed`, leave `TerminalEntry::Starting`
+            // intact so `Starting::drop` restores `EndedWithoutHolder` with parked views preserved.
             client.close();
-            self.inner.entries().remove(terminal_id);
+            if req_err.code == ErrorCode::UnknownTerminal {
+                self.inner.entries().remove(terminal_id);
+            }
             self.abandon_holder(new_holder_id);
-            return Ok(Outcome::Error(unknown_terminal()));
+            return Ok(Outcome::Error(req_err));
         }
 
         let registered =

@@ -10,8 +10,8 @@ use std::fmt::Debug;
 use stead_protocol::Timestamp;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, RequestBody, ResponseBody,
-    RewindMode, WithdrawalOutcome,
+    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, KeptWorktree, PrunedPullRef,
+    PrunedWorktree, RequestBody, ResponseBody, RewindMode, WithdrawalOutcome, WorktreeKeepReason,
 };
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
@@ -1111,5 +1111,130 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
         (ResponseBody::ThreadRenamed, "thread_renamed"),
     ] {
         assert_golden(response, json!({ "type": name }));
+    }
+}
+
+#[test]
+fn worktree_prune_request_and_response_match_the_wire() {
+    let real = RequestBody::WorktreePrune { dry_run: false };
+    assert!(real.mutates());
+    assert_golden(real, json!({ "type": "worktree_prune" }));
+
+    let dry = RequestBody::WorktreePrune { dry_run: true };
+    assert!(dry.mutates());
+    assert_golden(dry, json!({ "type": "worktree_prune", "dry_run": true }));
+
+    assert_golden(
+        ResponseBody::WorktreePruned {
+            dry_run: false,
+            removed: Vec::new(),
+            kept: Vec::new(),
+            pruned_pull_refs: Vec::new(),
+        },
+        json!({
+            "type": "worktree_pruned",
+            "removed": [],
+            "kept": [],
+            "pruned_pull_refs": [],
+        }),
+    );
+
+    assert_golden(
+        ResponseBody::WorktreePruned {
+            dry_run: true,
+            removed: vec![
+                PrunedWorktree {
+                    repo: "/code/stead".to_owned(),
+                    path: "/data/worktrees/stead/stead-merged".to_owned(),
+                    branch: Some("stead/merged".to_owned()),
+                    branch_deleted: true,
+                },
+                PrunedWorktree {
+                    repo: "/code/stead".to_owned(),
+                    path: "/data/worktrees/stead/stead-archived".to_owned(),
+                    branch: Some("stead/archived".to_owned()),
+                    branch_deleted: false,
+                },
+            ],
+            kept: vec![
+                KeptWorktree {
+                    repo: "/code/stead".to_owned(),
+                    path: "/data/worktrees/stead/stead-dirty".to_owned(),
+                    branch: Some("stead/dirty".to_owned()),
+                    reason: WorktreeKeepReason::UncommittedChanges,
+                    detail: "Worktree has uncommitted changes".to_owned(),
+                },
+                KeptWorktree {
+                    repo: "/code/stead".to_owned(),
+                    path: "/data/worktrees/stead/stead-bg".to_owned(),
+                    branch: None,
+                    reason: WorktreeKeepReason::BackgroundWork,
+                    detail: "a Thread using the Worktree has Background work".to_owned(),
+                },
+            ],
+            pruned_pull_refs: vec![PrunedPullRef {
+                repo: "/code/stead".to_owned(),
+                ref_name: "refs/stead/pulls/42".to_owned(),
+                number: 42,
+            }],
+        },
+        json!({
+            "type": "worktree_pruned",
+            "dry_run": true,
+            "removed": [
+                {
+                    "repo": "/code/stead",
+                    "path": "/data/worktrees/stead/stead-merged",
+                    "branch": "stead/merged",
+                    "branch_deleted": true,
+                },
+                {
+                    "repo": "/code/stead",
+                    "path": "/data/worktrees/stead/stead-archived",
+                    "branch": "stead/archived",
+                },
+            ],
+            "kept": [
+                {
+                    "repo": "/code/stead",
+                    "path": "/data/worktrees/stead/stead-dirty",
+                    "branch": "stead/dirty",
+                    "reason": "uncommitted_changes",
+                    "detail": "Worktree has uncommitted changes",
+                },
+                {
+                    "repo": "/code/stead",
+                    "path": "/data/worktrees/stead/stead-bg",
+                    "reason": "background_work",
+                    "detail": "a Thread using the Worktree has Background work",
+                },
+            ],
+            "pruned_pull_refs": [
+                {
+                    "repo": "/code/stead",
+                    "ref_name": "refs/stead/pulls/42",
+                    "number": 42,
+                },
+            ],
+        }),
+    );
+
+    for (reason, name) in [
+        (WorktreeKeepReason::SetupInProgress, "setup_in_progress"),
+        (WorktreeKeepReason::BackgroundWork, "background_work"),
+        (WorktreeKeepReason::ThreadBusy, "thread_busy"),
+        (
+            WorktreeKeepReason::UncommittedChanges,
+            "uncommitted_changes",
+        ),
+        (WorktreeKeepReason::UnpushedCommits, "unpushed_commits"),
+        (WorktreeKeepReason::OpenPullRequest, "open_pull_request"),
+        (WorktreeKeepReason::ActiveThreads, "active_threads"),
+        (WorktreeKeepReason::ArchivedRecently, "archived_recently"),
+        (WorktreeKeepReason::NoThreads, "no_threads"),
+        (WorktreeKeepReason::InspectionFailed, "inspection_failed"),
+        (WorktreeKeepReason::RemovalFailed, "removal_failed"),
+    ] {
+        assert_golden(reason, json!(name));
     }
 }
