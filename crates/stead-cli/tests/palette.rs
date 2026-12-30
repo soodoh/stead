@@ -120,10 +120,10 @@ fn popup_text(driver: &Driver) -> String {
                     }
                     break;
                 }
-                if ch == '│' {
-                    if let Some(end) = tail[ch.len_utf8()..].find('│') {
-                        lines.push(tail[..ch.len_utf8() + end + '│'.len_utf8()].to_owned());
-                    }
+                if ch == '│'
+                    && let Some(end) = tail[ch.len_utf8()..].find('│')
+                {
+                    lines.push(tail[..ch.len_utf8() + end + '│'.len_utf8()].to_owned());
                 }
             }
         } else if let Some(start) = line
