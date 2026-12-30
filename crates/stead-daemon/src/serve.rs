@@ -115,7 +115,7 @@ pub struct Options {
     /// Steady's caller-bound MCP server.
     pub mcp: Arc<McpServer>,
     /// Hears each notification fact once it is committed, besides the user's
-    /// [notifications](crate::notifications).
+    /// [notifications].
     pub on_notification_fact: FactListener,
     /// Makes the sinks that show the user's notifications.
     pub notification_sinks: MakeSinks,

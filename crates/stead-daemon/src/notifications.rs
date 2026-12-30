@@ -5,7 +5,7 @@
 //!   while more is to come of it.
 //! - The [`Monitor`] looks up what a fact is about, and has [`decision`] say what to show and what to
 //!   take away, given the settings and what the user [looks at](crate::view_activity).
-//! - Each [`Sink`](sink::Sink) carries that out in its own way, such as [`freedesktop`] on a Linux
+//! - Each [`Sink`] carries that out in its own way, such as [`freedesktop`] on a Linux
 //!   desktop.
 //! - A click goes through [`clicks`] to the client that the user used last.
 //!
