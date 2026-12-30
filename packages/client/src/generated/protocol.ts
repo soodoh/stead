@@ -906,6 +906,32 @@ export type ItemStatus = "pending" | "in_progress" | "completed" | "failed" | "s
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 /**
+ * A Steady-created Worktree kept by [`RequestBody::WorktreePrune`], with the exact reason it was
+ * kept.
+ */
+export type KeptWorktree = { 
+/**
+ * The repository's main working tree path.
+ */
+repo: string, 
+/**
+ * The Worktree's directory path.
+ */
+path: string, 
+/**
+ * The branch the Worktree is on, if any.
+ */
+branch?: string | null, 
+/**
+ * Machine-readable reason the Worktree was kept.
+ */
+reason: WorktreeKeepReason, 
+/**
+ * Human-readable explanation of why the Worktree was kept.
+ */
+detail: string, };
+
+/**
  * A place in a terminal Tab: a Pane, told by its `pane` field, or a split, told by its
  * `split` field.
  */
@@ -1191,6 +1217,46 @@ choices: Array<ChoiceId>, };
  * The id of a [`QuestionPrompt`], unique within its question.
  */
 export type PromptId = string;
+
+/**
+ * A hidden `refs/stead/pulls/<n>` ref deleted (or eligible for deletion in a dry run) by
+ * [`RequestBody::WorktreePrune`].
+ */
+export type PrunedPullRef = { 
+/**
+ * The repository's main working tree path.
+ */
+repo: string, 
+/**
+ * Full git ref name, such as `refs/stead/pulls/42`.
+ */
+ref_name: string, 
+/**
+ * Pull request number.
+ */
+number: number, };
+
+/**
+ * A Steady-created Worktree removed (or eligible for removal in a dry run) by
+ * [`RequestBody::WorktreePrune`].
+ */
+export type PrunedWorktree = { 
+/**
+ * The repository's main working tree path.
+ */
+repo: string, 
+/**
+ * The Worktree's directory path.
+ */
+path: string, 
+/**
+ * The branch the Worktree was on, if any.
+ */
+branch?: string | null, 
+/**
+ * Whether its local branch was (or would be) deleted because it is merged.
+ */
+branch_deleted?: boolean | null, };
 
 /**
  * The pull request badge slot on a [`GitStatusRecord`], populated by the forge.
@@ -1728,7 +1794,12 @@ thread_id: ThreadId,
 /**
  * Its new title: not blank and at most [`MAX_TITLE_LEN`] bytes long, or `None` to clear.
  */
-title?: string | null, } | { "type": "thread_link", 
+title?: string | null, } | { "type": "worktree_prune", 
+/**
+ * Preview what would be removed and why each remaining Worktree is kept, without
+ * deleting anything.
+ */
+dry_run?: boolean | null, } | { "type": "thread_link", 
 /**
  * The Thread.
  */
@@ -2060,7 +2131,24 @@ labeled_turns?: Array<DiffTurnLabel> | null, } | { "type": "thread_setup_retried
 /**
  * When Steady will try to resume the Thread.
  */
-resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_linked" } | { "type": "worktree_pruned", 
+/**
+ * Whether this was a dry run (nothing was deleted).
+ */
+dry_run?: boolean | null, 
+/**
+ * Steady-created Worktrees removed by this sweep (or that would be removed in a dry run).
+ */
+removed: Array<PrunedWorktree>, 
+/**
+ * Steady-created Worktrees kept by this sweep, with the exact reason each was kept.
+ */
+kept: Array<KeptWorktree>, 
+/**
+ * Hidden `refs/stead/pulls/<n>` refs deleted by this sweep (or that would be deleted in
+ * a dry run).
+ */
+pruned_pull_refs: Array<PrunedPullRef>, } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -3320,3 +3408,10 @@ branch?: string | null, } | { "type": "existing_worktree",
  * The worktree's directory: an absolute path on the Environment.
  */
 path: string, };
+
+/**
+ * Why a Steady-created Worktree was kept during cleanup.
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type WorktreeKeepReason = "setup_in_progress" | "background_work" | "thread_busy" | "uncommitted_changes" | "unpushed_commits" | "open_pull_request" | "active_threads" | "archived_recently" | "no_threads" | "inspection_failed" | "removal_failed";

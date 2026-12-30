@@ -23,12 +23,10 @@ use std::time::Duration;
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
-use super::github::GitHub;
 use super::{Forge, ForgeError, Item, LinkKind, Reference, Repository};
 use crate::connections::Clock;
 use crate::database::Database;
 use crate::database::links::{self, BranchNews, News, Target};
-use crate::profile::Variables;
 use crate::projects::git;
 use crate::settings::sections::Archive;
 use crate::settings::watch::LiveSettings;
@@ -79,14 +77,14 @@ pub struct Context {
     pub clock: Clock,
     /// The settings that apply.
     pub settings: LiveSettings,
-    /// Steady's environment, for the login.
-    pub variables: Variables,
     /// Tells which Threads are in a View.
     pub view_activity: Arc<ViewActivityTracker>,
     /// Held off while another program starts.
     pub upgrader: Arc<Upgrader>,
-    /// The base URL of GitHub's API.
-    pub github_api: String,
+    /// The forge client shared with other background tasks (such as Worktree cleanup).
+    pub forge: Arc<dyn Forge>,
+    /// Shared stopping flag owned by the forge client.
+    pub is_stopping: Arc<AtomicBool>,
 }
 
 /// The thread that keeps the links up to date. Dropping it ends it, after the request that it is
@@ -108,16 +106,10 @@ impl Monitor {
         context.view_activity.on_change(move || {
             let _ = views.send(());
         });
-        let is_stopping = Arc::new(AtomicBool::new(false));
-        let github = GitHub::new(
-            &context.github_api,
-            Arc::clone(&context.clock),
-            Arc::clone(&context.variables),
-            Arc::clone(&context.upgrader),
-            Arc::clone(&is_stopping),
-        );
+        let is_stopping = Arc::clone(&context.is_stopping);
+        let forge = Arc::clone(&context.forge);
         let mut state = State {
-            forge: Box::new(github),
+            forge,
             is_stopping: Arc::clone(&is_stopping),
             looks: BTreeMap::new(),
             branches: Shared::default(),
@@ -157,7 +149,7 @@ struct Look {
 
 struct State {
     context: Context,
-    forge: Box<dyn Forge>,
+    forge: Arc<dyn Forge>,
     is_stopping: Arc<AtomicBool>,
     looks: BTreeMap<ThreadId, Look>,
     /// The pull requests from each branch: its repository, the owner of its head, and its name.

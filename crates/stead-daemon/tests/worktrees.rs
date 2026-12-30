@@ -3,6 +3,8 @@
 //! a missing Worktree again, and the setup command.
 
 mod common;
+#[path = "common/github.rs"]
+mod github;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,16 +15,25 @@ use std::thread;
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
-use common::{Home, outcome, wait_for};
+use common::{Home, outcome, wait_for, write_script};
+use github::{FakeGitHub, TOKEN};
 use stead_client::Client;
-use stead_daemon::database::{open_items, terminals as db_terminals, threads as db_threads};
+use stead_daemon::database::links::{self, BranchNews, LinkedBy, News};
+use stead_daemon::database::{
+    WriteTx, open_items, terminals as db_terminals, threads as db_threads,
+    worktrees as db_worktrees,
+};
+use stead_daemon::forge::{Item, LinkKind, PullRequest, Reference, Repository};
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
 use stead_daemon::worktrees::{CreateError, NewWorktree};
 use stead_fake_harness::Scenario;
+use stead_protocol::Timestamp;
+use stead_protocol::git_status::PullRequestState;
 use stead_protocol::layout::TabKind;
 use stead_protocol::request::{
     ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, WithdrawalOutcome,
+    WorktreeKeepReason,
 };
 use stead_protocol::terminal::{TerminalId, TerminalOpen, TerminalOpenPlacement};
 use stead_protocol::thread::{Thread, ThreadState, WorkspaceStrategy};
@@ -1136,4 +1147,1476 @@ fn each_way_to_write_a_base_starts_from_what_it_names() {
     let workspace = new_worktree(Some("refs/heads/HEAD"), None);
     let error = refused(world.try_create(&client, &world.repo, None, workspace));
     assert_eq!(error.code, ErrorCode::WorktreeFailed);
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const GITHUB_REPO: &str = "soodoh/stead";
+
+struct PruneOutcome {
+    dry_run: bool,
+    removed: Vec<stead_protocol::request::PrunedWorktree>,
+    kept: Vec<stead_protocol::request::KeptWorktree>,
+    pruned_pull_refs: Vec<stead_protocol::request::PrunedPullRef>,
+}
+
+fn prune(client: &Client, dry_run: bool) -> PruneOutcome {
+    let request = client.request(RequestBody::WorktreePrune { dry_run });
+    match outcome(client, request) {
+        Outcome::Result(ResponseBody::WorktreePruned {
+            dry_run,
+            removed,
+            kept,
+            pruned_pull_refs,
+        }) => PruneOutcome {
+            dry_run,
+            removed,
+            kept,
+            pruned_pull_refs,
+        },
+        other => panic!("expected WorktreePruned, got {other:?}"),
+    }
+}
+
+fn archive_thread_via_client(client: &Client, thread_id: &ThreadId) {
+    let request = client.request(RequestBody::ThreadArchive {
+        thread_id: thread_id.clone(),
+    });
+    assert_eq!(
+        outcome(client, request),
+        Outcome::Result(ResponseBody::ThreadArchived)
+    );
+}
+
+fn has_local_branch(repo: &Path, name: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ])
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn has_ref(repo: &Path, ref_name: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["show-ref", "--verify", "--quiet", ref_name])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Initializes a repository backed by a local bare `origin.git` aliased as
+/// `git@github.com:Soodoh/Stead.git` so `git` stays local while Steady queries `FakeGitHub`.
+fn init_github_repo(root: &Path, name: &str, origin_name: &str) -> (PathBuf, PathBuf) {
+    let repo = root.join(name);
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit(&repo, "first");
+    let origin = root.join(origin_name);
+    git(root, &["clone", "-q", "--bare", utf8(&repo), utf8(&origin)]);
+    let remote_url = format!("git@github.com:{GITHUB_REPO}.git");
+    let instead = format!("url.{}.insteadOf", utf8(&origin));
+    git(&repo, &["config", &instead, &remote_url]);
+    git(&repo, &["remote", "add", "origin", &remote_url]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    (repo, origin)
+}
+
+fn install_gh_token(root: &Path) {
+    let script = format!(r#"[ "$*" = "auth token --hostname github.com" ] && echo {TOKEN}"#);
+    write_script(&root.join("gh"), &script);
+}
+
+fn github_ref(number: u64) -> Reference {
+    Reference {
+        repository: Repository::from_remote(&format!("github.com/{GITHUB_REPO}")).unwrap(),
+        kind: LinkKind::PullRequest,
+        number,
+    }
+}
+
+fn seed_pr_link(
+    steady: &RunningSteady,
+    thread_id: &ThreadId,
+    number: u64,
+    by: LinkedBy,
+    item: Option<Item>,
+    is_on_branch: bool,
+    now: Timestamp,
+) {
+    let tid = thread_id.clone();
+    let reference = github_ref(number);
+    steady
+        .database()
+        .write(move |tx: &mut WriteTx<'_>| {
+            if is_on_branch {
+                // Record branch-detected link (not explicitly linked) by setting `is_on_branch`.
+                let branch = db_worktrees::of_thread(tx, &tid)?
+                    .map(|wt| wt.branch)
+                    .unwrap_or_else(|| "main".to_owned());
+                let status_record = stead_protocol::environment_index::IndexRecord {
+                    kind: stead_protocol::git_status::GIT_STATUS_RECORD_KIND.to_owned(),
+                    key: tid.as_str().to_owned(),
+                    value: serde_json::to_value(stead_protocol::git_status::GitStatusRecord {
+                        branch: Some(branch.clone()),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                };
+                stead_daemon::database::environment_index::upsert(tx, &status_record, now)?
+                    .unwrap();
+                links::record(
+                    tx,
+                    &tid,
+                    News {
+                        branch: Some(BranchNews {
+                            name: Some(branch),
+                            pull_requests: vec![reference.clone()],
+                        }),
+                        items: item.map(|it| (reference, it)).into_iter().collect(),
+                    },
+                    false,
+                    now,
+                )?;
+                let recorded = links::of_thread(tx, &tid)?;
+                assert!(
+                    recorded.iter().any(|l| l.is_on_branch && !l.is_linked),
+                    "expected branch-detected link: {recorded:?}"
+                );
+                Ok(())
+            } else {
+                links::link(tx, &tid, &reference, by, now)?;
+                if let Some(item) = item {
+                    links::record(
+                        tx,
+                        &tid,
+                        News {
+                            branch: None,
+                            items: vec![(reference, item)],
+                        },
+                        false,
+                        now,
+                    )?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+}
+
+fn make_pr_item(
+    number: u64,
+    state: PullRequestState,
+    closed_at: Option<Timestamp>,
+    head_branch: Option<&str>,
+    head_sha: Option<&str>,
+) -> Item {
+    Item::PullRequest(PullRequest {
+        number,
+        url: format!("https://github.com/{GITHUB_REPO}/pull/{number}"),
+        title: format!("PR #{number}"),
+        state,
+        closed_at,
+        head_branch: head_branch.map(str::to_owned),
+        head_sha: head_sha.map(str::to_owned),
+        readiness: None,
+    })
+}
+
+fn install_bg_claude(home: &Home, clear_flag: &Path) {
+    let script = format!(
+        r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","capabilities":["stop_task","background_tasks"],"commands":[],"models":[]}}}}}}\n' "$id";;
+        *'"subtype":"get_settings"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$id";;
+        *'"type":"control_request"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id";;
+        *'"Start bg"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-bg","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-bg","message":{{"role":"user","content":[{{"type":"text","text":"Start bg"}}]}}}}\n' "$uuid"
+            printf '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"bg-1","task_type":"local_bash","description":"long build"}}]}}\n'
+            printf '{{"type":"assistant","uuid":"a1","session_id":"s-bg","message":{{"id":"m1","role":"assistant","model":"claude-sonnet-4-6","content":[{{"type":"text","text":"Started"}}],"stop_reason":"end_turn"}}}}\n'
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-bg","result":"Started"}}\n'
+            (
+                while [ ! -f "{flag}" ]; do sleep 0.02; done
+                printf '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}\n'
+            ) &
+            ;;
+    esac
+done"#,
+        flag = clear_flag.display()
+    );
+    home.install(&script);
+}
+
+#[test]
+fn worktree_prune_dry_run_reports_dirty_unpushed_active_and_eligible_without_deleting() {
+    let world = World::new();
+    let origin = world.root.join("origin.git");
+    let (steady, client) = world.start_with_project();
+
+    // An external git worktree that Steady didn't create must never be listed or removed.
+    let external = world.root.join("external-wt");
+    git(
+        &world.repo,
+        &["worktree", "add", "-b", "external", utf8(&external)],
+    );
+
+    // 1. Archived 8 days, pushed to origin, unmerged -> removed, local branch kept, remote kept.
+    let archived_pushed = world.create(&client, new_worktree(None, Some("archived-pushed")));
+    let archived_pushed_branch = branch(&archived_pushed.cwd);
+    commit(Path::new(&archived_pushed.cwd), "pushed work");
+    git(
+        Path::new(&archived_pushed.cwd),
+        &["push", "-q", "-u", "origin", &archived_pushed_branch],
+    );
+    archive_thread_via_client(&client, &archived_pushed.id);
+
+    // 2. Archived 8 days, merged into origin/main -> removed, local branch deleted, remote kept.
+    let archived_merged = world.create(&client, new_worktree(None, Some("archived-merged")));
+    let archived_merged_branch = branch(&archived_merged.cwd);
+    let merged_sha = commit(Path::new(&archived_merged.cwd), "merged work");
+    git(
+        Path::new(&archived_merged.cwd),
+        &["push", "-q", "-u", "origin", &archived_merged_branch],
+    );
+    git(&origin, &["update-ref", "refs/heads/main", &merged_sha]);
+    git(&world.repo, &["fetch", "-q", "origin"]);
+    archive_thread_via_client(&client, &archived_merged.id);
+
+    // 3. Archived 8 days, pushed, but dirty (untracked, staged, and modified tracked) -> kept.
+    let dirty = world.create(&client, new_worktree(None, Some("dirty")));
+    let dirty_branch = branch(&dirty.cwd);
+    fs::write(Path::new(&dirty.cwd).join("tracked.txt"), "v1\n").unwrap();
+    git(Path::new(&dirty.cwd), &["add", "tracked.txt"]);
+    commit(Path::new(&dirty.cwd), "pushed before dirty");
+    git(
+        Path::new(&dirty.cwd),
+        &["push", "-q", "-u", "origin", &dirty_branch],
+    );
+    fs::write(Path::new(&dirty.cwd).join("scratch.txt"), "unsaved\n").unwrap();
+    archive_thread_via_client(&client, &dirty.id);
+
+    let dirty_staged = world.create(&client, new_worktree(None, Some("dirty-staged")));
+    let dirty_staged_branch = branch(&dirty_staged.cwd);
+    commit(Path::new(&dirty_staged.cwd), "base for staged");
+    git(
+        Path::new(&dirty_staged.cwd),
+        &["push", "-q", "-u", "origin", &dirty_staged_branch],
+    );
+    fs::write(Path::new(&dirty_staged.cwd).join("staged.txt"), "staged\n").unwrap();
+    git(Path::new(&dirty_staged.cwd), &["add", "staged.txt"]);
+    archive_thread_via_client(&client, &dirty_staged.id);
+
+    let dirty_modified = world.create(&client, new_worktree(None, Some("dirty-modified")));
+    let dirty_modified_branch = branch(&dirty_modified.cwd);
+    fs::write(Path::new(&dirty_modified.cwd).join("mod.txt"), "v1\n").unwrap();
+    git(Path::new(&dirty_modified.cwd), &["add", "mod.txt"]);
+    commit(Path::new(&dirty_modified.cwd), "base for mod");
+    git(
+        Path::new(&dirty_modified.cwd),
+        &["push", "-q", "-u", "origin", &dirty_modified_branch],
+    );
+    fs::write(Path::new(&dirty_modified.cwd).join("mod.txt"), "v2\n").unwrap();
+    archive_thread_via_client(&client, &dirty_modified.id);
+
+    // 4. Archived 8 days, clean, but unpushed commit (no upstream) -> kept (unpushed_commits).
+    let unpushed_no_upstream = world.create(&client, new_worktree(None, Some("unpushed-local")));
+    commit(Path::new(&unpushed_no_upstream.cwd), "local only");
+    archive_thread_via_client(&client, &unpushed_no_upstream.id);
+
+    // 5. Archived 8 days, clean, pushed once then 1 more local commit ahead -> kept (unpushed_commits).
+    let unpushed_ahead = world.create(&client, new_worktree(None, Some("unpushed-ahead")));
+    let unpushed_ahead_branch = branch(&unpushed_ahead.cwd);
+    commit(Path::new(&unpushed_ahead.cwd), "pushed first");
+    git(
+        Path::new(&unpushed_ahead.cwd),
+        &["push", "-q", "-u", "origin", &unpushed_ahead_branch],
+    );
+    commit(Path::new(&unpushed_ahead.cwd), "second unpushed");
+    archive_thread_via_client(&client, &unpushed_ahead.id);
+
+    // 6. Workflow Worktree with 0 Threads -> kept (no_threads).
+    let workflow_wt = steady
+        .worktrees()
+        .create(&NewWorktree {
+            repo: utf8(&world.repo).to_owned(),
+            branch: Some("workflow-wt".to_owned()),
+            fetch: Some(false),
+            ..NewWorktree::default()
+        })
+        .unwrap();
+
+    // 7. Active (unarchived) Thread, clean and pushed -> kept (active_threads).
+    let active = world.create(&client, new_worktree(None, Some("active")));
+    let active_branch = branch(&active.cwd);
+    commit(Path::new(&active.cwd), "active work");
+    git(
+        Path::new(&active.cwd),
+        &["push", "-q", "-u", "origin", &active_branch],
+    );
+
+    // Advance 5 days, then archive #8 so it has been archived for only 3 days after +3 more days.
+    world.home.advance_clock(5 * DAY);
+    let recent = world.create(&client, new_worktree(None, Some("recent")));
+    let recent_branch = branch(&recent.cwd);
+    commit(Path::new(&recent.cwd), "recent work");
+    git(
+        Path::new(&recent.cwd),
+        &["push", "-q", "-u", "origin", &recent_branch],
+    );
+    archive_thread_via_client(&client, &recent.id);
+    world.home.advance_clock(3 * DAY);
+
+    // Dry run must report everything accurately without deleting anything on disk or in git.
+    let dry = prune(&client, true);
+    assert!(dry.dry_run);
+    assert_eq!(dry.removed.len(), 2, "{:#?}", dry.removed);
+    let dry_pushed = dry
+        .removed
+        .iter()
+        .find(|wt| wt.path == archived_pushed.cwd)
+        .expect("archived_pushed eligible");
+    assert_eq!(
+        dry_pushed.branch.as_deref(),
+        Some(archived_pushed_branch.as_str())
+    );
+    assert!(!dry_pushed.branch_deleted);
+
+    let dry_merged = dry
+        .removed
+        .iter()
+        .find(|wt| wt.path == archived_merged.cwd)
+        .expect("archived_merged eligible");
+    assert_eq!(
+        dry_merged.branch.as_deref(),
+        Some(archived_merged_branch.as_str())
+    );
+    assert!(dry_merged.branch_deleted);
+
+    let reason_of = |path: &str| {
+        let kept = dry
+            .kept
+            .iter()
+            .find(|wt| wt.path == path)
+            .unwrap_or_else(|| panic!("{path} missing from kept: {:#?}", dry.kept));
+        assert!(!kept.detail.is_empty());
+        kept.reason
+    };
+    assert_eq!(
+        reason_of(&dirty.cwd),
+        WorktreeKeepReason::UncommittedChanges
+    );
+    assert_eq!(
+        reason_of(&dirty_staged.cwd),
+        WorktreeKeepReason::UncommittedChanges
+    );
+    assert_eq!(
+        reason_of(&dirty_modified.cwd),
+        WorktreeKeepReason::UncommittedChanges
+    );
+    assert_eq!(
+        reason_of(&unpushed_no_upstream.cwd),
+        WorktreeKeepReason::UnpushedCommits
+    );
+    assert_eq!(
+        reason_of(&unpushed_ahead.cwd),
+        WorktreeKeepReason::UnpushedCommits
+    );
+    assert_eq!(reason_of(&workflow_wt.path), WorktreeKeepReason::NoThreads);
+    assert_eq!(reason_of(&active.cwd), WorktreeKeepReason::ActiveThreads);
+    assert_eq!(reason_of(&recent.cwd), WorktreeKeepReason::ArchivedRecently);
+    assert!(!dry.kept.iter().any(|wt| wt.path == utf8(&external)));
+    assert!(!dry.removed.iter().any(|wt| wt.path == utf8(&external)));
+
+    // Dry run must leave every directory and branch untouched.
+    assert!(Path::new(&archived_pushed.cwd).is_dir());
+    assert!(Path::new(&archived_merged.cwd).is_dir());
+    assert!(has_local_branch(&world.repo, &archived_merged_branch));
+
+    // Real prune removes only the two eligible Worktrees.
+    let real = prune(&client, false);
+    assert!(!real.dry_run);
+    assert_eq!(real.removed.len(), 2, "{:#?}", real.removed);
+    assert!(!Path::new(&archived_pushed.cwd).exists());
+    assert!(!Path::new(&archived_merged.cwd).exists());
+
+    // Local branch deleted ONLY when merged; remote branches NEVER deleted.
+    assert!(has_local_branch(&world.repo, &archived_pushed_branch));
+    assert!(!has_local_branch(&world.repo, &archived_merged_branch));
+    assert!(has_ref(
+        &origin,
+        &format!("refs/heads/{archived_pushed_branch}")
+    ));
+    assert!(has_ref(
+        &origin,
+        &format!("refs/heads/{archived_merged_branch}")
+    ));
+
+    // Every kept Worktree and the external non-Steady worktree remain intact.
+    for kept_path in [
+        dirty.cwd.as_str(),
+        dirty_staged.cwd.as_str(),
+        dirty_modified.cwd.as_str(),
+        unpushed_no_upstream.cwd.as_str(),
+        unpushed_ahead.cwd.as_str(),
+        workflow_wt.path.as_str(),
+        active.cwd.as_str(),
+        recent.cwd.as_str(),
+        utf8(&external),
+    ] {
+        assert!(Path::new(kept_path).is_dir(), "{kept_path} should stay");
+    }
+
+    // Subsequent dry run no longer lists either already-removed Worktree (even though
+    // `archived_pushed` keeps its row for `bring_back`).
+    let after_prune_dry = prune(&client, true);
+    assert!(
+        after_prune_dry.removed.is_empty(),
+        "{:#?}",
+        after_prune_dry.removed
+    );
+    assert!(
+        !after_prune_dry
+            .kept
+            .iter()
+            .any(|wt| wt.path == archived_pushed.cwd)
+    );
+    assert!(
+        !after_prune_dry
+            .kept
+            .iter()
+            .any(|wt| wt.path == archived_merged.cwd)
+    );
+
+    // Reviving the archived unmerged Thread recreates its Worktree from its kept local branch.
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadUnarchive {
+                thread_id: archived_pushed.id.clone(),
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadUnarchived)
+    );
+    let Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) =
+        open_terminal(&client, &archived_pushed.id)
+    else {
+        panic!("expected TerminalOpened");
+    };
+    assert_eq!(branch(&archived_pushed.cwd), archived_pushed_branch);
+
+    // While the Terminal command is running, `worktree_prune` keeps it as `thread_busy`.
+    let busy_dry = prune(&client, true);
+    assert!(
+        busy_dry
+            .kept
+            .iter()
+            .any(|wt| wt.path == archived_pushed.cwd && wt.reason == WorktreeKeepReason::ThreadBusy),
+        "{:#?}",
+        busy_dry.kept
+    );
+
+    // Closing the Terminal and removing the untracked `where` file leaves it kept as `active_threads`.
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::TerminalClose { terminal_id })
+        ),
+        Outcome::Result(ResponseBody::TerminalClosed)
+    );
+    let _ = fs::remove_file(Path::new(&archived_pushed.cwd).join("where"));
+    let active_dry = prune(&client, true);
+    assert!(
+        active_dry
+            .kept
+            .iter()
+            .any(|wt| wt.path == archived_pushed.cwd
+                && wt.reason == WorktreeKeepReason::ActiveThreads),
+        "{:#?}",
+        active_dry.kept
+    );
+}
+
+#[test]
+fn owned_pr_closed_and_merged_cleanup_respects_ownership_context_and_branch_handling() {
+    let home = Home::new();
+    let root = home.claude().parent().unwrap().canonicalize().unwrap();
+    let (repo, origin) = init_github_repo(&root, "code/stead", "origin.git");
+    install_gh_token(&root);
+    let github = FakeGitHub::start();
+    let steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        github_api: github.url.clone(),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let add = client.request(RequestBody::ProjectAdd {
+        path: utf8(&repo).to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(&client, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+
+    let create_wt = |label: &str| {
+        let req = client.request(RequestBody::ThreadCreate {
+            cwd: utf8(&repo).to_owned(),
+            title: None,
+            options: None,
+            workspace: new_worktree(None, Some(label)).map(Box::new),
+        });
+        created(outcome(&client, req))
+    };
+    let now = home.now();
+
+    // 1. Context-only merged PR (linked by agent) does NOT trigger Worktree removal.
+    let context_only = create_wt("context-only");
+    let context_branch = branch(&context_only.cwd);
+    let c1 = commit(Path::new(&context_only.cwd), "ctx");
+    git(
+        Path::new(&context_only.cwd),
+        &["push", "-q", "-u", "origin", &context_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &context_only.id,
+        10,
+        LinkedBy::Agent,
+        Some(make_pr_item(
+            10,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&context_branch),
+            Some(&c1),
+        )),
+        false,
+        now,
+    );
+
+    // 2. Owned merged PR + open context PR -> context PR does NOT block removal!
+    //    Also simulate squash-merge + deleted & pruned remote branch so ONLY `pr.head_sha` proves
+    //    the commit was on the PR.
+    let squash = create_wt("squash-merged");
+    let squash_branch = branch(&squash.cwd);
+    let c2 = commit(Path::new(&squash.cwd), "squash work");
+    git(
+        Path::new(&squash.cwd),
+        &["push", "-q", "-u", "origin", &squash_branch],
+    );
+    // Delete the remote branch on origin and prune locally (commit is NOT in origin/main).
+    git(&origin, &["branch", "-D", &squash_branch]);
+    git(&repo, &["fetch", "-q", "--prune", "origin"]);
+    assert!(!has_ref(
+        &repo,
+        &format!("refs/remotes/origin/{squash_branch}")
+    ));
+    seed_pr_link(
+        &steady,
+        &squash.id,
+        11,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            11,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&squash_branch),
+            Some(&c2),
+        )),
+        false,
+        now,
+    );
+    seed_pr_link(
+        &steady,
+        &squash.id,
+        12,
+        LinkedBy::Agent,
+        Some(make_pr_item(12, PullRequestState::Open, None, None, None)),
+        false,
+        now,
+    );
+
+    // 3. Owned PR closed WITHOUT merging -> Worktree removed, local branch KEPT, remote KEPT.
+    let closed = create_wt("closed-unmerged");
+    let closed_branch = branch(&closed.cwd);
+    let c3 = commit(Path::new(&closed.cwd), "closed work");
+    git(
+        Path::new(&closed.cwd),
+        &["push", "-q", "-u", "origin", &closed_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &closed.id,
+        13,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            13,
+            PullRequestState::Closed,
+            Some(now),
+            Some(&closed_branch),
+            Some(&c3),
+        )),
+        false,
+        now,
+    );
+
+    // 4. Multiple owned PRs: one Merged, one Open -> kept (open_pull_request).
+    let two_prs = create_wt("two-prs");
+    let two_branch = branch(&two_prs.cwd);
+    let c4 = commit(Path::new(&two_prs.cwd), "two prs");
+    git(
+        Path::new(&two_prs.cwd),
+        &["push", "-q", "-u", "origin", &two_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &two_prs.id,
+        14,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            14,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&two_branch),
+            Some(&c4),
+        )),
+        false,
+        now,
+    );
+    seed_pr_link(
+        &steady,
+        &two_prs.id,
+        15,
+        LinkedBy::Owner,
+        Some(make_pr_item(15, PullRequestState::Open, None, None, None)),
+        false,
+        now,
+    );
+
+    // 5. Owned PR whose state is Unknown (`None`) or `Item::Missing` -> kept (open_pull_request).
+    let unknown_pr = create_wt("unknown-pr");
+    let unknown_branch = branch(&unknown_pr.cwd);
+    commit(Path::new(&unknown_pr.cwd), "unknown pr");
+    git(
+        Path::new(&unknown_pr.cwd),
+        &["push", "-q", "-u", "origin", &unknown_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &unknown_pr.id,
+        16,
+        LinkedBy::Owner,
+        None,
+        false,
+        now,
+    );
+
+    let missing_pr = create_wt("missing-pr");
+    let missing_branch = branch(&missing_pr.cwd);
+    commit(Path::new(&missing_pr.cwd), "missing pr");
+    git(
+        Path::new(&missing_pr.cwd),
+        &["push", "-q", "-u", "origin", &missing_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &missing_pr.id,
+        17,
+        LinkedBy::Owner,
+        Some(Item::Missing),
+        false,
+        now,
+    );
+
+    // 6. Owned PR merged, THEN user added a local unpushed commit -> kept (unpushed_commits).
+    let extra_commit = create_wt("extra-after-merge");
+    let extra_branch = branch(&extra_commit.cwd);
+    let c6 = commit(Path::new(&extra_commit.cwd), "merged commit");
+    git(
+        Path::new(&extra_commit.cwd),
+        &["push", "-q", "-u", "origin", &extra_branch],
+    );
+    commit(Path::new(&extra_commit.cwd), "new unpushed commit");
+    seed_pr_link(
+        &steady,
+        &extra_commit.id,
+        18,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            18,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&extra_branch),
+            Some(&c6),
+        )),
+        false,
+        now,
+    );
+
+    // 7. Branch-detected PR merged on earlier branch, then Worktree moved to another pushed branch
+    //    -> NOT removed by the earlier branch's PR (kept: active_threads).
+    let moved = create_wt("moved-branch");
+    let old_branch = branch(&moved.cwd);
+    let c7 = commit(Path::new(&moved.cwd), "old branch work");
+    git(
+        Path::new(&moved.cwd),
+        &["push", "-q", "-u", "origin", &old_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &moved.id,
+        19,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            19,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&old_branch),
+            Some(&c7),
+        )),
+        true,
+        now,
+    );
+    git(
+        Path::new(&moved.cwd),
+        &["checkout", "-q", "-b", "next-feature"],
+    );
+    commit(Path::new(&moved.cwd), "next feature work");
+    git(
+        Path::new(&moved.cwd),
+        &["push", "-q", "-u", "origin", "next-feature"],
+    );
+
+    let res = prune(&client, false);
+    let removed_paths: Vec<&str> = res.removed.iter().map(|wt| wt.path.as_str()).collect();
+    assert_eq!(removed_paths.len(), 2, "{:#?}", res.removed);
+    assert!(removed_paths.contains(&squash.cwd.as_str()));
+    assert!(removed_paths.contains(&closed.cwd.as_str()));
+
+    // Squash-merged branch deleted; closed-without-merge local & remote branches kept.
+    assert!(!Path::new(&squash.cwd).exists());
+    assert!(!has_local_branch(&repo, &squash_branch));
+    assert!(!Path::new(&closed.cwd).exists());
+    assert!(has_local_branch(&repo, &closed_branch));
+    assert!(has_ref(&origin, &format!("refs/heads/{closed_branch}")));
+
+    let kept_reason = |path: &str| {
+        res.kept
+            .iter()
+            .find(|wt| wt.path == path)
+            .unwrap_or_else(|| panic!("{path} not kept: {:#?}", res.kept))
+            .reason
+    };
+    assert_eq!(
+        kept_reason(&context_only.cwd),
+        WorktreeKeepReason::ActiveThreads
+    );
+    assert_eq!(
+        kept_reason(&two_prs.cwd),
+        WorktreeKeepReason::OpenPullRequest
+    );
+    assert_eq!(
+        kept_reason(&unknown_pr.cwd),
+        WorktreeKeepReason::OpenPullRequest
+    );
+    assert_eq!(
+        kept_reason(&missing_pr.cwd),
+        WorktreeKeepReason::OpenPullRequest
+    );
+    assert_eq!(
+        kept_reason(&extra_commit.cwd),
+        WorktreeKeepReason::UnpushedCommits
+    );
+    assert_eq!(kept_reason(&moved.cwd), WorktreeKeepReason::ActiveThreads);
+
+    // Once the second owned PR on `two_prs` also closes, `two_prs` is removed on the next prune.
+    seed_pr_link(
+        &steady,
+        &two_prs.id,
+        15,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            15,
+            PullRequestState::Closed,
+            Some(now),
+            None,
+            None,
+        )),
+        false,
+        now,
+    );
+    let res2 = prune(&client, false);
+    assert!(res2.removed.iter().any(|wt| wt.path == two_prs.cwd));
+    assert!(!Path::new(&two_prs.cwd).exists());
+}
+
+#[test]
+fn pr_checkout_worktrees_for_same_repo_and_fork_branches_are_swept_safely() {
+    let home = Home::new();
+    let root = home.claude().parent().unwrap().canonicalize().unwrap();
+    let (repo, origin) = init_github_repo(&root, "code/stead", "origin.git");
+    install_gh_token(&root);
+    let github = FakeGitHub::start();
+    let steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        github_api: github.url.clone(),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let add = client.request(RequestBody::ProjectAdd {
+        path: utf8(&repo).to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(&client, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+
+    let create_wt = |label: &str| {
+        let req = client.request(RequestBody::ThreadCreate {
+            cwd: utf8(&repo).to_owned(),
+            title: None,
+            options: None,
+            workspace: new_worktree(None, Some(label)).map(Box::new),
+        });
+        created(outcome(&client, req))
+    };
+    let now = home.now();
+
+    // 1. Same-repo PR checkout Worktree tracking `origin/<head>`.
+    let same_repo = create_wt("same-repo");
+    git(
+        Path::new(&same_repo.cwd),
+        &["checkout", "-q", "-b", "feat/same-pr"],
+    );
+    let same_sha = commit(Path::new(&same_repo.cwd), "same repo pr");
+    git(
+        Path::new(&same_repo.cwd),
+        &["push", "-q", "-u", "origin", "feat/same-pr"],
+    );
+    seed_pr_link(
+        &steady,
+        &same_repo.id,
+        20,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            20,
+            PullRequestState::Open,
+            None,
+            Some("feat/same-pr"),
+            Some(&same_sha),
+        )),
+        false,
+        now,
+    );
+
+    // 2. Fork PR checkout Worktree on local `pr/21` with NO upstream, commit only on PR.
+    let fork_merged = create_wt("fork-merged");
+    git(
+        Path::new(&fork_merged.cwd),
+        &["checkout", "-q", "-b", "pr/21"],
+    );
+    let fork21_sha = commit(Path::new(&fork_merged.cwd), "fork pr 21");
+    // No upstream and no `origin/pr/21`; commit is only on the PR (`head_sha`).
+    assert!(!has_ref(&repo, "refs/remotes/origin/pr/21"));
+    seed_pr_link(
+        &steady,
+        &fork_merged.id,
+        21,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            21,
+            PullRequestState::Open,
+            None,
+            Some("contributor-branch"),
+            Some(&fork21_sha),
+        )),
+        false,
+        now,
+    );
+
+    // 3. Fork PR checkout Worktree on `pr/22` with an extra unpushed local commit.
+    let fork_unpushed = create_wt("fork-unpushed");
+    git(
+        Path::new(&fork_unpushed.cwd),
+        &["checkout", "-q", "-b", "pr/22"],
+    );
+    let fork22_sha = commit(Path::new(&fork_unpushed.cwd), "fork pr 22");
+    commit(Path::new(&fork_unpushed.cwd), "local unpushed tweak");
+    seed_pr_link(
+        &steady,
+        &fork_unpushed.id,
+        22,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            22,
+            PullRequestState::Merged,
+            Some(now),
+            Some("fork-22"),
+            Some(&fork22_sha),
+        )),
+        false,
+        now,
+    );
+
+    // 4. Fork PR checkout Worktree on `pr/23` closed without merging.
+    let fork_closed = create_wt("fork-closed");
+    git(
+        Path::new(&fork_closed.cwd),
+        &["checkout", "-q", "-b", "pr/23"],
+    );
+    let fork23_sha = commit(Path::new(&fork_closed.cwd), "fork pr 23");
+    seed_pr_link(
+        &steady,
+        &fork_closed.id,
+        23,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            23,
+            PullRequestState::Closed,
+            Some(now),
+            Some("fork-23"),
+            Some(&fork23_sha),
+        )),
+        false,
+        now,
+    );
+
+    // While PRs #20 and #21 are open, both report `open_pull_request` (not `unpushed_commits`),
+    // while `pr/22` reports `unpushed_commits` and `pr/23` is eligible with local branch kept.
+    let dry = prune(&client, true);
+    assert_eq!(dry.removed.len(), 1, "{:#?}", dry.removed);
+    assert_eq!(dry.removed[0].path, fork_closed.cwd);
+    assert_eq!(dry.removed[0].branch.as_deref(), Some("pr/23"));
+    assert!(!dry.removed[0].branch_deleted);
+    let reason = |path: &str| dry.kept.iter().find(|wt| wt.path == path).unwrap().reason;
+    assert_eq!(reason(&same_repo.cwd), WorktreeKeepReason::OpenPullRequest);
+    assert_eq!(
+        reason(&fork_merged.cwd),
+        WorktreeKeepReason::OpenPullRequest
+    );
+    assert_eq!(
+        reason(&fork_unpushed.cwd),
+        WorktreeKeepReason::UnpushedCommits
+    );
+
+    // Now merge PR #20 and PR #21.
+    seed_pr_link(
+        &steady,
+        &same_repo.id,
+        20,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            20,
+            PullRequestState::Merged,
+            Some(now),
+            Some("feat/same-pr"),
+            Some(&same_sha),
+        )),
+        false,
+        now,
+    );
+    seed_pr_link(
+        &steady,
+        &fork_merged.id,
+        21,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            21,
+            PullRequestState::Merged,
+            Some(now),
+            Some("contributor-branch"),
+            Some(&fork21_sha),
+        )),
+        false,
+        now,
+    );
+
+    let real = prune(&client, false);
+    assert_eq!(real.removed.len(), 3, "{:#?}", real.removed);
+    assert!(!Path::new(&same_repo.cwd).exists());
+    assert!(!Path::new(&fork_merged.cwd).exists());
+    assert!(!Path::new(&fork_closed.cwd).exists());
+    assert!(Path::new(&fork_unpushed.cwd).is_dir());
+
+    // Merged local branches deleted; unmerged `pr/23` kept; remote `origin/feat/same-pr` NEVER deleted.
+    assert!(!has_local_branch(&repo, "feat/same-pr"));
+    assert!(!has_local_branch(&repo, "pr/21"));
+    assert!(has_local_branch(&repo, "pr/23"));
+    assert!(has_ref(&origin, "refs/heads/feat/same-pr"));
+}
+
+#[test]
+fn background_work_blocks_cleanup_and_reports_exact_reason() {
+    let world = World::new();
+    let clear_flag = world.root.join("clear-bg");
+    install_bg_claude(&world.home, &clear_flag);
+    let (steady, client) = world.start_with_project();
+
+    // Thread with running Background work and a merged owned PR.
+    let bg_thread = world.create(&client, new_worktree(None, Some("bg-work")));
+    let bg_branch = branch(&bg_thread.cwd);
+    let bg_sha = commit(Path::new(&bg_thread.cwd), "bg work");
+    git(
+        Path::new(&bg_thread.cwd),
+        &["push", "-q", "-u", "origin", &bg_branch],
+    );
+    let follower = Follower::follow(client, bg_thread.id.clone());
+    follower.send("Start bg");
+    let items = follower.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+    wait_for("thread idle with background work", || {
+        (follower.state() == ThreadState::Idle).then_some(())
+    });
+    let now = world.home.now();
+    seed_pr_link(
+        &steady,
+        &bg_thread.id,
+        30,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            30,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&bg_branch),
+            Some(&bg_sha),
+        )),
+        false,
+        now,
+    );
+
+    // Second Worktree whose Thread has `NotReported` background work and a merged owned PR:
+    // `NotReported` counts as none, so it IS removed.
+    let not_reported = world.create(&follower.client, new_worktree(None, Some("no-bg")));
+    let nr_branch = branch(&not_reported.cwd);
+    let nr_sha = commit(Path::new(&not_reported.cwd), "nr work");
+    git(
+        Path::new(&not_reported.cwd),
+        &["push", "-q", "-u", "origin", &nr_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &not_reported.id,
+        31,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            31,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&nr_branch),
+            Some(&nr_sha),
+        )),
+        false,
+        now,
+    );
+
+    // Dry run reports `background_work` for `bg_thread`'s Worktree and eligible for `not_reported`.
+    let dry = prune(&follower.client, true);
+    let kept = dry
+        .kept
+        .iter()
+        .find(|wt| wt.path == bg_thread.cwd)
+        .expect("bg worktree kept");
+    assert_eq!(kept.reason, WorktreeKeepReason::BackgroundWork);
+    assert!(dry.removed.iter().any(|wt| wt.path == not_reported.cwd));
+
+    // Real prune removes `not_reported` and keeps `bg_thread`'s Worktree.
+    let real = prune(&follower.client, false);
+    assert!(Path::new(&bg_thread.cwd).is_dir());
+    assert!(!Path::new(&not_reported.cwd).exists());
+    assert!(
+        real.kept
+            .iter()
+            .any(|wt| wt.path == bg_thread.cwd && wt.reason == WorktreeKeepReason::BackgroundWork)
+    );
+
+    // Once Background work finishes, the next prune removes `bg_thread`'s Worktree.
+    fs::write(&clear_flag, "").unwrap();
+    wait_for("background work cleared", || {
+        let cleared = steady
+            .database()
+            .read(|c| {
+                let mapping = stead_daemon::database::harness_sessions::mapping(c, &bg_thread.id)?;
+                Ok(!mapping.has_background_work())
+            })
+            .unwrap();
+        cleared.then_some(())
+    });
+    let after = prune(&follower.client, false);
+    assert!(after.removed.iter().any(|wt| wt.path == bg_thread.cwd));
+    assert!(!Path::new(&bg_thread.cwd).exists());
+}
+
+#[test]
+fn hourly_sweep_respects_worktree_cleanup_setting_and_prunes_pull_refs() {
+    let home = Home::new();
+    let root = home.claude().parent().unwrap().canonicalize().unwrap();
+    let (repo_a, _origin_a) = init_github_repo(&root, "code/repo-a", "origin-a.git");
+    let (repo_b, _origin_b) = init_github_repo(&root, "code/repo-b", "origin-b.git");
+    install_gh_token(&root);
+    let github = FakeGitHub::start();
+
+    // Global `worktree.cleanup = true`, `cleanup_after_days = 7`; disabled for `repo_b`.
+    home.configure(&format!(
+        "[worktree]\ncleanup = true\ncleanup_after_days = 7\n\
+         [projects.\"{}\".worktree]\ncleanup = false\n",
+        utf8(&repo_b)
+    ));
+
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        github_api: github.url.clone(),
+        worktree_cleanup_tick: Duration::from_millis(50),
+        archive_tick: Duration::from_millis(50),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    for repo in [&repo_a, &repo_b] {
+        let add = client.request(RequestBody::ProjectAdd {
+            path: utf8(repo).to_owned(),
+            title: None,
+        });
+        assert!(matches!(
+            outcome(&client, add),
+            Outcome::Result(ResponseBody::ProjectAdded { .. })
+        ));
+    }
+
+    let create_in = |repo: &Path, label: &str| {
+        let req = client.request(RequestBody::ThreadCreate {
+            cwd: utf8(repo).to_owned(),
+            title: None,
+            options: None,
+            workspace: new_worktree(None, Some(label)).map(Box::new),
+        });
+        created(outcome(&client, req))
+    };
+
+    // Archived pushed Worktree in repo_a (cleanup enabled) and repo_b (cleanup disabled).
+    let wt_a = create_in(&repo_a, "sweep-a");
+    let branch_a = branch(&wt_a.cwd);
+    commit(Path::new(&wt_a.cwd), "a");
+    git(
+        Path::new(&wt_a.cwd),
+        &["push", "-q", "-u", "origin", &branch_a],
+    );
+    archive_thread_via_client(&client, &wt_a.id);
+
+    let wt_b = create_in(&repo_b, "sweep-b");
+    let branch_b = branch(&wt_b.cwd);
+    commit(Path::new(&wt_b.cwd), "b");
+    git(
+        Path::new(&wt_b.cwd),
+        &["push", "-q", "-u", "origin", &branch_b],
+    );
+    archive_thread_via_client(&client, &wt_b.id);
+
+    // Seed hidden `refs/stead/pulls/<n>` refs in repo_a and repo_b (with NO Threads linked to them).
+    // Test clock starts at 2023-11-14T22:13:20Z; after +8 days it is 2023-11-22T22:13:20Z.
+    let head_a = head(utf8(&repo_a));
+    let head_b = head(utf8(&repo_b));
+    for n in [100, 101, 102, 103] {
+        git(
+            &repo_a,
+            &["update-ref", &format!("refs/stead/pulls/{n}"), &head_a],
+        );
+    }
+    git(&repo_b, &["update-ref", "refs/stead/pulls/104", &head_b]);
+
+    github.open(GITHUB_REPO, 100, "soodoh:open-pr");
+    github.open(GITHUB_REPO, 101, "soodoh:recent-close");
+    github.close(GITHUB_REPO, 101, "2023-11-17T00:00:00Z"); // closed ~5.9 days ago after +8d
+    github.open(GITHUB_REPO, 102, "soodoh:old-close");
+    github.close(GITHUB_REPO, 102, "2023-11-14T00:00:00Z"); // closed > 8 days ago after +8d
+    github.open(GITHUB_REPO, 103, "soodoh:old-merge");
+    github.merge(GITHUB_REPO, 103, "2023-11-14T00:00:00Z"); // merged > 8 days ago after +8d
+    github.open(GITHUB_REPO, 104, "soodoh:disabled-repo-old-close");
+    github.close(GITHUB_REPO, 104, "2023-11-14T00:00:00Z");
+
+    // Advance 30 minutes: hourly sweep has not fired yet.
+    home.advance_clock(HOUR / 2);
+    thread::sleep(Duration::from_millis(150));
+    assert!(Path::new(&wt_a.cwd).is_dir());
+    assert!(has_ref(&repo_a, "refs/stead/pulls/102"));
+
+    // Advance 8 days (past 1h sweep interval and past 7-day thresholds).
+    home.advance_clock(8 * DAY);
+    wait_for(
+        "hourly sweep cleans repo_a worktree and stale pull refs",
+        || {
+            let wt_a_gone = !Path::new(&wt_a.cwd).exists();
+            let ref_102_gone = !has_ref(&repo_a, "refs/stead/pulls/102");
+            let ref_103_gone = !has_ref(&repo_a, "refs/stead/pulls/103");
+            (wt_a_gone && ref_102_gone && ref_103_gone).then_some(())
+        },
+    );
+
+    // Open and recently-closed PR head refs in repo_a stay.
+    assert!(has_ref(&repo_a, "refs/stead/pulls/100"));
+    assert!(has_ref(&repo_a, "refs/stead/pulls/101"));
+
+    // Repo B has `worktree.cleanup = false`, so the hourly sweep left both its Worktree and its
+    // stale PR head ref untouched.
+    assert!(Path::new(&wt_b.cwd).is_dir());
+    assert!(has_ref(&repo_b, "refs/stead/pulls/104"));
+
+    // On-demand `worktree_prune` dry-run previews Repo B's eligible Worktree and PR head ref.
+    let dry = prune(&client, true);
+    assert!(dry.removed.iter().any(|wt| wt.path == wt_b.cwd));
+    assert!(
+        dry.pruned_pull_refs
+            .iter()
+            .any(|pr| pr.repo == utf8(&repo_b)
+                && pr.ref_name == "refs/stead/pulls/104"
+                && pr.number == 104)
+    );
+    assert!(Path::new(&wt_b.cwd).is_dir());
+    assert!(has_ref(&repo_b, "refs/stead/pulls/104"));
+
+    // Real `worktree_prune` removes Repo B's eligible Worktree and PR head ref.
+    let real = prune(&client, false);
+    assert!(real.removed.iter().any(|wt| wt.path == wt_b.cwd));
+    assert!(
+        real.pruned_pull_refs
+            .iter()
+            .any(|pr| pr.ref_name == "refs/stead/pulls/104")
+    );
+    assert!(!Path::new(&wt_b.cwd).exists());
+    assert!(!has_ref(&repo_b, "refs/stead/pulls/104"));
+}
+
+#[test]
+fn multi_thread_worktree_and_thread_delete_optional_worktree_removal() {
+    let world = World::new();
+    let origin = world.root.join("origin.git");
+    let (steady, client) = world.start_with_project();
+
+    // Shared Worktree with two Threads T1 and T2.
+    let t1 = world.create(&client, new_worktree(None, Some("shared")));
+    let shared_branch = branch(&t1.cwd);
+    commit(Path::new(&t1.cwd), "shared commit");
+    git(
+        Path::new(&t1.cwd),
+        &["push", "-q", "-u", "origin", &shared_branch],
+    );
+    let t2 = world.create(
+        &client,
+        Some(WorkspaceStrategy::ExistingWorktree {
+            path: t1.cwd.clone(),
+        }),
+    );
+    assert_eq!(t2.cwd, t1.cwd);
+
+    // Archiving only T1 for 8 days does NOT remove the shared Worktree while T2 is active.
+    archive_thread_via_client(&client, &t1.id);
+    world.home.advance_clock(8 * DAY);
+    let dry = prune(&client, true);
+    assert!(
+        dry.kept
+            .iter()
+            .any(|wt| wt.path == t1.cwd && wt.reason == WorktreeKeepReason::ActiveThreads)
+    );
+
+    // Deleting T1 with `remove_worktree: true` does NOT remove the Worktree because T2 still uses it.
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadDelete {
+                thread_id: t1.id.clone(),
+                remove_worktree: true,
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadDeleted)
+    );
+    thread::sleep(Duration::from_millis(150));
+    assert!(Path::new(&t1.cwd).is_dir());
+
+    // Archiving T2 and waiting 3 days (< 7) keeps the Worktree (`archived_recently`).
+    archive_thread_via_client(&client, &t2.id);
+    world.home.advance_clock(3 * DAY);
+    let dry2 = prune(&client, true);
+    assert!(
+        dry2.kept
+            .iter()
+            .any(|wt| wt.path == t1.cwd && wt.reason == WorktreeKeepReason::ArchivedRecently)
+    );
+
+    // Deleting T2 with `remove_worktree: false` leaves the Worktree on disk.
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadDelete {
+                thread_id: t2.id.clone(),
+                remove_worktree: false,
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadDeleted)
+    );
+    thread::sleep(Duration::from_millis(150));
+    assert!(Path::new(&t1.cwd).is_dir());
+
+    // Sole Thread on an UNMERGED branch deleted with `remove_worktree: true`:
+    // directory and DB row are removed, local unmerged branch is KEPT, remote branch untouched.
+    let solo_unmerged = world.create(&client, new_worktree(None, Some("solo-unmerged")));
+    let solo_unmerged_branch = branch(&solo_unmerged.cwd);
+    commit(Path::new(&solo_unmerged.cwd), "unmerged solo commit");
+    git(
+        Path::new(&solo_unmerged.cwd),
+        &["push", "-q", "-u", "origin", &solo_unmerged_branch],
+    );
+    let solo_unmerged_wt = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &solo_unmerged.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadDelete {
+                thread_id: solo_unmerged.id.clone(),
+                remove_worktree: true,
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadDeleted)
+    );
+    wait_for("solo unmerged worktree removed on ThreadDelete", || {
+        let gone_in_db = steady
+            .database()
+            .read(|c| db_worktrees::get(c, solo_unmerged_wt.id))
+            .unwrap()
+            .is_none();
+        (gone_in_db && !Path::new(&solo_unmerged.cwd).exists()).then_some(())
+    });
+    assert!(has_local_branch(&world.repo, &solo_unmerged_branch));
+    assert!(has_ref(
+        &origin,
+        &format!("refs/heads/{solo_unmerged_branch}")
+    ));
+
+    // Sole Thread on a MERGED branch deleted with `remove_worktree: true`:
+    // directory, DB row, AND local merged branch are removed, remote branch untouched.
+    let solo_merged = world.create(&client, new_worktree(None, Some("solo-merged")));
+    let solo_merged_branch = branch(&solo_merged.cwd);
+    let merged_sha = commit(Path::new(&solo_merged.cwd), "merged solo commit");
+    git(
+        Path::new(&solo_merged.cwd),
+        &["push", "-q", "-u", "origin", &solo_merged_branch],
+    );
+    git(&origin, &["update-ref", "refs/heads/main", &merged_sha]);
+    git(&world.repo, &["fetch", "-q", "origin"]);
+    let solo_merged_wt = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &solo_merged.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadDelete {
+                thread_id: solo_merged.id.clone(),
+                remove_worktree: true,
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadDeleted)
+    );
+    wait_for(
+        "solo merged worktree and local branch removed on ThreadDelete",
+        || {
+            let gone_in_db = steady
+                .database()
+                .read(|c| db_worktrees::get(c, solo_merged_wt.id))
+                .unwrap()
+                .is_none();
+            (gone_in_db
+                && !Path::new(&solo_merged.cwd).exists()
+                && !has_local_branch(&world.repo, &solo_merged_branch))
+            .then_some(())
+        },
+    );
+    assert!(has_ref(
+        &origin,
+        &format!("refs/heads/{solo_merged_branch}")
+    ));
+}
+
+#[test]
+fn hourly_sweep_fires_after_one_hour_and_honors_global_cleanup_disabled_and_custom_days() {
+    // Part 1: global `worktree.cleanup = false` suppresses hourly sweeps even after 10 days.
+    let world_off = World::new();
+    world_off.configure("[worktree]\ncleanup = false\n");
+    let _steady_off = world_off.home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        worktree_cleanup_tick: Duration::from_millis(50),
+        ..world_off.home.options()
+    });
+    let (client_off, _) = world_off.home.connect();
+    let add = client_off.request(RequestBody::ProjectAdd {
+        path: utf8(&world_off.repo).to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(&client_off, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+    let wt_off = world_off.create(&client_off, new_worktree(None, Some("disabled")));
+    let wt_off_branch = branch(&wt_off.cwd);
+    commit(Path::new(&wt_off.cwd), "off");
+    git(
+        Path::new(&wt_off.cwd),
+        &["push", "-q", "-u", "origin", &wt_off_branch],
+    );
+    archive_thread_via_client(&client_off, &wt_off.id);
+    world_off.home.advance_clock(10 * DAY);
+    thread::sleep(Duration::from_millis(200));
+    assert!(Path::new(&wt_off.cwd).is_dir());
+
+    // Part 2: custom `cleanup_after_days = 2` removes after 2 days + 1 hour sweep.
+    let world_on = World::new();
+    world_on.configure("[worktree]\ncleanup_after_days = 2\n");
+    let _steady_on = world_on.home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        worktree_cleanup_tick: Duration::from_millis(50),
+        ..world_on.home.options()
+    });
+    let (client_on, _) = world_on.home.connect();
+    let add = client_on.request(RequestBody::ProjectAdd {
+        path: utf8(&world_on.repo).to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(&client_on, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+    let wt_on = world_on.create(&client_on, new_worktree(None, Some("custom-days")));
+    let wt_on_branch = branch(&wt_on.cwd);
+    commit(Path::new(&wt_on.cwd), "on");
+    git(
+        Path::new(&wt_on.cwd),
+        &["push", "-q", "-u", "origin", &wt_on_branch],
+    );
+    archive_thread_via_client(&client_on, &wt_on.id);
+
+    // After 1 day + 1 hour, hourly sweep runs but keeps it (< 2 days).
+    world_on.home.advance_clock(DAY + HOUR);
+    thread::sleep(Duration::from_millis(200));
+    assert!(Path::new(&wt_on.cwd).is_dir());
+
+    // After another day (total 2d + 1h), the next hourly sweep removes it.
+    world_on.home.advance_clock(DAY + HOUR);
+    wait_for("custom cleanup_after_days worktree removed", || {
+        (!Path::new(&wt_on.cwd).exists()).then_some(())
+    });
 }

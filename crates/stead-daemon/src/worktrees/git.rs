@@ -22,6 +22,20 @@ const FETCH_ATTEMPTS: u32 = 5;
 const HEAD: &str = "HEAD";
 /// Where a clone records which branch is the default one of `origin`.
 const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
+/// Where a clone records which branch is the default one of `upstream`.
+const UPSTREAM_HEAD: &str = "refs/remotes/upstream/HEAD";
+/// Hidden ref prefix for pull request heads fetched by Stead (ADR 0008).
+pub const PULL_REF_PREFIX: &str = "refs/stead/pulls/";
+
+/// What a Worktree currently has checked out (its branch, if not detached, and its tip commit, if
+/// not unborn).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeHead {
+    /// Current branch name, or `None` when `HEAD` is detached.
+    pub branch: Option<String>,
+    /// Tip commit OID, or `None` when `HEAD` is unborn.
+    pub commit: Option<String>,
+}
 
 /// Whether a linked git worktree is at `path`. Git links it to its repository with a file, which
 /// goes early when it removes a worktree, so what is left after that isn't one any more.
@@ -58,12 +72,26 @@ pub struct Start {
 }
 
 impl Git<'_> {
-    fn run(&self, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    fn run_raw(
+        &self,
+        dir: &Path,
+        no_optional_locks: bool,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
         let mut command = git_command(self.home);
+        command.env("LC_ALL", "C");
+        if no_optional_locks {
+            command.arg("--no-optional-locks");
+        }
         command.arg("-C").arg(dir).args(args);
         let label = format!("git {}", args[0]);
         let deadline = Some(Instant::now() + timeout);
-        let stdout = run_cancellable(command, &label, deadline, true, None, self.is_stopping)?;
+        run_cancellable(command, &label, deadline, true, None, self.is_stopping)
+    }
+
+    fn run(&self, dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+        let stdout = self.run_raw(dir, false, args, timeout)?;
         Ok(String::from_utf8_lossy(&stdout).trim_end().to_owned())
     }
 
@@ -72,7 +100,7 @@ impl Git<'_> {
     }
 
     /// The commit that `rev` names, if there is one.
-    fn commit(&self, rev: &str) -> Option<String> {
+    pub fn commit(&self, rev: &str) -> Option<String> {
         let rev = format!("{rev}^{{commit}}");
         self.query(&["rev-parse", "--verify", "--quiet", "--end-of-options", &rev])
     }
@@ -282,27 +310,234 @@ impl Git<'_> {
     /// Removes a Worktree that nobody has used, with its branch.
     pub fn discard(&self, path: &Path, branch: &str) -> Result<(), String> {
         self.clear(path)?;
+        self.delete_branch(branch)
+    }
+
+    /// Deletes a local branch forcefully, after the caller has confirmed it is merged or unused.
+    pub fn delete_branch(&self, branch: &str) -> Result<(), String> {
         if self.has_branch(branch) {
             self.run(self.repo, &["branch", "-D", "--", branch], QUERY_TIMEOUT)?;
         }
         Ok(())
     }
 
+    /// Whether the Worktree at `path` has any uncommitted changes (staged, unstaged, conflicted,
+    /// or untracked non-ignored files).
+    pub fn has_uncommitted_changes(&self, path: &Path) -> Result<bool, String> {
+        let stdout = self.run_raw(
+            path,
+            true,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            QUERY_TIMEOUT,
+        )?;
+        Ok(!stdout.is_empty())
+    }
+
+    /// What the Worktree at `path` currently has checked out. Prefers inspecting the directory
+    /// directly when it exists as a linked worktree, and falls back to `worktree list --porcelain`
+    /// when the directory is missing. Returns `Ok(None)` when the directory is missing and git has
+    /// no worktree entry for `path`.
+    pub fn worktree_head(&self, path: &Path) -> Result<Option<WorktreeHead>, String> {
+        if is_worktree(path) {
+            // Confirm `path` is a valid git working tree before treating symbolic-ref / rev-parse
+            // non-zero exits as detached / unborn HEAD.
+            self.run_raw(path, true, &["rev-parse", "--git-dir"], QUERY_TIMEOUT)?;
+            let branch = self
+                .run_raw(
+                    path,
+                    true,
+                    &["symbolic-ref", "--quiet", "--short", HEAD],
+                    QUERY_TIMEOUT,
+                )
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+                .filter(|name| !name.is_empty());
+            if (self.is_stopping)() {
+                return Err("Steady is stopping".to_owned());
+            }
+            let commit = self
+                .run_raw(
+                    path,
+                    true,
+                    &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                    QUERY_TIMEOUT,
+                )
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+                .filter(|oid| !oid.is_empty());
+            if (self.is_stopping)() {
+                return Err("Steady is stopping".to_owned());
+            }
+            return Ok(Some(WorktreeHead { branch, commit }));
+        }
+        let list = self.run(
+            self.repo,
+            &["worktree", "list", "--porcelain"],
+            QUERY_TIMEOUT,
+        )?;
+        let Some(head) = parse_worktree_head(&list, path) else {
+            return Ok(None);
+        };
+        Ok(Some(match head {
+            Head::Branch(branch) => {
+                let commit = self.commit(&format!("refs/heads/{branch}"));
+                WorktreeHead {
+                    branch: Some(branch),
+                    commit,
+                }
+            }
+            Head::Commit(commit) => WorktreeHead {
+                branch: None,
+                commit: Some(commit),
+            },
+        }))
+    }
+
+    /// Whether `head_commit` has any commits reachable from it that are present on neither any
+    /// remote-tracking ref (`refs/remotes/*`) nor any commit in `pr_revs` (such as owned PR head
+    /// SHAs or hidden PR refs).
+    pub fn has_unpushed_commits(
+        &self,
+        head_commit: &str,
+        pr_revs: &[String],
+    ) -> Result<bool, String> {
+        let mut negations = Vec::new();
+        for rev in pr_revs {
+            if let Some(oid) = self.commit(rev) {
+                let negated = format!("^{oid}");
+                if !negations.contains(&negated) {
+                    negations.push(negated);
+                }
+            }
+        }
+        if (self.is_stopping)() {
+            return Err("Steady is stopping".to_owned());
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(5 + negations.len());
+        args.extend(["rev-list", "--count", head_commit]);
+        for negated in &negations {
+            args.push(negated);
+        }
+        args.extend(["--not", "--remotes"]);
+        let output = self.run(self.repo, &args, QUERY_TIMEOUT)?;
+        let count: u64 = output.trim().parse().map_err(|error| {
+            format!("unexpected `git rev-list --count` output `{output}`: {error}")
+        })?;
+        Ok(count > 0)
+    }
+
+    /// Whether `ancestor` is an ancestor of (or equal to) `descendant`.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+        let (Some(ancestor), Some(descendant)) = (self.commit(ancestor), self.commit(descendant))
+        else {
+            return false;
+        };
+        self.query(&["merge-base", "--is-ancestor", &ancestor, &descendant])
+            .is_some()
+    }
+
+    /// Whether `head_commit` on local `branch` is already merged into the repository's default
+    /// branch (never comparing `branch` against itself or its own remote-tracking ref).
+    pub fn is_branch_merged(&self, head_commit: &str, branch: &str) -> bool {
+        let own_local = format!("refs/heads/{branch}");
+        let own_origin = format!("refs/remotes/origin/{branch}");
+        let own_upstream = format!("refs/remotes/upstream/{branch}");
+        let mut targets = Vec::new();
+
+        for symref in [UPSTREAM_HEAD, ORIGIN_HEAD] {
+            if let Some(target) = self.query(&["symbolic-ref", "--quiet", symref])
+                && target != own_origin
+                && target != own_upstream
+                && !targets.contains(&target)
+            {
+                targets.push(target);
+            }
+        }
+        for candidate in [
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+            "refs/heads/main",
+            "refs/heads/master",
+        ] {
+            if candidate != own_local
+                && candidate != own_origin
+                && !targets.iter().any(|existing| existing == candidate)
+            {
+                targets.push(candidate.to_owned());
+            }
+        }
+
+        let mut any_resolved = false;
+        for target in &targets {
+            if let Some(target_commit) = self.commit(target) {
+                any_resolved = true;
+                if self.is_ancestor(head_commit, &target_commit) {
+                    return true;
+                }
+            }
+        }
+
+        // Fall back to the main repository checkout's branch only when none of the standard default
+        // branches exist (for example, a repo whose default branch is named `trunk` without
+        // `origin/HEAD`).
+        if !any_resolved
+            && let Some(main_branch) = self.query(&["symbolic-ref", "--quiet", "--short", HEAD])
+            && main_branch != branch
+        {
+            for candidate in [
+                format!("refs/remotes/origin/{main_branch}"),
+                format!("refs/heads/{main_branch}"),
+            ] {
+                if let Some(target_commit) = self.commit(&candidate)
+                    && self.is_ancestor(head_commit, &target_commit)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Lists hidden `refs/stead/pulls/<n>` refs in this repository, with their parsed PR numbers.
+    pub fn list_pull_refs(&self) -> Result<Vec<(String, u64)>, String> {
+        let output = self.run(
+            self.repo,
+            &["for-each-ref", "--format=%(refname)", PULL_REF_PREFIX],
+            QUERY_TIMEOUT,
+        )?;
+        let mut refs = Vec::new();
+        for line in output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let Some(rest) = line.strip_prefix(PULL_REF_PREFIX) else {
+                continue;
+            };
+            if rest.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(number) = rest.parse::<u64>()
+                && number > 0
+            {
+                refs.push((line.to_owned(), number));
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Deletes a single git ref (such as `refs/stead/pulls/<n>`).
+    pub fn delete_ref(&self, ref_name: &str) -> Result<(), String> {
+        self.run(
+            self.repo,
+            &["update-ref", "--no-deref", "-d", ref_name],
+            QUERY_TIMEOUT,
+        )
+        .map(drop)
+    }
+
     /// What the Worktree at `path` is on, which git remembers even when the directory is missing.
     pub fn head_at(&self, path: &Path) -> Option<Head> {
         let list = self.query(&["worktree", "list", "--porcelain"])?;
-        let path = path.to_str()?;
-        let entry = list.split("\n\n").find(|entry| {
-            let first = entry.lines().next();
-            first.and_then(|line| line.strip_prefix("worktree ")) == Some(path)
-        })?;
-        let field = |name: &str| entry.lines().find_map(|line| line.strip_prefix(name));
-        if let Some(branch) = field("branch refs/heads/") {
-            return Some(Head::Branch(branch.to_owned()));
-        }
-        // Git writes zeros at first for one that it is making.
-        let commit = field("HEAD ").filter(|commit| commit.bytes().any(|byte| byte != b'0'));
-        commit.map(|commit| Head::Commit(commit.to_owned()))
+        parse_worktree_head(&list, path)
     }
 
     /// Renames a branch, in the Worktree that is on it too.
@@ -329,6 +564,21 @@ impl Git<'_> {
         }
         canonical(top)
     }
+}
+
+fn parse_worktree_head(list: &str, path: &Path) -> Option<Head> {
+    let path = path.to_str()?;
+    let entry = list.split("\n\n").find(|entry| {
+        let first = entry.lines().next();
+        first.and_then(|line| line.strip_prefix("worktree ")) == Some(path)
+    })?;
+    let field = |name: &str| entry.lines().find_map(|line| line.strip_prefix(name));
+    if let Some(branch) = field("branch refs/heads/") {
+        return Some(Head::Branch(branch.to_owned()));
+    }
+    // Git writes zeros at first for one that it is making.
+    let commit = field("HEAD ").filter(|commit| commit.bytes().any(|byte| byte != b'0'));
+    commit.map(|commit| Head::Commit(commit.to_owned()))
 }
 
 fn utf8(path: &Path) -> Result<&str, String> {

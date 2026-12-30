@@ -737,6 +737,18 @@ pub fn delete_with_options(
         .prepare_cached("DELETE FROM threads WHERE id = ?1")?
         .execute([thread_id.as_str()])?;
     if deleted > 0 {
+        if remove_worktree
+            && let Some(wt_id) = worktree_id
+            && worktrees::threads_in(tx, wt_id)?.is_empty()
+            && worktrees::get(tx, wt_id)?.is_some_and(|wt| {
+                !matches!(
+                    wt.stage,
+                    worktrees::Stage::Making | worktrees::Stage::BringingBack
+                )
+            })
+        {
+            worktrees::mark_removing(tx, wt_id)?;
+        }
         environment_index::delete(tx, THREAD_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;

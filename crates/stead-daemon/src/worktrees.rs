@@ -12,6 +12,7 @@
 //! [database](crate::database::worktrees). The supervisor only ever does what that says is due, so
 //! a Steady that restarts goes on from there.
 
+pub mod cleanup;
 mod git;
 
 use std::io;
@@ -149,6 +150,9 @@ impl From<rusqlite::Error> for CreateError {
 /// Makes Worktrees, and makes them again.
 pub struct Worktrees {
     context: Context,
+    /// Serializes cleanup sweeps, `worktree_prune`, and Thread-delete Worktree removals. Always
+    /// acquired before `upgrader.hold_off()` and `bringing_back`.
+    cleanup_lock: Mutex<()>,
     /// Held while a missing Worktree is made again, so that only one caller does.
     bringing_back: Mutex<()>,
     /// Told each time the supervisor has done what was due.
@@ -160,6 +164,7 @@ impl Worktrees {
     pub fn new(context: Context) -> rusqlite::Result<Self> {
         let worktrees = Self {
             context,
+            cleanup_lock: Mutex::new(()),
             bringing_back: Mutex::new(()),
             looked: (Mutex::new(()), Condvar::new()),
         };
@@ -835,6 +840,17 @@ impl Work {
             if self.worktrees.requests().is_stopping() {
                 return Ok(());
             }
+            if worktree.stage == Stage::Removing {
+                // Recover a Worktree deletion interrupted by a restart, once no deleted Thread's
+                // holder is still running.
+                let pending_holders = !database
+                    .read(crate::database::holders::deleted_threads)?
+                    .is_empty();
+                if !pending_holders {
+                    cleanup::remove_marked(&self.worktrees, worktree.id)?;
+                }
+                continue;
+            }
             if worktree.stage == Stage::BringingBack {
                 self.worktrees.go_on_bringing_back(&worktree);
                 // The commit that ends it has the supervisor look again.
@@ -846,7 +862,7 @@ impl Work {
             if worktree.stage == Stage::SettingUp {
                 self.check_setup(&worktree)?;
             }
-            if !worktree.is_named && worktree.stage != Stage::Making {
+            if !worktree.is_named && !matches!(worktree.stage, Stage::Making | Stage::Removing) {
                 self.name_branch(&worktree)?;
             }
         }

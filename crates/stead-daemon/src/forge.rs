@@ -155,6 +155,12 @@ pub struct PullRequest {
     pub state: PullRequestState,
     /// When it merged or closed, if it has.
     pub closed_at: Option<Timestamp>,
+    /// The branch name of the pull request's head, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_branch: Option<String>,
+    /// The commit SHA at the tip of the pull request's head branch, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
     /// Whether it is ready to merge. Only an open one has this, and only where Steady could ask.
     pub readiness: Option<Readiness>,
 }
@@ -219,6 +225,15 @@ pub trait Forge: Send + Sync {
     /// The pull request `number` in `repository`.
     fn pull_request(&self, repository: &Repository, number: u64)
     -> Result<PullRequest, ForgeError>;
+
+    /// The pull request `number` in `repository`, without asking for open-PR readiness checks.
+    fn pull_request_summary(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<PullRequest, ForgeError> {
+        self.pull_request(repository, number)
+    }
 
     /// The issue `number` in `repository`.
     fn issue(&self, repository: &Repository, number: u64) -> Result<Issue, ForgeError>;

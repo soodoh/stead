@@ -968,6 +968,8 @@ fn recorded_answers_are_read_through_the_forge_interface_and_reused_by_etag() {
         title: "fix(daemon): hold off upgrades while projects and worktrees spawn git".to_owned(),
         state: PullRequestState::Open,
         closed_at: None,
+        head_branch: Some("t3/issue-690-pre-existing-git-subprocess-spawns-in-a221b4".to_owned()),
+        head_sha: Some("c4e20048c98173b28f420b9239a3d73c9a023c45".to_owned()),
         readiness: Some(Readiness {
             failing_checks: Vec::new(),
             review_decision: None,

@@ -30,6 +30,8 @@ pub enum Stage {
     SetupFailed,
     /// Its Threads can work in it.
     Ready,
+    /// Its last Thread was deleted with `remove_worktree: true`, and it is being removed.
+    Removing,
 }
 
 /// A Worktree.
@@ -89,6 +91,14 @@ pub fn insert(
     Ok(tx.last_insert_rowid())
 }
 
+/// Detaches every Thread from a Worktree so the Worktree row can be deleted without violating
+/// `threads.worktree_id`'s foreign key.
+pub fn clear_threads(tx: &mut WriteTx<'_>, id: i64) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET worktree_id = NULL WHERE worktree_id = ?1")?
+        .execute([id])?;
+    Ok(())
+}
+
 /// Forgets a Worktree that no Thread is in.
 pub fn delete(tx: &mut WriteTx<'_>, id: i64) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM worktrees WHERE id = ?1")?
@@ -112,11 +122,12 @@ pub fn get(connection: &Connection, id: i64) -> rusqlite::Result<Option<StoredWo
         .optional()
 }
 
-/// The Worktree that `dir` is, or is inside.
+/// The Worktree that `dir` is, or is inside (excluding ones marked [`Stage::Removing`]).
 pub fn containing(connection: &Connection, dir: &Path) -> rusqlite::Result<Option<StoredWorktree>> {
-    let mut by_path = connection.prepare_cached(select!("WHERE path = ?1"))?;
+    let removing = json::encode(&Stage::Removing)?;
+    let mut by_path = connection.prepare_cached(select!("WHERE path = ?1 AND stage <> ?2"))?;
     for path in dir.ancestors().filter_map(Path::to_str) {
-        if let Some(worktree) = by_path.query_row([path], decode).optional()? {
+        if let Some(worktree) = by_path.query_row([path, &removing], decode).optional()? {
             return Ok(Some(worktree));
         }
     }
@@ -167,6 +178,15 @@ pub fn set_stage(tx: &mut WriteTx<'_>, id: i64, stage: Stage) -> rusqlite::Resul
     tx.prepare_cached("UPDATE worktrees SET stage = ?2 WHERE id = ?1")?
         .execute(params![id, json::encode(&stage)?])?;
     tx.worktrees_changed();
+    Ok(())
+}
+
+/// Marks an unused Worktree as [`Stage::Removing`] after its last Thread was deleted with
+/// `remove_worktree: true`. Does not wake the setup supervisor so the Harness cleanup thread can
+/// stop the deleted Thread's holders before removing the directory; a restart still recovers it.
+pub fn mark_removing(tx: &mut WriteTx<'_>, id: i64) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE worktrees SET stage = ?2 WHERE id = ?1")?
+        .execute(params![id, json::encode(&Stage::Removing)?])?;
     Ok(())
 }
 

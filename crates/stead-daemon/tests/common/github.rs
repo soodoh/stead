@@ -1,6 +1,7 @@
 //! A GitHub in this process: an HTTP server that answers with what a test sets, or with what GitHub
 //! was [recorded](recording) to answer, with ETags, and a record of the requests that it got and of
 //! what they [wrote](FakeGitHub::writes).
+#![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -111,6 +112,20 @@ impl FakeGitHub {
     pub fn merge(&self, repository: &str, number: u64, at: &str) {
         let fields = json!({ "state": "closed", "merged_at": at, "closed_at": at });
         self.change(repository, number, fields);
+    }
+
+    /// Closes a pull request without merging at `at`, such as `2023-11-14T23:00:00Z`.
+    pub fn close(&self, repository: &str, number: u64, at: &str) {
+        let fields = json!({ "state": "closed", "merged_at": null, "closed_at": at });
+        self.change(repository, number, fields);
+    }
+
+    /// Records the tip commit SHA of a pull request's head branch.
+    pub fn set_head_sha(&self, repository: &str, number: u64, sha: &str) {
+        let mut state = self.lock();
+        let key = (repository.to_lowercase(), number);
+        let pull_request = state.pull_requests.get_mut(&key).unwrap();
+        pull_request["head"]["sha"] = json!(sha);
     }
 
     /// Sets what GraphQL says about a pull request: its `mergeable`, `reviewDecision` and checks.
