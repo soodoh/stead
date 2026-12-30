@@ -1756,7 +1756,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 }
             }
             EventKind::TitleChanged { title } => {
-                if self.event.scope.is_none() && !title.trim().is_empty() {
+                if self.event.scope.is_none()
+                    && !self.state.is_stead_turn
+                    && !title.trim().is_empty()
+                {
                     self.updates.title = Some(title.clone());
                 }
             }

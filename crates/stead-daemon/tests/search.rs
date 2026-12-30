@@ -802,23 +802,12 @@ fn backfill_indexes_pre_existing_logs_after_migrating_from_v26() {
         let encoded = serde_json::to_string(&entry).unwrap();
         let thread_id = thread_id.clone();
         db.write(move |tx| {
-            db_threads::create(
-                tx,
-                &Thread {
-                    id: thread_id.clone(),
-                    project_id: None,
-                    cwd: "/".to_owned(),
-                    title: Some("Pre-27".to_owned()),
-                    state: ThreadState::Idle,
-                    profile: "claude".to_owned(),
-                    model: None,
-                    effort: None,
-                    model_options: BTreeMap::new(),
-                    access_level: AccessLevel::FullAccess,
-                    plan_mode: false,
-                    parent: None,
-                },
-                now,
+            // Insert directly against the v26 schema (before migration #28 added title columns).
+            tx.execute(
+                "INSERT INTO threads
+                 (id, cwd, title, state, profile, access_level, plan_mode, title_user_set, model_options)
+                 VALUES (?1, '/', 'Pre-27', '\"idle\"', 'claude', '\"full_access\"', 0, 1, '{}')",
+                rusqlite::params![thread_id.as_str()],
             )?;
             tx.execute(
                 "INSERT INTO thread_log (thread_id, seq, entry) VALUES (?1, 1, ?2)",

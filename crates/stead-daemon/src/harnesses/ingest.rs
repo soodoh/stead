@@ -327,6 +327,7 @@ fn record_events_with_checkpoints(
     let mut interrupt_cancelled_probe = false;
     let mut ids = Ids::new(now);
     for event in events {
+        let turn_was_owner = state.is_owner_turn();
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
@@ -392,6 +393,12 @@ fn record_events_with_checkpoints(
             profiles,
             now,
         )?;
+        if has_completed && event.scope.is_none() && turn_was_owner {
+            let titles_settings = profiles
+                .settings()
+                .get::<crate::settings::sections::Titles>();
+            crate::titles::on_turn_finished(tx, thread_id, titles_settings)?;
+        }
         if turn_started {
             is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
         }

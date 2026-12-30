@@ -32,6 +32,7 @@ use stead_protocol::thread::{ModelOptionValue, THREAD_RECORD_KIND, Thread, Threa
 use stead_protocol::thread_log::ThreadId;
 
 fn options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -49,6 +50,7 @@ fn install(home: &Home, scenario: &Scenario, threads: &str) -> FakeClaude {
         format!("[profiles.{slug}]\nharness = \"{harness}\"\nbinary_path = \"{binary}\"\n{more}\n")
     };
     let text = [
+        common::NO_AUTO_TITLES.to_owned(),
         format!("[threads]\n{threads}\n"),
         profile("fake", "fake", ""),
         profile("twin", "fake", ""),

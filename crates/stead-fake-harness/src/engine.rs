@@ -707,6 +707,25 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 self.set_model_option(req_id, &entry.raw["request"])?;
                 Ok(ControlOutcome::Handled)
             }
+            Some("rename_session") => {
+                let title = entry.raw.pointer("/request/title").and_then(Value::as_str);
+                if let Some(title) = title {
+                    self.write_stdout_json(&json!({
+                        "type": "system",
+                        "subtype": "session_title_changed",
+                        "title": title,
+                    }))?;
+                }
+                self.write_stdout_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": {},
+                    }
+                }))?;
+                Ok(ControlOutcome::Handled)
+            }
             // What Stead's Claude adapter opens every session with, and changes its settings with.
             Some(
                 subtype @ ("apply_flag_settings"
@@ -2101,6 +2120,12 @@ where
     if cli.sign_in || scenario.wire == WireProtocol::SignIn {
         return run_sign_in(scenario, stdin, stdout);
     }
+    if cli.print_mode
+        && (cli.output_format.as_deref() == Some("json")
+            || (scenario.wire == WireProtocol::Pi && cli.mode.as_deref() == Some("json")))
+    {
+        return run_one_shot(cli, scenario, env, stdout, stderr);
+    }
     if scenario.wire == WireProtocol::Pi {
         return crate::pi::run_pi(cli, scenario, env, stdin, stdout, stderr);
     }
@@ -2345,4 +2370,116 @@ fn build_initialize_response(
             "pending_user_dialog_requests": [],
         }
     })
+}
+
+fn run_one_shot<W: Write, E: Write>(
+    cli: &CliOptions,
+    scenario: &Scenario,
+    env: &BTreeMap<String, String>,
+    mut stdout: W,
+    mut stderr: E,
+) -> Result<i32, RunError> {
+    let prompt = cli.prompt.clone().unwrap_or_default();
+    let model = cli.model.clone().unwrap_or_default();
+    let log_path = cli.resolve_stdin_log(scenario, env);
+    if let Some(path) = &log_path {
+        let mut logger = StdinLogger::open(path)?;
+        let line = json!({
+            "type": "one_shot",
+            "model": model,
+            "prompt": prompt,
+        });
+        let _ = logger.record_line(&line.to_string())?;
+    }
+    let index = match &log_path {
+        Some(path) => {
+            let mut counter_path = path.clone().into_os_string();
+            counter_path.push(".one-shots");
+            let counter_path = std::path::PathBuf::from(counter_path);
+            let current = std::fs::read_to_string(&counter_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            std::fs::write(&counter_path, format!("{}\n", current + 1))?;
+            current
+        }
+        None => 0,
+    };
+    let Some(spec) = scenario.one_shots.get(index) else {
+        writeln!(
+            stderr,
+            "unexpected one-shot invocation {index} (configured {})",
+            scenario.one_shots.len()
+        )?;
+        stderr.flush()?;
+        return Ok(1);
+    };
+    if let Some(expected) = &spec.expect_prompt_contains
+        && !prompt.contains(expected)
+    {
+        writeln!(
+            stderr,
+            "one-shot {index} expected prompt containing {expected:?}, got {prompt:?}"
+        )?;
+        stderr.flush()?;
+        return Ok(1);
+    }
+    if let Some(expected) = &spec.expect_model
+        && model != *expected
+    {
+        writeln!(
+            stderr,
+            "one-shot {index} expected model {expected:?}, got {model:?}"
+        )?;
+        stderr.flush()?;
+        return Ok(1);
+    }
+    if spec.delay_ms > 0 {
+        thread::sleep(Duration::from_millis(spec.delay_ms));
+    }
+    if spec.malformed {
+        writeln!(stdout, "not valid json")?;
+        stdout.flush()?;
+        return Ok(spec.exit_code);
+    }
+    if scenario.wire == WireProtocol::Pi {
+        let (stop_reason, content, error_message) = if let Some(error) = &spec.error {
+            ("error", json!([]), Some(error.as_str()))
+        } else {
+            let text = spec.result.as_deref().unwrap_or_default();
+            ("stop", json!([{"type": "text", "text": text}]), None)
+        };
+        let mut message = json!({
+            "role": "assistant",
+            "content": content,
+            "provider": scenario.pi.provider,
+            "model": model,
+            "stopReason": stop_reason,
+            "timestamp": 1,
+        });
+        if let Some(error) = error_message {
+            message["errorMessage"] = json!(error);
+        }
+        let line = json!({ "type": "message_end", "message": message });
+        writeln!(stdout, "{line}")?;
+    } else if let Some(error) = &spec.error {
+        let line = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "result": error,
+        });
+        writeln!(stdout, "{line}")?;
+    } else {
+        let text = spec.result.as_deref().unwrap_or_default();
+        let line = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": text,
+        });
+        writeln!(stdout, "{line}")?;
+    }
+    stdout.flush()?;
+    Ok(spec.exit_code)
 }

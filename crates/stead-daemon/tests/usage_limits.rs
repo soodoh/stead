@@ -36,6 +36,7 @@ impl FactRecorder {
     }
 
     fn options(&self, home: &Home) -> Options {
+        common::disable_auto_titles(home);
         let sink = Arc::clone(&self.facts);
         Options {
             requests: Arc::new(SteadyRequests),

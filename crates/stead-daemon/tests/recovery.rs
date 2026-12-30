@@ -42,6 +42,7 @@ const CONTINUE: &str =
     "[Stead] This is an automatic message, not from the user.\n\nContinue where you left off";
 
 fn options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -243,7 +244,10 @@ fn an_archived_thread_does_not_go_on() {
 #[test]
 fn a_thread_does_not_go_on_where_the_settings_say_so() {
     let home = Home::new();
-    home.configure("[threads]\ncontinue_after_interruption = false");
+    home.configure(&format!(
+        "{}[threads]\ncontinue_after_interruption = false",
+        common::NO_AUTO_TITLES
+    ));
     let claude = FakeClaude::install(&home, &works("Working"));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
@@ -256,10 +260,11 @@ fn a_thread_does_not_go_on_where_the_settings_say_so() {
 #[test]
 fn a_project_can_say_that_its_threads_go_on() {
     let home = Home::new();
-    home.configure(
-        "[threads]\ncontinue_after_interruption = false\n\
+    home.configure(&format!(
+        "{}[threads]\ncontinue_after_interruption = false\n\
          [projects.\"/code/stead\".threads]\ncontinue_after_interruption = true",
-    );
+        common::NO_AUTO_TITLES
+    ));
     let claude = FakeClaude::install(&home, &works("Working"));
     let steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);

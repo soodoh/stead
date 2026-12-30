@@ -1092,10 +1092,14 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
         ),
         (
             RequestBody::ThreadRename {
-                thread_id,
+                thread_id: thread_id.clone(),
                 title: None,
             },
             json!({ "type": "thread_rename", "thread_id": THREAD_ID }),
+        ),
+        (
+            RequestBody::ThreadRegenerateTitle { thread_id },
+            json!({ "type": "thread_regenerate_title", "thread_id": THREAD_ID }),
         ),
     ] {
         assert!(request.mutates(), "{request:?}");
@@ -1109,9 +1113,14 @@ fn thread_lifecycle_requests_and_responses_match_the_wire() {
         (ResponseBody::ThreadDeleted, "thread_deleted"),
         (ResponseBody::ThreadDraftSet, "thread_draft_set"),
         (ResponseBody::ThreadRenamed, "thread_renamed"),
+        (
+            ResponseBody::ThreadTitleRegenerateRequested,
+            "thread_title_regenerate_requested",
+        ),
     ] {
         assert_golden(response, json!({ "type": name }));
     }
+    assert_golden(ErrorCode::NoMessages, json!("no_messages"));
 }
 
 #[test]

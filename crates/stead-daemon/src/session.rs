@@ -202,6 +202,9 @@ impl Requests for SteadyRequests {
             RequestBody::ThreadRename { thread_id, title } => {
                 threads::lifecycle::rename(tx, &thread_id, title, profiles, now)
             }
+            RequestBody::ThreadRegenerateTitle { thread_id } => {
+                crate::titles::regenerate(tx, &thread_id)
+            }
             RequestBody::ThreadLink { thread_id, url } => forge::link(tx, &thread_id, &url, now),
             RequestBody::ApprovalAnswer {
                 thread_id,

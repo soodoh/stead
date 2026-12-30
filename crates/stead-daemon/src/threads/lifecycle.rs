@@ -323,7 +323,11 @@ pub fn rename(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
-    threads::set_title_by_user(tx, thread_id, title.as_deref())?;
+    if threads::set_title_by_user(tx, thread_id, title.as_deref())?
+        && let Some(title) = title.as_deref()
+    {
+        crate::titles::push_to_harness(tx, thread_id, title, now)?;
+    }
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadRenamed))
 }

@@ -30,6 +30,7 @@ use stead_protocol::thread_log::{
 
 /// How the tests' Steady runs, answering the requests a released one does.
 fn options(home: &Home) -> Options {
+    common::disable_auto_titles(home);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -50,7 +51,7 @@ fn reconfigure(home: &Home, text: &str) {
     // Steady says when it refuses a file, and when a good one follows.
     home.configure("log = 1");
     assert!(matches!(next_change(), IndexChange::Upsert { .. }));
-    home.configure(text);
+    home.configure(&format!("{}{text}", common::NO_AUTO_TITLES));
     assert!(matches!(next_change(), IndexChange::Delete { .. }));
 }
 
@@ -265,7 +266,10 @@ fn a_switch_within_the_continuation_key_resumes_the_session_after_the_turn() {
     let home = Home::new();
     let scenario = Scenario::claude().with_turn(works());
     let claude = FakeClaude::install(&home, &scenario);
-    home.configure("[profiles.loud]\nharness = \"claude\"\nargs = [\"--no-chrome\"]");
+    home.configure(&format!(
+        "{}[profiles.loud]\nharness = \"claude\"\nargs = [\"--no-chrome\"]",
+        common::NO_AUTO_TITLES
+    ));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
@@ -316,7 +320,10 @@ fn a_switch_within_the_continuation_key_resumes_the_session_after_the_turn() {
 fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
     let home = Home::new();
     let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(works()));
-    home.configure("[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"");
+    home.configure(&format!(
+        "{}[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
+        common::NO_AUTO_TITLES
+    ));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
@@ -375,7 +382,10 @@ fn a_switch_and_back_during_a_turn_keeps_the_session() {
         .with_turn(works())
         .with_turn(says("Still here"));
     let claude = FakeClaude::install(&home, &scenario);
-    home.configure("[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"");
+    home.configure(&format!(
+        "{}[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
+        common::NO_AUTO_TITLES
+    ));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
@@ -643,7 +653,10 @@ fn a_change_made_while_no_steady_ran_replaces_the_process_too() {
     thread.send("First");
     thread.wait_for_turns(1);
     let thread_id = thread.stop_with(steady);
-    home.configure("[profiles.claude]\nargs = [\"--no-chrome\"]");
+    home.configure(&format!(
+        "{}[profiles.claude]\nargs = [\"--no-chrome\"]",
+        common::NO_AUTO_TITLES
+    ));
 
     let _steady = home.start(options(&home));
     home.wait_for_no_process();
@@ -678,7 +691,10 @@ fn a_profile_that_moves_its_home_starts_another_session() {
 fn a_renamed_profile_keeps_its_threads_and_their_processes() {
     let home = Home::new();
     let claude = FakeClaude::install(&home, &turns(&["One", "Two"]));
-    home.configure("[profiles.work]\nharness = \"claude\"\nargs = []");
+    home.configure(&format!(
+        "{}[profiles.work]\nharness = \"claude\"\nargs = []",
+        common::NO_AUTO_TITLES
+    ));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("work")));
     thread.send("First");
@@ -1156,7 +1172,10 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
     old.write(move |tx| tx.execute_batch(&rows.concat()))
         .unwrap();
     drop(old);
-    home.configure("[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"");
+    home.configure(&format!(
+        "{}[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
+        common::NO_AUTO_TITLES
+    ));
 
     // Keep exercising migration 7 even when later migrations exist.
     let mut options = options(&home);
@@ -1273,7 +1292,10 @@ fn changing_a_profiles_harness_in_plan_mode_refuses_launch_instead_of_dropping_p
     let home = Home::new();
     let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(works()));
     let pi = Scripted::install(&home, "pi", PI);
-    home.configure("[profiles.work]\nharness = \"claude\"");
+    home.configure(&format!(
+        "{}[profiles.work]\nharness = \"claude\"",
+        common::NO_AUTO_TITLES
+    ));
     let _steady = home.start(options(&home));
     let plan = ThreadOptions {
         profile: Some("work".to_owned()),

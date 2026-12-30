@@ -162,6 +162,14 @@ impl StdinLogEntry {
                 request_id: raw.get("id").and_then(json_id_to_string),
                 raw,
             },
+            Some("one_shot") => Self {
+                seq,
+                kind: StdinFrameKind::Other,
+                prompt_text: raw.get("prompt").and_then(Value::as_str).map(str::to_owned),
+                control_subtype: Some("one_shot".to_owned()),
+                request_id: None,
+                raw,
+            },
             _ => Self {
                 seq,
                 kind: StdinFrameKind::Other,

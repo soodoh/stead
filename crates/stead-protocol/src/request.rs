@@ -531,6 +531,15 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+    /// Asks Steady to regenerate a Thread's title from the user's messages, even when
+    /// `titles.auto` is disabled, the title was previously set by the user, or the title was
+    /// already refined. Refused with [`ErrorCode::NoMessages`] when the Thread has no eligible
+    /// user messages. Steady answers [`ResponseBody::ThreadTitleRegenerateRequested`] once the
+    /// job is queued; the Thread's Environment index record updates when the title is ready.
+    ThreadRegenerateTitle {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
     /// Runs Steady's Worktree cleanup sweep and hidden PR head ref pruning on demand. Steady
     /// answers [`ResponseBody::WorktreePruned`].
     ///
@@ -860,6 +869,7 @@ impl RequestBody {
             | Self::ThreadDelete { .. }
             | Self::ThreadSetDraft { .. }
             | Self::ThreadRename { .. }
+            | Self::ThreadRegenerateTitle { .. }
             | Self::ThreadLink { .. }
             | Self::WorktreePrune { .. }
             | Self::SubagentStop { .. }
@@ -1409,6 +1419,8 @@ pub enum ResponseBody {
     ThreadDraftSet,
     /// The answer to [`RequestBody::ThreadRename`].
     ThreadRenamed,
+    /// The answer to [`RequestBody::ThreadRegenerateTitle`].
+    ThreadTitleRegenerateRequested,
     /// The answer to [`RequestBody::ThreadLink`].
     ThreadLinked,
     /// The answer to [`RequestBody::WorktreePrune`].
@@ -1738,6 +1750,8 @@ pub enum ErrorCode {
     /// The request targets a Thread that exists in the Project but isn't currently open in Open
     /// items.
     ThreadNotOpen,
+    /// A `thread_regenerate_title` names a Thread that has no eligible user messages to title.
+    NoMessages,
     /// A `thread_link` has a `url` that isn't the page of a pull request or an issue on a forge
     /// that Steady knows.
     InvalidLink,
