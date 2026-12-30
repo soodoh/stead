@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use stead_protocol::Timestamp;
 use stead_protocol::codec::{Frame, ProtocolError};
 use stead_protocol::handshake::{Build, Capabilities};
+use stead_protocol::notification::NotificationClicked;
 use stead_protocol::request::Outcome;
 use stead_protocol::server::{
     DEFAULT_OUTBOUND_QUEUE_BYTES, DEFAULT_SNAPSHOT_CHUNK_BYTES, Listener, Output, ServerConfig,
@@ -28,6 +29,7 @@ use stead_protocol::server::{
 use stead_protocol::thread_log::ThreadId;
 
 use crate::database::Database;
+use crate::notifications::clicks::{ClickRouter, ConnectedClient};
 use crate::profile::ProfileSource;
 use crate::projects::ProjectContext;
 use crate::random;
@@ -159,6 +161,8 @@ enum Input {
         view: TerminalViewId,
         snapshot: TerminalSnapshot,
     },
+    /// The user clicked a notification, and this client is to show what it was about.
+    NotificationClicked(NotificationClicked),
     /// The client closed its side of the connection, or all of it.
     Closed,
     /// The client closed the WebSocket, and gets nothing after these bytes.
@@ -259,6 +263,8 @@ pub struct Context {
     pub cleaner: Arc<Cleaner>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
+    /// Passes clicks on notifications to the client that the user used last.
+    pub clicks: Arc<ClickRouter>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
@@ -346,6 +352,13 @@ impl Sessions {
             .connections
             .register(inputs.clone(), Arc::clone(&socket));
         let connection_id = ConnectionId(registered.id);
+        let mut clicks = Clicks {
+            router: Arc::clone(&context.clicks),
+            inputs: inputs.clone(),
+            is_local: matches!(*socket, Socket::Unix(_)),
+            connection_id,
+            client: None,
+        };
         let view_sink = ViewSink {
             connection_id,
             inputs: inputs.clone(),
@@ -400,7 +413,22 @@ impl Sessions {
                     socket: Arc::clone(&socket),
                 };
                 let session = ServerSession::new(config, nonce, core);
-                let ended = run_session(session, encoder, &failure, &clock, &inbox, &peer);
+                let ended = run_session(
+                    session,
+                    encoder,
+                    &failure,
+                    &clock,
+                    &inbox,
+                    &peer,
+                    &mut clicks,
+                );
+                // One that came too late for this client is for the next.
+                clicks.client = None;
+                for input in inbox.try_iter() {
+                    if let Input::NotificationClicked(click) = input {
+                        clicks.give_back(click, clock());
+                    }
+                }
                 registered.socket.finish();
                 drop(registered);
                 match ended {
@@ -480,6 +508,39 @@ struct Peer {
     dead_after: Duration,
 }
 
+/// A session's part in taking clicks on notifications.
+struct Clicks {
+    router: Arc<ClickRouter>,
+    inputs: Sender<Input>,
+    /// Whether the client is on this machine, where the click is made.
+    is_local: bool,
+    connection_id: ConnectionId,
+    /// While the client can be passed clicks.
+    client: Option<ConnectedClient>,
+}
+
+impl Clicks {
+    /// The client's session has opened, and it takes clicks from here on.
+    fn connect(&mut self, now: Timestamp) {
+        if !self.is_local {
+            return;
+        }
+        let inputs = self.inputs.clone();
+        let deliver = move |click: &NotificationClicked| {
+            inputs
+                .send(Input::NotificationClicked(click.clone()))
+                .is_ok()
+        };
+        self.client = Some(self.router.connected(self.connection_id, deliver, now));
+    }
+
+    /// Passes a click on to another client, because this one is leaving.
+    fn give_back(&mut self, click: NotificationClicked, now: Timestamp) {
+        self.client = None;
+        self.router.clicked(click, now);
+    }
+}
+
 /// Feeds the session until the connection ends, and hands what it asks to send to the writer, in
 /// order. It never waits for the client.
 fn run_session(
@@ -489,6 +550,7 @@ fn run_session(
     clock: &Clock,
     inbox: &Receiver<Input>,
     peer: &Peer,
+    clicks: &mut Clicks,
 ) -> io::Result<()> {
     let mut writing = false;
     // The reader starts only once the `server_hello`, which goes first, is written. The client's
@@ -503,7 +565,12 @@ fn run_session(
     let started = Instant::now();
     let mut has_opened = false;
     loop {
-        has_opened |= session.is_open();
+        if !has_opened && session.is_open() {
+            has_opened = true;
+            if session.takes_notification_clicks() {
+                clicks.connect(clock());
+            }
+        }
         if !writing {
             let mut batch = mem::take(&mut reply);
             if end.is_none() {
@@ -565,6 +632,10 @@ fn run_session(
                     reply = bytes;
                 }
             }
+            Input::NotificationClicked(click) if reader == Reader::Done || end.is_some() => {
+                clicks.give_back(click, clock());
+            }
+            Input::NotificationClicked(click) => session.notification_clicked(click),
             // A client that closed its side is owed only what came before that.
             Input::LogChanged(_)
             | Input::IndexChanged

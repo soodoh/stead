@@ -28,6 +28,11 @@ macro_rules! choices {
         pub enum $name {
             $($(#[$value_doc])* $value,)+
         }
+
+        impl $name {
+            /// Every one of them.
+            pub const ALL: &[Self] = &[$(Self::$value,)+];
+        }
     )+};
 }
 
@@ -564,6 +569,20 @@ impl Default for Notifications {
             run_failed: true,
             run_finished: false,
             webhook: None,
+        }
+    }
+}
+
+impl Notifications {
+    /// Whether the switch for `kind` is on.
+    pub fn is_on(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::NeedsYou => self.needs_you,
+            NotificationKind::TurnFinished => self.turn_finished,
+            NotificationKind::ThreadFailed => self.thread_failed,
+            NotificationKind::ResumedAtReset => self.resumed_at_reset,
+            NotificationKind::RunFailed => self.run_failed,
+            NotificationKind::RunFinished => self.run_finished,
         }
     }
 }

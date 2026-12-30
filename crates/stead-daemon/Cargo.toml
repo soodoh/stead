@@ -58,6 +58,12 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 ureq = "3.6.0"
 uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Shows notifications on the desktop, over D-Bus. Its commands and its signals are both streams.
+futures-channel = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+zbus = { version = "6.11.1", default-features = false, features = ["default-rt", "proxy"] }
+
 [dev-dependencies]
 # Checks the hashes by which the web listener's policy allows its built-in pages' style and script.
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
@@ -74,3 +80,7 @@ tempfile = "3.27.0"
 tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt"] }
 # Shows what a PTY holder's snapshots and output look like, independently of `stead-vt`.
 vt100 = "0.18.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Plays the desktop's notification server, on a socket of the tests' own.
+zbus = { version = "6.11.1", default-features = false, features = ["p2p", "service"] }

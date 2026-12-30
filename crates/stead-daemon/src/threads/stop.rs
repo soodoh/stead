@@ -10,6 +10,7 @@ use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, outbox, thread_queue, threads};
 use crate::harnesses;
 use crate::mapper::MappingState;
+use crate::notifications::turns;
 use crate::profile::Profiles;
 use crate::usage_limits;
 
@@ -51,22 +52,33 @@ pub fn stop(
     {
         has_stopped = true;
     }
-    for delegated in threads::delegated_below(tx, thread_id)? {
-        if usage_limits::cancel(tx, &delegated, false, now)? {
-            index::publish(tx, &delegated, profiles, now)?;
+    let below = threads::delegated_below(tx, thread_id)?;
+    for delegated in &below {
+        if usage_limits::cancel(tx, delegated, false, now)? {
+            index::publish(tx, delegated, profiles, now)?;
             has_stopped = true;
         }
-        let mapping = harness_sessions::mapping(tx, &delegated)?;
+        let mapping = harness_sessions::mapping(tx, delegated)?;
         if mapping.is_working_visible()
             || mapping.has_background_work()
             || mapping.has_open_requests()
         {
-            end_all(tx, &delegated, profiles, now)?;
+            end_all(tx, delegated, profiles, now)?;
             has_stopped = true;
         } else if mapping.is_scheduled_resume_suppressed()
-            && hold_pending_after_probe(tx, &delegated, profiles, now)?
+            && hold_pending_after_probe(tx, delegated, profiles, now)?
         {
             has_stopped = true;
+        }
+    }
+    if has_stopped {
+        // An end that waits for what has just been stopped is no news either. Agents of the Thread's
+        // own that a Stop during a Turn leaves running still are.
+        for delegated in &below {
+            turns::forget(tx, delegated)?;
+        }
+        if !harness_sessions::mapping(tx, thread_id)?.has_background_agents() {
+            turns::forget(tx, thread_id)?;
         }
     }
     Ok(if has_stopped {
@@ -108,6 +120,7 @@ pub(super) fn end_all(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     queue::hold(tx, thread_id, now)?;
+    turns::forget(tx, thread_id)?;
     forget_interrupted_turn(tx, thread_id)?;
     db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
     messages::end_never_sent(tx, thread_id, now)?;
