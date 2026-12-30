@@ -702,7 +702,7 @@ pub(super) mod tests {
     #[test]
     fn a_box_gives_up_its_label_before_its_title() {
         let boxed = |width| {
-            let label = Some(("waiting".into(), Some(Hit::TurnDiff)));
+            let label = Some(("waiting".into(), Some(Hit::TurnDiff(None))));
             boxed(
                 "Approval".into(),
                 label,
@@ -717,7 +717,7 @@ pub(super) mod tests {
              │ ls                     │\n\
              ╰────────────────────────╯"
         );
-        assert_eq!(boxed(26)[0].hit(16), Some(&Hit::TurnDiff));
+        assert_eq!(boxed(26)[0].hit(16), Some(&Hit::TurnDiff(None)));
         assert_eq!(boxed(26)[0].hit(23), None);
         assert_eq!(
             dump(&boxed(12)),

@@ -11,6 +11,7 @@
 
 mod conversation;
 mod copy_mode;
+pub mod diff;
 pub mod filter_bar;
 mod find;
 mod index;
@@ -54,7 +55,7 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread::THREAD_RECORD_KIND;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
+    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -70,6 +71,8 @@ use crate::render::motion::Pulse;
 use crate::render::terminal::ClipboardWrite;
 use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
+pub(crate) use diff::DiffView;
+use diff::{DiffRequestState, DiffTab};
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 pub use launch::Launch;
@@ -425,6 +428,8 @@ pub struct ViewState<'a> {
     pub(crate) details: bool,
     /// Whether the right panel is open.
     pub(crate) panel: bool,
+    /// State of the reusable diff View shown in the right panel or narrow sheet.
+    pub(crate) diff: &'a DiffView,
     pub(crate) status: ThreadStatus,
     pub(crate) items: &'a Items,
     /// How much shows of the text that streams in.
@@ -659,6 +664,10 @@ pub struct App {
     last_input: Option<Timestamp>,
     details: bool,
     panel: bool,
+    diff: DiffView,
+    diff_turn_id: Option<TurnId>,
+    diff_request: DiffRequestState,
+    diff_awaiting_log: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
     composer: Composer,
     /// The composers of the Subagent Views, by their Thread and the item that started the
@@ -739,6 +748,10 @@ impl App {
             last_input: None,
             details: false,
             panel: false,
+            diff: DiffView::thread_panel(),
+            diff_turn_id: None,
+            diff_request: DiffRequestState::None,
+            diff_awaiting_log: false,
             composer: Composer::default(),
             subagent_composers: BTreeMap::new(),
             no_composer: Composer::default(),
@@ -792,6 +805,7 @@ impl App {
             page_state: &self.page_state,
             details: self.details,
             panel: self.panel,
+            diff: &self.diff,
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
             pace: thread.map_or(&self.no_pace, |thread| &thread.pace),
@@ -900,6 +914,7 @@ impl App {
                 let held = self.type_held_keys();
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
+                let old_diff = self.loaded.config.diff.clone();
                 self.in_place(|app| {
                     app.loaded = *loaded;
                     if !app.view().pulse().is_smooth()
@@ -910,7 +925,9 @@ impl App {
                 });
                 self.config_error = error;
                 self.device_settings_changed(&text, revision);
-                held.into_iter().collect()
+                let mut effects: Vec<_> = held.into_iter().collect();
+                effects.extend(self.diff_config_changed(&old_diff));
+                effects
             }
             AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
             AppInput::Tick(now) => self.tick(now),
@@ -1016,6 +1033,7 @@ impl App {
         if matches!(body, RequestBody::ThreadCreate { .. }) {
             self.awaited = Some(id);
         }
+        self.diff_requested(id, &body);
         self.unanswered.insert(id, body);
     }
 
@@ -1241,6 +1259,7 @@ impl App {
                     }
                     let mut effects: Vec<_> = self.load_missing_starts().into_iter().collect();
                     effects.extend(self.go_to_request());
+                    effects.extend(self.diff_thread_loaded());
                     return effects;
                 }
             }
@@ -1436,6 +1455,10 @@ impl App {
             }
             (RequestBody::OpenItemsLayoutEdit { thread_id, .. }, outcome) => {
                 self.layout_answered(&thread_id, outcome)
+            }
+            (RequestBody::ThreadDiff { .. }, outcome) => {
+                self.diff_answered(request_id, outcome);
+                Vec::new()
             }
             (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
                 self.popup_answered(open, outcome).into_iter().collect()
@@ -1640,6 +1663,8 @@ impl App {
                 }
             }
             self.page_state = PageState::default();
+            let active_diff_tab =
+                DiffTab::from_index(self.diff.active_tab).unwrap_or(DiffTab::Turn);
             if let View::Thread { thread_id, .. } = &view {
                 if self.recent[0].as_ref() != Some(thread_id) {
                     self.recent = [Some(thread_id.clone()), self.recent[0].take()];
@@ -1649,6 +1674,15 @@ impl App {
                 }
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
+                effects.extend(self.diff_thread_switched(active_diff_tab));
+            } else {
+                self.diff_turn_id = None;
+                self.diff_request = DiffRequestState::None;
+                self.diff_awaiting_log = false;
+                self.diff = DiffView::thread_panel();
+                if self.panel {
+                    self.diff.active_tab = active_diff_tab.index();
+                }
             }
             self.view = Some(view);
         }
@@ -1749,12 +1783,11 @@ impl App {
             Toggle::Terminal => return self.toggle_terminal_pane(),
             Toggle::Diff => {
                 // An open panel may be hidden behind the conversation. Then this brings it back.
-                self.panel = !render::shows_panel(&self.view(), self.size);
-                self.set_focus(if self.panel {
-                    Focus::Panel
+                if render::shows_panel(&self.view(), self.size) {
+                    self.close_diff_panel();
                 } else {
-                    self.region_of_tab()
-                });
+                    return self.open_diff_panel().into_iter().collect();
+                }
             }
         }
         Vec::new()
@@ -1885,7 +1918,7 @@ impl App {
             // It has no keys of its own.
             Focus::Placeholder => Context::Global,
             Focus::Page => pages::context(self.view.as_ref()),
-            Focus::Panel => Context::Page,
+            Focus::Panel => Context::Diff,
         }
     }
 
@@ -2042,13 +2075,24 @@ impl App {
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
             Action::Open if self.focus == Focus::Conversation => self.open_or_fold_block(),
             Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
+            Action::Open | Action::Fold if self.focus == Focus::Panel => self.toggle_diff_fold(),
+            Action::Close if self.focus == Focus::Panel => self.close_diff_panel(),
             Action::Close => self.page_state.sheet = None,
             // Behind a sheet, nothing folds.
             Action::Fold if self.shows_sheet() => {}
             Action::Open => return self.on_page(outline::Outline::open),
             Action::Fold => return self.on_page(outline::Outline::fold),
+            Action::NextPageTab if self.focus == Focus::Panel => {
+                return self.step_diff_tab(1).into_iter().collect();
+            }
+            Action::PreviousPageTab if self.focus == Focus::Panel => {
+                return self.step_diff_tab(-1).into_iter().collect();
+            }
             Action::NextPageTab => return self.turn_page(1),
             Action::PreviousPageTab => return self.turn_page(-1),
+            Action::OpenDiffInPager => {
+                return self.open_current_diff_in_pager();
+            }
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
@@ -2144,14 +2188,24 @@ impl App {
         match key.code {
             KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
             KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
+            KeyCode::PageUp if self.focus == Focus::Panel => return self.scroll_diff_page(true),
+            KeyCode::PageDown if self.focus == Focus::Panel => return self.scroll_diff_page(false),
+            KeyCode::Char('J')
+                if self.focus == Focus::Panel
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                return self.scroll_diff(1);
+            }
+            KeyCode::Char('K')
+                if self.focus == Focus::Panel
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                return self.scroll_diff(-1);
+            }
             // In another Tab, the conversation doesn't show.
             KeyCode::PageUp | KeyCode::PageDown if self.tab_id().is_some() => return,
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
-            KeyCode::Esc if self.focus == Focus::Panel => {
-                self.panel = false;
-                return self.set_focus(self.region_of_tab());
-            }
             KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
             _ => {}
         }
@@ -2206,6 +2260,7 @@ impl App {
             (Focus::Conversation, Action::SelectPrevious) => self.previous_block(),
             (Focus::Conversation, Action::SelectFirst) => self.first_block(),
             (Focus::Conversation, Action::SelectLast) => self.last_block(),
+            (Focus::Panel, action) => self.move_in_diff(action),
             _ => {}
         }
     }

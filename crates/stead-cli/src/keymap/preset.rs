@@ -102,11 +102,17 @@ const EMACS_GLOBAL: &[(&str, Action)] = &[
 /// Contexts that share a binding.
 type Contexts = &'static [Context];
 
-const LISTS: Contexts = &[Context::Sidebar, Context::Conversation, Context::Page];
+const LISTS: Contexts = &[
+    Context::Sidebar,
+    Context::Conversation,
+    Context::Page,
+    Context::Diff,
+];
 const LISTS_AND_POPUPS: Contexts = &[
     Context::Sidebar,
     Context::Conversation,
     Context::Page,
+    Context::Diff,
     Context::Popup,
 ];
 /// The pages that have a search, filters and links.
@@ -127,12 +133,14 @@ const VIM_REGIONS: Contexts = &[
     INSERT,
     NORMAL,
     Context::Page,
+    Context::Diff,
 ];
 const EMACS_REGIONS: Contexts = &[
     Context::Sidebar,
     Context::Conversation,
     EMACS,
     Context::Page,
+    Context::Diff,
 ];
 
 /// The regions' bindings that both presets have. The composer's editing keys are its own.
@@ -157,6 +165,14 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Settings], "a", Action::AddProfile),
     (&[Context::Settings], "r", Action::RenameProfile),
     (&[Context::Settings], "s", Action::SignIn),
+    (&[Context::Diff], "g g", Action::SelectFirst),
+    (&[Context::Diff], "G", Action::SelectLast),
+    (&[Context::Diff], "Tab", Action::NextPageTab),
+    (&[Context::Diff], "Right", Action::NextPageTab),
+    (&[Context::Diff], "S-Tab", Action::PreviousPageTab),
+    (&[Context::Diff], "Left", Action::PreviousPageTab),
+    (&[Context::Diff], "P", Action::OpenDiffInPager),
+    (&[Context::Diff], "Esc", Action::Close),
     (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
@@ -212,12 +228,15 @@ const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
     ),
     (&[Context::Page], "L", Action::NextPageTab),
     (&[Context::Page], "H", Action::PreviousPageTab),
+    (&[Context::Diff], "L", Action::NextPageTab),
+    (&[Context::Diff], "H", Action::PreviousPageTab),
     (
         &[
             Context::Sidebar,
             Context::Conversation,
             NORMAL,
             Context::Page,
+            Context::Diff,
         ],
         "C-w w",
         Action::NextRegion,
