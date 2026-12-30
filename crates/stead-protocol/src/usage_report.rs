@@ -10,9 +10,12 @@ use serde::{Deserialize, Serialize};
 use crate::Timestamp;
 
 /// The bucket size for a [`usage_report`](crate::request::RequestBody::UsageReport) timeline.
+///
+/// Later work may add bucket sizes, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UsageBucket {
     /// One bucket per local clock hour in the requested time zone.
     Hour,

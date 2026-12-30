@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use jiff::civil::Date;
-use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
 use rusqlite::Connection;
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
@@ -33,17 +33,17 @@ const HOUR_MS: i64 = 3_600_000;
 /// Validates the request (time zone, range, and bucket count) before reading SQLite so malformed
 /// requests fail immediately without scanning `turn_usage`.
 pub fn answer(connection: &Connection, request: &UsageReportRequest) -> rusqlite::Result<Outcome> {
-    let plan = match build_plan(request) {
-        Ok(plan) => plan,
+    let buckets = match plan_buckets(request) {
+        Ok(buckets) => buckets,
         Err(error) => return Ok(Outcome::Error(error)),
     };
-    if plan.buckets.is_empty() {
+    if buckets.is_empty() {
         return Ok(Outcome::Result(ResponseBody::UsageReport {
             report: Box::new(UsageReport::default()),
         }));
     }
     let rows = turn_usage::in_range(connection, request.start, request.end)?;
-    let report = aggregate_with_plan(&rows, request, plan.buckets, prices::lookup);
+    let report = aggregate_with_buckets(&rows, request, buckets, prices::lookup);
     Ok(Outcome::Result(ResponseBody::UsageReport {
         report: Box::new(report),
     }))
@@ -57,23 +57,14 @@ pub fn aggregate(
     request: &UsageReportRequest,
     lookup_price: impl Fn(&str) -> Option<ModelPrice>,
 ) -> Result<UsageReport, RequestError> {
-    let plan = build_plan(request)?;
-    if plan.buckets.is_empty() {
+    let buckets = plan_buckets(request)?;
+    if buckets.is_empty() {
         return Ok(UsageReport::default());
     }
-    Ok(aggregate_with_plan(
-        rows,
-        request,
-        plan.buckets,
-        lookup_price,
-    ))
+    Ok(aggregate_with_buckets(rows, request, buckets, lookup_price))
 }
 
-struct ReportPlan {
-    buckets: Vec<UsageBucketBoundary>,
-}
-
-fn build_plan(request: &UsageReportRequest) -> Result<ReportPlan, RequestError> {
+fn plan_buckets(request: &UsageReportRequest) -> Result<Vec<UsageBucketBoundary>, RequestError> {
     let tz = TimeZone::get(&request.time_zone).map_err(|_| RequestError {
         code: ErrorCode::InvalidTimeZone,
         message: format!("unknown IANA time zone {:?}", request.time_zone),
@@ -82,15 +73,12 @@ fn build_plan(request: &UsageReportRequest) -> Result<ReportPlan, RequestError> 
         return Err(invalid_time_range("end must not be earlier than start"));
     }
     if request.start == request.end {
-        return Ok(ReportPlan {
-            buckets: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
-    let buckets = build_buckets(request.start, request.end, request.bucket, &tz)?;
-    Ok(ReportPlan { buckets })
+    build_buckets(request.start, request.end, request.bucket, &tz)
 }
 
-fn aggregate_with_plan(
+fn aggregate_with_buckets(
     rows: &[TurnUsageRow],
     request: &UsageReportRequest,
     buckets: Vec<UsageBucketBoundary>,
@@ -130,9 +118,7 @@ fn aggregate_with_plan(
             .saturating_add(row.output_tokens);
         let priced = price_turn(row, &lookup_price);
 
-        totals.turns = totals.turns.saturating_add(1);
-        totals.tokens = totals.tokens.saturating_add(row_tokens);
-        totals.cost_nanos = totals.cost_nanos.saturating_add(priced.total_nanos);
+        add_totals(&mut totals, row_tokens, priced.total_nanos);
 
         tokens_by_type.input = tokens_by_type.input.saturating_add(row.input_tokens);
         tokens_by_type.cache_read = tokens_by_type
@@ -260,6 +246,41 @@ struct TurnPricing {
     cache_savings_nanos: u64,
 }
 
+impl TurnPricing {
+    fn unpriced() -> Self {
+        Self {
+            is_priced: false,
+            total_nanos: 0,
+            by_type: UsageCostByType::default(),
+            cache_savings_nanos: 0,
+        }
+    }
+}
+
+fn cost_by_type_from_split(
+    [
+        input_nanos,
+        cache_read_nanos,
+        cache_write_nanos,
+        output_nanos,
+    ]: [u64; 4],
+) -> UsageCostByType {
+    UsageCostByType {
+        input_nanos,
+        cache_read_nanos,
+        cache_write_nanos,
+        output_nanos,
+        unsplit_nanos: 0,
+    }
+}
+
+fn cost_by_type_unsplit(unsplit_nanos: u64) -> UsageCostByType {
+    UsageCostByType {
+        unsplit_nanos,
+        ..UsageCostByType::default()
+    }
+}
+
 fn price_turn(
     row: &TurnUsageRow,
     lookup_price: &impl Fn(&str) -> Option<ModelPrice>,
@@ -272,30 +293,12 @@ fn price_turn(
             let weights = token_cost_weights(row, price);
             let weight_sum: f64 = weights.iter().sum();
             if weight_sum.is_finite() && weight_sum > 0.0 {
-                let [
-                    input_nanos,
-                    cache_read_nanos,
-                    cache_write_nanos,
-                    output_nanos,
-                ] = apportion_nanos(reported_nanos, weights);
-                UsageCostByType {
-                    input_nanos,
-                    cache_read_nanos,
-                    cache_write_nanos,
-                    output_nanos,
-                    unsplit_nanos: 0,
-                }
+                cost_by_type_from_split(apportion_nanos(reported_nanos, weights))
             } else {
-                UsageCostByType {
-                    unsplit_nanos: reported_nanos,
-                    ..UsageCostByType::default()
-                }
+                cost_by_type_unsplit(reported_nanos)
             }
         } else {
-            UsageCostByType {
-                unsplit_nanos: reported_nanos,
-                ..UsageCostByType::default()
-            }
+            cost_by_type_unsplit(reported_nanos)
         };
         let cache_savings_nanos = price.map_or(0, |price| {
             compute_cache_savings(row.cache_read_tokens, price)
@@ -311,43 +314,22 @@ fn price_turn(
     // A Turn with a known speed other than `standard` and no reported cost is never estimated,
     // and counts as unpriced (tokens only).
     if !is_standard_or_unknown_speed(&row.speed) {
-        return TurnPricing {
-            is_priced: false,
-            total_nanos: 0,
-            by_type: UsageCostByType::default(),
-            cache_savings_nanos: 0,
-        };
+        return TurnPricing::unpriced();
     }
 
     let Some(price) = lookup_price(&row.model) else {
-        return TurnPricing {
-            is_priced: false,
-            total_nanos: 0,
-            by_type: UsageCostByType::default(),
-            cache_savings_nanos: 0,
-        };
+        return TurnPricing::unpriced();
     };
 
     let weights = token_cost_weights(row, price);
     let total_nanos = usd_to_nanos(weights.iter().sum());
-    let [
-        input_nanos,
-        cache_read_nanos,
-        cache_write_nanos,
-        output_nanos,
-    ] = apportion_nanos(total_nanos, weights);
+    let by_type = cost_by_type_from_split(apportion_nanos(total_nanos, weights));
     let cache_savings_nanos = compute_cache_savings(row.cache_read_tokens, price);
 
     TurnPricing {
         is_priced: true,
         total_nanos,
-        by_type: UsageCostByType {
-            input_nanos,
-            cache_read_nanos,
-            cache_write_nanos,
-            output_nanos,
-            unsplit_nanos: 0,
-        },
+        by_type,
         cache_savings_nanos,
     }
 }
@@ -414,7 +396,7 @@ fn apportion_nanos(total: u64, weights: [f64; 4]) -> [u64; 4] {
     for i in 0..4 {
         if weights[i] > 0.0 {
             let exact = (total as f64) * (weights[i] / sum);
-            let floored = floor_to_u64(exact).min(total);
+            let floored = saturating_f64_to_u64(exact.floor()).min(total);
             parts[i] = floored;
             remainders[i] = (exact - (floored as f64)).max(0.0);
             allocated = allocated.saturating_add(floored);
@@ -468,38 +450,23 @@ fn apportion_nanos(total: u64, weights: [f64; 4]) -> [u64; 4] {
 }
 
 fn usd_to_nanos(usd: f64) -> u64 {
-    if !usd.is_finite() || usd <= 0.0 {
-        return 0;
-    }
-    let nanos = (usd * 1e9).round();
-    if nanos >= 18_446_744_073_709_551_616.0 {
-        return u64::MAX;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "nanos is finite, non-negative, and strictly below 2^64"
-    )]
-    {
-        nanos as u64
-    }
+    saturating_f64_to_u64((usd * 1e9).round())
 }
 
-fn floor_to_u64(value: f64) -> u64 {
+fn saturating_f64_to_u64(value: f64) -> u64 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
     }
-    let floored = value.floor();
-    if floored >= 18_446_744_073_709_551_616.0 {
+    if value >= 18_446_744_073_709_551_616.0 {
         return u64::MAX;
     }
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "floored is finite, non-negative, and strictly below 2^64"
+        reason = "value is finite, non-negative, and strictly below 2^64"
     )]
     {
-        floored as u64
+        value as u64
     }
 }
 
@@ -514,6 +481,7 @@ fn build_buckets(
     match bucket {
         UsageBucket::Day => build_daily_buckets(start_jiff, end_jiff, tz),
         UsageBucket::Hour => build_hourly_buckets(start_jiff, end_jiff, tz),
+        _ => Err(invalid_time_range("unsupported usage bucket size")),
     }
 }
 
@@ -522,20 +490,32 @@ fn build_daily_buckets(
     end: jiff::Timestamp,
     tz: &TimeZone,
 ) -> Result<Vec<UsageBucketBoundary>, RequestError> {
-    let last_ms = end
-        .as_millisecond()
-        .checked_sub(1)
-        .ok_or_else(|| invalid_time_range("time window is outside the representable range"))?;
-    let last_instant = jiff::Timestamp::from_millisecond(last_ms)
-        .map_err(|_| invalid_time_range("time window is outside the representable range"))?;
-
-    let first_date = tz.to_datetime(start).date();
-    let last_date = tz.to_datetime(last_instant).date();
+    let mut date = tz.to_datetime(start).date();
+    let mut day_start = start_of_day(date, tz)?;
+    // On rare historical backward-across-midnight fall-backs (such as America/St_Johns
+    // 2006-10-29), wall clock briefly repeats the previous date after `start_of_day(next)` has
+    // already passed. Align `date` so `day_start <= start < start_of_day(date + 1)`.
+    if day_start > start {
+        date = date
+            .yesterday()
+            .map_err(|_| invalid_time_range("daily bucket precedes the representable calendar"))?;
+        day_start = start_of_day(date, tz)?;
+    }
+    loop {
+        let next_date = date.tomorrow().map_err(|_| {
+            invalid_time_range("daily bucket extends past the representable calendar")
+        })?;
+        let day_end = start_of_day(next_date, tz)?;
+        if day_end <= start {
+            date = next_date;
+            day_start = day_end;
+            continue;
+        }
+        break;
+    }
 
     let mut buckets = Vec::new();
-    let mut date = first_date;
-    loop {
-        let day_start = start_of_day(date, tz)?;
+    while day_start < end {
         let next_date = date.tomorrow().map_err(|_| {
             invalid_time_range("daily bucket extends past the representable calendar")
         })?;
@@ -551,10 +531,8 @@ fn build_daily_buckets(
                 local_hour: None,
             });
         }
-        if date == last_date {
-            break;
-        }
         date = next_date;
+        day_start = day_end;
     }
     Ok(buckets)
 }
@@ -613,12 +591,21 @@ fn start_of_day(date: Date, tz: &TimeZone) -> Result<jiff::Timestamp, RequestErr
     Ok(ts)
 }
 
+fn elapsed_ms_in_hour(dt: DateTime) -> i64 {
+    i64::from(dt.minute()) * 60_000
+        + i64::from(dt.second()) * 1_000
+        + i64::from(dt.subsec_nanosecond() / 1_000_000)
+}
+
+fn same_local_hour(tz: &TimeZone, dt: DateTime, offset: Offset, other: jiff::Timestamp) -> bool {
+    let other_dt = tz.to_datetime(other);
+    other_dt.date() == dt.date() && other_dt.hour() == dt.hour() && tz.to_offset(other) == offset
+}
+
 fn hour_bucket_start(ts: jiff::Timestamp, tz: &TimeZone) -> Result<jiff::Timestamp, RequestError> {
     let dt = tz.to_datetime(ts);
     let offset = tz.to_offset(ts);
-    let elapsed_ms = i64::from(dt.minute()) * 60_000
-        + i64::from(dt.second()) * 1_000
-        + i64::from(dt.subsec_nanosecond() / 1_000_000);
+    let elapsed_ms = elapsed_ms_in_hour(dt);
     if elapsed_ms == 0 {
         return Ok(ts);
     }
@@ -628,19 +615,17 @@ fn hour_bucket_start(ts: jiff::Timestamp, tz: &TimeZone) -> Result<jiff::Timesta
         .ok_or_else(|| invalid_time_range("hour boundary is outside the representable calendar"))?;
     let candidate = jiff::Timestamp::from_millisecond(candidate_ms)
         .map_err(|_| invalid_time_range("hour boundary is outside the representable calendar"))?;
-    let candidate_dt = tz.to_datetime(candidate);
-    if candidate_dt.date() == dt.date()
-        && candidate_dt.hour() == dt.hour()
-        && tz.to_offset(candidate) == offset
-    {
+    if same_local_hour(tz, dt, offset, candidate) {
         return Ok(candidate);
     }
-    // A sub-hour DST transition occurred inside this local clock hour (such as
-    // Australia/Lord_Howe): the bucket begins at that transition instant.
-    match tz.preceding(ts).next() {
-        Some(transition) => Ok(transition.timestamp()),
-        None => Ok(candidate),
-    }
+    // A sub-hour DST transition occurred in `(candidate, ts]` (such as Australia/Lord_Howe
+    // jumping 02:00 -> 02:30 or falling back 02:00 -> 01:30): the bucket begins at the last
+    // transition at or before `ts`.
+    let transition = tz
+        .following(candidate)
+        .take_while(|tr| tr.timestamp() <= ts)
+        .last();
+    Ok(transition.map_or(candidate, |tr| tr.timestamp()))
 }
 
 fn next_hour_bucket(
@@ -649,10 +634,7 @@ fn next_hour_bucket(
 ) -> Result<jiff::Timestamp, RequestError> {
     let dt = tz.to_datetime(bucket_start);
     let offset = tz.to_offset(bucket_start);
-    let elapsed_ms = i64::from(dt.minute()) * 60_000
-        + i64::from(dt.second()) * 1_000
-        + i64::from(dt.subsec_nanosecond() / 1_000_000);
-    let step_ms = HOUR_MS - elapsed_ms;
+    let step_ms = HOUR_MS - elapsed_ms_in_hour(dt);
     let candidate_ms = bucket_start
         .as_millisecond()
         .checked_add(step_ms)
@@ -661,14 +643,9 @@ fn next_hour_bucket(
         .map_err(|_| invalid_time_range("hour boundary is outside the representable calendar"))?;
     if let Some(transition) = tz.following(bucket_start).next()
         && transition.timestamp() < candidate
+        && !same_local_hour(tz, dt, offset, transition.timestamp())
     {
-        let at_transition = tz.to_datetime(transition.timestamp());
-        if at_transition.date() != dt.date()
-            || at_transition.hour() != dt.hour()
-            || tz.to_offset(transition.timestamp()) != offset
-        {
-            return Ok(transition.timestamp());
-        }
+        return Ok(transition.timestamp());
     }
     Ok(candidate)
 }

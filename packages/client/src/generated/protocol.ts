@@ -2977,6 +2977,8 @@ export type Upgrade = "client" | "server" | "either";
 
 /**
  * The bucket size for a [`usage_report`](crate::request::RequestBody::UsageReport) timeline.
+ *
+ * Later work may add bucket sizes, so matches outside this crate need a wildcard arm.
  */
 export type UsageBucket = "hour" | "day";
 

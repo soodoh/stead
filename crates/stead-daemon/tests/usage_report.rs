@@ -1083,6 +1083,128 @@ fn golden_hourly_report_spanning_local_midnight_populates_by_day_and_subhour_dst
     assert_eq!(lh.series[0].points[0].tokens, 1_000);
     assert_eq!(lh.series[0].points[1].tokens, 2_000);
     assert_eq!(lh.series[0].points[2].tokens, 0);
+
+    // Starting *exactly* at a sub-hour DST transition (01:30 +10:30 fall-back or 02:30 +11:00
+    // spring-forward) must begin at that transition, never jumping back 6 months.
+    let lh_at_fallback = aggregate(
+        &[],
+        &UsageReportRequest {
+            start: ts("2026-04-04T15:00:00.000Z"),
+            end: ts("2026-04-04T16:30:00.000Z"),
+            bucket: UsageBucket::Hour,
+            time_zone: "Australia/Lord_Howe".to_owned(),
+            harnesses: Vec::new(),
+            profiles: Vec::new(),
+            models: Vec::new(),
+        },
+        test_prices,
+    )
+    .unwrap();
+    assert_eq!(
+        lh_at_fallback.buckets,
+        vec![
+            UsageBucketBoundary {
+                start: ts("2026-04-04T15:00:00.000Z"),
+                end: ts("2026-04-04T15:30:00.000Z"),
+                local_date: "2026-04-05".to_owned(),
+                local_hour: Some(1),
+            },
+            UsageBucketBoundary {
+                start: ts("2026-04-04T15:30:00.000Z"),
+                end: ts("2026-04-04T16:30:00.000Z"),
+                local_date: "2026-04-05".to_owned(),
+                local_hour: Some(2),
+            },
+        ]
+    );
+
+    let lh_at_spring = aggregate(
+        &[],
+        &UsageReportRequest {
+            start: ts("2026-10-03T15:30:00.000Z"),
+            end: ts("2026-10-03T17:00:00.000Z"),
+            bucket: UsageBucket::Hour,
+            time_zone: "Australia/Lord_Howe".to_owned(),
+            harnesses: Vec::new(),
+            profiles: Vec::new(),
+            models: Vec::new(),
+        },
+        test_prices,
+    )
+    .unwrap();
+    assert_eq!(
+        lh_at_spring.buckets,
+        vec![
+            UsageBucketBoundary {
+                start: ts("2026-10-03T15:30:00.000Z"),
+                end: ts("2026-10-03T16:00:00.000Z"),
+                local_date: "2026-10-04".to_owned(),
+                local_hour: Some(2),
+            },
+            UsageBucketBoundary {
+                start: ts("2026-10-03T16:00:00.000Z"),
+                end: ts("2026-10-03T17:00:00.000Z"),
+                local_date: "2026-10-04".to_owned(),
+                local_hour: Some(3),
+            },
+        ]
+    );
+
+    // Historical backward-across-midnight fall-back (America/St_Johns 2006-10-29: 00:01 -02:30
+    // fell back to 23:01 -03:30 on 2006-10-28 at 02:31:00Z).
+    let st_johns_rows = vec![
+        row(
+            "2006-10-29T02:30:30.000Z",
+            "claude",
+            "claude",
+            "claude-sonnet",
+            [1_000, 0, 0, 0],
+            None,
+        ),
+        row(
+            "2006-10-29T02:45:00.000Z",
+            "claude",
+            "claude",
+            "claude-sonnet",
+            [2_000, 0, 0, 0],
+            None,
+        ),
+    ];
+    let st_johns_1 = aggregate(
+        &st_johns_rows,
+        &UsageReportRequest {
+            start: ts("2006-10-29T02:30:30.000Z"),
+            end: ts("2006-10-29T02:35:00.000Z"),
+            bucket: UsageBucket::Day,
+            time_zone: "America/St_Johns".to_owned(),
+            harnesses: Vec::new(),
+            profiles: Vec::new(),
+            models: Vec::new(),
+        },
+        test_prices,
+    )
+    .unwrap();
+    assert_accounting_invariants(&st_johns_1);
+    assert_eq!(st_johns_1.buckets.len(), 1);
+    assert_eq!(st_johns_1.totals.turns, 1);
+
+    let st_johns_2 = aggregate(
+        &st_johns_rows,
+        &UsageReportRequest {
+            start: ts("2006-10-29T02:45:00.000Z"),
+            end: ts("2006-10-29T03:00:00.000Z"),
+            bucket: UsageBucket::Day,
+            time_zone: "America/St_Johns".to_owned(),
+            harnesses: Vec::new(),
+            profiles: Vec::new(),
+            models: Vec::new(),
+        },
+        test_prices,
+    )
+    .unwrap();
+    assert_accounting_invariants(&st_johns_2);
+    assert_eq!(st_johns_2.buckets.len(), 1);
+    assert_eq!(st_johns_2.totals.turns, 1);
 }
 
 fn steady_options(home: &Home) -> Options {
