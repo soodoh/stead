@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::request::{ErrorCode, RequestBody, RequestError};
 use stead_protocol::thread_log::ThreadId;
 
@@ -310,6 +310,7 @@ impl App {
             return;
         };
         let draft = draft.to_owned();
+        let known = self.compute_known_chips_for(id, false);
         let composer = if self.view().open_thread() == Some(id) {
             Some(&mut self.composer)
         } else {
@@ -317,6 +318,7 @@ impl App {
         };
         if let Some(composer) = composer.filter(|it| it.draft() == before) {
             composer.replace(&draft);
+            composer.recognize_chips(&known, false);
             self.changed = true;
         }
     }
@@ -340,6 +342,10 @@ impl App {
             let subscription = thread.subscription?;
             return (!thread.older.loading).then(|| self.load_older(subscription));
         }
+        let known = self.popover.known.clone();
+        if self.composer.is_recalled() {
+            self.composer.recognize_chips(&known, false);
+        }
         thread.recalling = false;
         None
     }
@@ -347,7 +353,12 @@ impl App {
     /// Gives the composer that has the focus a key.
     pub(super) fn write_key(&mut self, key: KeyEvent) {
         let width = render::composer_text_width(&self.view(), self.size);
+        let known = self.popover.known.clone();
+        let was_recalled = self.shown_composer().is_recalled();
         let mut composer = std::mem::take(self.composer_mut());
+        if (key.code, key.modifiers) == (KeyCode::Char(' '), KeyModifiers::NONE) {
+            composer.chipify_before_cursor(&known);
+        }
         // Not every message to a Subagent is the user's, so there is nothing to recall there.
         let thread = self.thread.as_ref().filter(|it| it.subagents.is_empty());
         let history = thread.map(|thread| thread.sent_messages());
@@ -357,6 +368,9 @@ impl App {
             history: &history.unwrap_or_default(),
         };
         let asked = composer.handle_key(key, &context);
+        if composer.is_recalled() && (!was_recalled || asked.is_none()) {
+            composer.recognize_chips(&known, false);
+        }
         *self.composer_mut() = composer;
         // Sending and leaving are actions, which the keymap has the keys of.
         if asked == Some(ComposerAction::OlderMessages)
