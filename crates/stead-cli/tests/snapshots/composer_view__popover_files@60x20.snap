@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/composer_view.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"╭ Files ────────────────────────────────────────────── 1/2 ╮"
+"│  …ead-cli/src/render/very/deep/nested/popover_widget.rs │"
+"│  crates/stead-cli/src/app.rs                            │"
+"╰──────────────────────────────────────────────────────────╯"
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" › @                                                        "
+" connected · idle                             C-Space d quit"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

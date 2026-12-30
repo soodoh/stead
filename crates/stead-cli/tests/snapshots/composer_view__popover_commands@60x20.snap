@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/composer_view.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"╭ Commands and skills ──────────────────────────────── 1/7 ╮"
+"│  model                Change the model for this Thread  │"
+"│  clear                Start a Fresh session; earlier m… │"
+"│  fork                 Fork this Thread from the last c… │"
+"│  compact              Summarise the conversation to fr… │"
+"│  goal                 Keep working across Turns until … │"
+"│  tdd                  Test-driven development workflow  │"
+"│  review               Review a pull request             │"
+"╰──────────────────────────────────────────────────────────╯"
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" › /                                                        "
+" connected · idle                             C-Space d quit"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

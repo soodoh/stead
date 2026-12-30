@@ -2,17 +2,21 @@
 //! and plans.
 
 use ratatui::style::{Color, Style, Stylize};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, Attachment, PromptAnswer, QuestionAnswer, QuestionPrompt,
     Resolution, Todo, TodoStatus,
 };
 
+use super::composer::chip_style;
 use super::highlight::Colors;
 use super::markdown;
 use super::rows::{Piece, Row, boxed, cut, gutter_of, marked, plain, wrapped};
 use super::tool_calls::Call;
 use crate::app::Hit;
+use crate::composer::{Composer, KnownChips, chip_ranges};
+use crate::config::Chips;
+use crate::keymap::Preset;
 
 /// The columns that a box takes up around its text.
 const BORDERS: usize = 4;
@@ -21,12 +25,23 @@ const BORDERS: usize = 4;
 const WAITING: Color = Color::Yellow;
 
 /// A message of the user's, in a bubble at the right.
-pub(super) fn bubble(text: &str, attachments: &[Attachment], width: usize) -> Vec<Row> {
+pub(super) fn bubble(
+    text: &str,
+    attachments: &[Attachment],
+    known: &KnownChips,
+    chips: &Chips,
+    width: usize,
+) -> Vec<Row> {
     let widest = (width * 4 / 5).max(20).min(width);
     let room = widest.saturating_sub(BORDERS).max(1);
     let mut rows = Vec::new();
     if !text.trim().is_empty() || attachments.is_empty() {
-        rows.extend(plain(text.trim_end(), Style::new(), room));
+        let trimmed = text.trim_end();
+        if chip_ranges(trimmed, known).is_empty() {
+            rows.extend(plain(trimmed, Style::new(), room));
+        } else {
+            rows.extend(bubble_with_chips(trimmed, known, chips, room));
+        }
     }
     rows.extend(attachments.iter().map(|attachment| {
         let name = match attachment {
@@ -42,6 +57,35 @@ pub(super) fn bubble(text: &str, attachments: &[Attachment], width: usize) -> Ve
     let rows = boxed("".into(), None, rows, border, bubble_width.min(width));
     let to_the_right = |row: Row| row.after(left.clone().into());
     rows.into_iter().map(to_the_right).collect()
+}
+
+fn bubble_with_chips(text: &str, known: &KnownChips, chips: &Chips, width: usize) -> Vec<Row> {
+    let mut composer = Composer::with_text(Preset::Vim, text);
+    composer.recognize_chips(known, false);
+    let shown = composer.rows(width, chips);
+    shown
+        .rows
+        .into_iter()
+        .map(|row| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if row.indent > 0 {
+                spans.push(Span::raw(" ".repeat(row.indent)));
+            }
+            for unit in row.units {
+                let style = match unit.chip {
+                    Some(kind) => chip_style(kind, chips),
+                    None => Style::new(),
+                };
+                match spans.last_mut() {
+                    Some(last) if last.style == style => {
+                        last.content.to_mut().push_str(&unit.shown)
+                    }
+                    _ => spans.push(Span::styled(unit.shown.into_owned(), style)),
+                }
+            }
+            Row::from(Line::from(spans)).all_said()
+        })
+        .collect()
 }
 
 /// Something that the user has been asked, and how it was answered.
