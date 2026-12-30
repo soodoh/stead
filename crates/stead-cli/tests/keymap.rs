@@ -19,7 +19,7 @@ const PAGES: [Context; 4] = [
     Context::OnPage(Page::Usage),
 ];
 
-const CONTEXTS: [Context; 16] = [
+const CONTEXTS: [Context; 17] = [
     Context::Global,
     Context::Sidebar,
     Context::Conversation,
@@ -32,6 +32,7 @@ const CONTEXTS: [Context; 16] = [
     PAGES[2],
     PAGES[3],
     Context::Settings,
+    Context::Diff,
     Context::Popup,
     Context::Terminal,
     Context::EndedTerminal,
@@ -641,6 +642,7 @@ fn the_help_lists_what_each_focus_can_do() {
             Context::Conversation,
             Context::Page,
             PAGES[3],
+            Context::Diff,
             Context::Popup,
             Context::Terminal,
             Context::EndedTerminal,
@@ -754,6 +756,7 @@ fn the_schema_describes_the_keys() {
         "conversation",
         "composer",
         "page",
+        "diff",
         "popup",
         "terminal",
         "ended_terminal",
@@ -820,4 +823,51 @@ fn the_settings_view_has_keys_of_its_own() {
     let clears = Resolution::Action(Action::ClearSetting);
     assert_eq!(resolve(&keymap, Context::Settings, "d"), clears);
     assert_eq!(resolve(&keymap, Context::Settings, "x"), passed("x"));
+}
+
+#[test]
+fn the_diff_view_has_keys_of_its_own_in_both_presets() {
+    for (keymap, next_region, cancel) in [
+        (vim(), "C-w w", ("C-c", Action::Cancel)),
+        (emacs(), "C-x o", ("C-x C-c", Action::Quit)),
+    ] {
+        for (keys, action) in [
+            ("j", Action::SelectNext),
+            ("k", Action::SelectPrevious),
+            ("Down", Action::SelectNext),
+            ("Up", Action::SelectPrevious),
+            ("g g", Action::SelectFirst),
+            ("G", Action::SelectLast),
+            ("Enter", Action::Open),
+            ("z", Action::Fold),
+            ("Tab", Action::NextPageTab),
+            ("Right", Action::NextPageTab),
+            ("S-Tab", Action::PreviousPageTab),
+            ("Left", Action::PreviousPageTab),
+            ("P", Action::OpenDiffInPager),
+            ("Esc", Action::Close),
+            (next_region, Action::NextRegion),
+            cancel,
+        ] {
+            assert_eq!(
+                resolve(&keymap, Context::Diff, keys),
+                Resolution::Action(action),
+                "{keys}"
+            );
+        }
+    }
+    assert_eq!(
+        resolve(&vim(), Context::Diff, "L"),
+        Resolution::Action(Action::NextPageTab)
+    );
+    assert_eq!(
+        resolve(&vim(), Context::Diff, "H"),
+        Resolution::Action(Action::PreviousPageTab)
+    );
+    let custom = keymap("[keys.diff]\n'P' = 'none'\n'v' = 'open_diff_in_pager'\n");
+    assert_eq!(
+        resolve(&custom, Context::Diff, "v"),
+        Resolution::Action(Action::OpenDiffInPager)
+    );
+    assert_eq!(resolve(&custom, Context::Diff, "P"), passed("P"));
 }

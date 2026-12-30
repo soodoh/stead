@@ -52,6 +52,8 @@ pub enum Context {
     OnPage(Page),
     /// The Settings View.
     Settings,
+    /// The diff View, in the right panel or a narrow sheet.
+    Diff,
     /// A popup, or a page's search field.
     Popup,
     /// A Terminal, whose program gets every key that isn't bound.
@@ -115,6 +117,7 @@ impl fmt::Display for Context {
             Self::OnPage(Page::Issues) => "page.issues",
             Self::OnPage(Page::Usage) => "page.usage",
             Self::Settings => "page.settings",
+            Self::Diff => "diff",
             Self::Popup => "popup",
             Self::Terminal => "terminal",
             Self::EndedTerminal => "ended_terminal",

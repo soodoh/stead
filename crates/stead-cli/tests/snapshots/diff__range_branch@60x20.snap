@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/diff.rs
+---
+"┃ Diff  1 file +1 -1                             Esc closes "
+"┃  Turn   Thread   Uncommitted   Branch                     "
+"┃ vs origin/main                                            "
+"┃ Turn turn_1: pulled                                       "
+"┃ Patch truncated at Steady's limit                         "
+"┃ › ▾ M src/main.rs                                   +1 -1 "
+"┃ ───────────────────────────────────────────────────────── "
+"┃ ▾ M src/main.rs                                     +1 -1 "
+"┃ @@ -1,3 +1,3 @@                                           "
+"┃  1  1  fn main() {                                        "
+"┃  2    -    old_start();                                   "
+"┃     2 +    new_start();                                   "
+"┃  3  3  }                                                  "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃ j file  z fold  Tab range  P pager                        "
+" stead  ● local  1/1   1 󰍪                          F1 keys "

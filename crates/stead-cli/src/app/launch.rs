@@ -144,7 +144,7 @@ impl App {
         self.after_call(effect.into_iter().collect())
     }
 
-    fn one_shot_tab(&mut self, launch: Launch) -> Option<Effect> {
+    pub(super) fn one_shot_tab(&mut self, launch: Launch) -> Option<Effect> {
         self.open_after_open_tab(launch.open(TerminalOnExit::Close))
     }
 

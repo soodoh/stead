@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/diff.rs
+---
+" ≡ stead / Polish greeting                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"━━ sized by another View ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+"diff --git a/src/lib.rs b/src/lib.rs                        "
+"-format!("hi {name}")                                       "
+"+format!("hello {name}")                                    "
+"(END)                                                       "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+" stead  ● local  1/1   1 󰍪  2 less                  F1 keys "

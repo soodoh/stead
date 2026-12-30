@@ -9,6 +9,7 @@ mod bars;
 mod cards;
 pub(crate) mod conversation;
 mod copy_mode;
+pub mod diff;
 mod filter_bar;
 pub(crate) mod folding;
 mod full_screen;
@@ -426,6 +427,52 @@ pub(crate) fn shows_panel(view: &ViewState<'_>, size: Size) -> bool {
     Shell::new(view, whole(size)).panel.is_some()
 }
 
+/// Whether `at` lies inside the right panel on a screen of this size.
+pub(crate) fn shows_panel_at(view: &ViewState<'_>, size: Size, at: Position) -> bool {
+    Shell::new(view, whole(size))
+        .panel
+        .is_some_and(|panel| panel.contains(at))
+}
+
+/// Inner drawable area of the right diff panel, if it shows on a screen of this size.
+pub(crate) fn diff_panel_area(view: &ViewState<'_>, size: Size) -> Option<Rect> {
+    Shell::new(view, whole(size)).panel.map(panel_inner)
+}
+
+/// Visible row count of the right diff panel's hunks viewport on a screen of this size.
+pub(crate) fn diff_hunks_height(view: &ViewState<'_>, size: Size) -> usize {
+    let Some(area) = diff_panel_area(view, size) else {
+        return 0;
+    };
+    with_panel_diff(view, |props| diff::hunks_height(props, area))
+}
+
+/// Maximum vertical scroll offset for the right diff panel on a screen of this size.
+pub(crate) fn diff_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
+    let Some(area) = diff_panel_area(view, size) else {
+        return 0;
+    };
+    with_panel_diff(view, |props| diff::max_scroll(props, area))
+}
+
+fn with_panel_diff<R>(view: &ViewState<'_>, f: impl FnOnce(&diff::DiffDraw<'_>) -> R) -> R {
+    let hints = crate::app::diff::panel_hints(view);
+    let close_hint = crate::app::diff::panel_close_hint(view);
+    let props = diff::DiffDraw {
+        view: view.diff,
+        layout: view.loaded.config.diff.layout,
+        focused: view.focus == Focus::Panel,
+        hints: &hints,
+        close_hint: close_hint.as_deref(),
+    };
+    f(&props)
+}
+
+fn panel_inner(area: Rect) -> Rect {
+    let [_, inner] = Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    inner.inner(Margin::new(1, 0))
+}
+
 /// What a click at this place on a screen of this size is on.
 pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit> {
     let shell = Shell::new(view, whole(size));
@@ -454,6 +501,11 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     if let Some(area) = shell.sheet.filter(|area| area.contains(at)) {
         let is_back = outline::is_back(&view.sheet()?, page_areas(area).1, at);
         return is_back.then_some(Hit::CloseSheet);
+    }
+    if let Some(area) = shell.panel.filter(|area| area.contains(at)) {
+        let hit = with_panel_diff(view, |props| diff::hit(props, panel_inner(area), at))
+            .unwrap_or(diff::DiffHit::Hunks);
+        return Some(Hit::Diff(hit));
     }
     let main = shell.main.as_ref()?;
     if main.header.contains(at) {
@@ -826,20 +878,14 @@ fn draw_placeholder(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     frame.render_widget(Line::from(NEEDS_NEWER).dim(), inner);
 }
 
-/// The right panel, which is the diff's place.
+/// The right panel, which hosts the reusable diff View widget.
 fn draw_panel(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let [edge, inner] =
         Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let has_focus = view.focus == Focus::Panel;
-    draw_vertical(frame, edge, has_focus);
-    let inner = inner.inner(Margin::new(1, 0));
-    let hint = if has_focus { "Esc closes" } else { "" };
-    let lines = vec![
-        spread(vec!["Diff".bold()], vec![hint.dim()], inner.width),
-        Line::default(),
-        Line::from("Diffs aren't built yet.").dim(),
-    ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    draw_vertical(frame, edge, view.focus == Focus::Panel);
+    with_panel_diff(view, |props| {
+        diff::draw(frame, inner.inner(Margin::new(1, 0)), props);
+    });
 }
 
 /// How a border is drawn.

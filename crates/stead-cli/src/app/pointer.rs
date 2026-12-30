@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Position;
 use stead_protocol::Timestamp;
 use stead_protocol::terminal::TerminalId;
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{ThreadId, TurnId};
 use stead_vt::MouseTracking;
 
 use super::outline::Move;
@@ -49,8 +49,10 @@ pub(crate) enum Hit {
     OpenOrFold(BlockId),
     /// The button of a proposed plan that has the agent carry it out.
     ImplementPlan,
-    /// The line about what a Turn changed.
-    TurnDiff,
+    /// The line about what a Turn changed, carrying its Turn id when known.
+    TurnDiff(Option<TurnId>),
+    /// Something inside the right diff panel.
+    Diff(render::diff::DiffHit),
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
     Composer,
@@ -491,6 +493,8 @@ impl App {
             // What it covers doesn't move.
         } else if self.shows_sheet() {
             self.scroll_sheet(lines);
+        } else if render::shows_panel_at(&self.view(), self.size, at) {
+            self.scroll_diff(lines);
         } else if self.focus == Focus::Page {
             let to = if up { Move::Previous } else { Move::Next };
             self.move_on_page(to);
@@ -567,10 +571,8 @@ impl App {
                 self.open_or_fold_block();
             }
             Hit::ImplementPlan => return self.implement_plan(),
-            Hit::TurnDiff => {
-                self.panel = true;
-                self.set_focus(Focus::Panel);
-            }
+            Hit::TurnDiff(turn_id) => return self.open_diff_turn(turn_id).into_iter().collect(),
+            Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Pane(pane) | Hit::Border(_, pane) => self.focus_pane_here(pane),
