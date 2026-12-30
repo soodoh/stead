@@ -263,6 +263,7 @@ impl App {
                 thread_id,
                 text,
                 follow_up: None,
+                attachments: Vec::new(),
             };
             (body, Some("Sent to the Thread, to pass on"))
         };

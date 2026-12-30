@@ -290,6 +290,7 @@ impl Subscriber {
             thread_id: self.thread.thread_id.clone(),
             text: text.to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         })
     }
 

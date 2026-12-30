@@ -4,7 +4,9 @@
 //! plans, todo lists, and a line for each tool call. When that doesn't fit the budget, the newest
 //! items are kept.
 
-use stead_protocol::thread_log::{Attachment, Item, ItemKind, ItemStatus, Todo, TodoStatus};
+use stead_protocol::thread_log::{
+    Attachment, Item, ItemKind, ItemStatus, StoredAttachment, Todo, TodoStatus,
+};
 
 /// The most tokens that a digest takes. It is a small part of any model's context window.
 pub const BUDGET: u64 = 16_000;
@@ -135,7 +137,7 @@ fn with_attachments(text: &str, attachments: &[Attachment]) -> String {
     let mut lines = vec![text.to_owned()];
     lines.extend(attachments.iter().map(|attachment| match attachment {
         Attachment::Path { path } => format!("Attached: {path}"),
-        Attachment::Content { .. } => "Attached: a file".to_owned(),
+        Attachment::Content(StoredAttachment { name, .. }) => format!("Attached: {name}"),
     }));
     lines.join("\n")
 }

@@ -205,6 +205,9 @@ pub struct PiAdapter {
     /// The real speed Anthropic reported for the assistant message that is ending.
     #[serde(default)]
     pending_reply_speed: Option<Speed>,
+    /// Whether the session's model takes images, once pi has said so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    takes_images: bool,
 }
 
 const FAST_NAME: &str = "Fast mode";
@@ -615,6 +618,7 @@ impl PiAdapter {
             fast_options_emitted: false,
             fast_held_back: None,
             pending_reply_speed: None,
+            takes_images: false,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -1066,6 +1070,7 @@ impl PiAdapter {
                 capabilities.remove(Capability::NativeAttachments);
             }
         }
+        self.takes_images = capabilities.supports(Capability::NativeAttachments);
         let started = EventKind::SessionStarted {
             session_id: session_id.clone(),
             harness_version: self.harness_version.clone(),
@@ -2057,6 +2062,18 @@ impl Adapter for PiAdapter {
 
     fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
         launch::probe(request)
+    }
+
+    /// Encodes the images that every provider takes, for a model that takes any. pi's `get_state`
+    /// says whether the model does.
+    fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
+        self.takes_images
+            .then(|| wire::native_image(media_type, contents))?
+    }
+
+    fn knows_native_attachments(&self) -> bool {
+        let mut waiting = self.requests.values();
+        !waiting.any(|request| matches!(request, Request::State))
     }
 
     fn open_requests(&self) -> Vec<Event> {

@@ -46,6 +46,28 @@ fn drain(session: &mut ClientSession) -> Vec<Output> {
 }
 
 #[test]
+fn a_file_that_fits_in_no_frame_is_refused_without_sending_it() {
+    let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
+    session.connected();
+    session.handle_frame(server_hello());
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    drain(&mut session);
+    let body = RequestBody::AttachmentUpload {
+        name: "big.bin".to_owned(),
+        bytes: vec![0; MAX_FRAME_LEN / 4 * 3],
+    };
+    let request = session.request(body, None);
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(&outputs[..], [Output::Event(ClientEvent::Response {
+            request_id,
+            outcome: Outcome::Error(RequestError { code: ErrorCode::AttachmentTooLarge, .. }),
+        })] if *request_id == request),
+        "{outputs:?}"
+    );
+}
+
+#[test]
 fn a_request_queued_when_the_connection_drops_waits_for_the_next_handshake() {
     let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
     session.connected();

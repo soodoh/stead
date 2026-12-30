@@ -1905,6 +1905,12 @@ fn a_file_is_encoded_only_for_an_agent_that_takes_its_kind() {
     assert_eq!(ready(&v1_agent()).native_attachment("image/png", b""), None);
 }
 
+#[test]
+fn what_an_agent_takes_is_known_once_it_has_answered_initialize() {
+    assert!(ready(&v1_agent()).knows_native_attachments());
+    assert!(!adapter(HeadlessSession::New { session_id: None }).knows_native_attachments());
+}
+
 // --- Usage --------------------------------------------------------------------------------
 
 struct Usage {

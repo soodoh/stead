@@ -470,6 +470,7 @@ fn send_without_wait_returns_once_the_message_is_in_the_log() {
             thread_id: ThreadId::new(THREAD),
             text: "Go on".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         }]
     );
 

@@ -1,11 +1,12 @@
 //! Messages to a Thread's agent: which way each one goes, and taking one back.
 
 use rusqlite::Connection;
-use stead_harness::{Capability, Command, CommandBody, CommandId, ContentBlock};
+use stead_harness::{Capability, Command, CommandBody, CommandId};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, FollowUp, Outcome, ResponseBody, WithdrawalOutcome};
 use stead_protocol::thread_log::{
-    EntryBody, ItemId, ItemKind, MessageSender, Origin, Patch, ThreadId,
+    Attachment, ContentRef, EntryBody, ItemId, ItemKind, MessageSender, Origin, Patch,
+    StoredAttachment, ThreadId,
 };
 
 use super::stead_messages::forget_interrupted_turn;
@@ -13,6 +14,7 @@ use super::{
     add_item_as, fresh_command_id, fresh_id, index, lifecycle, next_message_session, queue, refuse,
     unknown_thread,
 };
+use crate::attachments;
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, outbox, stead_messages, threads};
 use crate::harnesses::replacement::{self, Replacement};
@@ -43,16 +45,19 @@ pub(crate) enum Delivery {
 pub(crate) struct Message {
     pub id: ItemId,
     pub text: String,
+    /// The files sent with it.
+    pub attachments: Vec<StoredAttachment>,
     /// Who sent it, or `None` for the user.
     pub sender: Option<MessageSender>,
 }
 
 impl Message {
     /// A message from the user.
-    pub fn from_user(id: ItemId, text: String) -> Self {
+    pub fn from_user(id: ItemId, text: String, attachments: Vec<StoredAttachment>) -> Self {
         Self {
             id,
             text,
+            attachments,
             sender: None,
         }
     }
@@ -126,6 +131,7 @@ pub fn send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
+    files: &[ContentRef],
     follow_up: Option<FollowUp>,
     profiles: &Profiles,
     now: Timestamp,
@@ -133,6 +139,10 @@ pub fn send(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
+    let files = match attachments::find(tx, files)? {
+        Ok(files) => files,
+        Err(refusal) => return Ok(refusal),
+    };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let follow_up = follow_up.unwrap_or(match profiles.threads().follow_up {
         sections::FollowUp::Steer => FollowUp::Steer,
@@ -150,16 +160,16 @@ pub fn send(
     };
     match effective_path {
         Path::Queue => {
-            if !queue::fits_new(tx, thread_id, &text, now)? {
+            if !queue::fits_new(tx, thread_id, &text, &files, now)? {
                 return Ok(queue::queue_full());
             }
             usage_limits::cancel(tx, thread_id, true, now)?;
-            queue::add(tx, thread_id, text, profiles, now)
+            queue::add(tx, thread_id, text, files, profiles, now)
         }
         Path::Harness(delivery) => {
             usage_limits::cancel(tx, thread_id, true, now)?;
             let id = ItemId::new(fresh_id(now)?.to_string());
-            let message = Message::from_user(id, text);
+            let message = Message::from_user(id, text, files);
             deliver(tx, thread_id, message, delivery, profiles, now)
         }
     }
@@ -174,19 +184,24 @@ pub fn interrupt_and_send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
+    files: &[ContentRef],
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
+    let files = match attachments::find(tx, files)? {
+        Ok(files) => files,
+        Err(refusal) => return Ok(refusal),
+    };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let will_be_suppressed = probe_will_be_suppressed(tx, &mapping)?;
     let working_ordinary = mapping.is_working_visible();
     if !working_ordinary && mapping.has_blocking_question() {
         return Ok(question_pending());
     }
-    if will_be_suppressed && !queue::fits_new(tx, thread_id, &text, now)? {
+    if will_be_suppressed && !queue::fits_new(tx, thread_id, &text, &files, now)? {
         return Ok(queue::queue_full());
     }
     usage_limits::cancel(tx, thread_id, true, now)?;
@@ -196,13 +211,13 @@ pub fn interrupt_and_send(
         }
         // The cancelled probe is unwinding on the Harness; place this message at the front of
         // the queue so `queue::advance` dispatches it immediately once the probe settles.
-        return queue::add_front(tx, thread_id, text, profiles, now);
+        return queue::add_front(tx, thread_id, text, files, profiles, now);
     }
     if working_ordinary {
         interrupt_turn(tx, thread_id, now)?;
     }
     let id = ItemId::new(fresh_id(now)?.to_string());
-    let message = Message::from_user(id, text);
+    let message = Message::from_user(id, text, files);
     deliver(tx, thread_id, message, Delivery::Prompt, profiles, now)
 }
 
@@ -242,11 +257,16 @@ pub(super) fn deliver(
 pub(crate) fn write_and_send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    Message { id, text, sender }: Message,
+    Message {
+        id,
+        text,
+        attachments: files,
+        sender,
+    }: Message,
     delivery: Delivery,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let content = vec![ContentBlock::text(text.as_str())];
+    let content = attachments::content(tx, &text, &files)?;
     let (body, session_index) = match delivery {
         Delivery::Prompt => (
             CommandBody::Prompt { content },
@@ -261,7 +281,7 @@ pub(crate) fn write_and_send(
     let is_from_stead = matches!(sender, Some(MessageSender::Stead { .. }));
     let kind = ItemKind::UserMessage {
         text,
-        attachments: Vec::new(),
+        attachments: files.into_iter().map(Attachment::Content).collect(),
         withdrawn: false,
         sender,
     };

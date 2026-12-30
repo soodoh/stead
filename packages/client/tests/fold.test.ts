@@ -749,6 +749,58 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 		}
 	});
 
+	test("a stored attachment has a size and dimensions that Rust would take", () => {
+		const attachment = {
+			type: "content",
+			content_ref: "r1",
+			name: "a.png",
+			media_type: "image/png",
+			size: 0,
+		};
+		const decode = (changed: object) =>
+			decodeItem({
+				id: "a",
+				session_index: 0,
+				origin: "live",
+				type: "user_message",
+				text: "Hi",
+				attachments: [{ ...attachment, ...changed }],
+			});
+		const largest = { width: 0xffff_ffff, height: 0 };
+
+		for (const valid of [
+			{},
+			{ size: Number.MAX_SAFE_INTEGER, dimensions: largest },
+		]) {
+			expect(decode(valid)).toMatchObject({
+				attachments: [{ ...attachment, ...valid }],
+			});
+		}
+		// Rust leaves out dimensions that it doesn't have.
+		expect(decode({ dimensions: null })).toMatchObject({
+			attachments: [attachment],
+		});
+		for (const bad of [
+			-1,
+			1.5,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			"1",
+			null,
+		]) {
+			expect(decode({ size: bad }), `size ${bad}`).toBeUndefined();
+			for (const side of ["width", "height"]) {
+				const dimensions = { ...largest, [side]: bad };
+				expect(decode({ dimensions }), `${side} ${bad}`).toBeUndefined();
+			}
+		}
+		expect(decode({ size: 2 ** 53 })).toBeUndefined();
+		for (const side of ["width", "height"]) {
+			const dimensions = { ...largest, [side]: 2 ** 32 };
+			expect(decode({ dimensions }), side).toBeUndefined();
+		}
+	});
+
 	test("rejects malformed values nested in questions, todos, and M2 patches", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
 		const prompt = {
@@ -1067,7 +1119,16 @@ function genItem(rng: Rng): Item {
 				attachments.push(
 					rng.bool()
 						? { type: "path", path: rng.text() }
-						: { type: "content", content_ref: rng.text() },
+						: {
+								type: "content",
+								content_ref: rng.text(),
+								name: rng.text(),
+								media_type: "image/png",
+								size: rng.int(0, 99),
+								...(rng.bool()
+									? { dimensions: { width: rng.int(1, 9), height: 2 } }
+									: {}),
+							},
 				);
 			}
 			return makeItem(

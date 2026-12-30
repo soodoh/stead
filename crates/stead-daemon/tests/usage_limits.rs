@@ -1095,6 +1095,7 @@ fn profile_switch_and_fresh_session_do_not_unhold_held_queue() {
                 messages: vec![stead_protocol::thread::QueuedMessage {
                     id: stead_protocol::thread_log::ItemId::new("held-msg-1"),
                     text: "stale queued message".to_owned(),
+                    attachments: Vec::new(),
                 }],
             };
             stead_daemon::database::thread_queue::set(tx, &tid, &queue)
@@ -1294,6 +1295,7 @@ fn refused_send_leaves_usage_limit_schedule_untouched_and_rewind_succeeds_during
             thread_id: thread.thread_id.clone(),
             text: "Refused message".to_owned(),
             follow_up: Some(stead_protocol::request::FollowUp::Steer),
+            attachments: Vec::new(),
         });
         assert!(matches!(
             outcome(&thread.client, send_req),
@@ -1393,6 +1395,7 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
                     messages: vec![stead_protocol::thread::QueuedMessage {
                         id: stead_protocol::thread_log::ItemId::new("m1-held"),
                         text: "Follow-up M1".to_owned(),
+                        attachments: Vec::new(),
                     }],
                 };
                 stead_daemon::database::thread_queue::set(tx, &tid, &queue)
@@ -1549,6 +1552,7 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
                     tx,
                     &tid,
                     "Do not dispatch after stop".to_owned(),
+                    &[],
                     None,
                     &current_profiles,
                     now,
@@ -1733,6 +1737,7 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
                         messages: vec![stead_protocol::thread::QueuedMessage {
                             id: qid,
                             text: "Send now blocked by bg question".to_owned(),
+                            attachments: Vec::new(),
                         }],
                     },
                 )?;
@@ -1779,6 +1784,7 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
             thread_id: thread.thread_id.clone(),
             text: "Steer blocked by bg question".to_owned(),
             follow_up: Some(stead_protocol::request::FollowUp::Steer),
+            attachments: Vec::new(),
         });
         assert!(matches!(
             outcome(&thread.client, send_steer),

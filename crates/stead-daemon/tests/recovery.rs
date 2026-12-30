@@ -527,6 +527,56 @@ fn an_agent_that_goes_on_is_told_what_it_may_not_have_read() {
     assert_eq!(claude.received().last().unwrap(), &told);
 }
 
+#[test]
+fn an_agent_that_goes_on_is_told_where_the_files_are_that_it_may_not_have_read() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("One")));
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    let thread_id = thread.stop_with(steady);
+    kill_only_holder(&home, &claude);
+    let deaf = Deaf::install(&home);
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    let ask = |body| {
+        let request = thread.client.request(body);
+        outcome(&thread.client, request)
+    };
+    let upload = RequestBody::AttachmentUpload {
+        name: "a.log".to_owned(),
+        bytes: b"it failed".to_vec(),
+    };
+    let Outcome::Result(ResponseBody::AttachmentUploaded { attachment }) = ask(upload) else {
+        panic!("the file wasn't stored");
+    };
+    let content_ref = attachment.content_ref;
+    let sent = ask(RequestBody::ThreadSend {
+        thread_id: thread.thread_id.clone(),
+        text: "See [a.log]".to_owned(),
+        follow_up: None,
+        attachments: vec![content_ref.clone()],
+    });
+    assert!(matches!(sent, Outcome::Result(_)), "{sent:?}");
+    let Outcome::Result(ResponseBody::AttachmentPath { path }) =
+        ask(RequestBody::AttachmentPath { content_ref })
+    else {
+        panic!("the file is nowhere");
+    };
+    deaf.wait_for("See [a.log]");
+    deaf.undo();
+    claude.script(&Scenario::claude().with_turn(says("Fixed")));
+    kill_last_holder(&claude);
+
+    let items = thread.wait_for_turns(3);
+    let told = &from_stead(&items)[0];
+    assert!(
+        told.ends_with(&format!("See [a.log]\nAttached: {path}")),
+        "{told}"
+    );
+}
+
 /// Answers every connection as a holder of another protocol version does.
 fn refuse_as_another_version(socket: &Path) {
     let listener = UnixListener::bind(socket).unwrap();
