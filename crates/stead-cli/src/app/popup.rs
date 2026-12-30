@@ -167,7 +167,7 @@ pub(crate) enum Popup {
 pub(crate) enum PickerKind {
     Threads,
     Projects,
-    /// What the Command Palette can do. Threads and the other commands are #240's.
+    /// What the Command Palette can do: commands, pages, and Thread search.
     Commands,
     /// Fuzzy Project file picker opened from `@` or `prefix F`.
     Files,
@@ -227,6 +227,15 @@ pub(crate) struct SearchFilters {
     pub(crate) harness: Option<String>,
     pub(crate) kinds: Vec<SearchItemKind>,
     pub(crate) origin: Option<Origin>,
+}
+
+impl SearchFilters {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.project_id.is_none()
+            && self.harness.is_none()
+            && self.kinds.is_empty()
+            && self.origin.is_none()
+    }
 }
 
 /// Parsed Thread search query and merged filters (inline tokens override chip values).
@@ -346,6 +355,8 @@ impl<T> QuerySlot<T> {
 pub(crate) struct PaletteState {
     pub(crate) chip_filters: SearchFilters,
     pub(crate) focused_filter: Option<PaletteFilter>,
+    /// Keeps the palette in Thread search mode after cycling a chip strips an inline token.
+    search_mode: bool,
     pub(crate) search: QuerySlot<ThreadSearchHit>,
     pub(crate) files: QuerySlot<FileSearchMatch>,
 }
@@ -369,12 +380,13 @@ impl PaletteState {
         *self = Self::default();
     }
 
-    /// Whether a Command Palette query is a Thread search (non-empty and without `>` or `@`).
-    pub(crate) fn is_thread_search(kind: PickerKind, query: &str) -> bool {
+    /// Whether a Command Palette query is a Thread search (non-empty and without `>` or `@`,
+    /// or kept in search mode by active chip filters or filter interaction).
+    pub(crate) fn is_thread_search(&self, kind: PickerKind, query: &str) -> bool {
         kind == PickerKind::Commands
-            && !query.is_empty()
-            && !query.starts_with('>')
-            && !query.starts_with('@')
+            && (self.search_mode
+                || !self.chip_filters.is_empty()
+                || (!query.is_empty() && !query.starts_with('>') && !query.starts_with('@')))
     }
 
     /// Parses inline `project:`, `harness:`, `kind:`, and `origin:` tokens and merges them with
@@ -398,7 +410,7 @@ impl PaletteState {
                 }
                 "harness" => {
                     if !value.is_empty() {
-                        filters.harness = Some(value.to_owned());
+                        filters.harness = Some(resolve_harness_filter(index, value));
                     }
                 }
                 "kind" => {
@@ -461,6 +473,21 @@ fn resolve_project_filter(index: &Index, value: &str) -> ProjectId {
         }
     }
     ProjectId::new(value.to_owned())
+}
+
+fn resolve_harness_filter(index: &Index, value: &str) -> String {
+    let harnesses = available_harnesses(index);
+    if let Some(exact) = harnesses.iter().find(|harness| harness.as_str() == value) {
+        return exact.clone();
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(matched) = harnesses
+        .iter()
+        .find(|harness| harness.to_ascii_lowercase() == lower)
+    {
+        return matched.clone();
+    }
+    lower
 }
 
 fn parse_item_kind(value: &str) -> Option<SearchItemKind> {
@@ -600,7 +627,7 @@ impl ViewState<'_> {
                 })
                 .collect(),
             PickerKind::Commands => {
-                if PaletteState::is_thread_search(kind, query) {
+                if self.command_palette.is_thread_search(kind, query) {
                     return (0..self.command_palette.search.items.len())
                         .map(Choice::SearchHit)
                         .collect();
@@ -732,7 +759,7 @@ impl App {
                 query,
                 selected,
             }) => {
-                let is_search = PaletteState::is_thread_search(*kind, query);
+                let is_search = self.command_palette.is_thread_search(*kind, query);
                 let focused_filter = self.command_palette.focused_filter;
                 match (key.code, typed) {
                     (KeyCode::Char('c'), _) if control => self.close_popup(),
@@ -740,6 +767,7 @@ impl App {
                         query.clear();
                         *selected = None;
                         self.command_palette.focused_filter = None;
+                        self.command_palette.search_mode = false;
                         return self.sync_palette_query();
                     }
                     (KeyCode::PageDown, _) => self.move_in_popup(PAGE as isize),
@@ -769,12 +797,20 @@ impl App {
                         return self.cycle_palette_filter(filter, false);
                     }
                     (KeyCode::Backspace, _) => {
-                        query.pop();
+                        let popped = query.pop();
+                        if popped.is_none() {
+                            self.command_palette.search_mode = false;
+                            self.command_palette.chip_filters = SearchFilters::default();
+                        } else if query.is_empty() && self.command_palette.chip_filters.is_empty() {
+                            self.command_palette.search_mode = false;
+                        }
                         *selected = None;
                         self.command_palette.focused_filter = None;
                         return self.sync_palette_query();
                     }
-                    (_, Some('@')) if *kind == PickerKind::Commands && query.is_empty() => {
+                    (_, Some('@'))
+                        if *kind == PickerKind::Commands && query.is_empty() && !is_search =>
+                    {
                         *kind = PickerKind::Files;
                         query.clear();
                         *selected = None;
@@ -881,6 +917,7 @@ impl App {
                 let pasted = pasted.trim();
                 if *kind == PickerKind::Commands
                     && query.is_empty()
+                    && !self.command_palette.is_thread_search(*kind, query)
                     && let Some(rest) = pasted.strip_prefix('@')
                 {
                     *kind = PickerKind::Files;
@@ -1060,7 +1097,7 @@ impl App {
         if *kind == PickerKind::Files {
             return self.sync_file_search(query.clone());
         }
-        if !PaletteState::is_thread_search(*kind, query) {
+        if !self.command_palette.is_thread_search(*kind, query) {
             self.command_palette.search.clear();
             return Vec::new();
         }
@@ -1120,6 +1157,14 @@ impl App {
         filter: PaletteFilter,
         back: bool,
     ) -> Vec<Effect> {
+        let current = match &self.popup {
+            Some(Popup::Picker { query, .. }) => {
+                self.command_palette
+                    .parse_search(query, &self.index)
+                    .filters
+            }
+            _ => self.command_palette.chip_filters.clone(),
+        };
         if let Some(Popup::Picker {
             query, selected, ..
         }) = &mut self.popup
@@ -1127,6 +1172,7 @@ impl App {
             *query = strip_inline_filter(query, filter);
             *selected = None;
         }
+        self.command_palette.search_mode = true;
         self.command_palette.focused_filter = Some(filter);
         let filters = &mut self.command_palette.chip_filters;
         match filter {
@@ -1140,22 +1186,22 @@ impl App {
                         .map(ProjectId::new)
                         .collect()
                 };
-                filters.project_id = cycle_option(&options, filters.project_id.as_ref(), back);
+                filters.project_id = cycle_option(&options, current.project_id.as_ref(), back);
             }
             PaletteFilter::Harness => {
                 let options = available_harnesses(&self.index);
-                filters.harness = cycle_option(&options, filters.harness.as_ref(), back);
+                filters.harness = cycle_option(&options, current.harness.as_ref(), back);
             }
             PaletteFilter::Kind => {
                 let options: [SearchItemKind; 5] = SEARCH_KINDS.map(|(kind, _, _)| kind);
-                let current = filters.kinds.first().copied();
-                filters.kinds = cycle_option(&options, current.as_ref(), back)
+                let current_kind = current.kinds.first().copied();
+                filters.kinds = cycle_option(&options, current_kind.as_ref(), back)
                     .into_iter()
                     .collect();
             }
             PaletteFilter::Origin => {
                 let options: [Origin; 3] = SEARCH_ORIGINS.map(|(origin, _)| origin);
-                filters.origin = cycle_option(&options, filters.origin.as_ref(), back);
+                filters.origin = cycle_option(&options, current.origin.as_ref(), back);
             }
         }
         self.sync_palette_query()
@@ -1202,7 +1248,8 @@ impl App {
         let title = self
             .index
             .thread(&thread_id)
-            .and_then(|thread| thread.title.clone())
+            .and_then(|thread| thread.title.as_deref())
+            .map(one_line)
             .unwrap_or_default();
         self.open_popup(Popup::RenameThread { thread_id, title });
         Vec::new()

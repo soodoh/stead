@@ -9,19 +9,20 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use stead_protocol::layout::TabId;
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::Origin;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::sidebar::status;
 use super::{ACCENT, gutter, settings, spread};
 use crate::app::{
-    Choice, Hit, Mode, PaletteFilter, PaletteState, PickerKind, Popup, ViewState, item_kind_label,
-    origin_label, parse_file_query,
+    Choice, Hit, Mode, PaletteFilter, PickerKind, Popup, ViewState, item_kind_label, origin_label,
+    parse_file_query,
 };
 use crate::config::ProjectKey;
 use crate::copy_mode;
 use crate::keymap::{Action, Context};
 use crate::quick_select;
-use crate::text::{one_line, truncate, truncate_start, wrap};
+use crate::text::{matches_of, one_line, truncate, truncate_start, wrap};
 
 const WIDTH: u16 = 76;
 const TIP_WIDTH: u16 = 64;
@@ -114,15 +115,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             }
             lines.push(Line::default());
             if picker.choices.is_empty() {
-                let status = if *kind == PickerKind::Files {
-                    file_status(view)
-                } else if picker.is_search {
-                    search_status(view, query)
-                } else {
-                    "No match".to_owned()
-                };
-                lines.push(Line::from(format!("  {status}")).dim());
+                lines.extend(picker.empty_lines);
             } else {
+                let search_query = picker
+                    .is_search
+                    .then(|| view.command_palette.parse_search(query, view.index).query);
                 let file_line = (*kind == PickerKind::Files)
                     .then(|| parse_file_query(query).1)
                     .flatten();
@@ -138,6 +135,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                         choice,
                         at == picker.at,
                         inner.width,
+                        search_query.as_deref(),
                         file_line,
                     ));
                 }
@@ -405,6 +403,8 @@ struct Picker {
     first: usize,
     /// How many items fit at once.
     visible_items: usize,
+    /// Wrapped status lines shown when `choices` is empty.
+    empty_lines: Vec<Line<'static>>,
 }
 
 impl Picker {
@@ -415,18 +415,24 @@ impl Picker {
         selected: Option<&Choice>,
         area: Rect,
     ) -> Self {
-        let is_search = PaletteState::is_thread_search(kind, query);
+        let is_search = view.command_palette.is_thread_search(kind, query);
         let choices = view.choices(kind, query);
         let at = ViewState::chosen(&choices, selected);
         let header_lines = if is_search { 3 } else { 2 };
         let item_height = if is_search { 2 } else { 1 };
+        let inner_width = area.width.min(WIDTH).saturating_sub(2);
+        let empty_lines = if choices.is_empty() {
+            status_lines(view, kind, is_search, query, inner_width)
+        } else {
+            Vec::new()
+        };
         let has_more_line = usize::from(
             !choices.is_empty()
                 && ((is_search && view.command_palette.search.truncated)
                     || (kind == PickerKind::Files && view.command_palette.files.truncated)),
         );
         let body_lines = if choices.is_empty() {
-            1
+            empty_lines.len().max(1)
         } else {
             choices.len().saturating_mul(item_height) + has_more_line
         };
@@ -443,6 +449,7 @@ impl Picker {
             at,
             first,
             visible_items,
+            empty_lines,
         }
     }
 }
@@ -649,11 +656,152 @@ fn filter_bar(view: &ViewState<'_>, query: &str, width: u16) -> FilterBar {
     }
 }
 
+fn status_lines(
+    view: &ViewState<'_>,
+    kind: PickerKind,
+    is_search: bool,
+    query: &str,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let status = if kind == PickerKind::Files {
+        file_status(view)
+    } else if is_search {
+        search_status(view, query)
+    } else {
+        "No match".to_owned()
+    };
+    let room = usize::from(width).saturating_sub(3).max(1);
+    wrap(&status, room)
+        .into_iter()
+        .map(|line| Line::from(format!("  {line}")).dim())
+        .collect()
+}
+
+/// Windows `snippet` to at most `width` columns, centered on the first case-insensitive match of
+/// `query` (or the middle when Steady already trimmed the start with `…` and no literal match is
+/// found), adding leading/trailing `…` only where text is trimmed.
+fn snippet_window(snippet: &str, query: &str, width: usize) -> String {
+    let text = one_line(snippet);
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text;
+    }
+    let needle = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let match_range = (!needle.is_empty())
+        .then(|| matches_of(&text, &needle).into_iter().next())
+        .flatten();
+
+    let mut graphemes: Vec<(&str, usize, usize, usize)> = Vec::new();
+    let mut total_cols = 0usize;
+    for (byte_start, grapheme) in text.grapheme_indices(true) {
+        let g_width = grapheme.width();
+        graphemes.push((
+            grapheme,
+            byte_start,
+            byte_start + grapheme.len(),
+            total_cols,
+        ));
+        total_cols += g_width;
+    }
+
+    let center_range = if let Some(range) = match_range {
+        let start_col = graphemes
+            .iter()
+            .find(|(_, _, end, _)| *end > range.start)
+            .map_or(0, |(_, _, _, col)| *col);
+        let end_col = graphemes
+            .iter()
+            .rev()
+            .find(|(_, start, _, _)| *start < range.end)
+            .map_or(total_cols, |(g, _, _, col)| *col + g.width());
+        Some((start_col, end_col))
+    } else if text.starts_with('…') {
+        let mid = total_cols / 2;
+        Some((mid, mid))
+    } else {
+        None
+    };
+
+    let Some((anchor_start, anchor_end)) = center_range else {
+        return truncate(&text, width);
+    };
+
+    let anchor_width = anchor_end.saturating_sub(anchor_start);
+    let inner_budget = width.saturating_sub(2);
+    let desired_start = if anchor_width >= inner_budget {
+        anchor_start
+    } else {
+        let center = (anchor_start + anchor_end) / 2;
+        center.saturating_sub(width / 2)
+    };
+    let desired_start = desired_start.min(total_cols.saturating_sub(width.saturating_sub(1)));
+
+    let mut start_idx = graphemes
+        .iter()
+        .position(|(_, _, _, col)| *col >= desired_start)
+        .unwrap_or(graphemes.len());
+
+    // If the slice reaches the end with room left over, pull `start_idx` back so we fill `width`.
+    while start_idx > 0 {
+        let prev_col = graphemes[start_idx - 1].3;
+        let next_has_lead = start_idx - 1 > 0 && graphemes[start_idx - 1].0 != "…";
+        let needed = total_cols.saturating_sub(prev_col) + usize::from(next_has_lead);
+        if needed <= width {
+            start_idx -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let has_lead = start_idx > 0 && graphemes.get(start_idx).is_some_and(|(g, ..)| *g != "…");
+    let lead_cols = usize::from(has_lead);
+    let start_byte = graphemes.get(start_idx).map_or(text.len(), |(_, b, ..)| *b);
+    let start_col = graphemes
+        .get(start_idx)
+        .map_or(total_cols, |(_, _, _, col)| *col);
+
+    // Decide whether the remainder fits without a trailing ellipsis.
+    let remaining_cols = total_cols.saturating_sub(start_col);
+    if lead_cols + remaining_cols <= width {
+        let prefix = if has_lead { "…" } else { "" };
+        return format!("{prefix}{}", &text[start_byte..]);
+    }
+
+    let mut end_idx = start_idx;
+    let mut used = lead_cols;
+    let mut end_byte = start_byte;
+    while end_idx < graphemes.len() {
+        let (g, _, b_end, _) = graphemes[end_idx];
+        let is_last_ellipsis = end_idx + 1 == graphemes.len() && g == "…";
+        let trail_reserve = usize::from(!is_last_ellipsis);
+        if used + g.width() + trail_reserve > width {
+            break;
+        }
+        used += g.width();
+        end_byte = b_end;
+        end_idx += 1;
+    }
+
+    let has_trail = end_idx < graphemes.len()
+        && (end_idx == start_idx || graphemes[end_idx - 1].0 != "…")
+        && !(has_lead && end_idx == start_idx);
+    let prefix = if has_lead { "…" } else { "" };
+    let suffix = if has_trail { "…" } else { "" };
+    format!("{prefix}{}{suffix}", &text[start_byte..end_byte])
+}
+
 fn row_lines(
     view: &ViewState<'_>,
     choice: &Choice,
     is_selected: bool,
     width: u16,
+    search_query: Option<&str>,
     file_line: Option<u32>,
 ) -> Vec<Line<'static>> {
     if let Choice::SearchHit(index) = choice
@@ -694,7 +842,7 @@ fn row_lines(
             width,
         );
         let snippet_room = usize::from(width).saturating_sub(3);
-        let snippet = truncate(&one_line(&hit.snippet), snippet_room);
+        let snippet = snippet_window(&hit.snippet, search_query.unwrap_or(""), snippet_room);
         let bottom = spread(vec![gutter(""), snippet.dim()], Vec::new(), width);
         return if is_selected {
             vec![top.reversed(), bottom.reversed()]
@@ -725,7 +873,7 @@ fn row(
         } else {
             right.width() + 2
         };
-        let path_room = usize::from(width).saturating_sub(2 + right_width);
+        let path_room = usize::from(width).saturating_sub(2 + right_width.max(1));
         let shown_path = truncate_start(&one_line(path), path_room);
         let right_span = if right.is_empty() {
             Vec::new()
@@ -807,4 +955,50 @@ pub(super) fn draw_tip(frame: &mut Frame<'_>, text: &str) {
     let lines = wrap(text, usize::from(inner.width).max(1));
     let lines: Vec<Line<'_>> = lines.into_iter().map(Line::from).collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use unicode_width::UnicodeWidthStr;
+
+    use super::snippet_window;
+
+    #[test]
+    fn snippet_window_keeps_centered_match_and_handles_diacritics_and_edges() {
+        let centered = format!("…{}MATCH_HERE{}…", "a".repeat(94), "b".repeat(94));
+        for width in [71, 55] {
+            let shown = snippet_window(&centered, "match_here", width);
+            assert!(shown.contains("MATCH_HERE"), "width={width}: {shown}");
+            assert!(shown.starts_with('…') && shown.ends_with('…'), "{shown}");
+            assert!(
+                !shown.starts_with("……") && !shown.ends_with("……"),
+                "{shown}"
+            );
+            assert!(shown.width() <= width, "width={width}: {}", shown.width());
+        }
+
+        // Diacritic-folded match has no literal case-insensitive hit; falls back to middle.
+        let folded = format!("…{}café{}…", "a".repeat(97), "b".repeat(97));
+        let shown = snippet_window(&folded, "cafe", 55);
+        assert!(shown.contains("café"), "{shown}");
+        assert!(shown.width() <= 55);
+
+        // Match at start adds only trailing ellipsis; match at end adds only leading ellipsis.
+        let leading = format!("START_HIT {}", "x".repeat(120));
+        let shown_lead = snippet_window(&leading, "start_hit", 40);
+        assert!(
+            shown_lead.starts_with("START_HIT") && shown_lead.ends_with('…'),
+            "{shown_lead}"
+        );
+        let trailing = format!("{} END_HIT", "x".repeat(120));
+        let shown_trail = snippet_window(&trailing, "end_hit", 40);
+        assert!(
+            shown_trail.starts_with('…') && shown_trail.ends_with("END_HIT"),
+            "{shown_trail}"
+        );
+
+        // Tiny width never panics or exceeds width.
+        assert_eq!(snippet_window(&centered, "match_here", 0), "");
+        assert!(snippet_window(&centered, "match_here", 1).width() <= 1);
+    }
 }

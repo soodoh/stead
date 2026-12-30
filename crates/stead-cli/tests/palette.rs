@@ -320,7 +320,6 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
             snippet: "Deploy docs after checks pass".to_owned(),
         },
     ];
-    let expected_hits = hits.clone();
     steady.respond_with(move |body, _| match body {
         RequestBody::ThreadSearch { query, .. } if query == "d" => {
             Some(Outcome::Result(ResponseBody::ThreadSearchResults {
@@ -346,15 +345,26 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
             kinds,
             origin,
             ..
-        } if query == "deploy"
-            && project_id.is_none()
-            && harness.is_none()
-            && kinds.is_empty()
-            && origin.is_none() =>
-        {
+        } if query == "deploy" => {
+            let filtered: Vec<_> = hits
+                .iter()
+                .filter(|hit| {
+                    project_id
+                        .as_ref()
+                        .is_none_or(|p| hit.project_id.as_ref() == Some(p))
+                        && harness
+                            .as_ref()
+                            .is_none_or(|h| hit.harness.as_ref() == Some(h))
+                        && (kinds.is_empty() || kinds.contains(&hit.kind))
+                        && origin.is_none_or(|o| hit.origin == o)
+                })
+                .cloned()
+                .collect();
+            let truncated =
+                project_id.is_none() && harness.is_none() && kinds.is_empty() && origin.is_none();
             Some(Outcome::Result(ResponseBody::ThreadSearchResults {
-                hits: expected_hits.clone(),
-                truncated: true,
+                hits: filtered,
+                truncated,
             }))
         }
         RequestBody::ThreadSearch { .. } => {
@@ -407,7 +417,8 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
             }
     });
     wait_until_search_settled(&mut driver);
-    assert_popup_shows(&driver, "No match");
+    assert_popup_shows(&driver, "Old deploy notes");
+    assert_popup_hides(&driver, "Nightly workflow");
     assert_popup_shows(&driver, "Project:stead");
     assert_popup_shows(&driver, "Harness:pi");
     assert_popup_shows(&driver, "Kind:subagent");
@@ -426,7 +437,16 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
     );
     assert_app_snapshots!(driver, "search_filtered");
 
-    // Unknown inline filter shows an error instead of dropping the filter.
+    // Non-matching filter returns empty results.
+    driver.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    ));
+    press(&mut driver, "deploy project:docs harness:pi");
+    wait_until_search_settled(&mut driver);
+    assert_popup_shows(&driver, "No match");
+
+    // Unknown inline filter shows an error instead of dropping the filter, and wraps at 60x20.
     press(&mut driver, " origin:bogus");
     assert_popup_shows(&driver, "Unknown origin");
 
@@ -488,7 +508,241 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
     });
     wait_until_search_settled(&mut driver);
     assert_popup_shows(&driver, "Origin:live");
-    let _ = hits;
+}
+
+#[test]
+fn review_regressions_centered_snippet_chip_cycle_harness_case_and_wrapped_status() {
+    let steady = a_steady();
+    steady.upsert_index_record(
+        "project",
+        "docs",
+        json!({ "path": "/work/docs", "title": "docs" }),
+    );
+    steady.upsert_index_record(
+        "thread",
+        "pi_thread",
+        json!({
+            "cwd": "/work/stead",
+            "title": "Pi helper",
+            "profile": "pi",
+            "harness": "pi",
+            "state": "idle",
+            "project_id": "stead",
+            "updated_at": "2026-12-23T10:00:00.000Z",
+        }),
+    );
+    let centered_snippet = format!(
+        "…{} RETRY_BACKOFF {}…",
+        "leading context ".repeat(6),
+        "trailing context ".repeat(6)
+    );
+    let long_file_path = format!(
+        "very/deeply/nested/directory/tree/{}/target_file.rs",
+        "segment/".repeat(8)
+    );
+    let long_snippet_clone = centered_snippet.clone();
+    let long_path_clone = long_file_path.clone();
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ThreadSearch { query, .. } if query.eq_ignore_ascii_case("RETRY_BACKOFF") => {
+            Some(Outcome::Result(ResponseBody::ThreadSearchResults {
+                hits: vec![ThreadSearchHit {
+                    thread_id: ThreadId::new("fix"),
+                    thread_title: Some("Centered match".to_owned()),
+                    project_id: Some(ProjectId::new("stead")),
+                    archived: false,
+                    item_id: ItemId::new("itm_mid"),
+                    scope: None,
+                    kind: SearchItemKind::AssistantMessage,
+                    origin: Origin::Live,
+                    harness: Some("claude".to_owned()),
+                    snippet: long_snippet_clone.clone(),
+                }],
+                truncated: false,
+            }))
+        }
+        RequestBody::ThreadSearch { .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadSearchResults {
+                hits: Vec::new(),
+                truncated: false,
+            }))
+        }
+        RequestBody::FileSearch { .. } => Some(Outcome::Result(ResponseBody::FileSearchResults {
+            matches: vec![FileSearchMatch {
+                path: long_path_clone.clone(),
+                score: 100,
+            }],
+            truncated: false,
+        })),
+        _ => None,
+    });
+
+    let mut driver = start(&steady);
+    // 1. 200-char centered snippet keeps the matched term visible at 120x40, 80x24, and 60x20.
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, "retry_backoff");
+    wait_until_search_settled(&mut driver);
+    for size in [
+        ratatui::layout::Size::new(120, 40),
+        ratatui::layout::Size::new(80, 24),
+        ratatui::layout::Size::new(60, 20),
+    ] {
+        driver.resize(size);
+        assert_popup_shows(&driver, "RETRY_BACKOFF");
+    }
+
+    // 2. Narrow-width `Unknown kind` wraps without clipping `tool)`.
+    driver.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    ));
+    press(&mut driver, "deploy kind:bogus");
+    assert_popup_shows(&driver, "Unknown kind");
+    assert_popup_shows(&driver, "tool)");
+
+    // 3. Inline `harness:` resolves case-insensitively to lowercase harness id.
+    driver.resize(ratatui::layout::Size::new(120, 40));
+    driver.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    ));
+    press(&mut driver, "deploy harness:Claude");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSearch {
+                query,
+                harness: Some(harness),
+                ..
+            } if query == "deploy" && harness == "claude"
+        )
+    });
+    wait_until_search_settled(&mut driver);
+
+    // 4a. Cycling a chip after an inline token advances from the inline value (not from `None`).
+    click_on(&mut driver, "Harness:claude");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSearch {
+                query,
+                harness: Some(harness),
+                ..
+            } if query == "deploy" && harness == "pi"
+        )
+    });
+    wait_until_search_settled(&mut driver);
+    assert_popup_shows(&driver, "Harness:pi");
+
+    // 4b. Cycling `Origin:migrated` forward clears back to `Origin:all`; `Left` on `Kind:user` clears to `Kind:all`.
+    driver.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    ));
+    driver.key(KeyCode::Esc);
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, "deploy kind:user origin:migrated");
+    wait_until_search_settled(&mut driver);
+    click_on(&mut driver, "Origin:migrated");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSearch {
+                query,
+                kinds,
+                origin: None,
+                ..
+            } if query == "deploy kind:user" || (query == "deploy" && kinds == &[SearchItemKind::UserMessage])
+        )
+    });
+    wait_until_search_settled(&mut driver);
+    assert_popup_shows(&driver, "Origin:all");
+    driver.key(KeyCode::BackTab); // Origin -> Kind
+    driver.key(KeyCode::Left); // Kind:user -> Kind:all
+    wait_until_search_settled(&mut driver);
+    assert_popup_shows(&driver, "Kind:all");
+
+    // 4c. Inline-only token stays in Thread search mode after stripping into empty query.
+    driver.key(KeyCode::Esc);
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, "origin:migrated");
+    click_on(&mut driver, "Origin:migrated");
+    assert_popup_shows(&driver, "Origin:all");
+    assert_popup_shows(&driver, "Type to search matching Threads");
+    assert_popup_hides(&driver, "Rename Thread");
+    // Backspace on empty query in search mode exits back to commands.
+    driver.key(KeyCode::Backspace);
+    assert_popup_shows(&driver, "Rename Thread");
+
+    // 4d. Stripping inline token before `>` or `@` stays in Thread search mode.
+    driver.key(KeyCode::Esc);
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, "project:stead @foo");
+    click_on(&mut driver, "Project:stead");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSearch {
+                query,
+                project_id: None,
+                ..
+            } if query == "@foo"
+        )
+    });
+    wait_until_search_settled(&mut driver);
+    assert_popup_shows(&driver, "Project:all");
+    assert_popup_hides(&driver, "Attach file…");
+
+    // Same for stripping an inline token before `>`.
+    driver.key(KeyCode::Esc);
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, "project:stead >foo");
+    click_on(&mut driver, "Project:stead");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSearch {
+                query,
+                project_id: None,
+                ..
+            } if query == ">foo"
+        )
+    });
+    wait_until_search_settled(&mut driver);
+    assert_popup_shows(&driver, "Project:all");
+    assert_popup_hides(&driver, "Rename Thread");
+
+    // 5. Long file picker path without `:line` leaves 1 column of padding before right border.
+    driver.key(KeyCode::Esc);
+    driver.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char(' '),
+        KeyModifiers::CONTROL,
+    ));
+    driver.key(KeyCode::Char('F'));
+    wait_until_files_settled(&mut driver);
+    assert_popup_shows(&driver, "target_file.rs │");
+
+    // 6. Rename prefill sanitizes newlines/control characters.
+    driver.key(KeyCode::Esc);
+    steady.upsert_index_record(
+        "thread",
+        "fix",
+        json!({
+            "cwd": "/work/stead",
+            "title": "Line1\nLine2\u{1b}[31m",
+            "profile": "claude",
+            "harness": "claude",
+            "state": "idle",
+            "project_id": "stead",
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, ">rename");
+    driver.key(KeyCode::Enter);
+    let rename_screen = driver.screen();
+    assert!(rename_screen.contains("Line1 Line2"), "{rename_screen}");
+    assert!(!rename_screen.contains('\u{1b}'));
 }
 
 fn entry(
