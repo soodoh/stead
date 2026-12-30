@@ -501,6 +501,10 @@ impl App {
             self.scroll_sheet(lines);
         } else if render::shows_panel_at(&self.view(), self.size, at) {
             self.scroll_diff(lines);
+        } else if self.focus == Focus::Page
+            && self.outline().is_some_and(|page| page.figures.is_some())
+        {
+            self.scroll_figures(lines);
         } else if self.focus == Focus::Page {
             let to = if up { Move::Previous } else { Move::Next };
             self.move_on_page(to);

@@ -33,6 +33,7 @@ mod subagents;
 pub mod terminal;
 mod terminal_popup;
 mod tool_calls;
+mod usage;
 
 use ratatui::Frame;
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -573,6 +574,18 @@ pub(crate) fn sheet_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
     let scroll = area.zip(view.sheet()).map(|(area, sheet)| {
         let (_, inner) = page_areas(area);
         outline::sheet_max_scroll(&sheet, inner)
+    });
+    scroll.unwrap_or(0)
+}
+
+/// How far the open page's figures scroll on a screen of this size.
+pub(crate) fn page_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
+    let shell = Shell::new(view, whole(size));
+    let body = shell.main.and_then(|main| main.body);
+    let page = body.zip(view.outline(is_narrow(size)));
+    let scroll = page.map(|(body, page)| {
+        let (_, inner) = page_areas(body);
+        outline::max_figures_scroll(&page, inner)
     });
     scroll.unwrap_or(0)
 }

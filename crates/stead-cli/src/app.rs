@@ -86,6 +86,7 @@ use outline::{Group, Move};
 use pace::Pace;
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
+use pages::usage::Usage;
 pub(crate) use pointer::Hit;
 use pointer::{Click, ProgramPress, Selecting};
 pub(crate) use popover::{PopoverItem, PopoverKind, PopoverState, PopoverView};
@@ -440,6 +441,8 @@ pub struct ViewState<'a> {
     remembered: &'a ClientState,
     /// What each page's tab lists.
     lists: &'a BTreeMap<PageTab, Vec<Group>>,
+    /// What the Usage page's Cost & tokens tab has.
+    usage: &'a Usage,
     pub(crate) popup: Option<&'a Popup>,
     pub(crate) palette_commands: &'a [PaletteCommand],
     pub(crate) command_palette: &'a PaletteState,
@@ -693,6 +696,7 @@ pub struct App {
     page_state: PageState,
     /// What each page's tab lists.
     lists: BTreeMap<PageTab, Vec<Group>>,
+    usage: Usage,
     /// The tab whose search has changed since it was last remembered.
     unsaved_search: Option<PageTab>,
     /// When the user last pressed a key or used the mouse.
@@ -787,6 +791,7 @@ impl App {
             recent: [None, None],
             page_state: PageState::default(),
             lists: BTreeMap::new(),
+            usage: Usage::default(),
             unsaved_search: None,
             last_input: None,
             details: false,
@@ -817,6 +822,12 @@ impl App {
     /// Has `home`, the user's home directory, show as `~`.
     pub fn with_home(mut self, home: Option<String>) -> Self {
         self.home = home;
+        self
+    }
+
+    /// Has Usage's days and hours be those of `time_zone`, an IANA name. Without it they are UTC's.
+    pub fn with_time_zone(mut self, time_zone: String) -> Self {
+        self.usage.time_zone = time_zone;
         self
     }
 
@@ -859,6 +870,7 @@ impl App {
             archived_folded: self.is_folded(sidebar::ARCHIVED, true),
             remembered: &self.state,
             lists: &self.lists,
+            usage: &self.usage,
             popup: self.popup.as_ref(),
             palette_commands: &self.palette_commands,
             command_palette: &self.command_palette,
@@ -1011,6 +1023,7 @@ impl App {
         self.check_quit_question();
         merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
+        effects.extend(self.sync_usage());
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
@@ -1116,6 +1129,7 @@ impl App {
         self.diff_requested(id, &body);
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
+        self.usage.requested(id, &body);
         self.unanswered.insert(id, body);
     }
 
@@ -1516,6 +1530,10 @@ impl App {
         }
         if settings::is_request(&body) {
             return self.settings_answered(body, outcome);
+        }
+        if matches!(body, RequestBody::UsageReport(_)) {
+            self.usage.answered(request_id, outcome);
+            return Vec::new();
         }
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
@@ -2278,6 +2296,7 @@ impl App {
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
+            Action::ToggleUsageUnit => self.toggle_usage_unit(),
             Action::EditInEditor => return self.edit_selected_file(),
             Action::Find if self.focus == Focus::Conversation => self.start_find(),
             Action::FindNext => return self.step_find(true).into_iter().collect(),

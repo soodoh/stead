@@ -2,10 +2,14 @@
 //! its tab, its folds and its filters on this Device, and that a [`PageRoute`] opens.
 //!
 //! This is what they have in common. Each page gets its content in a ticket of its own, and gives
-//! it to [`App::list`].
+//! its rows to [`App::list`]. A tab that has figures instead, such as Usage's Cost & tokens,
+//! builds them itself.
 
+pub mod cost;
 pub mod route;
 pub mod schema_form;
+pub(super) mod usage;
+pub(crate) use usage::apportion;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::request::{Page, RequestBody, ViewedObject};
@@ -37,6 +41,8 @@ pub(crate) struct PageState {
     pub(super) is_searching: bool,
     /// The sheet that was opened. It only shows on a narrow screen.
     pub(super) sheet: Option<OpenSheet>,
+    /// How many lines a tab of figures is scrolled down.
+    scroll: usize,
 }
 
 /// A sheet with a row's detail.
@@ -141,6 +147,11 @@ fn offered(tab: PageTab) -> Vec<Filter> {
     }
 }
 
+/// Whether there is anything on `tab` to search.
+fn is_searchable(tab: PageTab) -> bool {
+    tab != PageTab::CostAndTokens
+}
+
 impl ViewState<'_> {
     /// The key that does `action` in `context` and what it does, for a page's bottom line.
     pub(super) fn hint(&self, context: Context, action: Action, label: &str) -> Option<Hint> {
@@ -179,7 +190,19 @@ impl ViewState<'_> {
     pub(crate) fn filters(&self, tab: PageTab) -> Filters {
         let filters = self.remembered.page_filters.get(tab.name());
         let filters = filters.filter(|_| self.page_state.shown_record.is_none());
-        filters.cloned().unwrap_or_default()
+        let mut filters = filters.cloned().unwrap_or_default();
+        if !is_searchable(tab) {
+            filters.text.clear();
+        }
+        filters
+    }
+
+    /// The filters that `tab` offers.
+    fn offers(&self, tab: PageTab) -> Vec<Filter> {
+        match tab {
+            PageTab::CostAndTokens => self.cost_filters(),
+            tab => offered(tab),
+        }
     }
 
     fn page(&self, page: Page, is_narrow: bool) -> Outline {
@@ -188,7 +211,7 @@ impl ViewState<'_> {
         let tab = tab_of(page, self.remembered);
         let tabs = PageTab::of(page);
         let filters = self.filters(tab);
-        let offered = offered(tab);
+        let offered = self.offers(tab);
 
         let is_searching = self.page_state.is_searching;
         let shown_record = self.page_state.shown_record.as_ref();
@@ -212,11 +235,19 @@ impl ViewState<'_> {
                 }
             }
         }
-        let empty = match list {
+        let mut empty = match list {
             None => NOT_BUILT,
             Some(_) if filters.is_empty() => "Nothing here.",
             Some(_) => "Nothing matches the search and the filters.",
-        };
+        }
+        .to_owned();
+        let mut figures = None;
+        if tab == PageTab::CostAndTokens {
+            match self.cost_figures() {
+                Ok(it) => figures = Some(it),
+                Err(why) => empty = why,
+            }
+        }
         let in_search = |action, label| self.hint(Context::Popup, action, label);
         let search_hints = [
             in_search(Action::Open, "keep"),
@@ -225,15 +256,17 @@ impl ViewState<'_> {
             None,
         ];
         let page_hints = [
-            hint(Action::SearchPage, "search"),
+            hint(Action::SearchPage, "search").filter(|_| is_searchable(tab)),
             hint(Action::FilterPage, "filter").filter(|_| !offered.is_empty()),
+            hint(Action::ToggleUsageUnit, self.other_unit())
+                .filter(|_| tab == PageTab::CostAndTokens),
             hint(Action::NextPageTab, "next tab").filter(|_| tabs.len() > 1),
             hint(Action::Fold, "fold").filter(|_| !groups.is_empty()),
         ];
-        let hints = if is_searching {
-            search_hints
+        let hints: Vec<Hint> = if is_searching {
+            search_hints.into_iter().flatten().collect()
         } else {
-            page_hints
+            page_hints.into_iter().flatten().collect()
         };
         Outline {
             tabs: tabs
@@ -246,10 +279,11 @@ impl ViewState<'_> {
             tab: tabs.iter().position(|it| *it == tab).unwrap_or(0),
             filter_bar: FilterBar::new(&offered, &filters, is_searching),
             groups,
-            empty: empty.to_owned(),
+            figures,
+            empty,
             // It is among the page's.
             fold_hints: Vec::new(),
-            hints: hints.into_iter().flatten().collect(),
+            hints,
             held: None,
             is_narrow,
         }
@@ -278,7 +312,7 @@ impl ViewState<'_> {
     /// The filters that the open page offers, and what is chosen of them.
     pub(crate) fn offered_filters(&self) -> (Vec<Filter>, Filters) {
         let tab = self.tab();
-        let filters = tab.map(|tab| (offered(tab), self.filters(tab)));
+        let filters = tab.map(|tab| (self.offers(tab), self.filters(tab)));
         filters.unwrap_or_default()
     }
 }
@@ -314,6 +348,7 @@ impl App {
                 shown_record: Some(id.clone()),
                 sheet: render::is_narrow(self.size).then(|| OpenSheet::new(id)),
                 is_searching: false,
+                scroll: 0,
             };
         } else {
             self.page_state = PageState {
@@ -321,6 +356,7 @@ impl App {
                 ..PageState::default()
             };
         }
+        effects.extend(self.sync_usage());
         effects
     }
 
@@ -366,6 +402,15 @@ impl App {
 
     pub(super) fn move_on_page(&mut self, to: Move) {
         if let Some(page) = self.outline() {
+            if page.figures.is_some() {
+                self.scroll_figures(match to {
+                    Move::Next => 1,
+                    Move::Previous => -1,
+                    Move::First => isize::MIN,
+                    Move::Last => isize::MAX,
+                });
+                return;
+            }
             self.page_state.sheet = None;
             self.page_state.held = None;
             page.go(&mut self.page_state.selection, to);
@@ -459,9 +504,16 @@ impl App {
         }
     }
 
+    /// Scrolls a tab of figures.
+    pub(super) fn scroll_figures(&mut self, by: isize) {
+        let last = render::page_max_scroll(&self.view(), self.size);
+        let scroll = &mut self.page_state.scroll;
+        *scroll = (*scroll).min(last).saturating_add_signed(by).min(last);
+    }
+
     /// Puts the cursor in the page's search.
     pub(super) fn start_search(&mut self) {
-        if self.focus == Focus::Page && self.view().tab().is_some() {
+        if self.focus == Focus::Page && self.view().tab().is_some_and(is_searchable) {
             self.page_state.shown_record = None;
             self.page_state.sheet = None;
             self.page_state.is_searching = true;

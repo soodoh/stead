@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/usage.rs
+---
+" ≡ stead / Usage                                            "
+"────────────────────────────────────────────────────────────"
+"┃  Quota   Cost                                             "
+"┃                                                           "
+"┃   Past 24h · API estimate                                 "
+"┃   $12.34                                                  "
+"┃   3 Turns had no price                                    "
+"┃                                                           "
+"┃   claude  ███████████████████████              $8.00  65% "
+"┃   pi      ████████████                         $4.34  35% "
+"┃                                                           "
+"┃   Processed tokens  $12.34                                "
+"┃   Cached input       $1.00                                "
+"┃   Uncached input     $5.00                                "
+"┃   Output             $5.84                                "
+"┃   Cache savings      $9.00                                "
+"┃                                                           "
+"┃   Cost by type                                            "
+"┃   F filter · t tokens · Tab next tab                      "
+" stead  ● local  Opened stead, the Project of this… F1 keys "

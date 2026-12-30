@@ -73,6 +73,7 @@ actions! {
     SearchPage "search_page" "Search the page",
     FilterPage "filter_page" "Filter the page",
     OpenLink "open_link" "Open the link in the browser",
+    ToggleUsageUnit "toggle_usage_unit" "Switch between cost and tokens",
 
     // Settings
     ConversationSettings "conversation_settings" "What the conversation shows",

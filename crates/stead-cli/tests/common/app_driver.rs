@@ -102,6 +102,12 @@ impl SteadTui {
         self
     }
 
+    /// The same, on a Device in this IANA time zone.
+    pub fn in_time_zone(mut self, time_zone: &str) -> Self {
+        self.app = self.app.with_time_zone(time_zone.to_owned());
+        self
+    }
+
     fn carry_out(&mut self, effects: Vec<Effect>, client: &Client) {
         let outside = tui::Outside {
             client,
