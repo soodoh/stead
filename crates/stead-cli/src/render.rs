@@ -7,6 +7,7 @@
 
 mod bars;
 mod cards;
+pub mod composer;
 pub(crate) mod conversation;
 mod copy_mode;
 pub mod diff;
@@ -46,7 +47,6 @@ use crate::app::{
     CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
     ThreadStatus, ViewState,
 };
-use crate::composer::Composer;
 use crate::config::View;
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
 use crate::keymap::{Action, Context};
@@ -227,18 +227,15 @@ impl ThreadAreas {
     fn new(view: &ViewState<'_>, area: Rect) -> Self {
         let [edge, inner] =
             Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-        let rows = view.composer.rows(composer_width(inner)).rows.len();
-        // The composer grows to a third of the View, then scrolls.
-        let composer = u16::try_from(rows)
-            .unwrap_or(u16::MAX)
-            .min((area.height / 3).max(1));
-        // The composer's border and the status line have a row each.
-        let output = output_box::height(view, area.height.saturating_sub(composer + 2));
+        let chips = &view.loaded.config.chips;
+        let composer = composer::height(view.composer, chips, inner.width, area.height);
+        // The status line has a row too.
+        let output = output_box::height(view, area.height.saturating_sub(composer + 1));
         let [conversation, output, border, composer, status] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(output),
             Constraint::Length(1),
-            Constraint::Length(composer),
+            Constraint::Length(composer - 1),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -260,9 +257,11 @@ impl ThreadAreas {
     }
 }
 
-fn composer_width(area: Rect) -> usize {
-    // After a full row, the cursor needs a column too.
-    area.width.saturating_sub(GUTTER + 1).into()
+/// How many columns the composer's text has on a screen of this size.
+pub(crate) fn composer_text_width(view: &ViewState<'_>, size: Size) -> usize {
+    let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
+    // Without the edge of the conversation, which goes on beside it.
+    composer::text_width(body.unwrap_or_default().width.saturating_sub(1))
 }
 
 fn whole(size: Size) -> Rect {
@@ -419,6 +418,9 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
             panes.find_map(|(id, placed)| pane::cursor(view, &id, &placed))
         }
     };
+    if matches!(view.context, Context::Composer(_)) {
+        return composer::cursor_style(view.composer);
+    }
     cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
 }
 
@@ -636,26 +638,22 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     draw_conversation(frame, view, &areas);
     output_box::draw(frame, view, areas.output);
     let has_focus = view.focus == Focus::Composer;
-    frame.render_widget(horizontal(areas.border, has_focus), areas.border);
-    // Says where what is written in a Subagent View goes.
-    if let Some(subagent) = view.open_subagent() {
-        let how = if subagent.controls.steer {
-            " steer "
-        } else {
-            " via parent "
-        };
-        let area = areas.border.inner(Margin::new(2, 0));
-        frame.render_widget(
-            Line::from(how).style(border(has_focus)),
-            Rect {
-                width: area.width.min(how.len() as u16),
-                ..area
-            },
-        );
-    }
-    // Under a popup, the cursor is the popup's.
-    let has_cursor = has_focus && !view.is_overlaid();
-    draw_composer(frame, view.composer, has_cursor, areas.composer);
+    let widget = composer::ComposerWidget {
+        composer: view.composer,
+        chips: &view.loaded.config.chips,
+        has_focus,
+        // Under a popup, the cursor is the popup's.
+        has_cursor: has_focus && !view.is_overlaid(),
+        // Says where what is written in a Subagent View goes.
+        label: view.open_subagent().map(|subagent| {
+            if subagent.controls.steer {
+                " steer "
+            } else {
+                " via parent "
+            }
+        }),
+    };
+    composer::draw_under(frame, areas.border, areas.composer, &widget);
     draw_status(frame, view, areas.status);
 }
 
@@ -678,36 +676,6 @@ fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &Thread
     }
     let rows = shown.into_iter().map(|shown| shown.row);
     hyperlink::draw_lines(frame, rows.map(|row| (row.line, row.links)), area);
-}
-
-fn draw_composer(frame: &mut Frame<'_>, composer: &Composer, has_focus: bool, area: Rect) {
-    if area.is_empty() {
-        return;
-    }
-    let shown = composer.rows(composer_width(area));
-    let height = usize::from(area.height);
-    let first = (shown.cursor_row + 1).saturating_sub(height);
-    let rows = shown.rows.into_iter().enumerate();
-    let lines: Vec<Line<'_>> = rows
-        .skip(first)
-        .take(height)
-        .map(|(at, row)| {
-            Line::from(vec![
-                gutter(if at == 0 { "›" } else { "" }).fg(ACCENT),
-                row.into(),
-            ])
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), area);
-    if !has_focus {
-        return;
-    }
-    let column = u16::try_from(shown.cursor_column).unwrap_or(u16::MAX);
-    let row = u16::try_from(shown.cursor_row - first).unwrap_or(u16::MAX);
-    frame.set_cursor_position(Position {
-        x: area.x.saturating_add(GUTTER).saturating_add(column),
-        y: area.y.saturating_add(row),
-    });
 }
 
 /// `mark`, which is at most one column wide, as wide as the [`GUTTER`].

@@ -41,6 +41,7 @@ fn open_beside(steady: &FakeSteady, id: &str, other: &str) -> AppDriver<SteadTui
 /// Opens the last blocks of the conversation, this many.
 fn open_from_the_end(driver: &mut AppDriver<SteadTui>, count: usize) {
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Char('G'));
     for _ in 0..count {
         driver.key(KeyCode::Enter);
@@ -747,13 +748,18 @@ fn a_proposed_plan_can_be_implemented() {
     // What is being written stays, and is no part of the message.
     type_text(&mut driver, "Later");
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.wait_for(is_response);
     driver.key(KeyCode::Char(' '));
     driver.key(KeyCode::Char('y'));
     assert_hides(&driver, "Implement ─");
     driver.wait_for(is_response);
     let implement = send("Implement the plan.");
-    assert_eq!(asked(&steady).last(), Some(&implement));
-    assert_eq!(asked(&steady).len(), 2);
+    let draft = RequestBody::ThreadSetDraft {
+        thread_id: ThreadId::new(THREAD),
+        text: Some("Later".to_owned()),
+    };
+    assert_eq!(asked(&steady)[1..], [draft.clone(), implement.clone()]);
     assert_shows(&driver, "› Later");
 
     // Once anything was said, the plan isn't the last word any more.
@@ -781,10 +787,10 @@ fn a_proposed_plan_can_be_implemented() {
     );
     // The rest of the card is only text.
     click_on(&mut driver, "─ Plan ─");
-    assert_eq!(asked(&steady).len(), 2);
+    assert_eq!(asked(&steady).len(), 3);
     click_on(&mut driver, "y Implement");
     driver.wait_for(is_response);
-    assert_eq!(asked(&steady)[1..], [implement.clone(), implement]);
+    assert_eq!(asked(&steady)[1..], [draft, implement.clone(), implement]);
 }
 
 #[test]
@@ -1001,6 +1007,7 @@ fn the_card_of_a_subagent_links_what_it_fetches_as_a_whole() {
 fn a_setting_clicked_over_the_conversation_stays_on_its_line_and_opens_on_a_second_click() {
     let steady = FakeSteady::new();
     let mut driver = open_log(&steady, []);
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Char(' '));
     driver.key(KeyCode::Char('a'));

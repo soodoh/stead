@@ -1,7 +1,7 @@
 //! Quitting, which works as in Claude Code (#52). `C-c` leaves INSERT, then interrupts the
 //! running Turn or clears the composer, and then asks for a second press. `C-d` on an empty
-//! composer asks too. Quitting only closes Views: nothing is sent to Steady, so every Turn and
-//! Terminal goes on.
+//! composer asks too. Quitting only closes Views: Steady gets the unsent Drafts and nothing else, so
+//! every Turn and Terminal goes on.
 
 use super::{App, Effect, Exit, Focus, ThreadStatus, ViewState};
 use crate::keymap::{Action, ComposerMode, Context};
@@ -35,11 +35,11 @@ impl App {
     /// `C-c`, where `asked` is the key that asked to be pressed again just before.
     pub(super) fn cancel(&mut self, asked: Option<Action>) -> Vec<Effect> {
         match self.view().cancel_step() {
-            // The composer has no NORMAL mode yet (#234), so this goes where Esc does.
-            CancelStep::LeaveInsert => self.set_focus(Focus::Conversation),
+            CancelStep::LeaveInsert => self.composer_mut().enter_normal(),
             CancelStep::Interrupt => return self.interrupt().into_iter().collect(),
             CancelStep::ClearComposer => {
-                self.composer_mut().take();
+                // Unlike what was sent, it can be brought back with `u`.
+                self.composer_mut().replace("");
             }
             CancelStep::Quit => return self.confirm_quit(Action::Cancel, asked),
         }
@@ -51,7 +51,10 @@ impl App {
         if self.shown_composer().text().is_empty() {
             return self.confirm_quit(Action::QuitIfEmpty, asked);
         }
-        self.composer_mut().delete();
+        // Bound anywhere else, it has nothing to delete.
+        if self.focus == Focus::Composer {
+            self.composer_mut().delete();
+        }
         Vec::new()
     }
 

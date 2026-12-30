@@ -12,6 +12,7 @@
 mod conversation;
 mod copy_mode;
 pub mod diff;
+mod drafts;
 pub mod filter_bar;
 mod find;
 mod index;
@@ -680,6 +681,8 @@ pub struct App {
     subagent_messages: Vec<(RequestBody, ComposerKey, String)>,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
+    /// How long ago the user last typed in the open Thread's composer.
+    since_typed: Duration,
     /// The text written for new Threads that the user has left before Steady created them.
     new_composers: BTreeMap<RequestId, Composer>,
     /// The text written for a Thread that Steady didn't create. The next new Thread gets it.
@@ -757,6 +760,7 @@ impl App {
             no_composer: Composer::default(),
             subagent_messages: Vec::new(),
             composers: BTreeMap::new(),
+            since_typed: Duration::MAX,
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
             notice: None,
@@ -881,6 +885,7 @@ impl App {
     /// Handles one input, and returns what to do about it, in order.
     pub fn handle(&mut self, input: AppInput) -> Vec<Effect> {
         self.changed |= self.may_show(&input);
+        let was_writing = self.is_writing_draft();
         let mut effects = match input {
             AppInput::Environment(event) => {
                 self.environment = event.environment;
@@ -895,12 +900,17 @@ impl App {
                 {
                     // Having gone on to something else, the user isn't taken back to it.
                     thread.sought_request = None;
+                    thread.recalling = false;
+                }
+                if was_writing && matches!(event, Event::Key(_) | Event::Paste(_)) {
+                    self.since_typed = Duration::ZERO;
                 }
                 let mut effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
                 self.hold_or_let_go();
                 effects.extend(self.load_older_if_wanted());
+                effects.extend(self.go_on_recalling());
                 effects
             }
             AppInput::Config {
@@ -917,6 +927,7 @@ impl App {
                 let old_diff = self.loaded.config.diff.clone();
                 self.in_place(|app| {
                     app.loaded = *loaded;
+                    app.composer.set_preset(app.loaded.keymap.preset());
                     if !app.view().pulse().is_smooth()
                         && let Some(thread) = &mut app.thread
                     {
@@ -938,6 +949,7 @@ impl App {
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
+        self.save_drafts(was_writing, &mut effects);
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
         effects
@@ -1010,6 +1022,7 @@ impl App {
                 }
             });
         }
+        self.since_typed = self.since_typed.saturating_add(passed);
         let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
     }
@@ -1186,9 +1199,11 @@ impl App {
                 }
                 let status = records.get(SETTINGS_STATUS_KIND, SETTINGS_STATUS_KEY);
                 self.settings_status_changed(status);
-                self.in_place(|app| {
-                    app.index.replace(&records);
-                    app.layouts_changed(true);
+                self.change_index(|app| {
+                    app.in_place(|app| {
+                        app.index.replace(&records);
+                        app.layouts_changed(true);
+                    });
                 });
                 self.terminals_changed(None);
                 if !self.index.is_live() {
@@ -1214,7 +1229,7 @@ impl App {
                         app.layouts_changed(false);
                     });
                 } else {
-                    self.index.apply(&change);
+                    self.change_index(|app| app.index.apply(&change));
                 }
                 if kind == SETTINGS_STATUS_KIND {
                     self.settings_status_changed(match &change {
@@ -1259,6 +1274,7 @@ impl App {
                     }
                     let mut effects: Vec<_> = self.load_missing_starts().into_iter().collect();
                     effects.extend(self.go_to_request());
+                    effects.extend(self.go_on_recalling());
                     effects.extend(self.diff_thread_loaded());
                     return effects;
                 }
@@ -1274,6 +1290,7 @@ impl App {
                     let mut effects: Vec<_> = self.go_on_seeking().into_iter().collect();
                     effects.extend(self.load_missing_starts());
                     effects.extend(self.go_to_request());
+                    effects.extend(self.go_on_recalling());
                     return effects;
                 }
             }
@@ -1283,6 +1300,7 @@ impl App {
             } => {
                 if let Some(thread) = self.subscriber(subscription_id) {
                     thread.older.loading = false;
+                    thread.recalling = false;
                     thread.stop_seeking();
                     self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
@@ -1482,6 +1500,9 @@ impl App {
                 },
                 Outcome::Error(error),
             ) => {
+                if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
+                    thread.not_sent(&text);
+                }
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
                 Vec::new()
@@ -1540,6 +1561,12 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// Gets the composer that shows ready to be written in.
+    fn start_composer(&mut self) {
+        let preset = self.loaded.keymap.preset();
+        self.composer_mut().start(preset);
     }
 
     /// The composer of a Thread, open or not.
@@ -1669,9 +1696,14 @@ impl App {
                 if self.recent[0].as_ref() != Some(thread_id) {
                     self.recent = [Some(thread_id.clone()), self.recent[0].take()];
                 }
-                if let Some(composer) = self.composers.remove(thread_id) {
-                    add_before(&mut self.composer, composer);
-                }
+                // Text that the user brings along was typed for this Thread just now.
+                self.since_typed = match self.composer.text() {
+                    "" => Duration::MAX,
+                    _ => Duration::ZERO,
+                };
+                let draft = self.load_draft(thread_id);
+                add_before(&mut self.composer, draft);
+                self.start_composer();
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
                 effects.extend(self.diff_thread_switched(active_diff_tab));
@@ -1713,9 +1745,7 @@ impl App {
         self.tab = OpenTab::default();
         self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
-        if !composer.text().is_empty() {
-            self.composers.insert(thread.id, composer);
-        }
+        self.keep_draft(thread.id, composer);
         thread.subscription.map(|id| self.unsubscribe(id))
     }
 
@@ -1747,7 +1777,7 @@ impl App {
                 } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
                     return self.paste_in_terminal(&text);
                 } else if self.focus == Focus::Composer {
-                    self.composer_mut().insert(&text);
+                    self.composer_mut().paste(&text);
                 }
             }
             Event::FocusGained => self.has_outer_focus = true,
@@ -1812,8 +1842,12 @@ impl App {
             if self.focus == Focus::Conversation {
                 self.close_find();
             }
+            let is_entered = self.focus != focus && focus == Focus::Composer;
             self.focus = focus;
             self.tab = tab;
+            if is_entered {
+                self.start_composer();
+            }
             self.awaited_pane = None;
             self.page_state.is_searching = false;
             // Under a Terminal that covers the View, copy mode, quick select and the keys pressed
@@ -1910,8 +1944,9 @@ impl App {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
             Focus::Composer => Context::Composer(match self.loaded.keymap.preset() {
-                Preset::Vim => ComposerMode::Insert,
+                // The one that shows where nothing was written yet has no preset.
                 Preset::Emacs => ComposerMode::Emacs,
+                Preset::Vim => self.shown_composer().mode(),
             }),
             Focus::Terminal if self.is_on_ended_terminal() => Context::EndedTerminal,
             Focus::Terminal => Context::Terminal,
@@ -2041,11 +2076,17 @@ impl App {
         if let Some((towards, cells)) = resize {
             return self.resize_pane(towards, cells).into_iter().collect();
         }
+        // As any other key would, an action cancels `d` and `c`. For Esc that is all.
+        let is_operating = self.focus == Focus::Composer && self.composer_mut().cancel_operator();
         match action {
+            Action::FocusConversation if is_operating => {}
             Action::ToggleSidebar => return self.toggle_sidebar(),
             Action::NextRegion => self.next_region(),
-            // The composer has no NORMAL mode yet (#234).
-            Action::NormalMode | Action::FocusConversation => self.set_focus(Focus::Conversation),
+            Action::NormalMode if self.focus == Focus::Composer => {
+                self.composer_mut().enter_normal();
+            }
+            Action::NormalMode => {}
+            Action::FocusConversation => self.set_focus(Focus::Conversation),
             Action::FocusComposer if self.view().is_thread() => self.set_focus(Focus::Composer),
             Action::FocusComposer => {}
             Action::NextThread => return self.step_thread(false),
@@ -2065,7 +2106,7 @@ impl App {
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
-            Action::Newline => self.composer_mut().insert("\n"),
+            Action::Newline => self.composer_mut().newline(),
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
@@ -2209,20 +2250,8 @@ impl App {
             KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
             _ => {}
         }
-        if self.focus != Focus::Composer {
-            return;
-        }
-        let composer = self.composer_mut();
-        match (key.code, key.modifiers) {
-            (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                composer.insert(typed.encode_utf8(&mut [0; 4]));
-            }
-            (KeyCode::Backspace, _) => composer.backspace(),
-            (KeyCode::Left, _) => composer.left(),
-            (KeyCode::Right, _) => composer.right(),
-            (KeyCode::Home, _) => composer.home(),
-            (KeyCode::End, _) => composer.end(),
-            _ => {}
+        if self.focus == Focus::Composer {
+            self.write_key(key);
         }
     }
 
@@ -2346,6 +2375,7 @@ impl App {
         self.left_for_new_thread = self.view.take();
         self.selection = None;
         self.set_focus(Focus::Composer);
+        self.start_composer();
         let create = Effect::Request(RequestBody::ThreadCreate {
             cwd: directory,
             title: None,
@@ -2361,8 +2391,12 @@ impl App {
             return Vec::new();
         }
         let text = self.composer_mut().take();
+        self.start_composer();
         if self.view().open_subagent().is_some() {
             return self.send_to_subagent(text).into_iter().collect();
+        }
+        if let Some(thread) = &mut self.thread {
+            thread.sent(&text);
         }
         self.send_text(text)
     }
@@ -2537,6 +2571,8 @@ fn is_quiet(body: &RequestBody) -> bool {
         body,
         RequestBody::ViewActivity { .. }
             | RequestBody::ThreadMarkRead { .. }
+            // The text is still here, and is saved again with the next change to it.
+            | RequestBody::ThreadSetDraft { .. }
             | RequestBody::TerminalPalette { .. }
             // It says itself whether there is anything new.
             | RequestBody::SettingsText

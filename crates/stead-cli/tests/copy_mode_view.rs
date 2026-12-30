@@ -31,6 +31,7 @@ fn in_pane(steady: &FakeSteady) -> Driver {
     driver.wait_for(|event| matches!(event, ClientEvent::TerminalAttached { .. }));
     // Over the conversation and the sidebar.
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     for _ in 0..2 {
         driver.key(control('w'));
         driver.key(KeyCode::Char('w'));
@@ -253,6 +254,7 @@ fn a_terminal_that_is_being_attached_has_nothing_to_copy_yet() {
     driver.key(control('\\'));
     driver.key(control('n'));
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     driver.key(control('w'));
     driver.key(KeyCode::Char('w'));
     driver.key(control('w'));
@@ -376,6 +378,7 @@ fn copies_of_a_wrapped_line_have_every_space_of_it() {
     driver.key(TOGGLE_SIDEBAR);
     driver.tick();
     // What find goes to shows in full: the command, and all of its output.
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     type_text(&mut driver, "/STATUS");
     driver.key(KeyCode::Enter);
@@ -522,7 +525,7 @@ fn a_copy_reaches_the_outer_terminal_as_osc_52() {
     pty.send("\0[");
     pty.wait_until_shown("There is nothing to copy yet");
     // Over the conversation and the sidebar to the Pane.
-    pty.send("\x1b[27u");
+    pty.send("\x1b[27u\x1b[27u");
     pty.send("\x17w\x17w");
     pty.send("\0[");
     pty.wait_until_shown("copy mode");

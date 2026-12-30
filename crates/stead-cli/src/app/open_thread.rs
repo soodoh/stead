@@ -15,6 +15,7 @@ use stead_protocol::thread_log::{
 
 use super::find::Find;
 use super::pace::Pace;
+use super::subagent_view::RELAY;
 use crate::render::folding::{Folds, has_ended, is_done, running_turn};
 
 /// How many items a Thread opens with, and how many one page back loads.
@@ -50,6 +51,10 @@ pub(super) struct OpenThread {
     pub(super) head: u64,
     /// The request that the Thread was opened for, until the cursor is on it.
     pub(super) sought_request: Option<ItemId>,
+    /// Whether the user went back past the first message that is loaded, for an older one.
+    pub(super) recalling: bool,
+    /// The messages sent from here that aren't in the log yet.
+    sent: Vec<String>,
     /// The seq that the Thread was last marked as read up to.
     marked: u64,
     /// How long a newer head than that has been on the screen.
@@ -103,9 +108,30 @@ impl OpenThread {
             subagents: Vec::new(),
             head: 0,
             sought_request: None,
+            recalling: false,
+            sent: Vec::new(),
             marked: 0,
             seen: Duration::ZERO,
         }
+    }
+
+    /// Takes note of a message that was just sent from the Thread's composer.
+    pub(super) fn sent(&mut self, text: &str) {
+        self.sent.push(text.to_owned());
+    }
+
+    /// Forgets a message that Steady refused.
+    pub(super) fn not_sent(&mut self, text: &str) {
+        if let Some(at) = self.sent.iter().rposition(|sent| sent == text) {
+            self.sent.remove(at);
+        }
+    }
+
+    /// The messages that the user sent the Thread, as far as they are loaded, the oldest first.
+    pub(super) fn sent_messages(&self) -> Vec<&str> {
+        let items = self.items.as_slice().iter();
+        let logged = items.filter_map(message_of_user);
+        logged.chain(self.sent.iter().map(String::as_str)).collect()
     }
 
     /// Lets time pass, during which the head was on the screen or wasn't. Returns the seq to mark
@@ -146,6 +172,13 @@ impl OpenThread {
         self.older.possible = items.len() >= TAIL as usize;
         self.older.loading = false;
         self.items = items;
+        let logged: HashSet<_> = self
+            .items
+            .as_slice()
+            .iter()
+            .filter_map(message_of_user)
+            .collect();
+        self.sent.retain(|sent| !logged.contains(&**sent));
         self.pace.clear();
         self.loaded = true;
         self.stop_seeking();
@@ -217,6 +250,11 @@ impl OpenThread {
         let before = length(&self.items);
         self.items = fold(std::mem::take(&mut self.items), entry);
         let after = length(&self.items);
+        if let EntryBody::Create { item } = &entry.body
+            && let Some(text) = message_of_user(item)
+        {
+            self.not_sent(text);
+        }
         match &entry.body {
             EntryBody::Create { item } if ends_text(item) => {
                 // Whatever is said next, what was said before it is complete.
@@ -296,6 +334,20 @@ impl OpenThread {
 fn after(time: Timestamp, passed: Duration) -> Option<Timestamp> {
     let passed = i64::try_from(passed.as_millis()).ok()?;
     Timestamp::from_unix_millis(time.unix_millis().checked_add(passed)?)
+}
+
+/// The message that the item is, if the user wrote it to the Thread itself and didn't take it
+/// back.
+fn message_of_user(item: &Item) -> Option<&str> {
+    match &item.kind {
+        ItemKind::UserMessage {
+            text,
+            withdrawn: false,
+            sender: None,
+            ..
+        } if item.scope.is_none() && !text.starts_with(RELAY) => Some(text),
+        _ => None,
+    }
 }
 
 /// The text of an item that can stream in.
