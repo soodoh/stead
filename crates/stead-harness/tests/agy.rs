@@ -19627,15 +19627,27 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let start_finished = json!({ "Role": "F", "Prompt": "Finish" });
     let start_sibling = json!({ "Role": "S", "Prompt": "Sibling" });
+    let start_after = json!({ "Role": "After", "Prompt": "After" });
     let more_nested = json!({ "Recipient": "nested", "Message": "More" });
     let send_nested = tool_steps("send_message", &more_nested, "Sent.");
 
-    let poll_omitted_stop = |adapter: &mut AgyAdapter,
-                             reader: &AgyReader,
-                             via_finish: bool,
-                             case: &str|
-     -> Vec<String> {
-        if via_finish {
+    let setup_idle_child = |temp: &home::Home, nested_running: bool, case: &str| {
+        let (mut adapter, reader) = session_with_nested(temp, nested_running);
+        append_steps(temp, "parent", &[message_step("child", "Bye")]);
+        assert_eq!(
+            poll_and_restore(&mut adapter, &reader),
+            ["child completed: Bye"],
+            "{case}"
+        );
+        (adapter, reader)
+    };
+
+    let poll_omitted_steps = |adapter: &mut AgyAdapter,
+                              reader: &AgyReader,
+                              via_finish: bool,
+                              expected: &[&str],
+                              case: &str| {
+        let polled = if via_finish {
             lifecycle_with_answers(&adapter.finish_child_work(reader).unwrap())
         } else {
             assert_eq!(
@@ -19645,7 +19657,20 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
             );
             feed_live_text(adapter, "parent", 40);
             poll_and_restore(adapter, reader)
-        }
+        };
+        assert_eq!(polled, expected, "{case}");
+        assert_eq!(poll_and_restore(adapter, reader), [""; 0], "{case}");
+    };
+
+    let assert_omitted_stop = |adapter: &mut AgyAdapter,
+                               reader: &AgyReader,
+                               temp: &home::Home,
+                               stop: LiveStop,
+                               via_finish: bool,
+                               expected: &[&str],
+                               case: &str| {
+        append_steps(temp, "parent", &stop.steps());
+        poll_omitted_steps(adapter, reader, via_finish, expected, case);
     };
 
     // Case 1: direct repro from #845 — `session_with_nested(&temp, true)` + `child` completed
@@ -19655,21 +19680,17 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
         for via_finish in [true, false] {
             let case = format!("direct repro, {stop:?}, via_finish {via_finish}");
             let temp = home::Home::empty();
-            let (mut adapter, reader) = session_with_nested(&temp, true);
-            append_steps(&temp, "parent", &[message_step("child", "Bye")]);
-            assert_eq!(
-                poll_and_restore(&mut adapter, &reader),
-                ["child completed: Bye"],
-                "{case}"
-            );
+            let (mut adapter, reader) = setup_idle_child(&temp, true, &case);
 
-            append_steps(&temp, "parent", &stop.steps());
-            assert_eq!(
-                poll_omitted_stop(&mut adapter, &reader, via_finish, &case),
-                ["nested stopped"],
-                "{case}"
+            assert_omitted_stop(
+                &mut adapter,
+                &reader,
+                &temp,
+                stop,
+                via_finish,
+                &["nested stopped"],
+                &case,
             );
-            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
             // `nested` was removed from `running_nested`/`running_subagents` and cut off from
             // later root `send_message` calls.
             message_from_parent(&mut adapter, &temp, "nested");
@@ -19763,7 +19784,6 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
                 "{case}"
             );
 
-            append_steps(&temp, "parent", &stop.steps());
             let expected: &[&str] = match stop {
                 LiveStop::KillAll => &[
                     "deep stopped",
@@ -19774,12 +19794,15 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
                 LiveStop::Kill => &["deep stopped", "nested stopped"],
                 LiveStop::Interrupt => unreachable!(),
             };
-            assert_eq!(
-                poll_omitted_stop(&mut adapter, &reader, via_finish, &case),
+            assert_omitted_stop(
+                &mut adapter,
+                &reader,
+                &temp,
+                stop,
+                via_finish,
                 expected,
-                "{case}"
+                &case,
             );
-            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
 
             if stop == LiveStop::Kill {
                 assert_eq!(
@@ -19803,13 +19826,7 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
                     "resumed_nested, {stop:?}, polled_send {polled_send}, via_finish {via_finish}"
                 );
                 let temp = home::Home::empty();
-                let (mut adapter, reader) = session_with_nested(&temp, false);
-                append_steps(&temp, "parent", &[message_step("child", "Bye")]);
-                assert_eq!(
-                    poll_and_restore(&mut adapter, &reader),
-                    ["child completed: Bye"],
-                    "{case}"
-                );
+                let (mut adapter, reader) = setup_idle_child(&temp, false, &case);
                 if polled_send {
                     message_from_parent(&mut adapter, &temp, "nested");
                     assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
@@ -19817,35 +19834,55 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
                     append_steps(&temp, "parent", &send_nested);
                 }
 
-                append_steps(&temp, "parent", &stop.steps());
-                assert_eq!(
-                    poll_omitted_stop(&mut adapter, &reader, via_finish, &case),
-                    ["nested stopped"],
-                    "{case}"
+                assert_omitted_stop(
+                    &mut adapter,
+                    &reader,
+                    &temp,
+                    stop,
+                    via_finish,
+                    &["nested stopped"],
+                    &case,
                 );
-                assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
                 assert_nothing_runs(&mut adapter, &reader, &temp, &case);
             }
         }
     }
 
     // Case 4: unread live `kill_all` already reported `nested stopped` live ahead of a left-out
-    // parent `kill(["child"])` in the transcript — must not emit a second `nested stopped`.
-    let temp = home::Home::empty();
-    let (mut adapter, reader) = session_with_nested(&temp, true);
-    append_steps(&temp, "parent", &[message_step("child", "Bye")]);
-    assert_eq!(
-        poll_and_restore(&mut adapter, &reader),
-        ["child completed: Bye"]
-    );
-    append_steps(&temp, "parent", &LiveStop::Kill.steps());
-    assert_eq!(
-        LiveStop::KillAll.feed(&mut adapter, "live-kill-all"),
-        ["nested stopped"]
-    );
-    append_steps(&temp, "parent", &LiveStop::KillAll.steps());
-    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
-    assert_nothing_runs(&mut adapter, &reader, &temp, "unread live kill_all guard");
+    // parent `kill(["child"])` in the transcript — must read past both stops (proved by `child2`
+    // starting after them) without emitting a second `nested stopped`.
+    for via_finish in [true, false] {
+        let case = format!("unread live kill_all guard, via_finish {via_finish}");
+        let temp = home::Home::empty();
+        let (mut adapter, reader) = setup_idle_child(&temp, true, &case);
+        append_steps(&temp, "parent", &LiveStop::Kill.steps());
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "live-kill-all"),
+            ["nested stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        append_steps(
+            &temp,
+            "parent",
+            &tool_steps("invoke_subagent", &start_after, &started_output("child2")),
+        );
+        poll_omitted_steps(
+            &mut adapter,
+            &reader,
+            via_finish,
+            &["child2 started"],
+            &case,
+        );
+        assert_eq!(
+            LiveStop::KillAll.feed(&mut adapter, "cleanup"),
+            ["child2 stopped"],
+            "{case}"
+        );
+        append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+        assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
+        assert_nothing_runs(&mut adapter, &reader, &temp, &case);
+    }
 
     // Case 5: unread `nested` start discovered via `register_messaged_starts` (`messaged_with_start`)
     // when `child` already completed and `parent` has omitted `send_message("nested")` + omitted
@@ -19889,13 +19926,15 @@ fn parent_transcript_only_stop_after_child_completed_stops_nested_once() {
                 &tool_steps("invoke_subagent", &start, &started_output("nested")),
             );
             append_steps(&temp, "parent", &send_nested);
-            append_steps(&temp, "parent", &stop.steps());
-            assert_eq!(
-                poll_omitted_stop(&mut adapter, &reader, via_finish, &case),
-                ["nested started", "nested stopped"],
-                "{case}"
+            assert_omitted_stop(
+                &mut adapter,
+                &reader,
+                &temp,
+                stop,
+                via_finish,
+                &["nested started", "nested stopped"],
+                &case,
             );
-            assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
             assert_nothing_runs(&mut adapter, &reader, &temp, &case);
         }
     }
