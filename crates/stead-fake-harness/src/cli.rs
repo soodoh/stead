@@ -64,8 +64,12 @@ pub struct CliOptions {
     pub include_partial_messages: bool,
     /// Whether `--replay-user-messages` was passed.
     pub replay_user_messages: bool,
-    /// Optional `--mode` flag passed for pi (currently `"rpc"`).
+    /// Optional `--mode` flag passed for pi (`"rpc"` or `"json"` for one-shot).
     pub mode: Option<String>,
+    /// Optional `--output-format` flag passed for Claude (`"stream-json"` or `"json"` for one-shot).
+    pub output_format: Option<String>,
+    /// Positional prompt supplied after `--` for one-shot invocations.
+    pub prompt: Option<String>,
     /// Optional `--fork <parent>` parent session id passed for pi, or `--resume <parent>`
     /// paired with `--fork-session` for Claude.
     pub fork_from: Option<String>,
@@ -174,10 +178,16 @@ impl CliOptions {
                 opts.scenario_json = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--stdin-log")? {
                 opts.stdin_log = Some(PathBuf::from(val));
+            } else if arg == "--" {
+                let rest = &args[i + 1..];
+                if !rest.is_empty() {
+                    opts.prompt = Some(rest.join(" "));
+                }
+                break;
             } else if let Some(val) = take_opt(&args, &mut i, "--mode")? {
-                if val != "rpc" {
+                if !matches!(val.as_str(), "rpc" | "json") {
                     return Err(ConfigError::InvalidArgs(format!(
-                        "unsupported --mode {val:?} (expected \"rpc\")"
+                        "unsupported --mode {val:?} (expected \"rpc\" or \"json\")"
                     )));
                 }
                 opts.mode = Some(val);
@@ -218,11 +228,12 @@ impl CliOptions {
                 }
                 resume_session_id = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--output-format")? {
-                if val != "stream-json" {
+                if !matches!(val.as_str(), "stream-json" | "json") {
                     return Err(ConfigError::InvalidArgs(format!(
-                        "unsupported --output-format {val:?} (expected \"stream-json\")"
+                        "unsupported --output-format {val:?} (expected \"stream-json\" or \"json\")"
                     )));
                 }
+                opts.output_format = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--input-format")? {
                 if val != "stream-json" {
                     return Err(ConfigError::InvalidArgs(format!(

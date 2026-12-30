@@ -785,7 +785,7 @@ pub fn list(connection: &Connection) -> rusqlite::Result<Outcome> {
     Ok(Outcome::Result(ResponseBody::ThreadList { threads }))
 }
 
-fn unknown_thread() -> Outcome {
+pub(crate) fn unknown_thread() -> Outcome {
     refuse(ErrorCode::UnknownThread, "there is no such Thread")
 }
 

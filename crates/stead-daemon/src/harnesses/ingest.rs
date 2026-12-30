@@ -162,6 +162,7 @@ pub enum ProcessEnd {
 
 /// Commits a batch from the process that `holder_id` holds, returning any hidden git-ref updates
 /// to write before publishing the committed entries to subscribers.
+#[cfg(test)]
 pub fn apply(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -169,6 +170,21 @@ pub fn apply(
     batch: &Batch,
     profiles: &Profiles,
     now: Timestamp,
+) -> rusqlite::Result<Vec<PendingRefSync>> {
+    apply_with_auto_titles(tx, thread_id, holder_id, batch, profiles, now, true)
+}
+
+/// Commits a batch from the process that `holder_id` holds, controlling whether completed owner
+/// Turns queue automatic titling jobs, and returning any hidden git-ref updates to write before
+/// publishing the committed entries to subscribers.
+pub fn apply_with_auto_titles(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+    batch: &Batch,
+    profiles: &Profiles,
+    now: Timestamp,
+    auto_titles: bool,
 ) -> rusqlite::Result<Vec<PendingRefSync>> {
     for command_id in &batch.written {
         outbox::remove(tx, command_id)?;
@@ -202,6 +218,7 @@ pub fn apply(
         &batch.events,
         batch.saves_session,
         batch.end.is_some(),
+        auto_titles,
         &batch.checkpoints,
         &mut ref_syncs,
         profiles,
@@ -294,6 +311,7 @@ pub fn record_events(
         events,
         saves_session,
         false,
+        true,
         &CheckpointSnapshots::default(),
         &mut ref_syncs,
         profiles,
@@ -312,6 +330,7 @@ fn record_events_with_checkpoints(
     events: &[Event],
     saves_session: bool,
     process_ending: bool,
+    auto_titles: bool,
     checkpoints: &CheckpointSnapshots,
     ref_syncs: &mut Vec<PendingRefSync>,
     profiles: &Profiles,
@@ -327,6 +346,7 @@ fn record_events_with_checkpoints(
     let mut interrupt_cancelled_probe = false;
     let mut ids = Ids::new(now);
     for event in events {
+        let turn_was_owner = state.is_owner_turn();
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
@@ -392,6 +412,12 @@ fn record_events_with_checkpoints(
             profiles,
             now,
         )?;
+        if auto_titles && has_completed && event.scope.is_none() && turn_was_owner {
+            let titles_settings = profiles
+                .settings()
+                .get::<crate::settings::sections::Titles>();
+            crate::titles::on_turn_finished(tx, thread_id, titles_settings)?;
+        }
         if turn_started {
             is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
         }
@@ -552,7 +578,9 @@ fn apply_updates(
             }
         }
     }
-    if let Some(title) = &updates.title {
+    if let Some(title) = &updates.title
+        && crate::titles::has_owner_user_message(tx, thread_id)?
+    {
         threads::set_title_from_harness(tx, thread_id, title)?;
     }
     if let Some(suggested_reply) = &updates.suggested_reply

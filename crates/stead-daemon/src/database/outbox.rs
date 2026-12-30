@@ -290,6 +290,7 @@ pub fn settle(
             | CommandBody::SetModel { .. }
             | CommandBody::SetEffort { .. }
             | CommandBody::SetModelOption { .. }
+            | CommandBody::Rename { .. }
             | CommandBody::AnswerApproval { .. }
             | CommandBody::AnswerQuestion { .. }
             | CommandBody::DismissQuestion { .. }

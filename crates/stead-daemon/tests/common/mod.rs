@@ -36,6 +36,10 @@ use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
+/// Disables automatic Turn 1 title generation for subprocess (`Scratch`) tests that don't
+/// exercise titling. In-process tests get `auto_titles: false` from [`Home::options`].
+pub const NO_AUTO_TITLES: &str = "[titles]\nauto = false\nrefine = \"off\"\n";
+
 /// 2023-11-14T22:13:20Z, where every test's clock starts.
 const START_MILLIS: i64 = 1_700_000_000_000;
 
@@ -139,8 +143,9 @@ impl Home {
         })
     }
 
-    /// How the tests' Steady runs: the tests' build and clock, [`Say`], and real holders for
-    /// whatever is installed as `claude`.
+    /// How the tests' Steady runs: the tests' build and clock, [`Say`], real holders for
+    /// whatever is installed as `claude`, and automatic titles off so background one-shots never
+    /// race unrelated suites (titling tests opt back in with `auto_titles: true`).
     pub fn options(&self) -> Options {
         let now = Arc::clone(&self.now);
         Options {
@@ -151,6 +156,7 @@ impl Home {
             requests: Arc::new(Say::default()),
             steady_binary: env!("CARGO_BIN_EXE_steady").into(),
             variables: self.variables(),
+            auto_titles: false,
             ..Options::default()
         }
     }

@@ -689,7 +689,7 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
 
 /// Writes a file of Stead's own into Steady's state directory. A Harness that runs already may be
 /// reading the one that is there, so it is replaced as a whole, and only when it has changed.
-fn stage(state_dir: &Path, file: &StateFile) -> io::Result<()> {
+pub(crate) fn stage(state_dir: &Path, file: &StateFile) -> io::Result<()> {
     let path = state_dir.join(&file.relative_path);
     if fs::read(&path).is_ok_and(|current| current == file.contents.as_bytes()) {
         return Ok(());

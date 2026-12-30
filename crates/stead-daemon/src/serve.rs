@@ -41,8 +41,10 @@ use crate::settings::watch::Watcher;
 use crate::settings::{self, status};
 use crate::startup::{self, Recovery};
 use crate::terminals::{self, Terminals, TerminalsRuntime};
+use crate::text_generation;
 use crate::threads::lifecycle::{self, DeletedThreadSink};
 use crate::threads::withdrawals::Withdrawals;
+use crate::titles;
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
 use crate::usage_limits;
@@ -121,6 +123,12 @@ pub struct Options {
     /// Maximum wait before re-reading Steady's clock while waiting for the hourly Worktree
     /// cleanup sweep.
     pub worktree_cleanup_tick: Duration,
+    /// Maximum runtime of one text-generation invocation.
+    pub text_generation_timeout: Duration,
+    /// Whether automatic Turn 1 title generation and refinement are enabled. Production
+    /// (`Options::default()`) leaves this `true` so `steady.toml` decides; in-process tests that
+    /// don't exercise titling set it to `false`.
+    pub auto_titles: bool,
 }
 
 impl Default for Options {
@@ -142,6 +150,8 @@ impl Default for Options {
             agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
             archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
             worktree_cleanup_tick: worktrees::cleanup::DEFAULT_CLEANUP_TICK,
+            text_generation_timeout: text_generation::DEFAULT_TIMEOUT,
+            auto_titles: true,
         }
     }
 }
@@ -306,12 +316,13 @@ struct StartedHandles {
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
-    // before the Worktree cleanup monitor, and then the quota monitor, the auto-archive monitor,
-    // the usage-limit monitor, the git status monitor, settings' watcher, the Projects monitor,
-    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes,
-    // and that before the lock is released.
+    // before the Worktree cleanup monitor, the automatic titles monitor, and then the quota
+    // monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
+    // settings' watcher, the Projects monitor, the Worktrees supervisor, the Harnesses and the
+    // Terminals stop before the database closes, and that before the lock is released.
     forge: Option<forge::monitor::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
+    titles: Option<titles::Monitor>,
     quota: Option<quota::Monitor>,
     archive: Option<lifecycle::Monitor>,
     usage_limits: Option<usage_limits::Monitor>,
@@ -354,6 +365,9 @@ struct Steady {
     quota_notifier: quota::Notifier,
     /// Taken by the quota monitor when it starts.
     quota_notifications: Option<quota::Notifications>,
+    titles_notifier: titles::Notifier,
+    /// Taken by the titles worker when it starts.
+    titles_notifications: Option<titles::Notifications>,
     connections: OpenConnections,
     withdrawals: Arc<Withdrawals>,
     paths: Paths,
@@ -379,11 +393,13 @@ impl Steady {
         let (usage_limits_notifier, usage_limits_notifications) = usage_limits::notifier();
         let (archive_notifier, archive_notifications) = lifecycle::notifier();
         let (quota_notifier, quota_notifications) = quota::notifier();
+        let (titles_notifier, titles_notifications) = titles::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
             worktrees_cleanup: None,
+            titles: None,
             quota: None,
             archive: None,
             usage_limits: None,
@@ -418,6 +434,8 @@ impl Steady {
             archive_notifications: Some(archive_notifications),
             quota_notifier,
             quota_notifications: Some(quota_notifications),
+            titles_notifier,
+            titles_notifications: Some(titles_notifications),
             connections: OpenConnections::default(),
             withdrawals: Arc::default(),
             paths,
@@ -451,6 +469,7 @@ impl Recovery for Steady {
         let usage_limits_notifier = self.usage_limits_notifier.clone();
         let archive_notifier = self.archive_notifier.clone();
         let quota_notifier = self.quota_notifier.clone();
+        let titles_notifier = self.titles_notifier.clone();
         let on_notification_fact = Arc::clone(&self.options.on_notification_fact);
         let on_thread_deleted = Arc::clone(&self.options.on_thread_deleted);
         let settings_files = Arc::clone(&self.settings_files);
@@ -512,6 +531,9 @@ impl Recovery for Steady {
                 }
                 if changes.quota_changed {
                     quota_notifier.changed();
+                }
+                if changes.titles_changed {
+                    titles_notifier.changed();
                 }
             },
         )
@@ -612,6 +634,7 @@ impl Recovery for Steady {
             upgrader: Arc::clone(&self.upgrader),
             worktrees: Arc::clone(&worktrees),
             mcp: Arc::clone(&self.options.mcp),
+            auto_titles: self.options.auto_titles,
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
         let notifier = self.notifier.clone();
@@ -729,6 +752,26 @@ impl Recovery for Steady {
             cleaner,
             Arc::clone(&self.options.clock),
             self.options.worktree_cleanup_tick,
+        )?);
+        let titles_notifications = self
+            .titles_notifications
+            .take()
+            .expect("the phase runs once");
+        self.titles = Some(titles::Monitor::start(
+            titles::Context {
+                generation: text_generation::Context {
+                    database: Arc::clone(database),
+                    paths: self.paths.clone(),
+                    steady_binary: self.options.steady_binary.clone(),
+                    profiles: self.profiles(),
+                    upgrader: Arc::clone(&self.upgrader),
+                    clock: Arc::clone(&self.options.clock),
+                    timeout: self.options.text_generation_timeout,
+                },
+                auto_titles: self.options.auto_titles,
+            },
+            &self.titles_notifier,
+            titles_notifications,
         )?);
         Ok(())
     }

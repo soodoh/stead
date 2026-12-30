@@ -33,6 +33,8 @@ pub enum HolderOwner {
     Thread(ThreadId),
     /// A Terminal, ephemeral or not (`owner_kind = 'terminal'`).
     Terminal(TerminalId),
+    /// A short-lived one-shot text-generation process (`owner_kind = 'one_shot'`).
+    OneShot(HolderId),
 }
 
 impl HolderOwner {
@@ -40,6 +42,7 @@ impl HolderOwner {
         match self {
             Self::Thread(_) => "thread",
             Self::Terminal(_) => "terminal",
+            Self::OneShot(_) => "one_shot",
         }
     }
 
@@ -47,6 +50,7 @@ impl HolderOwner {
         match self {
             Self::Thread(id) => id.as_str(),
             Self::Terminal(id) => id.as_str(),
+            Self::OneShot(id) => id.as_str(),
         }
     }
 }
@@ -76,7 +80,7 @@ pub struct Holder {
     pub id: HolderId,
     /// What it holds.
     pub kind: HolderKind,
-    /// The Thread or Terminal this holder runs for.
+    /// The Thread, Terminal, or one-shot invocation this holder runs for.
     pub owner: HolderOwner,
     /// Its socket and its spool.
     pub paths: HolderPaths,
@@ -95,7 +99,7 @@ impl Holder {
     pub fn thread_id(&self) -> Option<&ThreadId> {
         match &self.owner {
             HolderOwner::Thread(id) => Some(id),
-            HolderOwner::Terminal(_) => None,
+            HolderOwner::Terminal(_) | HolderOwner::OneShot(_) => None,
         }
     }
 }
@@ -201,6 +205,14 @@ pub fn abandoned_by_terminals(connection: &Connection) -> rusqlite::Result<Vec<H
         .collect()
 }
 
+/// Any short-lived one-shot text-generation holders still registered (for startup recovery).
+pub fn one_shot(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    connection
+        .prepare_cached(select!("WHERE owner_kind = 'one_shot'"))?
+        .query_map([], decode)?
+        .collect()
+}
+
 /// Forgets a holder that has ended.
 pub fn delete(tx: &mut WriteTx<'_>, id: &HolderId) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM holders WHERE id = ?1")?
@@ -224,6 +236,7 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<Holder> {
     let owner = match owner_kind.as_str() {
         "thread" => HolderOwner::Thread(ThreadId::new(owner_id)),
         "terminal" => HolderOwner::Terminal(TerminalId::new(owner_id)),
+        "one_shot" => HolderOwner::OneShot(decode_id(owner_id, 3)?),
         other => {
             return Err(rusqlite::Error::FromSqlConversionFailure(
                 2,

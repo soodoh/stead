@@ -412,8 +412,17 @@ impl Runner {
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
         batch.checkpoints = self.capture_batch_checkpoints(&Delivers::default(), &batch);
+        let auto_titles = self.context.auto_titles;
         let (ref_syncs, changes) = self.context.database.write_unpublished(move |tx| {
-            ingest::apply(tx, &thread_id, &holder_id, &batch, &profiles, now)
+            ingest::apply_with_auto_titles(
+                tx,
+                &thread_id,
+                &holder_id,
+                &batch,
+                &profiles,
+                now,
+                auto_titles,
+            )
         })?;
         self.sync_checkpoint_refs(&ref_syncs);
         self.context.database.publish(&changes);
@@ -735,8 +744,9 @@ impl Runner {
         batch.fork_translation = self.resolve_fork_anchor_translation(&batch)?;
         batch.checkpoints = self.capture_batch_checkpoints(&delivers, &batch);
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
+        let auto_titles = self.context.auto_titles;
         let (outcome, changes) = database.write_unpublished(move |tx| {
-            apply_batch(
+            apply_batch_with_auto_titles(
                 tx,
                 &thread_id,
                 &holder_id,
@@ -744,6 +754,7 @@ impl Runner {
                 &delivers,
                 batch,
                 now,
+                auto_titles,
             )
         })?;
         let (batch, ref_syncs) = match outcome {
@@ -1411,7 +1422,26 @@ fn is_abortable(command: &Command) -> bool {
 /// Commits `batch` in `tx`, or aborts when it `delivers` a prompt or rewind and the current
 /// session process is no longer eligible to receive one, or when an abortable command it delivers
 /// was taken back or superseded.
+#[cfg(test)]
 fn apply_batch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+    profiles: &Profiles,
+    delivers: &Delivers,
+    batch: Batch,
+    now: Timestamp,
+) -> rusqlite::Result<IngestTx> {
+    apply_batch_with_auto_titles(
+        tx, thread_id, holder_id, profiles, delivers, batch, now, true,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ingest transaction context plus delivery guards and auto-titles flag"
+)]
+fn apply_batch_with_auto_titles(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     holder_id: &HolderId,
@@ -1419,6 +1449,7 @@ fn apply_batch(
     delivers: &Delivers,
     mut batch: Batch,
     now: Timestamp,
+    auto_titles: bool,
 ) -> rusqlite::Result<IngestTx> {
     if !outbox::has_all(tx, &delivers.abortable)? {
         let session = harness_sessions::current_optional(tx, thread_id)?;
@@ -1453,7 +1484,15 @@ fn apply_batch(
         // before its process is gone.
         batch.inputs.clear();
     }
-    let ref_syncs = ingest::apply(tx, thread_id, holder_id, &batch, profiles, now)?;
+    let ref_syncs = ingest::apply_with_auto_titles(
+        tx,
+        thread_id,
+        holder_id,
+        &batch,
+        profiles,
+        now,
+        auto_titles,
+    )?;
     Ok(IngestTx::Committed(Box::new(batch), ref_syncs))
 }
 

@@ -328,6 +328,9 @@ fn arrives_exactly_once(
     mut replace: impl FnMut(&mut Scratch),
 ) {
     let claude = FakeClaude::install_at(&scratch.bin().join("claude"), &script());
+    let config_dir = scratch.home().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("steady.toml"), common::NO_AUTO_TITLES).unwrap();
     scratch.serve();
     let mut client = Subscriber {
         thread: Follower::of_a_new_thread_on(scratch.connect()),

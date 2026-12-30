@@ -35,12 +35,12 @@ use crate::worktrees::{self, Worktrees};
 
 pub mod adapter;
 pub mod catch_up;
-mod incompatible;
+pub(crate) mod incompatible;
 mod ingest;
 pub use ingest::settle_stopped;
 mod launch;
-pub(crate) use launch::write_home_files;
 pub use launch::{can_resume, sign_in};
+pub(crate) use launch::{stage as stage_state_file, write_home_files};
 mod recovery;
 pub mod replacement;
 mod runner;
@@ -69,6 +69,8 @@ pub struct Context {
     pub worktrees: Arc<Worktrees>,
     /// Steady's caller-bound MCP server.
     pub mcp: Arc<McpServer>,
+    /// Whether automatic Turn 1 title generation and refinement are enabled.
+    pub auto_titles: bool,
 }
 
 #[cfg(test)]
@@ -100,6 +102,7 @@ impl Context {
             upgrader,
             worktrees: Arc::new(worktrees.unwrap()),
             mcp: Arc::new(McpServer::v1()),
+            auto_titles: true,
         }
     }
 }
