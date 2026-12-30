@@ -169,7 +169,7 @@ pub(crate) enum PickerKind {
     Projects,
     /// What the Command Palette can do. Threads and the other commands are #240's.
     Commands,
-    /// Fuzzy workspace file picker opened from `@` or `prefix F`.
+    /// Fuzzy Project file picker opened from `@` or `prefix F`.
     Files,
 }
 
@@ -183,9 +183,9 @@ pub(crate) enum Choice {
     Page(PageRoute),
     /// A registered Command Palette entry, by its [`PaletteCommand::id`].
     Command(&'static str),
-    /// A Thread search hit at this index in [`PaletteState::search_hits`].
+    /// A Thread search hit at this index in [`PaletteState::search`].
     SearchHit(usize),
-    /// A file search match at this index in [`PaletteState::file_matches`].
+    /// A file search match at this index in [`PaletteState::files`].
     File(usize),
 }
 
@@ -243,21 +243,111 @@ enum TrackedRequest {
     InFlight(RequestId),
 }
 
+const SEARCH_KINDS: [(SearchItemKind, &str, &str); 5] = [
+    (SearchItemKind::UserMessage, "user", "user_message"),
+    (
+        SearchItemKind::AssistantMessage,
+        "assistant",
+        "assistant_message",
+    ),
+    (SearchItemKind::Plan, "plan", "plan"),
+    (
+        SearchItemKind::SubagentPrompt,
+        "subagent",
+        "subagent_prompt",
+    ),
+    (SearchItemKind::ToolCall, "tool", "tool_call"),
+];
+
+const SEARCH_ORIGINS: [(Origin, &str); 3] = [
+    (Origin::Live, "live"),
+    (Origin::External, "external"),
+    (Origin::Migrated, "migrated"),
+];
+
+/// In-flight state and results for one Command Palette query channel (`ThreadSearch` or
+/// `FileSearch`).
+#[derive(Clone, Debug)]
+pub(crate) struct QuerySlot<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) truncated: bool,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+    request: Option<TrackedRequest>,
+    last_body: Option<RequestBody>,
+}
+
+impl<T> Default for QuerySlot<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            truncated: false,
+            loading: false,
+            error: None,
+            request: None,
+            last_body: None,
+        }
+    }
+}
+
+impl<T> QuerySlot<T> {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn fail(&mut self, message: String) {
+        self.clear();
+        self.error = Some(message);
+    }
+
+    fn begin(&mut self, body: RequestBody) -> Option<Effect> {
+        if self.last_body.as_ref() == Some(&body) {
+            return None;
+        }
+        self.items.clear();
+        self.truncated = false;
+        self.error = None;
+        self.loading = true;
+        self.request = Some(TrackedRequest::Queued(body.clone()));
+        self.last_body = Some(body.clone());
+        Some(Effect::Request(body))
+    }
+
+    fn requested(&mut self, id: RequestId, body: &RequestBody) {
+        if matches!(&self.request, Some(TrackedRequest::Queued(queued)) if queued == body) {
+            self.request = Some(TrackedRequest::InFlight(id));
+        }
+    }
+
+    fn take_if_in_flight(&mut self, request_id: RequestId) -> bool {
+        if matches!(self.request, Some(TrackedRequest::InFlight(id)) if id == request_id) {
+            self.request = None;
+            self.loading = false;
+            return true;
+        }
+        false
+    }
+
+    fn finish(&mut self, items: Vec<T>, truncated: bool) {
+        self.items = items;
+        self.truncated = truncated;
+        self.error = None;
+    }
+
+    fn finish_error(&mut self, message: String) {
+        self.items.clear();
+        self.truncated = false;
+        self.error = Some(message);
+    }
+}
+
 /// Transient state for the Command Palette's Thread search and the fuzzy file picker.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaletteState {
     pub(crate) chip_filters: SearchFilters,
     pub(crate) focused_filter: Option<PaletteFilter>,
-    pub(crate) search_hits: Vec<ThreadSearchHit>,
-    pub(crate) search_truncated: bool,
-    pub(crate) search_loading: bool,
-    pub(crate) search_error: Option<String>,
-    search_request: Option<TrackedRequest>,
-    pub(crate) file_matches: Vec<FileSearchMatch>,
-    pub(crate) file_truncated: bool,
-    pub(crate) file_loading: bool,
-    pub(crate) file_error: Option<String>,
-    file_request: Option<TrackedRequest>,
+    pub(crate) search: QuerySlot<ThreadSearchHit>,
+    pub(crate) files: QuerySlot<FileSearchMatch>,
 }
 
 /// Splits an optional `:line` suffix (1-based) from a file picker query.
@@ -374,42 +464,33 @@ fn resolve_project_filter(index: &Index, value: &str) -> ProjectId {
 }
 
 fn parse_item_kind(value: &str) -> Option<SearchItemKind> {
-    match value.to_ascii_lowercase().as_str() {
-        "user" | "user_message" => Some(SearchItemKind::UserMessage),
-        "assistant" | "assistant_message" => Some(SearchItemKind::AssistantMessage),
-        "plan" => Some(SearchItemKind::Plan),
-        "subagent" | "subagent_prompt" => Some(SearchItemKind::SubagentPrompt),
-        "tool" | "tool_call" => Some(SearchItemKind::ToolCall),
-        _ => None,
-    }
+    let lower = value.to_ascii_lowercase();
+    SEARCH_KINDS
+        .into_iter()
+        .find(|(_, short, wire)| lower == *short || lower == *wire)
+        .map(|(kind, _, _)| kind)
 }
 
 fn parse_origin(value: &str) -> Option<Origin> {
-    match value.to_ascii_lowercase().as_str() {
-        "live" => Some(Origin::Live),
-        "external" => Some(Origin::External),
-        "migrated" => Some(Origin::Migrated),
-        _ => None,
-    }
+    let lower = value.to_ascii_lowercase();
+    SEARCH_ORIGINS
+        .into_iter()
+        .find(|(_, label)| lower == *label)
+        .map(|(origin, _)| origin)
 }
 
 pub(crate) fn item_kind_label(kind: SearchItemKind) -> &'static str {
-    match kind {
-        SearchItemKind::UserMessage => "user",
-        SearchItemKind::AssistantMessage => "assistant",
-        SearchItemKind::Plan => "plan",
-        SearchItemKind::SubagentPrompt => "subagent",
-        SearchItemKind::ToolCall => "tool",
-        _ => "item",
-    }
+    SEARCH_KINDS
+        .into_iter()
+        .find(|(candidate, _, _)| *candidate == kind)
+        .map_or("item", |(_, label, _)| label)
 }
 
 pub(crate) fn origin_label(origin: Origin) -> &'static str {
-    match origin {
-        Origin::Live => "live",
-        Origin::External => "external",
-        Origin::Migrated => "migrated",
-    }
+    SEARCH_ORIGINS
+        .into_iter()
+        .find(|(candidate, _)| *candidate == origin)
+        .map_or("live", |(_, label)| label)
 }
 
 fn available_harnesses(index: &Index) -> Vec<String> {
@@ -520,7 +601,7 @@ impl ViewState<'_> {
                 .collect(),
             PickerKind::Commands => {
                 if PaletteState::is_thread_search(kind, query) {
-                    return (0..self.command_palette.search_hits.len())
+                    return (0..self.command_palette.search.items.len())
                         .map(Choice::SearchHit)
                         .collect();
                 }
@@ -542,7 +623,7 @@ impl ViewState<'_> {
                 return ranked.into_iter().map(|(_, choice)| choice).collect();
             }
             PickerKind::Files => {
-                return (0..self.command_palette.file_matches.len())
+                return (0..self.command_palette.files.items.len())
                     .map(Choice::File)
                     .collect();
             }
@@ -577,7 +658,7 @@ impl App {
         });
     }
 
-    /// Opens the fuzzy file picker for the open Thread's workspace.
+    /// Opens the fuzzy file picker for the open Thread's Project directory or Worktree.
     pub(super) fn open_file_picker(&mut self) -> Vec<Effect> {
         if self.thread.is_none() {
             self.inform("No Thread is open".to_owned());
@@ -906,13 +987,14 @@ impl App {
     /// Closes the picker and opens what was chosen in it.
     pub(super) fn choose(&mut self, choice: Choice) -> Vec<Effect> {
         let hit = match &choice {
-            Choice::SearchHit(index) => self.command_palette.search_hits.get(*index).cloned(),
+            Choice::SearchHit(index) => self.command_palette.search.items.get(*index).cloned(),
             _ => None,
         };
         let file = match &choice {
             Choice::File(index) => self
                 .command_palette
-                .file_matches
+                .files
+                .items
                 .get(*index)
                 .map(|m| m.path.clone()),
             _ => None,
@@ -964,7 +1046,7 @@ impl App {
         if let Some(open) = self.thread.as_mut().filter(|open| open.id == hit.thread_id) {
             open.sought = Some(Sought::Item(hit.item_id));
             self.set_focus(Focus::Conversation);
-            effects.extend(self.go_to_request());
+            effects.extend(self.go_to_sought());
         }
         effects
     }
@@ -979,20 +1061,12 @@ impl App {
             return self.sync_file_search(query.clone());
         }
         if !PaletteState::is_thread_search(*kind, query) {
-            self.command_palette.search_hits.clear();
-            self.command_palette.search_truncated = false;
-            self.command_palette.search_loading = false;
-            self.command_palette.search_error = None;
-            self.command_palette.search_request = None;
+            self.command_palette.search.clear();
             return Vec::new();
         }
         let parsed = self.command_palette.parse_search(query, &self.index);
-        self.command_palette.search_hits.clear();
-        self.command_palette.search_truncated = false;
-        self.command_palette.search_error = None;
         if parsed.invalid_filter.is_some() || parsed.query.is_empty() {
-            self.command_palette.search_loading = false;
-            self.command_palette.search_request = None;
+            self.command_palette.search.clear();
             return Vec::new();
         }
         let body = RequestBody::ThreadSearch {
@@ -1003,19 +1077,18 @@ impl App {
             origin: parsed.filters.origin,
             limit: None,
         };
-        self.command_palette.search_loading = true;
-        self.command_palette.search_request = Some(TrackedRequest::Queued(body.clone()));
-        vec![Effect::Request(body)]
+        self.command_palette
+            .search
+            .begin(body)
+            .into_iter()
+            .collect()
     }
 
     fn sync_file_search(&mut self, raw_query: String) -> Vec<Effect> {
-        self.command_palette.file_matches.clear();
-        self.command_palette.file_truncated = false;
-        self.command_palette.file_error = None;
         let Some(thread) = &self.thread else {
-            self.command_palette.file_loading = false;
-            self.command_palette.file_request = None;
-            self.command_palette.file_error = Some("No Thread is open".to_owned());
+            self.command_palette
+                .files
+                .fail("No Thread is open".to_owned());
             return Vec::new();
         };
         let record = self.index.thread(&thread.id);
@@ -1026,10 +1099,9 @@ impl App {
             .map(|record| record.cwd.clone())
             .filter(|cwd| !cwd.is_empty());
         if project_id.is_none() && cwd.is_none() {
-            self.command_palette.file_loading = false;
-            self.command_palette.file_request = None;
-            self.command_palette.file_error =
-                Some("The Thread has no workspace to search".to_owned());
+            self.command_palette
+                .files
+                .fail("The Thread has no Project or directory to search".to_owned());
             return Vec::new();
         }
         let (query, _) = parse_file_query(&raw_query);
@@ -1039,9 +1111,7 @@ impl App {
             query: query.to_owned(),
             limit: None,
         };
-        self.command_palette.file_loading = true;
-        self.command_palette.file_request = Some(TrackedRequest::Queued(body.clone()));
-        vec![Effect::Request(body)]
+        self.command_palette.files.begin(body).into_iter().collect()
     }
 
     /// Cycles one Thread search filter chip and re-runs the search.
@@ -1077,20 +1147,14 @@ impl App {
                 filters.harness = cycle_option(&options, filters.harness.as_ref(), back);
             }
             PaletteFilter::Kind => {
-                let options = [
-                    SearchItemKind::UserMessage,
-                    SearchItemKind::AssistantMessage,
-                    SearchItemKind::Plan,
-                    SearchItemKind::SubagentPrompt,
-                    SearchItemKind::ToolCall,
-                ];
+                let options: [SearchItemKind; 5] = SEARCH_KINDS.map(|(kind, _, _)| kind);
                 let current = filters.kinds.first().copied();
                 filters.kinds = cycle_option(&options, current.as_ref(), back)
                     .into_iter()
                     .collect();
             }
             PaletteFilter::Origin => {
-                let options = [Origin::Live, Origin::External, Origin::Migrated];
+                let options: [Origin; 3] = SEARCH_ORIGINS.map(|(origin, _)| origin);
                 filters.origin = cycle_option(&options, filters.origin.as_ref(), back);
             }
         }
@@ -1099,59 +1163,31 @@ impl App {
 
     /// Records the request id assigned to the latest queued Command Palette or file picker request.
     pub(super) fn palette_requested(&mut self, id: RequestId, body: &RequestBody) {
-        if matches!(&self.command_palette.search_request, Some(TrackedRequest::Queued(queued)) if queued == body)
-        {
-            self.command_palette.search_request = Some(TrackedRequest::InFlight(id));
-        }
-        if matches!(&self.command_palette.file_request, Some(TrackedRequest::Queued(queued)) if queued == body)
-        {
-            self.command_palette.file_request = Some(TrackedRequest::InFlight(id));
-        }
+        self.command_palette.search.requested(id, body);
+        self.command_palette.files.requested(id, body);
     }
 
     /// Applies a `ThreadSearch` or `FileSearch` response if it belongs to the latest in-flight
     /// query.
     pub(super) fn palette_answered(&mut self, request_id: RequestId, outcome: Outcome) {
-        if matches!(
-            self.command_palette.search_request,
-            Some(TrackedRequest::InFlight(id)) if id == request_id
-        ) {
-            self.command_palette.search_request = None;
-            self.command_palette.search_loading = false;
+        if self.command_palette.search.take_if_in_flight(request_id) {
             self.changed = true;
             match outcome {
                 Outcome::Result(ResponseBody::ThreadSearchResults { hits, truncated }) => {
-                    self.command_palette.search_hits = hits;
-                    self.command_palette.search_truncated = truncated;
-                    self.command_palette.search_error = None;
+                    self.command_palette.search.finish(hits, truncated);
                 }
-                Outcome::Error(error) => {
-                    self.command_palette.search_hits.clear();
-                    self.command_palette.search_truncated = false;
-                    self.command_palette.search_error = Some(error.message);
-                }
+                Outcome::Error(error) => self.command_palette.search.finish_error(error.message),
                 Outcome::Result(_) => {}
             }
             return;
         }
-        if matches!(
-            self.command_palette.file_request,
-            Some(TrackedRequest::InFlight(id)) if id == request_id
-        ) {
-            self.command_palette.file_request = None;
-            self.command_palette.file_loading = false;
+        if self.command_palette.files.take_if_in_flight(request_id) {
             self.changed = true;
             match outcome {
                 Outcome::Result(ResponseBody::FileSearchResults { matches, truncated }) => {
-                    self.command_palette.file_matches = matches;
-                    self.command_palette.file_truncated = truncated;
-                    self.command_palette.file_error = None;
+                    self.command_palette.files.finish(matches, truncated);
                 }
-                Outcome::Error(error) => {
-                    self.command_palette.file_matches.clear();
-                    self.command_palette.file_truncated = false;
-                    self.command_palette.file_error = Some(error.message);
-                }
+                Outcome::Error(error) => self.command_palette.files.finish_error(error.message),
                 Outcome::Result(_) => {}
             }
         }

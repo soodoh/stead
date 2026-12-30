@@ -213,7 +213,7 @@ impl App {
     }
 
     /// `item`, and the items that started the Subagents it is in.
-    fn with_its_subagents(&self, item: &ItemId) -> Vec<ItemId> {
+    pub(super) fn with_its_subagents(&self, item: &ItemId) -> Vec<ItemId> {
         let items = self.view().items;
         let start_of = |scope: &SubagentId| {
             items.as_slice().iter().find(|item| {

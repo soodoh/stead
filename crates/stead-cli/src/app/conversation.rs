@@ -193,8 +193,9 @@ impl App {
     }
 
     /// Puts the cursor on the request or search hit that the Thread was opened for, once its log
-    /// is here, loading older pages if needed and unfolding blocks around a search hit.
-    pub(super) fn go_to_request(&mut self) -> Option<Effect> {
+    /// is here, loading older pages if needed and opening enclosing Subagent Views or folded blocks
+    /// around a search hit.
+    pub(super) fn go_to_sought(&mut self) -> Option<Effect> {
         let thread = self.thread.as_mut()?;
         if !thread.loaded {
             return None;
@@ -210,8 +211,25 @@ impl App {
             self.inform(sought.missing_message().to_owned());
             return None;
         }
+        if matches!(sought, Sought::Item(_))
+            && thread.items.get(&item).is_some_and(|it| it.scope.is_some())
+            && thread.lacks_a_start()
+        {
+            return self.load_missing_starts();
+        }
         thread.sought = None;
         if matches!(sought, Sought::Item(_)) {
+            let mut chain = self.with_its_subagents(&item);
+            chain.remove(0);
+            chain.reverse();
+            for start_item in chain {
+                self.reveal_item(&start_item);
+                let block = BlockId {
+                    level: Level::Item,
+                    item: start_item,
+                };
+                self.open_subagent(block);
+            }
             self.reveal_item(&item);
         }
         let block = BlockId {

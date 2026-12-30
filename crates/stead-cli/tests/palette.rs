@@ -1,4 +1,4 @@
-//! The Command Palette and fuzzy workspace file picker, against the scripted fake Steady:
+//! The Command Palette and fuzzy file picker, against the scripted fake Steady:
 //! commands and custom entries, Thread search with filters and snippets, jumping to matching
 //! items, and opening files in `$EDITOR +line`.
 
@@ -237,8 +237,18 @@ fn empty_palette_and_gt_prefix_list_commands_and_registered_entries() {
     assert_shows(&driver, "Rewind to the item: not built yet");
 }
 
-fn wait_for_search_response(driver: &mut Driver) {
-    driver.wait_for(|event| {
+fn wait_until_settled(driver: &mut Driver, matches: impl Fn(&ClientEvent) -> bool) {
+    for _ in 0..200 {
+        if !popup_text(driver).contains("Searching…") {
+            return;
+        }
+        driver.wait_for(&matches);
+    }
+    panic!("search never settled:\n{}", driver.screen());
+}
+
+fn wait_until_search_settled(driver: &mut Driver) {
+    wait_until_settled(driver, |event| {
         matches!(
             event,
             ClientEvent::Response {
@@ -249,14 +259,16 @@ fn wait_for_search_response(driver: &mut Driver) {
     });
 }
 
-fn wait_until_search_settled(driver: &mut Driver) {
-    for _ in 0..200 {
-        if !popup_text(driver).contains("Searching…") {
-            return;
-        }
-        wait_for_search_response(driver);
-    }
-    panic!("search never settled:\n{}", driver.screen());
+fn wait_until_files_settled(driver: &mut Driver) {
+    wait_until_settled(driver, |event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::FileSearchResults { .. }),
+                ..
+            }
+        )
+    });
 }
 
 #[test]
@@ -400,6 +412,19 @@ fn typing_runs_filtered_thread_search_with_snippets_and_ignores_stale_results() 
     assert_popup_shows(&driver, "Harness:pi");
     assert_popup_shows(&driver, "Kind:subagent");
     assert_popup_shows(&driver, "Origin:migrated");
+    // Ensure 4 active long filter chips fit without clipping `Orig:` at 60x20.
+    let narrow_popup = {
+        let original_size = ratatui::layout::Size::new(120, 40);
+        driver.resize(ratatui::layout::Size::new(60, 20));
+        let text = popup_text(&driver);
+        driver.resize(original_size);
+        text
+    };
+    assert!(
+        narrow_popup.contains("Orig:"),
+        "Origin chip clipped at 60x20:\n{narrow_popup}"
+    );
+    assert_app_snapshots!(driver, "search_filtered");
 
     // Unknown inline filter shows an error instead of dropping the filter.
     press(&mut driver, " origin:bogus");
@@ -679,28 +704,6 @@ fn selecting_a_search_hit_opens_the_thread_and_reveals_the_matching_item() {
     assert_shows(&driver, "That Thread isn't available");
 }
 
-fn wait_for_file_response(driver: &mut Driver) {
-    driver.wait_for(|event| {
-        matches!(
-            event,
-            ClientEvent::Response {
-                outcome: Outcome::Result(ResponseBody::FileSearchResults { .. }),
-                ..
-            }
-        )
-    });
-}
-
-fn wait_until_files_settled(driver: &mut Driver) {
-    for _ in 0..200 {
-        if !popup_text(driver).contains("Searching…") {
-            return;
-        }
-        wait_for_file_response(driver);
-    }
-    panic!("file search never settled:\n{}", driver.screen());
-}
-
 #[test]
 fn file_picker_opens_from_at_and_prefix_f_and_launches_editor_with_line() {
     let steady = a_steady();
@@ -854,7 +857,7 @@ fn archived_thread_shows_unarchive_and_errors_and_missing_thread_are_shown() {
         RequestBody::FileSearch { .. } => {
             Some(Outcome::Error(stead_protocol::request::RequestError {
                 code: stead_protocol::request::ErrorCode::InvalidCwd,
-                message: "workspace missing".to_owned(),
+                message: "directory missing".to_owned(),
             }))
         }
         _ => None,
@@ -908,10 +911,10 @@ fn archived_thread_shows_unarchive_and_errors_and_missing_thread_are_shown() {
             ClientEvent::Response {
                 outcome: Outcome::Error(error),
                 ..
-            } if error.message == "workspace missing"
+            } if error.message == "directory missing"
         )
     });
-    assert_popup_shows(&driver, "workspace missing");
+    assert_popup_shows(&driver, "directory missing");
     driver.key(KeyCode::Esc);
 
     // On Needs you (no open Thread), `prefix F` explains why.
@@ -925,7 +928,7 @@ fn archived_thread_shows_unarchive_and_errors_and_missing_thread_are_shown() {
 }
 
 #[test]
-fn jumping_to_a_subagent_hit_or_older_page_reveals_the_item() {
+fn jumping_to_a_subagent_hit_opens_the_subagent_view_and_loads_older_pages() {
     let steady = a_steady();
     let sub_id = SubagentId::new("sub_1");
     let entries = vec![
@@ -957,15 +960,24 @@ fn jumping_to_a_subagent_hit_or_older_page_reveals_the_item() {
         ),
         entry(
             3,
-            "sub_msg",
+            "sub_early",
             Some("t1"),
             Some("sub_1"),
             ItemKind::AssistantMessage {
-                text: "Found needle in subagent".to_owned(),
+                text: "Found early needle in subagent".to_owned(),
             },
         ),
         entry(
             4,
+            "sub_last",
+            Some("t1"),
+            Some("sub_1"),
+            ItemKind::AssistantMessage {
+                text: "Summary reply from subagent".to_owned(),
+            },
+        ),
+        entry(
+            5,
             "end_1",
             Some("t1"),
             None,
@@ -989,6 +1001,46 @@ fn jumping_to_a_subagent_hit_or_older_page_reveals_the_item() {
         }),
     );
 
+    // Seed a Thread with more than TAIL (200) items so item #1 requires ThreadLogPage.
+    let mut long_entries = Vec::with_capacity(205);
+    long_entries.push(entry(
+        1,
+        "oldest_hit",
+        Some("t_old"),
+        None,
+        ItemKind::UserMessage {
+            text: "Ancient breadcrumb".to_owned(),
+            attachments: Vec::new(),
+            withdrawn: false,
+            sender: None,
+        },
+    ));
+    for seq in 2..=205u64 {
+        long_entries.push(entry(
+            seq,
+            &format!("m_{seq}"),
+            Some("t_new"),
+            None,
+            ItemKind::AssistantMessage {
+                text: format!("Filler message {seq}"),
+            },
+        ));
+    }
+    steady.append_thread_log(&ThreadId::new("long_thread"), long_entries);
+    steady.upsert_index_record(
+        "thread",
+        "long_thread",
+        json!({
+            "cwd": "/work/stead",
+            "title": "Long history thread",
+            "profile": "claude",
+            "harness": "claude",
+            "state": "idle",
+            "project_id": "stead",
+            "updated_at": "2026-12-24T09:00:00.000Z",
+        }),
+    );
+
     steady.respond_with(|body, _| match body {
         RequestBody::ThreadSearch { query, .. } if query == "needle" => {
             Some(Outcome::Result(ResponseBody::ThreadSearchResults {
@@ -997,12 +1049,29 @@ fn jumping_to_a_subagent_hit_or_older_page_reveals_the_item() {
                     thread_title: Some("Subagent search thread".to_owned()),
                     project_id: Some(ProjectId::new("stead")),
                     archived: false,
-                    item_id: ItemId::new("sub_msg"),
+                    item_id: ItemId::new("sub_early"),
                     scope: Some(SubagentId::new("sub_1")),
                     kind: SearchItemKind::AssistantMessage,
                     origin: Origin::Live,
                     harness: Some("claude".to_owned()),
-                    snippet: "Found needle in subagent".to_owned(),
+                    snippet: "Found early needle in subagent".to_owned(),
+                }],
+                truncated: false,
+            }))
+        }
+        RequestBody::ThreadSearch { query, .. } if query == "breadcrumb" => {
+            Some(Outcome::Result(ResponseBody::ThreadSearchResults {
+                hits: vec![ThreadSearchHit {
+                    thread_id: ThreadId::new("long_thread"),
+                    thread_title: Some("Long history thread".to_owned()),
+                    project_id: Some(ProjectId::new("stead")),
+                    archived: false,
+                    item_id: ItemId::new("oldest_hit"),
+                    scope: None,
+                    kind: SearchItemKind::UserMessage,
+                    origin: Origin::Live,
+                    harness: Some("claude".to_owned()),
+                    snippet: "Ancient breadcrumb".to_owned(),
                 }],
                 truncated: false,
             }))
@@ -1011,10 +1080,23 @@ fn jumping_to_a_subagent_hit_or_older_page_reveals_the_item() {
     });
 
     let mut driver = start(&steady);
+    // Jumping to a non-last item inside a Subagent opens the Subagent View on that item.
     click_on(&mut driver, "Command Palette");
     press(&mut driver, "needle");
     wait_until_search_settled(&mut driver);
     driver.key(KeyCode::Enter);
     driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
-    assert_shows(&driver, "Found needle in subagent");
+    assert_shows(&driver, "Found early needle in subagent");
+    assert_shows(&driver, "Audit logs");
+    assert_shows(&driver, "│█  Found early needle in subagent");
+
+    // Jumping to a hit older than TAIL triggers ThreadLogPage and lands on the item.
+    click_on(&mut driver, "Command Palette");
+    press(&mut driver, "breadcrumb");
+    wait_until_search_settled(&mut driver);
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
+    steady.wait_for_request(|body| matches!(body, RequestBody::ThreadLogPage { .. }));
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogPage { .. }));
+    assert_shows(&driver, "Ancient breadcrumb");
 }

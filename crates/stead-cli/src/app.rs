@@ -1320,7 +1320,7 @@ impl App {
                         self.lose_subagent_view();
                     }
                     let mut effects: Vec<_> = self.load_missing_starts().into_iter().collect();
-                    effects.extend(self.go_to_request());
+                    effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
                     effects.extend(self.diff_thread_loaded());
                     return effects;
@@ -1336,7 +1336,7 @@ impl App {
                     self.keep_cursor_on_screen();
                     let mut effects: Vec<_> = self.go_on_seeking().into_iter().collect();
                     effects.extend(self.load_missing_starts());
-                    effects.extend(self.go_to_request());
+                    effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
                     return effects;
                 }

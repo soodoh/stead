@@ -110,8 +110,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 shown_query.clone().into(),
             ])];
             if picker.is_search {
-                let (chip_line, _) = filter_bar(view, query, inner.width);
-                lines.push(chip_line);
+                lines.push(filter_bar(view, query, inner.width).line);
             }
             lines.push(Line::default());
             if picker.choices.is_empty() {
@@ -142,9 +141,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                         file_line,
                     ));
                 }
-                if picker.is_search && view.command_palette.search_truncated {
+                if picker.is_search && view.command_palette.search.truncated {
                     lines.push(Line::from("  More matches; narrow query or filters").dim());
-                } else if *kind == PickerKind::Files && view.command_palette.file_truncated {
+                } else if *kind == PickerKind::Files && view.command_palette.files.truncated {
                     lines.push(Line::from("  More files; narrow your query").dim());
                 }
             }
@@ -282,13 +281,14 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             let mut picker = Picker::new(view, *kind, query, selected.as_ref(), area);
             let inner = inside(picker.outer);
             if picker.is_search && at.y == inner.y.saturating_add(1) && inner.contains(at) {
-                let (_, spans) = filter_bar(view, query, inner.width);
+                let bar = filter_bar(view, query, inner.width);
                 let col = at.x.saturating_sub(inner.x);
-                if let Some((filter, _, _)) = spans
+                if let Some(chip) = bar
+                    .chips
                     .into_iter()
-                    .find(|(_, start, end)| col >= *start && col < *end)
+                    .find(|chip| col >= chip.start && col < chip.end)
                 {
-                    return Hit::PaletteFilter(filter);
+                    return Hit::PaletteFilter(chip.filter);
                 }
             }
             // The query, optional filter bar, and the blank line come before the rows.
@@ -422,8 +422,8 @@ impl Picker {
         let item_height = if is_search { 2 } else { 1 };
         let has_more_line = usize::from(
             !choices.is_empty()
-                && ((is_search && view.command_palette.search_truncated)
-                    || (kind == PickerKind::Files && view.command_palette.file_truncated)),
+                && ((is_search && view.command_palette.search.truncated)
+                    || (kind == PickerKind::Files && view.command_palette.files.truncated)),
         );
         let body_lines = if choices.is_empty() {
             1
@@ -517,10 +517,10 @@ pub(super) fn mark(is_selected: bool) -> Span<'static> {
 }
 
 fn file_status(view: &ViewState<'_>) -> String {
-    if let Some(error) = &view.command_palette.file_error {
+    if let Some(error) = &view.command_palette.files.error {
         return one_line(error);
     }
-    if view.command_palette.file_loading {
+    if view.command_palette.files.loading {
         return "Searching…".to_owned();
     }
     "No matching files".to_owned()
@@ -531,36 +531,49 @@ fn search_status(view: &ViewState<'_>, query: &str) -> String {
     if let Some(invalid) = parsed.invalid_filter {
         return invalid;
     }
-    if let Some(error) = &view.command_palette.search_error {
+    if let Some(error) = &view.command_palette.search.error {
         return one_line(error);
     }
     if parsed.query.is_empty() {
         return "Type to search matching Threads".to_owned();
     }
-    if view.command_palette.search_loading {
+    if view.command_palette.search.loading {
         return "Searching…".to_owned();
     }
     "No match".to_owned()
 }
 
-fn filter_bar(
-    view: &ViewState<'_>,
-    query: &str,
-    width: u16,
-) -> (Line<'static>, Vec<(PaletteFilter, u16, u16)>) {
+fn project_label(view: &ViewState<'_>, project_id: &str) -> String {
+    if view.index.has_project(project_id) && !view.index.is_by_directory() {
+        view.index.project_name(project_id)
+    } else {
+        project_id.to_owned()
+    }
+}
+
+struct FilterChipHit {
+    filter: PaletteFilter,
+    start: u16,
+    end: u16,
+}
+
+struct FilterBar {
+    line: Line<'static>,
+    chips: Vec<FilterChipHit>,
+}
+
+fn filter_bar(view: &ViewState<'_>, query: &str, width: u16) -> FilterBar {
     let parsed = view.command_palette.parse_search(query, view.index);
     let compact = width < 68;
     let labels = [
         (
             PaletteFilter::Project,
             if compact { "Proj" } else { "Project" },
-            parsed.filters.project_id.as_ref().map(|id| {
-                if view.index.has_project(id.as_str()) && !view.index.is_by_directory() {
-                    view.index.project_name(id.as_str())
-                } else {
-                    id.as_str().to_owned()
-                }
-            }),
+            parsed
+                .filters
+                .project_id
+                .as_ref()
+                .map(|id| project_label(view, id.as_str())),
         ),
         (
             PaletteFilter::Harness,
@@ -588,12 +601,19 @@ fn filter_bar(
         ),
     ];
 
+    let fixed_cols = 1
+        + labels
+            .iter()
+            .map(|(_, label, _)| label.len() + 1)
+            .sum::<usize>()
+        + 3 * 3;
     let max_val = usize::from(width)
-        .saturating_sub(28)
-        .div_ceil(4)
-        .clamp(4, 14);
+        .saturating_sub(fixed_cols)
+        .checked_div(4)
+        .unwrap_or(0)
+        .clamp(1, 14);
     let mut spans = vec![Span::raw(" ")];
-    let mut hit_spans = Vec::new();
+    let mut chips = Vec::new();
     let mut x: u16 = 1;
     for (index, (filter, label, active)) in labels.into_iter().enumerate() {
         if index > 0 {
@@ -605,7 +625,11 @@ fn filter_bar(
         let value = truncate(&one_line(active.as_deref().unwrap_or("all")), max_val);
         let text = format!("{label}:{value}");
         let chip_width = u16::try_from(text.width()).unwrap_or(u16::MAX);
-        hit_spans.push((filter, x, x.saturating_add(chip_width)));
+        chips.push(FilterChipHit {
+            filter,
+            start: x,
+            end: x.saturating_add(chip_width),
+        });
         x = x.saturating_add(chip_width);
 
         let mut style = Style::new();
@@ -619,7 +643,10 @@ fn filter_bar(
         }
         spans.push(Span::styled(text, style));
     }
-    (Line::from(spans), hit_spans)
+    FilterBar {
+        line: Line::from(spans),
+        chips,
+    }
 }
 
 fn row_lines(
@@ -630,7 +657,7 @@ fn row_lines(
     file_line: Option<u32>,
 ) -> Vec<Line<'static>> {
     if let Choice::SearchHit(index) = choice
-        && let Some(hit) = view.command_palette.search_hits.get(*index)
+        && let Some(hit) = view.command_palette.search.items.get(*index)
     {
         let title = hit
             .thread_title
@@ -643,13 +670,7 @@ fn row_lines(
             meta.push("archived".to_owned());
         }
         if let Some(project_id) = &hit.project_id {
-            let name =
-                if view.index.has_project(project_id.as_str()) && !view.index.is_by_directory() {
-                    view.index.project_name(project_id.as_str())
-                } else {
-                    project_id.as_str().to_owned()
-                };
-            meta.push(one_line(&name));
+            meta.push(one_line(&project_label(view, project_id.as_str())));
         }
         if let Some(harness) = &hit.harness
             && !harness.trim().is_empty()
@@ -694,7 +715,8 @@ fn row(
     if let Choice::File(index) = choice {
         let path = view
             .command_palette
-            .file_matches
+            .files
+            .items
             .get(*index)
             .map_or("", |m| m.path.as_str());
         let right = file_line.map_or_else(String::new, |line| format!("line {line}"));
