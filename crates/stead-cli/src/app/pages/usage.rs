@@ -348,42 +348,19 @@ impl ViewState<'_> {
 
     fn cost_table(&self, report: &UsageReport) -> Option<Table> {
         let in_tokens = self.usage.in_tokens;
+        let [tokens_col, cost_col] = unit_columns(in_tokens);
         if self.usage.by_day {
             if report.by_day.is_empty() {
                 return None;
             }
             let mut rows: Vec<_> = report.by_day.iter().collect();
             rows.sort_by_key(|row| {
-                let (primary, secondary) = if in_tokens {
-                    (row.tokens, row.cost_nanos)
-                } else {
-                    (row.cost_nanos, row.tokens)
-                };
-                (
-                    Reverse(primary),
-                    Reverse(secondary),
-                    Reverse(row.day.as_str()),
-                )
+                let (primary, secondary) = unit_key(in_tokens, row.tokens, row.cost_nanos);
+                (primary, secondary, Reverse(row.day.as_str()))
             });
             return Some(Table {
                 title: "By day".to_owned(),
-                columns: vec![
-                    Column {
-                        header: "Day".to_owned(),
-                        align_right: false,
-                        sorted: false,
-                    },
-                    Column {
-                        header: "Tokens".to_owned(),
-                        align_right: true,
-                        sorted: in_tokens,
-                    },
-                    Column {
-                        header: "Cost".to_owned(),
-                        align_right: true,
-                        sorted: !in_tokens,
-                    },
-                ],
+                columns: vec![column("Day", false), tokens_col, cost_col],
                 rows: rows
                     .into_iter()
                     .map(|row| vec![row.day.clone(), count(row.tokens), money(row.cost_nanos)])
@@ -395,46 +372,17 @@ impl ViewState<'_> {
         }
         let mut rows: Vec<_> = report.by_model.iter().collect();
         rows.sort_by_key(|row| {
-            let (primary, secondary) = if in_tokens {
-                (row.tokens, row.cost_nanos)
-            } else {
-                (row.cost_nanos, row.tokens)
-            };
-            (
-                Reverse(primary),
-                Reverse(secondary),
-                row.model.as_str(),
-                row.harness.as_str(),
-            )
+            let (primary, secondary) = unit_key(in_tokens, row.tokens, row.cost_nanos);
+            (primary, secondary, row.model.as_str(), row.harness.as_str())
         });
         Some(Table {
             title: "By model".to_owned(),
             columns: vec![
-                Column {
-                    header: "Model".to_owned(),
-                    align_right: false,
-                    sorted: false,
-                },
-                Column {
-                    header: "Harness".to_owned(),
-                    align_right: false,
-                    sorted: false,
-                },
-                Column {
-                    header: "Turns".to_owned(),
-                    align_right: true,
-                    sorted: false,
-                },
-                Column {
-                    header: "Tokens".to_owned(),
-                    align_right: true,
-                    sorted: in_tokens,
-                },
-                Column {
-                    header: "Cost".to_owned(),
-                    align_right: true,
-                    sorted: !in_tokens,
-                },
+                column("Model", false),
+                column("Harness", false),
+                column("Turns", true),
+                tokens_col,
+                cost_col,
             ],
             rows: rows
                 .into_iter()
@@ -497,14 +445,10 @@ impl ViewState<'_> {
             .copied()
             .max()
             .unwrap_or(0);
-        let max_value = if max_raw > 0 {
-            max_raw
-        } else if in_tokens {
-            1
-        } else {
-            10_000_000
-        };
-        let y_labels = if max_raw == 0 || (in_tokens && max_value < 2) {
+        let max_value = if max_raw > 0 { max_raw } else { 1 };
+        let y_labels = if max_raw == 0 {
+            vec![figure(0), String::new()]
+        } else if (in_tokens && max_value < 2) || (!in_tokens && max_raw < 10_000_000) {
             vec![figure(0), figure(max_value)]
         } else {
             vec![figure(0), figure(max_value / 2), figure(max_value)]
@@ -576,6 +520,35 @@ impl App {
         if self.focus == Focus::Page && self.view().tab() == Some(PageTab::CostAndTokens) {
             self.usage.by_day = !self.usage.by_day;
         }
+    }
+}
+
+fn column(header: &str, align_right: bool) -> Column {
+    Column {
+        header: header.to_owned(),
+        align_right,
+        sorted: false,
+    }
+}
+
+fn unit_columns(in_tokens: bool) -> [Column; 2] {
+    [
+        Column {
+            sorted: in_tokens,
+            ..column("Tokens", true)
+        },
+        Column {
+            sorted: !in_tokens,
+            ..column("Cost", true)
+        },
+    ]
+}
+
+fn unit_key(in_tokens: bool, tokens: u64, cost_nanos: u64) -> (Reverse<u64>, Reverse<u64>) {
+    if in_tokens {
+        (Reverse(tokens), Reverse(cost_nanos))
+    } else {
+        (Reverse(cost_nanos), Reverse(tokens))
     }
 }
 

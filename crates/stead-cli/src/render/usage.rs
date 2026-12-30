@@ -62,10 +62,6 @@ fn color_style(color: Option<Color>) -> Style {
     color.map_or(Style::new(), |color| Style::new().fg(color))
 }
 
-fn colored(portion: &Portion) -> Style {
-    color_style(portion.color)
-}
-
 /// `text` with spaces after it, up to `width` columns.
 fn padded(text: &str, width: usize) -> String {
     let text = truncate(text, width);
@@ -97,9 +93,9 @@ fn shares(portions: &[Portion], room: usize) -> Vec<Line<'static>> {
         let drawn = portion.glyph.to_string().repeat(cells);
         Line::from(vec![
             gutter(""),
-            Span::styled(padded(&portion.name, name), colored(portion)),
+            Span::styled(padded(&portion.name, name), color_style(portion.color)),
             "  ".into(),
-            Span::styled(padded(&drawn, bar), colored(portion)),
+            Span::styled(padded(&drawn, bar), color_style(portion.color)),
             "  ".into(),
             aligned(&portion.figure, figure).into(),
             "  ".into(),
@@ -134,7 +130,7 @@ fn whole(portions: &[Portion], room: usize) -> Line<'static> {
     for (portion, cells) in portions.iter().zip(cells) {
         let cells = usize::try_from(cells).unwrap_or(width);
         let drawn = portion.glyph.to_string().repeat(cells);
-        spans.push(Span::styled(drawn, colored(portion)));
+        spans.push(Span::styled(drawn, color_style(portion.color)));
     }
     if width_of(&spans) == usize::from(GUTTER) {
         spans.push("─".repeat(width).dim());
@@ -144,24 +140,33 @@ fn whole(portions: &[Portion], room: usize) -> Line<'static> {
 
 /// What each part of the bar is, on as many lines as they need.
 fn legend(portions: &[Portion], room: usize) -> Vec<Line<'static>> {
+    wrapped_legend(
+        portions.iter().map(|portion| {
+            let text = format!(" {} {} {}", portion.name, portion.figure, portion.percent);
+            (
+                Span::styled(portion.glyph.to_string(), color_style(portion.color)),
+                text,
+            )
+        }),
+        room,
+    )
+}
+
+/// Wraps `(swatch, text)` legend items across lines fitting within `room` columns.
+fn wrapped_legend(
+    items: impl IntoIterator<Item = (Span<'static>, String)>,
+    room: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut spans = vec![gutter("")];
-    for portion in portions {
-        let Portion {
-            name,
-            glyph,
-            figure,
-            percent,
-            ..
-        } = portion;
-        let text = format!(" {name} {figure} {percent}");
+    for (swatch, text) in items {
         let used = width_of(&spans) - usize::from(GUTTER);
-        if used > 0 && used + 3 + 1 + text.width() > room {
+        if used > 0 && used + 3 + swatch.width() + text.width() > room {
             lines.push(Line::from(std::mem::replace(&mut spans, vec![gutter("")])));
         } else if used > 0 {
             spans.push("   ".into());
         }
-        spans.push(Span::styled(glyph.to_string(), colored(portion)));
+        spans.push(swatch);
         spans.push(text.into());
     }
     lines.push(Line::from(spans));
@@ -264,21 +269,15 @@ fn buffer_row(buffer: &Buffer, y: u16, width: u16) -> Line<'static> {
 
 /// Legend under the chart, wrapped to `room` so it never hides data points on narrow screens.
 fn chart_legend(series: &[Series], room: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    let mut spans = vec![gutter("")];
-    for item in series {
-        let text = format!(" {}", item.name);
-        let used = width_of(&spans) - usize::from(GUTTER);
-        if used > 0 && used + 3 + 1 + text.width() > room {
-            lines.push(Line::from(std::mem::replace(&mut spans, vec![gutter("")])));
-        } else if used > 0 {
-            spans.push("   ".into());
-        }
-        spans.push(Span::styled("─", color_style(item.color)));
-        spans.push(text.into());
-    }
-    lines.push(Line::from(spans));
-    lines
+    wrapped_legend(
+        series.iter().map(|item| {
+            (
+                Span::styled("─", color_style(item.color)),
+                format!(" {}", item.name),
+            )
+        }),
+        room,
+    )
 }
 
 /// Renders a breakdown table with aligned columns, tightening gaps and shrinking text columns to
@@ -312,31 +311,23 @@ fn breakdown_table(data: &Table, room: usize) -> Vec<Line<'static>> {
     let total = |widths: &[usize], gap: usize| widths.iter().sum::<usize>() + gaps * gap;
     let gap = if total(&widths, 2) <= room { 2 } else { 1 };
     let mut overflow = total(&widths, gap).saturating_sub(room);
-    // Shrink the widest text columns first so numeric figures stay readable.
-    while overflow > 0 {
-        let candidate = data
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(i, col)| !col.align_right && widths[*i] > 4)
-            .max_by_key(|(i, _)| widths[*i])
-            .map(|(i, _)| i);
-        let Some(index) = candidate else {
-            break;
-        };
-        widths[index] -= 1;
-        overflow -= 1;
-    }
-    // If even right-aligned columns overflow an extremely narrow viewport, trim widest remaining.
-    while overflow > 0 {
-        let Some(index) = (0..widths.len())
-            .filter(|i| widths[*i] > 1)
-            .max_by_key(|i| widths[*i])
-        else {
-            break;
-        };
-        widths[index] -= 1;
-        overflow -= 1;
+    // Shrink the widest text columns first so numeric figures stay readable, then any remaining
+    // column on an extremely narrow viewport.
+    for (text_only, floor) in [(true, 4), (false, 1)] {
+        while overflow > 0 {
+            let Some(index) = data
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(i, col)| (!text_only || !col.align_right) && widths[*i] > floor)
+                .max_by_key(|(i, _)| widths[*i])
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            widths[index] -= 1;
+            overflow -= 1;
+        }
     }
     let sep = " ".repeat(gap);
     let cell_text = |text: &str, width: usize, col: &Column| {

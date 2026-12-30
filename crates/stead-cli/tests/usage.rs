@@ -43,7 +43,7 @@ fn hourly_buckets() -> Vec<Value> {
         .collect()
 }
 
-fn series_points(points: &[(u64, u64); 24]) -> Vec<Value> {
+fn series_points(points: &[(u64, u64)]) -> Vec<Value> {
     points
         .iter()
         .map(|&(tokens, cost_nanos)| json!({ "tokens": tokens, "cost_nanos": cost_nanos }))
@@ -85,14 +85,8 @@ fn a_daily_report() -> Value {
     ];
     report["buckets"] = Value::Array(buckets);
     report["series"] = json!([
-        {
-            "harness": "claude",
-            "points": claude.iter().map(|&(t, c)| json!({ "tokens": t, "cost_nanos": c })).collect::<Vec<_>>(),
-        },
-        {
-            "harness": "pi",
-            "points": pi.iter().map(|&(t, c)| json!({ "tokens": t, "cost_nanos": c })).collect::<Vec<_>>(),
-        },
+        { "harness": "claude", "points": series_points(&claude) },
+        { "harness": "pi", "points": series_points(&pi) },
     ]);
     report
 }
@@ -203,6 +197,13 @@ fn a_steady_that_reports(report: Value) -> FakeSteady {
 
 /// The same, with `usage` for its answer to each `usage_report`.
 fn a_steady_that_answers(mut usage: impl FnMut() -> Outcome + Send + 'static) -> FakeSteady {
+    a_steady_that_answers_request(move |_| usage())
+}
+
+/// The same, inspecting each `usage_report` request to choose its answer.
+fn a_steady_that_answers_request(
+    mut usage: impl FnMut(&UsageReportRequest) -> Outcome + Send + 'static,
+) -> FakeSteady {
     let steady = FakeSteady::new();
     let project = json!({ "path": "/work/stead", "title": "stead" });
     steady.upsert_index_record("project", "stead", project);
@@ -218,7 +219,7 @@ fn a_steady_that_answers(mut usage: impl FnMut() -> Outcome + Send + 'static) ->
     steady.append_thread_log(&ThreadId::new("fix"), []);
     steady.respond_with(move |body, _| match body {
         RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
-        RequestBody::UsageReport(_) => Some(usage()),
+        RequestBody::UsageReport(request) => Some(usage(request)),
         _ => None,
     });
     steady
@@ -503,30 +504,13 @@ fn has_braille_color(driver: &Driver, color: Color) -> bool {
 
 #[test]
 fn the_timeline_draws_one_braille_line_per_harness_and_switches_to_daily_buckets() {
-    let steady = FakeSteady::new();
-    let project = json!({ "path": "/work/stead", "title": "stead" });
-    steady.upsert_index_record("project", "stead", project);
-    let thread = json!({
-        "cwd": "/work/stead",
-        "title": "Fix the build",
-        "profile": "claude",
-        "state": "idle",
-        "project_id": "stead",
-        "updated_at": "2026-12-24T11:00:00.000Z",
-    });
-    steady.upsert_index_record("thread", "fix", thread);
-    steady.append_thread_log(&ThreadId::new("fix"), []);
-    steady.respond_with(|body, _| match body {
-        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
-        RequestBody::UsageReport(request) => match request.bucket {
-            stead_protocol::usage_report::UsageBucket::Hour => Some(answer(a_report())),
-            stead_protocol::usage_report::UsageBucket::Day => Some(answer(a_daily_report())),
-            _ => None,
-        },
-        _ => None,
+    let steady = a_steady_that_answers_request(|req| match req.bucket {
+        stead_protocol::usage_report::UsageBucket::Day => answer(a_daily_report()),
+        _ => answer(a_report()),
     });
 
     let mut driver = open(&steady);
+    assert_eq!(asked(&steady), [past_day()]);
     assert_shows(&driver, "Hourly timeline");
     assert_shows(&driver, "07:00");
     assert_shows(&driver, "06:00");
@@ -543,8 +527,13 @@ fn the_timeline_draws_one_braille_line_per_harness_and_switches_to_daily_buckets
     assert_shows(&driver, "12-17");
     assert_shows(&driver, "12-24");
     assert_eq!(
-        asked(&steady).pop().unwrap().bucket,
-        stead_protocol::usage_report::UsageBucket::Day
+        asked(&steady).pop().unwrap(),
+        request(
+            "2026-12-17T12:00:00.000Z",
+            "2026-12-24T12:00:00.000Z",
+            "day",
+            &[],
+        )
     );
 }
 
@@ -708,6 +697,18 @@ fn m_toggles_model_and_day_tables_sorted_by_current_unit() {
     assert_order(&driver, &["Day", "2026-12-24", "2026-12-23"]);
     assert_app_snapshots!(driver, "by_day");
 
+    // At 60 columns, scrolling brings the chart's X labels, legend, and Day table cleanly into view.
+    driver.resize(SIZES[2]);
+    press(&mut driver, "jj");
+    assert_shows(&driver, "07:00");
+    assert_shows(&driver, "06:00");
+    assert_shows(&driver, "─ claude   ─ pi");
+    press(&mut driver, &"j".repeat(30));
+    assert_order(&driver, &["By day", "Day", "2026-12-24", "2026-12-23"]);
+    assert_eq!(line_with(&driver, "2026-12-24"), "2026-12-24 500k $7.50");
+    assert_eq!(line_with(&driver, "2026-12-23"), "2026-12-23 734k $4.84");
+    driver.resize(SIZES[0]);
+
     // Toggling back to Model keeps the cost sort order without asking Steady again.
     press(&mut driver, "m");
     assert_shows(&driver, "By model");
@@ -748,7 +749,8 @@ fn handles_empty_model_single_bucket_and_unpriced_chart() {
     let driver = open(&steady);
     assert_shows(&driver, "Hourly timeline");
     assert_shows(&driver, "06:00");
-    assert_shows(&driver, "$0.01");
+    assert_hides(&driver, "$0.01");
+    assert!(has_braille_color(&driver, Color::Reset));
     assert_shows(&driver, "unknown");
     assert_shows(&driver, "1 Turn had no price");
 }
