@@ -278,15 +278,52 @@ struct ChildPollState {
     /// poll skips already-handled prompts without dropping split-poll transcript-only interrupts.
     #[serde(default)]
     last_prompt_handled_interrupt: bool,
+    /// Causal root-delivery watermark state for ordering late-read transcript-only interrupts
+    /// against post-interrupt child and nested Subagent work. Flattened to preserve wire
+    /// `StateBlob` field layout.
+    #[serde(flatten)]
+    watermarks: WatermarkState,
+    /// Single-poll scratch state, cleared before committing `self.child_poll = next`.
+    #[serde(skip)]
+    scratch: PollScratch,
+}
+
+/// Non-zero causal root-delivery watermark (`required parent_sent_messages[top]`) on one
+/// starter-to-child delivery (`0` for `invoke_subagent`, `1..` for `send_message`s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct DeliveryWatermark {
+    delivery: usize,
+    required_sends: usize,
+}
+
+/// Unresolved causal dependency on `ancestor` having received its `delivery`-th `send_message`
+/// from its own starter before that starter's transcript was read that far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StarterDep {
+    ancestor: NativeSessionId,
+    delivery: usize,
+}
+
+/// A nested `SubagentFinished(Completed)` step anchor held in an earlier poll while awaiting
+/// `Parent` to settle a possible pre-interrupt run, paired with its causal watermark once known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HeldAnswer {
+    anchor: Anchor,
+    watermark: Option<usize>,
+}
+
+/// Causal root-delivery watermark state for ordering late-read transcript-only interrupts against
+/// post-interrupt child and nested Subagent work.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WatermarkState {
     /// Number of succeeded `send_message` calls from the root session to each direct Subagent
     /// already read in the parent transcript.
     #[serde(default)]
     parent_sent_messages: BTreeMap<NativeSessionId, usize>,
-    /// Non-zero causal root-delivery watermarks (`required parent_sent_messages[top]`) recorded on
-    /// starter-to-child deliveries (`0` for `invoke_subagent`, `1..` for `send_message`s), keyed
-    /// by child conversation.
+    /// Non-zero causal root-delivery watermarks recorded on starter-to-child deliveries, keyed by
+    /// child conversation.
     #[serde(default)]
-    delivery_watermarks: BTreeMap<NativeSessionId, Vec<(usize, usize)>>,
+    delivery_watermarks: BTreeMap<NativeSessionId, Vec<DeliveryWatermark>>,
     /// Causal watermark (`required parent_sent_messages[top]`) at which a nested Subagent was
     /// started, kept while `parent_sent_messages[top] < watermark` so a late-read transcript-only
     /// interrupt neither stops nor cuts it off.
@@ -309,28 +346,61 @@ struct ChildPollState {
     /// transcript-only interrupt at `sends < w` does not falsely emit `Stopped`.
     #[serde(default)]
     direct_wake_watermarks: BTreeMap<NativeSessionId, usize>,
-    /// Step anchors of nested `SubagentFinished(Completed)` answers held in an earlier poll while
-    /// awaiting `Parent` to settle a possible pre-interrupt run, so a subsequent same-poll
-    /// `Message(Parent, id)` is not cleared when the held answer is finally read.
+    /// Nested `SubagentFinished(Completed)` answers held in an earlier poll while awaiting
+    /// `Parent` to settle a possible pre-interrupt run, so a subsequent same-poll
+    /// `Message(Parent, id)` at or after the held answer's watermark is not cleared when the
+    /// held answer is released.
     #[serde(default)]
-    held_answers_before_parent_send: BTreeMap<NativeSessionId, Anchor>,
+    held_answers_before_parent_send: BTreeMap<NativeSessionId, HeldAnswer>,
     /// Number of succeeded `send_message` calls from each nested Subagent's starter to that
     /// Subagent already read from the starter's transcript.
     #[serde(default)]
     starter_sent_messages: BTreeMap<NativeSessionId, usize>,
-    /// Unresolved causal start dependency `(ancestor, delivery_idx)` for a nested Subagent
-    /// started after `ancestor` received its `delivery_idx`-th `send_message` from its starter
-    /// before that starter's transcript was read that far.
+    /// Unresolved causal start dependency for a nested Subagent started after an ancestor
+    /// received a `send_message` from its starter before that starter's transcript was read that
+    /// far.
     #[serde(default)]
-    unresolved_start_deps: BTreeMap<NativeSessionId, (NativeSessionId, usize)>,
-    /// Unresolved causal clear dependency `(ancestor, delivery_idx)` for a nested Subagent
-    /// started or messaged after `ancestor` received its `delivery_idx`-th `send_message` from
-    /// its starter before that starter's transcript was read that far.
+    unresolved_start_deps: BTreeMap<NativeSessionId, StarterDep>,
+    /// Unresolved causal clear dependency for a nested Subagent started or messaged after an
+    /// ancestor received a `send_message` from its starter before that starter's transcript was
+    /// read that far.
     #[serde(default)]
-    unresolved_clear_deps: BTreeMap<NativeSessionId, (NativeSessionId, usize)>,
-    /// Single-poll scratch state, cleared before committing `self.child_poll = next`.
-    #[serde(skip)]
-    scratch: PollScratch,
+    unresolved_clear_deps: BTreeMap<NativeSessionId, StarterDep>,
+}
+
+/// Tracks incoming starter-to-child message counts while stepping through a child transcript's
+/// anchor-grouped steps.
+struct StarterReceiptTracker {
+    starter: Option<NativeSessionId>,
+    received: usize,
+}
+
+impl StarterReceiptTracker {
+    fn new(starter: Option<NativeSessionId>, notes: &events::AdapterNotes) -> Self {
+        let received = starter
+            .as_ref()
+            .and_then(|s| notes.prior_received_messages.get(s))
+            .copied()
+            .unwrap_or(0);
+        Self { starter, received }
+    }
+
+    /// Advances `received` if `step`'s anchor is a new incoming message from `starter`, returning
+    /// whether `received` increased.
+    fn advance(&mut self, step: &[SessionEvent], notes: &events::AdapterNotes) -> bool {
+        if let Some(anchor) = step.first().and_then(|se| se.event.anchor.as_ref())
+            && let Some(sender) = notes.incoming_message_senders.get(anchor)
+            && self.starter.as_ref() == Some(sender)
+        {
+            self.received += 1;
+            return true;
+        }
+        false
+    }
+
+    fn starter_sends_needed(&self) -> usize {
+        self.received.saturating_sub(1)
+    }
 }
 
 /// Per-poll scratch state kept on [`ChildPollState`] during [`AgyAdapter::poll`] and cleared in
@@ -381,8 +451,9 @@ struct PollScratch {
     /// Subagents woken or parent-resumed during this poll pass, used to re-read transcripts whose
     /// earlier pass suppressed a new `sender=system` idle report via `completed_by_message`.
     woken_in_poll: BTreeSet<NativeSessionId>,
-    /// Nested Subagents for which `Parent` began a run (`begin_run`) during this poll.
-    parent_resumed_in_poll: BTreeSet<NativeSessionId>,
+    /// Nested Subagents for which `Parent` began a run (`begin_run`) during this poll at or after
+    /// the causal watermark of a held answer.
+    parent_resumed_after_held_watermark: BTreeSet<NativeSessionId>,
     /// Nested Subagents whose pre-interrupt run was stopped by a late-read transcript-only
     /// interrupt while their post-interrupt run stayed alive, kept separate from
     /// `killed_descendants` so a same-poll post-interrupt answer under a later `kill_all` never
@@ -1030,7 +1101,11 @@ impl ChildPollState {
     /// `id` itself when `id` is a direct Subagent) already read in `Parent`'s transcript.
     fn parent_sends_for(&self, id: &NativeSessionId) -> usize {
         let top = top_level_ancestor(id, &self.subagent_parents).unwrap_or(id);
-        self.parent_sent_messages.get(top).copied().unwrap_or(0)
+        self.watermarks
+            .parent_sent_messages
+            .get(top)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Whether `watermark` is strictly ahead of the `send_message` calls `Parent`'s transcript
@@ -1039,18 +1114,44 @@ impl ChildPollState {
         watermark > 0 && self.parent_sends_for(id) < watermark
     }
 
+    /// Latest known causal watermark recorded for `id` (`clear_watermarks` falling back to
+    /// `start_watermarks`, or `0`).
+    fn current_watermark_for(&self, id: &NativeSessionId) -> usize {
+        self.watermarks
+            .clear_watermarks
+            .get(id)
+            .or_else(|| self.watermarks.start_watermarks.get(id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether `id`'s top-level ancestor is still awaiting its initial `invoke_subagent` start in
+    /// `unread_live`, so `id` was necessarily started after `Parent`'s current transcript step.
+    fn is_top_started_in_unread_live(&self, id: &NativeSessionId) -> bool {
+        let Some(top) = top_level_ancestor(id, &self.subagent_parents) else {
+            return false;
+        };
+        self.unread_live
+            .iter()
+            .any(|step| step.call.as_ref().and_then(|live| live.started.as_ref()) == Some(top))
+    }
+
     /// Whether `id` was started strictly after `Parent`'s currently read `send_message` calls to
-    /// its top-level ancestor.
+    /// its top-level ancestor (or under a direct child whose live start is still unread in
+    /// `Parent`).
     fn started_after_parent_sends(&self, id: &NativeSessionId) -> bool {
-        self.start_watermarks
+        self.watermarks
+            .start_watermarks
             .get(id)
             .is_some_and(|&w| self.is_ahead_of_parent(id, w))
+            || self.is_top_started_in_unread_live(id)
     }
 
     /// Whether `id` was started or resumed by its starter strictly after `Parent`'s currently read
     /// `send_message` calls to its top-level ancestor.
     fn cleared_after_parent_sends(&self, id: &NativeSessionId) -> bool {
-        self.clear_watermarks
+        self.watermarks
+            .clear_watermarks
             .get(id)
             .is_some_and(|&w| self.is_ahead_of_parent(id, w))
     }
@@ -1058,7 +1159,8 @@ impl ChildPollState {
     /// Whether `id` has an active pre-interrupt run whose watermark is at or before `Parent`'s
     /// currently read `send_message` calls to its top-level ancestor.
     fn has_pre_interrupt_run(&self, id: &NativeSessionId) -> bool {
-        self.pre_run_watermarks
+        self.watermarks
+            .pre_run_watermarks
             .get(id)
             .is_some_and(|&pre_w| !self.is_ahead_of_parent(id, pre_w))
     }
@@ -1092,35 +1194,45 @@ impl ChildPollState {
         if self.subagent_parents.get(conversation) == Some(root) {
             received_from_starter.saturating_sub(1)
         } else {
-            self.delivery_watermarks
+            self.watermarks
+                .delivery_watermarks
                 .get(conversation)
                 .map_or(0, |entries| {
                     entries
                         .iter()
-                        .filter(|&&(idx, _)| idx == 0 || idx < received_from_starter)
-                        .map(|&(_, w)| w)
+                        .filter(|entry| {
+                            entry.delivery == 0 || entry.delivery < received_from_starter
+                        })
+                        .map(|entry| entry.required_sends)
                         .max()
                         .unwrap_or(0)
                 })
         }
     }
 
-    /// Records a non-zero causal watermark on delivery `delivery_idx` (`0` = start, `1..` =
+    /// Records a non-zero causal watermark on delivery `delivery` (`0` = start, `1..` =
     /// `send_message`s) from `child`'s starter to `child`.
     fn record_delivery_watermark(
         &mut self,
         child: &NativeSessionId,
-        delivery_idx: usize,
-        watermark: usize,
+        delivery: usize,
+        required_sends: usize,
     ) {
-        if watermark == 0 {
+        if required_sends == 0 {
             return;
         }
-        let entries = self.delivery_watermarks.entry(child.clone()).or_default();
-        if let Some((_, existing)) = entries.iter_mut().find(|(idx, _)| *idx == delivery_idx) {
-            *existing = (*existing).max(watermark);
+        let entries = self
+            .watermarks
+            .delivery_watermarks
+            .entry(child.clone())
+            .or_default();
+        if let Some(existing) = entries.iter_mut().find(|entry| entry.delivery == delivery) {
+            existing.required_sends = existing.required_sends.max(required_sends);
         } else {
-            entries.push((delivery_idx, watermark));
+            entries.push(DeliveryWatermark {
+                delivery,
+                required_sends,
+            });
         }
     }
 
@@ -1130,7 +1242,8 @@ impl ChildPollState {
         if watermark == 0 {
             return;
         }
-        self.clear_watermarks
+        self.watermarks
+            .clear_watermarks
             .entry(id.clone())
             .and_modify(|w| *w = (*w).max(watermark))
             .or_insert(watermark);
@@ -1142,19 +1255,256 @@ impl ChildPollState {
         }
     }
 
+    /// Captures `id`'s current watermark in `pre_run_watermarks` when `id` already has an active
+    /// run whose watermark precedes `new_watermark` (or unconditionally when `new_watermark` is
+    /// still unresolved).
+    fn note_pre_run_watermark_if_active(
+        &mut self,
+        id: &NativeSessionId,
+        new_watermark: Option<usize>,
+    ) {
+        if !self.running_nested.contains(id) && !self.transcript_running.contains(id) {
+            return;
+        }
+        let prev_w = self.current_watermark_for(id);
+        if new_watermark.is_none_or(|w| prev_w < w) {
+            self.watermarks
+                .pre_run_watermarks
+                .entry(id.clone())
+                .or_insert(prev_w);
+        }
+    }
+
+    /// Whether nested `conversation` has received `starter_sends_needed` `send_message`s from its
+    /// starter ahead of what has been read from that starter's transcript.
+    fn has_unresolved_starter_send(
+        &self,
+        conversation: &NativeSessionId,
+        starter_sends_needed: usize,
+    ) -> bool {
+        is_nested(conversation, &self.subagent_parents)
+            && starter_sends_needed
+                > self
+                    .watermarks
+                    .starter_sent_messages
+                    .get(conversation)
+                    .copied()
+                    .unwrap_or(0)
+    }
+
+    /// Records an unresolved clear dependency when a nested conversation reads an incoming
+    /// `send_message` from its starter before that starter's transcript has flushed it.
+    fn note_incoming_starter_message(
+        &mut self,
+        conversation: &NativeSessionId,
+        starter: &NativeSessionId,
+        starter_sends_needed: usize,
+        stopped_in_poll: &BTreeSet<NativeSessionId>,
+    ) {
+        if self.is_pre_stop(starter, conversation, stopped_in_poll)
+            || !self.has_unresolved_starter_send(conversation, starter_sends_needed)
+        {
+            return;
+        }
+        self.note_pre_run_watermark_if_active(conversation, None);
+        self.watermarks.unresolved_clear_deps.insert(
+            conversation.clone(),
+            StarterDep {
+                ancestor: conversation.clone(),
+                delivery: starter_sends_needed,
+            },
+        );
+    }
+
+    /// Records watermark and unresolved-dependency accounting for a completed `send_message` from
+    /// `sender` to its direct child `recipient`.
+    fn note_starter_send_watermark(
+        &mut self,
+        sender: &NativeSessionId,
+        recipient: &NativeSessionId,
+        delivery_idx: usize,
+        current_watermark: usize,
+        starter_sends_needed: usize,
+        is_pre_stop: bool,
+    ) {
+        self.watermarks
+            .starter_sent_messages
+            .entry(recipient.clone())
+            .and_modify(|c| *c = (*c).max(delivery_idx))
+            .or_insert(delivery_idx);
+        self.record_delivery_watermark(recipient, delivery_idx, current_watermark);
+        if is_pre_stop {
+            return;
+        }
+        if current_watermark > 0 && self.is_ahead_of_parent(recipient, current_watermark) {
+            self.note_pre_run_watermark_if_active(recipient, Some(current_watermark));
+            self.note_clear_watermark(recipient, current_watermark);
+        }
+        if self.has_unresolved_starter_send(sender, starter_sends_needed) {
+            self.note_pre_run_watermark_if_active(recipient, None);
+            self.watermarks.unresolved_clear_deps.insert(
+                recipient.clone(),
+                StarterDep {
+                    ancestor: sender.clone(),
+                    delivery: starter_sends_needed,
+                },
+            );
+        }
+    }
+
+    /// Records watermark and unresolved-dependency accounting for a `SubagentStarted` event of
+    /// `id` read from `conversation`'s transcript.
+    fn note_child_start_watermark(
+        &mut self,
+        conversation: &NativeSessionId,
+        id: &NativeSessionId,
+        current_watermark: usize,
+        starter_sends_needed: usize,
+        is_pre_stop: bool,
+    ) {
+        self.record_delivery_watermark(id, 0, current_watermark);
+        if is_pre_stop {
+            return;
+        }
+        if current_watermark > 0 && self.is_ahead_of_parent(id, current_watermark) {
+            self.watermarks
+                .start_watermarks
+                .insert(id.clone(), current_watermark);
+            self.note_clear_watermark(id, current_watermark);
+        }
+        if self.has_unresolved_starter_send(conversation, starter_sends_needed) {
+            let dep = StarterDep {
+                ancestor: conversation.clone(),
+                delivery: starter_sends_needed,
+            };
+            self.watermarks
+                .unresolved_start_deps
+                .insert(id.clone(), dep.clone());
+            self.watermarks
+                .unresolved_clear_deps
+                .insert(id.clone(), dep);
+        }
+    }
+
+    /// Records a completed `send_message` from `Parent` to `recipient` and settles any watermarks
+    /// reached when `recipient` is a direct Subagent.
+    fn note_parent_send_completed(&mut self, recipient: &NativeSessionId) {
+        let new_sends = {
+            let count = self
+                .watermarks
+                .parent_sent_messages
+                .entry(recipient.clone())
+                .or_default();
+            *count += 1;
+            *count
+        };
+        if !is_nested(recipient, &self.subagent_parents) {
+            self.advance_parent_sends(recipient, new_sends);
+        }
+    }
+
+    /// Records a post-watermark wake of idle direct Subagent `conversation` from a child answer.
+    fn note_direct_wake_watermark(
+        &mut self,
+        conversation: &NativeSessionId,
+        child_watermark: usize,
+    ) {
+        if child_watermark > 0 && self.is_ahead_of_parent(conversation, child_watermark) {
+            self.watermarks
+                .direct_wake_watermarks
+                .entry(conversation.clone())
+                .and_modify(|w| *w = (*w).max(child_watermark))
+                .or_insert(child_watermark);
+        }
+    }
+
+    /// Records a held post-watermark nested `Completed` answer at `anchor`, pairing it with `id`'s
+    /// causal watermark if already resolved.
+    fn hold_post_watermark_answer(&mut self, id: NativeSessionId, anchor: Anchor) {
+        let watermark = self
+            .watermarks
+            .clear_watermarks
+            .get(&id)
+            .copied()
+            .filter(|&w| self.is_ahead_of_parent(&id, w));
+        self.watermarks
+            .held_answers_before_parent_send
+            .insert(id, HeldAnswer { anchor, watermark });
+    }
+
+    /// Consumes a held-answer record matching `(id, anchor)` and returns whether a same-poll
+    /// `Message(Parent, id)` at or after that held answer's watermark should stay in
+    /// `transcript_running`.
+    fn take_held_answer_preserves_parent_run(
+        &mut self,
+        id: &NativeSessionId,
+        anchor: Option<&Anchor>,
+    ) -> bool {
+        let matched = anchor.is_some_and(|anchor| {
+            self.watermarks
+                .held_answers_before_parent_send
+                .get(id)
+                .is_some_and(|held| held.anchor == *anchor)
+        });
+        if matched {
+            self.watermarks.held_answers_before_parent_send.remove(id);
+        }
+        matched
+            && self
+                .scratch
+                .parent_resumed_after_held_watermark
+                .contains(id)
+    }
+
     /// Clears all watermark state for `id` (used when `id`'s own starter kills it).
     fn drop_watermarks(&mut self, id: &NativeSessionId) {
-        self.start_watermarks.remove(id);
-        self.clear_watermarks.remove(id);
-        self.pre_run_watermarks.remove(id);
-        self.held_answers_before_parent_send.remove(id);
-        self.unresolved_start_deps.remove(id);
-        self.unresolved_clear_deps.remove(id);
+        self.watermarks.start_watermarks.remove(id);
+        self.watermarks.clear_watermarks.remove(id);
+        self.watermarks.pre_run_watermarks.remove(id);
+        self.watermarks.held_answers_before_parent_send.remove(id);
+        self.watermarks.unresolved_start_deps.remove(id);
+        self.watermarks.unresolved_clear_deps.remove(id);
         for popped in &mut self.popped_interrupts {
             popped.re_cut_off_watermark.remove(id);
         }
         for step in &mut self.unread_live {
             step.re_cut_off_watermark.remove(id);
+        }
+    }
+
+    /// Records a pre-interrupt stop for `id` (whose post-interrupt run stays protected by
+    /// `clear_watermarks`), keeping it in `scratch.pre_interrupt_stopped` so a same-poll later
+    /// `kill_all` answer never cancels this earlier interrupt's `Stopped`.
+    fn queue_pre_interrupt_stopped(&mut self, id: NativeSessionId) {
+        if !self.has_unread_live_resume(&id) {
+            self.running_subagents.remove(&id);
+        }
+        if !self.scratch.pre_interrupt_stopped.contains(&id) {
+            self.scratch.pre_interrupt_stopped.push(id);
+        }
+    }
+
+    /// Protects a watermarked descendant during a transcript-only stop, queuing its earlier
+    /// pre-interrupt run into `scratch.pre_interrupt_stopped` if one exists.
+    fn preserve_watermarked_descendant(&mut self, id: &NativeSessionId) {
+        self.scratch.note_resumed(id);
+        if self.has_pre_interrupt_run(id) {
+            self.watermarks.pre_run_watermarks.remove(id);
+            self.queue_pre_interrupt_stopped(id.clone());
+        }
+    }
+
+    /// Handles a `cleared_after_parent_sends` descendant extracted from `resumed_nested` when an
+    /// earlier transcript-only stop hits its ancestor.
+    fn stop_watermarked_resumed_nested(&mut self, desc: NativeSessionId, respect_live_stop: bool) {
+        if self.transcript_running.remove(&desc) {
+            self.watermarks.pre_run_watermarks.remove(&desc);
+            if !respect_live_stop || !self.has_pending_live_stop_before_clear(&desc) {
+                self.queue_pre_interrupt_stopped(desc.clone());
+            }
+        }
+        if !self.has_unread_live_resume(&desc) {
+            self.running_subagents.remove(&desc);
         }
     }
 
@@ -1167,20 +1517,28 @@ impl ChildPollState {
         early_reads: &mut BTreeMap<NativeSessionId, AdapterRead>,
         suppressed_idle: &mut BTreeSet<NativeSessionId>,
     ) {
-        if self.unresolved_start_deps.is_empty() && self.unresolved_clear_deps.is_empty() {
+        if self.watermarks.unresolved_start_deps.is_empty()
+            && self.watermarks.unresolved_clear_deps.is_empty()
+        {
             return;
         }
+        let parents = &self.subagent_parents;
         let mut starters: Vec<NativeSessionId> = self
+            .watermarks
             .unresolved_start_deps
             .values()
-            .chain(self.unresolved_clear_deps.values())
-            .filter_map(|(anc, _)| self.subagent_parents.get(anc).cloned())
-            .filter(|starter| starter != parent)
+            .chain(self.watermarks.unresolved_clear_deps.values())
+            .flat_map(|dep| {
+                iter::successors(parents.get(&dep.ancestor), |cur| parents.get(*cur))
+                    .take(parents.len())
+                    .take_while(|cur| *cur != parent)
+                    .cloned()
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         starters.sort_by_key(|id| ancestor_depth(id, &self.subagent_parents));
-        let mut reached_sends = self.starter_sent_messages.clone();
+        let mut reached_sends = self.watermarks.starter_sent_messages.clone();
         for starter in starters {
             if !early_reads.contains_key(&starter) {
                 let after = self.subagent_cursors.get(&starter);
@@ -1189,33 +1547,23 @@ impl ChildPollState {
                 else {
                     continue;
                 };
-                suppressed_idle.extend(child_read.suppressed_idle.iter().cloned());
+                suppressed_idle.extend(child_read.notes.suppressed_idle.iter().cloned());
                 early_reads.insert(starter.clone(), child_read);
             }
             let Some(child_read) = early_reads.get(&starter) else {
                 continue;
             };
             let starter_parent = self.subagent_parents.get(&starter).cloned();
-            let mut received_from_starter = starter_parent
-                .as_ref()
-                .and_then(|s| child_read.prior_received_messages.get(s))
-                .copied()
-                .unwrap_or(0);
-            let mut sent_counts = child_read.prior_sent_messages.clone();
+            let mut receipts = StarterReceiptTracker::new(starter_parent, &child_read.notes);
+            let mut sent_counts = child_read.notes.prior_sent_messages.clone();
             let mut open_sends: BTreeMap<ToolCallId, NativeSessionId> = BTreeMap::new();
-            let mut deliveries: Vec<(NativeSessionId, usize, usize)> = Vec::new();
+            let mut deliveries: Vec<(NativeSessionId, DeliveryWatermark)> = Vec::new();
             for step in child_read
                 .events
                 .chunk_by(|a, b| a.event.anchor == b.event.anchor)
             {
-                if let Some(anchor) = step.first().and_then(|se| se.event.anchor.as_ref())
-                    && let Some(sender) = child_read.incoming_message_senders.get(anchor)
-                    && starter_parent.as_ref() == Some(sender)
-                {
-                    received_from_starter += 1;
-                }
-                let watermark =
-                    self.conversation_watermark(&starter, parent, received_from_starter);
+                receipts.advance(step, &child_read.notes);
+                let watermark = self.conversation_watermark(&starter, parent, receipts.received);
                 for SessionEvent { event, .. } in step {
                     match &event.kind {
                         EventKind::ToolCallStarted {
@@ -1244,12 +1592,18 @@ impl ChildPollState {
                             if let Some(recipient) = recipient
                                 && self.subagent_parents.get(&recipient) == Some(&starter)
                             {
-                                let idx = {
+                                let delivery = {
                                     let count = sent_counts.entry(recipient.clone()).or_default();
                                     *count += 1;
                                     *count
                                 };
-                                deliveries.push((recipient, idx, watermark));
+                                deliveries.push((
+                                    recipient,
+                                    DeliveryWatermark {
+                                        delivery,
+                                        required_sends: watermark,
+                                    },
+                                ));
                             }
                         }
                         _ => {}
@@ -1262,41 +1616,56 @@ impl ChildPollState {
                     .and_modify(|existing| *existing = (*existing).max(count))
                     .or_insert(count);
             }
-            for (recipient, idx, watermark) in deliveries {
-                self.record_delivery_watermark(&recipient, idx, watermark);
+            for (recipient, entry) in deliveries {
+                self.record_delivery_watermark(&recipient, entry.delivery, entry.required_sends);
             }
         }
-        let lookup = |this: &Self, anc: &NativeSessionId, idx: usize| {
-            this.delivery_watermarks
-                .get(anc)
-                .and_then(|entries| entries.iter().find(|&&(i, _)| i == idx).map(|&(_, w)| w))
+        let lookup = |this: &Self, dep: &StarterDep| {
+            this.watermarks
+                .delivery_watermarks
+                .get(&dep.ancestor)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.delivery == dep.delivery)
+                        .map(|entry| entry.required_sends)
+                })
                 .unwrap_or(0)
         };
         let resolved_starts: Vec<(NativeSessionId, usize)> = self
+            .watermarks
             .unresolved_start_deps
             .iter()
-            .filter(|(_, (anc, idx))| reached_sends.get(anc).copied().unwrap_or(0) >= *idx)
-            .map(|(id, (anc, idx))| (id.clone(), lookup(self, anc, *idx)))
+            .filter(|(_, dep)| {
+                reached_sends.get(&dep.ancestor).copied().unwrap_or(0) >= dep.delivery
+            })
+            .map(|(id, dep)| (id.clone(), lookup(self, dep)))
             .collect();
         for (id, w) in resolved_starts {
-            self.unresolved_start_deps.remove(&id);
+            self.watermarks.unresolved_start_deps.remove(&id);
             if w > 0 && self.is_ahead_of_parent(&id, w) {
-                self.start_watermarks.insert(id.clone(), w);
+                self.watermarks.start_watermarks.insert(id.clone(), w);
                 self.note_clear_watermark(&id, w);
             }
         }
         let resolved_clears: Vec<(NativeSessionId, usize)> = self
+            .watermarks
             .unresolved_clear_deps
             .iter()
-            .filter(|(_, (anc, idx))| reached_sends.get(anc).copied().unwrap_or(0) >= *idx)
-            .map(|(id, (anc, idx))| (id.clone(), lookup(self, anc, *idx)))
+            .filter(|(_, dep)| {
+                reached_sends.get(&dep.ancestor).copied().unwrap_or(0) >= dep.delivery
+            })
+            .map(|(id, dep)| (id.clone(), lookup(self, dep)))
             .collect();
         for (id, w) in resolved_clears {
-            self.unresolved_clear_deps.remove(&id);
+            self.watermarks.unresolved_clear_deps.remove(&id);
+            if let Some(held) = self.watermarks.held_answers_before_parent_send.get_mut(&id) {
+                held.watermark = Some(w);
+            }
             if w > 0 && self.is_ahead_of_parent(&id, w) {
                 self.note_clear_watermark(&id, w);
             } else if !self.cleared_after_parent_sends(&id) {
-                self.pre_run_watermarks.remove(&id);
+                self.watermarks.pre_run_watermarks.remove(&id);
             }
         }
     }
@@ -1308,9 +1677,9 @@ impl ChildPollState {
         ids: impl IntoIterator<Item = &'a NativeSessionId>,
     ) {
         for id in ids {
-            if self.clear_watermarks.remove(id).is_some() {
-                self.start_watermarks.remove(id);
-                self.pre_run_watermarks.remove(id);
+            if self.watermarks.clear_watermarks.remove(id).is_some() {
+                self.watermarks.start_watermarks.remove(id);
+                self.watermarks.pre_run_watermarks.remove(id);
                 self.insert_cut_off_nested(id.clone());
                 self.fold_unawaited_nested_into_stop(id, self.has_active_stopped_nested_run(id));
                 if !self.has_active_stopped_nested_run(id)
@@ -1327,24 +1696,27 @@ impl ChildPollState {
     /// settling any watermarked nested clears and direct wakes whose watermark has been reached.
     fn advance_parent_sends(&mut self, top: &NativeSessionId, new_sends: usize) {
         if self
+            .watermarks
             .direct_wake_watermarks
             .get(top)
             .is_some_and(|&w| w <= new_sends)
         {
-            self.direct_wake_watermarks.remove(top);
+            self.watermarks.direct_wake_watermarks.remove(top);
         }
         let parents = &self.subagent_parents;
-        self.start_watermarks
+        self.watermarks
+            .start_watermarks
             .retain(|id, w| top_level_ancestor(id, parents) != Some(top) || *w > new_sends);
         let reached_clears: Vec<NativeSessionId> = self
+            .watermarks
             .clear_watermarks
             .iter()
             .filter(|(id, w)| top_level_ancestor(id, parents) == Some(top) && **w <= new_sends)
             .map(|(id, _)| id.clone())
             .collect();
         for id in reached_clears {
-            self.clear_watermarks.remove(&id);
-            self.pre_run_watermarks.remove(&id);
+            self.watermarks.clear_watermarks.remove(&id);
+            self.watermarks.pre_run_watermarks.remove(&id);
             self.stale_for_starter_wake.remove(&id);
             let re_interrupted = self
                 .popped_interrupts
@@ -1370,10 +1742,12 @@ impl ChildPollState {
     /// Whether a nested `Completed` answer for `id` must wait for `Parent` to settle a possible
     /// pre-interrupt run before being emitted.
     fn should_hold_post_watermark_answer(&self, id: &NativeSessionId) -> bool {
-        let Some(&clear_w) = self.clear_watermarks.get(id) else {
-            return false;
-        };
-        if !self.is_ahead_of_parent(id, clear_w) || self.started_after_parent_sends(id) {
+        let has_pending_clear = self.cleared_after_parent_sends(id)
+            || self.watermarks.unresolved_clear_deps.contains_key(id);
+        if !has_pending_clear
+            || self.started_after_parent_sends(id)
+            || self.watermarks.unresolved_start_deps.contains_key(id)
+        {
             return false;
         }
         let has_pre_prompt_live_resume = self
@@ -1437,7 +1811,7 @@ impl ChildPollState {
         self.pending_clear_child_killed
             .retain(|id| !re_cut_off.contains(id));
         for id in &nested {
-            self.pre_run_watermarks.remove(id);
+            self.watermarks.pre_run_watermarks.remove(id);
             // Even if an earlier poll also read a parent `send_message`, it arrived while this
             // `running_nested` run was still active and counts as one run.
             let mut run = StoppedNestedRun::running_in_starter();
@@ -1446,7 +1820,7 @@ impl ChildPollState {
             self.fold_unawaited_nested_into_stop(id, true);
         }
         for id in &stopped_direct_nested {
-            self.pre_run_watermarks.remove(id);
+            self.watermarks.pre_run_watermarks.remove(id);
             if !nested.contains(id) {
                 if self.is_cleared_later(id) {
                     let _ = self.post_clear_stopped_nested_run_mut(id);
@@ -1750,8 +2124,17 @@ impl ChildPollState {
             count.begin_from_parent();
         }
         if keep_running {
-            if nested {
-                self.scratch.parent_resumed_in_poll.insert(id.clone());
+            if nested
+                && self
+                    .watermarks
+                    .held_answers_before_parent_send
+                    .get(&id)
+                    .and_then(|held| held.watermark)
+                    .is_some_and(|w| self.parent_sends_for(&id) >= w)
+            {
+                self.scratch
+                    .parent_resumed_after_held_watermark
+                    .insert(id.clone());
             }
             self.transcript_running.insert(id);
         }
@@ -1778,6 +2161,7 @@ impl ChildPollState {
             }
         }
         let watermark_cleared: Vec<NativeSessionId> = self
+            .watermarks
             .clear_watermarks
             .keys()
             .filter(|id| self.cleared_after_parent_sends(id))
@@ -1869,25 +2253,16 @@ impl ChildPollState {
             else {
                 continue;
             };
-            suppressed_idle.extend(child_read.suppressed_idle.iter().cloned());
+            suppressed_idle.extend(child_read.notes.suppressed_idle.iter().cloned());
             let starter = self.subagent_parents.get(&conversation).cloned();
-            let mut received_from_starter = starter
-                .as_ref()
-                .and_then(|s| child_read.prior_received_messages.get(s))
-                .copied()
-                .unwrap_or(0);
+            let mut receipts = StarterReceiptTracker::new(starter, &child_read.notes);
             for step in child_read
                 .events
                 .chunk_by(|a, b| a.event.anchor == b.event.anchor)
             {
-                if let Some(anchor) = step.first().and_then(|se| se.event.anchor.as_ref())
-                    && let Some(sender) = child_read.incoming_message_senders.get(anchor)
-                    && starter.as_ref() == Some(sender)
-                {
-                    received_from_starter += 1;
-                }
+                receipts.advance(step, &child_read.notes);
                 let watermark =
-                    self.conversation_watermark(&conversation, parent, received_from_starter);
+                    self.conversation_watermark(&conversation, parent, receipts.received);
                 for SessionEvent { event, .. } in step {
                     if let EventKind::SubagentStarted { subagent, .. } = &event.kind {
                         let id = NativeSessionId::new(subagent.as_str());
@@ -1896,7 +2271,9 @@ impl ChildPollState {
                         if watermark > 0 {
                             self.record_delivery_watermark(&id, 0, watermark);
                             if self.is_ahead_of_parent(&id, watermark) {
-                                self.start_watermarks.insert(id.clone(), watermark);
+                                self.watermarks
+                                    .start_watermarks
+                                    .insert(id.clone(), watermark);
                                 self.note_clear_watermark(&id, watermark);
                             }
                         }
@@ -1940,9 +2317,9 @@ impl ChildPollState {
                 self.drop_pending_cleared_cut_off(id);
             }
             for id in &step.re_cut_off_watermark {
-                self.clear_watermarks.remove(id);
-                self.start_watermarks.remove(id);
-                self.pre_run_watermarks.remove(id);
+                self.watermarks.clear_watermarks.remove(id);
+                self.watermarks.start_watermarks.remove(id);
+                self.watermarks.pre_run_watermarks.remove(id);
             }
         }
         if step.prompt.is_some() {
@@ -2578,21 +2955,12 @@ impl ChildPollState {
                 self.interrupted_nested
                     .retain(|nested| !has_ancestor(nested, parents, |ancestor| ancestor == &id));
             }
-            let mut pre_interrupt_resumed_stops = Vec::new();
             if !in_popped_interrupt {
                 for desc in self.started_descendants(&id) {
                     if self.started_after_parent_sends(&desc) {
                         self.scratch.note_resumed(&desc);
-                        continue;
-                    }
-                    if self.cleared_after_parent_sends(&desc) {
-                        self.scratch.note_resumed(&desc);
-                        if self.has_pre_interrupt_run(&desc) {
-                            self.pre_run_watermarks.remove(&desc);
-                            if !pre_interrupt_resumed_stops.contains(&desc) {
-                                pre_interrupt_resumed_stops.push(desc);
-                            }
-                        }
+                    } else if self.cleared_after_parent_sends(&desc) {
+                        self.preserve_watermarked_descendant(&desc);
                     }
                 }
             }
@@ -2618,15 +2986,7 @@ impl ChildPollState {
             let mut settled_resumed = Vec::new();
             for desc in ended_resumed {
                 if self.cleared_after_parent_sends(&desc) {
-                    if self.transcript_running.remove(&desc) {
-                        self.pre_run_watermarks.remove(&desc);
-                        if !pre_interrupt_resumed_stops.contains(&desc) {
-                            pre_interrupt_resumed_stops.push(desc.clone());
-                        }
-                    }
-                    if !self.has_unread_live_resume(&desc) {
-                        self.running_subagents.remove(&desc);
-                    }
+                    self.stop_watermarked_resumed_nested(desc, false);
                     continue;
                 }
                 if self.is_cleared_later(&desc) {
@@ -2645,14 +3005,6 @@ impl ChildPollState {
                 }
                 settled_resumed.push(desc);
             }
-            for desc in pre_interrupt_resumed_stops {
-                if !self.has_unread_live_resume(&desc) {
-                    self.running_subagents.remove(&desc);
-                }
-                if !self.scratch.pre_interrupt_stopped.contains(&desc) {
-                    self.scratch.pre_interrupt_stopped.push(desc);
-                }
-            }
             let mut nested = starter_running;
             nested.extend(settled_resumed);
             self.queue_stopped_parent_descendants(nested, parent_finished, killed_descendants);
@@ -2670,6 +3022,7 @@ impl ChildPollState {
                 }
             }
             let woken_after_sends = self
+                .watermarks
                 .direct_wake_watermarks
                 .get(&id)
                 .is_some_and(|&w| self.is_ahead_of_parent(&id, w));
@@ -2707,17 +3060,7 @@ impl ChildPollState {
             let mut settled = Vec::new();
             for desc in ended_resumed {
                 if self.cleared_after_parent_sends(&desc) {
-                    if self.transcript_running.remove(&desc) {
-                        self.pre_run_watermarks.remove(&desc);
-                        if !self.has_pending_live_stop_before_clear(&desc)
-                            && !self.scratch.pre_interrupt_stopped.contains(&desc)
-                        {
-                            self.scratch.pre_interrupt_stopped.push(desc.clone());
-                        }
-                    }
-                    if !self.has_unread_live_resume(&desc) {
-                        self.running_subagents.remove(&desc);
-                    }
+                    self.stop_watermarked_resumed_nested(desc, true);
                     continue;
                 }
                 if self.is_cleared_later(&desc) {
@@ -2967,16 +3310,9 @@ impl ChildPollState {
                 self.drop_pending_cleared_cut_off(id);
             }
         }
-        let mut pre_interrupt_resumed_stops = Vec::new();
         for id in &to_cut_off {
             if self.cleared_after_parent_sends(id) {
-                self.scratch.note_resumed(id);
-                if self.has_pre_interrupt_run(id) {
-                    self.pre_run_watermarks.remove(id);
-                    if !pre_interrupt_resumed_stops.contains(id) {
-                        pre_interrupt_resumed_stops.push(id.clone());
-                    }
-                }
+                self.preserve_watermarked_descendant(id);
             }
         }
         let starter_running: Vec<NativeSessionId> = self
@@ -3002,15 +3338,7 @@ impl ChildPollState {
                 continue;
             }
             if self.cleared_after_parent_sends(&desc) {
-                if self.transcript_running.remove(&desc) {
-                    self.pre_run_watermarks.remove(&desc);
-                    if !pre_interrupt_resumed_stops.contains(&desc) {
-                        pre_interrupt_resumed_stops.push(desc.clone());
-                    }
-                }
-                if !self.has_unread_live_resume(&desc) {
-                    self.running_subagents.remove(&desc);
-                }
+                self.stop_watermarked_resumed_nested(desc, false);
                 continue;
             }
             if self.is_cleared_later(&desc) {
@@ -3025,14 +3353,6 @@ impl ChildPollState {
                 && !self.running_nested.contains(&desc)
             {
                 ended_resumed.push(desc);
-            }
-        }
-        for desc in pre_interrupt_resumed_stops {
-            if !self.has_unread_live_resume(&desc) {
-                self.running_subagents.remove(&desc);
-            }
-            if !self.scratch.pre_interrupt_stopped.contains(&desc) {
-                self.scratch.pre_interrupt_stopped.push(desc);
             }
         }
         let mut settled = Vec::new();
@@ -3086,6 +3406,7 @@ impl ChildPollState {
             {
                 let was_already_stopped = self.stopped_subagents.contains(&id);
                 let woken_after_sends = self
+                    .watermarks
                     .direct_wake_watermarks
                     .get(&id)
                     .is_some_and(|&w| self.is_ahead_of_parent(&id, w));
@@ -4243,6 +4564,7 @@ impl ChildPollState {
         let mut cut_off = self.cut_off_nested.clone();
         let mut pending_cleared = self.pending_cleared_cut_off_nested.clone();
         let mut watermark_cleared: BTreeSet<NativeSessionId> = self
+            .watermarks
             .clear_watermarks
             .keys()
             .filter(|id| {
@@ -4817,14 +5139,7 @@ impl ChildPollState {
             if !self.take_unawaited_direct_answer(conversation) {
                 self.running_subagents.insert(conversation.clone());
                 self.transcript_running.insert(conversation.clone());
-                if wake.child_watermark > 0
-                    && self.is_ahead_of_parent(conversation, wake.child_watermark)
-                {
-                    self.direct_wake_watermarks
-                        .entry(conversation.clone())
-                        .and_modify(|w| *w = (*w).max(wake.child_watermark))
-                        .or_insert(wake.child_watermark);
-                }
+                self.note_direct_wake_watermark(conversation, wake.child_watermark);
             }
             self.woken_for_idle_report.insert(conversation.clone());
             self.clear_cut_off_awaiting_under_after_wake(conversation);
@@ -5132,9 +5447,10 @@ impl AgyAdapter {
                     ) {
                         Ok(parent_read) => {
                             let read = parent_read.events;
-                            let handled_prompt_stops = parent_read.handled_prompt_stops;
-                            next.parent_sent_messages = parent_read.prior_sent_messages;
-                            suppressed_idle.extend(parent_read.suppressed_idle);
+                            let handled_prompt_stops = parent_read.notes.handled_prompt_stops;
+                            next.watermarks.parent_sent_messages =
+                                parent_read.notes.prior_sent_messages;
+                            suppressed_idle.extend(parent_read.notes.suppressed_idle);
                             early_reads = next.register_messaged_starts(
                                 reader,
                                 &parent,
@@ -5233,17 +5549,7 @@ impl AgyAdapter {
                                                     && let Some(recipient) = call.recipient()
                                                 {
                                                     let id = NativeSessionId::new(recipient);
-                                                    let new_sends = {
-                                                        let count = next
-                                                            .parent_sent_messages
-                                                            .entry(id.clone())
-                                                            .or_default();
-                                                        *count += 1;
-                                                        *count
-                                                    };
-                                                    if !is_nested(&id, &next.subagent_parents) {
-                                                        next.advance_parent_sends(&id, new_sends);
-                                                    }
+                                                    next.note_parent_send_completed(&id);
                                                 }
                                                 if live_call.is_none()
                                                     && *status == ToolCallStatus::Completed
@@ -5594,7 +5900,7 @@ impl AgyAdapter {
                             .flat_map(|popped| std::mem::take(&mut popped.re_cut_off_watermark))
                             .collect();
                         next.clear_re_cut_off_watermark(&re_cut_off_wm);
-                        next.held_answers_before_parent_send.clear();
+                        next.watermarks.held_answers_before_parent_send.clear();
                         if let Some(last) = next.unread_live.len().checked_sub(1) {
                             // No transcript step is left to wait for.
                             next.reach_through(last, &mut parent_finished, false);
@@ -5632,7 +5938,8 @@ impl AgyAdapter {
                     None => reader
                         .read_for_adapter(&conversation, after, &next.woken_for_idle_report)
                         .inspect(|child_read| {
-                            suppressed_idle.extend(child_read.suppressed_idle.iter().cloned());
+                            suppressed_idle
+                                .extend(child_read.notes.suppressed_idle.iter().cloned());
                         }),
                 };
                 let child_read = match read {
@@ -5653,24 +5960,25 @@ impl AgyAdapter {
                     }
                 };
                 let starter = next.subagent_parents.get(&conversation).cloned();
-                let mut child_sent_messages = child_read.prior_sent_messages;
-                let mut received_from_starter = starter
-                    .as_ref()
-                    .and_then(|s| child_read.prior_received_messages.get(s))
-                    .copied()
-                    .unwrap_or(0);
-                let incoming_message_senders = child_read.incoming_message_senders;
-                let read = child_read.events;
+                let mut child_sent_messages = child_read.notes.prior_sent_messages.clone();
+                let mut receipts = StarterReceiptTracker::new(starter.clone(), &child_read.notes);
                 let mut child_finished = Vec::new();
-                for step in read.chunk_by(|a, b| a.event.anchor == b.event.anchor) {
-                    if let Some(anchor) = step.first().and_then(|se| se.event.anchor.as_ref())
-                        && let Some(sender) = incoming_message_senders.get(anchor)
-                        && starter.as_ref() == Some(sender)
+                for step in child_read
+                    .events
+                    .chunk_by(|a, b| a.event.anchor == b.event.anchor)
+                {
+                    if receipts.advance(step, &child_read.notes)
+                        && let Some(starter) = starter.as_ref()
                     {
-                        received_from_starter += 1;
+                        next.note_incoming_starter_message(
+                            &conversation,
+                            starter,
+                            receipts.starter_sends_needed(),
+                            &stopped_in_poll,
+                        );
                     }
                     let current_watermark =
-                        next.conversation_watermark(&conversation, &parent, received_from_starter);
+                        next.conversation_watermark(&conversation, &parent, receipts.received);
                     if !live_ended
                         && let Some(held_id) = step.iter().find_map(|se| match &se.event.kind {
                             EventKind::SubagentFinished {
@@ -5685,7 +5993,7 @@ impl AgyAdapter {
                         })
                     {
                         if let Some(anchor) = step.first().and_then(|se| se.event.anchor.clone()) {
-                            next.held_answers_before_parent_send.insert(held_id, anchor);
+                            next.hold_post_watermark_answer(held_id, anchor);
                         }
                         read_ok.remove(&conversation);
                         break;
@@ -5729,15 +6037,6 @@ impl AgyAdapter {
                                         *count += 1;
                                         *count
                                     };
-                                    next.starter_sent_messages
-                                        .entry(recipient.clone())
-                                        .and_modify(|c| *c = (*c).max(delivery_idx))
-                                        .or_insert(delivery_idx);
-                                    next.record_delivery_watermark(
-                                        &recipient,
-                                        delivery_idx,
-                                        current_watermark,
-                                    );
                                     let deferred_by_post_prompt_send = next
                                         .should_defer_post_prompt_send(
                                             &sender,
@@ -5768,6 +6067,14 @@ impl AgyAdapter {
                                     next.stopped_by_starter.remove(&recipient);
                                     next.woken_for_idle_report.remove(&recipient);
                                     next.scratch.answered_in_poll.remove(&recipient);
+                                    next.note_starter_send_watermark(
+                                        &sender,
+                                        &recipient,
+                                        delivery_idx,
+                                        current_watermark,
+                                        receipts.starter_sends_needed(),
+                                        is_pre_stop,
+                                    );
                                     if is_pre_stop {
                                         let from_idle = next.stopped_while_idle.contains(&sender);
                                         if !from_idle {
@@ -5801,58 +6108,6 @@ impl AgyAdapter {
                                         }
                                     } else {
                                         // A stop still in `unread_live` applies again once it is reached.
-                                        let starter_sends_needed =
-                                            received_from_starter.saturating_sub(1);
-                                        let has_unresolved_starter_send =
-                                            is_nested(&sender, &next.subagent_parents)
-                                                && starter_sends_needed
-                                                    > next
-                                                        .starter_sent_messages
-                                                        .get(&sender)
-                                                        .copied()
-                                                        .unwrap_or(0);
-                                        if current_watermark > 0
-                                            && next
-                                                .is_ahead_of_parent(&recipient, current_watermark)
-                                        {
-                                            let prev_w = next
-                                                .clear_watermarks
-                                                .get(&recipient)
-                                                .or_else(|| next.start_watermarks.get(&recipient))
-                                                .copied()
-                                                .unwrap_or(0);
-                                            let had_active_run =
-                                                next.running_nested.contains(&recipient)
-                                                    || next.transcript_running.contains(&recipient);
-                                            if had_active_run && prev_w < current_watermark {
-                                                next.pre_run_watermarks
-                                                    .entry(recipient.clone())
-                                                    .or_insert(prev_w);
-                                            }
-                                            next.note_clear_watermark(
-                                                &recipient,
-                                                current_watermark,
-                                            );
-                                        }
-                                        if has_unresolved_starter_send {
-                                            let prev_w = next
-                                                .clear_watermarks
-                                                .get(&recipient)
-                                                .or_else(|| next.start_watermarks.get(&recipient))
-                                                .copied()
-                                                .unwrap_or(0);
-                                            if next.running_nested.contains(&recipient)
-                                                || next.transcript_running.contains(&recipient)
-                                            {
-                                                next.pre_run_watermarks
-                                                    .entry(recipient.clone())
-                                                    .or_insert(prev_w);
-                                            }
-                                            next.unresolved_clear_deps.insert(
-                                                recipient.clone(),
-                                                (sender.clone(), starter_sends_needed),
-                                            );
-                                        }
                                         next.scratch.unawaited_stopped_answers.remove(&recipient);
                                         if next.stopped_while_idle.remove(&sender) {
                                             next.clear_direct_unawaited_debt(&sender);
@@ -5965,42 +6220,23 @@ impl AgyAdapter {
                                     &mut visited,
                                     &mut queue,
                                 );
-                                next.record_delivery_watermark(&id, 0, current_watermark);
+                                let is_pre_stop =
+                                    next.is_pre_stop(&conversation, &id, &stopped_in_poll);
                                 next.note_child_start_cut_off(
                                     &conversation,
                                     &id,
                                     &stopped_in_poll,
                                     &stopped_by_child,
                                 );
-                                if !next.is_pre_stop(&conversation, &id, &stopped_in_poll) {
-                                    if current_watermark > 0
-                                        && next.is_ahead_of_parent(&id, current_watermark)
-                                    {
-                                        next.start_watermarks.insert(id.clone(), current_watermark);
-                                        next.note_clear_watermark(&id, current_watermark);
-                                    }
-                                    let starter_sends_needed =
-                                        received_from_starter.saturating_sub(1);
-                                    if is_nested(&conversation, &next.subagent_parents)
-                                        && starter_sends_needed
-                                            > next
-                                                .starter_sent_messages
-                                                .get(&conversation)
-                                                .copied()
-                                                .unwrap_or(0)
-                                    {
-                                        next.unresolved_start_deps.insert(
-                                            id.clone(),
-                                            (conversation.clone(), starter_sends_needed),
-                                        );
-                                        next.unresolved_clear_deps.insert(
-                                            id.clone(),
-                                            (conversation.clone(), starter_sends_needed),
-                                        );
-                                    }
-                                    if next.stopped_while_idle.remove(&conversation) {
-                                        next.clear_direct_unawaited_debt(&conversation);
-                                    }
+                                next.note_child_start_watermark(
+                                    &conversation,
+                                    &id,
+                                    current_watermark,
+                                    receipts.starter_sends_needed(),
+                                    is_pre_stop,
+                                );
+                                if !is_pre_stop && next.stopped_while_idle.remove(&conversation) {
+                                    next.clear_direct_unawaited_debt(&conversation);
                                 }
                                 if let Some(runs) = next.scratch.starter_answer_runs.get_mut(&id) {
                                     runs.begin_in_starter();
@@ -6120,19 +6356,11 @@ impl AgyAdapter {
                                             }
                                         }
                                     } else {
-                                        let was_held_before_parent_send =
-                                            session_event.event.anchor.as_ref().is_some_and(
-                                                |anchor| {
-                                                    next.held_answers_before_parent_send
-                                                        .get(&id)
-                                                        .is_some_and(|held| held == anchor)
-                                                },
+                                        let preserve_parent_run = next
+                                            .take_held_answer_preserves_parent_run(
+                                                &id,
+                                                session_event.event.anchor.as_ref(),
                                             );
-                                        if was_held_before_parent_send {
-                                            next.held_answers_before_parent_send.remove(&id);
-                                        }
-                                        let preserve_parent_run = was_held_before_parent_send
-                                            && next.scratch.parent_resumed_in_poll.contains(&id);
                                         let was_transcript_running = if preserve_parent_run {
                                             false
                                         } else {
@@ -6176,12 +6404,7 @@ impl AgyAdapter {
                                     if !keep_woken_for_idle {
                                         next.woken_for_idle_report.remove(&id);
                                     }
-                                    let child_watermark = next
-                                        .clear_watermarks
-                                        .get(&id)
-                                        .or_else(|| next.start_watermarks.get(&id))
-                                        .copied()
-                                        .unwrap_or(0);
+                                    let child_watermark = next.current_watermark_for(&id);
                                     next.wake_starter_from_answer(
                                         &conversation,
                                         AnswerWake {

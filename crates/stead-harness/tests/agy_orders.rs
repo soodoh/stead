@@ -3328,6 +3328,143 @@ fn a_late_transcript_only_interrupt_does_not_stop_a_deep_subagent_read_before_ch
 }
 
 #[test]
+fn held_answer_does_not_preserve_a_pre_answer_parent_message_run_after_a_steer() {
+    // Idle `nested` receives `Message(Parent, Nested)`, then a steer `Prompt` +
+    // `Message(Parent, Child)` + `Message(Child, Nested)` + `Answer(Nested)` (no interrupt).
+    // Poll 2 holds `Answer(Nested)`; Poll 3 reads the pre-answer `Message(Parent, Nested)` and
+    // releases `Answer(Nested)`, which must clear `nested`'s run so a later left-out `KillAll`
+    // does not emit a false `Nested Stopped`.
+    for send_nested_live in [true, false] {
+        play(&[
+            Do(Start(Child)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Write(Child),
+            Do(Start(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Do(Answer(Nested)),
+            Write(Child),
+            Poll,
+            Do(Message(Parent, Nested)),
+            if send_nested_live { Live } else { LeaveOut },
+            Do(Prompt),
+            Live,
+            Do(Message(Parent, Child)),
+            Live,
+            Do(Message(Child, Nested)),
+            Do(Answer(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Write(Nested),
+            Poll,
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Poll,
+            Do(KillAll(Parent)),
+            LeaveOut,
+            Write(Parent),
+            Write(Parent),
+            Poll,
+        ]);
+    }
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_does_not_stop_an_idle_nested_woken_by_deep_before_child_resume()
+{
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_orders_deep_stopped_before_post_interrupt_answer_before_child_resume()
+ {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Do(Message(Nested, Deep)),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
 fn a_late_canceled_interrupt_does_not_stop_an_idle_child_woken_by_a_post_interrupt_nested_answer() {
     play(&[
         Do(Start(Child)),

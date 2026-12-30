@@ -46,7 +46,7 @@
 //! than before it), a conversation read between the two shows that prompt as part of the old
 //! Turn, and a catch-up from that prompt doesn't correct it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -84,11 +84,7 @@ const RUNNING_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// Result of [`AgyReader::read_for_adapter`].
 struct AdapterRead {
     events: Vec<SessionEvent>,
-    suppressed_idle: BTreeSet<NativeSessionId>,
-    handled_prompt_stops: BTreeSet<Anchor>,
-    prior_sent_messages: BTreeMap<NativeSessionId, usize>,
-    prior_received_messages: BTreeMap<NativeSessionId, usize>,
-    incoming_message_senders: BTreeMap<Anchor, NativeSessionId>,
+    notes: events::AdapterNotes,
 }
 
 /// Reads the conversations in one agy data directory.
@@ -245,14 +241,9 @@ impl AgyReader {
                 events.extend(mapped);
             }
         }
-        let notes = mapper.into_adapter_notes();
         Ok(AdapterRead {
             events,
-            suppressed_idle: notes.suppressed_idle,
-            handled_prompt_stops: notes.handled_prompt_stops,
-            prior_sent_messages: notes.prior_sent_messages,
-            prior_received_messages: notes.prior_received_messages,
-            incoming_message_senders: notes.incoming_message_senders,
+            notes: mapper.into_adapter_notes(),
         })
     }
 }

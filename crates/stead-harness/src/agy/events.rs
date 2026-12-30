@@ -58,20 +58,8 @@ pub(super) struct Mapper<'a> {
     /// is allowed through because another conversation woke or resumed them without an intervening
     /// `send_message` in this transcript.
     allow_idle_for: BTreeSet<SubagentScope>,
-    /// Subagents whose new (`is_new`) `sender=system` idle report was suppressed by
-    /// `completed_by_message` during this read.
-    suppressed_idle: BTreeSet<NativeSessionId>,
-    /// Step anchors of new (`is_new`) stop notices whose preceding `UserInput` already closed the
-    /// interrupted Turn (`stop_handled_by_prompt == true`).
-    handled_prompt_stops: BTreeSet<Anchor>,
-    /// Count of succeeded `send_message` calls per recipient in records at or before `after`.
-    prior_sent_messages: BTreeMap<NativeSessionId, usize>,
-    /// Count of incoming conversation `SYSTEM_MESSAGE` records per sender in records at or before
-    /// `after` (for Subagent conversations).
-    prior_received_messages: BTreeMap<NativeSessionId, usize>,
-    /// Sender conversation of each new (`is_new`) incoming conversation `SYSTEM_MESSAGE` step
-    /// (for Subagent conversations), keyed by step anchor.
-    incoming_message_senders: BTreeMap<Anchor, NativeSessionId>,
+    /// Per-read notes returned by [`Self::into_adapter_notes`].
+    notes: AdapterNotes,
     /// Whether the preceding `UserInput` already ended the previous Turn using trailing stop
     /// notice(s) in the current run of `SystemMessage` records.
     stop_handled_by_prompt: bool,
@@ -109,11 +97,7 @@ impl<'a> Mapper<'a> {
             running: BTreeSet::new(),
             completed_by_message: BTreeSet::new(),
             allow_idle_for: BTreeSet::new(),
-            suppressed_idle: BTreeSet::new(),
-            handled_prompt_stops: BTreeSet::new(),
-            prior_sent_messages: BTreeMap::new(),
-            prior_received_messages: BTreeMap::new(),
-            incoming_message_senders: BTreeMap::new(),
+            notes: AdapterNotes::default(),
             stop_handled_by_prompt: false,
             usage: Usage::default(),
             anchor: None,
@@ -131,13 +115,7 @@ impl<'a> Mapper<'a> {
     }
 
     pub fn into_adapter_notes(self) -> AdapterNotes {
-        AdapterNotes {
-            suppressed_idle: self.suppressed_idle,
-            handled_prompt_stops: self.handled_prompt_stops,
-            prior_sent_messages: self.prior_sent_messages,
-            prior_received_messages: self.prior_received_messages,
-            incoming_message_senders: self.incoming_message_senders,
-        }
+        self.notes
     }
 
     /// Returns the events of the next record, which `later` follow. `is_new` is true for records
@@ -279,6 +257,7 @@ impl<'a> Mapper<'a> {
                 "send_message" => {
                     if !is_new && let Some(recipient) = call.args["Recipient"].as_str() {
                         *self
+                            .notes
                             .prior_sent_messages
                             .entry(NativeSessionId::new(recipient))
                             .or_default() += 1;
@@ -401,7 +380,8 @@ impl<'a> Mapper<'a> {
             {
                 self.complete_subagent(subagent, response);
             } else if is_new {
-                self.suppressed_idle
+                self.notes
+                    .suppressed_idle
                     .insert(NativeSessionId::new(subagent.as_str()));
             }
         } else if self.scope.is_some() && is_conversation(sender) {
@@ -409,10 +389,16 @@ impl<'a> Mapper<'a> {
             let sender_id = NativeSessionId::new(sender);
             if is_new {
                 if let Some(anchor) = self.anchor.clone() {
-                    self.incoming_message_senders.insert(anchor, sender_id);
+                    self.notes
+                        .incoming_message_senders
+                        .insert(anchor, sender_id);
                 }
             } else {
-                *self.prior_received_messages.entry(sender_id).or_default() += 1;
+                *self
+                    .notes
+                    .prior_received_messages
+                    .entry(sender_id)
+                    .or_default() += 1;
             }
             self.user_message(text);
         } else {
@@ -424,7 +410,7 @@ impl<'a> Mapper<'a> {
             if is_stop {
                 if self.stop_handled_by_prompt {
                     if is_new && let Some(anchor) = self.anchor.clone() {
-                        self.handled_prompt_stops.insert(anchor);
+                        self.notes.handled_prompt_stops.insert(anchor);
                     }
                 } else {
                     self.finish_turn(TurnOutcome::Interrupted);
