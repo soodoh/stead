@@ -57,6 +57,9 @@ expression: read(file.path())
       "conversation_side": "beside"
     }
   },
+  "dismissed_suggestions": {
+    "thread-1": "Run the test suite"
+  },
   "hints_shown": [
     "option_as_alt"
   ],
