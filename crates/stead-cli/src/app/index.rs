@@ -18,13 +18,14 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
+use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
 use stead_protocol::thread::{HarnessCommand, Thread, ThreadState};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
 use crate::config::ProjectKey;
 use crate::text::created_at;
@@ -51,6 +52,8 @@ pub(crate) struct ThreadRecord {
     pub(crate) empty: bool,
     /// The text in its composer.
     pub(crate) draft: Option<String>,
+    /// The files in its composer.
+    pub(crate) draft_attachments: Vec<StoredAttachment>,
     pub(crate) tags: Vec<String>,
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
@@ -140,8 +143,38 @@ pub(crate) struct NeedsYouRecord {
 /// What the shell shows of a `git_status` record, whose key is a Thread's id or a Project's.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-struct GitStatusRecord {
-    pull_request: Option<PullRequest>,
+pub(crate) struct GitStatusRecord {
+    /// None while `HEAD` is detached.
+    pub(crate) branch: Option<String>,
+    pub(crate) dirty_count: u64,
+    /// None without an upstream, as is `behind`.
+    pub(crate) ahead: Option<u64>,
+    pub(crate) behind: Option<u64>,
+    pub(crate) pull_request: Option<PullRequest>,
+}
+
+/// What the shell shows of a `thread_links` record, whose key is the Thread's id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct ThreadLinksRecord {
+    pull_requests: Vec<PullRequestCard>,
+}
+
+/// A pull request that a Thread is linked to. What only the forge can say may be missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct PullRequestCard {
+    pub(crate) url: String,
+    /// As `owner/name`.
+    pub(crate) repository: String,
+    pub(crate) number: u64,
+    pub(crate) title: Option<String>,
+    pub(crate) state: Option<PullRequestState>,
+    pub(crate) failing_checks: Vec<String>,
+    /// The protocol's `ReviewDecision` by its name.
+    pub(crate) review_decision: Option<String>,
+    /// The protocol's `Mergeability` by its name.
+    pub(crate) mergeability: Option<String>,
 }
 
 /// A Thread's pull request.
@@ -256,6 +289,7 @@ pub(crate) struct Index {
     projects: BTreeMap<String, ProjectRecord>,
     needs_you: BTreeMap<String, NeedsYouRecord>,
     git_status: BTreeMap<String, GitStatusRecord>,
+    thread_links: BTreeMap<String, ThreadLinksRecord>,
     terminals: BTreeMap<TerminalId, TerminalRecord>,
     /// By the ids of their Projects.
     open_items: BTreeMap<String, OpenItemsRecord>,
@@ -281,6 +315,7 @@ impl Index {
         self.projects = all(records, "project", str::to_owned);
         self.needs_you = all(records, "needs_you", str::to_owned);
         self.git_status = all(records, "git_status", str::to_owned);
+        self.thread_links = all(records, THREAD_LINKS_RECORD_KIND, str::to_owned);
         self.terminals = all(records, TERMINAL_RECORD_KIND, |id| TerminalId::new(id));
         self.open_items = all(records, OPEN_ITEMS_RECORD_KIND, str::to_owned);
         self.is_live = !threads.is_empty() || !self.projects.is_empty();
@@ -323,6 +358,7 @@ impl Index {
             "project" => set(&mut self.projects, key.clone(), value),
             "needs_you" => set(&mut self.needs_you, key.clone(), value),
             "git_status" => set(&mut self.git_status, key.clone(), value),
+            THREAD_LINKS_RECORD_KIND => set(&mut self.thread_links, key.clone(), value),
             TERMINAL_RECORD_KIND => set(&mut self.terminals, TerminalId::new(key), value),
             OPEN_ITEMS_RECORD_KIND => set(&mut self.open_items, key.clone(), value),
             _ => {}
@@ -392,6 +428,12 @@ impl Index {
     pub(crate) fn draft(&self, id: &ThreadId) -> Option<&str> {
         let thread = self.threads.get(id)?;
         Some(thread.draft.as_deref().unwrap_or_default())
+    }
+
+    /// The files of the unsent message that Steady has of this Thread.
+    pub(crate) fn draft_attachments(&self, id: &ThreadId) -> &[StoredAttachment] {
+        let thread = self.threads.get(id);
+        thread.map_or(&[], |thread| &thread.draft_attachments)
     }
 
     /// The `needs_you` record with this key.
@@ -538,6 +580,17 @@ impl Index {
     /// The pull request of this Thread, if it has one.
     pub(crate) fn pull_request(&self, id: &ThreadId) -> Option<PullRequest> {
         self.git_status.get(id.as_str())?.pull_request
+    }
+
+    /// The git status of this Thread's directory, if Steady has told it.
+    pub(crate) fn git_status(&self, id: &ThreadId) -> Option<&GitStatusRecord> {
+        self.git_status.get(id.as_str())
+    }
+
+    /// The pull requests that this Thread is linked to.
+    pub(crate) fn pull_requests(&self, id: &ThreadId) -> &[PullRequestCard] {
+        let links = self.thread_links.get(id.as_str());
+        links.map_or(&[], |links| &links.pull_requests)
     }
 }
 

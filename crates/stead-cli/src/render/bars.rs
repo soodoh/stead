@@ -6,6 +6,8 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use super::hyperlink::{self, Link};
+use super::sidebar::pull_request_color;
 use super::{ACCENT, Shell, width_of};
 use crate::app::{ConnectionState, Hit, Mark, Notice, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
@@ -72,8 +74,15 @@ pub(super) fn hit_header(
 }
 
 /// The button, `Project / parent Thread / title` or in a Subagent View
-/// `Project / title / Subagent`, and the toggles.
-pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &Shell, area: Rect) {
+/// `Project / title / Subagent`, the Thread's git status, and the toggles. Where the git status
+/// doesn't fit beside the title, it goes on the `rule` under the header.
+pub(super) fn draw_header(
+    frame: &mut Frame<'_>,
+    view: &ViewState<'_>,
+    shell: &Shell,
+    area: Rect,
+    rule: Rect,
+) {
     let toggles = toggles(view, shell);
     let end = toggles.first().map_or(area.right(), |(.., first)| first.x);
     // The button comes before the names, and a space after them.
@@ -97,22 +106,61 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
         names.extend(view.view.map(|page| page.title().to_owned()));
     }
     let mut names: Vec<String> = names.iter().map(|name| one_line(name)).collect();
-    // Without room for all of it, the title is what counts.
-    let wide = |names: &[String]| Span::raw(names.join(" / ")).width() > width;
-    while names.len() > 1 && wide(&names) {
+    // Without room for all of it, the title is what counts, and then the git status.
+    let git = git_status(view, usize::MAX);
+    let beside = git.as_ref().map_or(0, |git| width_of(&git.spans) + 2);
+    let wide =
+        |names: &[String], beside: usize| Span::raw(names.join(" / ")).width() + beside > width;
+    let title_alone = names
+        .last()
+        .map_or(0, |title| Span::raw(title.as_str()).width());
+    let in_header = title_alone + beside <= width;
+    let beside = if in_header { beside } else { 0 };
+    while names.len() > 1 && wide(&names, beside) {
         // A parent Thread gives way first, and else the Project.
         let has_parent = names.len() == 3 && subagent.is_none();
         names.remove(usize::from(has_parent));
     }
     let title = names.pop().unwrap_or_default();
     let before: String = names.iter().map(|name| format!("{name} / ")).collect();
-    let room = width.saturating_sub(Span::raw(before.as_str()).width());
-    let line = Line::from(vec![
+    let room = width.saturating_sub(Span::raw(before.as_str()).width() + beside);
+    let mut spans = vec![
         SIDEBAR_BUTTON.dim(),
         before.dim(),
         truncate(&title, room).bold(),
-    ]);
-    frame.render_widget(line, area);
+    ];
+    match git {
+        Some(git) if in_header => {
+            spans.push("  ".into());
+            let start = width_of(&spans);
+            frame.render_widget(
+                Line::from(
+                    spans
+                        .into_iter()
+                        .chain(git.spans.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                area,
+            );
+            git.link(frame, area, start);
+        }
+        _ => {
+            frame.render_widget(Line::from(spans), area);
+            // A column of the rule shows at each end, and one around the status.
+            if let Some(git) = git_status(view, usize::from(rule.width).saturating_sub(4)) {
+                let status = [" ".into()].into_iter().chain(git.spans.clone());
+                let status = Line::from(status.chain([" ".into()]).collect::<Vec<_>>());
+                let inner = Rect {
+                    x: rule.x.saturating_add(1),
+                    width: u16::try_from(status.width()).unwrap_or(rule.width),
+                    ..rule
+                }
+                .intersection(rule);
+                frame.render_widget(status, inner);
+                git.link(frame, inner, 1);
+            }
+        }
+    }
     for (toggle, label, area) in toggles {
         let is_on = match toggle {
             Toggle::Details => view.details,
@@ -129,6 +177,74 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
         };
         frame.render_widget(label, area);
     }
+}
+
+/// What the header says of the open Thread's git status.
+struct GitSpans {
+    spans: Vec<Span<'static>>,
+    /// Where the pull request's badge starts in them.
+    badge_at: usize,
+    /// Its width, and where it leads.
+    badge: Option<(usize, String)>,
+}
+
+impl GitSpans {
+    /// Makes the badge a link, where the spans were drawn `at` columns into `area`.
+    fn link(&self, frame: &mut Frame<'_>, area: Rect, at: usize) {
+        let link = self.badge.as_ref().and_then(|(width, url)| {
+            let start = at + self.badge_at;
+            Link::new(start..start + width, url)
+        });
+        if let Some(link) = link {
+            hyperlink::write(frame.buffer_mut(), area, &[link]);
+        }
+    }
+}
+
+/// The branch, how many files are dirty, how far it is ahead and behind its upstream, and the
+/// pull request, in at most `room` columns. The branch gives way to the rest.
+fn git_status(view: &ViewState<'_>, room: usize) -> Option<GitSpans> {
+    let id = view.open_thread()?;
+    let status = view.index.git_status(id)?;
+    let mut counts = Vec::new();
+    if status.dirty_count > 0 {
+        counts.push(format!(" ●{}", status.dirty_count).yellow());
+    }
+    if let Some(ahead) = status.ahead.filter(|ahead| *ahead > 0) {
+        counts.push(format!(" ↑{ahead}").green());
+    }
+    if let Some(behind) = status.behind.filter(|behind| *behind > 0) {
+        counts.push(format!(" ↓{behind}").red());
+    }
+    let badge = status.pull_request.map(|pull_request| {
+        let color = pull_request_color(pull_request.state);
+        let cards = view.index.pull_requests(id).iter();
+        let mut cards = cards.filter(|card| card.number == pull_request.number);
+        let url = cards.next().map(|card| card.url.clone());
+        (format!("#{}", pull_request.number).fg(color), url)
+    });
+    let badge_width = badge.as_ref().map_or(0, |(badge, _)| badge.width() + 1);
+    let taken = width_of(&counts) + badge_width;
+    let branch = status
+        .branch
+        .as_deref()
+        .map_or_else(|| "detached".to_owned(), |branch| one_line(branch));
+    let branch = truncate(&branch, room.saturating_sub(taken));
+    let mut spans = vec![branch.dim()];
+    spans.extend(counts);
+    let mut badge_at = 0;
+    let mut link = None;
+    if let Some((badge, url)) = badge {
+        spans.push(" ".into());
+        badge_at = width_of(&spans);
+        link = url.map(|url| (badge.width(), url));
+        spans.push(badge);
+    }
+    (width_of(&spans) <= room).then_some(GitSpans {
+        spans,
+        badge_at,
+        badge: link,
+    })
 }
 
 /// Where the open Thread runs.

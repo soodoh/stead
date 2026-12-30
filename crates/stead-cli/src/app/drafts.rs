@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::request::{ErrorCode, RequestBody, RequestError};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{ContentRef, StoredAttachment, ThreadId};
 
 use super::index::Index;
 use super::{App, ConnectionState, Effect, Exit, Focus};
@@ -31,6 +31,8 @@ pub(super) struct Saving {
     since_answer: Duration,
     /// The last text, if it refused to save it.
     refused: Option<String>,
+    /// The files it was last asked to keep, while the record may not have them yet.
+    filed: Option<Vec<ContentRef>>,
 }
 
 /// A text that Steady was asked to save.
@@ -127,7 +129,13 @@ impl App {
         Some(asked.map_or(in_index, |it| &it.text))
     }
 
-    /// Asks Steady to save the text that it doesn't have: the open Thread's once the user has
+    /// The files that Steady has for a Thread once it has done all it was asked.
+    fn saved_files(&self, id: &ThreadId) -> Vec<ContentRef> {
+        let asked = self.saving.get(id).and_then(|it| it.filed.clone());
+        asked.unwrap_or_else(|| refs(self.index.draft_attachments(id)))
+    }
+
+    /// Asks Steady to save the text and the files that it doesn't have: the open Thread's once the user has
     /// stopped typing, emptied the composer or left it, and any other Thread's at once.
     /// `was_writing` is whether the user was in the composer before this input, whose `effects`
     /// the requests go in front of.
@@ -145,15 +153,24 @@ impl App {
         let others = self.composers.iter().map(|(id, it)| (id.clone(), it));
         let unsaved: Vec<_> = others
             .chain(open)
-            .map(|(id, composer)| (id, composer.draft()))
-            .filter(|(id, draft)| {
+            .map(|(id, composer)| (id, composer.draft(), refs(composer.attachments())))
+            .filter(|(id, draft, files)| {
                 let refused = self.saving.get(id).and_then(|it| it.refused.as_deref());
-                self.saved_draft(id).is_some_and(|saved| saved != *draft) && refused != Some(draft)
+                self.saved_draft(id)
+                    .is_some_and(|saved| saved != *draft || self.saved_files(id) != *files)
+                    && refused != Some(draft)
             })
-            .map(|(id, draft)| (id, draft.to_owned()))
+            .map(|(id, draft, files)| {
+                // Without any, Steady keeps what it has, unless there is no text either.
+                let has_files = !files.is_empty() || !self.saved_files(&id).is_empty();
+                (id, draft.to_owned(), has_files.then_some(files))
+            })
             .collect();
-        let requests = unsaved.into_iter().map(|(thread_id, draft)| {
+        let requests = unsaved.into_iter().map(|(thread_id, draft, attachments)| {
             let saving = self.saving.entry(thread_id.clone()).or_default();
+            if let Some(files) = &attachments {
+                saving.filed = Some(files.clone());
+            }
             saving.asked.push(Asked {
                 text: draft.clone(),
                 state: AskedState::Sent,
@@ -162,7 +179,7 @@ impl App {
             Effect::Request(RequestBody::ThreadSetDraft {
                 thread_id,
                 text: Some(draft).filter(|draft| !draft.is_empty()),
-                attachments: None,
+                attachments,
             })
         });
         // Nothing after an exit is carried out.
@@ -228,6 +245,7 @@ impl App {
             saving.forget_unchanged(self.index.draft(&id).unwrap_or_default());
         }
         saving.refused = Some(draft);
+        saving.filed = None;
         // The user hears of a Thread that is gone anyway, and can't help an older Steady.
         let is_expected = [ErrorCode::UnknownThread, ErrorCode::UnknownRequest];
         if !is_expected.contains(&error.code) {
@@ -238,8 +256,10 @@ impl App {
     /// Changes the record of a Thread, and takes the Draft that another Device has saved in it.
     pub(super) fn change_thread(&mut self, id: &ThreadId, change: impl FnOnce(&mut Index)) {
         let before = self.index.draft(id).unwrap_or_default().to_owned();
+        let files = self.index.draft_attachments(id).to_vec();
         change(&mut self.index);
         self.take_draft(id, &before);
+        self.take_files(id, &files);
     }
 
     /// Changes all records at once, as when `stead` has connected again.
@@ -255,15 +275,54 @@ impl App {
                 None => self.index.draft(&id).unwrap_or_default(),
             };
             let draft = draft.to_owned();
-            (id, draft)
+            let files = self.index.draft_attachments(&id).to_vec();
+            (id, draft, files)
         });
         let before: Vec<_> = before.collect();
         change(self);
         for saving in self.saving.values_mut() {
             saving.asked.retain(|it| !it.is_answered());
+            // The records that came have the files of what was answered.
+            if saving.asked.is_empty() {
+                saving.filed = None;
+            }
         }
-        for (id, before) in before {
+        for (id, before, files) in before {
             self.take_draft(&id, &before);
+            self.take_files(&id, &files);
+        }
+    }
+
+    /// Takes the files of a Thread's record if another Device has changed them from `before`.
+    fn take_files(&mut self, id: &ThreadId, before: &[StoredAttachment]) {
+        let now = self.index.draft_attachments(id);
+        if now == before {
+            return;
+        }
+        let now = now.to_vec();
+        if let Some(saving) = self.saving.get_mut(id)
+            && let Some(filed) = &saving.filed
+        {
+            // The record of what was asked from here is here now, or was before this one, or is
+            // still to come.
+            let is_new = *filed != refs(before);
+            if *filed == refs(&now) {
+                saving.filed = None;
+                return;
+            }
+            if is_new {
+                return;
+            }
+            saving.filed = None;
+        }
+        let composer = if self.view().open_thread() == Some(id) {
+            Some(&mut self.composer)
+        } else {
+            self.composers.get_mut(id)
+        };
+        if let Some(composer) = composer.filter(|it| it.attachments() == before) {
+            composer.set_attachments(now);
+            self.changed = true;
         }
     }
 
@@ -328,7 +387,9 @@ impl App {
     pub(super) fn closed_composer(&mut self, id: &ThreadId) -> Composer {
         self.composers.remove(id).unwrap_or_else(|| {
             let draft = self.saved_draft(id).unwrap_or_default();
-            Composer::with_text(self.loaded.keymap.preset(), draft)
+            let mut composer = Composer::with_text(self.loaded.keymap.preset(), draft);
+            composer.set_attachments(self.index.draft_attachments(id).to_vec());
+            composer
         })
     }
 
@@ -380,4 +441,9 @@ impl App {
             thread.recalling = thread.subagents.is_empty();
         }
     }
+}
+
+/// What names these files in a request.
+fn refs(files: &[StoredAttachment]) -> Vec<ContentRef> {
+    files.iter().map(|file| file.content_ref.clone()).collect()
 }

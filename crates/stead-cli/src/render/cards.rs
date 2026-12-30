@@ -13,10 +13,11 @@ use super::highlight::Colors;
 use super::markdown;
 use super::rows::{Piece, Row, boxed, cut, gutter_of, marked, plain, wrapped};
 use super::tool_calls::Call;
-use crate::app::Hit;
+use crate::app::{Hit, PullRequestCard, PullRequestState};
 use crate::composer::{Composer, KnownChips, chip_ranges};
 use crate::config::Chips;
 use crate::keymap::Preset;
+use crate::text::counted;
 
 /// The columns that a box takes up around its text.
 const BORDERS: usize = 4;
@@ -105,6 +106,56 @@ fn request(title: &'static str, outcome: Option<String>, rows: Vec<Row>, width: 
         border,
         width,
     )
+}
+
+/// A pull request that the Thread is linked to. Its title and its address link to it.
+pub(super) fn pull_request(card: &PullRequestCard, width: usize) -> Vec<Row> {
+    let room = width.saturating_sub(BORDERS).max(1);
+    let url = card.url.as_str();
+    let mut rows = Vec::new();
+    if let Some(title) = card.title.as_deref() {
+        let title = Piece::new(title.trim(), Style::new().bold()).to(url);
+        rows.extend(wrapped(&[title], room));
+    }
+    rows.push(cut(&card.repository, Style::new().dim(), room));
+    let failing = &card.failing_checks;
+    if !failing.is_empty() {
+        let fail = if failing.len() == 1 { "s" } else { "" };
+        let checks = counted(failing.len(), "check");
+        let text = format!("✗ {checks} fail{fail}: {}", failing.join(", "));
+        rows.extend(plain(&text, Style::new().red(), room));
+    }
+    let review = match card.review_decision.as_deref() {
+        Some("approved") => Some("Approved".green()),
+        Some("changes_requested") => Some("Changes requested".red()),
+        Some("review_required") => Some("Review required".yellow()),
+        _ => None,
+    };
+    let merge = match card.mergeability.as_deref() {
+        Some("mergeable") => Some("No conflicts".green()),
+        Some("conflicting") => Some("Conflicts".red()),
+        _ => None,
+    };
+    let verdicts: Vec<_> = review.into_iter().chain(merge).collect();
+    if !verdicts.is_empty() {
+        let pieces = verdicts.iter().enumerate().flat_map(|(at, verdict)| {
+            let gap = (at > 0).then(|| Piece::new(" · ", Style::new().dim()));
+            gap.into_iter()
+                .chain([Piece::new(&verdict.content, verdict.style)])
+        });
+        rows.extend(wrapped(&pieces.collect::<Vec<_>>(), room));
+    }
+    rows.extend(wrapped(&[Piece::address(url, Style::new())], room));
+    let state = match card.state {
+        Some(PullRequestState::Open) => "open".green(),
+        Some(PullRequestState::Draft) => "draft".dim(),
+        Some(PullRequestState::Merged) => "merged".magenta(),
+        Some(PullRequestState::Closed) => "closed".red(),
+        Some(PullRequestState::Unknown) | None => "".into(),
+    };
+    let state = (!state.content.is_empty()).then_some((state, None));
+    let title = format!("Pull request #{}", card.number).bold();
+    boxed(title, state, rows, Style::new().dim(), width)
 }
 
 /// An approval request. What it would do shows in full until it is answered, or longer if it is

@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/thread_lifecycle.rs
+---
+" ≡ Fix the build  t3/issue-238 ●3 ↑2 ↓1 #42      i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                │ Now add tests            │"
+"                                │ attached: shot.png       │"
+"                                │ attached: /tmp/notes.txt │"
+"                                ╰──────────────────────────╯"
+"                                                            "
+"   Tests are added.                                         "
+"                                                            "
+" ╭─ Pull request #42 ─────────────────────────────── open ─╮"
+" │ Fork and Rewind                                         │"
+" │ soodoh/stead                                            │"
+" │ ✗ 2 checks fail: lint, test                             │"
+" │ Changes requested · Conflicts                           │"
+" │ https://github.com/soodoh/stead/pull/42                 │"
+" ╰─────────────────────────────────────────────────────────╯"
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+" connected · idle                                   C-d quit"
+" stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "
