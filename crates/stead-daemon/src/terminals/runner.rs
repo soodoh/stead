@@ -169,8 +169,9 @@ impl RunnerHandle {
     }
 }
 
-/// A holder-loss database write that failed and still needs to be persisted.
-pub(super) struct PendingHolderLoss {
+/// A lost PTY holder and the Terminal snapshot to persist with it.
+#[derive(Clone)]
+pub(super) struct HolderLoss {
     pub(super) stored: StoredTerminal,
     pub(super) holder_id: HolderId,
 }
@@ -184,7 +185,7 @@ pub(super) enum RunnerOutcome {
         /// Told once the Terminal is registered as restarting, if that is why it was parked.
         restart: Option<SyncSender<Result<(), RequestError>>>,
         /// A holder-loss write that failed and must be retried by the supervisor.
-        pending_loss: Option<PendingHolderLoss>,
+        pending_loss: Option<HolderLoss>,
     },
     /// Its holder is still there, but Steady can't speak to it.
     Unreachable,
@@ -996,7 +997,7 @@ impl PtyRunner {
         remove_holder_files(&self.holder_paths);
         let holder_id = self.holder_id.clone();
         let outcome = self.update_stored(move |tx, stored| {
-            let loss = PendingHolderLoss {
+            let loss = HolderLoss {
                 stored: stored.clone(),
                 holder_id,
             };
@@ -1025,7 +1026,7 @@ impl PtyRunner {
                     holder_id = %self.holder_id,
                     "will retry recording Terminal holder loss"
                 );
-                self.stored.clone().map(|stored| PendingHolderLoss {
+                self.stored.clone().map(|stored| HolderLoss {
                     stored,
                     holder_id: self.holder_id.clone(),
                 })
@@ -1515,7 +1516,7 @@ fn publish_ephemeral_if_present(
 /// Returns whether the write applied to a matching Terminal row.
 pub(super) fn persist_holder_loss(
     tx: &mut WriteTx<'_>,
-    loss: &PendingHolderLoss,
+    loss: &HolderLoss,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
     let Some(current) = db_terminals::get(tx, &loss.stored.id)? else {
@@ -1953,7 +1954,7 @@ mod tests {
         stored.state = TerminalState::Ended {
             reason: TerminalEndReason::HolderLost,
         };
-        let loss = PendingHolderLoss {
+        let loss = HolderLoss {
             stored: stored.clone(),
             holder_id: holder_id.clone(),
         };
@@ -1966,10 +1967,7 @@ mod tests {
         })
         .unwrap();
 
-        let failed_loss = PendingHolderLoss {
-            stored: loss.stored.clone(),
-            holder_id: loss.holder_id.clone(),
-        };
+        let failed_loss = loss.clone();
         assert!(
             db.write(move |tx| persist_holder_loss(tx, &failed_loss, now))
                 .is_err()
@@ -2048,7 +2046,7 @@ mod tests {
         })
         .unwrap();
 
-        let stale_loss = PendingHolderLoss {
+        let stale_loss = HolderLoss {
             stored: stored.clone(),
             holder_id: old_holder_id.clone(),
         };
@@ -2075,7 +2073,7 @@ mod tests {
         let tid = stored.id.clone();
         db.write(move |tx| db_terminals::delete(tx, &tid, now))
             .unwrap();
-        let deleted_loss = PendingHolderLoss {
+        let deleted_loss = HolderLoss {
             stored: stored.clone(),
             holder_id: new_holder_id.clone(),
         };

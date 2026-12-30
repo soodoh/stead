@@ -70,7 +70,7 @@ use open::{
 };
 use parked::ParkedViews;
 use runner::{
-    AttachedView, Closer, OnFinish, PendingHolderLoss, RunnerCommand, RunnerEvent, RunnerHandle,
+    AttachedView, Closer, HolderLoss, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle,
     RunnerInit, RunnerOutcome, SPAWN_GRACE, connect_with_grace, is_gone, persist_holder_loss,
     pty_size, remove_holder_files, spawn_runner, stop_pty_holder, stop_pty_holder_socket,
     terminal_environment,
@@ -185,7 +185,7 @@ enum SupervisorEvent {
     /// A runner thread exited; join it to reclaim OS resources.
     RunnerExited(JoinHandle<()>),
     /// A holder-loss database write failed and must be retried while the Terminal stays intact.
-    RetryHolderLoss(PendingHolderLoss),
+    RetryHolderLoss(HolderLoss),
     /// Steady is shutting down.
     Stop,
 }
@@ -627,20 +627,20 @@ impl Drop for TerminalsRuntime {
     }
 }
 
-struct PendingLoss {
-    loss: PendingHolderLoss,
+struct LossRetry {
+    loss: HolderLoss,
     next_attempt: Instant,
     backoff: Duration,
 }
 
-fn next_retry_wait(pending: &BTreeMap<TerminalId, PendingLoss>, now: Instant) -> Option<Duration> {
+fn next_retry_wait(pending: &BTreeMap<TerminalId, LossRetry>, now: Instant) -> Option<Duration> {
     pending
         .values()
         .map(|entry| entry.next_attempt.saturating_duration_since(now))
         .min()
 }
 
-fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, PendingLoss>) {
+fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, LossRetry>) {
     let now = Instant::now();
     let due_ids: Vec<TerminalId> = pending
         .iter()
@@ -654,10 +654,8 @@ fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, PendingLos
         let Some(entry) = pending.get(&terminal_id) else {
             continue;
         };
-        let loss = PendingHolderLoss {
-            stored: entry.loss.stored.clone(),
-            holder_id: entry.loss.holder_id.clone(),
-        };
+        let loss = entry.loss.clone();
+        let holder_id = loss.holder_id.clone();
         let clock_now = (inner.context.clock)();
         match inner
             .context
@@ -665,27 +663,26 @@ fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, PendingLos
             .write(move |tx| persist_holder_loss(tx, &loss, clock_now))
         {
             Ok(applied) => {
-                if let Some(entry) = pending.remove(&terminal_id) {
-                    if applied {
-                        tracing::debug!(
-                            terminal_id = %entry.loss.stored.id,
-                            holder_id = %entry.loss.holder_id,
-                            "recorded Terminal holder loss on retry"
-                        );
-                    } else {
-                        tracing::debug!(
-                            terminal_id = %entry.loss.stored.id,
-                            holder_id = %entry.loss.holder_id,
-                            "dropped pending Terminal holder loss for deleted or restarted Terminal"
-                        );
-                    }
+                pending.remove(&terminal_id);
+                if applied {
+                    tracing::debug!(
+                        %terminal_id,
+                        %holder_id,
+                        "recorded Terminal holder loss on retry"
+                    );
+                } else {
+                    tracing::debug!(
+                        %terminal_id,
+                        %holder_id,
+                        "dropped pending Terminal holder loss for deleted or restarted Terminal"
+                    );
                 }
             }
             Err(error) => {
                 if let Some(entry) = pending.get_mut(&terminal_id) {
                     tracing::warn!(
-                        terminal_id = %entry.loss.stored.id,
-                        holder_id = %entry.loss.holder_id,
+                        %terminal_id,
+                        %holder_id,
                         %error,
                         "cannot store Terminal holder loss; retrying"
                     );
@@ -699,7 +696,7 @@ fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, PendingLos
 
 fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned: Vec<Holder>) {
     let mut cleanups: Vec<JoinHandle<()>> = Vec::new();
-    let mut pending_losses: BTreeMap<TerminalId, PendingLoss> = BTreeMap::new();
+    let mut pending_losses: BTreeMap<TerminalId, LossRetry> = BTreeMap::new();
     spawn_cleanup(&inner, &mut cleanups, move |inner| {
         end_holders(inner, abandoned);
     });
@@ -752,7 +749,7 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                 let next_attempt = Instant::now() + HOLDER_LOSS_RETRY_INITIAL;
                 pending_losses.insert(
                     loss.stored.id.clone(),
-                    PendingLoss {
+                    LossRetry {
                         loss,
                         next_attempt,
                         backoff: HOLDER_LOSS_RETRY_INITIAL,
