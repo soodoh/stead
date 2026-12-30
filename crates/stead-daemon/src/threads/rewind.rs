@@ -386,6 +386,7 @@ fn apply_conversation_rewind(
         // Supersede any queued Rewind command from an earlier `thread_rewind` before pushing a new
         // native Rewind or falling back to a Handoff session.
         outbox::remove_rewinds(tx, thread_id)?;
+        harness_sessions::set_suggested_reply(tx, thread_id, None)?;
         // When a cancelled scheduled-resume probe is still unwinding on the live process, fall
         // back to a Rewind Handoff instead of racing `RewindTo` against the unwinding probe.
         let probe_unwinding = harness_sessions::mapping(tx, thread_id)?.has_scheduled_resume();
@@ -1443,6 +1444,15 @@ mod tests {
                     assert!(threads::is_archived(tx, &thread_id)?);
                     assert!(harness_sessions::mapping(tx, &thread_id)?.is_stopping());
                     assert!(harness_sessions::current(tx, &thread_id)?.process.is_some());
+                    harness_sessions::set_suggested_reply(tx, &thread_id, Some("Rewound reply"))?;
+                    index::publish(tx, &thread_id, &profiles, at(2_050))?;
+                    let before = crate::database::environment_index::get(
+                        tx,
+                        stead_protocol::thread::THREAD_RECORD_KIND,
+                        thread_id.as_str(),
+                    )?
+                    .expect("published thread index record");
+                    assert_eq!(before["suggested_reply"], "Rewound reply");
 
                     let outcome = rewind(
                         tx,
@@ -1468,6 +1478,23 @@ mod tests {
         assert_eq!(
             session.pending_rewind,
             Some(Anchor::claude_uuid("claude-a2"))
+        );
+        assert_eq!(session.suggested_reply, None);
+        let tid = thread_id.clone();
+        let rec = fixture
+            .database
+            .read(move |c| {
+                crate::database::environment_index::get(
+                    c,
+                    stead_protocol::thread::THREAD_RECORD_KIND,
+                    tid.as_str(),
+                )
+            })
+            .unwrap()
+            .expect("thread index record");
+        assert!(
+            rec.get("suggested_reply").is_none(),
+            "native Claude rewind must clear suggested_reply from index record: {rec}"
         );
         assert!(
             fixture

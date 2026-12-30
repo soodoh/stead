@@ -682,6 +682,11 @@ pub(crate) fn leave_session(
     start: SessionStart,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
+    // A pending profile-switch Handoff can be cancelled with `harness_sessions::stay` before the
+    // running process exits; wait until `harness_sessions::begin` actually switches sessions.
+    if !start.is_reversible_profile_switch() {
+        harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+    }
     threads::set_next_session(tx, thread_id, Some(start))?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {
         tx.wake_harness(thread_id);

@@ -17,6 +17,7 @@ path = "src/main.rs"
 test-support = ["stead-harness/test-support"]
 
 [dependencies]
+stead-engine = { path = "../stead-engine" }
 stead-harness = { path = "../stead-harness" }
 stead-holder = { path = "../stead-holder" }
 stead-protocol = { path = "../stead-protocol" }
@@ -39,7 +40,8 @@ schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 # Finds the settings in `steady.toml` that Steady doesn't know, to warn about them.
 serde_ignored = "0.1.14"
-serde_json = "1.0.157"
+# Journaled workflow floats round-trip bit-exact, and workflow schemas preserve property order.
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11.3"
 # Reads `steady.toml`, and says where in it a mistake is.
 toml_edit = { version = "0.25.22", features = ["serde"] }
@@ -68,5 +70,7 @@ stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` lets tests of the database and the session do without a feature's requests.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }
 tempfile = "3.27.0"
+# Runs async `stead-engine` integration tests against Steady's SQLite `JournalStore`.
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt"] }
 # Shows what a PTY holder's snapshots and output look like, independently of `stead-vt`.
 vt100 = "0.18.1"

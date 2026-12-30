@@ -1033,6 +1033,7 @@ mod tests {
                 continuation_key: Some(profiles.continuation_key(&profile)),
                 capabilities: Some(caps),
                 commands: Vec::new(),
+                suggested_reply: None,
                 model_options: None,
                 background_work: BackgroundWorkReport::default(),
                 last_anchor: None,

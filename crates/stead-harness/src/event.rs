@@ -655,6 +655,14 @@ pub enum EventKind {
         /// The new title.
         title: String,
     },
+    /// A next message the Harness suggests the user might send.
+    ///
+    /// It is never part of the Thread log, never counts as activity, and never changes the
+    /// Thread's state.
+    SuggestedReply {
+        /// The suggested message text.
+        text: String,
+    },
     /// The Harness started a Subagent.
     ///
     /// The event's own [`scope`](Event::scope) is the one that started it.

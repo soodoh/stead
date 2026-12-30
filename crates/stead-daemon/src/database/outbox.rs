@@ -229,6 +229,17 @@ pub fn clear(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// Whether the Thread's outbox contains any pending `rewind_to` command (whether unsent, held by
+/// the adapter, or serialized and awaiting holder write confirmation).
+pub fn has_rewind(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM outbox
+             WHERE thread_id = ?1 AND body ->> '$.type' = 'rewind_to')",
+        )?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
 /// Takes out any queued `rewind_to` commands for a Thread once they are superseded by another
 /// Rewind or external catch-up, carried as a persisted Claude `pending_rewind`, or left behind by
 /// a session transition.

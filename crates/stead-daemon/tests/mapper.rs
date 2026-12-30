@@ -3187,3 +3187,119 @@ fn step_with(
     let mapped = map_event(state, &event, new_id);
     (mapped.state, mapped.updates)
 }
+
+#[test]
+fn suggested_reply_updates_only_unscoped_non_blank_and_is_ignored_on_external_catch_up() {
+    let mut new_id = sequential_ids();
+    let state = MappingState::new(0);
+    let state_before = state.thread_state();
+
+    let mapped = map_event(
+        state.clone(),
+        &Event::new(EventKind::SuggestedReply {
+            text: "Write tests".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.session.is_none());
+    assert_eq!(mapped.state.thread_state(), state_before);
+    assert_eq!(
+        mapped.updates.suggested_reply.as_deref(),
+        Some("Write tests")
+    );
+    assert!(!mapped.updates.owner_activity);
+
+    let scoped = map_event(
+        mapped.state.clone(),
+        &Event::new(EventKind::SuggestedReply {
+            text: "From subagent".to_owned(),
+        })
+        .with_scope(SubagentScope::new("sub-1")),
+        &mut new_id,
+    );
+    assert!(scoped.entries.is_empty());
+    assert!(scoped.updates.is_empty());
+
+    let blank = map_event(
+        mapped.state,
+        &Event::new(EventKind::SuggestedReply {
+            text: " \t\n ".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert!(blank.entries.is_empty());
+    assert!(blank.updates.is_empty());
+
+    let ext = map_external_events(
+        state,
+        &[SessionEvent {
+            timestamp: None,
+            event: Event::new(EventKind::SuggestedReply {
+                text: "External suggestion".to_owned(),
+            }),
+        }],
+        Timestamp::from_unix_millis(1_000).unwrap(),
+        &mut new_id,
+    );
+    assert!(ext.entries.is_empty());
+}
+
+#[test]
+fn late_suggested_reply_is_ignored_while_working_pending_or_in_scheduled_resume() {
+    let mut new_id = sequential_ids();
+    let suggestion = Event::new(EventKind::SuggestedReply {
+        text: "Stale suggestion".to_owned(),
+    });
+
+    // Pending sent message (`is_working() == true` via `accepted`).
+    let mut with_pending = MappingState::new(0);
+    with_pending.user_message_accepted(CommandId::new("cmd-1"), ItemId::new("item-1"));
+    let mapped = map_event(with_pending, &suggestion, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.updates.is_empty());
+
+    // Active Turn (`is_working() == true` via `turn_id`).
+    let in_turn = map_event(
+        MappingState::new(0),
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let mapped = map_event(in_turn, &suggestion, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.updates.is_empty());
+
+    // Scheduled resume probe active (`has_scheduled_resume() == true`).
+    let mut with_probe = MappingState::new(0);
+    with_probe.begin_scheduled_resume(
+        CommandId::new("cmd-probe"),
+        ItemId::new("item-probe"),
+        stead_daemon::mapper::MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new("item-probe"),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::UserMessage {
+                        text: "Resume".to_owned(),
+                        attachments: Vec::new(),
+                        withdrawn: false,
+                        sender: None,
+                    },
+                },
+            },
+        },
+    );
+    let mapped = map_event(with_probe, &suggestion, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert!(mapped.updates.is_empty());
+}

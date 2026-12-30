@@ -92,6 +92,8 @@ struct Turn {
     answers: &'static [Answer],
     /// What becomes of the Background work that the Turn starts.
     background: Option<Background>,
+    /// Whether to wait after the Turn ends for a `prompt_suggestion`.
+    waits_for_suggestion: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,6 +167,7 @@ const fn turn(prompt: &'static str) -> Turn {
         withdrawal: None,
         answers: &[],
         background: None,
+        waits_for_suggestion: false,
     }
 }
 
@@ -692,6 +695,18 @@ const SCENARIOS: &[Scenario] = &[
         processes: &[&[turn("/context"), turn("Reply with the single word: ok")]],
         ..BASIC
     },
+    // A second Turn followed by a Suggested reply (`prompt_suggestion`).
+    Scenario {
+        name: "prompt_suggestion",
+        processes: &[&[
+            turn("Reply with the single word: ok"),
+            Turn {
+                waits_for_suggestion: true,
+                ..turn("Now reply with the single word: done")
+            },
+        ]],
+        ..BASIC
+    },
     // A session with reasoning, tool calls, a Subagent and a resume, as Claude stores it.
     Scenario {
         name: "session",
@@ -1178,6 +1193,31 @@ impl<'a> Recording<'a> {
         }
     }
 
+    /// Waits up to [`IDLE_LIMIT`] for Claude to emit a `prompt_suggestion`.
+    fn wait_for_suggestion(&mut self) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + IDLE_LIMIT;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or("claude did not emit a prompt_suggestion before going idle")?;
+            let events = match self.stdout.recv_timeout(remaining) {
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err("claude did not emit a prompt_suggestion before going idle".into());
+                }
+                line => self
+                    .feed(line)?
+                    .ok_or("claude's output ended while waiting for a prompt_suggestion")?,
+            };
+            for event in events {
+                match event {
+                    EventKind::SuggestedReply { .. } => return Ok(()),
+                    EventKind::Notice { text, .. } => return Err(format!("a notice: {text}")),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn feed(
         &mut self,
         line: Result<std::io::Result<String>, RecvTimeoutError>,
@@ -1345,7 +1385,11 @@ impl<'a> Recording<'a> {
                         if outcome != expected {
                             return Err(format!("the Turn ended {outcome:?}, not {expected:?}"));
                         }
-                        return self.settle_background(turn.background, &mut next_id);
+                        self.settle_background(turn.background, &mut next_id)?;
+                        if turn.waits_for_suggestion {
+                            self.wait_for_suggestion()?;
+                        }
+                        return Ok(());
                     }
                     _ => {}
                 }

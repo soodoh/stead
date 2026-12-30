@@ -625,6 +625,38 @@ choices! {
     }
 }
 
+/// Workflows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Workflows {
+    /// Run Workflows, fire Triggers, and allow new Runs to start.
+    pub enabled: bool,
+    /// Type-check Workflows with `tsc --noEmit` before activating a new version.
+    pub typecheck: bool,
+    /// Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.
+    pub tsc: Option<String>,
+    /// How long to wait before each retry of a paused Run whose Workflow sets no `resumeAfter`.
+    pub resume_after: Vec<Span>,
+}
+
+impl Section for Workflows {
+    const TABLE: Option<&'static str> = Some("workflows");
+}
+
+impl Default for Workflows {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            typecheck: true,
+            tsc: None,
+            resume_after: stead_engine::DEFAULT_RESUME_AFTER
+                .into_iter()
+                .map(Span)
+                .collect(),
+        }
+    }
+}
+
 /// `[profiles.<slug>]`: a Harness profile.
 // Serialized only for a fingerprint, since a value in `env` can be a credential.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

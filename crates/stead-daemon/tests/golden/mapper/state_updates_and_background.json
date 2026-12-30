@@ -13,6 +13,34 @@
 	{
 		"input": {
 			"event": {
+				"type": "suggested_reply",
+				"text": "Add tests for auth"
+			}
+		},
+		"updates": {
+			"suggested_reply": "Add tests for auth"
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "sub-1",
+				"type": "suggested_reply",
+				"text": "Ignored subagent suggestion"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "suggested_reply",
+				"text": "   "
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
 				"type": "mode_changed",
 				"access_level": "auto_accept_edits",
 				"plan_mode": false
