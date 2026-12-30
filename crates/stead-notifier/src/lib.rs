@@ -96,8 +96,9 @@ where
             }
             // macOS LaunchServices passes `-psn_0_...` when launching `.app` bundles.
             _ if text.starts_with("-psn_") => {}
-            // macOS AppKit / LaunchServices may pass single-dash NS/Apple debug defaults.
-            "-NSDocumentRevisionsDebugMode" | "-ApplePersistenceIgnoreState" => {
+            // macOS LaunchServices / AppKit may pass arbitrary single-dash user-defaults flags
+            // such as `-AppleLanguages`, `-NSDocumentRevisionsDebugMode`, etc.
+            _ if text.starts_with('-') && !text.starts_with("--") => {
                 if let Some(next) = iter.peek().and_then(|value| value.to_str())
                     && !next.starts_with('-')
                 {
@@ -121,7 +122,11 @@ pub fn default_socket_path() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     // SAFETY: `getuid(2)` always succeeds and touches no memory.
     let uid = unsafe { libc::getuid() };
-    resolve_default_socket(|name| std::env::var_os(name), uid, &cwd)
+    Some(resolve_default_socket(
+        |name| std::env::var_os(name),
+        uid,
+        &cwd,
+    ))
 }
 
 /// Pure resolver for [`default_socket_path`].
@@ -129,7 +134,7 @@ pub fn resolve_default_socket(
     var: impl Fn(&str) -> Option<OsString>,
     uid: u32,
     cwd: &Path,
-) -> Option<PathBuf> {
+) -> PathBuf {
     let var = |name: &str| {
         var(name)
             .filter(|value| !value.is_empty())
@@ -144,7 +149,7 @@ pub fn resolve_default_socket(
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join(format!("stead-{uid}"))
     };
-    Some(runtime.join("notifier.sock"))
+    runtime.join("notifier.sock")
 }
 
 /// Encodes notification click metadata for `UNMutableNotificationContent.userInfo`.
@@ -345,23 +350,31 @@ pub fn run_runtime(
         };
 
     let mut next_conn_id: u64 = 1;
+    let mut reconnect_deadline: Option<Instant> = None;
     loop {
+        let deadline =
+            reconnect_deadline.unwrap_or_else(|| Instant::now() + config.reconnect_window);
         let stream = match connect_with_retry(
             &target_socket,
+            deadline,
             &config,
             &inbox.receiver,
             &mut queued_clicks,
         ) {
-            Some(stream) => stream,
-            None => {
-                // If a newly arrived click named a different socket, try that socket once before
-                // giving up.
+            ConnectOutcome::Connected(stream) => stream,
+            ConnectOutcome::SwitchSocket(alt) => {
+                target_socket = alt;
+                reconnect_deadline = None;
+                continue;
+            }
+            ConnectOutcome::TimedOut => {
                 if let Some(alt) = queued_clicks
                     .iter()
                     .find_map(|pending| pending.event.socket_path.clone())
                     .filter(|path| *path != target_socket)
                 {
                     target_socket = alt;
+                    reconnect_deadline = None;
                     continue;
                 }
                 fail_clicks(&mut queued_clicks);
@@ -386,8 +399,28 @@ pub fn run_runtime(
                 backend.quit();
                 return;
             }
-            ConnectionEnd::Disconnected => {
-                // Unexpected EOF (e.g. Steady restart/upgrade): retry within reconnect_window.
+            ConnectionEnd::Disconnected { handshook } => {
+                if handshook {
+                    // A healthy session ended unexpectedly (e.g. Steady restart/upgrade):
+                    // start a fresh reconnect window.
+                    reconnect_deadline = Some(Instant::now() + config.reconnect_window);
+                } else {
+                    // Immediate disconnect before Welcome (e.g. peer rejected or version mismatch):
+                    // keep the same deadline and back off so we never hot-spin.
+                    reconnect_deadline = Some(deadline);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        fail_clicks(&mut queued_clicks);
+                        backend.quit();
+                        return;
+                    }
+                    let wait = config
+                        .reconnect_interval
+                        .min(deadline.saturating_duration_since(now));
+                    if let Ok(RuntimeEvent::Click(pending)) = inbox.receiver.recv_timeout(wait) {
+                        queued_clicks.push_back(pending);
+                    }
+                }
             }
         }
     }
@@ -395,7 +428,13 @@ pub fn run_runtime(
 
 enum ConnectionEnd {
     Shutdown,
-    Disconnected,
+    Disconnected { handshook: bool },
+}
+
+enum ConnectOutcome {
+    Connected(UnixStream),
+    SwitchSocket(PathBuf),
+    TimedOut,
 }
 
 fn resolve_initial_connection(
@@ -407,7 +446,8 @@ fn resolve_initial_connection(
         return Some(path.clone());
     }
     // Relaunched by macOS (no `--socket` arg): wait briefly for a launch-triggering click whose
-    // `userInfo` carries Steady's exact socket path, falling back to `default_socket_path`.
+    // `userInfo` carries Steady's exact socket path, falling back to `default_socket_path` only if
+    // a live Steady is actually accepting connections there (ignoring stale socket files).
     let deadline = Instant::now() + config.idle_timeout;
     let default_probe_at = Instant::now() + Duration::from_millis(150);
     let mut probed_default = false;
@@ -434,7 +474,7 @@ fn resolve_initial_connection(
                 if !probed_default && Instant::now() >= default_probe_at {
                     probed_default = true;
                     if let Some(default_path) = &config.default_socket_path
-                        && default_path.exists()
+                        && UnixStream::connect(default_path).is_ok()
                     {
                         return Some(default_path.clone());
                     }
@@ -449,19 +489,28 @@ fn resolve_initial_connection(
 
 fn connect_with_retry(
     socket_path: &Path,
+    deadline: Instant,
     config: &RuntimeConfig,
     events: &Receiver<RuntimeEvent>,
     queued_clicks: &mut VecDeque<PendingClick>,
-) -> Option<UnixStream> {
-    let deadline = Instant::now() + config.reconnect_window;
+) -> ConnectOutcome {
     loop {
         drain_clicks(events, queued_clicks);
         match UnixStream::connect(socket_path) {
-            Ok(stream) => return Some(stream),
+            Ok(stream) => return ConnectOutcome::Connected(stream),
             Err(_) => {
+                // If a click arrived targeting a different Steady socket, switch immediately
+                // instead of stalling on an unreachable socket.
+                if let Some(alt) = queued_clicks
+                    .iter()
+                    .find_map(|pending| pending.event.socket_path.clone())
+                    .filter(|path| path != socket_path)
+                {
+                    return ConnectOutcome::SwitchSocket(alt);
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    return None;
+                    return ConnectOutcome::TimedOut;
                 }
                 let wait = config
                     .reconnect_interval
@@ -506,11 +555,11 @@ fn serve_connection(
         status: last_status.clone(),
     };
     if write_message(&mut writer, &hello).is_err() {
-        return ConnectionEnd::Disconnected;
+        return ConnectionEnd::Disconnected { handshook: false };
     }
 
     let Ok(mut reader) = writer.try_clone() else {
-        return ConnectionEnd::Disconnected;
+        return ConnectionEnd::Disconnected { handshook: false };
     };
 
     let daemon_tx = inbox.sender.clone();
@@ -537,11 +586,12 @@ fn serve_connection(
             }
         });
     let Ok(reader_thread) = reader_thread else {
-        return ConnectionEnd::Disconnected;
+        return ConnectionEnd::Disconnected { handshook: false };
     };
 
     // Tracks click acknowledgements currently in flight on this connection, keyed by notification id.
     let mut awaiting_ack: HashMap<String, Vec<PendingClick>> = HashMap::new();
+    let mut handshook = false;
 
     // Flush any clicks that arrived before this connection came up.
     while let Some(pending) = queued_clicks.pop_front() {
@@ -555,13 +605,13 @@ fn serve_connection(
             requeue_inflight(&mut awaiting_ack, queued_clicks);
             let _ = writer.shutdown(Shutdown::Both);
             let _ = reader_thread.join();
-            return ConnectionEnd::Disconnected;
+            return ConnectionEnd::Disconnected { handshook };
         }
     }
 
     let end = loop {
         let Ok(event) = inbox.receiver.recv() else {
-            break ConnectionEnd::Disconnected;
+            break ConnectionEnd::Disconnected { handshook };
         };
 
         match event {
@@ -573,16 +623,24 @@ fn serve_connection(
                     config,
                     &mut awaiting_ack,
                 ) {
-                    break ConnectionEnd::Disconnected;
+                    break ConnectionEnd::Disconnected { handshook };
                 }
             }
             RuntimeEvent::Daemon { conn_id: id, .. }
             | RuntimeEvent::Disconnected { conn_id: id }
                 if id != conn_id => {}
             RuntimeEvent::Daemon {
-                message: DaemonMessage::Welcome { .. },
+                message:
+                    DaemonMessage::Welcome {
+                        protocol_version, ..
+                    },
                 ..
-            } => {}
+            } => {
+                if protocol_version != PROTOCOL_VERSION {
+                    break ConnectionEnd::Disconnected { handshook: false };
+                }
+                handshook = true;
+            }
             RuntimeEvent::Daemon {
                 message:
                     DaemonMessage::Post {
@@ -592,9 +650,11 @@ fn serve_connection(
                         object,
                         needs_you_id,
                         socket_path,
+                        ..
                     },
                 ..
             } => {
+                handshook = true;
                 let effective_socket = if socket_path.is_empty() {
                     active_socket.to_string_lossy().into_owned()
                 } else {
@@ -617,20 +677,22 @@ fn serve_connection(
                     if write_message(&mut writer, &NotifierMessage::Status { status: new_status })
                         .is_err()
                     {
-                        break ConnectionEnd::Disconnected;
+                        break ConnectionEnd::Disconnected { handshook };
                     }
                 }
             }
             RuntimeEvent::Daemon {
-                message: DaemonMessage::Withdraw { id },
+                message: DaemonMessage::Withdraw { id, .. },
                 ..
             } => {
+                handshook = true;
                 backend.withdraw(&id);
             }
             RuntimeEvent::Daemon {
-                message: DaemonMessage::ClickAck { id },
+                message: DaemonMessage::ClickAck { id, .. },
                 ..
             } => {
+                handshook = true;
                 if let Some(waiters) = awaiting_ack.remove(&id) {
                     for pending in waiters {
                         let _ = pending.ack.send(true);
@@ -643,13 +705,14 @@ fn serve_connection(
             } => {
                 break ConnectionEnd::Shutdown;
             }
+            RuntimeEvent::Daemon { .. } => {}
             RuntimeEvent::Disconnected { .. } => {
-                break ConnectionEnd::Disconnected;
+                break ConnectionEnd::Disconnected { handshook };
             }
         }
     };
 
-    if matches!(end, ConnectionEnd::Disconnected) {
+    if matches!(end, ConnectionEnd::Disconnected { .. }) {
         requeue_inflight(&mut awaiting_ack, queued_clicks);
     } else {
         for (_, waiters) in awaiting_ack {
@@ -699,18 +762,12 @@ fn dispatch_click(
         object: pending.event.object.clone(),
         needs_you_id: pending.event.needs_you_id.clone(),
     };
-    if write_message(writer, &message).is_err() {
-        awaiting_ack
-            .entry(pending.event.id.clone())
-            .or_default()
-            .push(pending);
-        return false;
-    }
+    let ok = write_message(writer, &message).is_ok();
     awaiting_ack
         .entry(pending.event.id.clone())
         .or_default()
         .push(pending);
-    true
+    ok
 }
 
 /// Delivers a single click to an alternate Steady socket and waits for [`DaemonMessage::ClickAck`].
@@ -742,7 +799,7 @@ pub fn send_one_shot_click(socket_path: &Path, click: &ClickEvent, config: &Runt
     }
     loop {
         match read_message::<_, DaemonMessage>(&mut stream) {
-            Ok(Some(DaemonMessage::ClickAck { id })) if id == click.id => return true,
+            Ok(Some(DaemonMessage::ClickAck { id, .. })) if id == click.id => return true,
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => return false,
         }
@@ -852,7 +909,13 @@ mod tests {
         );
         assert_eq!(
             parse_args(
-                ["-psn_0_999", "-NSDocumentRevisionsDebugMode", "YES"],
+                [
+                    "-psn_0_999",
+                    "-NSDocumentRevisionsDebugMode",
+                    "YES",
+                    "-AppleLanguages",
+                    "(en)",
+                ],
                 Some(OsString::from("/tmp/env.sock"))
             )
             .unwrap(),
@@ -904,7 +967,6 @@ mod tests {
                 501,
                 Path::new("/work"),
             )
-            .unwrap()
         };
         assert_eq!(
             resolve(&[("STEAD_HOME", "/custom")]),
@@ -1151,5 +1213,108 @@ mod tests {
         let runtime_backend = Arc::clone(&backend);
         run_runtime(config, runtime_backend, inbox);
         assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn immediate_eof_from_rejected_peer_stops_at_reconnect_window_without_spinning() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("rejecting.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            for _ in 0..20 {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                accept_count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let backend = FakeBackend::ready();
+        let (_clicks, inbox) = click_channel(Duration::from_millis(100));
+        let mut config = fast_config(Some(socket_path.clone()));
+        config.reconnect_window = Duration::from_millis(120);
+        config.reconnect_interval = Duration::from_millis(30);
+        let started = Instant::now();
+        let runtime_backend = Arc::clone(&backend);
+        run_runtime(config, runtime_backend, inbox);
+
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            accepts.load(Ordering::SeqCst) <= 10,
+            "must back off instead of hot-spinning on immediate EOF"
+        );
+        // Unblock server thread if still waiting.
+        for _ in accepts.load(Ordering::SeqCst)..20 {
+            let _ = UnixStream::connect(&socket_path);
+        }
+        let _ = server.join();
+    }
+
+    #[test]
+    fn stale_default_socket_file_does_not_stall_click_for_custom_steady_socket() {
+        let dir = TempDir::new().unwrap();
+        // Create a stale socket file that nobody listens on.
+        let stale_default = dir.path().join("stale.sock");
+        drop(UnixListener::bind(&stale_default).unwrap());
+        assert!(stale_default.exists());
+
+        let custom_socket = dir.path().join("custom.sock");
+        let listener = UnixListener::bind(&custom_socket).unwrap();
+
+        let backend = FakeBackend::ready();
+        let (clicks, inbox) = click_channel(Duration::from_secs(2));
+        let mut config = fast_config(None);
+        config.default_socket_path = Some(stale_default);
+        config.idle_timeout = Duration::from_secs(2);
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        // Wait past the 150ms default-socket probe, then deliver a click carrying `custom_socket`.
+        thread::sleep(Duration::from_millis(200));
+        let click_thread = thread::spawn({
+            let clicks = clicks.clone();
+            let custom_socket = custom_socket.clone();
+            move || {
+                clicks.send_click(ClickEvent {
+                    id: "thread:custom".to_owned(),
+                    object: Some(NotificationObject::Thread {
+                        thread_id: ThreadId::new("custom"),
+                    }),
+                    needs_you_id: None,
+                    socket_path: Some(custom_socket),
+                })
+            }
+        });
+
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        write_message(
+            &mut stream,
+            &DaemonMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Clicked { ref id, .. }) if id == "thread:custom"
+        ));
+        write_message(
+            &mut stream,
+            &DaemonMessage::ClickAck {
+                id: "thread:custom".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(click_thread.join().unwrap());
+        write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
     }
 }

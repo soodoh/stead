@@ -22,6 +22,7 @@ pub const MAX_MESSAGE_LEN: usize = 1024 * 1024;
 /// A message sent from Steady (`stead-daemon`) to `Stead Notifier.app`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DaemonMessage {
     /// Confirms the connection after [`NotifierMessage::Hello`].
     Welcome {
@@ -61,6 +62,7 @@ pub enum DaemonMessage {
 /// Whether the Notifier's macOS notification backend can currently show notifications.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NotifierStatus {
     /// `UNUserNotificationCenter` is reachable and not denied.
     Ready,
@@ -74,6 +76,7 @@ pub enum NotifierStatus {
 /// A message sent from `Stead Notifier.app` to Steady (`stead-daemon`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NotifierMessage {
     /// Opens a connection from the Notifier to Steady.
     Hello {

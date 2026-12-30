@@ -585,3 +585,95 @@ fn relaunches_notifier_and_flushes_queued_notification_after_disconnect() {
             if title == "Reconnect" && body == "Turn finished\nAfter disconnect."
     ));
 }
+
+#[test]
+fn withdraw_while_disconnected_still_withdraws_prior_live_notification_after_reconnect() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(TurnSpec::new().with_action(Action::text(["First live notification."])))
+        .with_turn(TurnSpec::new().with_action(Action::text(["Queued replacement."])));
+    let _claude = FakeClaude::install(&home, &scenario);
+
+    let recorder = LaunchRecorder::default();
+    let sinks = recorder.make_sink(Ok(()), Ok(PathBuf::from("/app/Stead Notifier.app")));
+    let steady = home.start(options_with_sink(&home, sinks));
+
+    let (_, socket) = recorder.wait_for_launch(1);
+    let mut notifier1 = connect_fake_notifier(&socket, NotifierStatus::Ready);
+
+    // Post first live notification while connected.
+    let thread = titled(&home, "Withdraw Race");
+    let expected_id = notification_id(&NotificationObject::Thread {
+        thread_id: thread.thread_id.clone(),
+    });
+    thread.send("one");
+    let post1: DaemonMessage = read_message(&mut notifier1).unwrap().unwrap();
+    assert!(matches!(post1, DaemonMessage::Post { ref id, .. } if *id == expected_id));
+
+    // Notifier disconnects, a second Turn queues a replacement Post, then the user focuses the
+    // Thread before the relaunched Notifier connects.
+    drop(notifier1);
+    let _ = wait_for_backend_state(&steady, |state| {
+        matches!(state, BackendState::Unavailable { .. })
+    });
+    thread.send("two");
+    let (_, socket2) = recorder.wait_for_launch(2);
+    view(&thread.client, &thread.thread_id, true, home.now());
+
+    // Wait briefly so Steady processes ViewActivity before Notifier #2 connects, then verify
+    // Withdraw (not a stale Post or silence) reaches Notifier #2.
+    let mut notifier2 = connect_fake_notifier(&socket2, NotifierStatus::Ready);
+    let mut saw_withdraw = false;
+    for _ in 0..2 {
+        match read_message::<_, DaemonMessage>(&mut notifier2).unwrap() {
+            Some(DaemonMessage::Withdraw { id, .. }) if id == expected_id => {
+                saw_withdraw = true;
+                break;
+            }
+            Some(DaemonMessage::Post { id, .. }) if id == expected_id => {
+                // If ViewActivity arrived right after Hello flushed Post, Withdraw follows next.
+            }
+            other => panic!("unexpected message after reconnect: {other:?}"),
+        }
+    }
+    assert!(saw_withdraw, "prior live notification must be withdrawn");
+}
+
+#[test]
+fn one_shot_click_immediately_on_connect_is_acknowledged_and_routed() {
+    let home = Home::new();
+    let recorder = LaunchRecorder::default();
+    let sinks = recorder.make_sink(Ok(()), Ok(PathBuf::from("/app/Stead Notifier.app")));
+    let _steady = home.start(options_with_sink(&home, sinks));
+
+    let (_, socket) = recorder.wait_for_launch(1);
+    let mut stream = wait_for("notifier.sock", || UnixStream::connect(&socket).ok());
+    // Send Clicked immediately without Hello to verify no race with writer registration.
+    write_message(
+        &mut stream,
+        &NotifierMessage::Clicked {
+            id: "thread:one-shot".to_owned(),
+            object: None,
+            needs_you_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read_message::<_, DaemonMessage>(&mut stream).unwrap(),
+        Some(DaemonMessage::ClickAck {
+            id: "thread:one-shot".to_owned(),
+        })
+    );
+
+    let client = click_client(&home, true);
+    assert_eq!(
+        next_click(&client),
+        NotificationClicked {
+            object: NotificationObject::Thread {
+                thread_id: ThreadId::new("one-shot"),
+            },
+            needs_you_id: None,
+            activation_token: None,
+        }
+    );
+}

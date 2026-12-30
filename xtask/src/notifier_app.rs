@@ -74,9 +74,10 @@ pub fn parse_options(args: &[&str]) -> Result<Options, String> {
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let options = parse_options(args)?;
     let profile = if options.release { "release" } else { "debug" };
+    let target_dir = target_dir(root, std::env::var_os("CARGO_TARGET_DIR").as_deref());
     let target_root = match &options.target {
-        Some(triple) => root.join("target").join(triple).join(profile),
-        None => root.join("target").join(profile),
+        Some(triple) => target_dir.join(triple).join(profile),
+        None => target_dir.join(profile),
     };
 
     let binary = match &options.binary {
@@ -107,6 +108,20 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 
     println!("{}", bundle.display());
     Ok(())
+}
+
+fn target_dir(root: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    match cargo_target_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            }
+        }
+        None => root.join("target"),
+    }
 }
 
 /// Builds the `stead-notifier` binary with Cargo (no Swift toolchain).
@@ -270,6 +285,17 @@ mod tests {
         );
         assert!(parse_options(&["--target"]).is_err());
         assert!(parse_options(&["--unknown"]).is_err());
+
+        let root = Path::new("/repo");
+        assert_eq!(target_dir(root, None), PathBuf::from("/repo/target"));
+        assert_eq!(
+            target_dir(root, Some(std::ffi::OsStr::new("custom-target"))),
+            PathBuf::from("/repo/custom-target")
+        );
+        assert_eq!(
+            target_dir(root, Some(std::ffi::OsStr::new("/abs/target"))),
+            PathBuf::from("/abs/target")
+        );
     }
 
     #[test]

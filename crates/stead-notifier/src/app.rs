@@ -21,7 +21,6 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
 mod macos {
     use std::collections::BTreeMap;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -51,6 +50,24 @@ mod macos {
 
     /// How long to wait when macOS is displaying the interactive notification permission prompt.
     const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// User-facing diagnostic when notifications are turned off in System Settings.
+    const DENIED_REASON: &str = "notifications are disabled for Stead Notifier in System Settings";
+
+    /// Helper for bridging one-shot Objective-C completion handler callbacks back to synchronous
+    /// Rust with a bounded timeout.
+    fn one_shot_callback<T>() -> (impl Fn(T), mpsc::Receiver<T>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(Some(tx));
+        let complete = move |value: T| {
+            if let Ok(mut guard) = tx.lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(value);
+            }
+        };
+        (complete, rx)
+    }
 
     /// Wraps a copied `UNUserNotificationCenterDelegate` completion block so it can be moved from
     /// the main thread to a worker thread and dispatched back onto `NSOperationQueue::mainQueue`.
@@ -116,7 +133,7 @@ mod macos {
                     return;
                 };
                 let completion = SendCompletion(copied);
-                let _ = thread::Builder::new()
+                let spawned = thread::Builder::new()
                     .name("stead-notifier-click".to_owned())
                     .spawn(move || {
                         let _ = clicks.send_click(click);
@@ -133,6 +150,10 @@ mod macos {
                             NSOperationQueue::mainQueue().addOperationWithBlock(&finish);
                         }
                     });
+                if spawned.is_err() {
+                    // Never leave Apple's completion handler uncalled if spawning fails.
+                    completion_handler.call(());
+                }
             }
         }
     );
@@ -145,30 +166,20 @@ mod macos {
         }
     }
 
-    struct UserNotificationsBackend {
-        authorized: AtomicBool,
-    }
+    struct UserNotificationsBackend;
 
     impl UserNotificationsBackend {
         fn new() -> Self {
-            Self {
-                authorized: AtomicBool::new(false),
-            }
+            Self
         }
 
         fn authorization_status(&self) -> Result<UNAuthorizationStatus, String> {
             let center = UNUserNotificationCenter::currentNotificationCenter();
-            let (tx, rx) = mpsc::channel();
-            let tx = Mutex::new(Some(tx));
+            let (complete, rx) = one_shot_callback();
             let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
                 // SAFETY: macOS passes a valid non-null `UNNotificationSettings` reference for the
                 // duration of the callback.
-                let status = unsafe { settings.as_ref() }.authorizationStatus();
-                if let Ok(mut guard) = tx.lock()
-                    && let Some(tx) = guard.take()
-                {
-                    let _ = tx.send(status);
-                }
+                complete(unsafe { settings.as_ref() }.authorizationStatus());
             });
             center.getNotificationSettingsWithCompletionHandler(&block);
             rx.recv_timeout(CALLBACK_TIMEOUT)
@@ -177,8 +188,7 @@ mod macos {
 
         fn request_authorization(&self) -> Result<bool, String> {
             let center = UNUserNotificationCenter::currentNotificationCenter();
-            let (tx, rx) = mpsc::channel();
-            let tx = Mutex::new(Some(tx));
+            let (complete, rx) = one_shot_callback();
             let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
                 let result = if let Some(error) = NonNull::new(error) {
                     // SAFETY: non-null `NSError` is valid for the duration of the callback.
@@ -189,11 +199,7 @@ mod macos {
                 } else {
                     Ok(granted.as_bool())
                 };
-                if let Ok(mut guard) = tx.lock()
-                    && let Some(tx) = guard.take()
-                {
-                    let _ = tx.send(result);
-                }
+                complete(result);
             });
             let options = UNAuthorizationOptions::Alert
                 | UNAuthorizationOptions::Sound
@@ -204,28 +210,18 @@ mod macos {
         }
 
         fn ensure_authorized(&self) -> Result<(), String> {
-            if self.authorized.load(Ordering::SeqCst) {
-                return Ok(());
-            }
+            // Re-check live settings on every post so a user revoking notifications in System
+            // Settings is detected and reported back to `doctor` immediately.
             match self.authorization_status()? {
                 UNAuthorizationStatus::Authorized
                 | UNAuthorizationStatus::Provisional
-                | UNAuthorizationStatus::Ephemeral => {
-                    self.authorized.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-                UNAuthorizationStatus::Denied => Err(
-                    "notifications are disabled for Stead Notifier in System Settings".to_owned(),
-                ),
+                | UNAuthorizationStatus::Ephemeral => Ok(()),
+                UNAuthorizationStatus::Denied => Err(DENIED_REASON.to_owned()),
                 _ => {
                     if self.request_authorization()? {
-                        self.authorized.store(true, Ordering::SeqCst);
                         Ok(())
                     } else {
-                        Err(
-                            "notifications are disabled for Stead Notifier in System Settings"
-                                .to_owned(),
-                        )
+                        Err(DENIED_REASON.to_owned())
                     }
                 }
             }
@@ -236,17 +232,8 @@ mod macos {
         fn status(&self) -> NotifierStatus {
             match self.authorization_status() {
                 Ok(UNAuthorizationStatus::Denied) => NotifierStatus::Unavailable {
-                    reason: "notifications are disabled for Stead Notifier in System Settings"
-                        .to_owned(),
+                    reason: DENIED_REASON.to_owned(),
                 },
-                Ok(
-                    UNAuthorizationStatus::Authorized
-                    | UNAuthorizationStatus::Provisional
-                    | UNAuthorizationStatus::Ephemeral,
-                ) => {
-                    self.authorized.store(true, Ordering::SeqCst);
-                    NotifierStatus::Ready
-                }
                 Ok(_) => NotifierStatus::Ready,
                 Err(reason) => NotifierStatus::Unavailable { reason },
             }
@@ -274,8 +261,7 @@ mod macos {
                 None,
             );
             let center = UNUserNotificationCenter::currentNotificationCenter();
-            let (tx, rx) = mpsc::channel();
-            let tx = Mutex::new(Some(tx));
+            let (complete, rx) = one_shot_callback();
             let block = RcBlock::new(move |error: *mut NSError| {
                 let result = if let Some(error) = NonNull::new(error) {
                     // SAFETY: non-null `NSError` is valid for the duration of the callback.
@@ -284,11 +270,7 @@ mod macos {
                 } else {
                     Ok(())
                 };
-                if let Ok(mut guard) = tx.lock()
-                    && let Some(tx) = guard.take()
-                {
-                    let _ = tx.send(result);
-                }
+                complete(result);
             });
             center.addNotificationRequest_withCompletionHandler(&un_request, Some(&block));
             match rx.recv_timeout(CALLBACK_TIMEOUT) {

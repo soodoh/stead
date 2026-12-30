@@ -56,6 +56,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long [`MacosSink::drop`] waits for the worker thread to finish stopping.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long writing a single IPC frame to `Stead Notifier.app` may block before the peer is
+/// treated as wedged and dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Checks whether the current process has access to a macOS Aqua GUI session.
 ///
 /// Uses `Security.framework`'s `SessionGetInfo(callerSecuritySession, ...)` and checks
@@ -171,10 +175,15 @@ fn format_missing_app(checked: &[PathBuf]) -> String {
     format!("{APP_BUNDLE_NAME} not found (checked {})", paths.join(", "))
 }
 
-/// Launches `Stead Notifier.app` in the background through macOS LaunchServices (`open -g -a`).
+/// Launches `Stead Notifier.app` in the background through macOS LaunchServices (`open -g -n -a`).
+///
+/// `-n` ensures LaunchServices passes `--args --socket` to a fresh instance even if a previous
+/// instance is still exiting during a Steady restart or belongs to another `STEAD_HOME`. If an
+/// older instance was still connected to this Steady, Steady sends it `Shutdown` when the new
+/// instance connects.
 fn launch_notifier_app(app_path: &Path, socket_path: &Path) -> io::Result<()> {
     let output = Command::new("/usr/bin/open")
-        .args(["-g", "-a"])
+        .args(["-g", "-n", "-a"])
         .arg(app_path)
         .arg("--args")
         .arg("--socket")
@@ -224,11 +233,7 @@ pub struct MacosSinkConfig {
 enum Event {
     Deliver(Box<Notification>),
     Withdraw(NotificationObject),
-    Connected {
-        conn_id: u64,
-        writer: UnixStream,
-        reader_thread: JoinHandle<()>,
-    },
+    Accepted(UnixStream),
     Message {
         conn_id: u64,
         message: NotifierMessage,
@@ -287,6 +292,7 @@ impl MacosSink {
             state: Arc::clone(&state),
             events_tx: events_tx.clone(),
             accept_loop: None,
+            next_conn_id: 1,
             connections: HashMap::new(),
             reader_threads: HashMap::new(),
             active_conn: None,
@@ -360,7 +366,6 @@ impl AcceptLoop {
             .name("steady-notifier-accept".to_owned())
             .spawn(move || {
                 let own_uid = effective_uid();
-                let mut next_conn_id: u64 = 1;
                 loop {
                     let stream = match listener.accept() {
                         Ok((stream, _)) => stream,
@@ -384,43 +389,7 @@ impl AcceptLoop {
                     let Some(stream) = listener::admit(stream, own_uid) else {
                         continue;
                     };
-                    let Ok(mut reader) = stream.try_clone() else {
-                        continue;
-                    };
-                    let conn_id = next_conn_id;
-                    next_conn_id += 1;
-                    let reader_tx = events_tx.clone();
-                    let reader_thread = thread::Builder::new()
-                        .name(format!("steady-notifier-conn-{conn_id}"))
-                        .spawn(move || {
-                            loop {
-                                match read_message::<_, NotifierMessage>(&mut reader) {
-                                    Ok(Some(message)) => {
-                                        if reader_tx
-                                            .send(Event::Message { conn_id, message })
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Ok(None) | Err(_) => {
-                                        let _ = reader_tx.send(Event::Disconnected { conn_id });
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                    let Ok(reader_thread) = reader_thread else {
-                        continue;
-                    };
-                    if events_tx
-                        .send(Event::Connected {
-                            conn_id,
-                            writer: stream,
-                            reader_thread,
-                        })
-                        .is_err()
-                    {
+                    if events_tx.send(Event::Accepted(stream)).is_err() {
                         break;
                     }
                 }
@@ -449,6 +418,7 @@ struct Backend {
     state: Arc<Mutex<BackendState>>,
     events_tx: Sender<Event>,
     accept_loop: Option<AcceptLoop>,
+    next_conn_id: u64,
     connections: HashMap<u64, UnixStream>,
     reader_threads: HashMap<u64, JoinHandle<()>>,
     active_conn: Option<u64>,
@@ -543,17 +513,51 @@ impl Backend {
         match event {
             Event::Deliver(notification) => self.handle_deliver(notification),
             Event::Withdraw(object) => self.handle_withdraw(object),
-            Event::Connected {
-                conn_id,
-                writer,
-                reader_thread,
-            } => {
-                self.connections.insert(conn_id, writer);
-                self.reader_threads.insert(conn_id, reader_thread);
-            }
+            Event::Accepted(stream) => self.handle_accepted(stream),
             Event::Message { conn_id, message } => self.handle_message(conn_id, message),
             Event::Disconnected { conn_id } => self.handle_disconnected(conn_id),
             Event::Stop => {}
+        }
+    }
+
+    fn handle_accepted(&mut self, stream: UnixStream) {
+        if let Err(error) = set_write_timeout(&stream, Some(WRITE_TIMEOUT)) {
+            tracing::warn!(%error, "cannot configure notifier socket write timeout");
+            return;
+        }
+        let Ok(mut reader) = stream.try_clone() else {
+            return;
+        };
+        let conn_id = self.next_conn_id;
+        self.next_conn_id += 1;
+        // Register the writer BEFORE spawning the reader so no `Message` or `Disconnected` event
+        // can ever arrive before `conn_id` is in `self.connections`.
+        self.connections.insert(conn_id, stream);
+        let reader_tx = self.events_tx.clone();
+        match thread::Builder::new()
+            .name(format!("steady-notifier-conn-{conn_id}"))
+            .spawn(move || {
+                loop {
+                    match read_message::<_, NotifierMessage>(&mut reader) {
+                        Ok(Some(message)) => {
+                            if reader_tx.send(Event::Message { conn_id, message }).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            let _ = reader_tx.send(Event::Disconnected { conn_id });
+                            break;
+                        }
+                    }
+                }
+            }) {
+            Ok(reader_thread) => {
+                self.reader_threads.insert(conn_id, reader_thread);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot spawn notifier reader thread");
+                self.connections.remove(&conn_id);
+            }
         }
     }
 
@@ -588,16 +592,8 @@ impl Backend {
             }
             self.drop_active_connection(conn_id);
         }
-        // If this notification was still queued to post, cancelling the queued post is enough.
-        if let Some(pos) = self
-            .pending
-            .iter()
-            .position(|(existing, _)| *existing == id)
-            && matches!(self.pending[pos].1, PendingOp::Post(_))
-        {
-            self.pending.remove(pos);
-            return;
-        }
+        // Replace any queued Post for this id with Withdraw so an earlier live notification for
+        // the same object is still withdrawn once the Notifier reconnects.
         self.queue_pending(id.clone(), PendingOp::Withdraw(id));
         if self.launch_deadline.is_none()
             && let Ok(app_path) = self.config.app_path.clone()
@@ -608,7 +604,30 @@ impl Backend {
 
     fn handle_message(&mut self, conn_id: u64, message: NotifierMessage) {
         match message {
-            NotifierMessage::Hello { server, status, .. } => {
+            NotifierMessage::Hello {
+                protocol_version,
+                server,
+                status,
+                ..
+            } => {
+                if protocol_version != PROTOCOL_VERSION {
+                    tracing::warn!(
+                        protocol_version,
+                        expected = PROTOCOL_VERSION,
+                        "closing Stead Notifier connection with unsupported protocol version"
+                    );
+                    if let Some(stream) = self.connections.remove(&conn_id) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    return;
+                }
+                if let Some(previous) = self.active_conn
+                    && previous != conn_id
+                    && let Some(mut old_stream) = self.connections.remove(&previous)
+                {
+                    let _ = write_message(&mut old_stream, &DaemonMessage::Shutdown);
+                    let _ = old_stream.shutdown(Shutdown::Both);
+                }
                 let _ = self.send_on(
                     conn_id,
                     &DaemonMessage::Welcome {
@@ -622,13 +641,16 @@ impl Backend {
                 self.apply_notifier_status(status);
                 self.flush_pending(conn_id, is_ready);
             }
-            NotifierMessage::Status { status } => {
-                self.apply_notifier_status(status);
+            NotifierMessage::Status { status, .. } => {
+                if self.active_conn == Some(conn_id) {
+                    self.apply_notifier_status(status);
+                }
             }
             NotifierMessage::Clicked {
                 id,
                 object,
                 needs_you_id,
+                ..
             } => {
                 let resolved = object.or_else(|| parse_notification_id(&id));
                 if let Some(object) = resolved {
@@ -642,6 +664,7 @@ impl Backend {
                 }
                 let _ = self.send_on(conn_id, &DaemonMessage::ClickAck { id });
             }
+            _ => {}
         }
     }
 
@@ -676,7 +699,8 @@ impl Backend {
                     .clone()
                     .unwrap_or_else(|| "Stead Notifier".to_owned()),
             },
-            NotifierStatus::Unavailable { reason } => BackendState::Unavailable { reason },
+            NotifierStatus::Unavailable { reason, .. } => BackendState::Unavailable { reason },
+            _ => return,
         };
         set(&self.state, next);
     }
@@ -735,6 +759,17 @@ impl Backend {
         for (_, handle) in self.reader_threads.drain() {
             let _ = handle.join();
         }
+    }
+}
+
+fn set_write_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_write_timeout(timeout) {
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
     }
 }
 
