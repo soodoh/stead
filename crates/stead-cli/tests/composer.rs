@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier};
-use stead_cli::composer::{Chip, ChipKind, Composer, ComposerAction};
+use stead_cli::composer::{Chip, ChipKind, Composer, ComposerAction, KeyContext};
 use stead_cli::config::{Chips, Color as ConfigColor};
 use stead_cli::keymap::ComposerMode::{self, Emacs, Insert, Normal};
 use stead_cli::keymap::Preset;
@@ -55,11 +55,14 @@ fn keys(spec: &str) -> Vec<KeyEvent> {
 
 /// Types the keys of `spec` at 40 columns, after `history`. Returns what the last one asked for.
 fn recalling(composer: &mut Composer, history: &[&str], spec: &str) -> Option<ComposerAction> {
-    let mut asked = None;
-    for key in keys(spec) {
-        asked = composer.handle_key(key, 40, &Chips::default(), history);
-    }
-    asked
+    let context = KeyContext {
+        width: 40,
+        chips: &Chips::default(),
+        history,
+    };
+    let keys = keys(spec).into_iter();
+    let asked = keys.map(|key| composer.handle_key(key, &context));
+    asked.last().flatten()
 }
 
 fn press(composer: &mut Composer, spec: &str) -> Option<ComposerAction> {
@@ -255,6 +258,14 @@ fn emacss_chords() {
             // At its end, `C-k` joins the line with the next one.
             ("one\ntwo", "<C-p><C-k>", "one|two"),
             ("one two", "<A-b><C-k><C-a><C-y> ", "two |one "),
+            // What is killed in a row comes back at once.
+            ("one two three", "<C-w><C-w><C-y>", "one two three|"),
+            (
+                "one two three",
+                "<C-a><A-d><A-d><C-e><C-y>",
+                " threeone two|",
+            ),
+            ("one two three", "<C-w><C-a><C-k><C-y>", "one two |"),
             ("one", "<C-j><Tab><C-v>", "one\n|"),
             // Each word is undone by itself.
             ("", "one two three<C-_>", "one two |"),
@@ -294,6 +305,8 @@ fn a_new_line_goes_on_with_a_list_and_ends_it_after_an_empty_item() {
             ("9) one", "<C-j><C-j>", "9) one\n|"),
             ("- [x] one", "<C-j>two", "- [x] one\n- [ ] two|"),
             ("- [ ] one", "<C-j><C-j>", "- [ ] one\n|"),
+            // The space after the box may be missing.
+            ("- one\n- [ ]", "<C-j>", "- one\n|"),
             ("3. [X] one", "<C-j>", "3. [X] one\n4. [ ] |"),
             // The rest of an item goes on in the next one.
             ("- one two", "<C-Left><C-j>", "- one \n- |two"),
@@ -330,6 +343,11 @@ fn pasted_text_goes_in_as_it_is() {
 
 #[test]
 fn tab_c_v_and_keys_with_cmd_do_nothing() {
+    let context = KeyContext {
+        width: 40,
+        chips: &Chips::default(),
+        history: &[],
+    };
     for text in ["", "one"] {
         for (preset, spec) in [
             (Preset::Vim, "<Tab><C-v>"),
@@ -340,12 +358,12 @@ fn tab_c_v_and_keys_with_cmd_do_nothing() {
             assert_eq!(press(&mut composer, spec), None);
             assert_eq!(composer.text(), text);
             let cmd = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::SUPER);
-            composer.handle_key(cmd, 40, &Chips::default(), &[]);
+            composer.handle_key(cmd, &context);
             let release = KeyEvent {
                 kind: KeyEventKind::Release,
                 ..KeyEvent::from(KeyCode::Char('x'))
             };
-            composer.handle_key(release, 40, &Chips::default(), &[]);
+            composer.handle_key(release, &context);
             assert_eq!(composer.text(), text);
         }
     }
@@ -384,12 +402,15 @@ fn a_chip_is_one_character_and_one_word() {
 
 #[test]
 fn up_and_down_move_by_row_and_recall_messages_only_past_the_ends() {
-    let history = ["first", "second one"];
-    let chips = Chips::default();
+    let context = KeyContext {
+        width: 16,
+        chips: &Chips::default(),
+        history: &["first", "second one"],
+    };
     let mut composer = Composer::with_text(Preset::Vim, "some words that need two rows");
     let mut go = |spec: &str| {
         for key in keys(spec) {
-            composer.handle_key(key, 16, &chips, &history);
+            composer.handle_key(key, &context);
         }
         shown(&composer)
     };
@@ -413,7 +434,10 @@ fn up_and_down_move_by_row_and_recall_messages_only_past_the_ends() {
 fn a_recalled_message_that_is_changed_is_a_new_one() {
     let history = ["first", "second"];
     let mut composer = Composer::with_text(Preset::Emacs, "mine");
-    recalling(&mut composer, &history, "<C-p>!<C-n>");
+    recalling(&mut composer, &history, "<C-p>");
+    assert_eq!(composer.draft(), "mine");
+    recalling(&mut composer, &history, "!<C-n>");
+    assert_eq!(composer.draft(), "second!");
     assert_eq!(shown(&composer), "second!|");
     recalling(&mut composer, &history, "<C-p><C-n>");
     assert_eq!(shown(&composer), "second!|");

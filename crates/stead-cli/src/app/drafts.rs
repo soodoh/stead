@@ -1,22 +1,32 @@
 //! Drafts: the unsent text of each Thread, which its composer here and Steady both have, so that
 //! it is there on every Device and after a restart.
 //!
-//! The index says what Steady has. Text that differs from it is saved, and a change that comes
-//! from Steady shows here unless the text has been changed here too. A Subagent View's composer is
-//! no Thread's, so nothing saves it.
+//! A Thread's record says what Steady has. Text that differs from it is saved, and a change that
+//! another Device made shows here unless the text has been changed here too. A Subagent View's
+//! composer is no Thread's, so nothing saves it.
 
 use std::time::Duration;
 
 use ratatui::crossterm::event::KeyEvent;
-use stead_protocol::request::RequestBody;
+use stead_protocol::request::{ErrorCode, RequestBody, RequestError};
 use stead_protocol::thread_log::ThreadId;
 
+use super::index::Index;
 use super::{App, ConnectionState, Effect, Exit, Focus};
-use crate::composer::{Composer, ComposerAction};
+use crate::composer::{Composer, ComposerAction, KeyContext};
 use crate::render;
 
 /// How long after the last key the text is saved.
 pub(super) const SAVE_AFTER: Duration = Duration::from_millis(500);
+
+/// How far Steady is with saving a Thread's Draft.
+#[derive(Debug, Default)]
+pub(super) struct Saving {
+    /// The texts it was asked to save whose records haven't come yet, in order.
+    asked: Vec<String>,
+    /// The last text, if it refused to save it.
+    refused: Option<String>,
+}
 
 impl App {
     /// Whether the keys go to the open Thread's own composer.
@@ -29,6 +39,14 @@ impl App {
             && self.subagent_views() == 0
     }
 
+    /// What Steady has as a Thread's Draft once it has done all it was asked, if there is such a
+    /// Thread.
+    fn saved_draft(&self, id: &ThreadId) -> Option<&str> {
+        let in_index = self.index.draft(id)?;
+        let asked = self.saving.get(id).and_then(|it| it.asked.last());
+        Some(asked.map_or(in_index, String::as_str))
+    }
+
     /// Asks Steady to save the text that it doesn't have: the open Thread's once the user has
     /// stopped typing, emptied the composer or left it, and any other Thread's at once.
     /// `was_writing` is whether the user was in the composer before this input, whose `effects`
@@ -37,29 +55,30 @@ impl App {
         if self.connection != ConnectionState::Connected {
             return;
         }
-        let quits = effects
-            .iter()
-            .any(|it| matches!(it, Effect::Exit(Exit::Quit)));
-        let is_done = quits
+        let quits = |it: &Effect| matches!(it, Effect::Exit(Exit::Quit));
+        let is_done = effects.iter().any(quits)
             || was_writing && !self.is_writing_draft()
-            || self.composer.text().is_empty()
+            || self.composer.draft().is_empty()
             || self.since_typed >= SAVE_AFTER;
         let open = self.view().open_thread().cloned().filter(|_| is_done);
         let open = open.map(|id| (id, &self.composer));
         let others = self.composers.iter().map(|(id, it)| (id.clone(), it));
         let unsaved: Vec<_> = others
             .chain(open)
-            .filter(|(id, composer)| {
-                let saved = self.index.draft(id);
-                saved.is_some_and(|saved| saved != composer.text())
+            .map(|(id, composer)| (id, composer.draft()))
+            .filter(|(id, draft)| {
+                let refused = self.saving.get(id).and_then(|it| it.refused.as_deref());
+                self.saved_draft(id).is_some_and(|saved| saved != *draft) && refused != Some(draft)
             })
-            .map(|(id, composer)| (id, composer.text().to_owned()))
+            .map(|(id, draft)| (id, draft.to_owned()))
             .collect();
-        let requests = unsaved.into_iter().map(|(thread_id, text)| {
-            self.index.set_draft(&thread_id, &text);
+        let requests = unsaved.into_iter().map(|(thread_id, draft)| {
+            let saving = self.saving.entry(thread_id.clone()).or_default();
+            saving.asked.push(draft.clone());
+            saving.refused = None;
             Effect::Request(RequestBody::ThreadSetDraft {
                 thread_id,
-                text: Some(text).filter(|text| !text.is_empty()),
+                text: Some(draft).filter(|draft| !draft.is_empty()),
             })
         });
         // Nothing after an exit is carried out.
@@ -67,59 +86,86 @@ impl App {
         effects.splice(..0, requests);
     }
 
-    /// Changes the index, and takes the Drafts that another Device has changed. Text that was
-    /// changed here as well stays, and is saved over theirs.
-    pub(super) fn change_index(&mut self, change: impl FnOnce(&mut Self)) {
-        // The record that comes back for text that was saved here may be older than what was
-        // typed since.
-        let is_typing = self.since_typed < SAVE_AFTER;
-        let open = self.view().open_thread().cloned().filter(|_| !is_typing);
-        let is_being_saved = |id: &ThreadId| {
-            let mut asked = self.unanswered.values();
-            asked.any(
-                |it| matches!(it, RequestBody::ThreadSetDraft { thread_id, .. } if thread_id == id),
-            )
-        };
-        let saved: Vec<ThreadId> = open
-            .into_iter()
-            .chain(self.composers.keys().cloned())
-            .filter(|id| {
-                let composer = self.composers.get(id).unwrap_or(&self.composer);
-                self.index.draft(id).unwrap_or_default() == composer.text() && !is_being_saved(id)
-            })
-            .collect();
+    /// Takes it that Steady didn't save this text. It stays here, and isn't tried again until it
+    /// changes.
+    pub(super) fn draft_refused(&mut self, id: ThreadId, draft: String, error: RequestError) {
+        let saving = self.saving.entry(id).or_default();
+        if let Some(at) = saving.asked.iter().position(|asked| *asked == draft) {
+            saving.asked.remove(at);
+        }
+        saving.refused = Some(draft);
+        // The user hears of a Thread that is gone anyway, and can't help an older Steady.
+        let is_expected = [ErrorCode::UnknownThread, ErrorCode::UnknownRequest];
+        if !is_expected.contains(&error.code) {
+            self.fail(format!("The Draft isn't saved: {}", error.message));
+        }
+    }
+
+    /// Changes the record of a Thread, and takes the Draft that another Device has saved in it.
+    pub(super) fn change_thread(&mut self, id: &ThreadId, change: impl FnOnce(&mut Index)) {
+        let before = self.index.draft(id).unwrap_or_default().to_owned();
+        change(&mut self.index);
+        self.take_draft(id, &before);
+    }
+
+    /// Changes all records at once, as when `stead` has connected again.
+    pub(super) fn change_threads(&mut self, change: impl FnOnce(&mut Self)) {
+        let open = self.view().open_thread().cloned();
+        let ids = self.composers.keys().cloned().chain(open);
+        let before = ids.map(|id| {
+            let draft = self.index.draft(&id).unwrap_or_default().to_owned();
+            (id, draft)
+        });
+        let before: Vec<_> = before.collect();
         change(self);
-        for id in saved {
-            let Some(draft) = self.index.draft(&id) else {
-                continue;
+        // The records have in them all that Steady has answered.
+        for (id, saving) in &mut self.saving {
+            let is_unanswered = |asked: &String| {
+                self.unanswered.values().any(|body| {
+                    matches!(body, RequestBody::ThreadSetDraft { thread_id, text }
+                        if thread_id == id && text.as_deref().unwrap_or_default() == asked)
+                })
             };
-            if self.composers.get(&id).is_some_and(|it| it.text() != draft) {
-                // It is loaded when the Thread opens.
-                self.composers.remove(&id);
-            } else if self.view().open_thread() == Some(&id) && self.composer.text() != draft {
-                let draft = draft.to_owned();
-                self.composer.replace(&draft);
+            saving.asked.retain(is_unanswered);
+        }
+        for (id, before) in before {
+            self.take_draft(&id, &before);
+        }
+    }
+
+    /// Takes the Draft of a Thread's record if another Device has changed it from `before`. Text
+    /// that was changed here as well stays, and is saved over theirs.
+    fn take_draft(&mut self, id: &ThreadId, before: &str) {
+        let draft = match self.index.draft(id) {
+            Some(draft) if draft != before => draft.to_owned(),
+            _ => return,
+        };
+        // The records of what was saved from here come after the answers, and in order.
+        if let Some(saving) = self.saving.get_mut(id) {
+            let own = saving.asked.iter().position(|asked| *asked == draft);
+            if let Some(at) = own {
+                saving.asked.drain(..=at);
+            }
+            if own.is_some() || !saving.asked.is_empty() {
+                return;
             }
         }
-    }
-
-    /// The composer of a Thread that is about to open.
-    pub(super) fn load_draft(&mut self, id: &ThreadId) -> Composer {
-        let draft = self.index.draft(id).unwrap_or_default();
-        let preset = self.loaded.keymap.preset();
-        let kept = self.composers.remove(id);
-        kept.unwrap_or_else(|| Composer::with_text(preset, draft))
-    }
-
-    /// Keeps the composer of a Thread that is being left, unless Steady has all there is in it.
-    pub(super) fn keep_draft(&mut self, id: ThreadId, composer: Composer) {
-        let is_unsaved = self
-            .index
-            .draft(&id)
-            .is_some_and(|it| it != composer.text());
-        if is_unsaved || !composer.text().is_empty() {
-            self.composers.insert(id, composer);
+        let composer = if self.view().open_thread() == Some(id) {
+            Some(&mut self.composer)
+        } else {
+            self.composers.get_mut(id)
+        };
+        if let Some(composer) = composer.filter(|it| it.draft() == before) {
+            composer.replace(&draft);
         }
+    }
+
+    /// The composer that a Thread which isn't open was left with, or a new one with its Draft.
+    pub(super) fn closed_composer(&mut self, id: &ThreadId) -> Composer {
+        self.composers.remove(id).unwrap_or_else(|| {
+            let draft = self.saved_draft(id).unwrap_or_default();
+            Composer::with_text(self.loaded.keymap.preset(), draft)
+        })
     }
 
     /// Goes on to the older message that the user asked for with a key, once it is loaded, or
@@ -144,8 +190,12 @@ impl App {
         // Not every message to a Subagent is the user's, so there is nothing to recall there.
         let thread = self.thread.as_ref().filter(|it| it.subagents.is_empty());
         let history = thread.map(|thread| thread.sent_messages());
-        let chips = &self.loaded.config.chips;
-        let asked = composer.handle_key(key, width, chips, &history.unwrap_or_default());
+        let context = KeyContext {
+            width,
+            chips: &self.loaded.config.chips,
+            history: &history.unwrap_or_default(),
+        };
+        let asked = composer.handle_key(key, &context);
         *self.composer_mut() = composer;
         // Sending and leaving are actions, which the keymap has the keys of.
         if asked == Some(ComposerAction::OlderMessages)

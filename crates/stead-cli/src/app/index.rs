@@ -390,13 +390,6 @@ impl Index {
         Some(thread.draft.as_deref().unwrap_or_default())
     }
 
-    /// Records that Steady was asked to save this text, which its record says a little later.
-    pub(crate) fn set_draft(&mut self, id: &ThreadId, draft: &str) {
-        if let Some(thread) = self.threads.get_mut(id) {
-            thread.draft = Some(draft.to_owned()).filter(|draft| !draft.is_empty());
-        }
-    }
-
     /// The `needs_you` record with this key.
     pub(crate) fn needs_you_record(&self, id: &str) -> Option<&NeedsYouRecord> {
         self.needs_you.get(id)

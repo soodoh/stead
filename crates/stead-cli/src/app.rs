@@ -74,6 +74,7 @@ use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
+use drafts::Saving;
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 pub use launch::Launch;
@@ -500,7 +501,11 @@ impl ViewState<'_> {
         } else {
             self.composers.get(id)
         };
-        thread.is_draft() || composer.is_some_and(|it| !it.text().trim().is_empty())
+        match composer {
+            // Its record says a little later what is in it.
+            Some(composer) => thread.empty || !composer.draft().trim().is_empty(),
+            None => thread.is_draft(),
+        }
     }
 
     /// What a Thread is doing: what its record says, or for the open one what its log says,
@@ -681,6 +686,8 @@ pub struct App {
     subagent_messages: Vec<(RequestBody, ComposerKey, String)>,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
+    /// How far Steady is with saving their text.
+    saving: BTreeMap<ThreadId, Saving>,
     /// How long ago the user last typed in the open Thread's composer.
     since_typed: Duration,
     /// The text written for new Threads that the user has left before Steady created them.
@@ -760,6 +767,7 @@ impl App {
             no_composer: Composer::default(),
             subagent_messages: Vec::new(),
             composers: BTreeMap::new(),
+            saving: BTreeMap::new(),
             since_typed: Duration::MAX,
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
@@ -927,7 +935,11 @@ impl App {
                 let old_diff = self.loaded.config.diff.clone();
                 self.in_place(|app| {
                     app.loaded = *loaded;
-                    app.composer.set_preset(app.loaded.keymap.preset());
+                    // Any other gets it with the focus.
+                    let subagents = app.subagent_composers.values_mut();
+                    for composer in subagents.chain([&mut app.composer]) {
+                        composer.set_preset(app.loaded.keymap.preset());
+                    }
                     if !app.view().pulse().is_smooth()
                         && let Some(thread) = &mut app.thread
                     {
@@ -1199,7 +1211,7 @@ impl App {
                 }
                 let status = records.get(SETTINGS_STATUS_KIND, SETTINGS_STATUS_KEY);
                 self.settings_status_changed(status);
-                self.change_index(|app| {
+                self.change_threads(|app| {
                     app.in_place(|app| {
                         app.index.replace(&records);
                         app.layouts_changed(true);
@@ -1228,8 +1240,12 @@ impl App {
                         app.index.apply(&change);
                         app.layouts_changed(false);
                     });
+                } else if let IndexChange::Upsert { record } = &change
+                    && kind == THREAD_RECORD_KIND
+                {
+                    self.change_thread(&ThreadId::new(&record.key), |index| index.apply(&change));
                 } else {
-                    self.change_index(|app| app.index.apply(&change));
+                    self.index.apply(&change);
                 }
                 if kind == SETTINGS_STATUS_KIND {
                     self.settings_status_changed(match &change {
@@ -1492,6 +1508,10 @@ impl App {
             (RequestBody::TerminalOpen(open), outcome) => {
                 self.terminal_opened(open, outcome).into_iter().collect()
             }
+            (RequestBody::ThreadSetDraft { thread_id, text }, Outcome::Error(error)) => {
+                self.draft_refused(thread_id, text.unwrap_or_default(), error);
+                Vec::new()
+            }
             (body, _) if is_quiet(&body) => Vec::new(),
             (_, Outcome::Result(_)) => Vec::new(),
             (
@@ -1501,7 +1521,7 @@ impl App {
                 Outcome::Error(error),
             ) => {
                 if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
-                    thread.not_sent(&text);
+                    thread.forget_sent(&text);
                 }
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
@@ -1574,7 +1594,8 @@ impl App {
         if self.view().open_thread() == Some(&id) {
             &mut self.composer
         } else {
-            self.composers.entry(id).or_default()
+            let composer = self.closed_composer(&id);
+            self.composers.entry(id).or_insert(composer)
         }
     }
 
@@ -1701,8 +1722,8 @@ impl App {
                     "" => Duration::MAX,
                     _ => Duration::ZERO,
                 };
-                let draft = self.load_draft(thread_id);
-                add_before(&mut self.composer, draft);
+                let written = self.closed_composer(thread_id);
+                add_before(&mut self.composer, written);
                 self.start_composer();
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
@@ -1745,7 +1766,7 @@ impl App {
         self.tab = OpenTab::default();
         self.tabs.clear();
         let composer = std::mem::take(&mut self.composer);
-        self.keep_draft(thread.id, composer);
+        self.composers.insert(thread.id, composer);
         thread.subscription.map(|id| self.unsubscribe(id))
     }
 
@@ -2396,7 +2417,7 @@ impl App {
             return self.send_to_subagent(text).into_iter().collect();
         }
         if let Some(thread) = &mut self.thread {
-            thread.sent(&text);
+            thread.note_sent(&text);
         }
         self.send_text(text)
     }
@@ -2571,7 +2592,6 @@ fn is_quiet(body: &RequestBody) -> bool {
         body,
         RequestBody::ViewActivity { .. }
             | RequestBody::ThreadMarkRead { .. }
-            // The text is still here, and is saved again with the next change to it.
             | RequestBody::ThreadSetDraft { .. }
             | RequestBody::TerminalPalette { .. }
             // It says itself whether there is anything new.

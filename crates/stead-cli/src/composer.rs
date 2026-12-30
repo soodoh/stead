@@ -91,6 +91,17 @@ pub enum ComposerAction {
     OlderMessages,
 }
 
+/// What a composer has to know to take a key.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyContext<'a> {
+    /// How many columns the text shows in.
+    pub width: usize,
+    /// How chips look.
+    pub chips: &'a Chips,
+    /// The messages that were sent from here before, the oldest first.
+    pub history: &'a [&'a str],
+}
+
 /// A text with its chips.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Content {
@@ -277,6 +288,8 @@ impl Content {
 enum Step {
     Typed,
     Deleted,
+    /// Deleted for `C-y` to put back, with what was killed just before.
+    Killed,
 }
 
 /// Vim's operators.
@@ -377,7 +390,7 @@ impl Composer {
     /// Gets it ready to be written in, as when it gets the focus: vim starts in INSERT.
     pub fn start(&mut self, preset: Preset) {
         self.mode = starting_mode(preset);
-        self.rest();
+        self.settle();
     }
 
     /// Takes another preset's keys. With the same one as before, the mode stays.
@@ -395,6 +408,15 @@ impl Composer {
     /// The text so far, as it is saved and sent.
     pub fn text(&self) -> &str {
         &self.content.text
+    }
+
+    /// The text that wasn't sent yet: what was being written while a sent message is recalled, or
+    /// else the text.
+    pub fn draft(&self) -> &str {
+        match self.undo.last() {
+            Some((written, _)) if self.recalled.is_some() => &written.text,
+            _ => self.text(),
+        }
     }
 
     /// The text with every chip as a word without any meaning in Markdown, just as long.
@@ -520,7 +542,7 @@ impl Composer {
 
     /// Empties the composer, and returns the text it had. Nothing before it can be undone.
     pub fn take(&mut self) -> String {
-        self.rest();
+        self.settle();
         self.recalled = None;
         self.cursor = 0;
         self.undo.clear();
@@ -534,7 +556,7 @@ impl Composer {
             // As in vim, the cursor goes on what was before it.
             self.left_in_line();
             self.mode = ComposerMode::Normal;
-            self.rest();
+            self.settle();
         }
     }
 
@@ -543,14 +565,11 @@ impl Composer {
         self.operator.take().is_some()
     }
 
-    /// Takes a key, while the text shows `width` columns wide with `chips`. `history` is what
-    /// was sent from here before, the oldest first.
+    /// Takes a key.
     pub fn handle_key(
         &mut self,
         key: KeyEvent,
-        width: usize,
-        chips: &Chips,
-        history: &[&str],
+        context: &KeyContext<'_>,
     ) -> Option<ComposerAction> {
         // A key with Cmd held, say, isn't text.
         let foreign = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
@@ -575,10 +594,10 @@ impl Composer {
                 self.newline()
             }
             (KeyCode::Up, KeyModifiers::NONE) => {
-                return self.go_vertically(false, width, chips, history);
+                return self.go_vertically(false, context);
             }
             (KeyCode::Down, KeyModifiers::NONE) => {
-                return self.go_vertically(true, width, chips, history);
+                return self.go_vertically(true, context);
             }
             (KeyCode::Left, KeyModifiers::NONE) => self.left(),
             (KeyCode::Right, KeyModifiers::NONE) => self.right(),
@@ -589,8 +608,8 @@ impl Composer {
             (KeyCode::Delete, _) => self.delete(),
             (code, modifiers) => {
                 return match self.mode {
-                    ComposerMode::Normal => self.normal_key(code, modifiers, width, chips, history),
-                    _ => self.writing_key(code, modifiers, width, chips, history),
+                    ComposerMode::Normal => self.normal_key(code, modifiers, context),
+                    _ => self.writing_key(code, modifiers, context),
                 };
             }
         }
@@ -603,9 +622,7 @@ impl Composer {
         &mut self,
         code: KeyCode,
         modifiers: KeyModifiers,
-        width: usize,
-        chips: &Chips,
-        history: &[&str],
+        context: &KeyContext<'_>,
     ) -> Option<ComposerAction> {
         const NONE: KeyModifiers = KeyModifiers::NONE;
         const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
@@ -640,10 +657,10 @@ impl Composer {
             (KeyCode::Char('b'), CONTROL) => self.left(),
             (KeyCode::Char('f'), CONTROL) => self.right(),
             (KeyCode::Char('p'), CONTROL) => {
-                return self.go_vertically(false, width, chips, history);
+                return self.go_vertically(false, context);
             }
             (KeyCode::Char('n'), CONTROL) => {
-                return self.go_vertically(true, width, chips, history);
+                return self.go_vertically(true, context);
             }
             (KeyCode::Char('b'), ALT) => self.go_to(self.content.previous_word(self.cursor)),
             (KeyCode::Char('f'), ALT) => self.go_to(self.content.end_of_word(self.cursor)),
@@ -669,9 +686,7 @@ impl Composer {
         &mut self,
         code: KeyCode,
         modifiers: KeyModifiers,
-        width: usize,
-        chips: &Chips,
-        history: &[&str],
+        context: &KeyContext<'_>,
     ) -> Option<ComposerAction> {
         if (code, modifiers) == (KeyCode::Char('r'), KeyModifiers::CONTROL) {
             self.redo();
@@ -685,8 +700,8 @@ impl Composer {
             KeyCode::Esc => return Some(ComposerAction::Cancel),
             KeyCode::Char('h') | KeyCode::Backspace => self.left(),
             KeyCode::Char('l') => self.right(),
-            KeyCode::Char('k') => return self.go_vertically(false, width, chips, history),
-            KeyCode::Char('j') => return self.go_vertically(true, width, chips, history),
+            KeyCode::Char('k') => return self.go_vertically(false, context),
+            KeyCode::Char('j') => return self.go_vertically(true, context),
             KeyCode::Char('w') => self.go_to(self.content.next_word(self.cursor)),
             KeyCode::Char('b') => self.go_to(self.content.previous_word(self.cursor)),
             KeyCode::Char('e') => {
@@ -726,8 +741,7 @@ impl Composer {
             (Operator::Change, 'w') if self.cursor < line.end => {
                 self.change(self.cursor..self.content.run_end(self.cursor));
             }
-            (Operator::Change, 'w') => self.change(line),
-            (Operator::Change, 'c') => self.change(line),
+            (Operator::Change, 'w' | 'c') => self.change(line),
             (Operator::Delete, 'd') => {
                 // The last line takes the newline before it.
                 let is_last = line.end == self.content.len();
@@ -760,10 +774,19 @@ impl Composer {
 
     /// Deletes what is at `at`, for `C-y` to put back.
     fn kill(&mut self, at: Range<usize>) {
-        if !at.is_empty() {
-            self.killed = self.content.part(at.clone());
-            self.edit(None, at, &Content::default());
+        if at.is_empty() {
+            return;
         }
+        let part = self.content.part(at.clone());
+        if self.step != Some(Step::Killed) {
+            self.killed = part;
+        } else if at.end == self.cursor {
+            self.killed.replace(0..0, &part);
+        } else {
+            let end = self.killed.len();
+            self.killed.replace(end..end, &part);
+        }
+        self.edit(Some(Step::Killed), at, &Content::default());
     }
 
     /// Inserts `content`, which is undone by itself. In NORMAL the cursor ends up on its end.
@@ -830,20 +853,20 @@ impl Composer {
             std::mem::replace(&mut self.cursor, cursor),
         );
         self.recalled = None;
-        self.rest();
+        self.settle();
         self.keep_cursor_on_text();
         old
     }
 
     /// Ends whatever the next key could go on with.
-    fn rest(&mut self) {
+    fn settle(&mut self) {
         self.operator = None;
         self.step = None;
         self.column = None;
     }
 
     fn go_to(&mut self, at: usize) {
-        self.rest();
+        self.settle();
         self.cursor = at;
         self.keep_cursor_on_text();
     }
@@ -862,14 +885,8 @@ impl Composer {
     }
 
     /// Moves the cursor a row up or down. Past the first or last one, it recalls a message.
-    fn go_vertically(
-        &mut self,
-        down: bool,
-        width: usize,
-        chips: &Chips,
-        history: &[&str],
-    ) -> Option<ComposerAction> {
-        let shown = self.rows(width, chips);
+    fn go_vertically(&mut self, down: bool, context: &KeyContext<'_>) -> Option<ComposerAction> {
+        let shown = self.rows(context.width, context.chips);
         let column = self.column.unwrap_or(shown.cursor_column);
         let row = if down {
             shown.rows.get(shown.cursor_row + 1)
@@ -878,10 +895,10 @@ impl Composer {
         };
         let Some(row) = row else {
             return if down {
-                self.recall_newer(history);
+                self.recall_newer(context.history);
                 None
             } else {
-                self.recall_older(history)
+                self.recall_older(context.history)
             };
         };
         let mut at = row.at.start;
@@ -1068,11 +1085,15 @@ fn list_marker(line: &str) -> Option<(usize, String)> {
         number => number.parse::<u64>().ok()?.checked_add(1)?.to_string(),
     };
     let item = rest[1..].strip_prefix(' ')?;
-    let is_box = ["[ ] ", "[x] ", "[X] "]
-        .iter()
-        .any(|it| item.starts_with(it));
-    let (box_length, next_box) = if is_box { (4, "[ ] ") } else { (0, "") };
-    let length = line.len() - item.len() + box_length;
+    // The space after a checkbox may not be typed yet.
+    let mut boxes = ["[ ]", "[x]", "[X]"].into_iter();
+    let after_box = boxes.find_map(|it| item.strip_prefix(it));
+    let after_box = after_box.filter(|rest| rest.is_empty() || rest.starts_with(' '));
+    let (text, next_box) = match after_box {
+        Some(rest) => (rest.strip_prefix(' ').unwrap_or(rest), "[ ] "),
+        None => (item, ""),
+    };
+    let length = line.len() - text.len();
     Some((length, format!("{indent}{next}{sign} {next_box}")))
 }
 

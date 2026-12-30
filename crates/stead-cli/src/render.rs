@@ -410,6 +410,9 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
         // It is on the character that a selection ends with, not before it.
         return SetCursorStyle::SteadyBlock;
     }
+    if matches!(view.context, Context::Composer(_)) {
+        return composer::cursor_style(view.composer);
+    }
     let cursor = match view.full_screen {
         Some(full) => full_screen::cursor(view, full, size),
         None if view.terminal_popup.is_some() => terminal_popup::cursor(view, size),
@@ -418,9 +421,6 @@ pub fn cursor_style(view: &ViewState<'_>, size: Size) -> SetCursorStyle {
             panes.find_map(|(id, placed)| pane::cursor(view, &id, &placed))
         }
     };
-    if matches!(view.context, Context::Composer(_)) {
-        return composer::cursor_style(view.composer);
-    }
     cursor.map_or(SetCursorStyle::DefaultUserShape, |(_, style)| style)
 }
 

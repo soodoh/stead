@@ -116,12 +116,12 @@ impl OpenThread {
     }
 
     /// Takes note of a message that was just sent from the Thread's composer.
-    pub(super) fn sent(&mut self, text: &str) {
+    pub(super) fn note_sent(&mut self, text: &str) {
         self.sent.push(text.to_owned());
     }
 
-    /// Forgets a message that Steady refused.
-    pub(super) fn not_sent(&mut self, text: &str) {
+    /// Forgets one that is in the log now, or that Steady refused.
+    pub(super) fn forget_sent(&mut self, text: &str) {
         if let Some(at) = self.sent.iter().rposition(|sent| sent == text) {
             self.sent.remove(at);
         }
@@ -253,7 +253,7 @@ impl OpenThread {
         if let EntryBody::Create { item } = &entry.body
             && let Some(text) = message_of_user(item)
         {
-            self.not_sent(text);
+            self.forget_sent(text);
         }
         match &entry.body {
             EntryBody::Create { item } if ends_text(item) => {

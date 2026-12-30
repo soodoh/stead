@@ -291,17 +291,23 @@ fn a_message_that_steady_refuses_comes_back_and_is_no_sent_one() {
     let mut driver = open(&steady);
     type_text(&mut driver, "one");
     driver.key(KeyCode::Enter);
-    // The user goes on in another Thread meanwhile.
+    // The user goes on in another Thread meanwhile, and in this one on another Device.
+    put_thread(&steady, THREAD, Some("two"));
     driver.key(alt('J'));
-    driver.wait_for(is_response);
-    // It is saved as the Draft it is again.
-    assert_asked(&steady, &[send("one"), set_draft(THREAD, "one")]);
+    let is_refusal = |event: &ClientEvent| {
+        let ClientEvent::Response { outcome, .. } = event else {
+            return false;
+        };
+        matches!(outcome, Outcome::Error(_))
+    };
+    driver.wait_for(is_refusal);
+    // It is a Draft again, and saved as one.
+    assert_asked(&steady, &[send("one"), set_draft(THREAD, "one\ntwo")]);
     driver.key(alt('K'));
     assert_eq!(first_row(&driver), "one");
-    driver.key(KeyCode::Up);
+    press(&mut driver, [KeyCode::Up, KeyCode::Up, KeyCode::Up]);
     assert_eq!(first_row(&driver), "one");
-    driver.key(KeyCode::Down);
-    assert_eq!(first_row(&driver), "one");
+    assert_shows(&driver, "  two");
 }
 
 #[test]
@@ -423,12 +429,24 @@ fn a_draft_changed_elsewhere_shows_unless_it_was_changed_here_too() {
     // It was sent there.
     change(&mut driver, THREAD, "");
     assert_eq!(first_row(&driver), "");
-    // While the user types, what they type wins, and is saved over the other.
+    // Moving the cursor changes nothing here.
     type_text(&mut driver, "from here");
-    change(&mut driver, THREAD, "from the laptop");
-    assert_eq!(first_row(&driver), "from here");
     driver.tick_at(1000);
     assert_asked(&steady, &[set_draft(THREAD, "from here")]);
+    change(&mut driver, THREAD, "from here");
+    driver.key(KeyCode::Left);
+    change(&mut driver, THREAD, "from the laptop");
+    assert_eq!(first_row(&driver), "from the laptop");
+    // What was typed here wins, and is saved over the other.
+    type_text(&mut driver, "!");
+    change(&mut driver, THREAD, "from the phone");
+    assert_eq!(first_row(&driver), "from the laptop!");
+    driver.tick_at(2000);
+    let expected = [
+        set_draft(THREAD, "from here"),
+        set_draft(THREAD, "from the laptop!"),
+    ];
+    assert_asked(&steady, &expected);
 
     // The same goes for a Thread that was left.
     driver.key(alt('J'));
@@ -440,6 +458,77 @@ fn a_draft_changed_elsewhere_shows_unless_it_was_changed_here_too() {
     driver.key(alt('J'));
     driver.wait_for(is_snapshot);
     assert_eq!(first_row(&driver), "new");
+}
+
+#[test]
+fn the_records_of_what_was_saved_from_here_change_nothing() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "one");
+    driver.tick_at(1000);
+    type_text(&mut driver, " two");
+    driver.tick_at(2000);
+    // Steady answers before it sends the records.
+    driver.wait_for(is_response);
+    driver.wait_for(is_response);
+    put_thread(&steady, THREAD, Some("one"));
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "one two");
+    put_thread(&steady, THREAD, Some("one two"));
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "one two");
+    // One from another Device after them does.
+    put_thread(&steady, THREAD, Some("one"));
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "one");
+    driver.tick_at(3000);
+    let expected = [set_draft(THREAD, "one"), set_draft(THREAD, "one two")];
+    assert_asked(&steady, &expected);
+}
+
+#[test]
+fn a_draft_that_steady_refuses_stays_and_is_tried_again_once_it_changes() {
+    let steady = a_steady();
+    let refusal = Outcome::Error(RequestError {
+        code: ErrorCode::InvalidMessage,
+        message: "the disk is full".to_owned(),
+    });
+    steady.respond(set_draft(THREAD, "one"), refusal);
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "one");
+    driver.tick_at(1000);
+    driver.wait_for(is_response);
+    assert_shows(&driver, "The Draft isn't saved: the disk is full");
+    // Its record changes in something else.
+    put_thread(&steady, THREAD, None);
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "one");
+    driver.tick_at(2000);
+    type_text(&mut driver, "!");
+    driver.tick_at(3000);
+    let expected = [set_draft(THREAD, "one"), set_draft(THREAD, "one!")];
+    assert_asked(&steady, &expected);
+}
+
+#[test]
+fn a_recalled_message_does_not_take_the_place_of_the_draft() {
+    let steady = a_steady();
+    accept_all(&steady);
+    Log::new(&steady).append([user("m1", "sent before")]);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "mine");
+    driver.key(KeyCode::Up);
+    assert_eq!(first_row(&driver), "sent before");
+    driver.tick_at(1000);
+    let mut expected = vec![set_draft(THREAD, "mine")];
+    assert_asked(&steady, &expected);
+    // Once it is changed, it is one.
+    type_text(&mut driver, "!");
+    driver.tick_at(2000);
+    expected.push(set_draft(THREAD, "sent before!"));
+    assert_asked(&steady, &expected);
 }
 
 #[test]
