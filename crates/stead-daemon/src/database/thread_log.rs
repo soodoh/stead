@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{Entry, EntryBody, Item, ItemId, Items, ThreadId, TurnId, fold};
 
-use super::{WriteTx, json};
+use super::{WriteTx, json, search};
 
 /// An entry that has no seq yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub fn append(
             to_sql(seq),
             json::encode(&entry)?
         ])?;
+    search::index_entry(tx, thread_id, &entry)?;
     tx.changes.logs.insert(thread_id.clone());
     Ok(entry)
 }

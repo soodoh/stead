@@ -883,6 +883,30 @@ pub const MIGRATIONS: &[&str] = &[
         ON workflow_timers (owner)
         WHERE kind IN ('call', 'resume');
 ",
+    "
+    -- Thread log full-text search index (#203).
+    -- Companion metadata table gives each indexed item a stable integer rowid shared with the
+    -- contentless FTS5 table below, supporting filters and targeted deletion without duplicating
+    -- item text inside FTS5.
+    CREATE TABLE thread_search_items (
+        id INTEGER PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        item_id TEXT NOT NULL,
+        session_index INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        scope TEXT,
+        UNIQUE (thread_id, item_id)
+    ) STRICT;
+    CREATE INDEX thread_search_items_by_thread ON thread_search_items (thread_id);
+
+    CREATE VIRTUAL TABLE thread_search_fts USING fts5(
+        text,
+        tokenize='trigram remove_diacritics 1',
+        content='',
+        contentless_delete=1
+    );
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

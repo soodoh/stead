@@ -213,6 +213,7 @@ fn subagent(id: &str, status: ItemStatus) -> ItemKind {
         description: format!("Work of {id}"),
         harness_ids: vec![HarnessSubagentId::new(format!("toolu_{id}"))],
         model: None,
+        prompt: None,
         status,
     }
 }
