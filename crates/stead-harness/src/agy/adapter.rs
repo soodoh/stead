@@ -156,13 +156,21 @@ struct ChildPollState {
     popped_interrupt_awaiting_boundary: bool,
     /// Nested Subagents whose own starter already cleared their cut-off state in a child
     /// transcript while no ancestor was running or completed in the parent transcript during that
-    /// poll (including in-flight `pending_calls`, left-out ancestor resumes, or lagged child
-    /// transcripts). Keeps `cut_off_nested` intact until the ancestor resume finishes live, is
-    /// reached in the parent transcript, or is superseded by a direct nested send or subsequent
-    /// stop with no outstanding ancestor resume, while allowing new post-clear live sends to
-    /// proceed.
+    /// poll (a left-out ancestor resume, or a lagged child transcript), or while a `send_message`
+    /// to an ancestor was in flight in `pending_calls`, even if an ancestor was running. Keeps
+    /// `cut_off_nested` intact until the ancestor resume finishes live, is reached in the parent
+    /// transcript, or is superseded by a direct nested send or subsequent stop with no outstanding
+    /// ancestor resume, while allowing new post-clear live sends to proceed.
     #[serde(default)]
     pending_cleared_cut_off_nested: BTreeSet<NativeSessionId>,
+    /// For each clear in
+    /// [`pending_cleared_cut_off_nested`](Self::pending_cleared_cut_off_nested) that was read
+    /// while [`unread_live`](Self::unread_live) held prompts, how many of those prompts the parent
+    /// transcript hasn't passed yet. The run that such a clear is for can belong to the Turn of
+    /// one of them, so an interrupt ahead of that prompt doesn't end it. An entry at 0 stays until
+    /// the transcript moves on from the last of them, as its stop notice can come in a later poll.
+    #[serde(default)]
+    pending_clear_unread_prompts: BTreeMap<NativeSessionId, usize>,
     /// In-flight ancestor `send_message` calls (keyed by their `ToolCallId` in `pending_calls`)
     /// that already cleared nested cut-off entries in a child transcript before finishing live,
     /// so only those specific calls transfer the entries onto their `LiveStep` when they finish.
@@ -321,9 +329,10 @@ struct PollScratch {
 /// prompt texts popped ahead of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PoppedInterrupt {
-    /// Prompt texts popped ahead of this interrupt, in order. The parent transcript must pass
-    /// these prompts before [`ChildPollState::handle_transcript_interrupt`] may consume this
-    /// popped interrupt.
+    /// Prompt texts popped ahead of this interrupt, in order.
+    /// [`ChildPollState::handle_transcript_interrupt`] may consume this popped interrupt once the
+    /// parent transcript has passed them, or once the rest of the read holds none of them and the
+    /// interrupt's own step has a later live prompt.
     #[serde(default)]
     preceding_prompts: VecDeque<String>,
     /// Nested Subagents whose cut-off was re-applied by this interrupt after they had been
@@ -1091,8 +1100,7 @@ impl ChildPollState {
             }
             if let Some(ids) = in_flight_cleared {
                 for id in ids {
-                    if self.pending_cleared_cut_off_nested.remove(&id) {
-                        self.prune_in_flight_cleared(&id);
+                    if self.remove_pending_cleared_cut_off(&id) {
                         cleared_cut_off_nested.insert(id);
                     }
                 }
@@ -1425,6 +1433,11 @@ impl ChildPollState {
                 self.drop_pending_cleared_cut_off(id);
             }
         }
+        if step.prompt.is_some() {
+            for unread_prompts in self.pending_clear_unread_prompts.values_mut() {
+                *unread_prompts = unread_prompts.saturating_sub(1);
+            }
+        }
         let parents = &self.subagent_parents;
         let mut ended: Vec<NativeSessionId> = self
             .transcript_running
@@ -1602,15 +1615,16 @@ impl ChildPollState {
     /// interrupt boundary. First matches prompts recorded in `popped_interrupts[*].preceding_prompts`
     /// without crossing later interrupts. Otherwise matches `unread_live` before the next unread
     /// call only when no unpassed `preceding_prompts` entry remains ahead in
-    /// `pending_parent_prompts`, blocking a match that would cross an unhandled interrupt while
-    /// another transcript occurrence of `text` remains ahead (`remaining_transcript_matches > 0`),
-    /// and otherwise blocking when `remaining_transcript_matches >= leading_live_matches` (so a
-    /// delayed steer matching a later prompt does not steal it, while repeated prompts after an
-    /// already-handled interrupt still match in order). `just_handled_interrupt` is `true` when
-    /// this prompt's own step just consumed the interrupt via `handle_transcript_interrupt`.
+    /// `pending_parent_prompts`, and only while `repeats_ahead` (see
+    /// [`count_repeats_ahead`](Self::count_repeats_ahead)) is less than the number of live prompts
+    /// of the same text before that call. So a delayed prompt or steer does not steal the only
+    /// live step of a later one, while repeated prompts match in order, even across interrupts
+    /// that the transcript has no record of. `just_handled_interrupt` is `true` when this prompt's
+    /// own step just consumed the interrupt via `handle_transcript_interrupt`.
     fn pass_prompt(
         &mut self,
         text: &str,
+        repeats_ahead: usize,
         just_handled_interrupt: bool,
         finished: &mut Vec<Event>,
         killed_descendants: &mut Vec<NativeSessionId>,
@@ -1646,12 +1660,6 @@ impl ChildPollState {
                     .iter()
                     .any(|prompt| self.scratch.pending_parent_prompts.contains_key(prompt))
             });
-            let remaining_transcript_matches = self
-                .scratch
-                .pending_parent_prompts
-                .get(text)
-                .copied()
-                .unwrap_or(0);
             if !has_unpassed_popped_prompt
                 && let Some(position) = self
                     .unread_live
@@ -1659,26 +1667,20 @@ impl ChildPollState {
                     .take_while(|step| step.call.is_none())
                     .position(|step| step.prompt.as_deref() == Some(text))
             {
-                let crosses_unhandled_interrupt = !self.popped_interrupts.is_empty()
+                let crosses_interrupt = !self.popped_interrupts.is_empty()
                     || self
                         .unread_live
                         .iter()
                         .take(position)
-                        .any(LiveStep::is_interrupt);
-                let crosses_interrupt = crosses_unhandled_interrupt
+                        .any(LiveStep::is_interrupt)
                     || (self.popped_interrupt_awaiting_boundary && !just_handled_interrupt);
-                let blocked_by_later_prompt = if crosses_unhandled_interrupt {
-                    remaining_transcript_matches > 0
-                } else {
-                    let leading_live_matches = self
-                        .unread_live
-                        .iter()
-                        .take_while(|step| step.call.is_none())
-                        .filter(|step| step.prompt.as_deref() == Some(text))
-                        .count();
-                    remaining_transcript_matches >= leading_live_matches
-                };
-                if !blocked_by_later_prompt {
+                let leading_live_matches = self
+                    .unread_live
+                    .iter()
+                    .take_while(|step| step.call.is_none())
+                    .filter(|step| step.prompt.as_deref() == Some(text))
+                    .count();
+                if repeats_ahead < leading_live_matches {
                     self.reach_boundary_through(position, finished, killed_descendants);
                     return crosses_interrupt;
                 }
@@ -1693,6 +1695,48 @@ impl ChildPollState {
             }
         }
         crossed_interrupt
+    }
+
+    /// How many prompts with the text `text` the parent transcript holds in `later`, the steps
+    /// after the current one, before the result of the next unread live call. `open_calls` are the
+    /// calls from the steps up to the current one.
+    fn count_repeats_ahead(
+        &self,
+        text: &str,
+        later: &[&[SessionEvent]],
+        open_calls: &BTreeMap<ToolCallId, SubagentCall>,
+    ) -> usize {
+        let next_live_call = self.unread_live.iter().find(|step| step.call.is_some());
+        let mut later_calls = BTreeMap::new();
+        let mut repeats = 0;
+        for event in later.iter().copied().flatten() {
+            match &event.event.kind {
+                EventKind::UserMessage { content, .. } if user_message_prompt(content) == text => {
+                    repeats += 1;
+                }
+                EventKind::ToolCallStarted {
+                    call_id,
+                    tool_name,
+                    input,
+                    ..
+                } => {
+                    if let Some(call) = SubagentCall::new(tool_name, input) {
+                        later_calls.insert(call_id, call);
+                    }
+                }
+                EventKind::ToolCallFinished {
+                    call_id, status, ..
+                } => {
+                    if let Some(call) = later_calls.get(call_id).or_else(|| open_calls.get(call_id))
+                        && next_live_call.is_some_and(|live| live.reports(call, *status))
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        repeats
     }
 
     /// Reaches the interrupts that no unread call comes before, at the end of a read of the parent
@@ -2140,7 +2184,9 @@ impl ChildPollState {
 
     /// Settles any pre-interrupt left-out direct-Subagent runs still in `transcript_running` when
     /// a popped live interrupt's transcript stop notice is reached, emitting `Stopped` only when
-    /// live output did not already report it (or a later answer replaced that live stop).
+    /// live output did not already report it (or a later answer replaced that live stop). Skips a
+    /// Subagent that a report woke and that an unread live stop still ends, as that stop settles
+    /// it.
     fn settle_interrupted_direct(&mut self, parent_finished: &mut Vec<Event>) {
         let direct: Vec<NativeSessionId> = self
             .transcript_running
@@ -2169,12 +2215,13 @@ impl ChildPollState {
     }
 
     /// Handles a transcript-recorded Turn interrupt in the parent transcript. Consumes an
-    /// already-popped live interrupt whose preceding prompts have all been passed (settling only
-    /// `interrupted_nested` without re-cutting off post-interrupt Subagents), pops a matching
-    /// leading unread live interrupt in place without skipping past an upcoming Turn's prompt,
-    /// ignores trailing `TurnFinished(Interrupted)` events before the post-interrupt boundary, or
-    /// stops and cuts off active and idle nested Subagents for a genuinely transcript-only
-    /// interrupt.
+    /// already-popped live interrupt whose preceding prompts have all been passed, or are absent
+    /// from the rest of the read while `step_prompt` is a later live prompt (settling only
+    /// `interrupted_nested`, and left-out direct runs when `stops_subagents`, without re-cutting
+    /// off post-interrupt Subagents), pops a matching leading unread live interrupt in place
+    /// without skipping past an upcoming Turn's prompt, ignores trailing
+    /// `TurnFinished(Interrupted)` events before the post-interrupt boundary, or stops and cuts off
+    /// active and idle nested Subagents for a genuinely transcript-only interrupt.
     fn handle_transcript_interrupt(
         &mut self,
         step_prompt: Option<&str>,
@@ -2189,6 +2236,8 @@ impl ChildPollState {
             }
             return;
         }
+        // That agy can leave a prompt out of the transcript is a defensive assumption: no
+        // recording shows it, and how the transcript holds a steer is unknown.
         let popped_interrupt_ready = self.has_ready_popped_interrupt()
             || (self.popped_interrupts.len() == 1
                 && self.popped_interrupts.front().is_some_and(|interrupt| {
@@ -2293,6 +2342,7 @@ impl ChildPollState {
         for id in &to_cut_off {
             if self.pending_cleared_cut_off_nested.contains(id)
                 && !self.has_pending_ancestor_clear(id)
+                && !self.is_pending_clear_of_later_turn(id, step_prompt)
             {
                 self.drop_pending_cleared_cut_off(id);
             }
@@ -2521,24 +2571,44 @@ impl ChildPollState {
     }
 
     /// Whether a deferred clear in `pending_cleared_cut_off_nested` for `id` still has an
-    /// awaited, in-flight, or upcoming parent-transcript ancestor resume ahead (rather than
-    /// belonging to a lagged child transcript whose ancestor resume already flushed in an earlier
-    /// poll).
+    /// awaited or in-flight ancestor resume ahead (rather than belonging to a lagged child
+    /// transcript whose ancestor resume already flushed in an earlier poll).
     fn has_pending_ancestor_clear(&self, id: &NativeSessionId) -> bool {
-        let parents = &self.subagent_parents;
         self.cut_off_awaiting_ancestor_resume.contains(id)
             || self
                 .in_flight_cleared_cut_off
                 .values()
                 .any(|ids| ids.contains(id))
-            || (self.running_nested.contains(id)
-                && self
-                    .scratch
-                    .pending_parent_sends
+    }
+
+    /// Whether the running run that a deferred clear for `id` is for can belong to a Turn after
+    /// the transcript-only interrupt being read: its prompt was already sent when the clear was
+    /// read, and the parent messages an ancestor later in this read. `step_prompt` is the prompt
+    /// that the interrupt was read with, which must be one of those sent by then.
+    fn is_pending_clear_of_later_turn(
+        &self,
+        id: &NativeSessionId,
+        step_prompt: Option<&str>,
+    ) -> bool {
+        let Some(&unread_prompts) = self.pending_clear_unread_prompts.get(id) else {
+            return false;
+        };
+        let parents = &self.subagent_parents;
+        self.running_nested.contains(id)
+            && step_prompt.is_none_or(|text| {
+                self.unread_live
                     .iter()
-                    .any(|(recipient, count)| {
-                        *count > 0 && has_ancestor(id, parents, |by| by == recipient)
-                    }))
+                    .filter_map(|step| step.prompt.as_deref())
+                    .take(unread_prompts)
+                    .any(|prompt| prompt == text)
+            })
+            && self
+                .scratch
+                .pending_parent_sends
+                .iter()
+                .any(|(recipient, count)| {
+                    *count > 0 && has_ancestor(id, parents, |by| by == recipient)
+                })
     }
 
     /// Removes stale `re_cut_off_pending_clear` markers for `id` from `popped_interrupts` and
@@ -2585,6 +2655,7 @@ impl ChildPollState {
     /// returning whether `id` was present in `pending_cleared_cut_off_nested`.
     fn remove_pending_cleared_cut_off(&mut self, id: &NativeSessionId) -> bool {
         self.prune_in_flight_cleared(id);
+        self.pending_clear_unread_prompts.remove(id);
         self.pending_cleared_cut_off_nested.remove(id)
     }
 
@@ -2605,6 +2676,10 @@ impl ChildPollState {
     /// marker) from `from` to its newly started or resumed child `to`.
     fn propagate_pending_clear(&mut self, from: &NativeSessionId, to: &NativeSessionId) {
         self.pending_cleared_cut_off_nested.insert(to.clone());
+        if let Some(&unread_prompts) = self.pending_clear_unread_prompts.get(from) {
+            self.pending_clear_unread_prompts
+                .insert(to.clone(), unread_prompts);
+        }
         for ids in self.in_flight_cleared_cut_off.values_mut() {
             if ids.contains(from) {
                 ids.insert(to.clone());
@@ -3274,6 +3349,7 @@ impl ChildPollState {
     ) {
         if live_ended {
             self.in_flight_cleared_cut_off.clear();
+            self.pending_clear_unread_prompts.clear();
             for id in std::mem::take(&mut self.pending_cleared_cut_off_nested) {
                 let was_cut_off =
                     self.cut_off_nested.remove(&id) | self.interrupted_nested.remove(&id);
@@ -3439,6 +3515,17 @@ impl ChildPollState {
             if should_defer && (cut_off.contains(id) || (is_new_start && has_popped_interrupt)) {
                 self.strip_stale_re_cut_off_markers(id, self.unread_live.len());
                 self.pending_cleared_cut_off_nested.insert(id.clone());
+                let unread_prompts = self
+                    .unread_live
+                    .iter()
+                    .filter(|step| step.prompt.is_some())
+                    .count();
+                if unread_prompts > 0 {
+                    self.pending_clear_unread_prompts
+                        .insert(id.clone(), unread_prompts);
+                } else {
+                    self.pending_clear_unread_prompts.remove(id);
+                }
                 self.pending_clear_child_killed.remove(id);
                 for call_id in in_flight_ancestor_calls {
                     self.in_flight_cleared_cut_off
@@ -4377,6 +4464,8 @@ impl AgyAdapter {
                                 }
                                 if !is_parent_system_message_step(step) {
                                     next.last_prompt_handled_interrupt = false;
+                                    next.pending_clear_unread_prompts
+                                        .retain(|_, unread_prompts| *unread_prompts > 0);
                                 }
                                 let mut live_call = None;
                                 let mut handled_interrupt_in_step = false;
@@ -4717,8 +4806,14 @@ impl AgyAdapter {
                                                         .remove(&text);
                                                 }
                                             }
+                                            let repeats_ahead = next.count_repeats_ahead(
+                                                &text,
+                                                &steps[step_idx + 1..],
+                                                &open_calls,
+                                            );
                                             let crossed_interrupt = next.pass_prompt(
                                                 &text,
+                                                repeats_ahead,
                                                 handled_interrupt_in_step,
                                                 &mut parent_finished,
                                                 &mut killed_descendants,
