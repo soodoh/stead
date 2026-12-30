@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 /// The Unix socket's file name, in the runtime directory.
 const SOCKET_NAME: &str = "steady.sock";
+/// The macOS Notifier helper's Unix socket file name, in the runtime directory.
+const NOTIFIER_SOCKET_NAME: &str = "notifier.sock";
 /// The single-instance lock's file name, in the runtime directory.
 const LOCK_NAME: &str = "steady.lock";
 /// The database's file name, in the data directory.
@@ -136,6 +138,11 @@ impl Paths {
     /// The local Steady's Unix socket.
     pub fn socket(&self) -> PathBuf {
         self.runtime.join(SOCKET_NAME)
+    }
+
+    /// The local Unix socket that macOS's `Stead Notifier.app` connects to.
+    pub fn notifier_socket(&self) -> PathBuf {
+        self.runtime.join(NOTIFIER_SOCKET_NAME)
     }
 
     /// The single-instance lock.
@@ -415,6 +422,7 @@ mod tests {
     fn the_files_sit_in_their_directories() {
         let paths = paths("/r", "/d", "/s", "/c");
         assert_eq!(paths.socket(), PathBuf::from("/r/steady.sock"));
+        assert_eq!(paths.notifier_socket(), PathBuf::from("/r/notifier.sock"));
         assert_eq!(paths.lock(), PathBuf::from("/r/steady.lock"));
         assert_eq!(paths.database(), PathBuf::from("/d/steady.db"));
         assert_eq!(
