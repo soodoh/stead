@@ -28,6 +28,7 @@ use crate::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, RewindId, SubagentId, ThreadId,
     TurnId,
 };
+use crate::usage_report::{UsageReport, UsageReportRequest};
 use crate::{Timestamp, UuidV7};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
@@ -717,6 +718,10 @@ pub enum RequestBody {
         /// What the closed View showed.
         object: ViewedObject,
     },
+    /// Aggregates per-Turn token and cost usage on this Environment over a time window,
+    /// bucketed in an IANA time zone. Steady answers [`ResponseBody::UsageReport`].
+    /// Boxed because [`UsageReportRequest`] is larger than other request variants.
+    UsageReport(Box<UsageReportRequest>),
     /// Replaces the running Steady with the `steady` at a path, in place: Steady keeps its
     /// process, its socket and every running Harness, and only the connections drop.
     ///
@@ -759,6 +764,7 @@ impl RequestBody {
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
             | Self::ViewClose { .. }
+            | Self::UsageReport(_)
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
@@ -1268,6 +1274,12 @@ pub enum ResponseBody {
     ViewActivityNoted,
     /// The answer to [`RequestBody::ViewClose`].
     ViewClosed,
+    /// The answer to [`RequestBody::UsageReport`].
+    UsageReport {
+        /// The aggregated Cost & tokens report for this Environment.
+        // Boxed, so that not every response is as large as a UsageReport.
+        report: Box<UsageReport>,
+    },
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
@@ -1490,4 +1502,9 @@ pub enum ErrorCode {
     /// A `thread_diff` could not compute its patch (for example when no base ref could be
     /// resolved for a branch diff, or git failed).
     DiffFailed,
+    /// A `usage_report` carried a `time_zone` that isn't a known IANA time zone.
+    InvalidTimeZone,
+    /// A `usage_report` had `end < start`, timestamps outside the representable calendar range in
+    /// its time zone, or a window spanning more buckets than Steady permits.
+    InvalidTimeRange,
 }

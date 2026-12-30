@@ -23,6 +23,8 @@ stead-protocol = { path = "../stead-protocol" }
 getrandom = { version = "0.4.4", features = ["std"] }
 # Matches `[[projects.roots]]` exclude globs against paths relative to a root.
 globset = { version = "0.4.22", default-features = false }
+# Local time zones, DST rules and bundled IANA data for `usage_report` bucketing.
+jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 libc = "0.2.192"
 # Watches `[[projects.roots]]` directories for newly created or vanished git repositories.
 notify = "9.0.1"

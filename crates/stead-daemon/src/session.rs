@@ -40,6 +40,7 @@ use crate::threads::withdrawals::Withdrawals;
 use crate::threads::{self, NewThread, NewThreadDefaults, Withdrawal};
 use crate::upgrade::{self, Upgrader};
 use crate::usage_limits;
+use crate::usage_report;
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::{self, Placement, Worktrees};
 
@@ -273,6 +274,7 @@ impl Requests for SteadyRequests {
             RequestBody::SettingsSchema => Ok(Outcome::Result(ResponseBody::SettingsSchema {
                 schema: settings::registry().schema().clone(),
             })),
+            RequestBody::UsageReport(request) => usage_report::answer(connection, &request),
             _ => Ok(unknown_request()),
         }
     }
