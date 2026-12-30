@@ -3661,23 +3661,10 @@ fn terminal_and_holder_rows(
         .unwrap()
 }
 
-fn open_with_failed_holder_loss(
-    log_mark: u64,
-    script: &str,
-    wait_ended: bool,
-) -> (Home, Opened, TerminalId, Holder) {
+fn open_with_failed_holder_loss(log_mark: u64) -> (Home, Opened, TerminalId, Holder) {
     let home = Home::new();
     let at = Opened::new(&home, steady_options(&home));
-    let terminal = open(&at.client, at.in_new_tab(script));
-    if wait_ended {
-        wait_for_index_record(
-            &at.client,
-            at.index,
-            &terminal,
-            "program exited",
-            |record| matches!(record.state, TerminalState::Ended { .. }),
-        );
-    }
+    let terminal = open(&at.client, at.in_new_tab("sleep 60"));
     let holder = registered(&home, &terminal).pop().unwrap();
     fail_terminal_updates(&at.steady);
     kill_holder(&holder);
@@ -3688,7 +3675,7 @@ fn open_with_failed_holder_loss(
 #[test]
 fn a_terminal_whose_holder_died_records_the_loss_once_storage_works_again() {
     let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
-    let (_home, at, terminal, holder) = open_with_failed_holder_loss(log_mark, "sleep 60", false);
+    let (_home, at, terminal, holder) = open_with_failed_holder_loss(log_mark);
 
     // Both the Terminal and holder updates rolled back together while storage failed.
     let (db_terminal, db_holder) = terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
@@ -3726,8 +3713,7 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
 
     // 1. Close succeeds while the retry is pending and dropping the trigger never resurrects it.
     {
-        let (_home, at, terminal, _holder) =
-            open_with_failed_holder_loss(log_mark, "sleep 60", false);
+        let (_home, at, terminal, _holder) = open_with_failed_holder_loss(log_mark);
 
         close(&at.client, &terminal);
         wait_for_index_record_absent(&at.client, at.index, &terminal, "closed while retrying");
@@ -3749,8 +3735,7 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
 
     // 2. Restart does not block while retrying (still Running in DB), and succeeds once storage recovers.
     {
-        let (_home, at, terminal, _holder) =
-            open_with_failed_holder_loss(log_mark, "sleep 60", false);
+        let (_home, at, terminal, _holder) = open_with_failed_holder_loss(log_mark);
 
         let req = at.client.request(RequestBody::TerminalRestart {
             terminal_id: terminal.clone(),
@@ -3792,8 +3777,27 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
 
     // 3. For an already-exited Terminal, restarting once storage recovers is never overwritten by the pending loss.
     {
-        let (home, at, terminal, old_holder) =
-            open_with_failed_holder_loss(log_mark, "exit 0", true);
+        let home = Home::new();
+        let at = Opened::new(&home, steady_options(&home));
+        let marker = at.repo.join("ran-once");
+        let script = format!(
+            "if [ -e '{}' ]; then sleep 60; else : > '{}'; exit 0; fi",
+            marker.display(),
+            marker.display()
+        );
+        let terminal = open(&at.client, at.in_new_tab(script));
+        wait_for_index_record(
+            &at.client,
+            at.index,
+            &terminal,
+            "program exited",
+            |record| matches!(record.state, TerminalState::Ended { .. }),
+        );
+        let old_holder = registered(&home, &terminal).pop().unwrap();
+        fail_terminal_updates(&at.steady);
+        kill_holder(&old_holder);
+        wait_for_holder_loss_store_failure(log_mark, &terminal);
+
         allow_terminal_updates(&at.steady);
         let req = at.client.request(RequestBody::TerminalRestart {
             terminal_id: terminal.clone(),
@@ -3816,8 +3820,7 @@ fn a_pending_holder_loss_retry_does_not_block_close_restart_or_shutdown() {
 
     // 4. Steady shutdown returns promptly even while storage still fails and a retry is pending.
     {
-        let (_home, at, _terminal, _holder) =
-            open_with_failed_holder_loss(log_mark, "sleep 60", false);
+        let (_home, at, _terminal, _holder) = open_with_failed_holder_loss(log_mark);
 
         let started = Instant::now();
         drop(at);
