@@ -401,6 +401,30 @@ fn a_chip_is_one_character_and_one_word() {
 }
 
 #[test]
+fn what_a_chips_text_looks_like_means_nothing() {
+    let edited = |chip: &str, before: &str, after: &str, spec: &str| {
+        let mut composer = Composer::with_text(Preset::Vim, before);
+        composer.insert_chip(&Chip::new(ChipKind::File, chip));
+        composer.insert(after);
+        press(&mut composer, spec);
+        shown(&composer)
+    };
+    // Its spaces aren't the line's.
+    assert_eq!(edited(" foo", "", " bar", "<Esc>I"), "| foo bar");
+    assert_eq!(edited("\nfoo", "  ", "", "<Esc>I"), "  | foo");
+    assert_eq!(edited(" foo", "", " bar", "<Esc>I<Del>"), "| bar");
+    assert_eq!(edited("@foo ", "see ", "", "<C-w>"), "see |");
+    assert_eq!(edited("@foo ", "see ", " ", "<A-BS>"), "see |");
+    assert_eq!(edited(" ", "see ", "", "<C-w>"), "see |");
+    // It is no marker of a list, no empty item, and no fence of a code block.
+    assert_eq!(edited("- ", "", "", "<C-j>"), "- \n|");
+    assert_eq!(edited("- ", "", "one", "<C-j>"), "- one\n|");
+    assert_eq!(edited(" ", "- ", "", "<C-j>"), "-  \n- |");
+    assert_eq!(edited("[ ]", "- ", " one", "<C-j>"), "- [ ] one\n- |");
+    assert_eq!(edited("```", "", "\n- one", "<C-j>"), "```\n- one\n- |");
+}
+
+#[test]
 fn up_and_down_move_by_row_and_recall_messages_only_past_the_ends() {
     let context = KeyContext {
         width: 16,
@@ -441,6 +465,26 @@ fn a_recalled_message_that_is_changed_is_a_new_one() {
     assert_eq!(shown(&composer), "second!|");
     recalling(&mut composer, &history, "<C-p><C-n>");
     assert_eq!(shown(&composer), "second!|");
+}
+
+#[test]
+fn replacing_a_recalled_message_replaces_the_draft_too() {
+    // An empty one, such as one that was only an image, is no exception.
+    for message in ["sent", ""] {
+        let mut composer = Composer::with_text(Preset::Vim, "mine");
+        composer.recall_older(&[message]);
+        assert_eq!(composer.draft(), "mine");
+        composer.replace("");
+        assert_eq!((composer.text(), composer.draft()), ("", ""));
+        recalling(&mut composer, &[message], "<Down>");
+        assert_eq!(composer.text(), "");
+    }
+    // What was being written can still be brought back.
+    let mut composer = Composer::with_text(Preset::Vim, "mine");
+    composer.recall_older(&[""]);
+    composer.replace("");
+    press(&mut composer, "<Esc><C-r>u");
+    assert_eq!(composer.text(), "mine");
 }
 
 #[test]

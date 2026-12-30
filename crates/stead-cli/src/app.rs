@@ -1035,6 +1035,7 @@ impl App {
             });
         }
         self.since_typed = self.since_typed.saturating_add(passed);
+        self.tick_drafts(passed);
         let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
     }
@@ -1191,7 +1192,10 @@ impl App {
                 }
                 return effects;
             }
-            ClientEvent::Disconnected => self.connection = ConnectionState::Reconnecting,
+            ClientEvent::Disconnected => {
+                self.connection = ConnectionState::Reconnecting;
+                self.drafts_cut_off();
+            }
             ClientEvent::Rejected { reason } => return vec![Effect::Exit(Exit::Rejected(reason))],
             ClientEvent::Response {
                 request_id,
@@ -1508,8 +1512,12 @@ impl App {
             (RequestBody::TerminalOpen(open), outcome) => {
                 self.terminal_opened(open, outcome).into_iter().collect()
             }
-            (RequestBody::ThreadSetDraft { thread_id, text }, Outcome::Error(error)) => {
-                self.draft_refused(thread_id, text.unwrap_or_default(), error);
+            (RequestBody::ThreadSetDraft { thread_id, text }, outcome) => {
+                let text = text.unwrap_or_default();
+                match outcome {
+                    Outcome::Result(_) => self.draft_saved(&thread_id, &text),
+                    Outcome::Error(error) => self.draft_refused(thread_id, text, error),
+                }
                 Vec::new()
             }
             (body, _) if is_quiet(&body) => Vec::new(),

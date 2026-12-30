@@ -4,7 +4,7 @@
 mod common;
 
 use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
-use common::fake_steady::FakeSteady;
+use common::fake_steady::{ENVIRONMENT_ID, FakeSteady};
 use common::open_thread::{
     CWD, Log, THREAD, asked, assert_hides, assert_shows, control, create, is_response, is_snapshot,
     patch, send, tool, type_text, user,
@@ -14,7 +14,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use stead_cli::app::Exit;
 use stead_client::ClientEvent;
+use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::thread_log::{ItemId, ThreadId};
 
 type Driver = AppDriver<SteadTui>;
@@ -34,20 +36,23 @@ fn press(driver: &mut Driver, keys: impl IntoIterator<Item = KeyCode>) {
 
 /// Puts a Thread in the index, with this text as its Draft.
 fn put_thread(steady: &FakeSteady, id: &str, draft: Option<&str>) {
+    steady.upsert_index_record("thread", id, thread_record(id, draft));
+}
+
+fn thread_record(id: &str, draft: Option<&str>) -> Value {
     let (title, hour) = if id == THREAD {
         ("Fix the build", "11")
     } else {
         ("Harden CI", "10")
     };
-    let record = json!({
+    json!({
         "cwd": CWD,
         "title": title,
         "profile": "claude",
         "project_id": "stead",
         "draft": draft,
         "updated_at": format!("2026-12-24T{hour}:00:00.000Z"),
-    });
-    steady.upsert_index_record("thread", id, record);
+    })
 }
 
 /// A Steady with both Threads, which saves Drafts and takes messages.
@@ -92,6 +97,55 @@ fn set_draft(id: &str, text: &str) -> RequestBody {
         thread_id: ThreadId::new(id),
         text: (!text.is_empty()).then(|| text.to_owned()),
     }
+}
+
+/// Has the driver connect again.
+fn connect_again(driver: &mut Driver) {
+    driver.client_event(ClientEvent::Disconnected);
+    let environment_id = ENVIRONMENT_ID.parse().unwrap();
+    driver.client_event(ClientEvent::Connected { environment_id });
+}
+
+/// Gives the driver a change of the first Thread's Draft before anything else that is on its way.
+fn change_here(driver: &mut Driver, draft: &str) {
+    driver.client_event(ClientEvent::EnvironmentIndexChange {
+        subscription_id: 1,
+        cursor: Cursor {
+            epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+            seq: 2,
+        },
+        change: IndexChange::Upsert {
+            record: IndexRecord {
+                kind: "thread".to_owned(),
+                key: THREAD.to_owned(),
+                value: thread_record(THREAD, Some(draft)),
+            },
+        },
+    });
+}
+
+/// Gives the driver a whole new index, in which the first Thread has this Draft.
+fn start_index_over(driver: &mut Driver, draft: &str) {
+    let project = json!({ "path": CWD, "title": "stead" });
+    let records = [
+        ("project", "stead", project),
+        ("thread", THREAD, thread_record(THREAD, Some(draft))),
+        ("thread", OTHER, thread_record(OTHER, None)),
+    ];
+    let records = records.map(|(kind, key, value)| IndexRecord {
+        kind: kind.to_owned(),
+        key: key.to_owned(),
+        value,
+    });
+    driver.client_event(ClientEvent::EnvironmentIndexSnapshot {
+        // The first thing that `stead` subscribes to.
+        subscription_id: 1,
+        cursor: Cursor {
+            epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+            seq: 1,
+        },
+        records: records.into_iter().collect(),
+    });
 }
 
 /// Asserts that these are the messages and Drafts that Steady got since the start.
@@ -510,6 +564,279 @@ fn a_draft_that_steady_refuses_stays_and_is_tried_again_once_it_changes() {
     driver.tick_at(3000);
     let expected = [set_draft(THREAD, "one"), set_draft(THREAD, "one!")];
     assert_asked(&steady, &expected);
+}
+
+#[test]
+fn a_save_that_changes_nothing_at_steady_keeps_no_other_device_out() {
+    let steady = a_steady();
+    let refuse = |text: &str| {
+        let refusal = Outcome::Error(RequestError {
+            code: ErrorCode::InvalidMessage,
+            message: "too long".to_owned(),
+        });
+        steady.respond(set_draft(THREAD, text), refusal);
+    };
+    refuse("a");
+    refuse("bc");
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    let change = |driver: &mut Driver, draft: &str| {
+        put_thread(&steady, THREAD, Some(draft).filter(|it| !it.is_empty()));
+        driver.wait_for(is_index_change);
+    };
+    // The first is refused, so clearing it leaves the record as it is, and no change comes of it.
+    type_text(&mut driver, "a");
+    driver.tick_at(1000);
+    driver.key(KeyCode::Backspace);
+    let mut expected = vec![set_draft(THREAD, "a"), set_draft(THREAD, "")];
+    assert_asked(&steady, &expected);
+    driver.wait_for(is_response);
+    driver.wait_for(is_response);
+    change(&mut driver, "from the laptop");
+    assert_eq!(first_row(&driver), "from the laptop");
+    change(&mut driver, "");
+
+    // The same between two saves of one text, whose only change comes after all the answers.
+    type_text(&mut driver, "b");
+    driver.tick_at(2000);
+    type_text(&mut driver, "c");
+    driver.tick_at(3000);
+    driver.key(KeyCode::Backspace);
+    driver.tick_at(4000);
+    expected.extend(["b", "bc", "b"].map(|text| set_draft(THREAD, text)));
+    assert_asked(&steady, &expected);
+    for _ in 0..3 {
+        driver.wait_for(is_response);
+    }
+    change(&mut driver, "b");
+    assert_eq!(first_row(&driver), "b");
+    change(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "from the phone");
+}
+
+#[test]
+fn a_refused_save_does_not_hide_that_the_next_one_changed_nothing() {
+    let steady = a_steady();
+    let refusal = Outcome::Error(RequestError {
+        code: ErrorCode::InvalidMessage,
+        message: "too long".to_owned(),
+    });
+    steady.respond(set_draft(THREAD, "bc"), refusal);
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "b");
+    driver.tick_at(1000);
+    type_text(&mut driver, "c");
+    driver.tick_at(2000);
+    driver.key(KeyCode::Backspace);
+    driver.tick_at(3000);
+    // Another Device had saved the same text, so none of the three changes anything.
+    change_here(&mut driver, "b");
+    for _ in 0..3 {
+        driver.wait_for(is_response);
+    }
+    change_here(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "from the phone");
+}
+
+#[test]
+fn a_draft_changed_elsewhere_while_disconnected_shows_unless_it_was_changed_here_too() {
+    for (here, shown) in [("", "from the laptop"), ("!", "mine!")] {
+        // The answer to the save can get lost with the connection. It comes again after it, but
+        // the change that Steady had made for it doesn't.
+        for is_answered in [true, false] {
+            let steady = a_steady();
+            accept_all(&steady);
+            let mut driver = open(&steady);
+            type_text(&mut driver, "mine");
+            driver.tick_at(1000);
+            if is_answered {
+                driver.wait_for(is_response);
+            }
+            driver.client_event(ClientEvent::Disconnected);
+            type_text(&mut driver, here);
+            connect_again(&mut driver);
+            start_index_over(&mut driver, "from the laptop");
+            if !is_answered {
+                driver.wait_for(is_response);
+                assert_eq!(first_row(&driver), format!("mine{here}"));
+                driver.draw_changes(|_| {});
+                // Its record would be here by now.
+                driver.tick_at(1500);
+                let mut is_drawn = false;
+                driver.draw_changes(|_| is_drawn = true);
+                assert_eq!(is_drawn, here.is_empty());
+            }
+            assert_eq!(first_row(&driver), shown, "{here:?} {is_answered}");
+            driver.tick_at(3000);
+            let mut expected = vec![set_draft(THREAD, "mine")];
+            expected.extend((!here.is_empty()).then(|| set_draft(THREAD, shown)));
+            assert_asked(&steady, &expected);
+            // Nothing keeps the next change out.
+            if here.is_empty() {
+                put_thread(&steady, THREAD, Some("from the phone"));
+                driver.wait_for(is_index_change);
+                assert_eq!(first_row(&driver), "from the phone");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_draft_that_got_lost_with_the_connection_stays_while_it_is_saved_again() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "mine");
+    driver.tick_at(1000);
+    // Steady never got it, as its record shows.
+    connect_again(&mut driver);
+    start_index_over(&mut driver, "");
+    driver.wait_for(is_response);
+    assert_eq!(first_row(&driver), "mine");
+    put_thread(&steady, THREAD, Some("mine"));
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "mine");
+    put_thread(&steady, THREAD, Some("from the laptop"));
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "from the laptop");
+    driver.tick_at(2000);
+    assert_asked(&steady, &[set_draft(THREAD, "mine")]);
+}
+
+#[test]
+fn a_draft_saved_before_the_connection_was_lost_gives_way_to_the_record_there_is() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "mine");
+    driver.tick_at(1000);
+    driver.tick_at(1300);
+    connect_again(&mut driver);
+    // Steady had saved it, and another Device has cleared it since.
+    start_index_over(&mut driver, "");
+    driver.wait_for(is_response);
+    // The record of it may still come.
+    driver.tick_at(1700);
+    assert_eq!(first_row(&driver), "mine");
+    driver.tick_at(1800);
+    assert_eq!(first_row(&driver), "");
+    driver.tick_at(3000);
+    assert_asked(&steady, &[set_draft(THREAD, "mine")]);
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "u");
+    assert_eq!(first_row(&driver), "mine");
+}
+
+#[test]
+fn a_draft_written_while_disconnected_stays_once_it_is_saved() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "mine");
+    driver.tick_at(1000);
+    driver.wait_for(is_response);
+    driver.client_event(ClientEvent::Disconnected);
+    type_text(&mut driver, "!");
+    driver.tick_at(2000);
+    // It is saved before the index comes.
+    connect_again(&mut driver);
+    start_index_over(&mut driver, "from the laptop");
+    driver.wait_for(is_response);
+    assert_eq!(first_row(&driver), "mine!");
+    type_text(&mut driver, "?");
+    put_thread(&steady, THREAD, Some("mine!"));
+    driver.wait_for(is_index_change);
+    assert_eq!(first_row(&driver), "mine!?");
+    driver.tick_at(3000);
+    let expected = ["mine", "mine!", "mine!?"].map(|text| set_draft(THREAD, text));
+    assert_asked(&steady, &expected);
+}
+
+#[test]
+fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
+    // What Steady is asked for before the connection is lost, whether the first is refused, and the
+    // record that comes after it, if it starts its index over.
+    let cases: [(&[&str], bool, Option<&str>); 3] = [
+        // It saved the text, and another Device cleared it again.
+        (&["mine"], false, Some("")),
+        // The same after two of them, the first of which is like the record.
+        (&["", "mine"], false, Some("")),
+        // Nothing changed, since the first was refused. The missed changes come one by one.
+        (&["mine", ""], true, None),
+    ];
+    for (saves, is_refused, record) in cases {
+        let steady = a_steady();
+        if is_refused {
+            let refusal = Outcome::Error(RequestError {
+                code: ErrorCode::InvalidMessage,
+                message: "too long".to_owned(),
+            });
+            steady.respond(set_draft(THREAD, saves[0]), refusal);
+        }
+        accept_all(&steady);
+        let first = if saves[0].is_empty() { "old" } else { "" };
+        put_thread(&steady, THREAD, Some(first));
+        let mut driver = open(&steady);
+        for (at, text) in saves.iter().enumerate() {
+            driver.key(KeyCode::Esc);
+            type_text(&mut driver, "cc");
+            type_text(&mut driver, text);
+            driver.tick_at(1000 * (i64::try_from(at).unwrap() + 1));
+        }
+        let expected: Vec<_> = saves.iter().map(|text| set_draft(THREAD, text)).collect();
+        assert_asked(&steady, &expected);
+        if is_refused {
+            driver.wait_for(is_response);
+        }
+        connect_again(&mut driver);
+        match record {
+            Some(record) => start_index_over(&mut driver, record),
+            None => change_here(&mut driver, "from the laptop"),
+        }
+        let answers = saves.len() - usize::from(is_refused);
+        for _ in 0..answers {
+            driver.wait_for(is_response);
+        }
+        change_here(&mut driver, "from the phone");
+        assert_eq!(first_row(&driver), "from the phone", "{saves:?}");
+        driver.tick_at(9000);
+        assert_asked(&steady, &expected);
+    }
+
+    // The next save may change nothing either: the text is cleared here as well.
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "a");
+    driver.tick_at(1000);
+    connect_again(&mut driver);
+    start_index_over(&mut driver, "");
+    driver.wait_for(is_response);
+    driver.key(KeyCode::Backspace);
+    driver.wait_for(is_response);
+    change_here(&mut driver, "from the phone");
+    assert_eq!(first_row(&driver), "from the phone");
+    assert_asked(&steady, &[set_draft(THREAD, "a"), set_draft(THREAD, "")]);
+}
+
+#[test]
+fn a_draft_cleared_elsewhere_is_gone_while_an_empty_message_is_recalled() {
+    let steady = a_steady();
+    accept_all(&steady);
+    // Such as one that was only an image.
+    Log::new(&steady).append([user("m1", "")]);
+    put_thread(&steady, THREAD, Some("mine"));
+    let mut driver = open(&steady);
+    driver.key(KeyCode::Up);
+    assert_eq!(first_row(&driver), "");
+    put_thread(&steady, THREAD, None);
+    driver.wait_for(is_index_change);
+    driver.key(KeyCode::Down);
+    assert_eq!(first_row(&driver), "");
+    driver.tick_at(1000);
+    driver.focus(false);
+    assert_asked(&steady, &[]);
 }
 
 #[test]

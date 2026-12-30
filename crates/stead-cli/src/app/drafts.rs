@@ -19,13 +19,62 @@ use crate::render;
 /// How long after the last key the text is saved.
 pub(super) const SAVE_AFTER: Duration = Duration::from_millis(500);
 
+/// How long after the answer the record of a text that was saved comes at the latest, if one does.
+const RECORD_AFTER: Duration = Duration::from_millis(500);
+
 /// How far Steady is with saving a Thread's Draft.
 #[derive(Debug, Default)]
 pub(super) struct Saving {
     /// The texts it was asked to save whose records haven't come yet, in order.
-    asked: Vec<String>,
+    asked: Vec<Asked>,
+    /// How long ago Steady last said that it saved one of them.
+    since_answer: Duration,
     /// The last text, if it refused to save it.
     refused: Option<String>,
+}
+
+/// A text that Steady was asked to save.
+#[derive(Debug)]
+struct Asked {
+    text: String,
+    /// Whether it has said that it saved it. The record comes after that.
+    answered: bool,
+    /// Whether the connection was lost before it had, so that it was asked again on the next. It
+    /// may have saved the text the first time, and then maybe no record comes any more.
+    again: bool,
+}
+
+impl Asked {
+    /// Whether the record of the text may be waited for in vain.
+    fn is_uncertain(&self) -> bool {
+        self.answered && self.again
+    }
+}
+
+impl Saving {
+    /// The first text like this that Steady hasn't answered.
+    fn unanswered(&self, text: &str) -> Option<usize> {
+        let mut asked = self.asked.iter();
+        asked.position(|it| !it.answered && it.text == text)
+    }
+
+    /// Forgets the texts up to the last one that the record, which has `draft`, already had. No
+    /// other comes of saving that.
+    fn forget_unchanged(&mut self, draft: &str) {
+        let is_past = |it: &&Asked| it.answered && (it.again || it.text == draft);
+        let past = self.asked.iter().take_while(is_past).count();
+        let same = self.asked[..past].iter().rposition(|it| it.text == draft);
+        self.asked.drain(..same.map_or(0, |at| at + 1));
+    }
+
+    /// Gives up on the records of these texts if they may all be waited for in vain. Returns the
+    /// last one, which is in the composer unless it was changed since.
+    fn give_up(&mut self) -> Option<String> {
+        let is_vain = self.asked.iter().all(Asked::is_uncertain);
+        let last = self.asked.last().filter(|_| is_vain)?.text.clone();
+        self.asked.clear();
+        Some(last)
+    }
 }
 
 impl App {
@@ -44,7 +93,7 @@ impl App {
     fn saved_draft(&self, id: &ThreadId) -> Option<&str> {
         let in_index = self.index.draft(id)?;
         let asked = self.saving.get(id).and_then(|it| it.asked.last());
-        Some(asked.map_or(in_index, String::as_str))
+        Some(asked.map_or(in_index, |it| &it.text))
     }
 
     /// Asks Steady to save the text that it doesn't have: the open Thread's once the user has
@@ -74,7 +123,11 @@ impl App {
             .collect();
         let requests = unsaved.into_iter().map(|(thread_id, draft)| {
             let saving = self.saving.entry(thread_id.clone()).or_default();
-            saving.asked.push(draft.clone());
+            saving.asked.push(Asked {
+                text: draft.clone(),
+                answered: false,
+                again: false,
+            });
             saving.refused = None;
             Effect::Request(RequestBody::ThreadSetDraft {
                 thread_id,
@@ -86,12 +139,52 @@ impl App {
         effects.splice(..0, requests);
     }
 
+    /// Takes it that Steady saved this text.
+    pub(super) fn draft_saved(&mut self, id: &ThreadId, text: &str) {
+        let Some(saving) = self.saving.get_mut(id) else {
+            return;
+        };
+        let Some(at) = saving.unanswered(text) else {
+            return;
+        };
+        saving.asked[at].answered = true;
+        saving.since_answer = Duration::ZERO;
+        saving.forget_unchanged(self.index.draft(id).unwrap_or_default());
+    }
+
+    /// Lets time pass, after which the records that haven't come of texts that may have been saved
+    /// before aren't waited for any more: the ones there are count.
+    pub(super) fn tick_drafts(&mut self, passed: Duration) {
+        let mut late = Vec::new();
+        for (id, saving) in &mut self.saving {
+            saving.since_answer = saving.since_answer.saturating_add(passed);
+            if saving.since_answer >= RECORD_AFTER
+                && let Some(last) = saving.give_up()
+            {
+                late.push((id.clone(), last));
+            }
+        }
+        for (id, last) in late {
+            self.show_draft(&id, &last);
+        }
+    }
+
+    /// Takes note that the connection is lost, after which Steady is asked again for everything it
+    /// hasn't answered.
+    pub(super) fn drafts_cut_off(&mut self) {
+        let asked = self.saving.values_mut().flat_map(|it| &mut it.asked);
+        for asked in asked.filter(|it| !it.answered) {
+            asked.again = true;
+        }
+    }
+
     /// Takes it that Steady didn't save this text. It stays here, and isn't tried again until it
     /// changes.
     pub(super) fn draft_refused(&mut self, id: ThreadId, draft: String, error: RequestError) {
-        let saving = self.saving.entry(id).or_default();
-        if let Some(at) = saving.asked.iter().position(|asked| *asked == draft) {
+        let saving = self.saving.entry(id.clone()).or_default();
+        if let Some(at) = saving.unanswered(&draft) {
             saving.asked.remove(at);
+            saving.forget_unchanged(self.index.draft(&id).unwrap_or_default());
         }
         saving.refused = Some(draft);
         // The user hears of a Thread that is gone anyway, and can't help an older Steady.
@@ -113,43 +206,57 @@ impl App {
         let open = self.view().open_thread().cloned();
         let ids = self.composers.keys().cloned().chain(open);
         let before = ids.map(|id| {
-            let draft = self.index.draft(&id).unwrap_or_default().to_owned();
+            // The records that come have in them all that Steady has answered.
+            let asked = self.saving.get(&id).map(|it| it.asked.iter());
+            let answered = asked.and_then(|mut it| it.rfind(|it| it.answered));
+            let draft = match answered {
+                Some(asked) => &asked.text,
+                None => self.index.draft(&id).unwrap_or_default(),
+            };
+            let draft = draft.to_owned();
             (id, draft)
         });
         let before: Vec<_> = before.collect();
         change(self);
-        // The records have in them all that Steady has answered.
-        for (id, saving) in &mut self.saving {
-            let is_unanswered = |asked: &String| {
-                self.unanswered.values().any(|body| {
-                    matches!(body, RequestBody::ThreadSetDraft { thread_id, text }
-                        if thread_id == id && text.as_deref().unwrap_or_default() == asked)
-                })
-            };
-            saving.asked.retain(is_unanswered);
+        for saving in self.saving.values_mut() {
+            saving.asked.retain(|it| !it.answered);
         }
         for (id, before) in before {
             self.take_draft(&id, &before);
         }
     }
 
-    /// Takes the Draft of a Thread's record if another Device has changed it from `before`. Text
-    /// that was changed here as well stays, and is saved over theirs.
+    /// Takes the Draft of a Thread's record if another Device has changed it from `before`.
     fn take_draft(&mut self, id: &ThreadId, before: &str) {
         let draft = match self.index.draft(id) {
-            Some(draft) if draft != before => draft.to_owned(),
+            Some(draft) if draft != before => draft,
             _ => return,
         };
         // The records of what was saved from here come after the answers, and in order.
+        let mut before = before.to_owned();
         if let Some(saving) = self.saving.get_mut(id) {
-            let own = saving.asked.iter().position(|asked| *asked == draft);
-            if let Some(at) = own {
-                saving.asked.drain(..=at);
-            }
-            if own.is_some() || !saving.asked.is_empty() {
+            if let Some(own) = saving.asked.iter().position(|asked| asked.text == draft) {
+                saving.asked.drain(..=own);
+                saving.forget_unchanged(draft);
                 return;
             }
+            if !saving.asked.is_empty() {
+                match saving.give_up() {
+                    Some(last) => before = last,
+                    None => return,
+                }
+            }
         }
+        self.show_draft(id, &before);
+    }
+
+    /// Puts the Draft of a Thread's record in its composer, if that still has the one `before` it.
+    /// Text that was changed here stays, and is saved over it.
+    fn show_draft(&mut self, id: &ThreadId, before: &str) {
+        let Some(draft) = self.index.draft(id).filter(|draft| *draft != before) else {
+            return;
+        };
+        let draft = draft.to_owned();
         let composer = if self.view().open_thread() == Some(id) {
             Some(&mut self.composer)
         } else {
@@ -157,6 +264,7 @@ impl App {
         };
         if let Some(composer) = composer.filter(|it| it.draft() == before) {
             composer.replace(&draft);
+            self.changed = true;
         }
     }
 

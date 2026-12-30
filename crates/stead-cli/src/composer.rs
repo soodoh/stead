@@ -459,7 +459,13 @@ impl Composer {
     /// Puts `text` in the place of what is there, which can be undone.
     pub fn replace(&mut self, text: &str) {
         self.operator = None;
-        self.edit(None, 0..self.content.len(), &Content::plain(text));
+        let with = Content::plain(text);
+        if self.content.text.is_empty() && with.text.is_empty() && self.recalled.take().is_some() {
+            // There is nothing to edit, but what was being written goes as well.
+            self.redo.clear();
+            self.settle();
+        }
+        self.edit(None, 0..self.content.len(), &with);
         self.keep_cursor_on_text();
     }
 
@@ -480,15 +486,12 @@ impl Composer {
     /// the list.
     pub fn newline(&mut self) {
         let line = self.content.line(self.cursor);
-        let is_code = fence_after(None, &self.content.text[..line.start]).is_some();
-        let marker = list_marker(&self.content.text[line.clone()]).filter(|_| !is_code);
+        let text = self.text_with_blank_chips();
+        let is_code = fence_after(None, &text[..line.start]).is_some();
+        let marker = list_marker(&text[line.clone()]).filter(|_| !is_code);
         let marker = marker.filter(|(length, _)| self.cursor >= line.start + length);
         let (at, with) = match marker {
-            Some((length, _))
-                if self.content.text[line.start + length..line.end]
-                    .trim()
-                    .is_empty() =>
-            {
+            Some((length, _)) if text[line.start + length..line.end].trim().is_empty() => {
                 (line, String::new())
             }
             Some((_, next)) => (self.cursor..self.cursor, format!("\n{next}")),
@@ -636,8 +639,12 @@ impl Composer {
             (KeyCode::Backspace, _) | (KeyCode::Char('w'), CONTROL) => {
                 let line = self.content.line(self.cursor);
                 let mut start = self.cursor;
-                while start > line.start && self.text()[..start].ends_with(char::is_whitespace) {
-                    start = self.content.previous(start);
+                while start > line.start {
+                    let before = self.content.previous(start);
+                    if self.content.class(before) != Some(Class::Space) {
+                        break;
+                    }
+                    start = before;
                 }
                 if start > line.start {
                     start = self.content.run_start(start);
@@ -720,8 +727,11 @@ impl Composer {
             KeyCode::Char('i') => self.write_from(self.cursor),
             KeyCode::Char('a') => self.write_from(self.content.next(self.cursor).min(line.end)),
             KeyCode::Char('I') => {
-                let text = &self.text()[line.clone()];
-                self.write_from(line.end - text.trim_start().len());
+                let mut at = line.start;
+                while self.content.class(at) == Some(Class::Space) {
+                    at = self.content.next(at);
+                }
+                self.write_from(at);
             }
             KeyCode::Char('A') => self.write_from(line.end),
             _ => {}
@@ -963,7 +973,8 @@ impl Composer {
         let mut rows: Vec<ComposerRow<'_>> = Vec::new();
         let mut fence = None;
         let mut start = 0;
-        for line in self.text().split('\n') {
+        let text = self.text_with_blank_chips();
+        for line in text.split('\n') {
             let at = start..start + line.len();
             start = at.end + 1;
             let is_code = fence.is_some();
@@ -1058,7 +1069,7 @@ fn end_of_row(units: &[Unit<'_>], width: usize) -> usize {
         if used > width && at > 0 {
             // A space isn't worth a row that starts with it, unless it is the last thing there is
             // and the cursor may be after it.
-            if unit.shown == " " && at + 1 < units.len() {
+            if unit.shown == " " && unit.chip.is_none() && at + 1 < units.len() {
                 return at + 1;
             }
             return if is_space(unit) || gap == 0 { at } else { gap };
@@ -1197,6 +1208,35 @@ mod tests {
         );
         // One that is wider than a row is cut, and still in one.
         assert_eq!(shown(&composer, 8), ["see ", " \u{f15b} comp… ", "now|"]);
+    }
+
+    #[test]
+    fn a_chip_that_looks_like_a_marker_indents_nothing() {
+        let shown = |before: &str, chip: &str, after: &str| {
+            let mut composer = composer(before);
+            composer.insert_chip(&Chip::new(ChipKind::File, chip));
+            composer.insert(after);
+            let chips = Chips {
+                plain: true,
+                ..Chips::default()
+            };
+            let rows = composer.rows(14, &chips).rows;
+            rows.iter().map(|row| row.indent).collect::<Vec<_>>()
+        };
+        let long = "word word word";
+        assert_eq!(shown("", "- ", long), [0, 0]);
+        assert_eq!(shown("", "> ", long), [0, 0]);
+        assert_eq!(shown("", "```", &format!("\n- {long}")), [0, 0, 2]);
+        assert_eq!(shown("- ", "```", long), [0, 2]);
+        // Nor does one that is a space go past the end of a row, as a space does.
+        let mut composer = composer("word word word");
+        composer.insert_chip(&Chip::new(ChipKind::File, " "));
+        composer.insert("x");
+        let chips = Chips {
+            plain: true,
+            ..Chips::default()
+        };
+        assert_eq!(composer.rows(14, &chips).rows[1].units.len(), 2);
     }
 
     #[test]
