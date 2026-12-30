@@ -421,6 +421,7 @@ impl Drop for Sessions {
         // Only once no client can take the outcome of a clone, or of a Worktree, that is cut short
         // for its answer.
         self.context.projects.clones.stop();
+        self.context.cleaner.stop();
         self.context.withdrawals.stop();
         let threads = self.threads.get_mut();
         for thread in threads.unwrap_or_else(PoisonError::into_inner).drain(..) {

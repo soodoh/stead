@@ -20,7 +20,7 @@ use github::{FakeGitHub, TOKEN};
 use stead_client::Client;
 use stead_daemon::database::links::{self, BranchNews, LinkedBy, News};
 use stead_daemon::database::{
-    WriteTx, open_items, terminals as db_terminals, threads as db_threads,
+    WriteTx, holders as db_holders, open_items, terminals as db_terminals, threads as db_threads,
     worktrees as db_worktrees,
 };
 use stead_daemon::forge::{Item, LinkKind, PullRequest, Reference, Repository};
@@ -1364,6 +1364,8 @@ done"#,
 #[test]
 fn worktree_prune_dry_run_reports_dirty_unpushed_active_and_eligible_without_deleting() {
     let world = World::new();
+    // Keep active Threads from being auto-archived when advancing the clock by 8 days.
+    world.configure("[archive]\nafter_days = 0\n");
     let origin = world.root.join("origin.git");
     let (steady, client) = world.start_with_project();
 
@@ -2401,6 +2403,8 @@ fn hourly_sweep_respects_worktree_cleanup_setting_and_prunes_pull_refs() {
 #[test]
 fn multi_thread_worktree_and_thread_delete_optional_worktree_removal() {
     let world = World::new();
+    // Keep active T2 from being auto-archived when advancing the clock by 8 days.
+    world.configure("[archive]\nafter_days = 0\n");
     let origin = world.root.join("origin.git");
     let (steady, client) = world.start_with_project();
 
@@ -2619,4 +2623,394 @@ fn hourly_sweep_fires_after_one_hour_and_honors_global_cleanup_disabled_and_cust
     wait_for("custom cleanup_after_days worktree removed", || {
         (!Path::new(&wt_on.cwd).exists()).then_some(())
     });
+}
+
+#[test]
+fn worktree_cleanup_protects_unmerged_branches_on_detached_head_diverged_pr_and_cross_repo_links() {
+    let world = World::new();
+    world.configure("[archive]\nafter_days = 0\n");
+    // Add a GitHub `upstream` remote matching `GITHUB_REPO` so cross-repo PR matching is active.
+    let upstream_url = format!("https://github.com/{GITHUB_REPO}.git");
+    git(&world.repo, &["remote", "add", "upstream", &upstream_url]);
+    let steady = world.home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..world.home.options()
+    });
+    let (client, _) = world.home.connect();
+    let add = client.request(RequestBody::ProjectAdd {
+        path: utf8(&world.repo).to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(&client, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+    let now = world.home.now();
+
+    // 1. Detached HEAD at a merged commit (`origin/main`) while `worktree.branch` has an unmerged
+    // commit: `ThreadDelete { remove_worktree: true }` removes the Worktree but MUST NOT delete
+    // the unmerged `worktree.branch`.
+    let detached = world.create(&client, new_worktree(None, Some("detached-unmerged")));
+    let detached_branch = branch(&detached.cwd);
+    commit(Path::new(&detached.cwd), "unmerged branch commit");
+    git(
+        Path::new(&detached.cwd),
+        &["checkout", "-q", "--detach", "origin/main"],
+    );
+    let detached_wt = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &detached.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadDelete {
+                thread_id: detached.id.clone(),
+                remove_worktree: true,
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadDeleted)
+    );
+    wait_for("detached worktree removed on ThreadDelete", || {
+        let gone_in_db = steady
+            .database()
+            .read(|c| db_worktrees::get(c, detached_wt.id))
+            .unwrap()
+            .is_none();
+        (gone_in_db && !Path::new(&detached.cwd).exists()).then_some(())
+    });
+    assert!(
+        has_local_branch(&world.repo, &detached_branch),
+        "unmerged worktree.branch must survive detached-HEAD ThreadDelete"
+    );
+
+    // 2. Hand-linked merged PR from ANOTHER repo (`other/repo#99`) and hand-linked merged PR from
+    // ANOTHER branch in the same repo (`acme/app#98`): neither removes an active Worktree or
+    // deletes its unmerged branch.
+    let cross_repo = world.create(&client, new_worktree(None, Some("cross-repo-pr")));
+    let cross_repo_branch = branch(&cross_repo.cwd);
+    let cross_repo_sha = commit(Path::new(&cross_repo.cwd), "active worktree commit");
+    git(
+        Path::new(&cross_repo.cwd),
+        &["push", "-q", "-u", "origin", &cross_repo_branch],
+    );
+    {
+        let tid = cross_repo.id.clone();
+        let other_repo_ref = Reference {
+            repository: Repository::from_remote("github.com/other/repo").unwrap(),
+            kind: LinkKind::PullRequest,
+            number: 99,
+        };
+        let other_repo_pr = Item::PullRequest(PullRequest {
+            number: 99,
+            url: "https://github.com/other/repo/pull/99".to_owned(),
+            title: "Other repo PR".to_owned(),
+            state: PullRequestState::Merged,
+            closed_at: Some(now),
+            head_branch: Some(cross_repo_branch.clone()),
+            head_sha: Some(cross_repo_sha.clone()),
+            readiness: None,
+        });
+        steady
+            .database()
+            .write(move |tx: &mut WriteTx<'_>| {
+                links::link(tx, &tid, &other_repo_ref, LinkedBy::Owner, now)?;
+                links::record(
+                    tx,
+                    &tid,
+                    News {
+                        branch: None,
+                        items: vec![(other_repo_ref, other_repo_pr)],
+                    },
+                    false,
+                    now,
+                )
+            })
+            .unwrap();
+    }
+    seed_pr_link(
+        &steady,
+        &cross_repo.id,
+        98,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            98,
+            PullRequestState::Merged,
+            Some(now),
+            Some("unrelated-branch"),
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        )),
+        false,
+        now,
+    );
+
+    // 3. Amended/rebased & force-pushed branch after linked PR #50 merged: PR #50's old SHA is
+    // not an ancestor/equal of HEAD, so active Worktree is kept AND archiving it keeps the branch.
+    let rebased = world.create(&client, new_worktree(None, Some("rebased-after-merge")));
+    let rebased_branch = branch(&rebased.cwd);
+    let old_sha = commit(Path::new(&rebased.cwd), "original merged commit");
+    git(
+        Path::new(&rebased.cwd),
+        &["push", "-q", "-u", "origin", &rebased_branch],
+    );
+    git(
+        Path::new(&rebased.cwd),
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "--allow-empty",
+            "-m",
+            "amended unmerged commit",
+        ],
+    );
+    git(
+        Path::new(&rebased.cwd),
+        &["push", "-q", "--force", "origin", &rebased_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &rebased.id,
+        50,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            50,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&rebased_branch),
+            Some(&old_sha),
+        )),
+        false,
+        now,
+    );
+
+    // 4. Two owned PRs on the same branch: PR #51 merged `first_sha`, then user pushed `second_sha`
+    // in PR #52 which closed UNMERGED. Worktree IS removed (all owned PRs closed, #52 covers HEAD),
+    // but the local branch MUST be kept because `second_sha` is unmerged.
+    let two_prs = world.create(&client, new_worktree(None, Some("two-prs-unmerged")));
+    let two_prs_branch = branch(&two_prs.cwd);
+    let first_sha = commit(Path::new(&two_prs.cwd), "first merged commit");
+    let second_sha = commit(Path::new(&two_prs.cwd), "second unmerged commit");
+    git(
+        Path::new(&two_prs.cwd),
+        &["push", "-q", "-u", "origin", &two_prs_branch],
+    );
+    seed_pr_link(
+        &steady,
+        &two_prs.id,
+        51,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            51,
+            PullRequestState::Merged,
+            Some(now),
+            Some(&two_prs_branch),
+            Some(&first_sha),
+        )),
+        false,
+        now,
+    );
+    seed_pr_link(
+        &steady,
+        &two_prs.id,
+        52,
+        LinkedBy::Owner,
+        Some(make_pr_item(
+            52,
+            PullRequestState::Closed,
+            Some(now),
+            Some(&two_prs_branch),
+            Some(&second_sha),
+        )),
+        false,
+        now,
+    );
+
+    let Outcome::Result(ResponseBody::WorktreePruned { removed, kept, .. }) = outcome(
+        &client,
+        client.request(RequestBody::WorktreePrune { dry_run: false }),
+    ) else {
+        panic!("expected WorktreePruned");
+    };
+
+    assert_eq!(
+        kept.iter()
+            .find(|entry| entry.path == cross_repo.cwd)
+            .map(|entry| entry.reason),
+        Some(WorktreeKeepReason::ActiveThreads)
+    );
+    assert_eq!(
+        kept.iter()
+            .find(|entry| entry.path == rebased.cwd)
+            .map(|entry| entry.reason),
+        Some(WorktreeKeepReason::ActiveThreads)
+    );
+    assert!(Path::new(&cross_repo.cwd).is_dir());
+    assert!(Path::new(&rebased.cwd).is_dir());
+    assert!(has_local_branch(&world.repo, &cross_repo_branch));
+    assert!(has_local_branch(&world.repo, &rebased_branch));
+
+    let two_prs_removed = removed
+        .iter()
+        .find(|entry| entry.path == two_prs.cwd)
+        .expect("two-PR Worktree should be removed once both PRs closed");
+    assert!(!two_prs_removed.branch_deleted);
+    assert!(!Path::new(&two_prs.cwd).exists());
+    assert!(
+        has_local_branch(&world.repo, &two_prs_branch),
+        "unmerged second commit on branch must keep local branch"
+    );
+
+    // Even after archiving `rebased` past 7 days, pruning removes its directory but MUST keep its
+    // unmerged amended local branch.
+    archive_thread_via_client(&client, &rebased.id);
+    world.home.advance_clock(8 * DAY);
+    let Outcome::Result(ResponseBody::WorktreePruned { removed, .. }) = outcome(
+        &client,
+        client.request(RequestBody::WorktreePrune { dry_run: false }),
+    ) else {
+        panic!("expected WorktreePruned");
+    };
+    let rebased_removed = removed
+        .iter()
+        .find(|entry| entry.path == rebased.cwd)
+        .expect("archived rebased Worktree should be removed after 7 days");
+    assert!(!rebased_removed.branch_deleted);
+    assert!(has_local_branch(&world.repo, &rebased_branch));
+}
+
+#[test]
+fn thread_delete_worktree_removal_recovers_after_holder_exit_and_during_bringing_back() {
+    let world = World::new();
+    let steady = world.home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..world.home.options()
+    });
+    let (client, _) = world.home.connect();
+    let add = client.request(RequestBody::ProjectAdd {
+        path: utf8(&world.repo).to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(&client, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+
+    // Part A: Deleting a Thread while its Worktree is in `Stage::BringingBack` marks it
+    // `Stage::Removing` and removes it instead of leaving it orphaned as `no_threads`.
+    let bringing_back = world.create(&client, new_worktree(None, Some("bringing-back-del")));
+    let bringing_back_wt = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &bringing_back.id))
+        .unwrap()
+        .unwrap();
+    fs::remove_dir_all(&bringing_back.cwd).unwrap();
+    steady
+        .database()
+        .write({
+            let wt_id = bringing_back_wt.id;
+            move |tx| {
+                tx.execute(
+                    "UPDATE worktrees SET stage = '\"bringing_back\"' WHERE id = ?1",
+                    [wt_id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        outcome(
+            &client,
+            client.request(RequestBody::ThreadDelete {
+                thread_id: bringing_back.id.clone(),
+                remove_worktree: true,
+            })
+        ),
+        Outcome::Result(ResponseBody::ThreadDeleted)
+    );
+    wait_for("BringingBack worktree removed after ThreadDelete", || {
+        steady
+            .database()
+            .read(|c| db_worktrees::get(c, bringing_back_wt.id))
+            .unwrap()
+            .is_none()
+            .then_some(())
+    });
+
+    // Part B: Restart recovery with a `Stage::Removing` Worktree AND a deleted Thread's holder row
+    // still in SQLite: once `Harnesses::recover` ends and deletes the holder, `holders::delete`
+    // wakes `Worktrees::Supervisor` so `Stage::Removing` completes instead of stalling forever.
+    let recovering = world.create(&client, new_worktree(None, Some("recover-removing")));
+    let recovering_wt = steady
+        .database()
+        .read(|c| db_worktrees::of_thread(c, &recovering.id))
+        .unwrap()
+        .unwrap();
+    let now = world.home.now();
+    drop(client);
+    drop(steady);
+
+    let db = stead_daemon::database::Database::open(
+        &world.home.paths().database(),
+        &world.home.paths().progress_note(),
+        stead_daemon::database::MIGRATIONS,
+        now,
+        |_| {},
+    )
+    .unwrap();
+    let holder_id =
+        stead_holder::paths::HolderId::new("deleted-thread-holder-1".to_owned()).unwrap();
+    let holder_paths = stead_holder::paths::HolderPaths::new(
+        world.home.paths().runtime.join("missing-holder.sock"),
+        world.home.paths().runtime.join("missing-holder.spool"),
+    );
+    db.write({
+        let tid = recovering.id.clone();
+        let holder = db_holders::Holder {
+            id: holder_id,
+            kind: db_holders::HolderKind::Pipe,
+            owner: db_holders::HolderOwner::Thread(tid.clone()),
+            paths: holder_paths,
+            pid: None,
+            protocol_version: None,
+            state: db_holders::HolderState::Running,
+            cursor: stead_holder::spool::Seq::default(),
+        };
+        move |tx| {
+            db_holders::insert(tx, &holder)?;
+            db_threads::delete_with_options(tx, &tid, true, now)?;
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        db.read(|c| db_worktrees::get(c, recovering_wt.id))
+            .unwrap()
+            .unwrap()
+            .stage,
+        db_worktrees::Stage::Removing
+    );
+    drop(db);
+
+    let restarted = world.home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..world.home.options()
+    });
+    wait_for(
+        "Stage::Removing recovered after deleted Thread holder ended",
+        || {
+            let no_holders = restarted
+                .database()
+                .read(db_holders::deleted_threads)
+                .unwrap()
+                .is_empty();
+            let gone_in_db = restarted
+                .database()
+                .read(|c| db_worktrees::get(c, recovering_wt.id))
+                .unwrap()
+                .is_none();
+            (no_holders && gone_in_db && !Path::new(&recovering.cwd).exists()).then_some(())
+        },
+    );
 }

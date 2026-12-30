@@ -24,7 +24,7 @@ const HEAD: &str = "HEAD";
 const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
 /// Where a clone records which branch is the default one of `upstream`.
 const UPSTREAM_HEAD: &str = "refs/remotes/upstream/HEAD";
-/// Hidden ref prefix for pull request heads fetched by Stead (ADR 0008).
+/// Hidden ref prefix for pull request heads fetched by Stead (in Stead's hidden-ref namespace).
 pub const PULL_REF_PREFIX: &str = "refs/stead/pulls/";
 
 /// What a Worktree currently has checked out (its branch, if not detached, and its tip commit, if
@@ -105,7 +105,8 @@ impl Git<'_> {
         self.query(&["rev-parse", "--verify", "--quiet", "--end-of-options", &rev])
     }
 
-    fn has_ref(&self, name: &str) -> bool {
+    /// Whether the repository has a ref with this exact full name.
+    pub fn has_ref(&self, name: &str) -> bool {
         self.query(&["show-ref", "--verify", "--quiet", name])
             .is_some()
     }

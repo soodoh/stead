@@ -305,12 +305,13 @@ struct StartedHandles {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the Worktree cleanup monitor, the forge monitor, the quota monitor,
-    // the auto-archive monitor, the usage-limit monitor, the git status monitor, settings'
-    // watcher, the Projects monitor, the Worktrees supervisor, the Harnesses and the Terminals
-    // stop before the database closes, and that before the lock is released.
-    worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
+    // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
+    // before the Worktree cleanup monitor, and then the quota monitor, the auto-archive monitor,
+    // the usage-limit monitor, the git status monitor, settings' watcher, the Projects monitor,
+    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes,
+    // and that before the lock is released.
     forge: Option<forge::monitor::Monitor>,
+    worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
     quota: Option<quota::Monitor>,
     archive: Option<lifecycle::Monitor>,
     usage_limits: Option<usage_limits::Monitor>,
@@ -325,6 +326,7 @@ struct Steady {
     terminals: Option<Arc<Terminals>>,
     worktrees_cleaner: Option<Arc<Cleaner>>,
     forge_client: Option<Arc<dyn Forge>>,
+    forge_stopping: Arc<AtomicBool>,
     worktrees: Option<Arc<Worktrees>>,
     view_activity: Arc<ViewActivityTracker>,
     database: Option<Arc<Database>>,
@@ -380,8 +382,8 @@ impl Steady {
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
-            worktrees_cleanup: None,
             forge: None,
+            worktrees_cleanup: None,
             quota: None,
             archive: None,
             usage_limits: None,
@@ -396,6 +398,7 @@ impl Steady {
             terminals: None,
             worktrees_cleaner: None,
             forge_client: None,
+            forge_stopping: Arc::default(),
             worktrees: None,
             view_activity: Arc::default(),
             database: None,
@@ -564,13 +567,12 @@ impl Recovery for Steady {
             .forge_notifications
             .take()
             .expect("the phase runs once");
-        let forge_stopping = Arc::new(AtomicBool::new(false));
         let forge_client: Arc<dyn Forge> = Arc::new(github::GitHub::new(
             &self.options.github_api,
             Arc::clone(&clock),
             Arc::clone(&self.options.variables),
             Arc::clone(&self.upgrader),
-            Arc::clone(&forge_stopping),
+            Arc::clone(&self.forge_stopping),
         ));
         self.forge = Some(forge::monitor::Monitor::start(
             forge::monitor::Context {
@@ -580,7 +582,7 @@ impl Recovery for Steady {
                 view_activity: Arc::clone(&self.view_activity),
                 upgrader: Arc::clone(&self.upgrader),
                 forge: Arc::clone(&forge_client),
-                is_stopping: forge_stopping,
+                is_stopping: Arc::clone(&self.forge_stopping),
             },
             &self.forge_notifier,
             forge_notifications,
@@ -652,7 +654,11 @@ impl Recovery for Steady {
                 .as_ref()
                 .expect("the forge client is created"),
         );
-        self.worktrees_cleaner = Some(Arc::new(Cleaner::new(Arc::clone(&worktrees), forge_client)));
+        self.worktrees_cleaner = Some(Arc::new(Cleaner::new(
+            Arc::clone(&worktrees),
+            forge_client,
+            Arc::clone(&self.forge_stopping),
+        )));
         self.terminals = Some(terminals);
         self.worktrees = Some(worktrees);
         Ok(())

@@ -740,12 +740,7 @@ pub fn delete_with_options(
         if remove_worktree
             && let Some(wt_id) = worktree_id
             && worktrees::threads_in(tx, wt_id)?.is_empty()
-            && worktrees::get(tx, wt_id)?.is_some_and(|wt| {
-                !matches!(
-                    wt.stage,
-                    worktrees::Stage::Making | worktrees::Stage::BringingBack
-                )
-            })
+            && worktrees::get(tx, wt_id)?.is_some_and(|wt| wt.stage != worktrees::Stage::Making)
         {
             worktrees::mark_removing(tx, wt_id)?;
         }

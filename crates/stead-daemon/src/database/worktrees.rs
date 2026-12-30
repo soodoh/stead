@@ -190,6 +190,13 @@ pub fn mark_removing(tx: &mut WriteTx<'_>, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether any Worktree is currently marked [`Stage::Removing`].
+pub fn has_removing(connection: &Connection) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM worktrees WHERE stage = ?1)")?
+        .query_row([json::encode(&Stage::Removing)?], |row| row.get(0))
+}
+
 /// Records the branch that a Worktree is on, and whether it keeps that name.
 pub fn set_branch(
     tx: &mut WriteTx<'_>,

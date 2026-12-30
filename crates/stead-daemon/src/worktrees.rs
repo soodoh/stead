@@ -507,7 +507,15 @@ impl Worktrees {
         let database = &self.context.database;
         let settle = |stage: Stage| {
             let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
-            database.write(move |tx| set_stage(tx, id, stage, &profiles, now))
+            database.write(move |tx| {
+                // `ThreadDelete { remove_worktree: true }` can mark the Worktree `Removing` while
+                // `make_again` runs; keep `Removing` so `remove_marked` finishes removing it once
+                // `bringing_back` unlocks.
+                if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                    return Ok(());
+                }
+                set_stage(tx, id, stage, &profiles, now)
+            })
         };
         let before = if stage == Stage::BringingBack {
             Stage::Ready
@@ -515,14 +523,20 @@ impl Worktrees {
             let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
             let setup_thread = thread_id.cloned().or(worktree.setup_thread_id);
             let started = database.write(move |tx| {
+                if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                    return Ok(false);
+                }
                 db_worktrees::set_setup_thread(tx, id, setup_thread.as_ref())?;
                 for thread_id in db_worktrees::threads_in(tx, id)? {
                     // It still runs in the directory that was removed.
                     harness_sessions::mark_process_stale(tx, &thread_id)?;
                 }
-                set_stage(tx, id, Stage::BringingBack, &profiles, now)
+                set_stage(tx, id, Stage::BringingBack, &profiles, now)?;
+                Ok(true)
             });
-            started.map_err(database_failed)?;
+            if !started.map_err(database_failed)? {
+                return Ok(());
+            }
             stage
         };
 
@@ -543,10 +557,16 @@ impl Worktrees {
         };
         let is_named = worktree.is_named || branch != worktree.branch;
         let recorded = database.write(move |tx| {
+            if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                return Ok(false);
+            }
             db_worktrees::set_branch(tx, id, &branch, is_named)?;
-            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())
+            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())?;
+            Ok(true)
         });
-        recorded.map_err(database_failed)?;
+        if !recorded.map_err(database_failed)? {
+            return Ok(());
+        }
 
         let added = self.with_git(&worktree.repo, |git| {
             git.add_again(&path, &head).inspect_err(|_| {
@@ -562,7 +582,12 @@ impl Worktrees {
                 let stage = first_stage(&settings, &worktree.repo);
                 // From here on git has it on record again.
                 database
-                    .write(move |tx| db_worktrees::set_detached_at(tx, id, None))
+                    .write(move |tx| {
+                        if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                            return Ok(());
+                        }
+                        db_worktrees::set_detached_at(tx, id, None)
+                    })
                     .and_then(|()| settle(stage))
                     .map_err(database_failed)
             }
