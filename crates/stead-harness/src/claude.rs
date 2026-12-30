@@ -672,11 +672,22 @@ impl ClaudeAdapter {
                     self.report_rate_limit_event(&info);
                 }
             }
+            wire::Message::PromptSuggestion {
+                suggestion,
+                parent_tool_use_id,
+                agent_id,
+            } => {
+                if parent_tool_use_id.is_none()
+                    && agent_id.is_none()
+                    && !suggestion.trim().is_empty()
+                {
+                    self.emit(None, None, EventKind::SuggestedReply { text: suggestion });
+                }
+            }
             wire::Message::System(_)
             | wire::Message::ActiveGoal
             | wire::Message::AuthStatus
             | wire::Message::KeepAlive
-            | wire::Message::PromptSuggestion
             | wire::Message::ToolProgress
             | wire::Message::ToolUseSummary => {}
         }
@@ -1746,6 +1757,7 @@ impl Adapter for ClaudeAdapter {
             Capability::StopBackgroundWork,
             Capability::Rewind,
             Capability::Fork,
+            Capability::SuggestedReplies,
         ])
     }
 

@@ -563,6 +563,9 @@ pub struct StateUpdates {
     /// A new title reported by the Harness (applied unless the user set the title).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The latest Suggested reply reported by the Harness (kept on the session, never the log).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_reply: Option<String>,
     /// A live mode change reported by the Harness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeUpdate>,
@@ -635,6 +638,7 @@ impl StateUpdates {
     /// Whether no non-log update was produced.
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
+            && self.suggested_reply.is_none()
             && self.mode.is_none()
             && self.model.is_none()
             && self.commands.is_none()
@@ -1754,6 +1758,15 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.updates.title = Some(title.clone());
                 }
             }
+            EventKind::SuggestedReply { text } => {
+                if self.event.scope.is_none()
+                    && !self.state.is_working()
+                    && !self.state.has_scheduled_resume()
+                    && !text.trim().is_empty()
+                {
+                    self.updates.suggested_reply = Some(text.clone());
+                }
+            }
             EventKind::ModeChanged {
                 access_level,
                 plan_mode,
@@ -1879,6 +1892,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             | EventKind::CommandsChanged { .. }
             | EventKind::BackgroundWorkChanged { .. }
             | EventKind::TitleChanged { .. }
+            | EventKind::SuggestedReply { .. }
             | EventKind::UsageLimit { .. }
             | EventKind::RateLimits { .. }
             | EventKind::TurnUsage { .. } => {}

@@ -89,6 +89,8 @@ pub enum Capability {
     /// Takes instructions to add to its own when a session is opened, as an ACP agent does that
     /// advertises `sessionCapabilities.systemPrompt`.
     SystemPrompt,
+    /// Offers a [Suggested reply](crate::event::EventKind::SuggestedReply) after a Turn.
+    SuggestedReplies,
 }
 
 /// How much a Harness may do without asking. Each adapter maps these four portable levels to
