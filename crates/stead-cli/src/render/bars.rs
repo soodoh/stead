@@ -228,7 +228,7 @@ fn git_status(view: &ViewState<'_>, room: usize) -> Option<GitSpans> {
     let branch = status
         .branch
         .as_deref()
-        .map_or_else(|| "detached".to_owned(), |branch| one_line(branch));
+        .map_or_else(|| "detached".to_owned(), one_line);
     let branch = truncate(&branch, room.saturating_sub(taken));
     let mut spans = vec![branch.dim()];
     spans.extend(counts);
