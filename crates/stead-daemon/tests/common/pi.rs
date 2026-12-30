@@ -20,7 +20,8 @@ impl FakePi {
         let binary = steady.with_file_name("stead-fake-harness");
         assert!(
             binary.is_file(),
-            "`stead-fake-harness` is not built; run with `mise run test -- -p stead-daemon`"
+            "`stead-fake-harness` is not built; run with \
+             `mise run test -- -p stead-daemon [--test <name>]`"
         );
         let dir = home.claude().with_file_name("fake-pi");
         fs::create_dir_all(&dir).unwrap();
