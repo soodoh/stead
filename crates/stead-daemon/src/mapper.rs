@@ -1138,6 +1138,39 @@ impl MappingState {
             || self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
     }
 
+    /// Whether agents work in the background: Subagents, or anything else that isn't just a command
+    /// or a monitor.
+    pub fn has_background_agents(&self) -> bool {
+        let is_agent = |entry: &BackgroundWork| {
+            !matches!(
+                entry.kind,
+                BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
+            )
+        };
+        let mut subagents = self.subagents.values();
+        self.background_entries().iter().any(is_agent)
+            || self.visible_turn_id().is_none() && subagents.any(TrackedSubagent::is_running)
+    }
+
+    /// How many commands and how many monitors run in the background, as far as the Harness says.
+    pub fn background_commands_and_monitors(&self) -> (usize, usize) {
+        let count = |kind| {
+            let entries = self.background_entries().iter();
+            entries.filter(|entry| entry.kind == kind).count()
+        };
+        (
+            count(BackgroundWorkKind::Command),
+            count(BackgroundWorkKind::Monitor),
+        )
+    }
+
+    fn background_entries(&self) -> &[BackgroundWork] {
+        match &self.background_work {
+            BackgroundWorkReport::Reported { entries } => entries,
+            BackgroundWorkReport::NotReported => &[],
+        }
+    }
+
     /// Whether a Turn is running.
     pub fn is_in_turn(&self) -> bool {
         self.turn_id.is_some()

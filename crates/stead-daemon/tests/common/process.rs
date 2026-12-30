@@ -89,6 +89,8 @@ impl Scratch {
             .env("PATH", format!("{}:{path}", self.bin().display()))
             .env("HOME", self.root.join("user"))
             .env("XDG_RUNTIME_DIR", self.root.join("xdg-runtime"))
+            // No test shows anything on the desktop it runs on.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
             .env("XDG_STATE_HOME", self.root.join("xdg-state"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))

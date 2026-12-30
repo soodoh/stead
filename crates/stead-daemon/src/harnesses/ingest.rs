@@ -42,7 +42,7 @@ use crate::mapper::{
     Resent, ScheduledResumeEvent, StateUpdates, TurnUsageUpdate,
 };
 use crate::model_options::{Report, SetBackBy, Settled, Situation};
-use crate::notifications::NotificationFact;
+use crate::notifications::{NotificationFact, turns};
 use crate::profile::Profiles;
 use crate::threads::{index, queue};
 use crate::{handoff, model_options, random, usage_limits};
@@ -374,6 +374,10 @@ fn record_events_with_checkpoints(
                 at: now,
             });
         }
+        let completed_turn = mapped.entries.iter().rev().find_map(|entry| {
+            let is_completed = entry.turn_outcome() == Some(TurnOutcome::Completed);
+            is_completed.then(|| entry.turn_id.clone()).flatten()
+        });
         entries_appended |= !mapped.entries.is_empty();
         let turn_started = mapped.entries.iter().any(|entry| {
             matches!(
@@ -420,6 +424,10 @@ fn record_events_with_checkpoints(
         }
         if turn_started {
             is_record_changed |= harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+            turns::started(tx, thread_id, state.is_owner_turn())?;
+        }
+        if let Some(turn_id) = completed_turn {
+            turns::completed(tx, thread_id, turn_id, now)?;
         }
         if let Some(update) = model_options {
             apply_model_options(tx, thread_id, &mut state, update, &mut ids, now)?;
@@ -1061,6 +1069,13 @@ fn settle(
             reason: problem.map(str::to_owned),
             at: now,
         });
+    }
+    if mapped
+        .entries
+        .iter()
+        .any(|entry| entry.turn_outcome().is_some())
+    {
+        turns::forget(tx, thread_id)?;
     }
     append_with_checkpoints(
         tx,

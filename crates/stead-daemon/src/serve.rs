@@ -29,7 +29,9 @@ use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::mcp::McpServer;
-use crate::notifications::{self, NotificationSink};
+use crate::notifications::clicks::ClickRouter;
+use crate::notifications::sink::{self, BackendStatus, MakeSinks, Sink};
+use crate::notifications::{self, FactListener};
 use crate::paths::{Paths, effective_uid};
 use crate::profile::{self, ProfileSource, Variables};
 use crate::projects::{self, ProjectContext};
@@ -112,8 +114,11 @@ pub struct Options {
     pub github_api: String,
     /// Steady's caller-bound MCP server.
     pub mcp: Arc<McpServer>,
-    /// Receives notification facts emitted by Steady after each commit.
-    pub on_notification_fact: NotificationSink,
+    /// Hears each notification fact once it is committed, besides the user's
+    /// [notifications](crate::notifications).
+    pub on_notification_fact: FactListener,
+    /// Makes the sinks that show the user's notifications.
+    pub notification_sinks: MakeSinks,
     /// Receives deleted Thread metadata emitted after each deletion commit.
     pub on_thread_deleted: DeletedThreadSink,
     /// How often to run `agy usage` probes while an `agy` profile is enabled.
@@ -145,7 +150,8 @@ impl Default for Options {
             status_intervals: git_status::StatusIntervals::default(),
             github_api: github::API.to_owned(),
             mcp: Arc::new(McpServer::v1()),
-            on_notification_fact: notifications::log_sink(),
+            on_notification_fact: notifications::log_facts(),
+            notification_sinks: sink::native(),
             on_thread_deleted: lifecycle::log_deleted_sink(),
             agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
             archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
@@ -238,6 +244,7 @@ pub fn start_in_process(
             terminals: handles.terminals,
             worktrees: handles.worktrees,
             view_activity: handles.view_activity,
+            sinks: handles.sinks,
             web_address: handles.web_address,
             thread: Some(thread),
         });
@@ -260,6 +267,7 @@ pub struct RunningSteady {
     terminals: Arc<Terminals>,
     worktrees: Arc<Worktrees>,
     view_activity: Arc<ViewActivityTracker>,
+    sinks: Arc<[Box<dyn Sink>]>,
     web_address: BoundAddress,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
@@ -283,6 +291,11 @@ impl RunningSteady {
     /// Handle to this Steady's [`ViewActivityTracker`], for tests and in-process callers.
     pub fn view_activity(&self) -> &Arc<ViewActivityTracker> {
         &self.view_activity
+    }
+
+    /// Whether each way of showing notifications works.
+    pub fn notification_backends(&self) -> Vec<BackendStatus> {
+        notifications::backends(&self.sinks)
     }
 
     /// Where this Steady listens on the network now, for tests and in-process callers. That is
@@ -310,18 +323,20 @@ struct StartedHandles {
     terminals: Arc<Terminals>,
     worktrees: Arc<Worktrees>,
     view_activity: Arc<ViewActivityTracker>,
+    sinks: Arc<[Box<dyn Sink>]>,
     web_address: BoundAddress,
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
-    // before the Worktree cleanup monitor, the automatic titles monitor, and then the quota
-    // monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
+    // before the Worktree cleanup monitor, the notification monitor, the automatic titles monitor,
+    // and then the quota monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
     // settings' watcher, the Projects monitor, the Worktrees supervisor, the Harnesses and the
     // Terminals stop before the database closes, and that before the lock is released.
     forge: Option<forge::monitor::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
+    notify: Option<notifications::Monitor>,
     titles: Option<titles::Monitor>,
     quota: Option<quota::Monitor>,
     archive: Option<lifecycle::Monitor>,
@@ -368,6 +383,12 @@ struct Steady {
     titles_notifier: titles::Notifier,
     /// Taken by the titles worker when it starts.
     titles_notifications: Option<titles::Notifications>,
+    notify_notifier: notifications::Notifier,
+    /// Taken by the notification monitor when it starts.
+    notify_notifications: Option<notifications::Notifications>,
+    /// Where notifications go, once the monitor has started.
+    sinks: Arc<[Box<dyn Sink>]>,
+    clicks: Arc<ClickRouter>,
     connections: OpenConnections,
     withdrawals: Arc<Withdrawals>,
     paths: Paths,
@@ -394,11 +415,15 @@ impl Steady {
         let (archive_notifier, archive_notifications) = lifecycle::notifier();
         let (quota_notifier, quota_notifications) = quota::notifier();
         let (titles_notifier, titles_notifications) = titles::notifier();
+        let (notify_notifier, notify_notifications) = notifications::notifier();
+        let view_activity = Arc::<ViewActivityTracker>::default();
+        let clicks = Arc::new(ClickRouter::new(Arc::clone(&view_activity)));
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
             worktrees_cleanup: None,
+            notify: None,
             titles: None,
             quota: None,
             archive: None,
@@ -416,7 +441,7 @@ impl Steady {
             forge_client: None,
             forge_stopping: Arc::default(),
             worktrees: None,
-            view_activity: Arc::default(),
+            view_activity,
             database: None,
             notifier,
             notifications: Some(notifications),
@@ -436,6 +461,10 @@ impl Steady {
             quota_notifications: Some(quota_notifications),
             titles_notifier,
             titles_notifications: Some(titles_notifications),
+            notify_notifier,
+            notify_notifications: Some(notify_notifications),
+            sinks: Arc::new([]),
+            clicks,
             connections: OpenConnections::default(),
             withdrawals: Arc::default(),
             paths,
@@ -470,6 +499,7 @@ impl Recovery for Steady {
         let archive_notifier = self.archive_notifier.clone();
         let quota_notifier = self.quota_notifier.clone();
         let titles_notifier = self.titles_notifier.clone();
+        let notify_notifier = self.notify_notifier.clone();
         let on_notification_fact = Arc::clone(&self.options.on_notification_fact);
         let on_thread_deleted = Arc::clone(&self.options.on_thread_deleted);
         let settings_files = Arc::clone(&self.settings_files);
@@ -485,6 +515,7 @@ impl Recovery for Steady {
                 }
                 for fact in &changes.notification_facts {
                     on_notification_fact(fact.clone());
+                    notify_notifier.fact(fact.clone());
                 }
                 for deleted in &changes.deleted_thread_events {
                     on_thread_deleted(deleted.clone());
@@ -494,6 +525,7 @@ impl Recovery for Steady {
                 if changes.index {
                     connections.index_changed();
                     forge_notifier.index_changed();
+                    notify_notifier.index_changed();
                 }
                 for thread_id in &changes.outboxes {
                     notifier.command_accepted(thread_id);
@@ -773,6 +805,24 @@ impl Recovery for Steady {
             &self.titles_notifier,
             titles_notifications,
         )?);
+        let (clicks, clock) = (Arc::clone(&self.clicks), Arc::clone(&self.options.clock));
+        let on_click = Arc::new(move |click| clicks.clicked(click, clock()));
+        self.sinks = (self.options.notification_sinks)(on_click).into();
+        let notify_notifications = self
+            .notify_notifications
+            .take()
+            .expect("the phase runs once");
+        self.notify = Some(notifications::Monitor::start(
+            notifications::Context {
+                database: Arc::clone(database),
+                clock: Arc::clone(&self.options.clock),
+                settings: self.profiles().settings,
+                view_activity: Arc::clone(&self.view_activity),
+                sinks: Arc::clone(&self.sinks),
+            },
+            &self.notify_notifier,
+            notify_notifications,
+        )?);
         Ok(())
     }
 
@@ -811,6 +861,7 @@ impl Recovery for Steady {
             worktrees: Arc::clone(&worktrees),
             cleaner,
             view_activity: Arc::clone(&self.view_activity),
+            clicks: Arc::clone(&self.clicks),
             profiles: self.profiles(),
             connections: self.connections.clone(),
             withdrawals: Arc::clone(&self.withdrawals),
@@ -845,6 +896,7 @@ impl Recovery for Steady {
                 terminals,
                 worktrees,
                 view_activity: Arc::clone(&self.view_activity),
+                sinks: Arc::clone(&self.sinks),
                 web_address: web.address(),
             });
         }

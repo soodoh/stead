@@ -568,6 +568,20 @@ impl Default for Notifications {
     }
 }
 
+impl Notifications {
+    /// Whether the switch for `kind` is on.
+    pub fn is_on(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::NeedsYou => self.needs_you,
+            NotificationKind::TurnFinished => self.turn_finished,
+            NotificationKind::ThreadFailed => self.thread_failed,
+            NotificationKind::ResumedAtReset => self.resumed_at_reset,
+            NotificationKind::RunFailed => self.run_failed,
+            NotificationKind::RunFinished => self.run_finished,
+        }
+    }
+}
+
 /// `[notifications.webhook]`: a web address that gets notifications too.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct Webhook {

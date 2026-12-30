@@ -924,6 +924,23 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE threads ADD COLUMN title_pending TEXT;
     ALTER TABLE threads ADD COLUMN title_pending_seq INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- What is still to be done about the end of each Thread's last Turn (#205). A Thread that has
+    -- nothing to say here has no row.
+    CREATE TABLE turn_ends (
+        thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+        -- The completed Turn that the user may still have to be told of.
+        turn_id TEXT,
+        -- Whether something has held it up, and then when the wait after that is over.
+        held INTEGER NOT NULL,
+        due_at INTEGER,
+        -- For a Delegated thread: whether it has finished its task, and whether what it does now
+        -- goes back to a message that the owner sent after that.
+        task_done INTEGER NOT NULL,
+        for_owner INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX turn_ends_pending ON turn_ends (turn_id) WHERE turn_id IS NOT NULL;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

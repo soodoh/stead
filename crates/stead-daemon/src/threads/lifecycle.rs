@@ -32,6 +32,7 @@ use crate::database::{
     usage_limit_resumes,
 };
 use crate::mapper::MappingState;
+use crate::notifications::turns;
 use crate::profile::{ProfileSource, Profiles};
 use crate::settings::Settings;
 use crate::settings::sections::Archive;
@@ -381,7 +382,8 @@ pub(crate) fn reactivate_if_archived(
 
 /// Handles a new message from the owner (never called for messages from Stead): makes an archived
 /// Thread active again, cancels any pending PR-close or end-of-step archive (even if the forge
-/// monitor hasn't observed the merge yet), and records owner activity for the inactivity timer.
+/// monitor hasn't observed the merge yet), records owner activity for the inactivity timer, and
+/// drops a [notification](turns) of the last Turn's end that hasn't gone out.
 pub(crate) fn on_owner_message(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -392,7 +394,7 @@ pub(crate) fn on_owner_message(
     }
     threads::cancel_pending_auto_archive(tx, thread_id, now)?;
     threads::touch_activity(tx, thread_id, now)?;
-    Ok(())
+    turns::forget(tx, thread_id)
 }
 
 /// Archives every eligible Thread whose inactivity timer, PR close, or end-of-step hook is due,
@@ -533,6 +535,8 @@ fn archive_thread(
     // After `end_all`, so any unread Stead message that `end_never_sent` put back is dropped too.
     db_stead_messages::clear_waiting(tx, thread_id)?;
     if mode == ArchiveMode::Manual {
+        // The user is done with it.
+        turns::forget(tx, thread_id)?;
         stop_delegated_below(tx, thread_id, profiles, now)?;
     }
     index::publish(tx, thread_id, profiles, now)

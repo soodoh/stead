@@ -112,7 +112,9 @@ impl Isolation {
         command
             .env("STEAD_HOME", &self.stead_home)
             .env("HOME", &self.user_home)
-            .env("PATH", &self.path);
+            .env("PATH", &self.path)
+            // No test shows anything on the desktop it runs on.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
         for variable in [
             "XDG_RUNTIME_DIR",
             "XDG_DATA_HOME",
