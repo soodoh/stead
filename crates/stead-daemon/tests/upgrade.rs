@@ -140,6 +140,9 @@ fn restarts_mid_turn_lose_and_repeat_nothing_and_leave_the_harness_running() {
         scenario = scenario.with_turn(says(&format!("Answer {answer}")));
     }
     let claude = FakeClaude::install_at(&scratch.bin().join("claude"), &scenario);
+    let config_dir = scratch.home().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("steady.toml"), common::NO_AUTO_TITLES).unwrap();
     let copy = scratch.copy_steady();
 
     scratch.serve();
@@ -263,6 +266,9 @@ fn a_restart_that_fails_says_why_and_steady_goes_on() {
         &scratch.bin().join("claude"),
         &Scenario::claude().with_turn(says("Hello")),
     );
+    let config_dir = scratch.home().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("steady.toml"), common::NO_AUTO_TITLES).unwrap();
     scratch.serve();
     let client = scratch.connect();
     let script = |name: &str, script: &str| {

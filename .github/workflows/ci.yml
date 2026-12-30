@@ -115,6 +115,7 @@ jobs:
             crates/stead-daemon/src/start.rs
             crates/stead-daemon/src/terminals
             crates/stead-daemon/src/terminals.rs
+            crates/stead-daemon/src/text_generation.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
             crates/stead-daemon/src/web.rs
@@ -157,6 +158,7 @@ jobs:
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/stead_messages.rs
             crates/stead-daemon/tests/terminals.rs
+            crates/stead-daemon/tests/titles.rs
             crates/stead-daemon/tests/threads.rs
             crates/stead-daemon/tests/turn_usage.rs
             crates/stead-daemon/tests/upgrade.rs

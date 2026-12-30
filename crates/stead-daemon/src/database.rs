@@ -148,6 +148,8 @@ pub struct Changes {
     pub usage_limits_changed: bool,
     /// Whether stored quota readings changed.
     pub quota_changed: bool,
+    /// Whether the titles worker has a pending title job to run.
+    pub titles_changed: bool,
     /// Whether the auto-archive monitor should re-check pending or due archives.
     pub recheck_archive: bool,
     /// Deleted Thread metadata emitted for cleanup hooks (search rows, optional Worktree removal).
@@ -226,6 +228,11 @@ impl WriteTx<'_> {
     /// Wakes the quota monitor (for staleness tracking) once this transaction commits.
     pub fn quota_changed(&mut self) {
         self.changes.quota_changed = true;
+    }
+
+    /// Wakes the titles worker once this transaction commits.
+    pub fn titles_changed(&mut self) {
+        self.changes.titles_changed = true;
     }
 
     /// Wakes the auto-archive monitor once this transaction commits.

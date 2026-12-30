@@ -1,4 +1,4 @@
-{"step":"setup","about":"A client pins, unpins, archives, unarchives, updates and clears a Draft, renames, and deletes a Thread. Every lifecycle request mutates, so each carries a client_request_id.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"now":"2026-01-01T00:00:00.000Z","outcomes":[{"result":{"type":"thread_pinned"}},{"result":{"type":"thread_unpinned"}},{"result":{"type":"thread_archived"}},{"result":{"type":"thread_unarchived"}},{"result":{"type":"thread_draft_set"}},{"result":{"type":"thread_draft_set"}},{"result":{"type":"thread_renamed"}},{"result":{"type":"thread_deleted"}},{"result":{"type":"thread_deleted"}}]}
+{"step":"setup","about":"A client pins, unpins, archives, unarchives, updates and clears a Draft, renames, regenerates a title, and deletes a Thread. Every lifecycle request mutates, so each carries a client_request_id.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"now":"2026-01-01T00:00:00.000Z","outcomes":[{"result":{"type":"thread_pinned"}},{"result":{"type":"thread_unpinned"}},{"result":{"type":"thread_archived"}},{"result":{"type":"thread_unarchived"}},{"result":{"type":"thread_draft_set"}},{"result":{"type":"thread_draft_set"}},{"result":{"type":"thread_renamed"}},{"result":{"type":"thread_title_regenerate_requested"}},{"result":{"type":"thread_deleted"}},{"result":{"type":"thread_deleted"}}]}
 {"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
 {"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
 {"step":"server","frame":{"type":"welcome"}}
@@ -31,11 +31,15 @@
 {"step":"client","frame":{"type":"request","id":7,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073997","body":{"type":"thread_rename","thread_id":"01KCRT0000THREAD0000000001","title":"Fix lifecycle"}}}
 {"step":"server","frame":{"type":"response","id":7,"result":{"type":"thread_renamed"}}}
 {"step":"client_event","event":{"type":"response","request_id":7,"result":{"type":"thread_renamed"}}}
+{"step":"action","action":{"type":"request","body":{"type":"thread_regenerate_title","thread_id":"01KCRT0000THREAD0000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07399a"}}
+{"step":"client","frame":{"type":"request","id":8,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07399a","body":{"type":"thread_regenerate_title","thread_id":"01KCRT0000THREAD0000000001"}}}
+{"step":"server","frame":{"type":"response","id":8,"result":{"type":"thread_title_regenerate_requested"}}}
+{"step":"client_event","event":{"type":"response","request_id":8,"result":{"type":"thread_title_regenerate_requested"}}}
 {"step":"action","action":{"type":"request","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001","remove_worktree":true},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073998"}}
-{"step":"client","frame":{"type":"request","id":8,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073998","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001","remove_worktree":true}}}
-{"step":"server","frame":{"type":"response","id":8,"result":{"type":"thread_deleted"}}}
-{"step":"client_event","event":{"type":"response","request_id":8,"result":{"type":"thread_deleted"}}}
-{"step":"action","action":{"type":"request","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073999"}}
-{"step":"client","frame":{"type":"request","id":9,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073999","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001"}}}
+{"step":"client","frame":{"type":"request","id":9,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073998","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001","remove_worktree":true}}}
 {"step":"server","frame":{"type":"response","id":9,"result":{"type":"thread_deleted"}}}
 {"step":"client_event","event":{"type":"response","request_id":9,"result":{"type":"thread_deleted"}}}
+{"step":"action","action":{"type":"request","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073999"}}
+{"step":"client","frame":{"type":"request","id":10,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073999","body":{"type":"thread_delete","thread_id":"01KCRT0000THREAD0000000001"}}}
+{"step":"server","frame":{"type":"response","id":10,"result":{"type":"thread_deleted"}}}
+{"step":"client_event","event":{"type":"response","request_id":10,"result":{"type":"thread_deleted"}}}
