@@ -94,6 +94,19 @@ pub enum SessionStart {
     },
 }
 
+impl SessionStart {
+    /// Whether this pending session transition is a profile-switch Handoff that can still be
+    /// cancelled with [`stay`] before the running process ends.
+    pub fn is_reversible_profile_switch(&self) -> bool {
+        matches!(
+            self,
+            Self::Handoff {
+                reason: HandoffReason::ProfileSwitch
+            }
+        )
+    }
+}
+
 /// The process that runs a Harness session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionProcess {

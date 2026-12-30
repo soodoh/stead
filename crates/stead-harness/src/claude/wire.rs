@@ -53,7 +53,7 @@ pub(super) enum Message {
     RateLimitEvent {
         rate_limit_info: Option<RateLimitInfo>,
     },
-    /// A predicted next user prompt, emitted after a Turn when prompt suggestions are enabled.
+    /// A predicted next user prompt, emitted after a Turn when `--prompt-suggestions` is enabled.
     PromptSuggestion {
         suggestion: String,
         /// Set if emitted for a Subagent, which Stead drops.
