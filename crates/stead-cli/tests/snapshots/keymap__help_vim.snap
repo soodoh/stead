@@ -129,6 +129,20 @@ z                       Fold, or unfold a group
 Esc                     Close
 e                       Edit in $EDITOR
 
+[diff]
+C-w w                   Focus the next region
+Tab, Right, L           Next tab of the page
+S-Tab, Left, H          Previous tab of the page
+C-c                     Leave INSERT, stop, clear or quit
+j, Down                 Down
+k, Up                   Up
+g g                     To the top
+G                       To the bottom
+Enter                   Open or choose
+z                       Fold, or unfold a group
+Esc                     Close
+P                       Open the diff in $PAGER
+
 [popup]
 Down                    Down
 Up                      Up

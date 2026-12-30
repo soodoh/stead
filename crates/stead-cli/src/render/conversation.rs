@@ -880,7 +880,8 @@ impl<'a> Conversation<'a> {
             ItemKind::TodoList { todos } => cards::todo_list(todos, width),
             ItemKind::TurnDiff { .. } => {
                 let text = "Changes of this Turn";
-                let row = cut(text, LINK, text_width).on_click(Some(Hit::TurnDiff));
+                let hit = Hit::TurnDiff(item.turn_id.clone());
+                let row = cut(text, LINK, text_width).on_click(Some(hit));
                 vec![row.after(gutter_of("±".cyan()))]
             }
             ItemKind::Handoff { reason, .. } => {
