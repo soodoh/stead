@@ -323,14 +323,13 @@ enum Defect {
     /// `Stopped`).
     TranscriptOnlyInterruptStopsLaterRun,
     /// After `Parent` has already flushed an `Interrupt`'s stop boundary (`CANCELED`, `USER_INPUT`,
-    /// or `STOPPED_NOTICE`) and `AgyAdapter` considers the starter stopped, a subagent transcript
-    /// flushes a post-resume `Start` or `Message` ahead of the unread caller `send_message`
-    /// (either `Child` ahead of a left-out/unread `Message(Parent, Child)` once `Child` is stopped
-    /// in `AgyAdapter`, or `Nested` ahead of an unread `Message(Child, Nested)` once `Child` has
-    /// already flushed its post-interrupt `sender=parent` message). Even though FIFO transcript
-    /// ordering and the incoming `sender=parent` / `sender=child` `SYSTEM_MESSAGE` prove the call
-    /// is post-resume, `AgyAdapter` ignores incoming parent messages in subagent transcripts and
-    /// treats the call as pre-stop.
+    /// or `STOPPED_NOTICE`), a subagent transcript flushes a post-resume `Start` or `Message`
+    /// ahead of the unread caller `send_message` (either `Child` ahead of a left-out/unread
+    /// `Message(Parent, Child)`, or `Nested` ahead of an unread `Message(Child, Nested)` once
+    /// `Child` has already flushed its post-interrupt `sender=parent` message). Even though FIFO
+    /// transcript ordering and the incoming `sender=parent` / `sender=child` `SYSTEM_MESSAGE`
+    /// prove the call is post-resume, `AgyAdapter` ignores incoming parent messages in subagent
+    /// transcripts and treats the call as pre-stop.
     UnreadResumeReadLate,
     /// A nested Subagent whose `Start` and completing `Answer` are read only at or after a parent
     /// stop (`kill`/`kill_all`/interrupt) that has already been read from `Parent` is recorded in
@@ -1027,7 +1026,6 @@ impl World {
                             //   pre-interrupt `Message(Parent, Child)` + `act`.
                             defects.insert(Rule::PostStopCallUnproven);
                         } else {
-                            let starter_stopped = by == Nested || self.is_stop_known(stop, read);
                             let answered_by_read = self.acts[act.index + 1..]
                                 .iter()
                                 .any(|end| end.action == Answer(target) && end.is_read(read));
@@ -1039,7 +1037,7 @@ impl World {
                                     && (stop.was_running[target as usize]
                                         || (!stop.was_running[by as usize]
                                             && matches!(act.action, Message(..)))));
-                            if starter_stopped && fails_this_poll {
+                            if fails_this_poll {
                                 // `Parent` already flushed `stop`'s boundary (and for `by ==
                                 // Nested`, `Child` already flushed its post-interrupt
                                 // `sender=parent` delivery), so FIFO order plus the incoming
@@ -1055,9 +1053,6 @@ impl World {
                 && act.live == LiveReport::LeftOut
                 && self.is_stop_newly_read(act, before, read)
             {
-                let notice_newly_read = self
-                    .stop_notice_prompt(act)
-                    .is_some_and(|p| p.is_newly_read(before, read));
                 for later in &self.acts[act.index + 1..] {
                     let (Start(target) | Message(_, target)) = later.action else {
                         continue;
@@ -1100,7 +1095,7 @@ impl World {
                             && (answered_before || answered_this_poll))
                         || (answered_this_poll
                             && !act.was_running[by as usize]
-                            && (by == Nested || (notice_newly_read && !child_resume_known)))
+                            && (by == Nested || !child_resume_known))
                     {
                         defects.insert(Rule::LateInterruptAfterLaterTask);
                     }

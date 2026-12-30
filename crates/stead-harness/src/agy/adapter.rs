@@ -228,6 +228,13 @@ struct ChildPollState {
     /// stopped Subagent sends nothing, so an answer read until then is from before the stop.
     #[serde(default)]
     interrupted_subagents: BTreeSet<NativeSessionId>,
+    /// Direct Subagents that a record of an interrupt in the parent transcript stopped, until it
+    /// reaches a prompt, a stop notice or a post-interrupt boundary. Agy can write an answer from
+    /// before the interrupt after its `CANCELED` record, so such an answer isn't stale. Unlike
+    /// [`interrupted_subagents`](Self::interrupted_subagents), it says nothing about what live
+    /// output told.
+    #[serde(default)]
+    stopped_by_interrupt_record: BTreeSet<NativeSessionId>,
     /// Open `send_message` tool calls seen in child transcripts whose result step has not been
     /// polled yet, keyed by the reader's globally unique `call_id` -> `(sender, recipient)`.
     #[serde(default)]
@@ -1790,6 +1797,7 @@ impl ChildPollState {
     /// idle-report exemption (and `answered_since_told` when no later unread live stop tells
     /// Steady about `id`) that belonged to the ended pre-interrupt window.
     fn clear_interrupted_subagents(&mut self) {
+        self.stopped_by_interrupt_record.clear();
         for id in std::mem::take(&mut self.interrupted_subagents) {
             if !is_nested(&id, &self.subagent_parents) {
                 self.woken_for_idle_report.remove(&id);
@@ -2207,6 +2215,7 @@ impl ChildPollState {
             }
             let already_told =
                 self.interrupted_subagents.contains(&id) || self.is_stopped_before_resume(&id);
+            self.stopped_by_interrupt_record.insert(id.clone());
             self.stopped_subagents.insert(id.clone());
             if self.answered_since_told.remove(&id) || !already_told {
                 parent_finished.push(stopped_event(&id));
@@ -2414,6 +2423,9 @@ impl ChildPollState {
                 && !woken_for_later_live_stop
             {
                 let was_already_stopped = self.stopped_subagents.contains(&id);
+                if !was_already_stopped {
+                    self.stopped_by_interrupt_record.insert(id.clone());
+                }
                 self.stop_direct_subagent(
                     id,
                     DirectStop {
@@ -4655,6 +4667,7 @@ impl AgyAdapter {
                                             // one from before a stop that Steady was told of does.
                                             if next.stopped_subagents.contains(&id)
                                                 && !next.interrupted_subagents.contains(&id)
+                                                && !next.stopped_by_interrupt_record.contains(&id)
                                             {
                                                 continue;
                                             }
@@ -4801,6 +4814,11 @@ impl AgyAdapter {
                                         }
                                         _ => {}
                                     }
+                                }
+                                if step_prompt.is_some()
+                                    || step.iter().any(|se| is_stop_notice_event(&se.event))
+                                {
+                                    next.stopped_by_interrupt_record.clear();
                                 }
                             }
                         }

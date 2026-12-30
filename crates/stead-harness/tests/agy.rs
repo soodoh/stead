@@ -25218,3 +25218,124 @@ fn parent_resumed_nested_under_untold_kill_all_still_enters_stopped_while_idle()
         "parent-resumed nested untold kill_all",
     );
 }
+
+/// Agy can flush an answer from before an interrupt after the Turn's `CANCELED` record and ahead of
+/// the stop notice. It must not be lost to the stop that the record brought.
+#[test]
+fn an_answer_from_before_an_interrupt_that_follows_its_canceled_record_is_kept() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let response = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let call = json!({
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "sleep 60" } }]
+    });
+    let result = json!({ "type": "GENERIC", "status": "CANCELED", "content": "canceled" });
+    let notice = json!({ "type": "SYSTEM_MESSAGE", "status": "DONE", "content": STOPPED_NOTICE });
+    for live_interrupt in [false, true] {
+        for canceled in [vec![response.clone()], vec![call.clone(), result.clone()]] {
+            for split in [false, true] {
+                let case = format!("live {live_interrupt} split {split} {canceled:?}");
+                let temp = home::Home::empty();
+                let reader = temp.reader();
+                let (mut adapter, _) = open_session("1.6.4", None, "parent");
+                let first = send_prompt(&mut adapter, "first", "Go on");
+                append_steps(&temp, "parent", &[prompt_step("Go on")]);
+                feed_live_tool(
+                    &mut adapter,
+                    "parent",
+                    "call",
+                    "invoke_subagent",
+                    &start,
+                    "",
+                );
+                let _ = drain_events(&mut adapter);
+                let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+                append_steps(&temp, "parent", &start_steps);
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    ["child started"],
+                    "{case}"
+                );
+                let mut events = Vec::new();
+                if live_interrupt {
+                    events = interrupt_prompts(&mut adapter, &[first]);
+                    events.extend(poll_and_restore(&mut adapter, &reader));
+                    // Live output leaves out the call that started this one.
+                    feed_live_text(&mut adapter, "parent", 40);
+                }
+                let left_out = tool_steps("invoke_subagent", &start, &started_output("child2"));
+                if live_interrupt {
+                    append_steps(&temp, "parent", &left_out);
+                }
+                append_steps(&temp, "parent", &canceled);
+                if split {
+                    events.extend(poll_and_restore(&mut adapter, &reader));
+                }
+                let answerer = if live_interrupt { "child2" } else { "child" };
+                append_steps(
+                    &temp,
+                    "parent",
+                    &[message_step(answerer, "Early done"), notice.clone()],
+                );
+                events.extend(poll_and_restore(&mut adapter, &reader));
+                let answered = format!("{answerer} completed: Early done");
+                assert!(events.contains(&answered), "{case}: {events:?}");
+
+                // After the stop notice, a report of the stopped Subagent is stale.
+                append_steps(&temp, "parent", &[message_step(answerer, "Stale")]);
+                assert_eq!(
+                    poll_and_restore(&mut adapter, &reader),
+                    [""; 0],
+                    "{case}: {events:?}"
+                );
+            }
+        }
+    }
+}
+
+/// What the record of one Turn's interrupt stopped doesn't count as told to Steady in the next one,
+/// whose live interrupt is also still ahead of the transcript.
+#[test]
+fn a_run_resumed_after_a_canceled_record_is_stopped_again() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more = json!({ "Recipient": "child2", "Message": "More" });
+    let canceled = json!({ "type": "PLANNER_RESPONSE", "status": "CANCELED" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+    let first = send_prompt(&mut adapter, "first", "Go on");
+    append_steps(&temp, "parent", &[prompt_step("Go on")]);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "call",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
+    append_steps(&temp, "parent", &start_steps);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+    assert_eq!(interrupt_prompts(&mut adapter, &[first]), ["child stopped"]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    let second = send_prompt(&mut adapter, "second", "And now");
+    feed_live_text(&mut adapter, "parent", 40);
+    assert_eq!(interrupt_prompts(&mut adapter, &[second]), [""; 0]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    // Live output left out both calls of `child2`.
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child2")),
+    );
+    append_steps(&temp, "parent", &[canceled.clone(), prompt_step("And now")]);
+    append_steps(&temp, "parent", &tool_steps("send_message", &more, "Sent."));
+    append_steps(&temp, "parent", &[canceled]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child2 started", "child2 stopped", "child2 stopped"]
+    );
+}
