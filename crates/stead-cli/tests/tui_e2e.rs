@@ -141,6 +141,23 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     assert_put_back(&again);
 }
 
+#[test]
+fn a_draft_is_there_again_after_quitting_in_the_middle_of_it() {
+    let e2e = E2e::new("tui-draft");
+    let mut pty = Pty::spawn(stead(&e2e), true);
+    pty.wait_until_shown("connected · idle");
+    pty.send("Not sent yet");
+    pty.wait_until_shown("› Not sent yet");
+    // `C-Space d` quits without a question, and before the pause that saves what was typed.
+    pty.send("\0d");
+    assert_eq!(pty.wait().code(), Some(0));
+
+    let mut again = Pty::spawn(stead(&e2e), true);
+    again.wait_until_shown("› Not sent yet");
+    again.send("\0d");
+    assert_eq!(again.wait().code(), Some(0));
+}
+
 /// Quits from an empty composer, which takes two presses of C-d.
 fn quit(pty: &mut Pty) {
     pty.send(CTRL_D);

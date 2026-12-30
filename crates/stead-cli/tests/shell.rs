@@ -183,6 +183,7 @@ fn next_region(driver: &mut Driver) {
 /// From the composer to the sidebar.
 fn focus_sidebar(driver: &mut Driver) {
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     next_region(driver);
 }
 
@@ -595,6 +596,12 @@ fn the_region_with_the_focus_has_a_heavy_coloured_edge() {
         "a Thread opens in the composer"
     );
     driver.key(KeyCode::Esc);
+    assert_eq!(
+        edges(&driver),
+        [sidebar.clone(), conversation.clone(), edge("━", true)],
+        "NORMAL is still in the composer"
+    );
+    driver.key(KeyCode::Esc);
     let [_, _, composer] = quiet;
     assert_eq!(
         edges(&driver),
@@ -954,7 +961,11 @@ fn what_is_typed_while_a_thread_is_created_is_for_that_thread() {
     assert!(header(&driver).contains("stead / New thread"));
     assert_shows(&driver, "› New ");
     assert_hides(&driver, "Old");
-    assert_eq!(asked(&steady), [create(STEAD)]);
+    let old = RequestBody::ThreadSetDraft {
+        thread_id: ThreadId::new("fix"),
+        text: Some("Old".to_owned()),
+    };
+    assert_eq!(asked(&steady), [old, create(STEAD)]);
 }
 
 #[test]
@@ -972,6 +983,8 @@ fn the_text_for_a_thread_that_is_refused_is_for_the_next_new_one() {
     press(&mut driver, "Old");
     driver.key(alt('n'));
     press(&mut driver, "One");
+    // The old text is saved first.
+    driver.wait_for(is_response);
     driver.wait_for(is_response);
     // It leads back, to the text that was there.
     assert!(header(&driver).contains("Fix the build"));
@@ -1022,7 +1035,15 @@ fn text_for_a_new_thread_waits_for_it_wherever_the_user_goes() {
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "› For CI ");
     assert_hides(&driver, "For the new one");
-    driver.wait_for(is_response);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
     assert!(header(&driver).contains("Harden CI"));
     assert_shows(&driver, "› For CI ");
     assert_hides(&driver, "For the new one");
@@ -1433,6 +1454,7 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     assert_shows(&driver, "› Half a ");
     // From the conversation.
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     prefixed(&mut driver, ')');
     assert_open(&driver, "blog / Post the news");
     prefixed(&mut driver, '(');
@@ -1444,7 +1466,8 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     driver.key(alt('L'));
     driver.key(alt('L'));
     assert_open(&driver, "empty / Needs you");
-    assert_eq!(asked(&steady), []);
+    let is_draft = |body: &RequestBody| matches!(body, RequestBody::ThreadSetDraft { .. });
+    assert!(asked(&steady).iter().all(is_draft), "nothing is created");
 }
 
 #[test]
@@ -1910,6 +1933,10 @@ fn the_help_lists_the_keys_of_what_has_the_focus() {
 
     // What has the focus has its own keys, and the file's.
     driver.key(KeyCode::Esc);
+    prefixed(&mut driver, '?');
+    assert_shows(&driver, " composer.normal");
+    prefixed(&mut driver, '?');
+    driver.key(KeyCode::Esc);
     driver.save_config("keys.conversation.Q = 'next_thread'");
     prefixed(&mut driver, '?');
     assert_shows(&driver, " conversation");
@@ -2096,6 +2123,7 @@ fn a_paste_takes_the_quit_question_off_the_screen() {
     assert_eq!(driver.app().exit, None);
 
     // Where the paste goes nowhere, it takes the question back all the same.
+    driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     driver.key(control('c'));
     driver.key(control('c'));

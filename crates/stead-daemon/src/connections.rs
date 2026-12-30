@@ -38,6 +38,7 @@ use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
 use crate::view_activity::ViewActivityTracker;
 use crate::worktrees::Worktrees;
+use crate::worktrees::cleanup::Cleaner;
 
 mod framing;
 pub(crate) mod tcp;
@@ -254,6 +255,8 @@ pub struct Context {
     pub terminals: Arc<Terminals>,
     /// Makes Worktrees.
     pub worktrees: Arc<Worktrees>,
+    /// Runs on-demand `worktree_prune` sweeps.
+    pub cleaner: Arc<Cleaner>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// The Harness profiles.
@@ -327,6 +330,7 @@ impl Sessions {
         let projects = context.projects.clone();
         let terminals = Arc::clone(&context.terminals);
         let worktrees = Arc::clone(&context.worktrees);
+        let cleaner = Arc::clone(&context.cleaner);
         let view_activity = Arc::clone(&context.view_activity);
         let begun = self.begun.clone();
         let withdrawals = Arc::clone(&context.withdrawals);
@@ -380,6 +384,7 @@ impl Sessions {
                     projects,
                     terminals,
                     worktrees,
+                    cleaner,
                     view_activity,
                     connection_id,
                     view_sink,
@@ -416,6 +421,7 @@ impl Drop for Sessions {
         // Only once no client can take the outcome of a clone, or of a Worktree, that is cut short
         // for its answer.
         self.context.projects.clones.stop();
+        self.context.cleaner.stop();
         self.context.withdrawals.stop();
         let threads = self.threads.get_mut();
         for thread in threads.unwrap_or_else(PoisonError::into_inner).drain(..) {

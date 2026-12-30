@@ -12,23 +12,31 @@ cargo-nextest = "0.9.154"
 cargo-deny = "0.22.3"
 
 # `mise run check` runs everything Linux PR CI runs. CI's jobs run these same tasks, so the
-# two can't drift apart. It runs them with `--continue-on-error` so that one failure (such as a
-# flaky stress iteration) doesn't cancel the remaining checks, including `check:test-musl`, and
-# still exits non-zero if any check fails.
+# two can't drift apart. Static checks run first so a lint, format, skills or deny error fails
+# without starting the test suites. Each phase runs with `--continue-on-error` so that one
+# failure in that phase (such as a flaky stress iteration) doesn't cancel the remaining checks in
+# the phase, including `check:test-musl`, and still exits non-zero if any check fails.
 [tasks.check]
 description = "Run every check Linux PR CI runs"
-run = "mise run --continue-on-error check:all"
+run = [
+  "mise run --continue-on-error check:static",
+  "mise run --continue-on-error check:suites",
+]
 
-[tasks."check:all"]
+[tasks."check:static"]
 hide = true
-depends = ["check:skills", "check:lint", "check:test", "check:test-musl", "check:stress", "check:deny"]
+depends = ["check:skills", "check:lint", "check:deny"]
+
+[tasks."check:suites"]
+hide = true
+depends = ["check:test", "check:stress", "check:test-musl"]
 
 [tasks.install]
 description = "Install the bun dependencies from the lockfile"
 run = "bun install --frozen-lockfile"
 
 [tasks.test]
-description = "Run Rust tests, e.g. `mise run test -- -p stead-daemon`"
+description = "Run Rust tests, e.g. `mise run test -- -p stead-daemon` or `mise run test -- -p stead-daemon --test quota`"
 run = "bun scripts/test.ts"
 
 [tasks.ghostty-src]
@@ -44,9 +52,9 @@ run = "bash scripts/check-skills-lock.sh"
 [tasks."check:lint"]
 description = "Lint, format and typecheck checks (CI's Lint job)"
 depends = ["install"]
-# In `mise run check`, waits for `build:web` (which `check:test` depends on) so cargo never
-# compiles stead-daemon while `build:web` is deleting or rewriting `packages/web/dist`. Standalone
-# `mise run check:lint`, including CI's Lint job, does not schedule `build:web`.
+# Waits for `build:web` when both are scheduled together, so cargo never compiles stead-daemon
+# while `build:web` is deleting or rewriting `packages/web/dist`. `check:static` and standalone
+# `mise run check:lint` (including CI's Lint job) do not schedule `build:web`.
 wait_for = ["build:web"]
 run = [
   "bun run lint",

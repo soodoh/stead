@@ -16,7 +16,7 @@ use stead_protocol::thread_log::ThreadId;
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
 use super::{
-    WriteTx, environment_index, get_timestamp, json, links, open_items, terminals,
+    WriteTx, environment_index, get_timestamp, json, links, open_items, search, terminals,
     usage_limit_resumes, worktrees,
 };
 use crate::needs_you::{self, Owner};
@@ -722,6 +722,7 @@ pub fn delete_with_options(
         open_items::publish(tx, &project_id, now)?;
     }
     usage_limit_resumes::clear(tx, thread_id)?;
+    search::delete_thread(tx, thread_id)?;
     for table in [
         "open_requests",
         "outbox",
@@ -737,6 +738,13 @@ pub fn delete_with_options(
         .prepare_cached("DELETE FROM threads WHERE id = ?1")?
         .execute([thread_id.as_str()])?;
     if deleted > 0 {
+        if remove_worktree
+            && let Some(wt_id) = worktree_id
+            && worktrees::threads_in(tx, wt_id)?.is_empty()
+            && worktrees::get(tx, wt_id)?.is_some_and(|wt| wt.stage != worktrees::Stage::Making)
+        {
+            worktrees::mark_removing(tx, wt_id)?;
+        }
         environment_index::delete(tx, THREAD_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;

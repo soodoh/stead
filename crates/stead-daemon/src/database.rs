@@ -44,6 +44,7 @@ pub mod open_requests;
 pub mod outbox;
 pub mod projects;
 pub mod quota;
+pub mod search;
 pub mod stead_messages;
 pub mod terminals;
 pub mod thread_log;
@@ -52,6 +53,7 @@ pub mod threads;
 pub mod turn_usage;
 pub mod untested_notices;
 pub mod usage_limit_resumes;
+pub mod workflows;
 pub mod worktrees;
 
 use crate::notifications::NotificationFact;

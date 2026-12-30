@@ -343,6 +343,19 @@ export type Epoch = Ulid;
 export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
 
 /**
+ * One fuzzy file-path match returned by [`RequestBody::FileSearch`].
+ */
+export type FileSearchMatch = { 
+/**
+ * Path relative to the searched Project or Worktree root, using `/` separators.
+ */
+path: string, 
+/**
+ * Fuzzy match score (higher is better). `0` for an empty query.
+ */
+score: number, };
+
+/**
  * What becomes of a message that is sent while a Thread works.
  */
 export type FollowUp = "steer" | "queue";
@@ -816,6 +829,10 @@ harness_ids: Array<HarnessSubagentId>,
  */
 model?: string | null, 
 /**
+ * The prompt the Subagent was started with, when the Harness reported one.
+ */
+prompt?: string | null, 
+/**
  * Where its work has got to.
  */
 status: ItemStatus, } | { "type": "handoff", 
@@ -904,6 +921,32 @@ export type ItemId = string;
 export type ItemStatus = "pending" | "in_progress" | "completed" | "failed" | "stopped";
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
+
+/**
+ * A Steady-created Worktree kept by [`RequestBody::WorktreePrune`], with the exact reason it was
+ * kept.
+ */
+export type KeptWorktree = { 
+/**
+ * The repository's main working tree path.
+ */
+repo: string, 
+/**
+ * The Worktree's directory path.
+ */
+path: string, 
+/**
+ * The branch the Worktree is on, if any.
+ */
+branch?: string | null, 
+/**
+ * Machine-readable reason the Worktree was kept.
+ */
+reason: WorktreeKeepReason, 
+/**
+ * Human-readable explanation of why the Worktree was kept.
+ */
+detail: string, };
 
 /**
  * A place in a terminal Tab: a Pane, told by its `pane` field, or a split, told by its
@@ -1191,6 +1234,46 @@ choices: Array<ChoiceId>, };
  * The id of a [`QuestionPrompt`], unique within its question.
  */
 export type PromptId = string;
+
+/**
+ * A hidden `refs/stead/pulls/<n>` ref deleted (or eligible for deletion in a dry run) by
+ * [`RequestBody::WorktreePrune`].
+ */
+export type PrunedPullRef = { 
+/**
+ * The repository's main working tree path.
+ */
+repo: string, 
+/**
+ * Full git ref name, such as `refs/stead/pulls/42`.
+ */
+ref_name: string, 
+/**
+ * Pull request number.
+ */
+number: number, };
+
+/**
+ * A Steady-created Worktree removed (or eligible for removal in a dry run) by
+ * [`RequestBody::WorktreePrune`].
+ */
+export type PrunedWorktree = { 
+/**
+ * The repository's main working tree path.
+ */
+repo: string, 
+/**
+ * The Worktree's directory path.
+ */
+path: string, 
+/**
+ * The branch the Worktree was on, if any.
+ */
+branch?: string | null, 
+/**
+ * Whether its local branch was (or would be) deleted because it is merged.
+ */
+branch_deleted?: boolean | null, };
 
 /**
  * The pull request badge slot on a [`GitStatusRecord`], populated by the forge.
@@ -1554,7 +1637,51 @@ thread_id: ThreadId, } | { "type": "thread_resume_at_reset",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "thread_list" } | { "type": "thread_send", 
+thread_id: ThreadId, } | { "type": "thread_list" } | { "type": "thread_search", 
+/**
+ * Query text to search for (case- and diacritic-insensitive substring match).
+ */
+query: string, 
+/**
+ * Restrict results to Threads belonging to this Project.
+ */
+project_id?: ProjectId | null, 
+/**
+ * Restrict results to items recorded under this Harness id (such as `"claude"` or `"pi"`).
+ */
+harness?: string | null, 
+/**
+ * Restrict results to items of these searchable kinds. Empty includes every kind.
+ */
+kinds?: Array<SearchItemKind>, 
+/**
+ * Restrict results to items with this origin.
+ */
+origin?: Origin | null, 
+/**
+ * Maximum number of hits to return. Defaults to [`DEFAULT_SEARCH_LIMIT`] and is capped
+ * at [`MAX_SEARCH_LIMIT`].
+ */
+limit?: number | null, } | { "type": "file_search", 
+/**
+ * The Project to search. Either `project_id` or `cwd` must be given; when both are
+ * given, `cwd` selects the Worktree (or subdirectory) within that Project to search.
+ */
+project_id?: ProjectId | null, 
+/**
+ * An absolute path to a Project checkout or Worktree directory to search.
+ */
+cwd?: string | null, 
+/**
+ * Fuzzy query to match against paths relative to the search root. An empty query returns
+ * paths in sorted order up to `limit`.
+ */
+query: string, 
+/**
+ * Maximum number of matches to return. Defaults to [`DEFAULT_FILE_SEARCH_LIMIT`] and is
+ * capped at [`MAX_FILE_SEARCH_LIMIT`].
+ */
+limit?: number | null, } | { "type": "thread_send", 
 /**
  * The Thread.
  */
@@ -1728,7 +1855,12 @@ thread_id: ThreadId,
 /**
  * Its new title: not blank and at most [`MAX_TITLE_LEN`] bytes long, or `None` to clear.
  */
-title?: string | null, } | { "type": "thread_link", 
+title?: string | null, } | { "type": "worktree_prune", 
+/**
+ * Preview what would be removed and why each remaining Worktree is kept, without
+ * deleting anything.
+ */
+dry_run?: boolean | null, } | { "type": "thread_link", 
 /**
  * The Thread.
  */
@@ -2015,7 +2147,24 @@ thread: Thread, } | { "type": "thread_list",
 /**
  * Every Thread, in the order they were created in.
  */
-threads: Array<Thread>, } | { "type": "thread_sent", 
+threads: Array<Thread>, } | { "type": "thread_search_results", 
+/**
+ * Matching items, ranked by relevance (FTS5 BM25) or newest-first for the short-query
+ * fallback scan.
+ */
+hits: Array<ThreadSearchHit>, 
+/**
+ * Whether the search hit the scan or result cap and more matches may exist.
+ */
+truncated?: boolean | null, } | { "type": "file_search_results", 
+/**
+ * Matching file paths ordered by descending score, then lexicographically by path.
+ */
+matches: Array<FileSearchMatch>, 
+/**
+ * Whether more matching files exist past the requested limit or scan cap.
+ */
+truncated?: boolean | null, } | { "type": "thread_sent", 
 /**
  * The message's `user_message` item. One that is `queued` is in the Thread's
  * [queue](crate::thread::ThreadQueue) under this id, and gets the item once it is sent.
@@ -2060,7 +2209,24 @@ labeled_turns?: Array<DiffTurnLabel> | null, } | { "type": "thread_setup_retried
 /**
  * When Steady will try to resume the Thread.
  */
-resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_linked" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+resume_at: Timestamp, } | { "type": "thread_marked_read" } | { "type": "thread_pinned" } | { "type": "thread_unpinned" } | { "type": "thread_archived" } | { "type": "thread_unarchived" } | { "type": "thread_deleted" } | { "type": "thread_draft_set" } | { "type": "thread_renamed" } | { "type": "thread_linked" } | { "type": "worktree_pruned", 
+/**
+ * Whether this was a dry run (nothing was deleted).
+ */
+dry_run?: boolean | null, 
+/**
+ * Steady-created Worktrees removed by this sweep (or that would be removed in a dry run).
+ */
+removed: Array<PrunedWorktree>, 
+/**
+ * Steady-created Worktrees kept by this sweep, with the exact reason each was kept.
+ */
+kept: Array<KeptWorktree>, 
+/**
+ * Hidden `refs/stead/pulls/<n>` refs deleted by this sweep (or that would be deleted in
+ * a dry run).
+ */
+pruned_pull_refs: Array<PrunedPullRef>, } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -2151,6 +2317,13 @@ export type RewindMode = "conversation_only" | "files_too";
  * The id of a Run: one execution of a Workflow.
  */
 export type RunId = string;
+
+/**
+ * Which searchable item kind a [`RequestBody::ThreadSearch`] filters by or returns in a hit.
+ *
+ * Later work may add kinds, so matches outside this crate need a wildcard arm.
+ */
+export type SearchItemKind = "user_message" | "assistant_message" | "plan" | "subagent_prompt" | "tool_call";
 
 /**
  * The value of a secret. Its `Debug` form doesn't give it away.
@@ -2896,6 +3069,51 @@ held?: boolean | null, };
 export type ThreadRelation = "delegated";
 
 /**
+ * One match returned by [`RequestBody::ThreadSearch`].
+ */
+export type ThreadSearchHit = { 
+/**
+ * The Thread containing the matching item.
+ */
+thread_id: ThreadId, 
+/**
+ * The Thread's title, if it has one.
+ */
+thread_title?: string | null, 
+/**
+ * The Project the Thread belongs to, if any.
+ */
+project_id?: ProjectId | null, 
+/**
+ * Whether the Thread is currently archived.
+ */
+archived?: boolean | null, 
+/**
+ * The matching item's id.
+ */
+item_id: ItemId, 
+/**
+ * The Subagent scope containing the item, if it belongs to one.
+ */
+scope?: SubagentId | null, 
+/**
+ * Which searchable kind the item has.
+ */
+kind: SearchItemKind, 
+/**
+ * How the item entered the Thread log.
+ */
+origin: Origin, 
+/**
+ * The Harness id that produced the item, when known.
+ */
+harness?: string | null, 
+/**
+ * A short excerpt around the match, drawn from the Thread log (never stored in FTS5).
+ */
+snippet: string, };
+
+/**
  * What a Thread is doing.
  *
  * Later work may add states, so matches outside this crate need a wildcard arm.
@@ -3320,3 +3538,10 @@ branch?: string | null, } | { "type": "existing_worktree",
  * The worktree's directory: an absolute path on the Environment.
  */
 path: string, };
+
+/**
+ * Why a Steady-created Worktree was kept during cleanup.
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type WorktreeKeepReason = "setup_in_progress" | "background_work" | "thread_busy" | "uncommitted_changes" | "unpushed_commits" | "open_pull_request" | "active_threads" | "archived_recently" | "no_threads" | "inspection_failed" | "removal_failed";

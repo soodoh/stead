@@ -384,6 +384,12 @@ impl Index {
         }
     }
 
+    /// The unsent text that Steady has of this Thread, if there is such a Thread.
+    pub(crate) fn draft(&self, id: &ThreadId) -> Option<&str> {
+        let thread = self.threads.get(id)?;
+        Some(thread.draft.as_deref().unwrap_or_default())
+    }
+
     /// The `needs_you` record with this key.
     pub(crate) fn needs_you_record(&self, id: &str) -> Option<&NeedsYouRecord> {
         self.needs_you.get(id)

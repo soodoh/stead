@@ -531,7 +531,7 @@ fn context_usage() {
 
 #[test]
 fn subagent_started_by_another_subagent() {
-    let started = |model| {
+    let started = |model, prompt| {
         let kind = ItemKind::SubagentStarted {
             subagent_id: SubagentId::new("01KCRT0000SUBA000000000002"),
             description: "Review the diff".to_owned(),
@@ -540,16 +540,21 @@ fn subagent_started_by_another_subagent() {
                 HarnessSubagentId::new("task-42"),
             ],
             model,
+            prompt,
             status: ItemStatus::InProgress,
         };
         let mut item = live_item("01KCRT0000ITEM000000000026", kind);
         item.scope = Some(SubagentId::new("01KCRT0000SUBA000000000001"));
         create(26, "2026-12-18T09:32:00.000Z", item)
     };
-    golden("create_subagent_started", started(None));
+    golden("create_subagent_started", started(None, None));
     golden(
         "create_subagent_started_with_model",
-        started(Some("claude-haiku-5-5".to_owned())),
+        started(Some("claude-haiku-5-5".to_owned()), None),
+    );
+    golden(
+        "create_subagent_started_with_prompt",
+        started(None, Some("Check edge cases".to_owned())),
     );
 }
 

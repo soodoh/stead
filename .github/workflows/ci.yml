@@ -90,6 +90,7 @@ jobs:
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database.rs
             crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/file_search.rs
             crates/stead-daemon/src/forge/github.rs
             crates/stead-daemon/src/git_status.rs
             crates/stead-daemon/src/harness_list.rs
@@ -129,6 +130,7 @@ jobs:
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/environment_index.rs
+            crates/stead-daemon/tests/file_search.rs
             crates/stead-daemon/tests/forge.rs
             crates/stead-daemon/tests/fork_rewind.rs
             crates/stead-daemon/tests/git_status.rs
@@ -148,6 +150,7 @@ jobs:
             crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/quota.rs
             crates/stead-daemon/tests/recovery.rs
+            crates/stead-daemon/tests/search.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs

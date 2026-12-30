@@ -403,6 +403,9 @@ struct RestPullRequest {
 struct Head {
     #[serde(rename = "ref")]
     branch: String,
+    /// The tip commit SHA of the head branch, when reported.
+    #[serde(default)]
+    sha: Option<String>,
     /// It is gone when its account is.
     user: Option<User>,
 }
@@ -426,6 +429,8 @@ impl RestPullRequest {
             title: self.title,
             state,
             closed_at: self.closed_at.as_deref().and_then(timestamp),
+            head_branch: (!self.head.branch.is_empty()).then_some(self.head.branch),
+            head_sha: self.head.sha.filter(|sha| !sha.is_empty()),
             readiness: None,
         }
     }
@@ -477,9 +482,7 @@ impl Forge for GitHub {
         repository: &Repository,
         number: u64,
     ) -> Result<PullRequest, ForgeError> {
-        let found: RestPullRequest =
-            self.get(&format!("/repos/{repository}/pulls/{number}"), &[])?;
-        let mut found = found.into_pull_request();
+        let mut found = self.pull_request_summary(repository, number)?;
         if found.is_open() {
             // Where it stands is worth having without this.
             found.readiness = self
@@ -488,6 +491,16 @@ impl Forge for GitHub {
                 .ok();
         }
         Ok(found)
+    }
+
+    fn pull_request_summary(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<PullRequest, ForgeError> {
+        let found: RestPullRequest =
+            self.get(&format!("/repos/{repository}/pulls/{number}"), &[])?;
+        Ok(found.into_pull_request())
     }
 
     fn issue(&self, repository: &Repository, number: u64) -> Result<Issue, ForgeError> {

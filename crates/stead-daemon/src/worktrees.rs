@@ -12,10 +12,12 @@
 //! [database](crate::database::worktrees). The supervisor only ever does what that says is due, so
 //! a Steady that restarts goes on from there.
 
+pub mod cleanup;
 mod git;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -149,10 +151,58 @@ impl From<rusqlite::Error> for CreateError {
 /// Makes Worktrees, and makes them again.
 pub struct Worktrees {
     context: Context,
+    /// Serializes cleanup sweeps, `worktree_prune`, and Thread-delete Worktree removals. Always
+    /// acquired before `upgrader.hold_off()` and `bringing_back`.
+    cleanup_lock: Mutex<()>,
     /// Held while a missing Worktree is made again, so that only one caller does.
     bringing_back: Mutex<()>,
+    /// Id of the Worktree currently being inspected/removed by cleanup while holding
+    /// `bringing_back`, or `0` when none. Prevents `bring_back`'s lock-free fast path from
+    /// bypassing `bringing_back` while that Worktree is being removed.
+    cleaning_worktree: AtomicI64,
+    /// Monotonic counter bumped whenever a cleanup section starts or finishes under
+    /// `bringing_back`, preventing ABA in `bring_back`'s lock-free fast path.
+    cleanup_epoch: AtomicU64,
     /// Told each time the supervisor has done what was due.
     looked: (Mutex<()>, Condvar),
+}
+
+/// Clears `Worktrees::cleaning_worktree` and bumps `cleanup_epoch` when dropped (always dropped
+/// before `bringing_back`).
+pub(super) struct CleaningGuard<'a> {
+    cleaning_worktree: &'a AtomicI64,
+    cleanup_epoch: &'a AtomicU64,
+}
+
+impl Drop for CleaningGuard<'_> {
+    fn drop(&mut self) {
+        self.cleaning_worktree.store(0, Ordering::SeqCst);
+        self.cleanup_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Standard refusal text when a caller tries to attach to or launch inside a Worktree that is
+/// currently marked [`Stage::Removing`].
+pub(crate) fn removing_message(path: &str) -> String {
+    format!("the Worktree at `{path}` is being removed")
+}
+
+/// Looks up the Steady Worktree containing `dir`, falling back to `canonicalize(dir)` when the raw
+/// lookup misses (so symlinks or non-canonical paths such as `/tmp` -> `/private/tmp` still match
+/// canonical `worktrees.path` rows).
+pub(crate) fn containing_canonical(
+    connection: &rusqlite::Connection,
+    dir: &Path,
+) -> rusqlite::Result<Option<StoredWorktree>> {
+    if let Some(worktree) = db_worktrees::containing(connection, dir)? {
+        return Ok(Some(worktree));
+    }
+    if let Ok(canonical) = dir.canonicalize()
+        && canonical != dir
+    {
+        return db_worktrees::containing(connection, &canonical);
+    }
+    Ok(None)
 }
 
 impl Worktrees {
@@ -160,7 +210,10 @@ impl Worktrees {
     pub fn new(context: Context) -> rusqlite::Result<Self> {
         let worktrees = Self {
             context,
+            cleanup_lock: Mutex::new(()),
             bringing_back: Mutex::new(()),
+            cleaning_worktree: AtomicI64::new(0),
+            cleanup_epoch: AtomicU64::new(0),
             looked: (Mutex::new(()), Condvar::new()),
         };
         let holding_off = worktrees.context.upgrader.hold_off();
@@ -188,6 +241,33 @@ impl Worktrees {
         })
     }
 
+    /// Marks `id` as currently being cleaned while the caller holds `bringing_back`.
+    pub(super) fn mark_cleaning(&self, id: i64) -> CleaningGuard<'_> {
+        self.cleanup_epoch.fetch_add(1, Ordering::SeqCst);
+        self.cleaning_worktree.store(id, Ordering::SeqCst);
+        CleaningGuard {
+            cleaning_worktree: &self.cleaning_worktree,
+            cleanup_epoch: &self.cleanup_epoch,
+        }
+    }
+
+    /// Refuses paths inside a Worktree that is currently marked [`Stage::Removing`].
+    fn refuse_if_removing(&self, dir: &Path) -> Result<(), RequestError> {
+        let canonical = dir.canonicalize().ok();
+        let lookup = canonical.as_deref().unwrap_or(dir);
+        let worktree = self
+            .context
+            .database
+            .read(|connection| db_worktrees::containing(connection, lookup))
+            .map_err(|error| worktree_failed(database_failed(error)))?;
+        if let Some(worktree) = worktree
+            && worktree.stage == Stage::Removing
+        {
+            return Err(worktree_failed(removing_message(&worktree.path)));
+        }
+        Ok(())
+    }
+
     /// Decides where a new Thread works whose `cwd` is in the Project with its repository at
     /// `project`, if it is in one. `title` is the Thread's, if it gets one now.
     pub fn place(
@@ -199,7 +279,10 @@ impl Worktrees {
     ) -> Result<Placement, RequestError> {
         let Some(repo) = project else {
             return match workspace {
-                None | Some(WorkspaceStrategy::Checkout) => Ok(Placement::In(cwd.to_owned())),
+                None | Some(WorkspaceStrategy::Checkout) => {
+                    self.refuse_if_removing(Path::new(cwd))?;
+                    Ok(Placement::In(cwd.to_owned()))
+                }
                 Some(_) => Err(invalid_workspace(
                     "a Thread needs a Project to work in a Worktree, and its cwd is in none",
                 )),
@@ -226,14 +309,30 @@ impl Worktrees {
             Some(WorkspaceStrategy::Checkout) if linked_root.is_some() => {
                 Ok(Placement::In(repo.to_owned()))
             }
-            Some(WorkspaceStrategy::Checkout) => Ok(Placement::In(cwd.to_owned())),
+            Some(WorkspaceStrategy::Checkout) => {
+                self.refuse_if_removing(Path::new(cwd))?;
+                Ok(Placement::In(cwd.to_owned()))
+            }
             // Whoever asks from inside a Worktree has chosen one. Its path is stored in full.
             None if linked_root.is_some() => {
                 let dir = Path::new(cwd).canonicalize().ok();
-                let dir = dir.and_then(|dir| dir.to_str().map(str::to_owned));
-                Ok(Placement::In(dir.unwrap_or_else(|| cwd.to_owned())))
+                let dir = dir
+                    .and_then(|dir| dir.to_str().map(str::to_owned))
+                    .unwrap_or_else(|| cwd.to_owned());
+                self.bring_back(None, Path::new(&dir))
+                    .map_err(worktree_failed)?;
+                if self
+                    .with_git(repo, |git| git.linked_root(Path::new(&dir)))
+                    .is_none()
+                {
+                    return Err(invalid_workspace(format!(
+                        "`{dir}` isn't a Worktree of the Thread's Project"
+                    )));
+                }
+                Ok(Placement::In(dir))
             }
             None => {
+                self.refuse_if_removing(Path::new(cwd))?;
                 let profiles = self.context.profiles.current();
                 Ok(match profiles.threads_for(project).default_workspace {
                     NewWorkspace::Checkout => Placement::In(cwd.to_owned()),
@@ -433,24 +532,40 @@ impl Worktrees {
     ///
     /// The caller holds off an upgrade meanwhile.
     pub fn bring_back(&self, thread_id: Option<&ThreadId>, dir: &Path) -> Result<(), String> {
-        let find = |connection: &_| db_worktrees::containing(connection, dir);
+        let canonical = dir.canonicalize().ok();
+        let lookup = canonical.as_deref().unwrap_or(dir);
+        let find = |connection: &_| db_worktrees::containing(connection, lookup);
         let find = || self.context.database.read(find).map_err(database_failed);
         let whole = |worktree: &StoredWorktree| worktree.stage != Stage::BringingBack;
+        let epoch_before = self.cleanup_epoch.load(Ordering::SeqCst);
         let Some(worktree) = find()? else {
             return Ok(());
         };
-        // Looked at before the stage, which changes before git makes any directory.
-        if is_there(&worktree) && find()?.is_none_or(|worktree| whole(&worktree)) {
+        if worktree.stage == Stage::Removing {
+            return Err(removing_message(&worktree.path));
+        }
+        // Looked at before the stage, which changes before git makes any directory, and never
+        // bypassed while cleanup starts, runs, or finishes on this Worktree (guarded by both
+        // `cleaning_worktree` and monotonic `cleanup_epoch` to prevent ABA).
+        if self.cleaning_worktree.load(Ordering::SeqCst) != worktree.id
+            && is_there(&worktree)
+            && find()?.is_none_or(|wt| whole(&wt) && wt.stage != Stage::Removing)
+            && self.cleaning_worktree.load(Ordering::SeqCst) != worktree.id
+            && self.cleanup_epoch.load(Ordering::SeqCst) == epoch_before
+        {
             return Ok(());
         }
         let _bringing_back = self
             .bringing_back
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Someone else may have done it meanwhile.
+        // Someone else may have done it, or removed it, meanwhile.
         let Some(worktree) = find()? else {
             return Ok(());
         };
+        if worktree.stage == Stage::Removing {
+            return Err(removing_message(&worktree.path));
+        }
         if whole(&worktree) {
             if is_there(&worktree) {
                 return Ok(());
@@ -485,7 +600,15 @@ impl Worktrees {
             Ok(_) => Ok(()),
             Err(error) => Err(database_failed(error)),
         };
-        if let Err(reason) = result {
+        if let Err(reason) = result
+            && self
+                .context
+                .database
+                .read(find)
+                .ok()
+                .flatten()
+                .is_some_and(|wt| wt.stage != Stage::Removing)
+        {
             // The next Turn or Terminal there tries again, and tells the user.
             tracing::warn!(path = worktree.path, reason, "cannot make a Worktree again");
         }
@@ -500,9 +623,18 @@ impl Worktrees {
         let StoredWorktree { id, stage, .. } = worktree;
         let path = PathBuf::from(&worktree.path);
         let database = &self.context.database;
-        let settle = |stage: Stage| {
+        let settle = |stage: Stage| -> rusqlite::Result<bool> {
             let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
-            database.write(move |tx| set_stage(tx, id, stage, &profiles, now))
+            database.write(move |tx| {
+                // `ThreadDelete { remove_worktree: true }` can mark the Worktree `Removing` while
+                // `make_again` runs; keep `Removing` so `remove_marked` finishes removing it once
+                // `bringing_back` unlocks.
+                if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                    return Ok(false);
+                }
+                set_stage(tx, id, stage, &profiles, now)?;
+                Ok(true)
+            })
         };
         let before = if stage == Stage::BringingBack {
             Stage::Ready
@@ -510,14 +642,20 @@ impl Worktrees {
             let (now, profiles) = ((self.context.clock)(), self.context.profiles.current());
             let setup_thread = thread_id.cloned().or(worktree.setup_thread_id);
             let started = database.write(move |tx| {
+                if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                    return Ok(false);
+                }
                 db_worktrees::set_setup_thread(tx, id, setup_thread.as_ref())?;
                 for thread_id in db_worktrees::threads_in(tx, id)? {
                     // It still runs in the directory that was removed.
                     harness_sessions::mark_process_stale(tx, &thread_id)?;
                 }
-                set_stage(tx, id, Stage::BringingBack, &profiles, now)
+                set_stage(tx, id, Stage::BringingBack, &profiles, now)?;
+                Ok(true)
             });
-            started.map_err(database_failed)?;
+            if !started.map_err(database_failed)? {
+                return Err(removing_message(&worktree.path));
+            }
             stage
         };
 
@@ -538,10 +676,16 @@ impl Worktrees {
         };
         let is_named = worktree.is_named || branch != worktree.branch;
         let recorded = database.write(move |tx| {
+            if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                return Ok(false);
+            }
             db_worktrees::set_branch(tx, id, &branch, is_named)?;
-            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())
+            db_worktrees::set_detached_at(tx, id, detached_at.as_deref())?;
+            Ok(true)
         });
-        recorded.map_err(database_failed)?;
+        if !recorded.map_err(database_failed)? {
+            return Err(removing_message(&worktree.path));
+        }
 
         let added = self.with_git(&worktree.repo, |git| {
             git.add_again(&path, &head).inspect_err(|_| {
@@ -556,10 +700,20 @@ impl Worktrees {
                 let settings = self.context.profiles.settings.current();
                 let stage = first_stage(&settings, &worktree.repo);
                 // From here on git has it on record again.
-                database
-                    .write(move |tx| db_worktrees::set_detached_at(tx, id, None))
-                    .and_then(|()| settle(stage))
-                    .map_err(database_failed)
+                let still_alive = database
+                    .write(move |tx| {
+                        if db_worktrees::get(tx, id)?.is_none_or(|wt| wt.stage == Stage::Removing) {
+                            return Ok(false);
+                        }
+                        db_worktrees::set_detached_at(tx, id, None)?;
+                        Ok(true)
+                    })
+                    .and_then(|alive| if alive { settle(stage) } else { Ok(false) })
+                    .map_err(database_failed)?;
+                if !still_alive {
+                    return Err(removing_message(&worktree.path));
+                }
+                Ok(())
             }
             Err(reason) if stopping() => Err(reason),
             Err(reason) => {
@@ -835,6 +989,17 @@ impl Work {
             if self.worktrees.requests().is_stopping() {
                 return Ok(());
             }
+            if worktree.stage == Stage::Removing {
+                // Recover a Worktree deletion interrupted by a restart, once no deleted Thread's
+                // holder is still running.
+                let pending_holders = !database
+                    .read(crate::database::holders::deleted_threads)?
+                    .is_empty();
+                if !pending_holders {
+                    cleanup::remove_marked(&self.worktrees, worktree.id)?;
+                }
+                continue;
+            }
             if worktree.stage == Stage::BringingBack {
                 self.worktrees.go_on_bringing_back(&worktree);
                 // The commit that ends it has the supervisor look again.
@@ -846,7 +1011,7 @@ impl Work {
             if worktree.stage == Stage::SettingUp {
                 self.check_setup(&worktree)?;
             }
-            if !worktree.is_named && worktree.stage != Stage::Making {
+            if !worktree.is_named && !matches!(worktree.stage, Stage::Making | Stage::Removing) {
                 self.name_branch(&worktree)?;
             }
         }
@@ -1142,5 +1307,110 @@ mod tests {
             assert!(name.starts_with(expected), "{name}");
             assert_eq!(name.len(), expected.len() + 4);
         }
+    }
+
+    #[test]
+    fn bring_back_waits_for_cleaning_guard_and_refuses_removing_stage() {
+        let dir = std::env::temp_dir().join(format!("sr-cleaning-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("repo")).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let (repo, path) = (dir.join("repo"), dir.join("worktree"));
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Stead",
+                    "-c",
+                    "user.email=test@stead.example",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        git(&["worktree", "add", "-b", "feat", path.to_str().unwrap()]);
+
+        let now = || Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+        let database = Arc::new(
+            Database::open(
+                &dir.join("db.sqlite"),
+                &dir.join("progress"),
+                crate::database::MIGRATIONS,
+                now(),
+                |_| (),
+            )
+            .unwrap(),
+        );
+        let (stored_repo, stored_path) = (
+            repo.to_str().unwrap().to_owned(),
+            path.to_str().unwrap().to_owned(),
+        );
+        let wt_id = database
+            .write(move |tx| {
+                let id = db_worktrees::insert(tx, &stored_repo, &stored_path, "feat", true)?;
+                db_worktrees::set_stage(tx, id, Stage::Ready)?;
+                Ok(id)
+            })
+            .unwrap();
+        let settings = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.toml"),
+            crate::settings::registry(),
+        ));
+        let watcher = SettingsWatcher::start(Arc::clone(&settings), |_| ()).unwrap();
+        let lock = InstanceLock::acquire(&dir.join("lock")).unwrap();
+        let upgrader = Arc::new(Upgrader::new(lock));
+        let worktrees = Arc::new(
+            Worktrees::new(Context {
+                database: Arc::clone(&database),
+                clock: Arc::new(now),
+                paths: Paths::resolve(|_| Some(dir.clone().into()), 1000, &dir).unwrap(),
+                profiles: ProfileSource {
+                    settings: watcher.settings().clone(),
+                    files: settings,
+                    variables: Arc::new(|_| None),
+                },
+                upgrader,
+                requests: Arc::default(),
+            })
+            .unwrap(),
+        );
+
+        // Hold `bringing_back` + `mark_cleaning(wt_id)` and verify `bring_back` does NOT bypass
+        // via its lock-free fast path even though the directory is on disk and `Stage::Ready`.
+        let bringing_back = worktrees.bringing_back.lock().unwrap();
+        let cleaning = worktrees.mark_cleaning(wt_id);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_worktrees = Arc::clone(&worktrees);
+        let worker_path = path.clone();
+        let worker = thread::spawn(move || {
+            let result = worker_worktrees.bring_back(None, &worker_path);
+            let _ = done_tx.send(result);
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "bring_back must wait on bringing_back while cleaning_worktree is set"
+        );
+        drop(cleaning);
+        drop(bringing_back);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(())
+        );
+        worker.join().unwrap();
+
+        // Once marked `Stage::Removing`, `bring_back` refuses immediately.
+        database
+            .write(move |tx| db_worktrees::mark_removing(tx, wt_id))
+            .unwrap();
+        let err = worktrees.bring_back(None, &path).unwrap_err();
+        assert!(err.contains("is being removed"), "{err}");
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

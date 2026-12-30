@@ -36,6 +36,7 @@ fn in_pane(steady: &FakeSteady) -> Driver {
     let mut driver = attached(steady);
     // Over the conversation and the sidebar.
     driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
     for _ in 0..2 {
         driver.key(control('w'));
         driver.key(KeyCode::Char('w'));

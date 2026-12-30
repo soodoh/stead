@@ -22,7 +22,7 @@ use stead_protocol::keepalive;
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
-use crate::forge::{self, github};
+use crate::forge::{self, Forge, github};
 use crate::git_status;
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
@@ -48,6 +48,7 @@ use crate::upgrade::descriptors::Inherited;
 use crate::usage_limits;
 use crate::view_activity::ViewActivityTracker;
 use crate::web::{BoundAddress, WebListener};
+use crate::worktrees::cleanup::Cleaner;
 use crate::worktrees::{self, Worktrees};
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
@@ -117,6 +118,9 @@ pub struct Options {
     pub agy_usage_interval: Duration,
     /// Maximum wait before re-reading Steady's clock while an auto-archive deadline is armed.
     pub archive_tick: Duration,
+    /// Maximum wait before re-reading Steady's clock while waiting for the hourly Worktree
+    /// cleanup sweep.
+    pub worktree_cleanup_tick: Duration,
 }
 
 impl Default for Options {
@@ -137,6 +141,7 @@ impl Default for Options {
             on_thread_deleted: lifecycle::log_deleted_sink(),
             agy_usage_interval: quota::DEFAULT_AGY_USAGE_INTERVAL,
             archive_tick: lifecycle::DEFAULT_ARCHIVE_TICK,
+            worktree_cleanup_tick: worktrees::cleanup::DEFAULT_CLEANUP_TICK,
         }
     }
 }
@@ -300,11 +305,13 @@ struct StartedHandles {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the forge monitor, the quota monitor, the usage-limit monitor,
-    // the git status monitor, settings' watcher, the Projects monitor, the Worktrees supervisor,
-    // the Harnesses and the Terminals stop before the database closes, and that before the lock
-    // is released.
+    // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
+    // before the Worktree cleanup monitor, and then the quota monitor, the auto-archive monitor,
+    // the usage-limit monitor, the git status monitor, settings' watcher, the Projects monitor,
+    // the Worktrees supervisor, the Harnesses and the Terminals stop before the database closes,
+    // and that before the lock is released.
     forge: Option<forge::monitor::Monitor>,
+    worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
     quota: Option<quota::Monitor>,
     archive: Option<lifecycle::Monitor>,
     usage_limits: Option<usage_limits::Monitor>,
@@ -317,6 +324,9 @@ struct Steady {
     harnesses: Option<Harnesses>,
     terminals_runtime: Option<TerminalsRuntime>,
     terminals: Option<Arc<Terminals>>,
+    worktrees_cleaner: Option<Arc<Cleaner>>,
+    forge_client: Option<Arc<dyn Forge>>,
+    forge_stopping: Arc<AtomicBool>,
     worktrees: Option<Arc<Worktrees>>,
     view_activity: Arc<ViewActivityTracker>,
     database: Option<Arc<Database>>,
@@ -373,6 +383,7 @@ impl Steady {
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
+            worktrees_cleanup: None,
             quota: None,
             archive: None,
             usage_limits: None,
@@ -385,6 +396,9 @@ impl Steady {
             harnesses: None,
             terminals_runtime: None,
             terminals: None,
+            worktrees_cleaner: None,
+            forge_client: None,
+            forge_stopping: Arc::default(),
             worktrees: None,
             view_activity: Arc::default(),
             database: None,
@@ -455,6 +469,7 @@ impl Recovery for Steady {
                 }
                 for deleted in &changes.deleted_thread_events {
                     on_thread_deleted(deleted.clone());
+                    notifier.thread_deleted(deleted.clone());
                 }
                 connections.logs_changed(&changes.logs);
                 if changes.index {
@@ -465,7 +480,17 @@ impl Recovery for Steady {
                     notifier.command_accepted(thread_id);
                 }
                 for thread_id in &changes.deleted_threads {
-                    notifier.thread_deleted(thread_id);
+                    if !changes
+                        .deleted_thread_events
+                        .iter()
+                        .any(|deleted| &deleted.thread_id == thread_id)
+                    {
+                        notifier.thread_deleted(lifecycle::DeletedThread {
+                            thread_id: thread_id.clone(),
+                            worktree_id: None,
+                            remove_worktree: false,
+                        });
+                    }
                 }
                 for terminal_id in &changes.deleted_terminals {
                     terminal_notifier.terminal_deleted(terminal_id);
@@ -542,19 +567,27 @@ impl Recovery for Steady {
             .forge_notifications
             .take()
             .expect("the phase runs once");
+        let forge_client: Arc<dyn Forge> = Arc::new(github::GitHub::new(
+            &self.options.github_api,
+            Arc::clone(&clock),
+            Arc::clone(&self.options.variables),
+            Arc::clone(&self.upgrader),
+            Arc::clone(&self.forge_stopping),
+        ));
         self.forge = Some(forge::monitor::Monitor::start(
             forge::monitor::Context {
                 database,
                 clock,
                 settings: self.profiles().settings,
-                variables: Arc::clone(&self.options.variables),
                 view_activity: Arc::clone(&self.view_activity),
                 upgrader: Arc::clone(&self.upgrader),
-                github_api: self.options.github_api.clone(),
+                forge: Arc::clone(&forge_client),
+                is_stopping: Arc::clone(&self.forge_stopping),
             },
             &self.forge_notifier,
             forge_notifications,
         )?);
+        self.forge_client = Some(forge_client);
         Ok(())
     }
 
@@ -616,6 +649,16 @@ impl Recovery for Steady {
             &self.worktrees_notifier,
             worktrees_notifications,
         )?);
+        let forge_client = Arc::clone(
+            self.forge_client
+                .as_ref()
+                .expect("the forge client is created"),
+        );
+        self.worktrees_cleaner = Some(Arc::new(Cleaner::new(
+            Arc::clone(&worktrees),
+            forge_client,
+            Arc::clone(&self.forge_stopping),
+        )));
         self.terminals = Some(terminals);
         self.worktrees = Some(worktrees);
         Ok(())
@@ -629,6 +672,7 @@ impl Recovery for Steady {
         let now = (self.options.clock)();
         database
             .write(move |tx| {
+                crate::database::search::backfill(tx)?;
                 crate::threads::index::publish_all(tx, &profiles, now)?;
                 crate::database::open_requests::publish_all(tx, now)?;
                 crate::database::open_items::publish_all(tx, now)?;
@@ -676,6 +720,16 @@ impl Recovery for Steady {
             &self.quota_notifier,
             quota_notifications,
         )?);
+        let cleaner = Arc::clone(
+            self.worktrees_cleaner
+                .as_ref()
+                .expect("the Worktrees cleaner is created"),
+        );
+        self.worktrees_cleanup = Some(worktrees::cleanup::Monitor::start(
+            cleaner,
+            Arc::clone(&self.options.clock),
+            self.options.worktree_cleanup_tick,
+        )?);
         Ok(())
     }
 
@@ -689,6 +743,11 @@ impl Recovery for Steady {
         );
         let worktrees = self.worktrees.as_ref().expect("the holders are recovered");
         let worktrees = Arc::clone(worktrees);
+        let cleaner = Arc::clone(
+            self.worktrees_cleaner
+                .as_ref()
+                .expect("the Worktrees cleaner is created"),
+        );
         let projects = ProjectContext {
             database: Arc::clone(database),
             settings: Arc::clone(&self.settings_files),
@@ -707,6 +766,7 @@ impl Recovery for Steady {
             projects,
             terminals: Arc::clone(&terminals),
             worktrees: Arc::clone(&worktrees),
+            cleaner,
             view_activity: Arc::clone(&self.view_activity),
             profiles: self.profiles(),
             connections: self.connections.clone(),

@@ -27,7 +27,8 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
-use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
+use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
 use crate::harnesses::catch_up;
@@ -42,6 +43,7 @@ use crate::upgrade::{self, Upgrader};
 use crate::usage_limits;
 use crate::usage_report;
 use crate::view_activity::ViewActivityTracker;
+use crate::worktrees::cleanup::Cleaner;
 use crate::worktrees::{self, Placement, Worktrees};
 
 /// The requests Steady answers.
@@ -503,6 +505,8 @@ pub struct SteadyCore {
     pub terminals: Arc<Terminals>,
     /// Makes Worktrees.
     pub worktrees: Arc<Worktrees>,
+    /// Runs on-demand `worktree_prune` sweeps.
+    pub cleaner: Arc<Cleaner>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// This connection's unique id inside Steady.
@@ -582,6 +586,60 @@ impl RequestHandler for SteadyCore {
                     });
                     return None;
                 }
+                RequestBody::ThreadSearch {
+                    query,
+                    project_id,
+                    harness,
+                    kinds,
+                    origin,
+                    limit,
+                } => {
+                    let database = Arc::clone(&self.database);
+                    let profiles = self.profiles.current();
+                    self.begun.begin(id, move || {
+                        let results = database.read(|connection| {
+                            search::query(
+                                connection,
+                                &profiles,
+                                &search::SearchQuery {
+                                    query: &query,
+                                    project_id: project_id.as_ref(),
+                                    harness: harness.as_deref(),
+                                    kinds: &kinds,
+                                    origin,
+                                    limit,
+                                },
+                            )
+                        })?;
+                        Ok(Outcome::Result(ResponseBody::ThreadSearchResults {
+                            hits: results.hits,
+                            truncated: results.truncated,
+                        }))
+                    });
+                    return None;
+                }
+                RequestBody::FileSearch {
+                    project_id,
+                    cwd,
+                    query,
+                    limit,
+                } => {
+                    let database = Arc::clone(&self.database);
+                    let upgrader = Arc::clone(&self.upgrader);
+                    self.begun.begin(id, move || {
+                        file_search::answer(
+                            &database,
+                            FileSearchParams {
+                                project_id,
+                                cwd,
+                                query,
+                                limit,
+                            },
+                            Some(&upgrader),
+                        )
+                    });
+                    return None;
+                }
                 RequestBody::ThreadDiff {
                     thread_id,
                     range,
@@ -629,6 +687,34 @@ impl RequestHandler for SteadyCore {
                         &upgrader,
                         now,
                     )
+                });
+                None
+            }
+            RequestBody::WorktreePrune { dry_run } => {
+                let database = Arc::clone(&self.database);
+                let cleaner = Arc::clone(&self.cleaner);
+                let requests = Arc::clone(&self.projects.clones);
+                self.begun.begin(id, move || {
+                    let _under_way = requests.begin(key);
+                    if let Some(recorded) =
+                        database.write(move |tx| dedupe::current(tx, &key, now))?
+                    {
+                        return Ok(recorded);
+                    }
+                    let report = cleaner.prune(dry_run)?;
+                    if requests.is_stopping() {
+                        return Ok(Outcome::Error(RequestError {
+                            code: ErrorCode::WorktreeFailed,
+                            message: "Steady is stopping".to_owned(),
+                        }));
+                    }
+                    let outcome = Outcome::Result(ResponseBody::WorktreePruned {
+                        dry_run,
+                        removed: report.removed,
+                        kept: report.kept,
+                        pruned_pull_refs: report.pruned_pull_refs,
+                    });
+                    database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
                 });
                 None
             }

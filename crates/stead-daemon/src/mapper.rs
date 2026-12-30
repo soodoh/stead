@@ -280,6 +280,8 @@ struct TrackedSubagent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<SubagentId>,
     /// The Turn its item was created in, which it keeps when the item is created again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1662,12 +1664,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 call_id,
                 description,
                 agent_type: _,
-                prompt: _,
+                prompt,
             } => {
                 if !self.commit_probe_on_work() {
                     return;
                 }
-                self.start_subagent(subagent, call_id.as_ref(), description);
+                self.start_subagent(subagent, call_id.as_ref(), description, prompt.as_deref());
             }
             EventKind::SubagentFinished {
                 subagent,
@@ -2048,7 +2050,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         subagent: &SubagentScope,
         call_id: Option<&ToolCallId>,
         description: &str,
+        prompt: Option<&str>,
     ) {
+        let prompt = prompt.filter(|text| !text.trim().is_empty());
         let subagent_id = self.subagent(subagent);
         let mut harness_ids = vec![HarnessSubagentId::new(subagent.as_str())];
         if let Some(call_id) = call_id
@@ -2072,6 +2076,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 description.clone_into(&mut tracked.description);
                 is_changed = true;
             }
+            if let Some(prompt) = prompt
+                && tracked.prompt.as_deref() != Some(prompt)
+            {
+                tracked.prompt = Some(prompt.to_owned());
+                is_changed = true;
+            }
             if is_changed {
                 self.replace_subagent_item(subagent);
             } else {
@@ -2086,6 +2096,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             description: description.to_owned(),
             harness_ids: harness_ids.clone(),
             model: None,
+            prompt: prompt.map(str::to_owned),
             status: ItemStatus::InProgress,
         });
         self.state.subagents.insert(
@@ -2095,6 +2106,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 description: description.to_owned(),
                 harness_ids,
                 model: None,
+                prompt: prompt.map(str::to_owned),
                 parent,
                 turn_id: self.state.visible_turn_id().cloned(),
                 session_index: self.state.session_index,
@@ -2134,6 +2146,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 description: tracked.description.clone(),
                 harness_ids: tracked.harness_ids.clone(),
                 model: tracked.model.clone(),
+                prompt: tracked.prompt.clone(),
                 status: tracked.status,
             },
         };

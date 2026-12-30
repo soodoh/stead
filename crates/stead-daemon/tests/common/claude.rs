@@ -33,7 +33,7 @@ impl FakeClaude {
         assert!(
             binary.is_file(),
             "`stead-fake-harness` is not built; build it and run these tests with \
-             `mise run test -- -p stead-daemon`"
+             `mise run test -- -p stead-daemon [--test <name>]`"
         );
         let dir = path.with_file_name("fake");
         fs::create_dir_all(&dir).unwrap();
