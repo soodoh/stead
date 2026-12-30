@@ -479,7 +479,7 @@ impl Recovery for Steady {
                 if changes.usage_limits_changed {
                     usage_limits_notifier.changed();
                 }
-                if changes.archive_check {
+                if changes.recheck_archive {
                     archive_notifier.changed();
                 }
                 if changes.quota_changed {

@@ -480,7 +480,7 @@ pub fn set_background_work(
         BackgroundWorkReport::Reported { entries } if !entries.is_empty()
     );
     if !has_entries {
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     Ok(())
 }

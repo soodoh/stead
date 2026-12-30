@@ -1873,3 +1873,311 @@ fn delete_cleans_unreferenced_checkpoints_keeps_fork_refs_fires_hook_and_renames
         .is_some()
     );
 }
+
+#[test]
+fn pr_merged_while_pinned_does_not_archive_on_unpin_even_if_polled_later() {
+    let home = Home::new();
+    let steady = home.start(base_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    // Case 1: PR merges while pinned and forge polls before unpin.
+    let thread_a = create_thread(&client, home.root(), None);
+    record_pr_link(
+        &steady,
+        &thread_a.id,
+        21,
+        PullRequestState::Open,
+        None,
+        true,
+        home.now(),
+    );
+    ok(
+        &client,
+        RequestBody::ThreadPin {
+            thread_id: thread_a.id.clone(),
+        },
+    );
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_a.id,
+        21,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    home.advance_clock(Duration::from_secs(10));
+    ok(
+        &client,
+        RequestBody::ThreadUnpin {
+            thread_id: thread_a.id.clone(),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread_a.id))
+            .unwrap()
+    );
+
+    // Case 2: PR merges while pinned, user unpins, and forge polls afterwards.
+    let thread_b = create_thread(&client, home.root(), None);
+    record_pr_link(
+        &steady,
+        &thread_b.id,
+        22,
+        PullRequestState::Open,
+        None,
+        true,
+        home.now(),
+    );
+    ok(
+        &client,
+        RequestBody::ThreadPin {
+            thread_id: thread_b.id.clone(),
+        },
+    );
+    home.advance_clock(Duration::from_secs(10));
+    let merged_while_pinned = home.now();
+    home.advance_clock(Duration::from_secs(10));
+    ok(
+        &client,
+        RequestBody::ThreadUnpin {
+            thread_id: thread_b.id.clone(),
+        },
+    );
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_b.id,
+        22,
+        PullRequestState::Merged,
+        Some(merged_while_pinned),
+        true,
+        home.now(),
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &thread_b.id))
+            .unwrap()
+    );
+
+    // A new owned PR merging strictly after unpin still archives the Thread.
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_b.id,
+        23,
+        PullRequestState::Open,
+        None,
+        true,
+        home.now(),
+    );
+    home.advance_clock(Duration::from_secs(10));
+    record_pr_link(
+        &steady,
+        &thread_b.id,
+        23,
+        PullRequestState::Merged,
+        Some(home.now()),
+        true,
+        home.now(),
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &thread_b.id,
+        "new PR after unpin archives",
+        |r| r["archived"] == true,
+    );
+}
+
+#[test]
+fn deferred_archive_wakes_on_delegated_queue_cancel_manual_archive_holds_idle_child_queue_and_drops_requeued_stead_message()
+ {
+    let home = Home::new();
+    let internal = Internal::default();
+    let steady = home.start(internal.options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    // 1. Deferred step archive wakes when a Delegated child's sole blocker clears via queue cancel.
+    let parent = create_thread(&client, home.root(), None);
+    let child = make_delegated_child(
+        &internal,
+        &client,
+        &parent.id,
+        home.root(),
+        ThreadState::Idle,
+    );
+    let queued_id = ItemId::new("q-child-1");
+    let cid = child.clone();
+    let qid = queued_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            stead_daemon::database::thread_queue::set(
+                tx,
+                &cid,
+                &stead_protocol::thread::ThreadQueue {
+                    messages: vec![stead_protocol::thread::QueuedMessage {
+                        id: qid,
+                        text: "waiting".to_owned(),
+                    }],
+                    held: false,
+                },
+            )
+        })
+        .unwrap();
+    let pid = parent.id.clone();
+    assert!(!internal.call(&client, move |tx, profiles, now| {
+        lifecycle::request_step_archive(tx, &pid, profiles, now)
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !steady
+            .database()
+            .read(|c| db_threads::is_archived(c, &parent.id))
+            .unwrap()
+    );
+
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadQueueCancel {
+                thread_id: child,
+                item_id: queued_id,
+            }
+        ),
+        ResponseBody::ThreadQueueCancelled
+    );
+    wait_for_thread_record(
+        &client,
+        index,
+        &parent.id,
+        "parent archived when child queue cancelled",
+        |r| r["archived"] == true,
+    );
+
+    // 2. Archiving a parent by hand holds an idle Delegated child's unheld queue.
+    let parent2 = create_thread(&client, home.root(), None);
+    let child2 = make_delegated_child(
+        &internal,
+        &client,
+        &parent2.id,
+        home.root(),
+        ThreadState::Idle,
+    );
+    let cid2 = child2.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            stead_daemon::database::thread_queue::set(
+                tx,
+                &cid2,
+                &stead_protocol::thread::ThreadQueue {
+                    messages: vec![stead_protocol::thread::QueuedMessage {
+                        id: ItemId::new("q-child-2"),
+                        text: "still queued".to_owned(),
+                    }],
+                    held: false,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ok(
+            &client,
+            RequestBody::ThreadArchive {
+                thread_id: parent2.id.clone(),
+            }
+        ),
+        ResponseBody::ThreadArchived
+    );
+    assert!(
+        steady
+            .database()
+            .read(|c| stead_daemon::database::thread_queue::get(c, &child2))
+            .unwrap()
+            .held
+    );
+
+    // 3. Requeuing an in-flight Stead message onto an archived Thread drops it instead of waiting.
+    let archived_stead = create_thread(&client, home.root(), None);
+    let item_id = ItemId::new("stead-item-inflight");
+    let asid = archived_stead.id.clone();
+    let iid = item_id.clone();
+    let now = home.now();
+    steady
+        .database()
+        .write(move |tx| {
+            db_stead_messages::add(
+                tx,
+                &asid,
+                &SteadMessage {
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::InterruptedTurn,
+                        threads: Vec::new(),
+                    }],
+                    text: "In-flight Stead message".to_owned(),
+                },
+            )?;
+            db_stead_messages::sent(tx, &asid, &iid)?;
+            thread_log::append(
+                tx,
+                &asid,
+                thread_log::NewEntry {
+                    timestamp: now,
+                    turn_id: None,
+                    body: stead_protocol::thread_log::EntryBody::Create {
+                        item: stead_protocol::thread_log::Item {
+                            id: iid,
+                            turn_id: None,
+                            scope: None,
+                            session_index: 0,
+                            anchor: None,
+                            origin: stead_protocol::thread_log::Origin::Live,
+                            rewound_by: None,
+                            resolution: None,
+                            kind: ItemKind::UserMessage {
+                                text: "In-flight Stead message".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: Some(stead_protocol::thread_log::MessageSender::Stead {
+                                    reasons: vec![SteadReason {
+                                        kind: SteadReasonKind::InterruptedTurn,
+                                        threads: Vec::new(),
+                                    }],
+                                }),
+                            },
+                        },
+                    },
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    ok(
+        &client,
+        RequestBody::ThreadArchive {
+            thread_id: archived_stead.id.clone(),
+        },
+    );
+    let asid = archived_stead.id.clone();
+    steady
+        .database()
+        .write(move |tx| stead_daemon::threads::queue::put_back(tx, &asid, &[item_id], now))
+        .unwrap();
+    assert!(
+        steady
+            .database()
+            .read(|c| db_stead_messages::waiting(c, &archived_stead.id))
+            .unwrap()
+            .is_empty()
+    );
+}

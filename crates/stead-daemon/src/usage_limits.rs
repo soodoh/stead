@@ -386,6 +386,9 @@ pub fn cancel(
         harness_sessions::set_mapping(tx, thread_id, &mapping)?;
         threads::set_state(tx, thread_id, mapping.thread_state())?;
     }
+    if had_scheduled || had_uncancelled_probe || clear_waiting_for_reset {
+        tx.recheck_archive();
+    }
 
     Ok(had_scheduled || had_uncancelled_probe)
 }

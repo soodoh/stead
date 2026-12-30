@@ -147,7 +147,7 @@ pub struct Changes {
     /// Whether stored quota readings changed.
     pub quota_changed: bool,
     /// Whether the auto-archive monitor should re-check pending or due archives.
-    pub archive_check: bool,
+    pub recheck_archive: bool,
     /// Deleted Thread metadata emitted for cleanup hooks (search rows, optional Worktree removal).
     pub deleted_thread_events: Vec<DeletedThread>,
     /// Notification facts produced by this transaction, dispatched after commit.
@@ -227,8 +227,8 @@ impl WriteTx<'_> {
     }
 
     /// Wakes the auto-archive monitor once this transaction commits.
-    pub fn archive_changed(&mut self) {
-        self.changes.archive_check = true;
+    pub fn recheck_archive(&mut self) {
+        self.changes.recheck_archive = true;
     }
 
     /// Records a [`DeletedThread`] event for post-commit cleanup hooks.

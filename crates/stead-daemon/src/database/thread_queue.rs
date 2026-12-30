@@ -64,8 +64,12 @@ pub fn set(
             message.text
         ])?;
     }
+    drop(insert);
     tx.prepare_cached("UPDATE threads SET queue_held = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), queue.held])?;
+    if queue.held || queue.messages.is_empty() {
+        tx.recheck_archive();
+    }
     Ok(())
 }
 

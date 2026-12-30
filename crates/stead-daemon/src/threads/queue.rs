@@ -274,10 +274,15 @@ pub fn put_back(
     if items.is_empty() {
         return Ok(());
     }
+    let archived = threads::is_archived(tx, thread_id)?;
     let mut queue = thread_queue::get(tx, thread_id)?;
     for item_id in last_sent_first(tx, thread_id, items)? {
         let item = thread_log::item(tx, thread_id, &item_id)?;
         match item.map(|item| item.kind) {
+            Some(ItemKind::UserMessage {
+                sender: Some(MessageSender::Stead { .. }),
+                ..
+            }) if archived => db_stead_messages::drop_item(tx, thread_id, &item_id)?,
             Some(ItemKind::UserMessage {
                 sender: Some(MessageSender::Stead { .. }),
                 ..

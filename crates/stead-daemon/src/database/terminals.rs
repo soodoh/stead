@@ -277,7 +277,7 @@ pub fn update_live(
             worktrees::terminal_ended(tx, &terminal.id)?;
         }
         if !terminal.is_running_program() && terminal.thread_id.is_some() {
-            tx.archive_changed();
+            tx.recheck_archive();
         }
     }
     Ok(updated > 0)
@@ -300,7 +300,7 @@ pub fn delete(
         tx.terminal_deleted(terminal_id);
         worktrees::terminal_ended(tx, terminal_id)?;
         if thread_id.is_some() {
-            tx.archive_changed();
+            tx.recheck_archive();
         }
     }
     Ok(deleted.is_some())

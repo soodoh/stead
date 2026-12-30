@@ -24,12 +24,14 @@ use stead_protocol::thread_log::ThreadId;
 use super::index::created_at_from_id;
 use super::{index, queue, stop, unknown_thread};
 use crate::connections::Clock;
+use crate::database::harness_sessions::{self, HarnessSession};
 use crate::database::stead_messages as db_stead_messages;
 use crate::database::threads::ThreadMetadata;
 use crate::database::{
-    Database, WriteTx, harness_sessions, links, projects, terminals as db_terminals, thread_queue,
-    threads, usage_limit_resumes,
+    Database, WriteTx, links, projects, terminals as db_terminals, thread_queue, threads,
+    usage_limit_resumes,
 };
+use crate::mapper::MappingState;
 use crate::profile::{ProfileSource, Profiles};
 use crate::settings::Settings;
 use crate::settings::sections::Archive;
@@ -215,7 +217,8 @@ pub fn pin(
     Ok(Outcome::Result(ResponseBody::ThreadPinned))
 }
 
-/// Answers `thread_unpin`.
+/// Answers `thread_unpin`. Any PR close from before the unpin (even one the forge monitor hasn't
+/// observed yet) is cancelled so unpinning never immediately archives the Thread.
 pub fn unpin(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -226,6 +229,7 @@ pub fn unpin(
         return Ok(unknown_thread());
     }
     threads::set_pinned(tx, thread_id, false)?;
+    threads::cancel_pr_archive(tx, thread_id, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadUnpinned))
 }
@@ -243,7 +247,7 @@ pub fn archive(
         return Ok(unknown_thread());
     };
     if meta.archived_at.is_none() {
-        archive_thread(tx, thread_id, true, profiles, now)?;
+        archive_thread(tx, thread_id, ArchiveMode::Manual, profiles, now)?;
     }
     Ok(Outcome::Result(ResponseBody::ThreadArchived))
 }
@@ -262,7 +266,7 @@ pub fn unarchive(
         threads::set_archived_at(tx, thread_id, None)?;
         threads::cancel_pr_archive(tx, thread_id, now)?;
         threads::touch_activity(tx, thread_id, now)?;
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadUnarchived))
@@ -336,8 +340,8 @@ pub fn request_step_archive(
         return Ok(false);
     }
     threads::set_pending_step_archive(tx, thread_id, true)?;
-    if can_auto_archive(tx, thread_id)? {
-        archive_thread(tx, thread_id, false, profiles, now)?;
+    if can_auto_archive(tx, &meta)? {
+        archive_thread(tx, thread_id, ArchiveMode::Auto, profiles, now)?;
         return Ok(true);
     }
     Ok(false)
@@ -378,7 +382,7 @@ pub fn archive_due(
             if let Some(due_at) = thread_next {
                 next_due = Some(next_due.map_or(due_at, |cur| cur.min(due_at)));
             }
-            if is_due && can_auto_archive(connection, &thread_id)? {
+            if is_due && can_auto_archive(connection, &meta)? {
                 ready.push(thread_id);
             }
         }
@@ -395,8 +399,8 @@ pub fn archive_due(
             // Re-evaluate against the latest state under the write lock so a concurrent Pin,
             // owner message, Turn start, or terminal command never loses a race.
             let (is_due, _) = evaluate_due(tx, &meta, &thread_settings, now)?;
-            if is_due && can_auto_archive(tx, &thread_id)? {
-                archive_thread(tx, &thread_id, false, &thread_profiles, now)?;
+            if is_due && can_auto_archive(tx, &meta)? {
+                archive_thread(tx, &thread_id, ArchiveMode::Auto, &thread_profiles, now)?;
             }
             Ok(())
         })?;
@@ -459,10 +463,29 @@ fn archive_settings(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveMode {
+    Manual,
+    Auto,
+}
+
+fn needs_stop(
+    session: Option<&HarnessSession>,
+    mapping: &MappingState,
+    include_suppressed_probe: bool,
+) -> bool {
+    let has_process = session.is_some_and(|session| session.process.is_some());
+    has_process
+        || mapping.is_working()
+        || mapping.has_background_work()
+        || mapping.has_open_requests()
+        || (include_suppressed_probe && mapping.is_scheduled_resume_suppressed())
+}
+
 fn archive_thread(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    by_hand: bool,
+    mode: ArchiveMode,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -473,17 +496,12 @@ fn archive_thread(
     usage_limits::cancel(tx, thread_id, false, now)?;
     let session = harness_sessions::current_optional(tx, thread_id)?;
     let mapping = harness_sessions::mapping(tx, thread_id)?;
-    let has_process = session.is_some_and(|session| session.process.is_some());
-    if has_process
-        || mapping.is_working()
-        || mapping.has_background_work()
-        || mapping.has_open_requests()
-    {
+    if needs_stop(session.as_ref(), &mapping, false) {
         stop::end_all(tx, thread_id, profiles, now)?;
     } else {
         queue::hold(tx, thread_id, now)?;
     }
-    if by_hand {
+    if mode == ArchiveMode::Manual {
         // After `end_all`, so any unread Stead message that `end_never_sent` put back is dropped too.
         db_stead_messages::clear_waiting(tx, thread_id)?;
         stop_delegated_below(tx, thread_id, profiles, now)?;
@@ -501,15 +519,13 @@ fn stop_delegated_below(
         let mut stopped = usage_limits::cancel(tx, &delegated, false, now)?;
         let session = harness_sessions::current_optional(tx, &delegated)?;
         let mapping = harness_sessions::mapping(tx, &delegated)?;
-        let has_process = session.is_some_and(|session| session.process.is_some());
-        if has_process
-            || mapping.is_working()
-            || mapping.has_background_work()
-            || mapping.has_open_requests()
-            || mapping.is_scheduled_resume_suppressed()
-        {
+        if needs_stop(session.as_ref(), &mapping, true) {
             stop::end_all(tx, &delegated, profiles, now)?;
             stopped = true;
+        } else if thread_queue::has_messages(tx, &delegated)?
+            || db_stead_messages::any_waiting(tx, &delegated)?
+        {
+            queue::hold(tx, &delegated, now)?;
         }
         db_stead_messages::clear_waiting(tx, &delegated)?;
         if stopped {
@@ -519,13 +535,11 @@ fn stop_delegated_below(
     Ok(())
 }
 
-fn can_auto_archive(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
-    let Some(meta) = threads::metadata(connection, thread_id)? else {
-        return Ok(false);
-    };
+fn can_auto_archive(connection: &Connection, meta: &ThreadMetadata) -> rusqlite::Result<bool> {
     if meta.archived_at.is_some() || meta.pinned {
         return Ok(false);
     }
+    let thread_id = &meta.thread.id;
     if matches!(
         meta.thread.state,
         ThreadState::Working | ThreadState::WaitingOnUser

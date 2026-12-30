@@ -221,16 +221,9 @@ pub fn set_pinned(
     tx.prepare_cached("UPDATE threads SET pinned = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), pinned])?;
     if !pinned {
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     Ok(())
-}
-
-/// Whether a Thread is pinned.
-pub fn is_pinned(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached("SELECT pinned FROM threads WHERE id = ?1")?
-        .query_row([thread_id.as_str()], |row| row.get(0))
 }
 
 /// Stores or clears a Thread's unsent composer Draft text.
@@ -253,7 +246,7 @@ pub fn set_pending_step_archive(
     tx.prepare_cached("UPDATE threads SET pending_step_archive = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), pending])?;
     if pending {
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     Ok(())
 }
@@ -320,7 +313,7 @@ pub fn set_state(
         state,
         ThreadState::Idle | ThreadState::Interrupted | ThreadState::WaitingForReset
     ) {
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     Ok(())
 }
@@ -414,7 +407,7 @@ pub fn set_archived_at(
         archived_at.map(Timestamp::unix_millis)
     ])?;
     if archived_at.is_some() {
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     Ok(())
 }
@@ -448,8 +441,8 @@ pub fn set_recoveries(
 /// Records that a pull request which a Thread owns merged or closed at `closed_at`, where
 /// `archive.on_pr_close` is on. The Thread is to be archived for it once it owns no open one, which
 /// [`links::pull_requests_closed_at`] says. This survives a restart, so that the archive can wait.
-/// An archived Thread, or one whose owner already cancelled up to `closed_at`, has nothing to wait
-/// for.
+/// An archived or pinned Thread, or one whose owner already cancelled up to `closed_at`, has
+/// nothing to wait for.
 pub fn pull_request_closed(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -460,11 +453,12 @@ pub fn pull_request_closed(
             "UPDATE threads SET pull_requests_closed_at = max(ifnull(pull_requests_closed_at, ?2), ?2)
              WHERE id = ?1
                AND archived_at IS NULL
+               AND pinned = 0
                AND (pr_close_cancelled_at IS NULL OR ?2 > pr_close_cancelled_at)",
         )?
         .execute(params![thread_id.as_str(), closed_at.unix_millis()])?;
     if updated > 0 {
-        tx.archive_changed();
+        tx.recheck_archive();
     }
     Ok(())
 }
@@ -750,7 +744,7 @@ pub fn delete_with_options(
         environment_index::delete(tx, THREAD_QUEUE_RECORD_KIND, thread_id.as_str(), now)?;
         needs_you::resolve_all_of(tx, &Owner::Thread(thread_id.clone()), now)?;
         tx.git_targets_changed();
-        tx.archive_changed();
+        tx.recheck_archive();
         tx.thread_deleted(thread_id);
         tx.thread_deleted_event(DeletedThread {
             thread_id: thread_id.clone(),
