@@ -1210,15 +1210,15 @@ impl ChildPollState {
         }
     }
 
-    /// Records a non-zero causal watermark on delivery `delivery` (`0` = start, `1..` =
-    /// `send_message`s) from `child`'s starter to `child`.
+    /// Records a causal watermark on delivery `delivery` (`0` = start, `1..` = `send_message`s)
+    /// from `child`'s starter to `child` when it is still ahead of `Parent`'s read sends.
     fn record_delivery_watermark(
         &mut self,
         child: &NativeSessionId,
         delivery: usize,
         required_sends: usize,
     ) {
-        if required_sends == 0 {
+        if !self.is_ahead_of_parent(child, required_sends) {
             return;
         }
         let entries = self
@@ -1456,7 +1456,10 @@ impl ChildPollState {
                 .contains(id)
     }
 
-    /// Clears all watermark state for `id` (used when `id`'s own starter kills it).
+    /// Clears per-Subagent watermark, held-answer, and unresolved-dependency state for `id` (used
+    /// when `id`'s own starter kills it). `delivery_watermarks` entries stay until
+    /// [`advance_parent_sends`](Self::advance_parent_sends) prunes them once `Parent` reaches
+    /// their `required_sends`, so unresolved dependencies on descendants can still resolve.
     fn drop_watermarks(&mut self, id: &NativeSessionId) {
         self.watermarks.start_watermarks.remove(id);
         self.watermarks.clear_watermarks.remove(id);
@@ -1704,6 +1707,12 @@ impl ChildPollState {
             self.watermarks.direct_wake_watermarks.remove(top);
         }
         let parents = &self.subagent_parents;
+        self.watermarks.delivery_watermarks.retain(|id, entries| {
+            if top_level_ancestor(id, parents) == Some(top) {
+                entries.retain(|entry| entry.required_sends > new_sends);
+            }
+            !entries.is_empty()
+        });
         self.watermarks
             .start_watermarks
             .retain(|id, w| top_level_ancestor(id, parents) != Some(top) || *w > new_sends);
@@ -2046,6 +2055,7 @@ impl ChildPollState {
         } else {
             self.stopped_by_interrupt_record.remove(&id);
             self.woken_for_idle_report.remove(&id);
+            self.watermarks.direct_wake_watermarks.remove(&id);
             let marked_stale = self.mark_stopped_children_stale_for_wake(&id, false);
             if resumed_from_idle || marked_stale {
                 self.clear_direct_unawaited_debt(&id);
