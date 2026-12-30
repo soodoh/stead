@@ -1506,19 +1506,10 @@ impl App {
         if let Some(at) = written {
             let (_, view, text) = self.subagent_messages.remove(at);
             if let Outcome::Error(error) = outcome {
-                let is_open = self.thread.as_ref().is_some_and(|thread| {
-                    thread.id == view.0
-                        && thread
-                            .subagents
-                            .last()
-                            .is_some_and(|subagent| subagent.item == view.1)
-                });
-                let known = is_open.then(|| self.popover.known.clone());
+                let known = self.compute_known_chips_for(&view.0, true);
                 let composer = self.subagent_composers.entry(view).or_default();
                 composer.restore(&text);
-                if let Some(known) = known {
-                    composer.recognize_chips(&known, false);
-                }
+                composer.recognize_chips(&known, false);
                 self.fail(error.message);
                 return Vec::new();
             }
@@ -1623,25 +1614,18 @@ impl App {
                 if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
                     thread.forget_sent(&text);
                 }
-                let is_open = self.view().open_thread() == Some(&thread_id)
-                    && self.view().open_subagent().is_none();
-                let known = is_open.then(|| self.popover.known.clone());
+                let known = self.compute_known_chips_for(&thread_id, false);
                 let composer = self.composer_of(thread_id);
                 composer.restore(&text);
-                if let Some(known) = known {
-                    composer.recognize_chips(&known, false);
-                }
+                composer.recognize_chips(&known, false);
                 self.fail(error.message);
                 Vec::new()
             }
             (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
-                let is_open = self.view().open_thread() == Some(&thread_id);
-                let known = is_open.then(|| self.popover.known.clone());
+                let known = self.compute_known_chips_for(&thread_id, false);
                 let composer = self.composer_of(thread_id);
                 composer.restore("/clear");
-                if let Some(known) = known {
-                    composer.recognize_chips(&known, false);
-                }
+                composer.recognize_chips(&known, false);
                 self.fail(error.message);
                 Vec::new()
             }

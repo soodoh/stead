@@ -310,18 +310,15 @@ impl App {
             return;
         };
         let draft = draft.to_owned();
-        let is_open = self.view().open_thread() == Some(id);
-        let known = is_open.then(|| self.popover.known.clone());
-        let composer = if is_open {
+        let known = self.compute_known_chips_for(id, false);
+        let composer = if self.view().open_thread() == Some(id) {
             Some(&mut self.composer)
         } else {
             self.composers.get_mut(id)
         };
         if let Some(composer) = composer.filter(|it| it.draft() == before) {
             composer.replace(&draft);
-            if let Some(known) = known {
-                composer.recognize_chips(&known, false);
-            }
+            composer.recognize_chips(&known, false);
             self.changed = true;
         }
     }

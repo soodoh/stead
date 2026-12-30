@@ -2081,3 +2081,162 @@ fn refused_thread_send_and_subagent_send_restore_chips() {
     assert_shows(&driver, "refused");
     assert_shows(&driver, " \u{f15b} app.rs ");
 }
+
+#[test]
+fn cross_subagent_view_refusals_and_remote_draft_restore_chips() {
+    let steady = FakeSteady::new();
+    let sub1 = json!({
+        "type": "subagent_started",
+        "subagent_id": "sub1",
+        "description": "First",
+        "harness_ids": [],
+        "status": "completed",
+    });
+    let sub2 = json!({
+        "type": "subagent_started",
+        "subagent_id": "sub2",
+        "description": "Second",
+        "harness_ids": [],
+        "status": "completed",
+    });
+    Log::new(&steady).append([user("m1", "start"), create("s1", sub1), create("s2", sub2)]);
+    steady.respond_with(|body, _| match body {
+        RequestBody::ThreadSetDraft { .. } => Some(Outcome::Result(ResponseBody::ThreadDraftSet)),
+        RequestBody::FileSearch { .. } => Some(Outcome::Result(ResponseBody::FileSearchResults {
+            matches: vec![FileSearchMatch {
+                path: "src/app.rs".to_owned(),
+                score: 100,
+            }],
+            truncated: false,
+        })),
+        RequestBody::ThreadSend { .. } | RequestBody::ThreadFreshSession { .. } => {
+            Some(Outcome::Error(RequestError {
+                code: ErrorCode::InvalidMessage,
+                message: "refused".to_owned(),
+            }))
+        }
+        _ => None,
+    });
+    let record = thread_record_with("claude", "claude", &[], sample_commands(), None);
+    let mut driver = open_with_record(&steady, record);
+
+    let is_error = |event: &ClientEvent| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_),
+                ..
+            }
+        )
+    };
+    let is_files = |event: &ClientEvent| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::FileSearchResults { .. }),
+                ..
+            }
+        )
+    };
+
+    // 1. Parent ThreadSend refusal arrives while a Subagent View is open.
+    // Put the skill last with no trailing space (rewritten to `/tdd` on send) so the restored
+    // trailing token touches the cursor AND is absent from Subagent's file-only `KnownChips`
+    // (catching both skipped recognition and `in_subagent = true` / Subagent `popover.known`).
+    type_text(&mut driver, "/compact @");
+    driver.wait_for(is_files);
+    driver.key(KeyCode::Tab);
+    type_text(&mut driver, "$tdd");
+    driver.key(KeyCode::Tab);
+    driver.key(KeyCode::Backspace);
+    driver.key(KeyCode::Enter);
+    // Open Subagent s2 before the error response is delivered.
+    press(&mut driver, [KeyCode::Esc, KeyCode::Esc, KeyCode::Enter]);
+    assert_shows(&driver, "Second");
+    driver.wait_for(is_error);
+    // Return to parent Thread: restored tokens (including trailing `/tdd`) are chips.
+    type_text(&mut driver, "h");
+    assert_shows(&driver, " \u{f120} compact ");
+    assert_shows(&driver, " \u{f15b} app.rs ");
+    assert_shows(&driver, " \u{f0eb} tdd ");
+    assert_hides(&driver, "/compact");
+    assert_hides(&driver, "$tdd");
+    assert_hides(&driver, "/tdd");
+    assert_hides(&driver, "@src/app.rs");
+
+    // 2. Parent `/clear` (ThreadFreshSession) refusal arrives while a Subagent View is open.
+    // Focus composer (re-enters INSERT), clear it, accept & send `/clear`, then open Subagent s2.
+    type_text(&mut driver, "i");
+    press(&mut driver, [KeyCode::Esc]);
+    type_text(&mut driver, "cc/clear");
+    driver.key(KeyCode::Tab);
+    driver.key(KeyCode::Enter);
+    press(&mut driver, [KeyCode::Esc, KeyCode::Esc, KeyCode::Enter]);
+    assert_shows(&driver, "Second");
+    driver.wait_for(is_error);
+    type_text(&mut driver, "h");
+    assert_shows(&driver, " \u{f120} clear ");
+    assert_hides(&driver, "/clear");
+
+    // 3. Remote Draft containing commands and skills arrives while a Subagent View is open.
+    type_text(&mut driver, "i");
+    press(&mut driver, [KeyCode::Esc]);
+    type_text(&mut driver, "dd");
+    // Open Subagent s2 with parent composer empty.
+    press(&mut driver, [KeyCode::Esc, KeyCode::Enter]);
+    assert_shows(&driver, "Second");
+    let mut with_draft = thread_record_with("claude", "claude", &[], sample_commands(), None);
+    with_draft["draft"] = json!("/compact $tdd");
+    steady.upsert_index_record("thread", THREAD, with_draft);
+    driver.wait_for(is_index_change);
+    // Leave Subagent s2: parent composer shows both command and trailing skill chips.
+    type_text(&mut driver, "h");
+    assert_shows(&driver, " \u{f120} compact ");
+    assert_shows(&driver, " \u{f0eb} tdd ");
+    assert_hides(&driver, "/compact");
+    assert_hides(&driver, "$tdd");
+
+    // 4. Subagent s1 send refusal arrives while sibling Subagent s2 is open, and another refusal
+    //    arrives while parent Thread is shown (with `/compact $tdd` plain and no trailing space
+    //    after `@src/app.rs`, proving both `in_subagent = true` and trailing-file recognition).
+    type_text(&mut driver, "k");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "First");
+    type_text(&mut driver, "i/compact $tdd @");
+    driver.wait_for(is_files);
+    driver.key(KeyCode::Tab);
+    driver.key(KeyCode::Backspace);
+    driver.key(KeyCode::Enter);
+    // Leave s1 and open sibling s2 before s1's error response is delivered.
+    press(&mut driver, [KeyCode::Esc, KeyCode::Esc]);
+    type_text(&mut driver, "hj");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Second");
+    driver.wait_for(is_error);
+    // Switch from sibling s2 back to s1: trailing `@src/app.rs` is a file chip while `/compact`
+    // and `$tdd` stay plain text.
+    type_text(&mut driver, "hk");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "First");
+    assert_shows(&driver, " \u{f15b} app.rs ");
+    assert_hides(&driver, "@src/app.rs");
+    assert_shows(&driver, "/compact");
+    assert_shows(&driver, "$tdd");
+    assert_hides(&driver, " \u{f120} compact ");
+    assert_hides(&driver, " \u{f0eb} tdd ");
+
+    // Send again from s1, leave to parent Thread before refusal, then reopen s1.
+    type_text(&mut driver, "i");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, [KeyCode::Esc, KeyCode::Esc]);
+    type_text(&mut driver, "h");
+    driver.wait_for(is_error);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "First");
+    assert_shows(&driver, " \u{f15b} app.rs ");
+    assert_hides(&driver, "@src/app.rs");
+    assert_shows(&driver, "/compact");
+    assert_shows(&driver, "$tdd");
+    assert_hides(&driver, " \u{f120} compact ");
+    assert_hides(&driver, " \u{f0eb} tdd ");
+}

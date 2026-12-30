@@ -433,16 +433,16 @@ impl App {
         self.popover.files.begin(body)
     }
 
-    fn compute_known_chips(&self) -> KnownChips {
-        let Some(thread) = self.thread.as_ref() else {
-            return KnownChips::default();
-        };
-        let thread_id = &thread.id;
+    pub(super) fn compute_known_chips_for(
+        &self,
+        thread_id: &ThreadId,
+        in_subagent: bool,
+    ) -> KnownChips {
         let mut known = KnownChips::default();
         if let Some(files) = self.popover.known_files.get(thread_id) {
             known.files.clone_from(files);
         }
-        if !thread.subagents.is_empty() {
+        if in_subagent {
             return known;
         }
         for (name, _) in STEAD_COMMANDS {
@@ -468,6 +468,13 @@ impl App {
             }
         }
         known
+    }
+
+    fn compute_known_chips(&self) -> KnownChips {
+        let Some(thread) = self.thread.as_ref() else {
+            return KnownChips::default();
+        };
+        self.compute_known_chips_for(&thread.id, !thread.subagents.is_empty())
     }
 
     /// Handles keys owned by the open popover or Suggested reply before keymap resolution.
