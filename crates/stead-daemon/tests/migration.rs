@@ -1446,10 +1446,9 @@ fn what_the_user_took_back_since_does_not_stop_a_later_run() {
 fn an_agy_home_of_t3s_gets_a_profile_that_goes_on_in_its_sessions() {
     let world = World::new();
     // T3's own agy instance has a home named after the SHA-256 of `antigravity`.
-    let home = world.user(
-        ".t3/userdata/providers/antigravity/\
-         ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32",
-    );
+    let agy_home = ".t3/userdata/providers/antigravity/\
+         ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32";
+    let home = world.user(agy_home);
     install_agy(&home.join("antigravity-acp"));
     world.t3().settings(&json!({}));
     let steady = world.start();
@@ -1470,7 +1469,9 @@ fn an_agy_home_of_t3s_gets_a_profile_that_goes_on_in_its_sessions() {
     let settings: toml_edit::DocumentMut = settings.parse().unwrap();
     let profile = &settings["profiles"]["t3-antigravity"];
     assert_eq!(profile["harness"].as_str(), Some("agy"));
-    assert_eq!(profile["home"].as_str(), home.to_str());
+    let recorded = Path::new(profile["home"].as_str().unwrap());
+    assert_eq!(recorded, world.home.root().join("user").join(agy_home));
+    assert_eq!(recorded.canonicalize().unwrap(), home);
     let args = profile["args"].as_array().unwrap().iter();
     let args: Vec<_> = args.map(|arg| arg.as_str().unwrap()).collect();
     assert_eq!(args, ["--app-data-dir", "antigravity-acp"]);
