@@ -455,24 +455,124 @@ impl Act {
     }
 }
 
+/// A tool call emitted to a transcript and, for [`Parent`], live output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Start(Actor),
+    Message(Actor),
+    Kill(Actor),
+    KillAll,
+}
+
+impl CallKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start(_) => "invoke_subagent",
+            Self::Message(_) => "send_message",
+            Self::Kill(_) | Self::KillAll => "manage_subagents",
+        }
+    }
+
+    fn args(self, index: usize) -> Value {
+        let mut args = match self {
+            Self::Start(who) => json!({ "Role": who.id(), "Prompt": "Go" }),
+            Self::Message(to) => json!({ "Recipient": to.id(), "Message": "More" }),
+            Self::Kill(target) => json!({ "Action": "kill", "ConversationIds": [target.id()] }),
+            Self::KillAll => json!({ "Action": "kill_all" }),
+        };
+        args["toolSummary"] = json!(format!("Call {index}"));
+        args
+    }
+
+    fn output(self) -> String {
+        match self {
+            Self::Start(who) => format!("Started {{\"conversationId\":\"{}\"}}.", who.id()),
+            Self::Message(_) => "Sent.".to_owned(),
+            Self::Kill(_) | Self::KillAll => "Killed.".to_owned(),
+        }
+    }
+}
+
+/// Compact descriptor for one transcript line, materialized to JSON only when read by [`Player`]
+/// or `answer_form_coverage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineRecord {
+    Call {
+        kind: CallKind,
+        index: usize,
+    },
+    Result(CallKind),
+    Message {
+        sender: Actor,
+        text: &'static str,
+    },
+    Answer {
+        who: Actor,
+        number: usize,
+        is_idle: bool,
+    },
+    Canceled,
+    Prompt(usize),
+    StopNotice,
+}
+
+impl LineRecord {
+    fn to_json(self) -> Value {
+        match self {
+            Self::Call { kind, index } => {
+                let calls = json!([{ "name": kind.name(), "args": kind.args(index) }]);
+                json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls })
+            }
+            Self::Result(kind) => {
+                json!({ "type": "GENERIC", "status": "DONE", "content": kind.output() })
+            }
+            Self::Message { sender, text } => message(sender.id(), text),
+            Self::Answer {
+                who,
+                number,
+                is_idle,
+            } => {
+                let text = format!("Answer {number}");
+                if is_idle {
+                    idle_report_message(who, &text)
+                } else {
+                    message(who.id(), &text)
+                }
+            }
+            Self::Canceled => json!({
+                "type": "PLANNER_RESPONSE",
+                "status": "CANCELED",
+                "content": "partial",
+                "tool_calls": []
+            }),
+            Self::Prompt(number) => {
+                let content = format!("<USER_REQUEST>\nPrompt {number}\n</USER_REQUEST>");
+                json!({ "type": "USER_INPUT", "status": "DONE", "content": content })
+            }
+            Self::StopNotice => message("system", "All your subagents were stopped."),
+        }
+    }
+}
+
 /// Something that live output reports, or that Stead sends.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveItem {
     /// A call of the session's own agent.
     Call {
-        name: &'static str,
-        args: Value,
+        kind: CallKind,
+        /// The [`Act::index`] of this call, used for its unique `toolSummary`.
+        index: usize,
         /// The transcript step of its result.
         result: usize,
     },
     Interrupt,
-    Prompt(String),
+    Prompt(usize),
 }
 
 /// One record waiting to be written to an actor's transcript file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Line {
-    record: Value,
+    record: LineRecord,
     /// How many prompts Stead must have sent before.
     prompts: usize,
     /// How many interrupts must have been delivered or left out before.
@@ -1124,59 +1224,54 @@ impl World {
         let mut delivery_end = 0;
         match action {
             Start(who) => {
-                let args = json!({ "Role": who.id(), "Prompt": "Go" });
-                let output = format!("Started {{\"conversationId\":\"{}\"}}.", who.id());
-                let task = (who, message(who.starter().id(), "Go"));
-                delivery_end =
-                    self.call(who.starter(), "invoke_subagent", args, &output, Some(task));
+                let task = (
+                    who,
+                    LineRecord::Message {
+                        sender: who.starter(),
+                        text: "Go",
+                    },
+                );
+                delivery_end = self.call(who.starter(), CallKind::Start(who), Some(task));
             }
             Message(by, to) => {
-                let args = json!({ "Recipient": to.id(), "Message": "More" });
-                let received = (to, message(by.id(), "More"));
+                let received = (
+                    to,
+                    LineRecord::Message {
+                        sender: by,
+                        text: "More",
+                    },
+                );
                 let received = self.truth.running[to as usize].then_some(received);
-                delivery_end = self.call(by, "send_message", args, "Sent.", received);
+                delivery_end = self.call(by, CallKind::Message(to), received);
             }
             Answer(who) => {
-                let text = format!("Answer {}", self.truth.answers);
-                let record = if kind == ActKind::IdleReport {
-                    idle_report_message(who, &text)
-                } else {
-                    message(who.id(), &text)
+                let record = LineRecord::Answer {
+                    who,
+                    number: self.truth.answers,
+                    is_idle: kind == ActKind::IdleReport,
                 };
                 self.line(who.starter(), record);
             }
             Kill(by, target) => {
-                let args = json!({ "Action": "kill", "ConversationIds": [target.id()] });
-                self.call(by, "manage_subagents", args, "Killed.", None);
+                self.call(by, CallKind::Kill(target), None);
             }
             KillAll(by) => {
-                let args = json!({ "Action": "kill_all" });
-                self.call(by, "manage_subagents", args, "Killed.", None);
+                self.call(by, CallKind::KillAll, None);
             }
             Interrupt => {
                 self.interrupts += 1;
                 if canceled {
-                    let record = json!({
-                        "type": "PLANNER_RESPONSE",
-                        "status": "CANCELED",
-                        "content": "partial",
-                        "tool_calls": []
-                    });
-                    self.line(Parent, record);
+                    self.line(Parent, LineRecord::Canceled);
                 }
                 self.live.push_back(LiveItem::Interrupt);
             }
             Prompt => {
                 self.prompts += 1;
-                let text = format!("Prompt {}", self.prompts);
-                let content = format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>");
-                let record = json!({ "type": "USER_INPUT", "status": "DONE", "content": content });
-                self.line(Parent, record);
+                self.line(Parent, LineRecord::Prompt(self.prompts));
                 if is_first_after_stop {
-                    let notice = message("system", "All your subagents were stopped.");
-                    self.line(Parent, notice);
+                    self.line(Parent, LineRecord::StopNotice);
                 }
-                self.live.push_back(LiveItem::Prompt(text));
+                self.live.push_back(LiveItem::Prompt(self.prompts));
             }
         }
         let is_live = action.caller() == Some(Parent) || matches!(action, Interrupt | Prompt);
@@ -1199,7 +1294,7 @@ impl World {
         self.acts.push(act);
     }
 
-    fn line(&mut self, of: Actor, record: Value) {
+    fn line(&mut self, of: Actor, record: LineRecord) {
         self.line_counts[of] += 1;
         self.lines[of as usize].push_back(Line {
             record,
@@ -1208,27 +1303,20 @@ impl World {
         });
     }
 
-    /// `with_result` is the message appended to another actor's transcript for this call.
-    fn call(
-        &mut self,
-        by: Actor,
-        name: &'static str,
-        mut args: Value,
-        output: &str,
-        with_result: Option<(Actor, Value)>,
-    ) -> usize {
-        args["toolSummary"] = json!(format!("Call {}", self.acts.len()));
+    /// `delivery` is the message appended to another actor's transcript for this call.
+    fn call(&mut self, by: Actor, kind: CallKind, delivery: Option<(Actor, LineRecord)>) -> usize {
+        let index = self.acts.len();
         if by == Parent {
             let result = self.line_counts[Parent] + 1;
-            let args = args.clone();
-            self.live.push_back(LiveItem::Call { name, args, result });
+            self.live.push_back(LiveItem::Call {
+                kind,
+                index,
+                result,
+            });
         }
-        let calls = json!([{ "name": name, "args": args }]);
-        let response = json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls });
-        self.line(by, response);
-        let result = json!({ "type": "GENERIC", "status": "DONE", "content": output });
-        self.line(by, result);
-        if let Some((to, record)) = with_result {
+        self.line(by, LineRecord::Call { kind, index });
+        self.line(by, LineRecord::Result(kind));
+        if let Some((to, record)) = delivery {
             self.line(to, record);
             self.line_counts[to]
         } else {
@@ -1350,7 +1438,7 @@ impl Player {
             self.check(&events)?;
         }
         if let Some((of, line)) = line {
-            self.write(of, line.record);
+            self.write(of, line.record.to_json());
         }
         if step == Poll {
             let events = self.adapter.poll_child_work(&self.reader).unwrap();
@@ -1375,7 +1463,13 @@ impl Player {
                     "messageId": format!("step-{}", result + 1)
                 }),
             ),
-            LiveItem::Call { name, args, result } => {
+            LiveItem::Call {
+                kind,
+                index,
+                result,
+            } => {
+                let name = kind.name();
+                let args = kind.args(index);
                 let id = format!("call-{result}");
                 feed_update(
                     adapter,
@@ -1408,7 +1502,8 @@ impl Player {
                     feed(adapter, &json!({ "id": prompt, "result": result }));
                 }
             }
-            LiveItem::Prompt(text) => {
+            LiveItem::Prompt(number) => {
+                let text = format!("Prompt {number}");
                 let id = CommandId::new(text.clone());
                 adapter.handle_command(Command::prompt_text(id, text));
                 let (_, sent) = drain(adapter);
@@ -2382,7 +2477,7 @@ fn answer_form_coverage(history: &[Step]) -> AnswerFormCoverage {
                 act.transcript == of && act.end == end && matches!(act.action, Answer(_))
             }) && let Answer(who) = act.action
             {
-                forms.insert(act.index, answer_form(who, &popped.record));
+                forms.insert(act.index, answer_form(who, &popped.record.to_json()));
             }
         }
     }
@@ -2569,16 +2664,383 @@ fn a_plain_interrupt_is_read_with_its_prompts_stop_notice() {
 }
 
 #[test]
+fn world_materializes_expected_records_for_every_action() {
+    let mut world = World::default();
+
+    // Prompt 1 (no stop notice)
+    assert!(matches!(world.step(Do(Prompt)), (None, None)));
+    assert_eq!(world.step(Live).0, Some(LiveItem::Prompt(1)));
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nPrompt 1\n</USER_REQUEST>"
+        })
+    );
+
+    // Start(Child) (act index 1)
+    world.step(Do(Start(Child)));
+    match world.step(Live).0.unwrap() {
+        LiveItem::Call {
+            kind,
+            index,
+            result,
+        } => {
+            assert_eq!(kind.name(), "invoke_subagent");
+            assert_eq!(result, 2);
+            assert_eq!(
+                kind.args(index),
+                json!({ "Role": "child", "Prompt": "Go", "toolSummary": "Call 1" })
+            );
+        }
+        other => panic!("expected LiveItem::Call, got {other:?}"),
+    }
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": { "Role": "child", "Prompt": "Go", "toolSummary": "Call 1" }
+            }]
+        })
+    );
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Started {\"conversationId\":\"child\"}."
+        })
+    );
+    assert_eq!(
+        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=parent content=Go</SYSTEM_MESSAGE>"
+        })
+    );
+
+    // Start(Nested) (act index 2, no live item)
+    world.step(Do(Start(Nested)));
+    assert_eq!(
+        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": { "Role": "nested", "Prompt": "Go", "toolSummary": "Call 2" }
+            }]
+        })
+    );
+    assert_eq!(
+        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Started {\"conversationId\":\"nested\"}."
+        })
+    );
+    assert_eq!(
+        world.step(Write(Nested)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=child content=Go</SYSTEM_MESSAGE>"
+        })
+    );
+
+    // Message(Parent, Child) delivered (act index 3)
+    world.step(Do(Message(Parent, Child)));
+    assert_eq!(world.acts[3].delivery_end, 4);
+    match world.step(Live).0.unwrap() {
+        LiveItem::Call {
+            kind,
+            index,
+            result,
+        } => {
+            assert_eq!(kind.name(), "send_message");
+            assert_eq!(result, 4);
+            assert_eq!(
+                kind.args(index),
+                json!({ "Recipient": "child", "Message": "More", "toolSummary": "Call 3" })
+            );
+        }
+        other => panic!("expected LiveItem::Call, got {other:?}"),
+    }
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "send_message",
+                "args": { "Recipient": "child", "Message": "More", "toolSummary": "Call 3" }
+            }]
+        })
+    );
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({ "type": "GENERIC", "status": "DONE", "content": "Sent." })
+    );
+    assert_eq!(
+        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=parent content=More</SYSTEM_MESSAGE>"
+        })
+    );
+
+    // Answer(Nested) normal (act index 4) and DoIdleAnswer(Child) (act index 5)
+    world.step(Do(Answer(Nested)));
+    assert_eq!(
+        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=nested content=Answer 1</SYSTEM_MESSAGE>"
+        })
+    );
+    world.step(DoIdleAnswer(Child));
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=system content=Subagent child has gone idle. This was the subagent's most recent response: Answer 2</SYSTEM_MESSAGE>"
+        })
+    );
+
+    // DoCanceled (act index 6), then Prompt 2 with stop notice (act index 7)
+    world.step(DoCanceled);
+    assert_eq!(world.step(Live).0, Some(LiveItem::Interrupt));
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "CANCELED",
+            "content": "partial",
+            "tool_calls": []
+        })
+    );
+    world.step(Do(Prompt));
+    assert_eq!(world.step(Live).0, Some(LiveItem::Prompt(2)));
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nPrompt 2\n</USER_REQUEST>"
+        })
+    );
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=system content=All your subagents were stopped.</SYSTEM_MESSAGE>"
+        })
+    );
+
+    // Message(Parent, Nested) cut off (act index 8): delivery_end == 0, no line on Nested
+    world.step(Do(Message(Parent, Nested)));
+    assert_eq!(world.acts[8].delivery_end, 0);
+    assert!(world.lines[Nested as usize].is_empty());
+    world.step(Live);
+    world.step(Write(Parent));
+    world.step(Write(Parent));
+
+    // Kill(Parent, Child) (act index 9)
+    world.step(Do(Kill(Parent, Child)));
+    match world.step(Live).0.unwrap() {
+        LiveItem::Call {
+            kind,
+            index,
+            result,
+        } => {
+            assert_eq!(kind.name(), "manage_subagents");
+            assert_eq!(result, 12);
+            assert_eq!(
+                kind.args(index),
+                json!({ "Action": "kill", "ConversationIds": ["child"], "toolSummary": "Call 9" })
+            );
+        }
+        other => panic!("expected LiveItem::Call, got {other:?}"),
+    }
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "manage_subagents",
+                "args": { "Action": "kill", "ConversationIds": ["child"], "toolSummary": "Call 9" }
+            }]
+        })
+    );
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({ "type": "GENERIC", "status": "DONE", "content": "Killed." })
+    );
+
+    // Plain Interrupt adds no transcript line; KillAll(Parent) on a fresh world.
+    let mut world = World::default();
+    world.step(Do(Prompt));
+    world.step(Live);
+    world.step(Write(Parent));
+    world.step(Do(Start(Child)));
+    world.step(Live);
+    world.step(Write(Parent));
+    world.step(Write(Parent));
+    world.step(Write(Child));
+    world.step(Do(KillAll(Parent)));
+    match world.step(Live).0.unwrap() {
+        LiveItem::Call {
+            kind,
+            index,
+            result,
+        } => {
+            assert_eq!(kind.name(), "manage_subagents");
+            assert_eq!(result, 4);
+            assert_eq!(
+                kind.args(index),
+                json!({ "Action": "kill_all", "toolSummary": "Call 2" })
+            );
+        }
+        other => panic!("expected LiveItem::Call, got {other:?}"),
+    }
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{
+                "name": "manage_subagents",
+                "args": { "Action": "kill_all", "toolSummary": "Call 2" }
+            }]
+        })
+    );
+    assert_eq!(
+        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        json!({ "type": "GENERIC", "status": "DONE", "content": "Killed." })
+    );
+    world.step(Do(Interrupt));
+    assert!(world.lines[Parent as usize].is_empty());
+    assert_eq!(world.step(Live).0, Some(LiveItem::Interrupt));
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Samples {
+    passed: usize,
+    failed: usize,
+}
+
+fn sample_rule<'a>(
+    histories: impl IntoIterator<Item = &'a [Step]>,
+    min_samples: usize,
+    max_samples: usize,
+    mut try_one: impl FnMut(&[Step]) -> bool,
+) -> Samples {
+    let mut samples = Samples::default();
+    for history in histories.into_iter().take(max_samples) {
+        if samples.failed > 0 && samples.passed + samples.failed >= min_samples {
+            break;
+        }
+        if try_one(history) {
+            samples.passed += 1;
+        } else {
+            samples.failed += 1;
+        }
+    }
+    samples
+}
+
+#[test]
+fn sample_rule_stops_on_first_failure_by_default_and_respects_bounds() {
+    let histories: [&[Step]; 5] = [&[Poll], &[Poll], &[Poll], &[Poll], &[Poll]];
+
+    let mut calls = 0;
+    let first_fail = sample_rule(histories, 1, 10, |_| {
+        calls += 1;
+        false
+    });
+    assert_eq!(
+        first_fail,
+        Samples {
+            passed: 0,
+            failed: 1
+        }
+    );
+    assert_eq!(calls, 1);
+
+    let mut calls = 0;
+    let pass_then_fail = sample_rule(histories, 1, 10, |_| {
+        calls += 1;
+        calls < 3
+    });
+    assert_eq!(
+        pass_then_fail,
+        Samples {
+            passed: 2,
+            failed: 1
+        }
+    );
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let with_min_samples = sample_rule(histories, 4, 10, |_| {
+        calls += 1;
+        !matches!(calls, 3 | 4)
+    });
+    assert_eq!(
+        with_min_samples,
+        Samples {
+            passed: 2,
+            failed: 2
+        }
+    );
+    assert_eq!(calls, 4);
+
+    let mut calls = 0;
+    let all_pass = sample_rule(histories, 1, 3, |_| {
+        calls += 1;
+        true
+    });
+    assert_eq!(
+        all_pass,
+        Samples {
+            passed: 3,
+            failed: 0
+        }
+    );
+    assert_eq!(calls, 3);
+
+    let empty = sample_rule([], 1, 10, |_| panic!("should not be called"));
+    assert_eq!(
+        empty,
+        Samples {
+            passed: 0,
+            failed: 0
+        }
+    );
+}
+
+#[test]
 fn every_defect_reproduces_a_failure() {
-    /// How many histories to play per rule, of those that run into no other one.
+    /// How many histories to play per rule when `AGY_ORDERS_RULE_STATS=1` is set.
     const SAMPLES: usize = 200;
     /// How many to play before calling a rule stale. A broad one can pass hundreds in a row.
     const MAX_SAMPLES: usize = 2000;
-    #[derive(Default)]
-    struct Samples {
-        passed: usize,
-        failed: usize,
-    }
+    let min_samples = if std::env::var_os("AGY_ORDERS_RULE_STATS").is_some_and(|v| v == "1") {
+        SAMPLES
+    } else {
+        1
+    };
     let mut cases = Vec::new();
     for suite in SUITES {
         for_each_case(&suite(), |order, stopped, pacing, numbers| {
@@ -2616,19 +3078,13 @@ fn every_defect_reproduces_a_failure() {
             .collect()
     });
     let play_samples = |rule: Rule| {
-        let mut samples = Samples::default();
-        let of_rule = found.iter().filter(|(of, _)| *of == rule);
-        for (_, history) in of_rule.take(MAX_SAMPLES) {
-            if samples.failed > 0 && samples.passed + samples.failed >= SAMPLES {
-                break;
-            }
-            if try_play(history).is_ok() {
-                samples.passed += 1;
-            } else {
-                samples.failed += 1;
-            }
-        }
-        samples
+        let of_rule = found
+            .iter()
+            .filter(|(of, _)| *of == rule)
+            .map(|(_, history)| history.as_slice());
+        sample_rule(of_rule, min_samples, MAX_SAMPLES, |history| {
+            try_play(history).is_ok()
+        })
     };
     let samples: Vec<(Rule, Samples)> = std::thread::scope(|scope| {
         let workers: Vec<_> = Rule::ALL
