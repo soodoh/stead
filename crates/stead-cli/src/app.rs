@@ -46,6 +46,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
+use stead_protocol::CloseReason;
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::handshake::RejectReason;
@@ -202,6 +203,9 @@ pub enum Effect {
     Copy(String),
     /// Put what a program in a Terminal copied on the user's clipboard.
     CopyForProgram(ClipboardWrite),
+    /// Start the local Steady, which stopped on request. If that fails, tell the app with
+    /// [`App::not_started`].
+    StartSteady,
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -354,6 +358,9 @@ pub(crate) enum ConnectionState {
     Connecting,
     Connected,
     Reconnecting,
+    /// Steady said that it stopped on request. It is reconnected to if it comes back, and
+    /// started only when the user asks.
+    Stopped,
 }
 
 /// What the status line says the open Thread is doing. Unlike the protocol's `ThreadState`, it
@@ -1256,6 +1263,25 @@ impl App {
         self.fail(format!("The browser can't be opened: {reason}"));
     }
 
+    /// Tells the app that an [`Effect::StartSteady`] couldn't be carried out, for this reason.
+    pub fn not_started(&mut self, reason: &str) {
+        // Steady may have come back by other means meanwhile.
+        if self.connection != ConnectionState::Connected {
+            self.connection = ConnectionState::Stopped;
+        }
+        self.fail(format!("Steady wasn't started: {reason}"));
+        self.changed = true;
+    }
+
+    /// Asks for the Steady that stopped on request to be started.
+    fn start_steady(&mut self) -> Vec<Effect> {
+        if self.connection != ConnectionState::Stopped {
+            return Vec::new();
+        }
+        self.connection = ConnectionState::Reconnecting;
+        vec![Effect::StartSteady]
+    }
+
     /// Ends `id` and drops any queued events for it until the ending event arrives.
     pub(super) fn unsubscribe(&mut self, id: SubscriptionId) -> Effect {
         self.pending_endings
@@ -1320,8 +1346,13 @@ impl App {
                 }
                 return effects;
             }
+            ClientEvent::Closed {
+                reason: CloseReason::StoppedOnRequest,
+            } => self.connection = ConnectionState::Stopped,
             ClientEvent::Disconnected => {
-                self.connection = ConnectionState::Reconnecting;
+                if self.connection != ConnectionState::Stopped {
+                    self.connection = ConnectionState::Reconnecting;
+                }
                 self.activity.on_disconnect();
                 self.unanswered.retain(|_, body| {
                     !matches!(
@@ -2473,6 +2504,8 @@ impl App {
             _ => self.quit_asked.take().map(|(action, _)| action),
         };
         match resolution {
+            // Whatever has the focus, and whatever lies over it.
+            Resolution::Action(Action::StartSteady) => self.start_steady(),
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
             Resolution::Action(action) if self.page_state.is_searching => {
                 self.search_action(action)

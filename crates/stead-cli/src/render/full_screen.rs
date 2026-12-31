@@ -45,8 +45,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let mut said = Vec::new();
     let notice = view.notice.map(bars::notice_in_header);
     // The bottom bar, which would say this and the notice, is covered.
-    if view.connection != ConnectionState::Connected {
-        said.push("  reconnecting".yellow());
+    match view.connection {
+        ConnectionState::Connected => {}
+        ConnectionState::Stopped => said.push(format!("  {}", bars::stopped(view)).yellow()),
+        ConnectionState::Connecting | ConnectionState::Reconnecting => {
+            said.push("  reconnecting".yellow());
+        }
     }
     // As on a Pane's border, the status of copy mode or quick select takes the place of the size.
     if let Some(copying) = copying {

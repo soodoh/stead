@@ -74,8 +74,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Terminal
     // A narrow screen's bottom bar, which would say this, is covered.
     let notice = view.notice.filter(|_| is_narrow(size));
     let notice = notice.map(bars::notice_in_header);
-    if view.connection != ConnectionState::Connected {
-        said.push("  reconnecting".yellow());
+    match view.connection {
+        ConnectionState::Connected => {}
+        ConnectionState::Stopped => said.push(format!("  {}", bars::stopped(view)).yellow()),
+        ConnectionState::Connecting | ConnectionState::Reconnecting => {
+            said.push("  reconnecting".yellow());
+        }
     }
     if let Some(copying) = copying {
         said.push("  ".into());
