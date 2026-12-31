@@ -1,7 +1,7 @@
 //! Seam 1 tests for #468: safe process replacement around Background work (deferred profile
 //! settings reload + Apply now, profile switch refusal/wait/restart/cancel/now, Fresh session
 //! refusal/stop/keep, NotReported acting as none) and lost Background work reporting/recovery
-//! (notice + passive Stead note, Subagent auto-resume under setting & 3-in-a-row cap, internal
+//! (notice + note from Stead, Subagent auto-resume under setting & 3-in-a-row cap, internal
 //! resume-any-lost-work option, and owner-stopped work never resuming).
 
 mod common;
@@ -1001,7 +1001,7 @@ fn lost_commands_and_monitors_do_not_resume_and_attach_note_to_next_message() {
     assert!(stead_messages_in(&items).is_empty());
 
     // Next user message carries the Stead note in the same Turn without starting an extra Turn.
-    thread.send("What happened?");
+    thread.send("/tmp/build.log is empty. What happened?");
     let items = thread.wait_for_turns(3);
     assert_eq!(outcomes(&items), [COMPLETED, COMPLETED, COMPLETED]);
     assert_eq!(claude.launches().len(), 2);
@@ -1039,7 +1039,7 @@ fn lost_commands_and_monitors_do_not_resume_and_attach_note_to_next_message() {
         .unwrap();
     let user_item = items
         .iter()
-        .find(|item| matches!(&item.kind, ItemKind::UserMessage { text, sender: None, .. } if text == "What happened?"))
+        .find(|item| matches!(&item.kind, ItemKind::UserMessage { text, sender: None, .. } if text.ends_with("What happened?")))
         .unwrap();
     assert_eq!(stead_item.turn_id, turn_id);
     assert_eq!(user_item.turn_id, turn_id);
@@ -1092,7 +1092,7 @@ fn lost_subagents_resume_under_setting_and_limit_of_three_in_a_row() {
     }
 
     // 2. Setting off (`continue_after_interruption = false`): does NOT resume, state becomes
-    //    `Interrupted`, and passive note rides along with next user message.
+    //    `Interrupted`, and note rides along with next user message.
     {
         let home = Home::new();
         home.configure("[threads]\ncontinue_after_interruption = false");
@@ -1156,6 +1156,17 @@ fn lost_subagents_resume_under_setting_and_limit_of_three_in_a_row() {
         });
         assert_eq!(claude.launches().len(), 4);
         assert_eq!(stead_messages_in(&thread.items()).len(), 3);
+
+        // A Turn of the user's own starts the count over, also with the Subagent still running.
+        thread.send("Go again");
+        thread.wait_for_turns(5);
+        wait_for_thread_index(&home, &thread.thread_id, "subagent active", |rec| {
+            let entries = rec["background_work"]["entries"].as_array()?;
+            (entries.len() == 1).then_some(())
+        });
+        claude.kill_last_holder();
+        thread.wait_for_turns(6);
+        assert_eq!(claude.launches().len(), 6);
     }
 }
 
@@ -1247,7 +1258,7 @@ fn internal_option_resumes_any_lost_work_and_owner_stopped_never_resumes() {
         assert_eq!(claude.launches().len(), 1);
         assert!(stead_messages_in(&thread.items()).is_empty());
 
-        // Sending a new message resumes cleanly and passes the passive note without having resumed.
+        // Sending a new message resumes cleanly and passes the note without having resumed.
         thread.send("Do something else");
         let items = thread.wait_for_turns(2);
         assert_eq!(claude.launches().len(), 2);

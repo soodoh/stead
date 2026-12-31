@@ -618,12 +618,11 @@ pub fn mark_process_stale(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlit
 }
 
 /// Marks the running process of a Thread's current Harness session for immediate replacement
-/// without waiting for Background work, and wakes its runner. Returns whether a running process
-/// was updated.
+/// without waiting for Background work, and wakes its runner.
 pub fn mark_process_replace_now(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<()> {
     let updated = tx
         .prepare_cached(
             "UPDATE harness_sessions SET process_replace_now = 1
@@ -634,7 +633,7 @@ pub fn mark_process_replace_now(
     if updated > 0 {
         tx.wake_harness(thread_id);
     }
-    Ok(updated > 0)
+    Ok(())
 }
 
 /// Clears `process_replace_now` on a Thread's current Harness session if it is set.

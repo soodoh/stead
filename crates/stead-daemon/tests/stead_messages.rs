@@ -552,20 +552,20 @@ fn a_message_from_stead_that_a_stop_from_above_leaves_unread_waits_for_the_user(
 }
 
 #[test]
-fn a_passive_note_waits_without_starting_a_turn_and_attaches_to_the_next_message() {
+fn a_note_waits_without_starting_a_turn_and_attaches_to_the_next_message() {
     let home = Home::new();
     let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("Got it")));
     let internal = Internal::default();
     let _steady = home.start(internal.options(&home));
     let thread = Follower::of_a_new_thread(&home);
 
-    // Queue a passive note on an idle Thread -> must NOT launch or start a Turn.
+    // Queue a note on an idle Thread -> must NOT launch or start a Turn.
     internal.queue_note(&thread, lost_work(), "The dev server stopped.");
     assert_eq!(thread.state(), ThreadState::Idle);
     assert!(claude.launches().is_empty());
     assert!(messages(&thread.items()).is_empty());
 
-    // Sending a user message delivers the passive note in the same Turn, clearly marked as Stead.
+    // Sending a user message delivers the note in the same Turn, clearly marked as Stead.
     thread.send("Hello");
     let items = thread.wait_for_turns(1);
     assert_eq!(outcomes(&items), [COMPLETED]);
@@ -584,8 +584,8 @@ fn a_passive_note_waits_without_starting_a_turn_and_attaches_to_the_next_message
 }
 
 #[test]
-fn a_passive_note_survives_message_withdrawal_and_interrupted_turn_forget() {
-    // 1. Withdrawing a refused message puts its attached passive note back for the next message.
+fn a_note_survives_message_withdrawal_and_interrupted_turn_forget() {
+    // 1. Withdrawing a refused message puts its attached note back for the next message.
     {
         let home = Home::new();
         let (_pi, compacted) = compacting_pi(&home, &["Done"], 0);
@@ -620,7 +620,7 @@ fn a_passive_note_survives_message_withdrawal_and_interrupted_turn_forget() {
         );
     }
 
-    // 2. Interrupting a Turn forgets `InterruptedTurn` without dropping a passive note.
+    // 2. Interrupting a Turn forgets `InterruptedTurn` without dropping a note.
     {
         let home = Home::new();
         let scenario = Scenario::claude()
@@ -641,7 +641,7 @@ fn a_passive_note_survives_message_withdrawal_and_interrupted_turn_forget() {
 
         thread.interrupt();
         thread.wait_for_turns(1);
-        // `InterruptedTurn` was forgotten, and the passive note does not start a Turn on its own.
+        // `InterruptedTurn` was forgotten, and the note does not start a Turn on its own.
         assert_eq!(thread.state(), ThreadState::Interrupted);
 
         thread.send("Next");
@@ -659,8 +659,8 @@ fn a_passive_note_survives_message_withdrawal_and_interrupted_turn_forget() {
 }
 
 #[test]
-fn a_passive_note_rides_along_with_usage_limit_resumes_and_handoff_without_duplication() {
-    // 1. Non-user sender (`ThreadResumeNow`): passive note rides in the single Stead message.
+fn a_note_rides_along_with_usage_limit_resumes_and_handoff_without_duplication() {
+    // 1. Non-user sender (`ThreadResumeNow`): note rides in the single Stead message.
     {
         let home = Home::new();
         let reset_at_secs = (home.now().unix_millis() / 1000) + 300;
@@ -709,7 +709,7 @@ fn a_passive_note_rides_along_with_usage_limit_resumes_and_handoff_without_dupli
         let received = claude.received();
         assert!(
             received.iter().any(|entry| entry == &expected_text),
-            "expected resume_now prompt to include passive note, got {received:?}"
+            "expected resume_now prompt to include note, got {received:?}"
         );
     }
 
@@ -788,11 +788,11 @@ fn a_passive_note_rides_along_with_usage_limit_resumes_and_handoff_without_dupli
         assert_eq!(
             received.last().map(String::as_str),
             Some(expected_text.as_str()),
-            "expected successful scheduled retry prompt to carry passive note, got {received:?}"
+            "expected successful scheduled retry prompt to carry note, got {received:?}"
         );
     }
 
-    // 3. Handoff session with a waiting passive note does NOT duplicate the note into the digest.
+    // 3. Handoff session with a waiting note does NOT duplicate the note into the digest.
     {
         let home = Home::new();
         let claude = FakeClaude::install(
@@ -818,7 +818,7 @@ fn a_passive_note_rides_along_with_usage_limit_resumes_and_handoff_without_dupli
         thread.send("First message");
         thread.wait_for_turns(1);
 
-        // Cross-key profile switch starts a Handoff session, and a passive note waits for the
+        // Cross-key profile switch starts a Handoff session, and a note waits for the
         // next message.
         let req = thread.client.request(RequestBody::ThreadSetOptions {
             thread_id: thread.thread_id.clone(),
@@ -845,7 +845,7 @@ fn a_passive_note_rides_along_with_usage_limit_resumes_and_handoff_without_dupli
         assert_eq!(
             second_prompt.matches("UNIQUE_BG_NOTE_MARKER").count(),
             1,
-            "passive note must appear once in Handoff prompt, never duplicated in digest: {second_prompt}"
+            "note must appear once in Handoff prompt, never duplicated in digest: {second_prompt}"
         );
     }
 }

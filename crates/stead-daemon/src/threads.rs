@@ -331,13 +331,11 @@ pub fn start_fresh_session(
                 &Command::new(fresh_command_id(now)?, CommandBody::FreshSession),
             )?;
         }
-        let session_index = next_message_session(tx, thread_id)?;
-        add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
     } else {
         leave_session(tx, thread_id, SessionStart::Fresh, now)?;
-        let session_index = next_message_session(tx, thread_id)?;
-        add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
     }
+    let session_index = next_message_session(tx, thread_id)?;
+    add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadFreshSessionStarted))
 }
@@ -687,6 +685,9 @@ pub fn stop_background_work(
             "there is no such active Background work on this Thread",
         ));
     }
+    harness_sessions::update_mapping(tx, thread_id, |mapping| {
+        mapping.background_work_stopped(work_id.clone());
+    })?;
     let command = Command::new(
         fresh_command_id(now)?,
         CommandBody::StopBackgroundWork {

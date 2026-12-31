@@ -321,11 +321,7 @@ pub fn settle_pending_switch(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
-    if threads::pending_profile_switch(tx, thread_id)?.is_none() {
-        return Ok(false);
-    }
-    let mapping = harness_sessions::mapping(tx, thread_id)?;
-    if mapping.is_working() || mapping.awaits_background_work(now) {
+    if !replacement::is_switch_due(tx, thread_id, now)? {
         return Ok(false);
     }
     let has_changed = apply_pending_switch(tx, thread_id, profiles, now)?;
@@ -354,25 +350,15 @@ pub fn apply_pending_switch(
     };
     let session = harness_sessions::current(tx, thread_id)?;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
-    if let Some(slug) = &pending.profile {
-        match profiles.find(slug) {
-            Ok(profile) if !profile.settings.enabled => {
-                let text = format!(
-                    "Cancelled the waiting switch to profile `{slug}` because that profile is \
-                     turned off."
-                );
-                super::add_notice(tx, thread_id, NoticeLevel::Warning, &text, now)?;
-                return Ok(true);
-            }
-            Err(error) => {
-                let text = format!("Cancelled the waiting switch to profile `{slug}`: {error}.");
-                super::add_notice(tx, thread_id, NoticeLevel::Warning, &text, now)?;
-                return Ok(true);
-            }
-            Ok(_) => {}
-        }
-    }
-    match changed(&before, pending, &session, is_leaving, profiles) {
+    let is_turned_off = |slug: &String| {
+        let profile = profiles.find(slug);
+        profile.is_ok_and(|profile| !profile.settings.enabled)
+    };
+    let switched = match pending.profile.clone().filter(is_turned_off) {
+        Some(slug) => Err(ProfileError::TurnedOff(slug).into()),
+        None => changed(&before, pending, &session, is_leaving, profiles),
+    };
+    match switched {
         Ok(changed) => {
             apply_changed(tx, &before, changed, &session, profiles, now)?;
             Ok(true)

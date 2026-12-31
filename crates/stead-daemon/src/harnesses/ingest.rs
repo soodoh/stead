@@ -368,10 +368,11 @@ fn record_events_with_checkpoints(
         if had_work && !has_work {
             state.background_work_ended(now);
         }
-        // A completed Turn isn't over yet while work runs whose loss would continue it.
-        if (has_completed || (had_work && !state.is_in_turn()))
-            && !(state.has_reported_background_agents()
-                || has_work && threads::resume_any_lost_work(tx, thread_id)?)
+        // What the agent went on with isn't over yet while work runs whose loss would have it go on
+        // again. A Turn of the user's own starts over anyway.
+        if (has_completed && turn_was_owner)
+            || (has_completed || (had_work && !state.is_in_turn()))
+                && !state.loss_resumes(threads::resume_any_lost_work(tx, thread_id)?)
         {
             threads::set_recoveries(tx, thread_id, 0)?;
         }
@@ -683,18 +684,11 @@ fn apply_updates(
         outbox::push(tx, thread_id, &command)?;
     }
     queue::put_back(tx, thread_id, &updates.requeued, now)?;
-    if !updates.requeued_notes.is_empty() {
-        let archived = threads::is_archived(tx, thread_id)?;
-        for note_id in &updates.requeued_notes {
-            if archived {
-                db_stead_messages::drop_item(tx, thread_id, note_id)?;
-            } else {
-                db_stead_messages::put_back(tx, thread_id, note_id)?;
-            }
-        }
+    for item_id in &updates.unread_from_stead {
+        db_stead_messages::put_back(tx, thread_id, item_id)?;
     }
-    for note_id in &updates.confirmed_notes {
-        db_stead_messages::drop_item(tx, thread_id, note_id)?;
+    for item_id in &updates.read_from_stead {
+        db_stead_messages::drop_item(tx, thread_id, item_id)?;
     }
     if updates.withdrawal_settled {
         tx.withdrawal_settled();
@@ -1112,18 +1106,19 @@ fn settle(
         Some(SessionStart::Handoff {
             reason: HandoffReason::Rewind
         })
-    );
+    ) || outbox::has_rewind(tx, thread_id)?
+        || harness_sessions::current(tx, thread_id)?
+            .pending_rewind
+            .is_some();
     let is_stopped_by_user = was_stopping || is_fresh_stop;
     let has_lost_work = !lost_work.is_empty()
         && !is_archived
         && !matches!(end, ProcessEnd::NeverStarted | ProcessEnd::NeverCameUp);
-    let has_lost_agents = state.has_reported_background_agents();
-    let resume_any_lost_work = has_lost_work && threads::resume_any_lost_work(tx, thread_id)?;
     let lost_work_resumes = has_lost_work
         && !is_stopped_by_user
         && !is_rewind
         && !had_pending_fresh
-        && (has_lost_agents || resume_any_lost_work);
+        && state.loss_resumes(threads::resume_any_lost_work(tx, thread_id)?);
     let (keep, outcome) = if was_stopping && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
         (Keep::Everything, interrupted(InterruptReason::User))
@@ -1231,6 +1226,10 @@ fn settle(
         // The queued messages would fail to start it too, one after another.
         queue::hold(tx, thread_id, now)?;
     }
+    for item_id in &given_up {
+        // The agent may never have got the notes in it, and only Stead can tell it again.
+        db_stead_messages::put_back_notes(tx, thread_id, item_id)?;
+    }
     let resumed = if goes_on {
         recovery::go_on(tx, thread_id, &given_up, profiles, now)?
     } else {
@@ -1246,9 +1245,9 @@ fn settle(
             text: lost_work_note(&lost_work, was_stopping),
         };
         stead_messages::queue_note(tx, thread_id, note)?;
-        if !resumed {
-            attach_notes(tx, thread_id, now)?;
-        }
+    }
+    if !resumed {
+        attach_notes(tx, thread_id, now)?;
     }
     // A Thread that goes on by itself hasn't failed yet.
     if (failed_in_settle || lost_hold.is_some()) && !resumed {
@@ -1297,9 +1296,9 @@ fn describe_background_work(entries: &[BackgroundWork]) -> String {
 }
 
 /// Formats the Thread log `notice` listing the Background work that stopped.
-fn lost_work_notice(entries: &[BackgroundWork], was_stopping: bool) -> String {
+fn lost_work_notice(entries: &[BackgroundWork], is_stopped_by_user: bool) -> String {
     let list = describe_background_work(entries);
-    if was_stopping {
+    if is_stopped_by_user {
         format!("Background work stopped by the user:\n{list}")
     } else {
         format!("Background work stopped when the Harness process ended:\n{list}")
@@ -1310,9 +1309,9 @@ fn lost_work_notice(entries: &[BackgroundWork], was_stopping: bool) -> String {
 fn lost_work_note(entries: &[BackgroundWork], was_stopping: bool) -> String {
     let list = describe_background_work(entries);
     if was_stopping {
-        format!("The user stopped the following background work:\n{list}")
+        format!("The user stopped the following Background work:\n{list}")
     } else {
-        format!("The following background work stopped when the Harness process ended:\n{list}")
+        format!("The following Background work stopped when the Harness process ended:\n{list}")
     }
 }
 
@@ -4403,20 +4402,40 @@ mod tests {
     }
 
     #[test]
-    fn fresh_session_stop_exit_race_never_resumes_and_waiting_for_reset_does_not_mark_interrupted()
-    {
+    fn lost_work_resumes_only_when_the_user_would_want_it_and_the_agent_is_told_until_it_knows() {
         use stead_harness::{
             BackgroundWork as HarnessBg, BackgroundWorkId as HarnessBgId,
             BackgroundWorkKind as HarnessBgKind, BackgroundWorkReport as HarnessBgReport,
             Timestamp as HarnessTimestamp,
         };
+        use stead_protocol::thread::BackgroundWorkId;
 
-        // 1. A Fresh session or a Rewind whose process is lost before Steady ends it never resumes.
-        //    The log has what stopped, and only an agent that keeps its context is told.
-        let rewound = SessionStart::Handoff {
-            reason: HandoffReason::Rewind,
+        // 1. The agent never goes on by itself after a Fresh session, a Rewind, or once the user has
+        //    stopped the work, whatever ends the process. The log has what stopped, and only an
+        //    agent that keeps its context is told.
+        type Before = fn(&mut WriteTx<'_>, &ThreadId) -> rusqlite::Result<()>;
+        let fresh: Before =
+            |tx, thread_id| threads::set_next_session(tx, thread_id, Some(SessionStart::Fresh));
+        let rewound: Before = |tx, thread_id| {
+            let start = SessionStart::Handoff {
+                reason: HandoffReason::Rewind,
+            };
+            threads::set_next_session(tx, thread_id, Some(start))
         };
-        for (start, is_told) in [(SessionStart::Fresh, false), (rewound, true)] {
+        let rewound_by_claude: Before = |tx, thread_id| {
+            harness_sessions::set_pending_rewind(tx, thread_id, Some(&Anchor::claude_uuid("a1")))
+        };
+        let stopped: Before = |tx, thread_id| {
+            harness_sessions::update_mapping(tx, thread_id, |mapping| {
+                mapping.background_work_stopped(BackgroundWorkId::new("sub-1"));
+            })
+        };
+        for (before, is_told) in [
+            (fresh, false),
+            (rewound, true),
+            (rewound_by_claude, true),
+            (stopped, true),
+        ] {
             let fixture = Fixture::new();
             start_test_claude_process(&fixture, "sess-fresh-race");
             fixture.record(vec![EventKind::BackgroundWorkChanged {
@@ -4429,8 +4448,8 @@ mod tests {
                     }],
                 },
             }]);
-            fixture.write(|tx, thread_id, profiles| {
-                threads::set_next_session(tx, thread_id, Some(start))?;
+            fixture.write(move |tx, thread_id, profiles| {
+                before(tx, thread_id)?;
                 end_process(tx, thread_id, ProcessEnd::HolderLost, profiles, at(3_000))
             });
             let (state, has_stead, notices) = fixture
@@ -4452,7 +4471,42 @@ mod tests {
             assert_eq!(notices.len(), 1);
         }
 
-        // 2. Losing a Subagent while WaitingForReset must not leave sticky Interrupted once
+        // 2. When the next process is lost too, before the agent is known to have got the message
+        //    that says so, the message after that says it again.
+        {
+            let fixture = Fixture::new();
+            start_test_claude_process(&fixture, "sess-lost-twice");
+            fixture.record(vec![EventKind::BackgroundWorkChanged {
+                report: HarnessBgReport::Reported {
+                    entries: vec![HarnessBg {
+                        id: HarnessBgId("sub-1".to_owned()),
+                        kind: HarnessBgKind::Subagent,
+                        description: "audit".to_owned(),
+                        started_at: None,
+                    }],
+                },
+            }]);
+            for lost in [3_000, 4_000] {
+                let sent = fixture.write(move |tx, thread_id, profiles| {
+                    end_process(tx, thread_id, ProcessEnd::HolderLost, profiles, at(lost))?;
+                    let sent = outbox::accepted(tx, thread_id)?;
+                    for command in &sent {
+                        let input = Input {
+                            command_id: command.id.clone(),
+                            bytes: b"{}".to_vec(),
+                        };
+                        outbox::record_input(tx, thread_id, &input)?;
+                    }
+                    Ok(sent)
+                });
+                assert_eq!(sent.len(), 1);
+                let told = format!("{:?}", sent[0].body);
+                assert!(told.contains("Continue where you left off"), "{told}");
+                assert!(told.contains("- subagent: audit"), "{told}");
+            }
+        }
+
+        // 3. Losing a Subagent while WaitingForReset must not leave sticky Interrupted once
         //    the usage limit clears.
         {
             let fixture = Fixture::new();

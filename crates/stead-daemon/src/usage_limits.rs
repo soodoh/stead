@@ -38,7 +38,7 @@ use crate::mapper::{MappedEntry, MappingState};
 use crate::notifications::NotificationFact;
 use crate::profile::{ProfileSource, Profiles};
 use crate::threads::messages::{self, Delivery, Message};
-use crate::threads::stead_messages::{self, OPENING, SteadMessage};
+use crate::threads::stead_messages::{self, OPENING, SteadMessage, add_notes};
 use crate::threads::{self as thread_requests, index, lifecycle, queue};
 
 /// Fixed retry delays (2, 5, then 15 minutes) when a scheduled resume hits the usage limit again
@@ -519,15 +519,7 @@ fn fire_one(
         kind: SteadReasonKind::UsageLimitReset,
         threads: Vec::new(),
     }];
-    let waiting_notes = db_stead_messages::waiting_notes(tx, thread_id)?;
-    if !waiting_notes.is_empty() {
-        for note in waiting_notes {
-            text.push_str("\n\n");
-            text.push_str(&note.text);
-            reasons.extend(note.reasons);
-        }
-        db_stead_messages::sent_notes(tx, thread_id, &item_id)?;
-    }
+    add_notes(tx, thread_id, &item_id, &mut text, &mut reasons)?;
     let session_index = thread_requests::next_message_session(tx, thread_id)?;
     let user_entry = MappedEntry {
         turn_id: None,

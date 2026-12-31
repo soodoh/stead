@@ -6,7 +6,7 @@
 use rusqlite::{Connection, params};
 use stead_protocol::thread_log::{ItemId, SteadReason, SteadReasonKind, ThreadId};
 
-use super::{WriteTx, json};
+use super::{WriteTx, json, threads};
 
 /// Names a message from Stead, also after a restart. An id is never used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,7 +31,7 @@ pub fn add(
     add_with_turn(tx, thread_id, message, true)
 }
 
-/// Adds a passive note that rides along with the next message without starting a Turn of its own.
+/// Adds a note that rides along with the next message without starting a Turn of its own.
 /// It fails when there is no such Thread.
 pub fn add_note(
     tx: &mut WriteTx<'_>,
@@ -60,7 +60,7 @@ fn add_with_turn(
     Ok(SteadMessageId(tx.last_insert_rowid()))
 }
 
-/// Whether a Turn-starting message waits for a Thread. Passive notes (`starts_turn = 0`) do not
+/// Whether a Turn-starting message waits for a Thread. Notes (`starts_turn = 0`) do not
 /// count here, because they never start a Turn on their own.
 pub fn any_waiting(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
     connection
@@ -73,7 +73,7 @@ pub fn any_waiting(connection: &Connection, thread_id: &ThreadId) -> rusqlite::R
         .query_row([thread_id.as_str()], |row| row.get(0))
 }
 
-/// The messages that wait for a Thread, Turn-starting ones first and then passive notes, oldest
+/// The messages that wait for a Thread, Turn-starting ones first and then notes, oldest
 /// first within each group.
 pub fn waiting(
     connection: &Connection,
@@ -94,7 +94,7 @@ pub fn waiting(
         .collect()
 }
 
-/// The passive notes waiting for a Thread (`starts_turn = 0`), oldest first.
+/// The notes waiting for a Thread (`starts_turn = 0`), oldest first.
 pub fn waiting_notes(
     connection: &Connection,
     thread_id: &ThreadId,
@@ -126,7 +126,7 @@ pub fn sent(tx: &mut WriteTx<'_>, thread_id: &ThreadId, item_id: &ItemId) -> rus
     Ok(())
 }
 
-/// Records that waiting passive notes (`starts_turn = 0`) went out attached as `item_id`, without
+/// Records that waiting notes (`starts_turn = 0`) went out attached as `item_id`, without
 /// touching other in-flight sent notes.
 pub fn sent_notes(
     tx: &mut WriteTx<'_>,
@@ -141,12 +141,16 @@ pub fn sent_notes(
     Ok(())
 }
 
-/// Has the messages that went out as `item_id`, which the agent never read, wait again.
+/// Has the messages that went out as `item_id`, which the agent never read, wait again. Nothing waits
+/// for an archived Thread, so that drops them.
 pub fn put_back(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     item_id: &ItemId,
 ) -> rusqlite::Result<()> {
+    if threads::is_archived(tx, thread_id)? {
+        return drop_item(tx, thread_id, item_id);
+    }
     tx.prepare_cached(
         "UPDATE stead_messages SET item_id = NULL WHERE thread_id = ?1 AND item_id = ?2",
     )?
@@ -154,7 +158,22 @@ pub fn put_back(
     Ok(())
 }
 
-/// Drops the messages that went out as `item_id` (used when an archived Thread rejects a requeue).
+/// Has the notes among what went out as `item_id` wait again, because its process ended before the
+/// agent is known to have read them. The rest of it isn't to be said twice.
+pub fn put_back_notes(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE stead_messages SET item_id = NULL
+         WHERE thread_id = ?1 AND item_id = ?2 AND starts_turn = 0",
+    )?
+    .execute([thread_id.as_str(), item_id.as_str()])?;
+    Ok(())
+}
+
+/// Drops the messages that went out as `item_id`.
 pub fn drop_item(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,

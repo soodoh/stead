@@ -11,7 +11,9 @@
 //! runs, unless the user stopped the Thread, and the messages that come meanwhile wait for the next
 //! one, but for a steer, which is for the running Turn. When only a profile's settings changed and
 //! reported Background work is running, it waits until that work finishes (unless applied now or
-//! made stale), and messages keep going to the old process meanwhile.
+//! made stale), and messages keep going to the old process meanwhile. A profile switch that waits
+//! for the work isn't made yet, so it is none of [`decide`]'s business until it
+//! [is due](is_switch_due).
 
 use std::collections::BTreeMap;
 
@@ -152,6 +154,19 @@ pub fn decide(situation: &Situation<'_>) -> Replacement {
     } else {
         Replacement::AfterTurn
     }
+}
+
+/// Whether a Thread has a profile switch that waited for its Background work and no longer has to.
+pub fn is_switch_due(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    if threads::pending_profile_switch(connection, thread_id)?.is_none() {
+        return Ok(false);
+    }
+    let mapping = harness_sessions::mapping(connection, thread_id)?;
+    Ok(!mapping.is_working() && !mapping.awaits_background_work(now))
 }
 
 /// Whether a Thread's running process is deferring a profile-settings reload until its reported
@@ -320,11 +335,12 @@ pub fn agenda(
         Replacement::Now | Replacement::Stopped => commands.clear(),
     }
     let has_switch = threads::pending_profile_switch(connection, thread_id)?.is_some();
+    let is_switch_due = is_switch_due(connection, thread_id, now)?;
     Ok(Agenda {
         replacement,
         commands,
         awaits_background_work: has_switch || replacement == Replacement::AfterBackgroundWork,
-        is_switch_due: has_switch && !mapping.is_working() && !mapping.awaits_background_work(now),
+        is_switch_due,
     })
 }
 

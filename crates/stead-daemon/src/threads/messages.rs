@@ -9,7 +9,7 @@ use stead_protocol::thread_log::{
     StoredAttachment, ThreadId,
 };
 
-use super::stead_messages::{AttachedNote, forget_interrupted_turn};
+use super::stead_messages::{AttachedNote, add_notes, forget_interrupted_turn};
 use super::{
     add_item_as, fresh_command_id, fresh_id, index, lifecycle, next_message_session, queue, refuse,
     unknown_thread,
@@ -271,15 +271,7 @@ pub(crate) fn write_and_send(
 ) -> rusqlite::Result<()> {
     let is_from_stead = matches!(sender, Some(MessageSender::Stead { .. }));
     if let Some(MessageSender::Stead { reasons }) = &mut sender {
-        let waiting = stead_messages::waiting_notes(tx, thread_id)?;
-        if !waiting.is_empty() {
-            for note in waiting {
-                text.push_str("\n\n");
-                text.push_str(&note.text);
-                reasons.extend(note.reasons);
-            }
-            stead_messages::sent_notes(tx, thread_id, &id)?;
-        }
+        add_notes(tx, thread_id, &id, &mut text, reasons)?;
     }
     let mut content = attachments::content(tx, &text, &files)?;
     let session_index = match delivery {
@@ -323,10 +315,13 @@ pub(crate) fn write_and_send(
     threads::set_resets_at(tx, thread_id, None)
 }
 
-/// Whether a Harness runs this message as a command of its own. Anything put in front of it would
-/// keep the Harness from that.
+/// Whether a Harness may run this message as a command of its own, which a path isn't. Anything put
+/// in front of it would keep the Harness from that.
 fn is_command(text: &str) -> bool {
-    text.starts_with('/')
+    text.strip_prefix('/').is_some_and(|rest| {
+        let name = rest.split_whitespace().next().unwrap_or_default();
+        rest.starts_with(name) && !name.is_empty() && !name.contains('/')
+    })
 }
 
 /// Writes the notes from Stead that go along with a message to the Thread log.
@@ -522,11 +517,7 @@ fn end_unsent(
                 },
             },
         )?;
-        if threads::is_archived(tx, thread_id)? {
-            stead_messages::drop_item(tx, thread_id, &note_id)?;
-        } else {
-            stead_messages::put_back(tx, thread_id, &note_id)?;
-        }
+        stead_messages::put_back(tx, thread_id, &note_id)?;
     }
     Ok(())
 }

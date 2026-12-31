@@ -1500,7 +1500,7 @@ done
         })
     });
 
-    // The message launches process #2 and delivers the passive LostBackgroundWork Stead note.
+    // The message launches process #2 and delivers the note from Stead.
     if !is_found_by_message {
         assert_eq!(outcomes(&items).len(), 2);
         thread.send("After external");

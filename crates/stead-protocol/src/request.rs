@@ -1061,13 +1061,12 @@ pub enum ProfileSwitchTiming {
 /// process.
 ///
 /// Later work may add variants, so matches outside this crate need a wildcard arm.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FreshSessionBackgroundWork {
-    /// Replace the process, stopping its Background work.
-    #[default]
+    /// Replace the process, stopping its Background work. A client offers this first.
     Stop,
     /// Keep the running process and its Background work, clearing only the conversation with the
     /// Harness's native Fresh session command.

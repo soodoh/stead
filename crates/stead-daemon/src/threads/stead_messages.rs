@@ -24,11 +24,11 @@ pub use crate::database::stead_messages::{SteadMessage, SteadMessageId, withdraw
 /// How every message from Stead starts, so that the agent doesn't take it for the user's.
 pub const OPENING: &str = "[Stead] This is an automatic message, not from the user.";
 
-/// Separator placed between an attached passive Stead note and the user's message on the wire, so
+/// Separator placed between an attached note from Stead and the user's message on the wire, so
 /// the note never reads as the user's own words.
 pub const USER_MESSAGE_FOLLOWS: &str = "[Stead] The user's message follows:";
 
-/// Passive Stead notes taken out of the queue to ride along with the next message without starting
+/// Notes from Stead taken out of the queue to ride along with the next message without starting
 /// a Turn of their own.
 pub(super) struct AttachedNote {
     pub item_id: ItemId,
@@ -67,7 +67,7 @@ pub fn queue(
     Ok(id)
 }
 
-/// Queues a passive note from Stead that rides along with the next message, whoever sends it,
+/// Queues a note from Stead that rides along with the next message, whoever sends it,
 /// without starting a Turn of its own.
 ///
 /// The note's text is what comes after the [`OPENING`]. It fails when there is no such Thread.
@@ -104,11 +104,8 @@ pub(super) fn take(
 ) -> rusqlite::Result<Message> {
     let mut text = OPENING.to_owned();
     let mut reasons = Vec::new();
-    for message in db_stead_messages::waiting(tx, thread_id)? {
-        text.push_str("\n\n");
-        text.push_str(&message.text);
-        reasons.extend(message.reasons);
-    }
+    let waiting = db_stead_messages::waiting(tx, thread_id)?;
+    append(waiting, &mut text, &mut reasons);
     let id = ItemId::new(fresh_id(now)?.to_string());
     db_stead_messages::sent(tx, thread_id, &id)?;
     Ok(Message {
@@ -119,26 +116,46 @@ pub(super) fn take(
     })
 }
 
-/// Takes all waiting passive notes (`starts_turn = 0`) for a Thread so they ride along with the
+/// Adds what waits to the text of a message from Stead, and to its reasons.
+fn append(waiting: Vec<SteadMessage>, text: &mut String, reasons: &mut Vec<SteadReason>) {
+    for message in waiting {
+        text.push_str("\n\n");
+        text.push_str(&message.text);
+        reasons.extend(message.reasons);
+    }
+}
+
+/// Has the notes that wait for a Thread go out with the message from Stead `item_id`, at the end of
+/// its text.
+pub(crate) fn add_notes(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+    text: &mut String,
+    reasons: &mut Vec<SteadReason>,
+) -> rusqlite::Result<()> {
+    append(
+        db_stead_messages::waiting_notes(tx, thread_id)?,
+        text,
+        reasons,
+    );
+    db_stead_messages::sent_notes(tx, thread_id, item_id)
+}
+
+/// Takes all waiting notes (`starts_turn = 0`) for a Thread so they ride along with the
 /// next non-Stead message without starting a Turn of their own.
 pub(super) fn take_notes(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<Option<AttachedNote>> {
-    let waiting = db_stead_messages::waiting_notes(tx, thread_id)?;
-    if waiting.is_empty() {
-        return Ok(None);
-    }
     let mut text = OPENING.to_owned();
     let mut reasons = Vec::new();
-    for message in waiting {
-        text.push_str("\n\n");
-        text.push_str(&message.text);
-        reasons.extend(message.reasons);
-    }
     let item_id = ItemId::new(fresh_id(now)?.to_string());
-    db_stead_messages::sent_notes(tx, thread_id, &item_id)?;
+    add_notes(tx, thread_id, &item_id, &mut text, &mut reasons)?;
+    if reasons.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(AttachedNote {
         item_id,
         text,

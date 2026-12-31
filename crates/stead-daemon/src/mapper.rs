@@ -89,8 +89,8 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
-    /// Passive Stead note `user_message` items riding along with an `accepted` user message, by
-    /// the same command id.
+    /// The items of the notes from Stead that go along with an `accepted` message of the user's,
+    /// by the same command.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     attached_notes: BTreeMap<CommandId, ItemId>,
     /// Whether a live native `FreshSession` command (`on_background_work = keep`) is pending on
@@ -152,6 +152,9 @@ pub struct MappingState {
     /// What is known about the running process's Background work.
     #[serde(skip_serializing_if = "is_not_reported")]
     background_work: BackgroundWorkReport,
+    /// The entries of `background_work` that the user stopped, and that the Harness still lists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stopped_work: Vec<BackgroundWorkId>,
     /// When the last of the reported Background work ended, until a Turn starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     work_ended_at: Option<Timestamp>,
@@ -636,14 +639,13 @@ pub struct StateUpdates {
     /// The items of the withdrawn messages that go back to wait where they came from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requeued: Vec<ItemId>,
-    /// Passive Stead note `item_id`s from an uncommitted scheduled-resume probe that should go
-    /// back to waiting (their rows are in `stead_messages`, not yet in `thread_log`).
+    /// The items of messages from Stead that went out and that the agent never read, but whose
+    /// withdrawal the Thread log doesn't have. They wait again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub requeued_notes: Vec<ItemId>,
-    /// Attached passive Stead note items whose message was echoed or committed, so their
-    /// `stead_messages` rows can be cleaned up.
+    pub unread_from_stead: Vec<ItemId>,
+    /// The items of messages from Stead that the agent has got, so none can wait again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub confirmed_notes: Vec<ItemId>,
+    pub read_from_stead: Vec<ItemId>,
     /// Whether it became known what came of taking a message back.
     #[serde(skip_serializing_if = "is_false")]
     pub withdrawal_settled: bool,
@@ -690,8 +692,8 @@ impl StateUpdates {
             && self.withdrawn.is_empty()
             && self.resent.is_empty()
             && self.requeued.is_empty()
-            && self.requeued_notes.is_empty()
-            && self.confirmed_notes.is_empty()
+            && self.unread_from_stead.is_empty()
+            && self.read_from_stead.is_empty()
             && !self.withdrawal_settled
             && self.requests.is_empty()
             && !self.owner_activity
@@ -770,7 +772,7 @@ impl MappingState {
         self.accepted.values()
     }
 
-    /// Every un-echoed `user_message` item (both accepted messages and passive Stead notes riding
+    /// Every un-echoed `user_message` item (both accepted messages and notes from Stead riding
     /// along with them), so session transitions move them together.
     pub fn waiting_items(&self) -> impl Iterator<Item = &ItemId> {
         self.accepted.values().chain(self.attached_notes.values())
@@ -839,7 +841,7 @@ impl MappingState {
         self.accepted.insert(command_id, item_id);
     }
 
-    /// Records that Steady accepted a message with a passive Stead note attached, wrote both
+    /// Records that Steady accepted a message with a note from Stead attached, wrote both
     /// `user_message` items and will send them together under `command_id`.
     pub fn user_message_accepted_with_note(
         &mut self,
@@ -866,7 +868,7 @@ impl MappingState {
         self.accepted.get(command_id)
     }
 
-    /// Removes and returns any passive Stead note attached to `command_id`.
+    /// Removes and returns any note from Stead attached to `command_id`.
     pub fn take_attached_note(&mut self, command_id: &CommandId) -> Option<ItemId> {
         self.attached_notes.remove(command_id)
     }
@@ -1084,7 +1086,7 @@ impl MappingState {
     }
 
     /// Discards an armed scheduled-resume probe whose command was taken back before reaching the
-    /// Harness (or that was already refused), returning its item id so any passive Stead notes
+    /// Harness (or that was already refused), returning its item id so any notes from Stead
     /// attached to it can be put back to wait.
     pub fn discard_scheduled_resume(&mut self) -> Option<ItemId> {
         self.scheduled_resume.take().map(|probe| probe.item_id)
@@ -1235,6 +1237,20 @@ impl MappingState {
         !self.background_entries().is_empty()
     }
 
+    /// Records that the user asked to stop an entry of the Background work.
+    pub fn background_work_stopped(&mut self, id: BackgroundWorkId) {
+        self.stopped_work.push(id);
+    }
+
+    /// Whether the agent is to go on by itself if the process is lost with its Background work:
+    /// because of an agent among it, or `any` of it, unless the user stopped that.
+    pub fn loss_resumes(&self, any: bool) -> bool {
+        let mut entries = self.background_entries().iter();
+        entries.any(|entry| {
+            (any || is_background_agent(entry)) && !self.stopped_work.contains(&entry.id)
+        })
+    }
+
     /// Records that the last of the reported Background work ended.
     pub fn background_work_ended(&mut self, now: Timestamp) {
         self.work_ended_at = Some(now);
@@ -1258,18 +1274,12 @@ impl MappingState {
         !self.background_entries().is_empty() || self.has_earlier_turn_subagent()
     }
 
-    /// Whether the running Harness explicitly reports running background agents (Subagents or
-    /// anything other than a command or monitor). Returns `false` when Background work is
-    /// [`BackgroundWorkReport::NotReported`].
-    pub fn has_reported_background_agents(&self) -> bool {
-        self.background_entries().iter().any(is_background_agent)
-    }
-
     /// Whether agents work in the background: Subagents, or anything else that isn't just a command
     /// or a monitor. A Subagent that outlived the Turn that started it is among them, also on a
     /// Harness that doesn't report it as such.
     pub fn has_background_agents(&self) -> bool {
-        self.has_reported_background_agents() || self.has_earlier_turn_subagent()
+        self.background_entries().iter().any(is_background_agent)
+            || self.has_earlier_turn_subagent()
     }
 
     /// Whether a running Subagent has outlived the Turn that started it (either no visible Turn
@@ -1975,6 +1985,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 if self.event.scope.is_none() {
                     let report = wire_background_work_report(report);
                     self.state.background_work = report.clone();
+                    let mut stopped = std::mem::take(&mut self.state.stopped_work);
+                    let entries = self.state.background_entries();
+                    stopped.retain(|id| entries.iter().any(|entry| entry.id == *id));
+                    self.state.stopped_work = stopped;
                     self.updates.background_work = Some(report);
                 }
             }
@@ -2546,7 +2560,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return false;
         }
         let probe = self.state.scheduled_resume.take().expect("checked above");
-        self.updates.confirmed_notes.push(probe.item_id);
+        self.updates.read_from_stead.push(probe.item_id);
         self.entries.extend(probe.buffered);
         self.state.usage_limited = false;
         self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
@@ -2571,7 +2585,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// clearing its Turn state if it owned the open Turn.
     fn discard_cancelled_probe(&mut self, probe: ScheduledResumeProbe) {
         self.updates.withdrawn.push(probe.command_id);
-        self.updates.requeued_notes.push(probe.item_id);
+        self.updates.unread_from_stead.push(probe.item_id);
         if probe.in_turn {
             self.clear_probe_turn_state();
         }
@@ -2590,7 +2604,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// `waiting_for_reset` and surfacing the refusal to `ingest`.
     fn settle_refused_probe(&mut self, probe: ScheduledResumeProbe) {
         self.updates.withdrawn.push(probe.command_id);
-        self.updates.requeued_notes.push(probe.item_id);
+        self.updates.unread_from_stead.push(probe.item_id);
         if probe.in_turn {
             self.clear_probe_turn_state();
         }
@@ -2620,7 +2634,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.unconfirmed.clear();
         self.state.live.clear_root();
         let log_outcome = self.outcome(outcome);
-        self.updates.confirmed_notes.push(probe.item_id);
+        self.updates.read_from_stead.push(probe.item_id);
         self.entries.extend(probe.buffered);
         self.state.usage_limited = false;
         if matches!(log_outcome, log::TurnOutcome::Interrupted { .. }) || !self.state.is_turn_due()
@@ -2703,7 +2717,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 // buffered entries and fail as usual with no retry. Put back any passive Stead
                 // notes that rode along so the next message still delivers them.
                 self.updates.withdrawn.push(probe.command_id);
-                self.updates.requeued_notes.push(probe.item_id.clone());
+                self.updates.unread_from_stead.push(probe.item_id.clone());
                 self.entries.extend(probe.buffered);
                 self.state.usage_limited = false;
                 if !probe.in_turn {
@@ -2737,7 +2751,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 .partition(|(id, _)| kept.contains(id));
         self.state.attached_notes = waiting_notes;
         // The dropped messages get their Turn as if the Harness had echoed them. Any attached
-        // passive note joins that Turn in the log and is also put back to wait for the next
+        // note joins that Turn in the log and is also put back to wait for the next
         // message so the replacement agent still learns of the lost work.
         for (cmd_id, item_id) in dropped {
             if let Some(note_id) = dropped_notes.remove(&cmd_id) {
@@ -2745,10 +2759,6 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.echoed.push(note_id);
             }
             self.state.echoed.push(item_id);
-        }
-        for note_id in dropped_notes.into_values() {
-            self.updates.requeued.push(note_id.clone());
-            self.state.echoed.push(note_id);
         }
         let has_failed = !self.state.echoed.is_empty();
         if has_failed {
@@ -2773,6 +2783,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.stopping = false;
         self.state.pending_fresh_session = false;
         self.state.work_ended_at = None;
+        self.state.stopped_work.clear();
         self.state.pending_plan_mode = None;
         self.state.pending_access_level = None;
         self.state.asked_models.clear();
@@ -2923,7 +2934,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 // Turn. If the Turn subsequently hits a usage limit, it fails visibly into
                 // `waiting_for_reset`.
                 let item_id = probe.item_id;
-                self.updates.confirmed_notes.push(item_id.clone());
+                self.updates.read_from_stead.push(item_id.clone());
                 self.entries.extend(probe.buffered);
                 self.state.usage_limited = false;
                 self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
@@ -2961,7 +2972,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             // (for example when Interrupt dropped the probe without emitting TurnFinished).
             let probe = self.state.scheduled_resume.take().expect("checked above");
             self.updates.withdrawn.push(probe.command_id);
-            self.updates.requeued_notes.push(probe.item_id);
+            self.updates.unread_from_stead.push(probe.item_id);
             if probe.in_turn && self.state.turn_id.is_some() {
                 // `start_turn` already opened the new Turn's `turn_id` while swallowing
                 // `TurnStarted`; keep that live `turn_id` and emit the missing `TurnStarted`
@@ -3000,7 +3011,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             self.updates.withdrawal_settled |= self.state.withdrawals.remove(command_id).is_some();
             let attached_note = self.state.attached_notes.remove(command_id);
             if let Some(note_id) = &attached_note {
-                self.updates.confirmed_notes.push(note_id.clone());
+                self.updates.read_from_stead.push(note_id.clone());
             }
             let is_owner = self.state.from_stead.as_ref() != Some(&item_id);
             if is_owner {
