@@ -2,34 +2,31 @@
 //! over Steady's single-writer `WriteTx`, shared-transaction atomicity, and `stead-engine` Runs
 //! across database reopens.
 
-use std::cell::{Cell, RefCell};
+#[path = "common/workflow_host.rs"]
+mod workflow_host;
+
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::future::poll_fn;
 use std::path::PathBuf;
-use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use serde_json::{Map, Value, json};
-use stead_daemon::database::{
-    Database, MIGRATIONS, WriteTx, environment_index, outbox, threads, workflows,
-};
+use stead_daemon::database::{Database, MIGRATIONS, environment_index, outbox, threads, workflows};
 use stead_daemon::needs_you::{self, Content, Kind, NewItem, Owner};
 use stead_daemon::settings::{
     registry as settings_registry, sections::Workflows as WorkflowsConfig,
 };
 use stead_engine::{
     CallKind, CallOutcome, CallRecord, ClockKey, ClockRead, ClockSource, ConcurrencyPlace,
-    ConsoleLevel, ConsoleLine, ConsoleLog, DeletedKeyReceipt, Engine, ExecOutput, ExecRequest,
-    HostError, JournalStore, JsError, JsErrorKind, LoadedFolder, MetadataChange, MetadataUpdate,
-    NewRun, PoolPlace, Retrying, Run, RunEnd, RunError, RunId, RunOutcome, RunState, RunSubject,
-    RunsFilter, Settled, StackFrame, StoreEntry, TimeZone, Timer, TimerTarget, VersionHash,
-    VersionSource, WorkflowHost, load_folder,
+    ConsoleLevel, ConsoleLine, ConsoleLog, DeletedKeyReceipt, Engine, ExecOutput, JournalStore,
+    JsError, JsErrorKind, MetadataChange, MetadataUpdate, NewRun, PoolPlace, Retrying, Run, RunEnd,
+    RunError, RunId, RunOutcome, RunState, RunSubject, RunsFilter, Settled, StackFrame, StoreEntry,
+    Timer, TimerTarget, VersionHash, VersionSource, load_folder,
 };
 use stead_harness::{Command, CommandId};
 use stead_protocol::Timestamp;
@@ -37,6 +34,8 @@ use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::thread::{AccessLevel, RunId as ProtocolRunId, Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 use tempfile::{TempDir, tempdir};
+
+use workflow_host::{SqliteHost, drive_until, drive_until_call_timer};
 
 const START_MS: i64 = 1_767_225_600_000;
 
@@ -1082,206 +1081,6 @@ fn journal_writes_commit_and_roll_back_atomically_with_thread_outbox_needs_you_a
 // ---------------------------------------------------------------------------
 // `stead-engine` Runs against real SQLite `JournalStore` across database reopens
 // ---------------------------------------------------------------------------
-
-type ExecFuture = Pin<Box<dyn Future<Output = Result<ExecOutput, HostError>>>>;
-type ExecScript = Box<dyn Fn(ExecRequest) -> ExecFuture>;
-
-/// A `WorkflowHost` backed by Steady's real SQLite `Database` (`type Tx<'t> = WriteTx<'t>`),
-/// running `Database::write` off the async thread via `spawn_blocking`.
-struct SqliteHost {
-    db: Arc<Database>,
-    now: Cell<i64>,
-    time_zone: RefCell<TimeZone>,
-    random: Cell<u64>,
-    sleepers: RefCell<Vec<Waker>>,
-    workflows: RefCell<Arc<LoadedFolder>>,
-    resume_after: RefCell<Vec<Duration>>,
-    next_run: Cell<u32>,
-    tx_count: Cell<u64>,
-    woken: RefCell<Vec<RunId>>,
-    exec: RefCell<ExecScript>,
-    execs: RefCell<Vec<ExecRequest>>,
-}
-
-impl SqliteHost {
-    fn new(db: Database, now: i64, folder: LoadedFolder) -> Self {
-        Self {
-            db: Arc::new(db),
-            now: Cell::new(now),
-            time_zone: RefCell::new(TimeZone::UTC),
-            random: Cell::new(0),
-            sleepers: RefCell::default(),
-            workflows: RefCell::new(Arc::new(folder)),
-            resume_after: RefCell::new(
-                WorkflowsConfig::default()
-                    .resume_after
-                    .into_iter()
-                    .map(|span| span.0)
-                    .collect(),
-            ),
-            next_run: Cell::new(0),
-            tx_count: Cell::new(0),
-            woken: RefCell::default(),
-            exec: RefCell::new(Box::new(|request| {
-                let text = request.args.join(" ");
-                Box::pin(async move {
-                    Ok(ExecOutput {
-                        code: Some(0),
-                        stdout: text,
-                        ..ExecOutput::default()
-                    })
-                })
-            })),
-            execs: RefCell::default(),
-        }
-    }
-
-    fn advance(&self, by: Duration) {
-        let millis = i64::try_from(by.as_millis()).expect("test duration fits i64");
-        self.now.set(self.now.get() + millis);
-        for waker in self.sleepers.take() {
-            waker.wake();
-        }
-    }
-
-    fn set_resume_after(&self, waits: Vec<Duration>) {
-        *self.resume_after.borrow_mut() = waits;
-    }
-
-    fn take_woken(&self) -> Vec<RunId> {
-        self.woken.take()
-    }
-
-    fn script_exec<F>(&self, script: impl Fn(ExecRequest) -> F + 'static)
-    where
-        F: Future<Output = Result<ExecOutput, HostError>> + 'static,
-    {
-        *self.exec.borrow_mut() = Box::new(move |request| Box::pin(script(request)));
-    }
-
-    fn execs(&self) -> Vec<ExecRequest> {
-        self.execs.borrow().clone()
-    }
-}
-
-impl WorkflowHost for SqliteHost {
-    type JournalError = rusqlite::Error;
-    type Tx<'t> = WriteTx<'t>;
-
-    async fn transact<T: Send + 'static>(
-        &self,
-        work: impl for<'t> FnOnce(&mut WriteTx<'t>) -> Result<T, rusqlite::Error> + Send + 'static,
-    ) -> Result<T, rusqlite::Error> {
-        let db = Arc::clone(&self.db);
-        let result = tokio::task::spawn_blocking(move || db.write(work))
-            .await
-            .expect("sqlite writer task did not panic");
-        self.tx_count.set(self.tx_count.get() + 1);
-        result
-    }
-
-    fn now(&self) -> i64 {
-        self.now.get()
-    }
-
-    fn time_zone(&self) -> TimeZone {
-        self.time_zone.borrow().clone()
-    }
-
-    async fn sleep_until(&self, due: i64) {
-        poll_fn(|cx| {
-            if self.now.get() >= due {
-                return Poll::Ready(());
-            }
-            self.sleepers.borrow_mut().push(cx.waker().clone());
-            Poll::Pending
-        })
-        .await;
-    }
-
-    fn random(&self) -> f64 {
-        let state = self.random.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        self.random.set(state);
-        let mut bits = state;
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        bits ^= bits >> 31;
-        (bits >> 11) as f64 / (1_u64 << 53) as f64
-    }
-
-    fn workflows(&self) -> Arc<LoadedFolder> {
-        Arc::clone(&self.workflows.borrow())
-    }
-
-    fn resume_after(&self) -> Vec<Duration> {
-        self.resume_after.borrow().clone()
-    }
-
-    fn new_run_id(&self) -> RunId {
-        let n = self.next_run.get() + 1;
-        self.next_run.set(n);
-        RunId::new(format!("auto-{n}"))
-    }
-
-    fn wake(&self, run: &RunId) {
-        self.woken.borrow_mut().push(run.clone());
-    }
-
-    async fn stop_agents(&self, _run: &RunId) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    async fn exec(&self, request: ExecRequest) -> Result<ExecOutput, HostError> {
-        self.execs.borrow_mut().push(request.clone());
-        let fut = (self.exec.borrow())(request);
-        fut.await
-    }
-}
-
-/// Drives `id` until `ready` observes the expected committed SQLite state, then drops the live
-/// drive future so the caller can close and reopen the database or advance the clock.
-async fn drive_until(
-    host: &SqliteHost,
-    engine: &Engine<SqliteHost>,
-    id: &RunId,
-    mut ready: impl FnMut(&rusqlite::Connection) -> rusqlite::Result<bool>,
-) {
-    let mut drive = pin!(engine.drive(id));
-    poll_fn(|cx| {
-        match drive.as_mut().poll(cx) {
-            Poll::Ready(result) => panic!("expected Run `{id}` to keep waiting, got {result:?}"),
-            Poll::Pending => {}
-        }
-        if host.db.read(&mut ready).unwrap() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-}
-
-/// Drives `id` until a durable `TimerTarget::Call` for `call` is committed in SQLite and the Run
-/// is in `RunState::Waiting`.
-async fn drive_until_call_timer(
-    host: &SqliteHost,
-    engine: &Engine<SqliteHost>,
-    id: &RunId,
-    call: &str,
-) {
-    let target = TimerTarget::Call {
-        run: id.clone(),
-        call: call.to_owned(),
-    };
-    drive_until(host, engine, id, move |conn| {
-        let waiting = workflows::run(conn, id)?.is_some_and(|r| r.state == RunState::Waiting);
-        let armed = workflows::due_timers(conn, i64::MAX)?
-            .iter()
-            .any(|t| t.target == target);
-        Ok(waiting && armed)
-    })
-    .await;
-}
 
 /// Drives `id` until it is queued (unheld) in `pool` and in `RunState::Waiting`.
 async fn drive_until_pool_queued(

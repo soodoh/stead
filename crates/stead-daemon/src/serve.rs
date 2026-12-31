@@ -53,6 +53,7 @@ use crate::upgrade::descriptors::Inherited;
 use crate::usage_limits;
 use crate::view_activity::ViewActivityTracker;
 use crate::web::{BoundAddress, WebListener};
+use crate::workflows;
 use crate::worktrees::cleanup::Cleaner;
 use crate::worktrees::{self, Worktrees};
 
@@ -250,6 +251,7 @@ pub fn start_in_process(
             view_activity: handles.view_activity,
             sinks: handles.sinks,
             web_address: handles.web_address,
+            workflows: handles.workflows,
             thread: Some(thread),
         });
     }
@@ -273,6 +275,7 @@ pub struct RunningSteady {
     view_activity: Arc<ViewActivityTracker>,
     sinks: Arc<[Box<dyn Sink>]>,
     web_address: BoundAddress,
+    workflows: workflows::Reloader,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -307,6 +310,11 @@ impl RunningSteady {
     pub fn web_address(&self) -> Option<SocketAddr> {
         self.web_address.get()
     }
+
+    /// Has this Steady load the workflows folder again, for tests and in-process callers.
+    pub fn workflows(&self) -> &workflows::Reloader {
+        &self.workflows
+    }
 }
 
 impl Drop for RunningSteady {
@@ -329,16 +337,19 @@ struct StartedHandles {
     view_activity: Arc<ViewActivityTracker>,
     sinks: Arc<[Box<dyn Sink>]>,
     web_address: BoundAddress,
+    workflows: workflows::Reloader,
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
-    // before the Worktree cleanup monitor, the automatic titles monitor, and then the quota
-    // monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
-    // settings' watcher, the Projects monitor, the Worktrees supervisor, the Harnesses and the
-    // Terminals stop before the database closes, and that before the lock is released.
+    // before the workflows folder's monitor, the Worktree cleanup monitor, the automatic titles
+    // monitor, and then the quota monitor, the auto-archive monitor, the usage-limit monitor, the
+    // git status monitor, settings' watcher, the Projects monitor, the Worktrees supervisor, the
+    // Harnesses and the Terminals stop before the database closes, and that before the lock is
+    // released.
     forge: Option<forge::monitor::Monitor>,
+    workflows: Option<workflows::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
     titles: Option<titles::Monitor>,
     attachments: Option<attachments::Monitor>,
@@ -429,6 +440,7 @@ impl Steady {
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
+            workflows: None,
             worktrees_cleanup: None,
             notify: None,
             titles: None,
@@ -847,12 +859,22 @@ impl Recovery for Steady {
             &self.notify_notifier,
             notify_notifications,
         )?);
+        self.workflows = Some(workflows::Monitor::start(workflows::Context {
+            database: Arc::clone(database),
+            clock: Arc::clone(&self.options.clock),
+            settings: self.profiles().settings,
+            variables: Arc::clone(&self.options.variables),
+            upgrader: Arc::clone(&self.upgrader),
+            paths: self.paths.clone(),
+            steady_binary: self.options.steady_binary.clone(),
+        })?);
         Ok(())
     }
 
     fn accept(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
         let settings = self.settings.as_ref().expect("the settings are loaded");
+        let workflows = self.workflows.as_ref().expect("the work is resumed");
         let terminals = Arc::clone(
             self.terminals
                 .as_ref()
@@ -925,6 +947,7 @@ impl Recovery for Steady {
                 view_activity: Arc::clone(&self.view_activity),
                 sinks: Arc::clone(&self.sinks),
                 web_address: web.address(),
+                workflows: workflows.reloader(),
             });
         }
         listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)

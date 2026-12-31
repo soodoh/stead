@@ -1,6 +1,7 @@
 //! Git operations for Projects: resolving any directory inside a repository or one of its
 //! worktrees to the main repository path, extracting and normalising remote URLs, parsing clone
-//! sources, and cloning repositories. `run_cancellable` also runs other programs.
+//! sources, and cloning repositories. `run_cancellable` and
+//! `output_cancellable` also run other programs.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -704,17 +705,52 @@ pub(crate) fn output_guarded(
     child.wait_with_output()
 }
 
-/// Runs `command` in a process group of its own, which is killed once `deadline` has passed or
-/// `is_stopping`, and returns its stdout if `capture_stdout`. `upgrader` is held off while the
-/// process starts. An error message names it as `label`.
+/// Runs `command` as [`output_cancellable`] does, and returns its stdout if `capture_stdout`. A
+/// command that fails is an error, with what it wrote to stderr.
 pub(crate) fn run_cancellable(
-    mut command: Command,
+    command: Command,
     label: &str,
     deadline: Option<Instant>,
     capture_stdout: bool,
     upgrader: Option<&Upgrader>,
     is_stopping: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
+    let output = output_cancellable(
+        command,
+        label,
+        deadline,
+        capture_stdout,
+        upgrader,
+        is_stopping,
+    )?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = redact_credentials(stderr.trim());
+    if reason.is_empty() {
+        return Err(format!("`{label}` failed with {}", output.status));
+    }
+    let mut message = reason.replace('\n', "; ");
+    if message.len() > MAX_GIT_ERROR_LEN {
+        message.truncate(message.floor_char_boundary(MAX_GIT_ERROR_LEN));
+        message.push('…');
+    }
+    Err(format!("`{label}` failed: {message}"))
+}
+
+/// Runs `command` in a process group of its own, which is killed once `deadline` has passed or
+/// `is_stopping`, and returns how it ended and what it wrote, with its stdout only if
+/// `capture_stdout`. `upgrader` is held off while the process starts. An error message names it as
+/// `label`.
+pub(crate) fn output_cancellable(
+    mut command: Command,
+    label: &str,
+    deadline: Option<Instant>,
+    capture_stdout: bool,
+    upgrader: Option<&Upgrader>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<Output, String> {
     command
         .stdout(if capture_stdout {
             Stdio::piped()
@@ -783,20 +819,11 @@ pub(crate) fn run_cancellable(
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
     let stderr = reading.join().unwrap_or_default();
-    if status.success() {
-        return Ok(stdout);
-    }
-    let stderr = String::from_utf8_lossy(&stderr);
-    let reason = redact_credentials(stderr.trim());
-    if reason.is_empty() {
-        return Err(format!("`{label}` failed with {status}"));
-    }
-    let mut message = reason.replace('\n', "; ");
-    if message.len() > MAX_GIT_ERROR_LEN {
-        message.truncate(message.floor_char_boundary(MAX_GIT_ERROR_LEN));
-        message.push('…');
-    }
-    Err(format!("`{label}` failed: {message}"))
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Kills `leader`, which leads its process group and hasn't been waited for, with all its group,

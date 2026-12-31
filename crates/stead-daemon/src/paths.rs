@@ -6,9 +6,10 @@
 //!   without one, holds `steady.sock`, the single-instance lock and the holder sockets;
 //! - the **data directory**, `$XDG_DATA_HOME/stead/`, holds `steady.db`, the secret store,
 //!   the Attachments and the Worktrees;
-//! - the **state directory**, `$XDG_STATE_HOME/stead/`, holds the logs, the holder spools and
-//!   the note of the database's progress;
-//! - the **config directory**, `$XDG_CONFIG_HOME/stead/`, holds `steady.toml`.
+//! - the **state directory**, `$XDG_STATE_HOME/stead/`, holds the logs, the holder spools, the
+//!   note of the database's progress and what Workflows are type-checked with;
+//! - the **config directory**, `$XDG_CONFIG_HOME/stead/`, holds `steady.toml` and the workflows
+//!   folder.
 //!
 //! `STEAD_HOME` puts all four under one root, for a fully isolated Steady: the runtime
 //! directory is the root itself (where `stead-client` looks for `steady.sock`), and the
@@ -38,6 +39,10 @@ const SECRETS_NAME: &str = "secrets.json";
 const LOG_NAME: &str = "steady.log";
 /// Directory under data that Worktrees go in by default.
 const WORKTREES_DIR: &str = "worktrees";
+/// The workflows folder's name, in the config directory.
+const WORKFLOWS_DIR: &str = "workflows";
+/// Directory under state holding what Workflows are type-checked with.
+const WORKFLOW_CHECK_DIR: &str = "workflow-check";
 /// Directory under runtime holding mode-`0600` `{file}` input files for running Terminals.
 const TERMINAL_INPUTS_DIR: &str = "terminal-inputs";
 
@@ -73,9 +78,10 @@ pub struct Paths {
     pub runtime: PathBuf,
     /// Holds `steady.db`, the secret store, the Attachments and the Worktrees.
     pub data: PathBuf,
-    /// Holds the logs, the holder spools and the note of the database's progress.
+    /// Holds the logs, the holder spools, the note of the database's progress and what Workflows
+    /// are type-checked with.
     pub state: PathBuf,
-    /// Holds `steady.toml`.
+    /// Holds `steady.toml` and the workflows folder.
     pub config: PathBuf,
 }
 
@@ -181,6 +187,17 @@ impl Paths {
         self.data.join(WORKTREES_DIR)
     }
 
+    /// The folder that the user's Workflows are in. There may be no such folder, and Steady doesn't
+    /// make it.
+    pub fn workflows(&self) -> PathBuf {
+        self.config.join(WORKFLOWS_DIR)
+    }
+
+    /// Where Steady keeps what it type-checks Workflows with, apart from the Workflows themselves.
+    pub fn workflow_check(&self) -> PathBuf {
+        self.state.join(WORKFLOW_CHECK_DIR)
+    }
+
     /// Directory inside Steady's runtime directory for mode-`0600` `{file}` input files passed to
     /// `terminal_open`.
     pub fn terminal_inputs(&self) -> PathBuf {
@@ -198,6 +215,28 @@ impl Paths {
         create_private_dir(&self.state)?;
         Ok(())
     }
+}
+
+/// `steady_binary`, and the file it leads to when it is a link: what is installed with a `steady`
+/// is beside either.
+pub(crate) fn binary_paths(steady_binary: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![steady_binary.to_path_buf()];
+    if let Ok(canonical) = fs::canonicalize(steady_binary)
+        && canonical != steady_binary
+    {
+        paths.push(canonical);
+    }
+    paths
+}
+
+/// Where the `libexec/stead/` that ships with the `steady` in `bin_dir` can be: under the prefix
+/// of a `<prefix>/bin/steady`, or beside a `steady` in an unpacked archive or Cargo's target
+/// directory.
+pub(crate) fn libexec_dirs(bin_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    [bin_dir.parent(), Some(bin_dir)]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("libexec").join("stead"))
 }
 
 /// Creates `dir` if needed, verifies it is a real directory (not a symlink) owned by this user,
@@ -433,6 +472,8 @@ mod tests {
         assert_eq!(paths.secrets(), PathBuf::from("/d/secrets.json"));
         assert_eq!(paths.log(), PathBuf::from("/s/steady.log"));
         assert_eq!(paths.terminal_inputs(), PathBuf::from("/r/terminal-inputs"));
+        assert_eq!(paths.workflows(), PathBuf::from("/c/workflows"));
+        assert_eq!(paths.workflow_check(), PathBuf::from("/s/workflow-check"));
     }
 
     fn scratch(name: &str) -> PathBuf {
