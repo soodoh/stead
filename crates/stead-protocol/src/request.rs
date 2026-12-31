@@ -579,7 +579,8 @@ pub enum RequestBody {
         thread_id: ThreadId,
     },
     /// Archives a Thread by hand: marks it archived, unpins it, ends all of its Terminals, stops
-    /// its Background work and unfinished Delegated threads, and drops waiting messages from Stead.
+    /// its Background work and unfinished Delegated threads, and drops the messages from Stead
+    /// that wait to start a Turn.
     /// Steady answers [`ResponseBody::ThreadArchived`].
     ThreadArchive {
         /// The Thread.

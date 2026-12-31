@@ -4553,6 +4553,26 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_back_unread_to_an_archived_thread_leaves_only_its_notes() {
+        let fixture = Fixture::new();
+        let left = fixture.write(|tx, thread_id, _| {
+            let message = |text: &str| SteadMessage {
+                reasons: Vec::new(),
+                text: text.to_owned(),
+            };
+            db_stead_messages::add(tx, thread_id, &message("Go on"))?;
+            db_stead_messages::add_note(tx, thread_id, &message("The server stopped"))?;
+            let item_id = ItemId::new("sent");
+            db_stead_messages::sent(tx, thread_id, &item_id)?;
+            threads::set_archived_at(tx, thread_id, Some(at(2_000)))?;
+            db_stead_messages::put_back(tx, thread_id, &item_id)?;
+            db_stead_messages::waiting(tx, thread_id)
+        });
+        let left: Vec<&str> = left.iter().map(|message| message.text.as_str()).collect();
+        assert_eq!(left, ["The server stopped"]);
+    }
+
+    #[test]
     fn double_keep_fresh_session_and_mid_turn_switch_back_stay_consistent() {
         use std::sync::Arc;
 

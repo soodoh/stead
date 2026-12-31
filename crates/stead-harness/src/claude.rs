@@ -1390,7 +1390,11 @@ impl ClaudeAdapter {
     }
 
     fn finish_turn(&mut self, result: wire::TurnResult) {
-        if self.ends_clearing() && !result.is_error {
+        if self.ends_clearing() {
+            if let TurnOutcome::Failed { error } = turn_outcome(result) {
+                let text = format!("Claude couldn't start the Fresh session cleanly: {error}");
+                self.emit_notice(NoticeLevel::Error, text);
+            }
             self.background.discard_empty_turn();
             self.maybe_request_rewind_exit();
             return;

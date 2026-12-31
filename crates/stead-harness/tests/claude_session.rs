@@ -1704,6 +1704,32 @@ fn the_prompt_of_a_fresh_session_is_no_turn_and_the_message_after_it_is() {
 }
 
 #[test]
+fn a_fresh_session_that_claude_reports_an_error_for_gives_a_notice_and_no_turn() {
+    let mut adapter = ready();
+    command(&mut adapter, "cmd-1", CommandBody::FreshSession);
+    let (_, clear) = written(&mut adapter);
+    after(
+        &mut adapter,
+        &[conversation_reset(&clear["uuid"]), init_of(NEW_SESSION)],
+    );
+
+    let failed = json!({"type": "result", "subtype": "success", "is_error": true, "num_turns": 0,
+        "session_id": NEW_SESSION, "result": "a hook failed"});
+    let events = after(&mut adapter, &[failed]);
+
+    let [
+        Event {
+            kind: EventKind::Notice { text, .. },
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(text.ends_with("a hook failed"), "{text}");
+}
+
+#[test]
 fn a_reset_that_stead_didnt_ask_for_moved_by_itself() {
     let mut adapter = ready();
     command(&mut adapter, "cmd-1", CommandBody::FreshSession);

@@ -719,15 +719,13 @@ fn manual_archive_ends_terminals_stops_background_work_and_delegated_and_drops_s
             .unwrap(),
         None
     );
-    assert!(
-        steady
-            .database()
-            .read(|c| db_stead_messages::waiting(c, &thread.id))
-            .unwrap()
-            .iter()
-            .all(|message| message.text.contains("long task")),
-        "only the note on what the archive stopped may wait"
-    );
+    // Only the note on what the archive stopped still waits.
+    let left = steady
+        .database()
+        .read(|c| db_stead_messages::waiting(c, &thread.id))
+        .unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].text.contains("long task"), "{left:?}");
     wait_for("delegated child stopped", || {
         let mapping = steady
             .database()
