@@ -208,6 +208,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                 adapter_state: opening.adapter_state,
                 runs_with: Some(runs_with),
                 stale: false,
+                replace_now: false,
             },
             launched_with,
             awaits_options,
@@ -669,6 +670,7 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
         return Err(RequestError {
             code: ErrorCode::SignInUnsupported,
             message: format!("Stead can't start a TUI of {name} to sign in with"),
+            details: None,
         });
     }
     let request = SignInLaunchRequest {
@@ -678,12 +680,14 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
     HarnessAdapter::without_session(profile.harness)
         .sign_in_launch_spec(&request)
         .and_then(|launch| spawn_spec(launch, request.profile.home_dir.as_deref()))
-        .map_err(|error| RequestError {
-            code: match error {
-                LaunchError::Unsupported(_) => ErrorCode::SignInUnsupported,
-                _ => ErrorCode::ProfileUnavailable,
-            },
-            message: format!("Stead can't start {name} to sign in: {error}"),
+        .map_err(|error| {
+            RequestError::new(
+                match error {
+                    LaunchError::Unsupported(_) => ErrorCode::SignInUnsupported,
+                    _ => ErrorCode::ProfileUnavailable,
+                },
+                format!("Stead can't start {name} to sign in: {error}"),
+            )
         })
 }
 
@@ -3731,6 +3735,7 @@ mod tests {
                     adapter_state: opening.adapter_state,
                     runs_with: Some(runs_with),
                     stale: false,
+                    replace_now: false,
                 },
                 launched_with,
                 awaits_options,

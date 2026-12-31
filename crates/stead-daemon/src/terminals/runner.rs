@@ -697,6 +697,7 @@ impl PtyRunner {
                     let _ = reply.send(Err(RequestError {
                         code: ErrorCode::TerminalRunning,
                         message: "the Terminal is still running".to_owned(),
+                        details: None,
                     }));
                     return LoopAction::Continue;
                 };

@@ -336,7 +336,18 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+
+/**
+ * Structured details attached to a [`RequestError`] for error codes that carry them.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type ErrorDetails = { "type": "background_work_running", 
+/**
+ * The Thread's running Background work entries that would stop with the process.
+ */
+background_work?: Array<BackgroundWork> | null, } | { "type": "unknown" };
 
 /**
  * One fuzzy file-path match returned by [`RequestBody::FileSearch`].
@@ -369,6 +380,14 @@ name: string,
  * Whether it is the Terminal's own shell (the process the holder started).
  */
 is_shell: boolean, };
+
+/**
+ * What a [`RequestBody::ThreadFreshSession`] does with Background work running on the Thread's
+ * process.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type FreshSessionBackgroundWork = "stop" | "keep";
 
 /**
  * Live git status for a Project's repository or a Thread's directory, published to the
@@ -1215,6 +1234,13 @@ export type ProfileSlug = string;
 export type ProfileSwitch = "native" | "handoff";
 
 /**
+ * When a profile switch takes effect while Background work runs on the Thread's process.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type ProfileSwitchTiming = "now" | "when_finished";
+
+/**
  * A Project's metadata: one git repository on an Environment.
  */
 export type Project = { 
@@ -1851,11 +1877,29 @@ thread_id: ThreadId,
 /**
  * What to change.
  */
-options: ThreadOptions, } | { "type": "thread_fresh_session", 
+options: ThreadOptions, 
+/**
+ * What to do when switching profile while Background work runs on the current process.
+ * Without this, Steady refuses with [`ErrorCode::BackgroundWorkRunning`].
+ */
+on_background_work?: ProfileSwitchTiming | null, } | { "type": "thread_apply_profile_settings", 
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "thread_fork", 
+thread_id: ThreadId, } | { "type": "thread_cancel_profile_switch", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_fresh_session", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * What to do when Background work runs on the current process. Without this, Steady
+ * refuses with [`ErrorCode::BackgroundWorkRunning`].
+ */
+on_background_work?: FreshSessionBackgroundWork | null, } | { "type": "thread_fork", 
 /**
  * The Thread to fork from.
  */
@@ -2176,7 +2220,12 @@ code: ErrorCode,
 /**
  * What went wrong, for people rather than programs.
  */
-message: string, };
+message: string, 
+/**
+ * Structured details for error codes that carry them, such as
+ * [`ErrorCode::BackgroundWorkRunning`].
+ */
+details?: ErrorDetails | null, };
 
 /**
  * The answer to an item that waited on the user: an approval request or a question.
@@ -2297,7 +2346,7 @@ outcome: WithdrawalOutcome, } | { "type": "thread_queue_edited" } | { "type": "t
 /**
  * The Thread as it is now.
  */
-thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_forked", 
+thread: Thread, } | { "type": "thread_profile_settings_applied" } | { "type": "thread_profile_switch_cancelled" } | { "type": "thread_fresh_session_started" } | { "type": "thread_forked", 
 /**
  * The new forked Thread.
  */

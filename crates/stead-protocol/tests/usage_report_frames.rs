@@ -266,10 +266,7 @@ fn usage_report_errors_encode_with_snake_case_codes() {
         assert_golden(
             ControlFrame::Response(Response {
                 id: 9,
-                outcome: Outcome::Error(RequestError {
-                    code,
-                    message: "bad input".to_owned(),
-                }),
+                outcome: Outcome::Error(RequestError::new(code, "bad input")),
             }),
             json!({
                 "type": "response",

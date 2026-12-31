@@ -38,8 +38,13 @@ pub const PATIENCE: Duration = Duration::from_secs(25);
 
 /// Looks every few milliseconds until `find` returns something, or `None` after
 /// [`PATIENCE`].
-pub fn wait_for<T>(mut find: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + PATIENCE;
+pub fn wait_for<T>(find: impl FnMut() -> Option<T>) -> Option<T> {
+    wait_for_within(PATIENCE, find)
+}
+
+/// [`wait_for`], but giving up after `patience`.
+pub fn wait_for_within<T>(patience: Duration, mut find: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + patience;
     loop {
         let found = find();
         if found.is_some() || Instant::now() >= deadline {

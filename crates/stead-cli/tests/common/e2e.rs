@@ -1,13 +1,17 @@
 //! An end-to-end harness: the real `stead` and `steady` on an isolated `STEAD_HOME`, with
 //! `stead-fake-harness` on `PATH` as `claude`, and `stead-size-echo` for its Terminals.
 //!
+//! Every other Harness's binary on that `PATH` is a stub that fails. Steady runs what it finds
+//! there, `agy usage` as soon as it starts, so a Harness installed on the machine would otherwise
+//! run in the test, and outlive the Steady that the test kills.
+//!
 //! Everything started through an [`E2e`] ends when it is dropped, detached processes such
 //! as Steady and its holders included.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
@@ -24,7 +28,29 @@ use stead_cli::connect::{
 use stead_fake_harness::{ENV_SCENARIO_JSON, ENV_SCENARIO_PATH, ENV_STDIN_LOG, Scenario};
 use stead_protocol::handshake::Build;
 
-use super::{PATIENCE, Scratch, wait_for};
+use super::{PATIENCE, Scratch, wait_for_within};
+
+/// The binary of every Harness in `stead-harness`'s catalogue but `claude`. A test asks Steady
+/// for its Harnesses, and fails when this misses one.
+const STUBBED_HARNESSES: &[&str] = &[
+    "pi",
+    "agy",
+    "gemini",
+    "opencode",
+    "copilot",
+    "grok",
+    "freehand",
+    "amp-acp",
+    "codex-acp",
+    "cursor-agent",
+    "muse",
+    "kiro-cli",
+    "fx",
+    "devin",
+    "droid",
+    "kimi",
+    "omp",
+];
 
 /// The real binaries, which cargo builds side by side.
 #[derive(Clone, Debug)]
@@ -207,6 +233,10 @@ impl E2e {
             fs::create_dir(dir).unwrap();
         }
         symlink(&binaries.fake_harness, bin.join("claude")).unwrap();
+        // Links, not scripts: running a file that was just written can fail with `ETXTBSY`.
+        for harness in STUBBED_HARNESSES {
+            symlink("/usr/bin/false", bin.join(harness)).unwrap();
+        }
         let inherited = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&inherited)));
         Self {
@@ -363,22 +393,49 @@ impl E2e {
         i32::try_from(pid).unwrap()
     }
 
-    /// Kills every process on this `STEAD_HOME`, and returns once none is left.
-    fn end_processes(&self) -> Result<(), String> {
-        let mut left = Vec::new();
-        wait_for(|| {
+    /// Kills every process on this `STEAD_HOME` with `kill`, and returns once none is left, or
+    /// after `patience` with what is known of each one that is.
+    pub fn end_processes_within(
+        &self,
+        patience: Duration,
+        mut kill: impl FnMut(i32) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let home = self.home();
+        let mut kills = BTreeMap::new();
+        let ended = wait_for_within(patience, || {
             // Each pass looks again, for what a process started just before it was killed.
-            left = processes_on(&self.home());
-            left.iter().copied().for_each(kill);
+            let left = processes_on(&home);
+            for &pid in &left {
+                kills.insert(pid, kill(pid));
+            }
             left.is_empty().then_some(())
-        })
-        .ok_or_else(|| format!("processes {left:?} outlived the end-to-end test"))
+        });
+        if ended.is_some() {
+            return Ok(());
+        }
+        // The last pass gave up right after its kills, so give them a moment and look once more.
+        thread::sleep(Duration::from_millis(5));
+        let left = processes_on(&home);
+        if left.is_empty() {
+            return Ok(());
+        }
+        let mut error = format!("processes {left:?} outlived the end-to-end test:");
+        for &pid in &left {
+            let process = describe(pid);
+            // One that appeared after the last pass is killed only now.
+            let killed = match kills.remove(&pid).unwrap_or_else(|| kill(pid)) {
+                Ok(()) => "sent".to_owned(),
+                Err(error) => format!("failed: {error}"),
+            };
+            error.push_str(&format!("\n  pid {pid}: {process}; SIGKILL {killed}"));
+        }
+        Err(error)
     }
 }
 
 impl Drop for E2e {
     fn drop(&mut self) {
-        if let Err(error) = self.end_processes() {
+        if let Err(error) = self.end_processes_within(PATIENCE, try_kill) {
             // A second panic would abort the test before it reports the first.
             if thread::panicking() {
                 eprintln!("{error}");
@@ -653,8 +710,56 @@ fn connect_holder(socket: &Path) -> UnixStream {
 
 /// `kill -9`s a process this test started.
 pub fn kill(pid: i32) {
-    // SAFETY: kill(2) has no memory effects. It fails only when the process has gone.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    // It fails only when the process has gone.
+    let _ = try_kill(pid);
+}
+
+fn try_kill(pid: i32) -> io::Result<()> {
+    // SAFETY: kill(2) has no memory effects.
+    match unsafe { libc::kill(pid, libc::SIGKILL) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The state, parent and command of the process `pid`, and what it waits on in the kernel.
+#[cfg(target_os = "linux")]
+fn describe(pid: i32) -> String {
+    let read = |file: &str| fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let text = |file: &str| String::from_utf8_lossy(&read(file)).trim().to_owned();
+    let status = text("status");
+    let field = |name: &str| {
+        let value = status.lines().find_map(|line| line.strip_prefix(name));
+        value.map_or("unknown", str::trim).to_owned()
+    };
+    let command = text("cmdline").replace('\0', " ");
+    let command = if command.is_empty() {
+        text("comm")
+    } else {
+        command
+    };
+    format!(
+        "state {}, ppid {}, wchan {:?}, command {command:?}",
+        field("State:"),
+        field("PPid:"),
+        text("wchan"),
+    )
+}
+
+/// The state, parent and command of the process `pid`.
+#[cfg(not(target_os = "linux"))]
+fn describe(pid: i32) -> String {
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "ppid=,stat=,command=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    let line = String::from_utf8_lossy(&output.stdout);
+    let mut words = line.split_whitespace();
+    let (Some(ppid), Some(state)) = (words.next(), words.next()) else {
+        return "state unknown: `ps` no longer lists it".to_owned();
+    };
+    let command = words.collect::<Vec<_>>().join(" ");
+    format!("state {state}, ppid {ppid}, command {command:?}")
 }
 
 /// The running processes whose environment has `home` as `STEAD_HOME`. Every process that

@@ -14,10 +14,10 @@ use stead_harness::launch::{
 use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
-    AcpAdapter, Adapter, AdapterOutput, Anchor, Attachment, Capabilities, ClaudeAdapter, ClockTick,
-    Command, CommandId, DeclaredModelOptions, Event, LaunchError, LaunchSettings, LaunchSpec,
-    NativeSessionId, OutputError, OutputStream, PiAdapter, StateBlob, StateError,
-    TestedVersionRange,
+    AcpAdapter, Adapter, AdapterOutput, Anchor, Attachment, BackgroundWorkId, Capabilities,
+    ClaudeAdapter, ClockTick, Command, CommandId, DeclaredModelOptions, Event, LaunchError,
+    LaunchSettings, LaunchSpec, NativeSessionId, OutputError, OutputStream, PiAdapter, StateBlob,
+    StateError, SubagentScope, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -445,6 +445,11 @@ impl HarnessAdapter {
     /// [`Adapter::open_requests`].
     pub fn open_requests(&self) -> Vec<Event> {
         with!(self, adapter => adapter.open_requests())
+    }
+
+    /// [`Adapter::work_of_subagent`].
+    pub fn work_of_subagent(&self, subagent: &SubagentScope) -> BackgroundWorkId {
+        with!(self, adapter => adapter.work_of_subagent(subagent))
     }
 
     /// [`Adapter::check_answers`].

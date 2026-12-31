@@ -562,6 +562,7 @@ fn a_refusal_shows_on_the_page() {
         Outcome::Error(RequestError {
             code: ErrorCode::InvalidTimeZone,
             message: "unknown IANA time zone".to_owned(),
+            details: None,
         })
     });
     let mut driver = start(&steady, ClientState::default());

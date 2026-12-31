@@ -165,6 +165,7 @@ fn refuse(steady: &FakeSteady, code: ErrorCode, message: &'static str) {
             Outcome::Error(RequestError {
                 code,
                 message: message.to_owned(),
+                details: None,
             })
         })
     });
@@ -208,6 +209,7 @@ fn rewind_before(item: &str, mode: RewindMode) -> RequestBody {
 fn fresh_session() -> RequestBody {
     RequestBody::ThreadFreshSession {
         thread_id: thread_id(),
+        on_background_work: None,
     }
 }
 
@@ -519,6 +521,7 @@ fn the_files_of_a_refused_message_go_back_into_the_composer() {
             Outcome::Error(RequestError {
                 code: ErrorCode::UnknownAttachment,
                 message: "that file is gone".to_owned(),
+                details: None,
             })
         })
     });

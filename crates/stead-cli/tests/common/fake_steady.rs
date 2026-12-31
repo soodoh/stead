@@ -185,6 +185,7 @@ impl RequestHandler for ConnCore {
                 Outcome::Error(RequestError {
                     code: ErrorCode::UnknownRequest,
                     message: format!("the fake Steady has no response for {body:?}"),
+                    details: None,
                 })
             });
         if let Some(key) = dedupe_key {
@@ -222,6 +223,7 @@ fn restart_refusal(index: &IndexRecords, terminal_id: &TerminalId) -> Option<Req
     Some(RequestError {
         code,
         message: message.to_owned(),
+        details: None,
     })
 }
 
@@ -237,6 +239,7 @@ impl TerminalSource for ConnCore {
             return Err(RequestError {
                 code: ErrorCode::UnknownTerminal,
                 message: "the fake Steady has no such Terminal".to_owned(),
+                details: None,
             });
         };
         let snapshot = match &terminal.state {

@@ -239,6 +239,7 @@ impl RequestHandler for WsSteady {
         Outcome::Error(RequestError {
             code: ErrorCode::UnknownRequest,
             message: "unused".to_owned(),
+            details: None,
         })
     }
 }
@@ -294,6 +295,7 @@ impl TerminalSource for WsSteady {
         Err(RequestError {
             code: ErrorCode::UnknownTerminal,
             message: "unused".to_owned(),
+            details: None,
         })
     }
 

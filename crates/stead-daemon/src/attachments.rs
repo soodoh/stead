@@ -34,6 +34,7 @@ use crate::database::{Database, attachments, dedupe, thread_log};
 use crate::harnesses::adapter::HarnessAdapter;
 use crate::paths;
 use crate::settings::atomic::{self, Access};
+use crate::threads::stead_messages::is_note;
 use crate::threads::{fresh_id, refuse};
 
 /// How long a file is kept once nothing uses it.
@@ -138,6 +139,7 @@ impl AttachmentFiles {
                 Err(RequestError {
                     code: ErrorCode::AttachmentStoreFailed,
                     message: format!("Steady couldn't store the file: {error}"),
+                    details: None,
                 })
             }
         })
@@ -248,6 +250,7 @@ pub(crate) fn check_refs(content_refs: &[ContentRef]) -> Option<RequestError> {
     (content_refs.len() > MAX_MESSAGE_ATTACHMENTS).then(|| RequestError {
         code: ErrorCode::InvalidAttachment,
         message: format!("a message can't have more than {MAX_MESSAGE_ATTACHMENTS} Attachments"),
+        details: None,
     })
 }
 
@@ -320,7 +323,9 @@ pub(crate) fn with_paths(
         let stored = attachments.iter().filter_map(log::Attachment::stored);
         let stored: Vec<_> = stored.cloned().collect();
         if !stored.is_empty() {
+            let note = content.iter().find(|block| is_note(block)).cloned();
             *content = self::content(connection, &text, &stored)?;
+            content.splice(0..0, note);
         }
     }
     Ok(command)
@@ -481,6 +486,7 @@ fn check(name: &str, bytes: &[u8]) -> Option<RequestError> {
                  {MAX_ATTACHMENT_LEN} (10 MiB)",
                 bytes.len()
             ),
+            details: None,
         });
     }
     let is_name = !name.trim().is_empty()
@@ -494,6 +500,7 @@ fn check(name: &str, bytes: &[u8]) -> Option<RequestError> {
             "an Attachment's name can't be blank, have a \"/\" or a control character, or be \
              longer than {MAX_ATTACHMENT_NAME_LEN} bytes"
         ),
+        details: None,
     })
 }
 

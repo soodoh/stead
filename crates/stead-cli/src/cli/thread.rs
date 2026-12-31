@@ -1139,6 +1139,7 @@ impl<W: Write> Invocation<'_, '_, W> {
                 access_level: args.access,
                 plan_mode: args.plan,
             },
+            on_background_work: None,
         };
         let ResponseBody::ThreadOptionsSet { thread } = self.link.call(body, |_| {})? else {
             return Err(unexpected_response());

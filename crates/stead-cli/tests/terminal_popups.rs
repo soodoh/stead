@@ -501,6 +501,7 @@ fn a_popup_that_steady_cannot_open_says_why() {
             Outcome::Error(RequestError {
                 code: ErrorCode::TerminalSpawnFailed,
                 message: "there is no such shell".to_owned(),
+                details: None,
             })
         })
     });

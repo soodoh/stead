@@ -1305,10 +1305,7 @@ fn terminal(
 }
 
 fn request_error(code: ErrorCode, message: &str) -> Outcome {
-    Outcome::Error(RequestError {
-        code,
-        message: message.to_owned(),
-    })
+    Outcome::Error(RequestError::new(code, message))
 }
 
 /// Whether a stream at `head`, which still has its events from `retained_from_seq` on, can
