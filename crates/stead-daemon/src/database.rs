@@ -23,9 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
-use stead_protocol::request::Outcome;
-use stead_protocol::server::DedupeKey;
+use stead_protocol::server::{DedupeKey, RecordedResponse};
 use stead_protocol::stream::Epoch;
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
@@ -132,16 +132,8 @@ impl From<io::Error> for OpenError {
 pub struct MintedPairingCode {
     /// The request's dedupe key (`principal` and `client_request_id`).
     pub key: DedupeKey,
-    /// The pairing code's id.
-    pub code_id: Ulid,
-    /// The Device that minted it, or `None` when minted by a local client.
-    pub minted_by: Option<Ulid>,
-    /// When the code stops working.
-    pub expires_at: Timestamp,
-    /// When `pair_mint` ran.
-    pub recorded_at: Timestamp,
-    /// The `PairMinted` outcome returned to the caller.
-    pub outcome: Outcome,
+    /// The recorded `PairMinted` outcome and its timestamp.
+    pub response: RecordedResponse,
 }
 
 /// What a commit changed that others wait to hear of.
@@ -185,9 +177,6 @@ pub struct Changes {
     pub revoked_devices: Vec<Ulid>,
     /// Newly minted pairing codes to cache in memory for dedupe once committed.
     pub minted_pairing_codes: Vec<MintedPairingCode>,
-    /// Pairing codes that are no longer outstanding (used, revoked, or exhausted wrong attempts),
-    /// evicted from the in-memory `pair_mint` dedupe cache once committed.
-    pub invalidated_pairing_codes: Vec<Ulid>,
 }
 
 impl Changes {
@@ -292,12 +281,6 @@ impl WriteTx<'_> {
     /// commits.
     pub fn pairing_code_minted(&mut self, minted: MintedPairingCode) {
         self.changes.minted_pairing_codes.push(minted);
-    }
-
-    /// Records that `code_id` is no longer outstanding so its cached `pair_mint` outcome is evicted
-    /// once this transaction commits.
-    pub fn pairing_code_invalidated(&mut self, code_id: Ulid) {
-        self.changes.invalidated_pairing_codes.push(code_id);
     }
 }
 
@@ -593,14 +576,16 @@ fn get_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Timestamp> {
         .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
 }
 
-/// The optional time in a column of nullable Unix milliseconds.
-fn get_optional_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Timestamp>> {
-    let Some(millis) = row.get::<_, Option<i64>>(column)? else {
-        return Ok(None);
-    };
-    Timestamp::from_unix_millis(millis)
-        .map(Some)
-        .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
+/// Parses a `TEXT` column into `T` via `FromStr`.
+fn parse_text<T>(row: &Row<'_>, column: usize) -> rusqlite::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let text = row.get_ref(column)?.as_str()?;
+    text.parse().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+    })
 }
 
 /// The path whose file name is `path`'s followed by `suffix`.

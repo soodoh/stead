@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::pairing::{Device, DeviceName};
 use stead_protocol::server::{NewDevice, RegisteredDevice};
 use stead_protocol::{Ed25519PublicKey, Timestamp, Ulid};
 
-use super::{WriteTx, get_optional_timestamp, get_timestamp, json, pairing_codes};
+use super::threads::get_optional_timestamp;
+use super::{WriteTx, get_timestamp, json, pairing_codes, parse_text};
+use crate::settings::sections::NotificationKind;
 
 /// Minimum interval between `last_seen_at` / `last_route` writes for the same Device.
 pub const LAST_SEEN_THROTTLE: Duration = Duration::from_secs(60);
@@ -47,8 +48,8 @@ pub struct PushSubscription {
     pub auth: String,
     /// The origin the Device subscribed from, if recorded.
     pub origin: Option<String>,
-    /// Per-kind notification switches (`notification_kind -> bool`), if set.
-    pub kinds: Option<BTreeMap<String, bool>>,
+    /// Per-kind notification switches, if set.
+    pub kinds: Option<BTreeMap<NotificationKind, bool>>,
     /// The last Web Push delivery error for this Device, if any.
     pub last_error: Option<String>,
 }
@@ -248,7 +249,7 @@ pub fn push_subscription(
             let p256dh: Option<String> = row.get(1)?;
             let auth: Option<String> = row.get(2)?;
             let origin: Option<String> = row.get(3)?;
-            let kinds: Option<BTreeMap<String, bool>> = json::get_optional(row, 4)?;
+            let kinds: Option<BTreeMap<NotificationKind, bool>> = json::get_optional(row, 4)?;
             let last_error: Option<String> = row.get(5)?;
             Ok(match (endpoint, p256dh, auth) {
                 (Some(endpoint), Some(p256dh), Some(auth)) => Some(PushSubscription {
@@ -264,15 +265,4 @@ pub fn push_subscription(
         })
         .optional()?;
     Ok(row.flatten())
-}
-
-fn parse_text<T>(row: &Row<'_>, column: usize) -> rusqlite::Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    let text = row.get_ref(column)?.as_str()?;
-    text.parse().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
-    })
 }

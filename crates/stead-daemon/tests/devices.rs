@@ -12,6 +12,7 @@ use common::{Home, PATIENCE, build, next_event, outcome, wait_for};
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Ed25519SigningKey, WebSocketRoute};
 use stead_daemon::database::{MIGRATIONS, devices as db_devices};
 use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::settings::sections::NotificationKind;
 use stead_protocol::codec::{Frame, websocket};
 use stead_protocol::handshake::{
     Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, PairAuth, RejectReason,
@@ -234,7 +235,7 @@ fn pair_mint_host_resolution_and_local_first_device_pairing() {
     let address = web_address(&steady);
     let (local, env_id) = home.connect();
 
-    // Fresh server with no listen.public_url: local socket mints a code with no link, still
+    // Fresh Steady with no listen.public_url: local socket mints a code with no link, still
     // carrying the code and Environment id so the first Device can pair.
     let t0 = home.now();
     let (code_id, code, expires_at, minted_env, link) = mint(&local);
@@ -653,8 +654,8 @@ fn revoking_device_deletes_push_subscription_revokes_minted_codes_and_drops_sess
         auth: "auth-secret".to_owned(),
         origin: Some("https://steady.example.com".to_owned()),
         kinds: Some(BTreeMap::from([
-            ("needs_you".to_owned(), true),
-            ("turn_finished".to_owned(), false),
+            (NotificationKind::NeedsYou, true),
+            (NotificationKind::TurnFinished, false),
         ])),
         last_error: Some("transient 502".to_owned()),
     };
@@ -942,6 +943,25 @@ fn pair_mint_dedupes_in_memory_and_never_stores_plaintext_codes_in_sqlite() {
         !leaked,
         "plaintext pairing code must never be written to SQLite"
     );
+
+    // Re-sending after the 5-minute code expiry (still within the 24-hour dedupe window) returns
+    // the recorded response instead of minting a fresh live code; past 24 hours it mints anew.
+    home.advance_clock(Duration::from_secs(10 * 60));
+    let within_window =
+        local.request_with_client_request_id(RequestBody::PairMint, Some(client_request_id));
+    assert_eq!(outcome(&local, within_window), first_outcome);
+    assert!(list_devices(&local).1.is_empty());
+
+    home.advance_clock(Duration::from_secs(24 * 60 * 60));
+    let after_window =
+        local.request_with_client_request_id(RequestBody::PairMint, Some(client_request_id));
+    let Outcome::Result(ResponseBody::PairMinted {
+        code_id: newer_id, ..
+    }) = outcome(&local, after_window)
+    else {
+        panic!("expected fresh PairMinted after dedupe window");
+    };
+    assert_ne!(newer_id, code_id);
 }
 
 #[test]

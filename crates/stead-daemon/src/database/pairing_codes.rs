@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 use stead_protocol::pairing::{
@@ -11,7 +10,8 @@ use stead_protocol::pairing::{
 use stead_protocol::server::{NewDevice, StoredPairingCode};
 use stead_protocol::{Timestamp, Ulid};
 
-use super::{WriteTx, devices, get_optional_timestamp, get_timestamp};
+use super::threads::get_optional_timestamp;
+use super::{WriteTx, devices, get_timestamp, parse_text};
 
 /// Domain separator prefixed before hashing a canonical pairing code with SHA-256.
 const HASH_DOMAIN: &[u8] = b"stead-pairing-code-v1\n";
@@ -77,27 +77,16 @@ pub fn lookup(
 /// Records one wrong pairing attempt against `code`, invalidating it once
 /// [`MAX_WRONG_PAIRING_ATTEMPTS`] is reached. Does nothing when `code` isn't known or already
 /// used/revoked.
-pub fn record_wrong_attempt(tx: &mut WriteTx<'_>, code: &PairingCode) -> rusqlite::Result<()> {
-    let updated: Option<(Ulid, u32)> = tx
-        .prepare_cached(
-            "UPDATE pairing_codes
-             SET wrong_attempts = wrong_attempts + 1
-             WHERE code_hash = ?1
-               AND used_at IS NULL
-               AND revoked_at IS NULL
-               AND wrong_attempts < ?2
-             RETURNING id, wrong_attempts",
-        )?
-        .query_row(
-            params![hash(code), i64::from(MAX_WRONG_PAIRING_ATTEMPTS)],
-            |row| Ok((parse_ulid(row, 0)?, get_u32(row, 1)?)),
-        )
-        .optional()?;
-    if let Some((code_id, attempts)) = updated
-        && attempts >= MAX_WRONG_PAIRING_ATTEMPTS
-    {
-        tx.pairing_code_invalidated(code_id);
-    }
+pub fn record_wrong_attempt(tx: &WriteTx<'_>, code: &PairingCode) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE pairing_codes
+         SET wrong_attempts = wrong_attempts + 1
+         WHERE code_hash = ?1
+           AND used_at IS NULL
+           AND revoked_at IS NULL
+           AND wrong_attempts < ?2",
+    )?
+    .execute(params![hash(code), i64::from(MAX_WRONG_PAIRING_ATTEMPTS)])?;
     Ok(())
 }
 
@@ -105,7 +94,7 @@ pub fn record_wrong_attempt(tx: &mut WriteTx<'_>, code: &PairingCode) -> rusqlit
 /// `device` under `device_id`. Returns `None` without changing anything if `code` is no longer
 /// outstanding.
 pub fn consume_and_register(
-    tx: &mut WriteTx<'_>,
+    tx: &WriteTx<'_>,
     code: &PairingCode,
     device_id: Ulid,
     device: &NewDevice,
@@ -126,7 +115,6 @@ pub fn consume_and_register(
     tx.prepare_cached("UPDATE pairing_codes SET used_at = ?2 WHERE id = ?1")?
         .execute(params![row.id.to_string(), now.unix_millis()])?;
     devices::insert(tx, device_id, device, now, last_route)?;
-    tx.pairing_code_invalidated(row.id);
     Ok(Some(device_id))
 }
 
@@ -149,7 +137,7 @@ pub fn list_outstanding(
             params![now.unix_millis(), i64::from(MAX_WRONG_PAIRING_ATTEMPTS)],
             |row| {
                 Ok(OutstandingPairingCode {
-                    id: parse_ulid(row, 0)?,
+                    id: parse_text(row, 0)?,
                     minted_at: get_timestamp(row, 1)?,
                     expires_at: get_timestamp(row, 2)?,
                 })
@@ -160,11 +148,7 @@ pub fn list_outstanding(
 
 /// Revokes an outstanding pairing code named by `target`. Returns `false` when no such code is
 /// outstanding at `now`.
-pub fn revoke(
-    tx: &mut WriteTx<'_>,
-    target: &PairingCodeRef,
-    now: Timestamp,
-) -> rusqlite::Result<bool> {
+pub fn revoke(tx: &WriteTx<'_>, target: &PairingCodeRef, now: Timestamp) -> rusqlite::Result<bool> {
     let found = match target {
         PairingCodeRef::Id { id } => tx
             .prepare_cached(
@@ -188,7 +172,6 @@ pub fn revoke(
     };
     tx.prepare_cached("UPDATE pairing_codes SET revoked_at = ?2 WHERE id = ?1")?
         .execute(params![row.id.to_string(), now.unix_millis()])?;
-    tx.pairing_code_invalidated(row.id);
     Ok(true)
 }
 
@@ -229,18 +212,11 @@ impl CodeRow {
 
 fn read_code_row(row: &Row<'_>) -> rusqlite::Result<CodeRow> {
     Ok(CodeRow {
-        id: parse_ulid(row, 0)?,
+        id: parse_text(row, 0)?,
         expires_at: get_timestamp(row, 1)?,
         wrong_attempts: get_u32(row, 2)?,
         used_at: get_optional_timestamp(row, 3)?,
         revoked_at: get_optional_timestamp(row, 4)?,
-    })
-}
-
-fn parse_ulid(row: &Row<'_>, column: usize) -> rusqlite::Result<Ulid> {
-    let text = row.get_ref(column)?.as_str()?;
-    text.parse().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
     })
 }
 

@@ -31,7 +31,7 @@ use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
-use crate::devices::Devices;
+use crate::devices::{self, Devices};
 use crate::diagnostics::Diagnostics;
 use crate::file_search::{self, FileSearchParams};
 use crate::forge;
@@ -621,15 +621,14 @@ impl DeviceRegistry for SteadyCore {
 impl PairingCodeStore for SteadyCore {
     fn pairing_code(&mut self, code: &PairingCode) -> Option<StoredPairingCode> {
         self.failure
-            .check(self.devices.pairing_code(&self.database, code))
+            .check(devices::pairing_code(&self.database, code))
             .flatten()
     }
 
     fn record_wrong_pairing_attempt(&mut self, code: &PairingCode) {
-        let _ = self.failure.check(
-            self.devices
-                .record_wrong_pairing_attempt(&self.database, code),
-        );
+        let _ = self
+            .failure
+            .check(devices::record_wrong_pairing_attempt(&self.database, code));
     }
 
     fn pair_device(
@@ -945,7 +944,7 @@ impl RequestHandler for SteadyCore {
         // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
             if let RequestBody::DevicesList = body {
-                let outcome = self.devices.list(&self.database, principal, now);
+                let outcome = devices::list(&self.database, principal, now);
                 return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
             }
             if let RequestBody::TerminalPalette { palette } = body {
@@ -1004,15 +1003,11 @@ impl RequestHandler for SteadyCore {
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         if let RequestBody::DeviceRevoke { device_id } = body {
-            let outcome = self
-                .devices
-                .revoke_device(&self.database, key, device_id, now);
+            let outcome = devices::revoke_device(&self.database, key, device_id, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         if let RequestBody::PairCodeRevoke { pairing_code } = body {
-            let outcome = self
-                .devices
-                .revoke_pairing_code(&self.database, key, pairing_code, now);
+            let outcome = devices::revoke_pairing_code(&self.database, key, pairing_code, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         if settings_requests::changes(&body) {

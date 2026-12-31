@@ -3,13 +3,15 @@
 //!
 //! Pairing codes are stored in SQLite only as SHA-256 hashes. To keep plaintext codes and pairing
 //! links out of SQLite's `dedupe` table (and its WAL and backups), `pair_mint` deduplication lives
-//! only in memory for the code's lifetime and is evicted on use, revocation, or expiry.
+//! only in memory for [`DEDUPE_WINDOW`] (24 hours) and is pruned as entries age out or when a
+//! minting Device is revoked.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rusqlite::Connection;
 use stead_protocol::pairing::{PAIRING_CODE_LIFETIME, PairingCode, PairingCodeRef, PairingLink};
-use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
+use stead_protocol::request::{DEDUPE_WINDOW, ErrorCode, Outcome, RequestError, ResponseBody};
 use stead_protocol::server::{
     DedupeKey, NewDevice, Principal, RecordedResponse, RegisteredDevice, StoredPairingCode,
 };
@@ -27,20 +29,12 @@ const MAX_MINT_RETRIES: usize = 4;
 /// Shared runtime state for paired Devices and pairing codes across all open sessions.
 #[derive(Default)]
 pub struct Devices {
-    /// In-memory dedupe cache for `pair_mint`, keyed by `DedupeKey`. Evicted in strict commit
-    /// order via [`on_commit`](Self::on_commit) and lazily on expiry.
-    mint_cache: Mutex<HashMap<DedupeKey, CachedMint>>,
+    /// In-memory dedupe cache for `pair_mint`, keyed by `DedupeKey`. Updated in strict commit
+    /// order via [`on_commit`](Self::on_commit) and retained for [`DEDUPE_WINDOW`].
+    mint_cache: Mutex<HashMap<DedupeKey, RecordedResponse>>,
     /// Most recent recorded `last_seen_at` per active Device, used to skip redundant SQLite writes
     /// within [`LAST_SEEN_THROTTLE`].
     last_seen: Mutex<HashMap<Ulid, Timestamp>>,
-}
-
-struct CachedMint {
-    code_id: Ulid,
-    minted_by: Option<Ulid>,
-    expires_at: Timestamp,
-    recorded_at: Timestamp,
-    outcome: Outcome,
 }
 
 impl Devices {
@@ -49,31 +43,13 @@ impl Devices {
     /// Called from [`Database::open`]'s `on_commit` hook on the writer thread; never blocks on I/O
     /// or touches the database.
     pub fn on_commit(&self, changes: &Changes) {
-        if !changes.minted_pairing_codes.is_empty()
-            || !changes.invalidated_pairing_codes.is_empty()
-            || !changes.revoked_devices.is_empty()
-        {
+        if !changes.minted_pairing_codes.is_empty() || !changes.revoked_devices.is_empty() {
             let mut cache = lock(&self.mint_cache);
             for minted in &changes.minted_pairing_codes {
-                cache.insert(
-                    minted.key,
-                    CachedMint {
-                        code_id: minted.code_id,
-                        minted_by: minted.minted_by,
-                        expires_at: minted.expires_at,
-                        recorded_at: minted.recorded_at,
-                        outcome: minted.outcome.clone(),
-                    },
-                );
-            }
-            for &code_id in &changes.invalidated_pairing_codes {
-                cache.retain(|_, entry| entry.code_id != code_id);
+                cache.insert(minted.key, minted.response.clone());
             }
             for &device_id in &changes.revoked_devices {
-                cache.retain(|key, entry| {
-                    entry.minted_by != Some(device_id)
-                        && key.principal != Principal::Device(device_id)
-                });
+                cache.retain(|key, _| key.principal != Principal::Device(device_id));
             }
         }
         if !changes.revoked_devices.is_empty() {
@@ -84,15 +60,12 @@ impl Devices {
         }
     }
 
-    /// Returns a cached `pair_mint` outcome if `key` was minted recently and its code has not
-    /// expired, been used, or been revoked.
+    /// Returns a cached `pair_mint` outcome recorded within [`DEDUPE_WINDOW`] of `now`, pruning
+    /// any entries older than that.
     pub fn recorded_pair_mint(&self, key: &DedupeKey, now: Timestamp) -> Option<RecordedResponse> {
         let mut cache = lock(&self.mint_cache);
-        cache.retain(|_, entry| now < entry.expires_at);
-        cache.get(key).map(|entry| RecordedResponse {
-            recorded_at: entry.recorded_at,
-            outcome: entry.outcome.clone(),
-        })
+        cache.retain(|_, recorded| within_dedupe_window(recorded.recorded_at, now));
+        cache.get(key).cloned()
     }
 
     /// Looks up `device_id` for handshake auth or revocation checks, seeding the local `last_seen`
@@ -129,42 +102,13 @@ impl Devices {
         let route = route.map(str::to_owned);
         let recorded = database
             .write(move |tx| db_devices::touch_last_seen(tx, device_id, now, route.as_deref()))?;
-        let mut last_seen = lock(&self.last_seen);
         match recorded {
-            Some(timestamp) => {
-                last_seen
-                    .entry(device_id)
-                    .and_modify(|existing| {
-                        if timestamp.unix_millis() > existing.unix_millis() {
-                            *existing = timestamp;
-                        }
-                    })
-                    .or_insert(timestamp);
-            }
+            Some(timestamp) => self.note_loaded(device_id, timestamp),
             None => {
-                last_seen.remove(&device_id);
+                lock(&self.last_seen).remove(&device_id);
             }
         }
         Ok(())
-    }
-
-    /// Looks up a pairing code for [`Auth::Pair`](stead_protocol::handshake::Auth::Pair).
-    pub fn pairing_code(
-        &self,
-        database: &Database,
-        code: &PairingCode,
-    ) -> rusqlite::Result<Option<StoredPairingCode>> {
-        database.read(|connection| db_codes::lookup(connection, code))
-    }
-
-    /// Records a wrong pairing attempt against `code`.
-    pub fn record_wrong_pairing_attempt(
-        &self,
-        database: &Database,
-        code: &PairingCode,
-    ) -> rusqlite::Result<()> {
-        let code = code.clone();
-        database.write(move |tx| db_codes::record_wrong_attempt(tx, &code))
     }
 
     /// Consumes `code` and registers `device` in one SQLite transaction.
@@ -195,30 +139,8 @@ impl Devices {
         Ok(paired)
     }
 
-    /// Answers `devices_list` from a consistent read snapshot, refusing a revoked Device caller.
-    pub fn list(
-        &self,
-        database: &Database,
-        principal: Principal,
-        now: Timestamp,
-    ) -> rusqlite::Result<Outcome> {
-        database.read(|connection| {
-            if let Principal::Device(caller) = principal
-                && !db_devices::is_active(connection, caller)?
-            {
-                return Ok(device_revoked_error());
-            }
-            let devices = db_devices::list_active(connection)?;
-            let pairing_codes = db_codes::list_outstanding(connection, now)?;
-            Ok(Outcome::Result(ResponseBody::DevicesList {
-                devices,
-                pairing_codes,
-            }))
-        })
-    }
-
     /// Answers `pair_mint`, storing only the hashed code in SQLite and keeping the dedupe outcome
-    /// in memory for the code's lifetime.
+    /// in memory for [`DEDUPE_WINDOW`].
     pub fn mint(
         self: &Arc<Self>,
         database: &Database,
@@ -244,10 +166,8 @@ impl Devices {
         };
         let this = Arc::clone(self);
         database.write(move |tx| {
-            if let Some(caller) = minted_by
-                && !db_devices::is_active(tx, caller)?
-            {
-                return Ok(device_revoked_error());
+            if let Some(refusal) = ensure_active_caller(tx, key.principal)? {
+                return Ok(refusal);
             }
             if let Some(recorded) = this.recorded_pair_mint(&key, now) {
                 return Ok(recorded.outcome);
@@ -268,70 +188,12 @@ impl Devices {
             });
             tx.pairing_code_minted(MintedPairingCode {
                 key,
-                code_id,
-                minted_by,
-                expires_at,
-                recorded_at: now,
-                outcome: outcome.clone(),
+                response: RecordedResponse {
+                    recorded_at: now,
+                    outcome: outcome.clone(),
+                },
             });
             Ok(outcome)
-        })
-    }
-
-    /// Answers `device_revoke`, checking inside the transaction that the caller isn't a revoked
-    /// Device.
-    pub fn revoke_device(
-        &self,
-        database: &Database,
-        key: DedupeKey,
-        device_id: Ulid,
-        now: Timestamp,
-    ) -> rusqlite::Result<Outcome> {
-        database.write(move |tx| {
-            if let Principal::Device(caller) = key.principal
-                && !db_devices::is_active(tx, caller)?
-            {
-                return Ok(device_revoked_error());
-            }
-            dedupe::once(tx, &key, now, |tx| {
-                match db_devices::revoke(tx, device_id, now)? {
-                    RevokeResult::Revoked | RevokeResult::AlreadyRevoked => {
-                        Ok(Outcome::Result(ResponseBody::DeviceRevoked))
-                    }
-                    RevokeResult::Unknown => Ok(Outcome::Error(RequestError::new(
-                        ErrorCode::UnknownDevice,
-                        "there is no such Device",
-                    ))),
-                }
-            })
-        })
-    }
-
-    /// Answers `pair_code_revoke`, checking inside the transaction that the caller isn't a revoked
-    /// Device.
-    pub fn revoke_pairing_code(
-        &self,
-        database: &Database,
-        key: DedupeKey,
-        pairing_code: PairingCodeRef,
-        now: Timestamp,
-    ) -> rusqlite::Result<Outcome> {
-        database.write(move |tx| {
-            if let Principal::Device(caller) = key.principal
-                && !db_devices::is_active(tx, caller)?
-            {
-                return Ok(device_revoked_error());
-            }
-            dedupe::once(tx, &key, now, |tx| {
-                if db_codes::revoke(tx, &pairing_code, now)? {
-                    Ok(Outcome::Result(ResponseBody::PairCodeRevoked))
-                } else {
-                    Ok(Outcome::Error(RequestError::new(
-                        ErrorCode::UnknownPairingCode,
-                        "no such pairing code is outstanding",
-                    )))
-                }
-            })
         })
     }
 
@@ -345,6 +207,109 @@ impl Devices {
             })
             .or_insert(timestamp);
     }
+}
+
+/// Looks up a pairing code for [`Auth::Pair`](stead_protocol::handshake::Auth::Pair).
+pub fn pairing_code(
+    database: &Database,
+    code: &PairingCode,
+) -> rusqlite::Result<Option<StoredPairingCode>> {
+    database.read(|connection| db_codes::lookup(connection, code))
+}
+
+/// Records a wrong pairing attempt against `code`.
+pub fn record_wrong_pairing_attempt(
+    database: &Database,
+    code: &PairingCode,
+) -> rusqlite::Result<()> {
+    let code = code.clone();
+    database.write(move |tx| db_codes::record_wrong_attempt(tx, &code))
+}
+
+/// Answers `devices_list` from a consistent read snapshot, refusing a revoked Device caller.
+pub fn list(
+    database: &Database,
+    principal: Principal,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    database.read(|connection| {
+        if let Some(refusal) = ensure_active_caller(connection, principal)? {
+            return Ok(refusal);
+        }
+        let devices = db_devices::list_active(connection)?;
+        let pairing_codes = db_codes::list_outstanding(connection, now)?;
+        Ok(Outcome::Result(ResponseBody::DevicesList {
+            devices,
+            pairing_codes,
+        }))
+    })
+}
+
+/// Answers `device_revoke`, checking inside the transaction that the caller isn't a revoked Device.
+pub fn revoke_device(
+    database: &Database,
+    key: DedupeKey,
+    device_id: Ulid,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    database.write(move |tx| {
+        if let Some(refusal) = ensure_active_caller(tx, key.principal)? {
+            return Ok(refusal);
+        }
+        dedupe::once(tx, &key, now, |tx| {
+            match db_devices::revoke(tx, device_id, now)? {
+                RevokeResult::Revoked | RevokeResult::AlreadyRevoked => {
+                    Ok(Outcome::Result(ResponseBody::DeviceRevoked))
+                }
+                RevokeResult::Unknown => Ok(Outcome::Error(RequestError::new(
+                    ErrorCode::UnknownDevice,
+                    "there is no such Device",
+                ))),
+            }
+        })
+    })
+}
+
+/// Answers `pair_code_revoke`, checking inside the transaction that the caller isn't a revoked
+/// Device.
+pub fn revoke_pairing_code(
+    database: &Database,
+    key: DedupeKey,
+    pairing_code: PairingCodeRef,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    database.write(move |tx| {
+        if let Some(refusal) = ensure_active_caller(tx, key.principal)? {
+            return Ok(refusal);
+        }
+        dedupe::once(tx, &key, now, |tx| {
+            if db_codes::revoke(tx, &pairing_code, now)? {
+                Ok(Outcome::Result(ResponseBody::PairCodeRevoked))
+            } else {
+                Ok(Outcome::Error(RequestError::new(
+                    ErrorCode::UnknownPairingCode,
+                    "no such pairing code is outstanding",
+                )))
+            }
+        })
+    })
+}
+
+/// Returns `Some(ErrorCode::DeviceRevoked)` when `principal` is a Device that is missing or
+/// revoked in `connection`.
+fn ensure_active_caller(
+    connection: &Connection,
+    principal: Principal,
+) -> rusqlite::Result<Option<Outcome>> {
+    if let Principal::Device(caller) = principal
+        && !db_devices::is_active(connection, caller)?
+    {
+        return Ok(Some(Outcome::Error(RequestError::new(
+            ErrorCode::DeviceRevoked,
+            "this Device has been revoked",
+        ))));
+    }
+    Ok(None)
 }
 
 /// Inserts a fresh random pairing code, retrying on the 1-in-2^40 hash collision.
@@ -393,7 +358,7 @@ pub fn resolve_pairing_link(
 }
 
 /// Extracts `host` or `host:port` from a `listen.public_url` (`http://` or `https://`), or `None`
-/// if the URL is empty, malformed, uses another scheme, or carries userinfo.
+/// if the URL is empty, malformed, uses another scheme, carries userinfo, or has an invalid port.
 pub fn route_host_from_public_url(url: &str) -> Option<String> {
     let url = url.trim();
     if url.is_empty() {
@@ -405,17 +370,24 @@ pub fn route_host_from_public_url(url: &str) -> Option<String> {
         return None;
     }
     let authority = uri.authority()?;
-    if authority.as_str().contains('@') || authority.as_str().ends_with(':') {
+    let raw = authority.as_str();
+    if raw.contains('@') {
         return None;
     }
     let host = authority.host();
     if host.is_empty() {
         return None;
     }
-    let host = host.to_ascii_lowercase();
     match authority.port_u16() {
-        Some(port) => Some(format!("{host}:{port}")),
-        None => Some(host),
+        Some(port) => {
+            let port_str = raw.strip_prefix(host)?.strip_prefix(':')?;
+            if !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some(format!("{}:{port}", host.to_ascii_lowercase()))
+        }
+        None if raw == host => Some(host.to_ascii_lowercase()),
+        None => None,
     }
 }
 
@@ -424,11 +396,9 @@ fn throttle_elapsed(previous: Timestamp, now: Timestamp) -> bool {
     elapsed >= LAST_SEEN_THROTTLE.as_millis() as i128
 }
 
-fn device_revoked_error() -> Outcome {
-    Outcome::Error(RequestError::new(
-        ErrorCode::DeviceRevoked,
-        "this Device has been revoked",
-    ))
+fn within_dedupe_window(recorded_at: Timestamp, now: Timestamp) -> bool {
+    let age = i128::from(now.unix_millis()) - i128::from(recorded_at.unix_millis());
+    age < DEDUPE_WINDOW.as_millis() as i128
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -482,6 +452,8 @@ mod tests {
             "wss://steady.example.com",
             "https://user:pass@steady.example.com",
             "https://steady.example.com:",
+            "https://steady.example.com:99999",
+            "https://steady.example.com:abc",
             "https://",
             "not a url",
         ] {
@@ -518,14 +490,22 @@ mod tests {
                 "https://steady.tailnet:8443/pair#env={ENV_ID}&code={CODE}"
             ))
         );
-        // Invalid public_url falls back to `/ws` Host, or None without one.
-        assert_eq!(
-            link(Some("not a url"), Some("steady.example.com:9443")),
-            Some(format!(
-                "https://steady.example.com:9443/pair#env={ENV_ID}&code={CODE}"
-            ))
-        );
-        assert_eq!(link(Some("https://steady.example.com:0"), None), None);
+        // Malformed public_url (including bad port) falls back to `/ws` Host, or None without one.
+        for bad_url in [
+            "not a url",
+            "https://steady.example.com:99999",
+            "https://steady.example.com:abc",
+            "https://steady.example.com:0",
+        ] {
+            assert_eq!(
+                link(Some(bad_url), Some("steady.example.com:9443")),
+                Some(format!(
+                    "https://steady.example.com:9443/pair#env={ENV_ID}&code={CODE}"
+                )),
+                "{bad_url}"
+            );
+            assert_eq!(link(Some(bad_url), None), None, "{bad_url}");
+        }
         assert_eq!(link(None, None), None);
         assert_eq!(link(None, Some("bad host/path")), None);
     }
@@ -610,9 +590,7 @@ mod tests {
 
         // Revoke d1.
         assert_eq!(
-            devices
-                .revoke_device(&database, key(4, Principal::Local), d1, now)
-                .unwrap(),
+            revoke_device(&database, key(4, Principal::Local), d1, now).unwrap(),
             Outcome::Result(ResponseBody::DeviceRevoked)
         );
 
@@ -623,18 +601,15 @@ mod tests {
             devices
                 .mint(&database, key(5, as_d1), None, None, now)
                 .unwrap(),
-            devices.list(&database, as_d1, now).unwrap(),
-            devices
-                .revoke_device(&database, key(6, as_d1), d2, now)
-                .unwrap(),
-            devices
-                .revoke_pairing_code(
-                    &database,
-                    key(7, as_d1),
-                    PairingCodeRef::Id { id: outstanding_id },
-                    now,
-                )
-                .unwrap(),
+            list(&database, as_d1, now).unwrap(),
+            revoke_device(&database, key(6, as_d1), d2, now).unwrap(),
+            revoke_pairing_code(
+                &database,
+                key(7, as_d1),
+                PairingCodeRef::Id { id: outstanding_id },
+                now,
+            )
+            .unwrap(),
         ] {
             assert!(
                 matches!(outcome, Outcome::Error(ref err) if err.code == ErrorCode::DeviceRevoked),
@@ -646,7 +621,7 @@ mod tests {
         let Outcome::Result(ResponseBody::DevicesList {
             devices: active,
             pairing_codes,
-        }) = devices.list(&database, Principal::Local, now).unwrap()
+        }) = list(&database, Principal::Local, now).unwrap()
         else {
             panic!("expected DevicesList");
         };
