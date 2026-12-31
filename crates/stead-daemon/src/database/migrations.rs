@@ -1013,6 +1013,58 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX migrated_subagents_by_thread ON migrated_subagents (thread_id);
 ",
+    "
+    -- Paired Devices and single-use pairing codes (#211), with Web Push fields for #140.
+    CREATE TABLE devices (
+        -- Counts up in the order the Devices paired in, which ULIDs don't within a millisecond or
+        -- after the clock steps back.
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        -- `stead`, `web`, or `other`, as JSON on the wire.
+        client_kind TEXT NOT NULL,
+        -- 64 lowercase hex digits (32-byte Ed25519 public key).
+        public_key TEXT NOT NULL,
+        -- `full` in v1, as JSON on the wire.
+        role TEXT NOT NULL,
+        -- Unix time in milliseconds.
+        paired_at INTEGER NOT NULL,
+        last_seen_at INTEGER,
+        -- The Route it was last connected through, as Steady saw it (such as the `/ws` `Host`).
+        last_route TEXT,
+        -- Unix time in milliseconds when revoked, or NULL while paired.
+        revoked_at INTEGER,
+        -- Web Push subscription (#140): endpoint, keys, origin, per-kind switches (JSON object),
+        -- and last delivery error. Cleared when the Device is revoked.
+        push_endpoint TEXT,
+        push_p256dh TEXT,
+        push_auth TEXT,
+        push_origin TEXT,
+        push_kinds TEXT,
+        push_last_error TEXT
+    ) STRICT;
+
+    -- Single-use pairing codes (#211), stored only as SHA-256 hashes.
+    CREATE TABLE pairing_codes (
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        -- Lowercase hex SHA-256 of the domain-separated canonical pairing code.
+        code_hash TEXT NOT NULL UNIQUE,
+        -- Unix time in milliseconds.
+        minted_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        -- Device id of the principal that minted it, or NULL when minted by a local client.
+        minted_by TEXT REFERENCES devices (id),
+        wrong_attempts INTEGER NOT NULL DEFAULT 0,
+        -- Unix time in milliseconds when used to pair a Device, or NULL.
+        used_at INTEGER,
+        -- Unix time in milliseconds when revoked, or NULL.
+        revoked_at INTEGER
+    ) STRICT;
+    CREATE INDEX pairing_codes_by_minter
+        ON pairing_codes (minted_by)
+        WHERE minted_by IS NOT NULL;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

@@ -1,5 +1,10 @@
 import { type Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES } from "./codec.ts";
 import {
+	type DeviceSigner,
+	deviceAuthChallenge,
+	pairAuthChallenge,
+} from "./device-key.ts";
+import {
 	applyIndexChange,
 	type IndexRecords,
 	indexRecordsFromSnapshot,
@@ -13,6 +18,8 @@ import type {
 	CloseReason,
 	ControlFrame,
 	Cursor,
+	DeviceName,
+	Ed25519Signature,
 	EnvironmentIndexChange,
 	EnvironmentIndexSnapshotChunk,
 	EnvironmentIndexSnapshotEnd,
@@ -20,12 +27,15 @@ import type {
 	IndexChange,
 	IndexRecord,
 	Item,
+	Nonce,
 	NotificationClicked,
+	PairingCode,
 	RejectReason,
 	RequestBody,
 	RequestError,
 	Response,
 	ResponseBody,
+	ServerHello,
 	Stream,
 	TerminalId,
 	TerminalResync,
@@ -50,6 +60,34 @@ export const DEAD_AFTER_MS = 45_000;
 /** The most columns or rows a Terminal or a View of one can have. */
 const MAX_CELLS = 0xffff;
 
+/** How a client proves who it is in every `hello` frame. */
+export type ClientAuth =
+	/** For a transport that has already checked the user. It isn't allowed over `/ws`. */
+	| { type: "local" }
+	/** A paired Device, which signs each connection's fresh challenge. */
+	| {
+			type: "device";
+			/** The Device's id, assigned when it paired with this Environment. */
+			deviceId: Ulid;
+			signer: DeviceSigner;
+	  }
+	/**
+	 * A new Device that pairs with a one-time code. Once it has, the session authenticates as
+	 * that Device on every later connection.
+	 *
+	 * If the connection drops after Steady has used up the code but before its `welcome`
+	 * arrives, the next one is refused with `pairing_code_invalid`, and the user needs a new
+	 * code.
+	 */
+	| {
+			type: "pair";
+			code: PairingCode;
+			/** What to call the new Device. */
+			deviceName: DeviceName;
+			/** Holds the key that the new Device registers. */
+			signer: DeviceSigner;
+	  };
+
 /** What the client says about itself in every `hello` frame. */
 export interface ClientConfig {
 	/** Protocol major this client speaks (defaults to `PROTOCOL_MAJOR`). */
@@ -61,7 +99,12 @@ export interface ClientConfig {
 	/** What kind of client this is. */
 	clientKind: ClientKind;
 	/** How the client authenticates. */
-	auth: Auth;
+	auth: ClientAuth;
+	/**
+	 * The only Environment to talk to, such as a pairing link's. When another one answers, the
+	 * client sends it nothing, not even the pairing code, and stops with an `unreachable` event.
+	 */
+	pinnedEnvironmentId?: Ulid;
 }
 
 /** A convenience config for a local client speaking `PROTOCOL_MAJOR` with `local` auth. */
@@ -118,10 +161,21 @@ export interface EnvironmentIndexState {
  * asserted on by `fixtures/protocol/`.
  */
 export type ClientEvent =
+	| {
+			/**
+			 * Steady registered the client as a new Device, because it asked to pair. The app
+			 * keeps the id: with it and the same key, a later client uses `device` auth.
+			 * `connected` follows.
+			 */
+			type: "paired";
+			device_id: Ulid;
+	  }
 	| { type: "connected"; environment_id: Ulid }
 	| { type: "disconnected" }
 	| { type: "closed"; reason: CloseReason }
 	| { type: "rejected"; reason: RejectReason }
+	/** The client can't connect, and trying again wouldn't help, so it stops as if rejected. */
+	| { type: "unreachable"; reason: string }
 	| ({ type: "response"; request_id: RequestId } & (
 			| { result: ResponseBody }
 			| { error: RequestError }
@@ -243,18 +297,42 @@ export interface ClientSessionOptions {
 export type SessionOutput =
 	| { kind: "connect" }
 	| { kind: "send"; frame: Frame }
+	/**
+	 * Sign `challenge` with `signer`, then hand the same array back with the signature to
+	 * `authSigned`, or to `authSigningFailed`. It also stands for the connection it came from.
+	 */
+	| {
+			kind: "sign";
+			signer: DeviceSigner;
+			challenge: Uint8Array<ArrayBuffer>;
+	  }
 	| { kind: "close" }
 	| { kind: "schedule_tick"; atMs: number }
 	| { kind: "event"; event: ClientEvent };
+
+/** What the Device key has to sign on one connection. */
+interface Proof {
+	challenge: Uint8Array<ArrayBuffer>;
+	/** The auth block that the signature completes. */
+	authWith(signature: Ed25519Signature): Auth;
+}
+
+interface AwaitingSignature {
+	kind: "awaiting_signature";
+	environmentId: Ulid;
+	proof: Proof;
+}
 
 type SessionState =
 	| { kind: "idle" }
 	| { kind: "connecting" }
 	| { kind: "awaiting_server_hello" }
+	| AwaitingSignature
 	| { kind: "awaiting_welcome"; environmentId: Ulid }
 	| { kind: "open" }
 	| { kind: "waiting_to_reconnect"; atMs: number }
 	| { kind: "rejected" }
+	| { kind: "unreachable" }
 	| { kind: "closed" };
 
 interface TrackedRequest {
@@ -533,6 +611,43 @@ function streamOf(subscription: Subscription): Stream {
 	};
 }
 
+/** How `auth` answers the challenge of the connection whose `server_hello` had this id and nonce. */
+function proofOf(
+	auth: Exclude<ClientAuth, { type: "local" }>,
+	environmentId: Ulid,
+	nonce: Nonce,
+): Proof {
+	if (auth.type === "device") {
+		const { deviceId } = auth;
+		return {
+			challenge: deviceAuthChallenge(environmentId, nonce, deviceId),
+			authWith: (signature) => ({
+				type: "device",
+				device_id: deviceId,
+				signature,
+			}),
+		};
+	}
+	const { code, deviceName } = auth;
+	const { publicKey } = auth.signer;
+	return {
+		challenge: pairAuthChallenge(
+			environmentId,
+			nonce,
+			code,
+			publicKey,
+			deviceName,
+		),
+		authWith: (signature) => ({
+			type: "pair",
+			code,
+			public_key: publicKey,
+			device_name: deviceName,
+			signature,
+		}),
+	};
+}
+
 /**
  * Sans-IO client session core.
  *
@@ -540,7 +655,10 @@ function streamOf(subscription: Subscription): Stream {
  * frames, and client state events come out via `pollOutput()` / `drainOutputs()`.
  */
 export class ClientSession {
-	private readonly helloFrame: Hello;
+	private readonly helloFrame: Omit<Hello, "auth">;
+	/** `pair` auth turns into `device` auth once it has paired, because a code works once. */
+	private auth: ClientAuth;
+	private readonly pinnedEnvironmentId: Ulid | undefined;
 	private readonly retry: RetrySchedule;
 	private state: SessionState = { kind: "idle" };
 	private outputs: SessionOutput[] = [];
@@ -562,8 +680,9 @@ export class ClientSession {
 			build: { version: config.build.version, git_sha: config.build.git_sha },
 			capabilities,
 			client_kind: config.clientKind,
-			auth: config.auth,
 		};
+		this.auth = config.auth;
+		this.pinnedEnvironmentId = config.pinnedEnvironmentId;
 		this.retry = new RetrySchedule(
 			options?.backoff,
 			options?.random ?? Math.random,
@@ -581,12 +700,17 @@ export class ClientSession {
 
 	/** Notifies the session that a transport connection is now open. */
 	transportConnected(): void {
-		if (this.state.kind === "rejected" || this.state.kind === "closed") {
+		if (
+			this.state.kind === "rejected" ||
+			this.state.kind === "unreachable" ||
+			this.state.kind === "closed"
+		) {
 			return;
 		}
 		if (
 			this.state.kind === "open" ||
 			this.state.kind === "awaiting_server_hello" ||
+			this.state.kind === "awaiting_signature" ||
 			this.state.kind === "awaiting_welcome"
 		) {
 			if (this.state.kind === "open") {
@@ -611,6 +735,7 @@ export class ClientSession {
 			case "idle":
 			case "waiting_to_reconnect":
 			case "rejected":
+			case "unreachable":
 			case "closed":
 				return;
 			case "connecting":
@@ -622,6 +747,7 @@ export class ClientSession {
 				this.scheduleReconnect(nowMs);
 				return;
 			case "awaiting_server_hello":
+			case "awaiting_signature":
 			case "awaiting_welcome":
 				this.clearConnectionState(true);
 				this.scheduleReconnect(nowMs);
@@ -664,14 +790,20 @@ export class ClientSession {
 			this.state.kind === "awaiting_server_hello" &&
 			control.type === "server_hello"
 		) {
-			this.sendControl({ type: "hello", ...this.helloFrame });
-			this.state = {
-				kind: "awaiting_welcome",
-				environmentId: control.environment_id,
-			};
+			this.answerServerHello(control);
 			return;
 		}
 		if (this.state.kind === "awaiting_welcome" && control.type === "welcome") {
+			if (control.device_id != null) {
+				if (this.auth.type === "pair") {
+					this.auth = {
+						type: "device",
+						deviceId: control.device_id,
+						signer: this.auth.signer,
+					};
+				}
+				this.emitEvent({ type: "paired", device_id: control.device_id });
+			}
 			this.open(this.state.environmentId);
 			return;
 		}
@@ -684,6 +816,7 @@ export class ClientSession {
 		if (
 			control.type === "close" &&
 			(this.state.kind === "awaiting_server_hello" ||
+				this.state.kind === "awaiting_signature" ||
 				this.state.kind === "awaiting_welcome" ||
 				this.state.kind === "open")
 		) {
@@ -720,6 +853,30 @@ export class ClientSession {
 					this.emitEvent(control);
 					break;
 			}
+		}
+	}
+
+	/**
+	 * Takes the signature that a `sign` output asked for and sends `hello` with it. Does nothing
+	 * when `challenge` isn't the current connection's, whose nonce the signature must cover.
+	 */
+	authSigned(
+		challenge: Uint8Array<ArrayBuffer>,
+		signature: Ed25519Signature,
+	): void {
+		const waiting = this.waitingFor(challenge);
+		if (waiting !== undefined) {
+			this.sendHello(waiting.environmentId, waiting.proof.authWith(signature));
+		}
+	}
+
+	/**
+	 * Stops the session because the Device key couldn't sign `challenge`, which another attempt
+	 * wouldn't change. Does nothing when `challenge` isn't the current connection's.
+	 */
+	authSigningFailed(challenge: Uint8Array<ArrayBuffer>, reason: string): void {
+		if (this.waitingFor(challenge) !== undefined) {
+			this.stopUnreachable(`the Device key can't sign: ${reason}`);
 		}
 	}
 
@@ -994,6 +1151,7 @@ export class ClientSession {
 		const hadTransport =
 			this.state.kind === "connecting" ||
 			this.state.kind === "awaiting_server_hello" ||
+			this.state.kind === "awaiting_signature" ||
 			this.state.kind === "awaiting_welcome" ||
 			this.state.kind === "open";
 		this.state = { kind: "closed" };
@@ -1035,6 +1193,55 @@ export class ClientSession {
 		const drained = this.outputs;
 		this.outputs = [];
 		return drained;
+	}
+
+	/** Checks which Environment answered, and proves who the client is to it. */
+	private answerServerHello({ environment_id, nonce }: ServerHello): void {
+		if (
+			this.pinnedEnvironmentId !== undefined &&
+			environment_id !== this.pinnedEnvironmentId
+		) {
+			this.stopUnreachable(
+				`reached Environment ${environment_id}, expected ${this.pinnedEnvironmentId}`,
+			);
+			return;
+		}
+		if (this.auth.type === "local") {
+			this.sendHello(environment_id, { type: "local" });
+			return;
+		}
+		const proof = proofOf(this.auth, environment_id, nonce);
+		this.state = {
+			kind: "awaiting_signature",
+			environmentId: environment_id,
+			proof,
+		};
+		this.outputs.push({
+			kind: "sign",
+			signer: this.auth.signer,
+			challenge: proof.challenge,
+		});
+	}
+
+	/** The state of the current connection, if it is waiting for the signature of `challenge`. */
+	private waitingFor(
+		challenge: Uint8Array<ArrayBuffer>,
+	): AwaitingSignature | undefined {
+		return this.state.kind === "awaiting_signature" &&
+			this.state.proof.challenge === challenge
+			? this.state
+			: undefined;
+	}
+
+	private sendHello(environmentId: Ulid, auth: Auth): void {
+		this.sendControl({ type: "hello", ...this.helloFrame, auth });
+		this.state = { kind: "awaiting_welcome", environmentId };
+	}
+
+	private stopUnreachable(reason: string): void {
+		this.state = { kind: "unreachable" };
+		this.emitEvent({ type: "unreachable", reason });
+		this.outputs.push({ kind: "close" });
 	}
 
 	private open(environmentId: Ulid): void {

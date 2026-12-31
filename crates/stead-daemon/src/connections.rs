@@ -26,10 +26,11 @@ use stead_protocol::server::{
     ServerSession, TerminalSnapshot, TerminalViewId,
 };
 use stead_protocol::thread_log::ThreadId;
-use stead_protocol::{CloseReason, Timestamp};
+use stead_protocol::{CloseReason, Timestamp, Ulid};
 
 use crate::attachments::AttachmentFiles;
 use crate::database::Database;
+use crate::devices::Devices;
 use crate::diagnostics::Diagnostics;
 use crate::notifications::clicks::{ClickRouter, ConnectedClient};
 use crate::profile::ProfileSource;
@@ -166,6 +167,8 @@ enum Input {
     },
     /// The user clicked a notification, and this client is to show what it was about.
     NotificationClicked(NotificationClicked),
+    /// A paired Device was revoked; any connection of that Device must close immediately.
+    DeviceRevoked(Ulid),
     /// Steady is stopping cleanly and closes this connection with a machine-readable reason.
     Close(CloseReason),
     /// The client closed its side of the connection, or all of it.
@@ -205,6 +208,15 @@ impl OpenConnections {
         for (inputs, _) in self.registry().open.values() {
             // It fails only when the connection is closing.
             let _ = inputs.send(Input::IndexChanged);
+        }
+    }
+
+    /// Tells every session that `device_id` was revoked so its active connections close at once.
+    /// It never blocks.
+    pub fn device_revoked(&self, device_id: Ulid) {
+        for (inputs, _) in self.registry().open.values() {
+            // It fails only when the connection is closing.
+            let _ = inputs.send(Input::DeviceRevoked(device_id));
         }
     }
 
@@ -284,6 +296,8 @@ pub struct Context {
     pub requests: Arc<dyn Requests>,
     /// The database.
     pub database: Arc<Database>,
+    /// Paired Devices, pairing codes and throttled last-seen state.
+    pub devices: Arc<Devices>,
     /// `steady.toml` and the secret store.
     pub settings: Arc<SettingsFiles>,
     /// What the requests on Projects reach Steady through.
@@ -337,15 +351,16 @@ impl Sessions {
 
     /// Starts a session on a connection from this Steady's own user.
     pub fn start(&self, stream: UnixStream) -> io::Result<()> {
-        self.run(Socket::Unix(stream))
+        self.run(Socket::Unix(stream), None)
     }
 
-    /// Starts a session on a connection to `/ws`, whose opening handshake is done.
-    pub fn start_web_socket(&self, stream: TcpStream) -> io::Result<()> {
-        self.run(Socket::Tcp(stream))
+    /// Starts a session on a connection to `/ws`, whose opening handshake is done, carrying the
+    /// HTTP request's `Host` header if present.
+    pub fn start_web_socket(&self, stream: TcpStream, host: Option<String>) -> io::Result<()> {
+        self.run(Socket::Tcp(stream), host)
     }
 
-    fn run(&self, socket: Socket) -> io::Result<()> {
+    fn run(&self, socket: Socket, ws_host: Option<String>) -> io::Result<()> {
         let (listener, encoder, decoder) = match &socket {
             Socket::Unix(_) => (
                 Listener::Local,
@@ -370,6 +385,7 @@ impl Sessions {
         let nonce = random::nonce()?;
         let clock = Arc::clone(&context.clock);
         let database = Arc::clone(&context.database);
+        let devices = Arc::clone(&context.devices);
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
         let projects = context.projects.clone();
@@ -433,6 +449,7 @@ impl Sessions {
                 let failure = StorageFailure::default();
                 let core = SteadyCore {
                     database,
+                    devices,
                     clock: Arc::clone(&clock),
                     requests,
                     settings,
@@ -456,6 +473,7 @@ impl Sessions {
                     upgrader,
                     shutdown,
                     socket: Arc::clone(&socket),
+                    ws_host,
                 };
                 let session = ServerSession::new(config, nonce, core);
                 let ended = run_session(
@@ -681,6 +699,7 @@ fn run_session(
                 clicks.give_back(click, clock());
             }
             Input::NotificationClicked(click) => session.notification_clicked(click),
+            Input::DeviceRevoked(device_id) => session.device_revoked(device_id),
             // A client that closed its side is owed only what came before that.
             Input::LogChanged(_)
             | Input::IndexChanged

@@ -322,10 +322,12 @@ fn devices_list_is_answered_with_devices_and_outstanding_codes() {
         paired_at: "2026-01-01T00:00:00.000Z".parse().unwrap(),
         last_seen_at: None,
         last_route: None,
+        push_enabled: false,
     };
     let seen = Device {
         last_seen_at: Some("2026-01-02T00:00:00.000Z".parse().unwrap()),
         last_route: Some("steady.example.com:8443".to_owned()),
+        push_enabled: true,
         ..device.clone()
     };
     assert_golden_result(
@@ -346,6 +348,7 @@ fn devices_list_is_answered_with_devices_and_outstanding_codes() {
                     "client_kind": "stead",
                     "role": "full",
                     "paired_at": "2026-01-01T00:00:00.000Z",
+                    "push_enabled": false,
                 },
                 {
                     "id": DEVICE_ID,
@@ -355,6 +358,7 @@ fn devices_list_is_answered_with_devices_and_outstanding_codes() {
                     "paired_at": "2026-01-01T00:00:00.000Z",
                     "last_seen_at": "2026-01-02T00:00:00.000Z",
                     "last_route": "steady.example.com:8443",
+                    "push_enabled": true,
                 },
             ],
             "pairing_codes": [{
@@ -414,6 +418,7 @@ fn revoking_what_is_not_there_has_typed_errors() {
     for (code, name) in [
         (ErrorCode::UnknownDevice, "unknown_device"),
         (ErrorCode::UnknownPairingCode, "unknown_pairing_code"),
+        (ErrorCode::DeviceRevoked, "device_revoked"),
     ] {
         assert_golden(
             ControlFrame::Response(Response {

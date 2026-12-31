@@ -10,18 +10,7 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
  * Nothing here may be a server-only (`skip_client_run`) script or an M1 script,
  * and every entry must name an existing fixture file.
  */
-const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
-	"auth/device_bad_signature.jsonl": "Device auth is #340",
-	"auth/device_revoked.jsonl": "Device auth is #340",
-	"auth/device_revokes_itself.jsonl": "Device auth is #340",
-	"auth/device_valid_signature.jsonl": "Device auth is #340",
-	"auth/pair_expired_code.jsonl": "Pairing is #340",
-	"auth/pair_revocation.jsonl": "Pairing is #340",
-	"auth/pair_unknown_code.jsonl": "Pairing is #340",
-	"auth/pair_used_code.jsonl": "Pairing is #340",
-	"auth/pair_valid_code.jsonl": "Pairing is #340",
-	"auth/pair_wrong_environment.jsonl": "Pairing is #340",
-};
+const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {};
 
 function scriptsUnder(dir: string): string[] {
 	const found: string[] = [];
@@ -67,8 +56,18 @@ describe("protocol fixtures (client mode)", () => {
 
 	test("skips no required fixture", () => {
 		const required = [
+			"auth/device_bad_signature.jsonl",
+			"auth/device_revoked.jsonl",
+			"auth/device_revokes_itself.jsonl",
+			"auth/device_valid_signature.jsonl",
 			"auth/devices_and_codes.jsonl",
 			"auth/local_auth_not_allowed.jsonl",
+			"auth/pair_expired_code.jsonl",
+			"auth/pair_revocation.jsonl",
+			"auth/pair_unknown_code.jsonl",
+			"auth/pair_used_code.jsonl",
+			"auth/pair_valid_code.jsonl",
+			"auth/pair_wrong_environment.jsonl",
 			"backpressure/lagging_environment_index.jsonl",
 			"backpressure/lagging_past_pruned_changes.jsonl",
 			"backpressure/lagging_thread_log.jsonl",
@@ -152,8 +151,8 @@ describe("protocol fixtures (client mode)", () => {
 			continue;
 		}
 
-		test(name, () => {
-			const result = playScriptAgainstClient(script);
+		test(name, async () => {
+			const result = await playScriptAgainstClient(script);
 			expect(result).toBeUndefined();
 		});
 	}
@@ -168,17 +167,17 @@ describe("fixture runner diagnostics", () => {
 		'{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}',
 	].join("\n");
 
-	test("reports a frame the client did not send", () => {
+	test("reports a frame the client did not send", async () => {
 		const text = [
 			SETUP,
 			'{"step":"action","action":{"type":"request","body":{"type":"ping"}}}',
 			'{"step":"client","frame":{"type":"request","id":2,"body":{"type":"ping"}}}',
 		].join("\n");
-		const err = playScriptAgainstClient(parseScript(text));
+		const err = await playScriptAgainstClient(parseScript(text));
 		expect(err).toStartWith("line 7: expected the client to send");
 	});
 
-	test("reports an event the client did not emit", () => {
+	test("reports an event the client did not emit", async () => {
 		const text = [
 			SETUP,
 			'{"step":"action","action":{"type":"request","body":{"type":"ping"}}}',
@@ -186,33 +185,33 @@ describe("fixture runner diagnostics", () => {
 			'{"step":"server","frame":{"type":"response","id":1,"result":{"type":"pong"}}}',
 			'{"step":"client_event","event":{"type":"response","request_id":2,"result":{"type":"pong"}}}',
 		].join("\n");
-		const err = playScriptAgainstClient(parseScript(text));
+		const err = await playScriptAgainstClient(parseScript(text));
 		expect(err).toStartWith("line 9: expected the event");
 	});
 
-	test("reports items the client does not hold", () => {
+	test("reports items the client does not hold", async () => {
 		const text = [
 			SETUP,
 			'{"step":"action","action":{"type":"subscribe","thread_id":"t"}}',
 			'{"step":"client","frame":{"type":"request","id":1,"body":{"type":"subscribe","subscription_id":1,"stream":{"type":"thread_log","thread_id":"t"}}}}',
 			'{"step":"client_thread_log","subscription_id":1,"items":[{"id":"a"}]}',
 		].join("\n");
-		const err = playScriptAgainstClient(parseScript(text));
+		const err = await playScriptAgainstClient(parseScript(text));
 		expect(err).toStartWith("line 8: expected the client to hold");
 	});
 
-	test("reports a client frame the script does not expect", () => {
+	test("reports a client frame the script does not expect", async () => {
 		const text = [
 			SETUP,
 			'{"step":"action","action":{"type":"request","body":{"type":"ping"}}}',
 		].join("\n");
-		const err = playScriptAgainstClient(parseScript(text));
+		const err = await playScriptAgainstClient(parseScript(text));
 		expect(err).toStartWith("after the last step, the client sent");
 	});
 
-	test("reports an event the script does not expect", () => {
+	test("reports an event the script does not expect", async () => {
 		const withoutLastLine = SETUP.split("\n").slice(0, -1).join("\n");
-		const err = playScriptAgainstClient(parseScript(withoutLastLine));
+		const err = await playScriptAgainstClient(parseScript(withoutLastLine));
 		expect(err).toStartWith("after the last step, the client emitted");
 	});
 
