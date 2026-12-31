@@ -1091,7 +1091,8 @@ pub enum FreshSessionBackgroundWork {
     /// Replace the process, stopping its Background work. A client offers this first.
     Stop,
     /// Keep the running process and its Background work, clearing only the conversation with the
-    /// Harness's native Fresh session command.
+    /// Harness's native Fresh session command. Commands are known to go on. Whether Claude's
+    /// Subagents do hasn't been tested.
     Keep,
 }
 

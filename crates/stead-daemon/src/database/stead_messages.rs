@@ -141,14 +141,15 @@ pub fn sent_notes(
     Ok(())
 }
 
-/// Has the messages that went out as `item_id`, which the agent never read, wait again. Nothing waits
-/// for an archived Thread, so that drops them.
+/// Has the messages that went out as `item_id`, which the agent never read, wait again. For an archived
+/// Thread only the notes do, as for [`clear_waiting`].
 pub fn put_back(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     item_id: &ItemId,
 ) -> rusqlite::Result<()> {
     if threads::is_archived(tx, thread_id)? {
+        put_back_notes(tx, thread_id, item_id)?;
         return drop_item(tx, thread_id, item_id);
     }
     tx.prepare_cached(
@@ -214,10 +215,14 @@ pub fn withdraw(tx: &mut WriteTx<'_>, id: SteadMessageId) -> rusqlite::Result<bo
     Ok(dropped > 0)
 }
 
-/// Drops every message waiting to go out for a Thread (such as when archiving by hand).
+/// Drops the messages that wait to start a Turn of a Thread, which is archived. Its notes stay, for
+/// the message that makes it active again.
 pub fn clear_waiting(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     let dropped = tx
-        .prepare_cached("DELETE FROM stead_messages WHERE thread_id = ?1 AND item_id IS NULL")?
+        .prepare_cached(
+            "DELETE FROM stead_messages
+             WHERE thread_id = ?1 AND item_id IS NULL AND starts_turn = 1",
+        )?
         .execute([thread_id.as_str()])?;
     if dropped > 0 {
         tx.recheck_archive();

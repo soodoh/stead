@@ -18,6 +18,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::{WriteTx, threads};
+use stead_daemon::notifications::NotificationFact;
 use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
@@ -155,6 +156,13 @@ fn wait_for_thread_index<T>(
     })
 }
 
+fn wait_for_background_entry(home: &Home, thread_id: &ThreadId) {
+    wait_for_thread_index(home, thread_id, "one bg entry", |rec| {
+        let entries = rec["background_work"]["entries"].as_array()?;
+        (entries.len() == 1).then_some(())
+    });
+}
+
 fn wait_for_no_background_work(home: &Home, thread_id: &ThreadId) {
     wait_for_thread_index(home, thread_id, "no bg work", |rec| {
         let entries = rec["background_work"]["entries"].as_array();
@@ -256,7 +264,10 @@ while IFS= read -r line; do
             uuid=$(field uuid)
             session_id="s-cleared-$$"
             printf '{{"type":"conversation_reset","user_message_uuid":"%s"}}\n' "$uuid"
+            printf '{{"type":"system","subtype":"background_tasks_changed","tasks":%s}}\n' "$(cat "{tasks}")"
             printf '{{"type":"system","subtype":"init","session_id":"%s","claude_code_version":"2.1.348","user_message_uuids":[]}}\n' "$session_id"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"%s","message":{{"role":"user","content":"<command-name>/clear</command-name>"}}}}\n' "$uuid" "$session_id"
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":0,"session_id":"%s","result":""}}\n' "$session_id"
             ;;
         *'"type":"user"'*)
             uuid=$(field uuid)
@@ -770,7 +781,18 @@ fn fresh_session_while_background_work_runs_refuses_keeps_or_stops() {
         &home,
         r#"[{"task_id":"bg-1","task_type":"local_bash","description":"tail logs"}]"#,
     );
-    let _steady = home.start(options(&home));
+    let finished = Arc::new(Mutex::new(0));
+    let _steady = home.start(Options {
+        on_notification_fact: {
+            let finished = Arc::clone(&finished);
+            Arc::new(move |fact| {
+                if matches!(fact, NotificationFact::TurnFinished { .. }) {
+                    *finished.lock().unwrap() += 1;
+                }
+            })
+        },
+        ..options(&home)
+    });
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Start tail");
     thread.wait_for_turns(1);
@@ -846,6 +868,21 @@ fn fresh_session_while_background_work_runs_refuses_keeps_or_stops() {
         shape(&items)
     );
     assert!(stead_messages_in(&items).is_empty());
+    // Claude's own handling of `/clear` is neither a message nor a Turn, and tells nobody anything.
+    let messages: Vec<&str> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::UserMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, ["Start tail", "After clear"]);
+    assert_eq!(outcomes(&items), [COMPLETED, COMPLETED]);
+    wait_for("both Turns told", || {
+        (*finished.lock().unwrap() >= 2).then_some(())
+    });
+    std::thread::sleep(A_WHILE);
+    assert_eq!(*finished.lock().unwrap(), 2);
 
     // 3. Ask again with `stop` -> replaces process #1, does NOT resume and sends NO lost-work note
     //    to the brand-new Fresh session.
@@ -1299,4 +1336,132 @@ fn work_that_a_reboot_ended_while_steady_was_away_is_reported_and_continued() {
     assert_eq!(stead.len(), 1);
     assert!(stead[0].0.contains("Continue where you left off"));
     assert!(stead[0].0.contains("subagent: review PR"));
+}
+
+#[test]
+fn an_archived_threads_agent_is_still_told_what_it_lost() {
+    // The command is lost before the Thread is archived, or the archive ends it.
+    for is_lost_before in [true, false] {
+        let home = Home::new();
+        let claude = ScriptedBgClaude::install(
+            &home,
+            r#"[{"task_id":"bg-1","task_type":"local_bash","description":"dev server"}]"#,
+        );
+        let _steady = home.start(options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start server");
+        thread.wait_for_turns(1);
+        wait_for_background_entry(&home, &thread.thread_id);
+        claude.set_tasks("[]");
+        if is_lost_before {
+            claude.kill_last_holder();
+            thread.wait_until("lost-work notice", |items| !notices(items).is_empty());
+        }
+
+        let archive = RequestBody::ThreadArchive {
+            thread_id: thread.thread_id.clone(),
+        };
+        assert_eq!(
+            result(&thread.client, archive),
+            ResponseBody::ThreadArchived
+        );
+        thread.wait_until("lost-work notice", |items| !notices(items).is_empty());
+        std::thread::sleep(A_WHILE);
+        assert_eq!(claude.launches().len(), 1);
+        assert!(stead_messages_in(&thread.items()).is_empty());
+
+        thread.send("Is it still up?");
+        let items = thread.wait_for_turns(2);
+        let told = stead_messages_in(&items);
+        assert_eq!(told.len(), 1, "{:?}", shape(&items));
+        assert!(told[0].0.contains("command: dev server"), "{told:?}");
+        assert!(claude.stdin_prompts().pop().unwrap().contains(&told[0].0));
+    }
+}
+
+#[test]
+fn a_subagent_that_the_owner_stopped_never_resumes_the_thread() {
+    let home = Home::new();
+    let claude = ScriptedBgClaude::install(
+        &home,
+        r#"[{"task_id":"sub-1","task_type":"local_agent","description":"review PR"}]"#,
+    );
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start review");
+    thread.wait_for_turns(1);
+    wait_for_background_entry(&home, &thread.thread_id);
+    // Its task has another id than its messages.
+    claude.emit(&[
+        json!({"type": "system", "subtype": "task_started", "task_id": "sub-1",
+        "tool_use_id": "toolu_1", "description": "review PR", "task_type": "local_agent",
+        "session_id": "s-init"}),
+    ]);
+    let find = |items: &[Item]| {
+        items.iter().find_map(|item| match &item.kind {
+            ItemKind::SubagentStarted { subagent_id, .. } => Some(subagent_id.clone()),
+            _ => None,
+        })
+    };
+    let items = thread.wait_until("the Subagent", |items| find(items).is_some());
+
+    let stop = RequestBody::SubagentStop {
+        thread_id: thread.thread_id.clone(),
+        subagent_id: find(&items).unwrap(),
+    };
+    assert_eq!(
+        result(&thread.client, stop),
+        ResponseBody::SubagentStopRequested
+    );
+    // Claude is gone before it says that the Subagent is.
+    claude.set_tasks("[]");
+    claude.kill_last_holder();
+    thread.wait_until("lost-work notice", |items| !notices(items).is_empty());
+    std::thread::sleep(A_WHILE);
+    assert_eq!(claude.launches().len(), 1);
+    assert_eq!(outcomes(&thread.items()), [COMPLETED]);
+
+    thread.send("Go on without it");
+    let told = stead_messages_in(&thread.wait_for_turns(2));
+    assert_eq!(told.len(), 1);
+    assert!(told[0].0.contains("subagent: review PR"), "{told:?}");
+    assert!(!told[0].0.contains("Continue where you left off"));
+}
+
+#[test]
+fn a_switch_now_with_a_subagent_running_goes_on_under_the_new_profile() {
+    let home = Home::new();
+    let claude = ScriptedBgClaude::install(
+        &home,
+        r#"[{"task_id":"sub-1","task_type":"local_agent","description":"review PR"}]"#,
+    );
+    let work_bin = home.claude().with_file_name("claude-work");
+    let work_claude = ScriptedBgClaude::install_at(&work_bin, "[]");
+    home.configure(&format!(
+        "[profiles.claude]\nharness = \"claude\"\n\
+         [profiles.work]\nharness = \"claude\"\nbinary_path = \"{}\"\n",
+        work_bin.display()
+    ));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start review");
+    thread.wait_for_turns(1);
+    wait_for_background_entry(&home, &thread.thread_id);
+
+    let switch = RequestBody::ThreadSetOptions {
+        thread_id: thread.thread_id.clone(),
+        options: on_profile("work"),
+        on_background_work: Some(ProfileSwitchTiming::Now),
+    };
+    result(&thread.client, switch);
+
+    let told = stead_messages_in(&thread.wait_for_turns(2));
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].0.contains("Continue where you left off"),
+        "{told:?}"
+    );
+    assert!(told[0].0.contains("subagent: review PR"), "{told:?}");
+    assert_eq!(claude.launches().len(), 1);
+    assert_eq!(work_claude.stdin_prompts(), [told[0].0.as_str()]);
 }

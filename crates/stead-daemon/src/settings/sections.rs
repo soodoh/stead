@@ -316,7 +316,8 @@ pub struct Threads {
     /// Where a new Thread works.
     #[schemars(extend("x-project" = "overridable"))]
     pub default_workspace: NewWorkspace,
-    /// Go on by itself with a Turn that was cut off, such as by a restart of the machine.
+    /// Go on by itself with a Turn that was cut off, such as by a restart of the machine, or when its
+    /// Subagents were.
     #[schemars(extend("x-project" = "overridable"))]
     pub continue_after_interruption: bool,
 }

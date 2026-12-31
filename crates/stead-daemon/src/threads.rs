@@ -600,6 +600,14 @@ pub fn stop_subagent(
         Ok(scope) => scope,
         Err(refusal) => return Ok(refusal),
     };
+    if let Some(process) = harness_sessions::current(tx, thread_id)?.process
+        && let Ok(adapter) = HarnessAdapter::restore(&process.adapter_state)
+    {
+        let work = adapter.work_of_subagent(&scope);
+        harness_sessions::update_mapping(tx, thread_id, |mapping| {
+            mapping.background_work_stopped(BackgroundWorkId::new(work.0));
+        })?;
+    }
     let command = Command::new(
         fresh_command_id(now)?,
         CommandBody::StopSubagent { subagent: scope },

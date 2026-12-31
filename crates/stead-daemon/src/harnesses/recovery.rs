@@ -1,6 +1,6 @@
 //! Continue after interruption: the agent goes on by itself with a Turn that was cut off, because the
-//! holder was lost or Steady had to stop it. It is told to in a
-//! [message from Stead](crate::threads::stead_messages), which starts the next process.
+//! holder was lost or Steady had to stop it, or after its process ended with Subagents in the
+//! background. It is told to in a [message from Stead](crate::threads::stead_messages), which starts the next process.
 
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
@@ -15,7 +15,8 @@ use crate::profile::Profiles;
 use crate::threads::stead_messages::SteadMessage;
 
 /// How often in a row an agent goes on by itself, so that one whose holder is lost every time
-/// doesn't start over forever. A completed Turn starts the count over.
+/// doesn't start over forever. A completed Turn starts the count over, unless it is one that the agent
+/// went on with and leaves work running that would have it go on again.
 const MAX_IN_A_ROW: u32 = 3;
 
 /// What the agent is told.

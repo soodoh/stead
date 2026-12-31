@@ -50,8 +50,9 @@ use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
-    Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel,
-    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
+    Anchor, BackgroundWorkId, Event, EventKind, HarnessCommand, HarnessCommandKind,
+    NativeSessionId, NoticeLevel, SubagentScope, SwitchCause, ToolCallId, ToolCallStatus,
+    TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -1389,6 +1390,11 @@ impl ClaudeAdapter {
     }
 
     fn finish_turn(&mut self, result: wire::TurnResult) {
+        if self.ends_clearing() && !result.is_error {
+            self.background.discard_empty_turn();
+            self.maybe_request_rewind_exit();
+            return;
+        }
         if !self.turn_active {
             if result.is_empty_task_result() {
                 self.background.discard_empty_turn();
@@ -1421,6 +1427,13 @@ impl ClaudeAdapter {
         let scope = scope.as_ref();
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
+        if is_echo && scope.is_none() && self.is_clearing_echo(user.uuid.as_deref()) {
+            // Steady sent it for a Fresh session, so it is no message of the user's.
+            if let Some(uuid) = &user.uuid {
+                self.take_message(uuid);
+            }
+            return;
+        }
         if is_echo {
             if scope.is_none() {
                 self.identity.settle_rewind();
@@ -1727,6 +1740,10 @@ fn turn_outcome(result: wire::TurnResult) -> TurnOutcome {
 impl Adapter for ClaudeAdapter {
     const ID: &'static str = "claude";
     const STATE_VERSION: u32 = 1;
+
+    fn work_of_subagent(&self, subagent: &SubagentScope) -> BackgroundWorkId {
+        self.subagent_work(subagent)
+    }
 
     fn static_capabilities(&self) -> Capabilities {
         Capabilities::from_iter([

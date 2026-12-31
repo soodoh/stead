@@ -15,7 +15,7 @@ Because of this, Steady is **crash-only**. Every start is a recovery, and an upg
 
 - **herdr-style handoff.** The old daemon passes PTY fds to its successor over SCM_RIGHTS. We rejected it because it covers planned upgrades only: a crash still kills everything. The successor also can't learn how a child exited, and the handoff doesn't cover pipes.
 - **One shared session host** (shpool-style) that holds every PTY and pipe while Steady restarts freely. We rejected it because upgrading or crashing the host kills everything, and it would still need a durable spool and relay.
-- **No host, with T3-style recovery.** T3 kills leftover agents and resumes them natively with "continue where you left off". We rejected it because it loses running shells and editors. It also aborts pi turns, since pi stops on stdin EOF and stalls when nobody reads its output. We keep that recovery only for real loss: a reboot or a holder crash.
+- **No host, with T3-style recovery.** T3 kills leftover agents and resumes them natively with "continue where you left off". We rejected it because it loses running shells and editors. It also aborts pi turns, since pi stops on stdin EOF and stalls when nobody reads its output. We keep that recovery only for real loss: a reboot, a holder crash, or a replaced process whose Subagents ended with it.
 
 ## Consequences
 

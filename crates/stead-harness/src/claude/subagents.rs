@@ -141,6 +141,12 @@ impl ClaudeAdapter {
         )
     }
 
+    /// The entry that a Subagent has in the Background work, which its task id names.
+    pub(super) fn subagent_work(&self, scope: &SubagentScope) -> BackgroundWorkId {
+        let task_id = self.running_subagent(scope).map(|(task_id, _)| task_id);
+        BackgroundWorkId::new(task_id.unwrap_or(scope.as_str()))
+    }
+
     /// The bytes that stop a Subagent.
     pub(super) fn stop_subagent(&mut self, scope: &SubagentScope) -> Result<Vec<u8>, String> {
         let task_id = self.running_subagent(scope)?.0.to_owned();

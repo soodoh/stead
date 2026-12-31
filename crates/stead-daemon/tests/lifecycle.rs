@@ -724,7 +724,9 @@ fn manual_archive_ends_terminals_stops_background_work_and_delegated_and_drops_s
             .database()
             .read(|c| db_stead_messages::waiting(c, &thread.id))
             .unwrap()
-            .is_empty()
+            .iter()
+            .all(|message| message.text.contains("long task")),
+        "only the note on what the archive stopped may wait"
     );
     wait_for("delegated child stopped", || {
         let mapping = steady

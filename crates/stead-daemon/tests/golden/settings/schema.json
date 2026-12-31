@@ -158,7 +158,7 @@
 							},
 							"continue_after_interruption": {
 								"type": "boolean",
-								"description": "Go on by itself with a Turn that was cut off, such as by a restart of the machine.",
+								"description": "Go on by itself with a Turn that was cut off, such as by a restart of the machine, or when its\nSubagents were.",
 								"x-project": "overridable"
 							}
 						}
@@ -277,7 +277,7 @@
 				},
 				"continue_after_interruption": {
 					"type": "boolean",
-					"description": "Go on by itself with a Turn that was cut off, such as by a restart of the machine.",
+					"description": "Go on by itself with a Turn that was cut off, such as by a restart of the machine, or when its\nSubagents were.",
 					"default": true,
 					"x-project": "overridable"
 				}

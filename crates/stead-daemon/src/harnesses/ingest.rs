@@ -1111,10 +1111,10 @@ fn settle(
             .pending_rewind
             .is_some();
     let is_stopped_by_user = was_stopping || is_fresh_stop;
-    let has_lost_work = !lost_work.is_empty()
-        && !is_archived
-        && !matches!(end, ProcessEnd::NeverStarted | ProcessEnd::NeverCameUp);
+    let has_lost_work =
+        !lost_work.is_empty() && !matches!(end, ProcessEnd::NeverStarted | ProcessEnd::NeverCameUp);
     let lost_work_resumes = has_lost_work
+        && !is_archived
         && !is_stopped_by_user
         && !is_rewind
         && !had_pending_fresh
