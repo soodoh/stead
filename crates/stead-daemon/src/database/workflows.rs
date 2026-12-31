@@ -50,7 +50,8 @@ macro_rules! select_pool_places {
 
 /// Replaces the persisted active Workflow entry points and definitions with `folder`, saving each
 /// entry point's version source closure into `workflow_versions` first. Historical version sources
-/// remain in `workflow_versions` so existing pinned Runs continue to replay after reloads.
+/// remain in `workflow_versions` so existing pinned Runs continue to replay after reloads. The
+/// Triggers of Workflows that aren't in `folder` stop: their timers go.
 pub fn replace_definitions(tx: &mut WriteTx<'_>, folder: &LoadedFolder) -> rusqlite::Result<()> {
     for entry in folder.entries() {
         tx.put_version(&VersionSource {
@@ -84,6 +85,11 @@ pub fn replace_definitions(tx: &mut WriteTx<'_>, folder: &LoadedFolder) -> rusql
             ])?;
         }
     }
+    tx.prepare_cached(
+        "DELETE FROM workflow_timers
+         WHERE kind = 'trigger' AND owner NOT IN (SELECT name FROM workflow_definitions)",
+    )?
+    .execute([])?;
     Ok(())
 }
 

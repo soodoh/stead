@@ -1,0 +1,231 @@
+//! What is in the workflows folder, and hearing of changes to it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+use notify::event::ModifyKind;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+use super::{Event, editor};
+
+/// Directories that no Workflow's code is in: what Steady writes for editors, and what other tools
+/// keep beside the code.
+const SKIPPED_DIRS: [&str; 3] = [editor::DIR, ".git", "node_modules"];
+
+/// The workflows folder, as far as loading it depends on it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Folder {
+    /// There is none.
+    Missing,
+    /// It can't be read, for this reason.
+    Unreadable(String),
+    /// Its TypeScript files, by their path in it.
+    Files(BTreeMap<PathBuf, Contents>),
+}
+
+/// The contents of a file, or why it or a directory can't be read.
+type Contents = Result<Vec<u8>, String>;
+
+impl Folder {
+    /// What is in the folder at `root` now.
+    pub(super) fn read(root: &Path) -> Self {
+        // A link that leads nowhere is a folder that can't be read, not a missing one.
+        if let Err(error) = fs::symlink_metadata(root)
+            && error.kind() == ErrorKind::NotFound
+        {
+            return Self::Missing;
+        }
+        let mut files = BTreeMap::new();
+        match walk(root, Path::new(""), &mut BTreeSet::new(), &mut files) {
+            Ok(()) => Self::Files(files),
+            Err(error) => Self::Unreadable(error.to_string()),
+        }
+    }
+
+    /// The paths in the folder of its `.d.ts` files, which can declare something for every file.
+    pub(super) fn declaration_files(&self) -> impl Iterator<Item = PathBuf> {
+        let files = match self {
+            Self::Files(files) => Some(files),
+            Self::Missing | Self::Unreadable(_) => None,
+        };
+        let paths = files.into_iter().flat_map(BTreeMap::keys);
+        paths
+            .filter(|path| has_suffix(path.as_os_str(), ".d.ts"))
+            .cloned()
+    }
+}
+
+/// Adds the TypeScript files under `root`'s directory `dir` to `files`. It follows links, as
+/// loading does, but goes into each of the directories `entered` once.
+fn walk(
+    root: &Path,
+    dir: &Path,
+    entered: &mut BTreeSet<(u64, u64)>,
+    files: &mut BTreeMap<PathBuf, Contents>,
+) -> io::Result<()> {
+    let path = root.join(dir);
+    let metadata = fs::metadata(&path)?;
+    if !entered.insert((metadata.dev(), metadata.ino())) {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
+    let mut names: Vec<_> = entries.iter().map(fs::DirEntry::file_name).collect();
+    names.sort();
+    for name in names {
+        let is_typescript = has_suffix(&name, ".ts");
+        let path = dir.join(&name);
+        let full_path = root.join(&path);
+        let contents = match fs::metadata(&full_path) {
+            Ok(metadata) if metadata.is_dir() => {
+                if SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
+                    continue;
+                }
+                match walk(root, &path, entered, files) {
+                    Ok(()) => continue,
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            _ if !is_typescript => continue,
+            Ok(metadata) if metadata.is_file() => {
+                fs::read(&full_path).map_err(|error| error.to_string())
+            }
+            // Reading a pipe could wait forever.
+            Ok(_) => Err("it isn't a file".to_owned()),
+            Err(error) => Err(error.to_string()),
+        };
+        files.insert(path, contents);
+    }
+    Ok(())
+}
+
+fn has_suffix(name: &OsStr, suffix: &str) -> bool {
+    name.as_bytes().ends_with(suffix.as_bytes())
+}
+
+/// Hears of changes in the workflows folder. When the system can't report them, whoever uses this
+/// has to look for them, so that is only logged.
+pub(super) struct FolderWatch {
+    watcher: Option<RecommendedWatcher>,
+    /// The directory that is watched.
+    watched: Option<Directory>,
+    /// Whether it is logged that the folder can't be watched.
+    is_failure_logged: bool,
+}
+
+/// A directory's real path, and what tells it from another one there.
+#[derive(PartialEq, Eq)]
+struct Directory {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Directory {
+    fn at(path: &Path) -> io::Result<Self> {
+        let path = fs::canonicalize(path)?;
+        let metadata = fs::metadata(&path)?;
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+impl FolderWatch {
+    /// Sends `events` an [`Event::Changed`] for every change.
+    pub(super) fn new(events: Sender<Event>) -> Self {
+        let watcher = notify::recommended_watcher(move |event| {
+            if let Some(event) = changed(event) {
+                let _ = events.send(event);
+            }
+        });
+        let watcher = watcher
+            .inspect_err(|error| tracing::warn!(%error, "cannot watch the workflows folder"))
+            .ok();
+        Self {
+            watcher,
+            watched: None,
+            is_failure_logged: false,
+        }
+    }
+
+    /// Watches the directory that is at `folder` now, if it isn't watched yet.
+    pub(super) fn follow(&mut self, folder: &Path) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let found = Directory::at(folder).ok();
+        if found == self.watched {
+            return;
+        }
+        if let Some(old) = self.watched.take() {
+            // It fails when that directory is gone.
+            let _ = watcher.unwatch(&old.path);
+        }
+        let Some(found) = found else {
+            return;
+        };
+        // One watch for all of it: macOS allows a process only a few.
+        match watcher.watch(&found.path, RecursiveMode::Recursive) {
+            Ok(()) => {
+                self.watched = Some(found);
+                self.is_failure_logged = false;
+            }
+            Err(error) => {
+                // Some of it may be watched.
+                let _ = watcher.unwatch(&found.path);
+                if !self.is_failure_logged {
+                    tracing::warn!(%error, folder = %found.path.display(), "cannot watch the workflows folder; changes to it take longer to load");
+                    self.is_failure_logged = true;
+                }
+            }
+        }
+    }
+
+    /// Has the next [`follow`](Self::follow) watch the folder anew if this change may have ended
+    /// the watch: the one to `paths`, or an unknown one if it `is_incomplete`.
+    pub(super) fn changed(&mut self, paths: &[PathBuf], is_incomplete: bool) {
+        let Some(watched) = &self.watched else {
+            return;
+        };
+        if is_incomplete || paths.contains(&watched.path) {
+            if let Some(watcher) = &mut self.watcher {
+                let _ = watcher.unwatch(&watched.path);
+            }
+            self.watched = None;
+        }
+    }
+}
+
+/// What to tell the monitor of `event`, if anything.
+fn changed(event: notify::Result<notify::Event>) -> Option<Event> {
+    let incomplete = Event::Changed {
+        paths: Vec::new(),
+        is_incomplete: true,
+    };
+    match event {
+        // Whatever kind such an event has, others were lost.
+        Ok(event) if event.need_rescan() => Some(incomplete),
+        // Steady reads the folder itself.
+        Ok(event) if matches!(event.kind, EventKind::Access(_)) => None,
+        Ok(event) => Some(Event::Changed {
+            // The others can't have ended the watch.
+            paths: match event.kind {
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => event.paths,
+                _ => Vec::new(),
+            },
+            is_incomplete: false,
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "watching the workflows folder failed");
+            Some(incomplete)
+        }
+    }
+}

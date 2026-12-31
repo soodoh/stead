@@ -131,6 +131,14 @@ impl std::error::Error for LoadError {
     }
 }
 
+/// Returns the canonical relative path of every Workflow entry point in `root`, in order: its
+/// top-level `.ts` files, apart from `*.test.ts` and `*.d.ts`.
+pub fn entry_points(root: impl AsRef<Path>) -> Result<Vec<String>, LoadError> {
+    FolderModules::open(root.as_ref())
+        .and_then(|folder| folder.discover_entry_points())
+        .map_err(LoadError::Module)
+}
+
 /// Loads every top-level `.ts` Workflow entry point in `root`, stripping TypeScript types with
 /// `oxc`, evaluating modules in QuickJS-NG, validating `export default` Workflow definitions,
 /// rejecting duplicate Workflow names, and hashing each entry point's full source closure.
