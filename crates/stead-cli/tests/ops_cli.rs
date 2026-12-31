@@ -5,7 +5,7 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use common::pty::Pty;
@@ -36,10 +36,17 @@ impl World {
         // A link, so that `stead` looks for `steady` beside the path it was run by, as after an
         // upgrade that replaces what the link leads to.
         symlink(env!("CARGO_BIN_EXE_stead"), world.stead_path()).unwrap();
+        // Not bash, which macOS has as `/bin/sh`: run in a `Pty`, it makes that its controlling
+        // terminal, and macOS then takes it away from the test once the stub exits.
+        let shell = if Path::new("/bin/dash").exists() {
+            "/bin/dash"
+        } else {
+            "/bin/sh"
+        };
         write_script(
             &world.bin().join("steady"),
             &format!(
-                "#!/bin/sh\n\
+                "#!{shell}\n\
                  echo \"$@\" >> '{runs}'\n\
                  if [ \"$2\" = install ]; then echo 'WARNING: {LINGERING}' >&2; fi\n\
                  if [ \"$2\" = status ]; then echo 'service: not installed'; exit 1; fi\n",
