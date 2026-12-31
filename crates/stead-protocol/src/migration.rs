@@ -70,7 +70,8 @@ pub struct MigrationSource {
     pub duplicates_collapsed: u64,
     /// The sessions left for a later run, because a program is writing to them.
     pub being_written: u64,
-    /// The sessions left out because they hold no conversation.
+    /// The sessions left out because nothing was said in them, or nothing yet since they were
+    /// forked.
     pub empty: u64,
     /// The sessions whose conversation can't be read, such as agy's without a transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

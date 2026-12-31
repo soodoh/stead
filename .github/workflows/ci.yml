@@ -160,6 +160,7 @@ jobs:
             crates/stead-daemon/tests/lifecycle.rs
             crates/stead-daemon/tests/mcp.rs
             crates/stead-daemon/tests/messages.rs
+            crates/stead-daemon/tests/migration.rs
             crates/stead-daemon/tests/model_options.rs
             crates/stead-daemon/tests/needs_you.rs
             crates/stead-daemon/tests/notifications.rs

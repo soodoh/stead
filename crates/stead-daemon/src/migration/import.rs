@@ -473,10 +473,9 @@ impl<'a> Importer<'a> {
             None => {
                 let ids: HashSet<&Anchor> = copied.values().collect();
                 let events = reader_events(&self.sources[found.source], &key.1)?;
-                let anchors = events.into_iter().filter_map(|event| event.event.anchor);
+                let mut anchors = events.into_iter().rev().filter_map(|it| it.event.anchor);
                 anchors
-                    .filter(|anchor| anchor.kind == AnchorKind::ClaudeUuid && ids.contains(anchor))
-                    .last()?
+                    .find(|anchor| anchor.kind == AnchorKind::ClaudeUuid && ids.contains(anchor))?
             }
         };
         let in_parent = copied.iter().find(|(_, copy)| **copy == at);

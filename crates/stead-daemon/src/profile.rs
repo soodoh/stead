@@ -1007,4 +1007,23 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn agy_keeps_its_conversations_where_its_arguments_say() {
+        let dir = |args: &[&str]| {
+            let mut profile = HarnessProfile::own(catalogue::harness("agy").unwrap());
+            profile.settings.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+            agy_data_dir(Path::new("/home/agy"), Some(&profile))
+        };
+        assert_eq!(dir(&[]), Path::new("/home/agy/antigravity-cli"));
+        assert_eq!(dir(&["--sandbox"]), Path::new("/home/agy/antigravity-cli"));
+        for args in [
+            &["--sandbox", "--app-data-dir", "antigravity-acp"][..],
+            &["--app-data-dir=antigravity-acp"],
+        ] {
+            assert_eq!(dir(args), Path::new("/home/agy/antigravity-acp"));
+        }
+        let unknown = agy_data_dir(Path::new("/home/agy"), None);
+        assert_eq!(unknown, Path::new("/home/agy/antigravity-cli"));
+    }
 }

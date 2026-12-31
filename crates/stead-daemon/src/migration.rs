@@ -19,6 +19,7 @@ mod import;
 mod sources;
 
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use stead_protocol::Timestamp;
 use stead_protocol::migration::{MigrationReport, T3OverlayReport, T3Problem};
@@ -29,6 +30,9 @@ use crate::database::{dedupe, migration as db_migration};
 use crate::projects::ProjectContext;
 use crate::t3_store::{self, Location, Overlay, T3Read};
 use import::Importer;
+
+/// Held by the run under way. A second one would import what the first is about to.
+static RUNNING: Mutex<()> = Mutex::new(());
 
 /// What a `migration_run` asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub fn run(
     {
         return Ok(recorded);
     }
+    let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     let outcome = match wanted(&request.harnesses) {
         Ok(harnesses) => match migrate(ctx, &harnesses, request, now)? {
             Some(report) => Outcome::Result(ResponseBody::MigrationRan {
