@@ -2,16 +2,18 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::iter;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 
-use common::PATIENCE;
 use common::e2e::{E2e, Process};
+use common::{PATIENCE, wait_for};
 use serde_json::{Value, json};
-use stead_fake_harness::{Action, Scenario, TurnSpec};
+use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
 
 /// Runs `stead` with `args`, asserts it exits with `code`, and returns its standard output.
 #[track_caller]
@@ -220,4 +222,297 @@ fn an_interrupted_or_failed_turn_makes_send_wait_exit_1() {
         run(on(&e2e, &thread, &["thread", "send", "Go", "--wait"]), 1),
         "failed\n"
     );
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["commit", "--allow-empty", "-m", "init"],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
+fn run_stdin(mut command: Command, input: &[u8], code: i32) -> String {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn project_thread_options_attach_search_and_delete_work_end_to_end() {
+    let e2e = E2e::new("cli-full-e2e");
+    e2e.script_claude(
+        &Scenario::claude().with_turn(TurnSpec::new().with_action(Action::text(["ok"]))),
+    );
+
+    let repo = e2e.home().join("demo");
+    init_git_repo(&repo);
+    let note = e2e.home().join("note.txt");
+    fs::write(&note, b"attached contents").unwrap();
+
+    let added = json_of(&run(
+        stead(
+            &e2e,
+            &["project", "add", "demo", "--title", "Demo", "--json"],
+        ),
+        0,
+    ));
+    let project_id = added["id"].as_str().unwrap();
+    assert_eq!(added["title"], "Demo");
+    let projects = json_of(&run(stead(&e2e, &["project", "list", "--json"]), 0));
+    assert_eq!(projects.as_array().unwrap().len(), 1);
+
+    let on_project = |args: &[&str]| {
+        let mut cmd = stead(&e2e, args);
+        cmd.env("STEAD_PROJECT", project_id);
+        cmd
+    };
+    let renamed = json_of(&run(
+        on_project(&["project", "rename", "Demo Two", "--json"]),
+        0,
+    ));
+    assert_eq!(renamed["title"], "Demo Two");
+
+    // `thread new` defaults to $STEAD_PROJECT.
+    let created = json_of(&run(
+        on_project(&["thread", "new", "--title", "Main", "--json"]),
+        0,
+    ));
+    let thread = created["id"].as_str().unwrap();
+    assert_eq!(created["project_id"], project_id);
+
+    // `options` reads offered model options, accepts `ultracode=true`, and refuses invalid ones
+    // with 2.
+    let opts = json_of(&run(on(&e2e, thread, &["thread", "options", "--json"]), 0));
+    assert_eq!(opts["profile"], "claude");
+    assert!(
+        opts["offered_model_options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|opt| opt["id"] == "ultracode"),
+        "{opts}"
+    );
+    let updated = json_of(&run(
+        on(
+            &e2e,
+            thread,
+            &["thread", "options", "--option", "ultracode=true", "--json"],
+        ),
+        0,
+    ));
+    assert_eq!(updated["model_options"]["ultracode"], true);
+
+    let effort_err = on(
+        &e2e,
+        thread,
+        &["thread", "options", "--option", "effort=high"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(effort_err.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&effort_err.stderr).contains("--effort"),
+        "{}",
+        String::from_utf8_lossy(&effort_err.stderr)
+    );
+
+    let bogus_err = on(&e2e, thread, &["thread", "options", "--option", "bogus=1"])
+        .output()
+        .unwrap();
+    assert_eq!(bogus_err.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bogus_err.stderr).contains("ultracode"),
+        "{}",
+        String::from_utf8_lossy(&bogus_err.stderr)
+    );
+
+    let cleared = json_of(&run(
+        on(
+            &e2e,
+            thread,
+            &["thread", "options", "--option", "ultracode=", "--json"],
+        ),
+        0,
+    ));
+    assert!(cleared.get("model_options").is_none(), "{cleared}");
+
+    // `send - --attach <file> --wait` reads stdin and uploads the attachment locally.
+    let sent = json_of(&run_stdin(
+        on(
+            &e2e,
+            thread,
+            &[
+                "thread",
+                "send",
+                "-",
+                "--attach",
+                note.to_str().unwrap(),
+                "--wait",
+                "--json",
+            ],
+        ),
+        b"check unique-attach-token",
+        0,
+    ));
+    assert_eq!(sent["outcome"]["type"], "completed");
+
+    let items = json_of(&run(on(&e2e, thread, &["thread", "show", "--json"]), 0));
+    let user_msg = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "user_message")
+        .unwrap();
+    assert_eq!(user_msg["attachments"][0]["type"], "content");
+    assert_eq!(user_msg["attachments"][0]["name"], "note.txt");
+
+    let waited = json_of(&run(on(&e2e, thread, &["thread", "wait", "--json"]), 0));
+    assert_eq!(waited["outcome"]["type"], "completed");
+
+    // Search scoped by $STEAD_PROJECT finds the message.
+    let search = json_of(&run(
+        on_project(&["thread", "search", "unique-attach-token", "--json"]),
+        0,
+    ));
+    assert_eq!(search["hits"][0]["thread_id"], thread);
+
+    // Pin, archive, list --archived, unarchive, fork, and thread delete.
+    run(on(&e2e, thread, &["thread", "pin"]), 0);
+    let pinned = json_of(&run(
+        on_project(&["thread", "list", "--pinned", "--json"]),
+        0,
+    ));
+    assert_eq!(pinned.as_array().unwrap().len(), 1);
+    run(on(&e2e, thread, &["thread", "unpin"]), 0);
+    run(on(&e2e, thread, &["thread", "archive"]), 0);
+    assert!(
+        json_of(&run(on_project(&["thread", "list", "--json"]), 0))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        json_of(&run(
+            on_project(&["thread", "list", "--archived", "--json"]),
+            0
+        ))
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+    run(on(&e2e, thread, &["thread", "unarchive"]), 0);
+    let forked = json_of(&run(on(&e2e, thread, &["thread", "fork", "--json"]), 0));
+    let fork_id = forked["id"].as_str().unwrap();
+    assert_eq!(forked["parent"]["type"], "fork");
+    run(on(&e2e, fork_id, &["thread", "delete", "--yes"]), 0);
+
+    // `project remove` refuses without --force while a Thread belongs to it.
+    run(on_project(&["project", "remove"]), 2);
+
+    // `project delete` refuses without --yes (exit 2) and succeeds with --yes.
+    let refusal = on_project(&["project", "delete"]).output().unwrap();
+    assert_eq!(refusal.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr).contains("--yes"),
+        "{}",
+        String::from_utf8_lossy(&refusal.stderr)
+    );
+    let deleted = json_of(&run(
+        on_project(&["project", "delete", "--yes", "--json"]),
+        0,
+    ));
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["deleted_threads"], 1);
+    assert!(
+        json_of(&run(stead(&e2e, &["project", "list", "--json"]), 0))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn needs_list_and_answer_approval_end_to_end() {
+    let e2e = E2e::new("needs-e2e");
+    let turn = TurnSpec::new()
+        .with_action(Action::Approval(ApprovalSpec {
+            request_id: Some("req-e2e".to_owned()),
+            tool_use_id: "toolu_e2e".to_owned(),
+            tool_name: "Bash".to_owned(),
+            title: Some("Run echo".to_owned()),
+            decision_reason: Some("Confirm command".to_owned()),
+            input: json!({ "command": "echo hi" }),
+            permission_suggestions: Vec::new(),
+            suppress_always_allow_rule: false,
+            auto_mode_unchecked: false,
+            options: Vec::new(),
+            timeout_ms: None,
+        }))
+        .with_action(Action::text(["done"]));
+    e2e.script_claude(&Scenario::claude().with_turn(turn));
+    let thread = new_thread(&e2e);
+
+    let mut waiter = e2e.spawn(on(
+        &e2e,
+        &thread,
+        &["thread", "send", "Go", "--wait", "--json"],
+    ));
+    let item_id = wait_for(|| {
+        let out = stead(&e2e, &["needs", "list", "--json"]).output().unwrap();
+        if out.status.code() != Some(0) {
+            return None;
+        }
+        let items: Value = serde_json::from_slice(&out.stdout).ok()?;
+        items.as_array()?.iter().find_map(|item| {
+            (item["kind"] == "approval" && item["thread_id"] == thread)
+                .then(|| item["id"].as_str().unwrap().to_owned())
+        })
+    })
+    .expect("approval appears in `stead needs list`");
+
+    let answered = json_of(&run(
+        stead(
+            &e2e,
+            &[
+                "needs",
+                "answer",
+                &item_id,
+                "allow",
+                "--reason",
+                "looks good",
+                "--json",
+            ],
+        ),
+        0,
+    ));
+    assert_eq!(answered["id"], item_id);
+    assert_eq!(answered["option_id"], "allow");
+
+    let line = lines(&mut waiter).next().expect("send --wait finishes");
+    assert_eq!(json_of(&line)["outcome"]["type"], "completed");
+    assert_eq!(waiter.wait().unwrap().code(), Some(0));
 }

@@ -2,8 +2,8 @@
 //! (ADR 0014).
 //!
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
-//! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
-//!   the frozen exit-code contract;
+//! - [`cli`]: the clap command tree, global flags, the `thread`, `project`, `needs`, `config`
+//!   and `secret` commands, output formats and the frozen exit-code contract;
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`composer`]: the text editor that messages are written in, with vim's or emacs's keys;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;

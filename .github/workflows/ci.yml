@@ -46,6 +46,7 @@ jobs:
             .github/workflows/ci.yml
             crates/stead-cli/src/app/launch.rs
             crates/stead-cli/src/cli/secret.rs
+            crates/stead-cli/src/cli/thread.rs
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs
@@ -65,8 +66,10 @@ jobs:
             crates/stead-cli/tests/copy_mode_view.rs
             crates/stead-cli/tests/e2e.rs
             crates/stead-cli/tests/fake_steady.rs
+            crates/stead-cli/tests/needs_cli.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-cli/tests/outer_palette.rs
+            crates/stead-cli/tests/project_cli.rs
             crates/stead-cli/tests/terminal_input.rs
             crates/stead-cli/tests/terminal_popups.rs
             crates/stead-cli/tests/terminal_view.rs
