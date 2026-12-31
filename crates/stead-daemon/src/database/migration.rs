@@ -102,7 +102,8 @@ pub fn can_grow(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
              ) AND NOT EXISTS (
                  SELECT 1 FROM thread_log
                  WHERE thread_id = threads.id
-                     AND entry ->> '$.body.item.type' = 'turn_started'
+                     AND entry ->> '$.body.item.type'
+                         IN ('turn_started', 'rewind', 'fresh_session', 'handoff')
                      AND entry ->> '$.body.item.origin' = 'live'
              )
              FROM threads WHERE id = ?1",

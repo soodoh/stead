@@ -6,14 +6,13 @@ use stead_harness::SubagentScope;
 use stead_protocol::thread_log::ThreadId;
 
 use super::super::events::{introduced, within};
-use super::super::sources::harness_id;
+use super::super::sources::{harness_id, was_read};
 use super::{
     CHANGED_MEANWHILE, Migrator, Nested, add_entries, add_subagents, finish, is_seen, last_anchor,
     records,
 };
 use crate::database::migration::{self as db_migration, SessionKey, Subagent};
 use crate::mapper::MappingState;
-use crate::t3_store::T3Thread;
 use crate::threads::index;
 
 /// Where a T3 Subagent thread belongs.
@@ -211,13 +210,6 @@ impl Migrator<'_> {
             let found = self.discovery.found.get(key);
             !found.is_some_and(|found| found.session.parent.is_some())
         };
-        let sessions = |thread: &T3Thread| -> Vec<SessionKey> {
-            let keys = thread.sessions.iter().filter_map(|session| {
-                let harness = harness_id(session.harness?);
-                Some((harness.to_owned(), session.native_id.clone()))
-            });
-            keys.filter(is_t3s).collect()
-        };
         let (mut at, mut seen) = (t3, HashSet::new());
         let mut between = Vec::new();
         while let Some(parent) = &threads[at].subagent_of {
@@ -227,19 +219,28 @@ impl Migrator<'_> {
             };
             at = parent;
             if threads[at].subagent_of.is_some() {
-                let above = sessions(&threads[at]);
-                // A run that doesn't read its Harness can't tell whether it is still to come.
-                let is_unread = |key: &SessionKey| {
-                    let is_read = self.sources.iter().any(|source| source.harness == key.0);
-                    !is_read
+                let above: Vec<(SessionKey, &str)> = threads[at]
+                    .sessions
+                    .iter()
+                    .filter_map(|session| {
+                        let harness = harness_id(session.harness?);
+                        let key = (harness.to_owned(), session.native_id.clone());
+                        is_t3s(&key).then_some((key, session.instance.as_str()))
+                    })
+                    .collect();
+                // A run that didn't read its home can't tell whether it is still to come.
+                let is_unread = |(key, instance): &(SessionKey, &str)| {
+                    !was_read(&self.sources, &key.0, instance)
                         && !self.subagents.contains_key(key)
                         && !self.attached.contains_key(key)
                 };
-                let has_to_wait = |key| self.postponed.contains(key) || is_unread(key);
+                let has_to_wait = |session: &(SessionKey, &str)| {
+                    self.postponed.contains(&session.0) || is_unread(session)
+                };
                 if above.iter().any(has_to_wait) {
                     return Parent::NotYet;
                 }
-                let mut above = above.into_iter();
+                let mut above = above.into_iter().map(|(key, _)| key);
                 between.extend(above.find(|key| self.subagents.contains_key(key)));
             }
         }

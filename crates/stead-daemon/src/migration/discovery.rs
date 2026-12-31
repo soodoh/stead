@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use stead_harness::{DiscoveredSession, NativeSessionId};
 use stead_protocol::migration::{LeftOutSession, MissingContent};
 
-use super::sources::{Source, harness_id};
+use super::sources::{Source, harness_id, was_read};
 use crate::database::migration::{Attached, SessionKey, Subagent};
 use crate::t3_store::Overlay;
 
@@ -246,11 +246,11 @@ impl Discovery {
                     || attached.contains_key(key)
                     || subagents.contains_key(key)
             };
-            // Nobody knows about the sessions of a Harness that this run doesn't read.
-            let is_looked_for =
-                |(key, _): &(SessionKey, &str)| sources.iter().any(|it| it.harness == key.0);
+            // Nobody knows about the sessions of a Harness or home that this run didn't read.
+            let is_read =
+                |(key, instance): &(SessionKey, &str)| was_read(sources, &key.0, instance);
             if let Some((first, instance)) = of_thread.first()
-                && of_thread.iter().all(is_looked_for)
+                && of_thread.iter().all(is_read)
                 && !of_thread.iter().any(|(key, _)| is_there(key))
             {
                 report_missing(sources, first, instance, &thread.id, &thread.title);

@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::claude::{FakeClaude, Follower, session_after, turns};
-use common::{Home, outcome, wait_for, write_script};
+use common::pi::{FakePi, pi_scenario};
+use common::{Home, end_holder, outcome, wait_for, write_script};
 use github::{FakeGitHub, TOKEN};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, Origin};
 const FIRST: &str = "11111111-1111-4111-8111-111111111111";
 const SECOND: &str = "22222222-2222-4222-8222-222222222222";
 const THIRD: &str = "33333333-3333-4333-8333-333333333333";
+const FOURTH: &str = "44444444-4444-4444-8444-444444444444";
 
 /// Keeps the Threads of these old sessions from being archived for being old.
 const NO_AUTO_ARCHIVE: &str = "[archive]\nafter_days = 0\n";
@@ -475,14 +477,19 @@ impl T3Store {
 
     /// Adds the next native session of a thread.
     fn session(&self, thread: &str, driver: &str, native_id: &str) -> &Self {
+        self.session_in(thread, driver, driver, native_id)
+    }
+
+    /// Adds the next native session of a thread, under an explicit provider instance id.
+    fn session_in(&self, thread: &str, driver: &str, instance: &str, native_id: &str) -> &Self {
         self.database
             .execute(
                 "INSERT INTO orchestration_v2_projection_provider_threads
-                 SELECT ?1 || '-' || ?3, ?1, ?2, ?2, count(*) + 1,
+                 SELECT ?1 || '-' || ?4, ?1, ?2, ?3, count(*) + 1,
                      json_object('createdAt', '2026-12-01T10:00:00.000Z',
-                         'nativeThreadRef', json_object('nativeId', ?3))
+                         'nativeThreadRef', json_object('nativeId', ?4))
                  FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1",
-                [thread, driver, native_id],
+                [thread, driver, instance, native_id],
             )
             .unwrap();
         self
@@ -2410,4 +2417,385 @@ fn a_t3_thread_is_missing_only_once_all_its_harnesses_were_read() {
     let missing = report.sources.iter().flat_map(|it| &it.missing_content);
     let missing: Vec<_> = missing.map(|it| it.title.as_str()).collect();
     assert_eq!(missing, ["Gone"]);
+}
+
+/// Writes an aged pi v3 session with `turns` of `(user_id, asst_id, prompt, answer)` entries,
+/// returning the message entries written after the session header.
+fn write_pi_session(
+    path: &Path,
+    id: &str,
+    cwd: &Path,
+    turns: &[(&str, &str, &str, &str)],
+) -> Vec<Value> {
+    let mut lines = vec![json!({
+        "type": "session",
+        "version": 3,
+        "id": id,
+        "timestamp": "2026-12-01T00:00:00.000Z",
+        "cwd": cwd,
+    })];
+    let mut parent: Option<&str> = None;
+    for (idx, (u_id, a_id, prompt, answer)) in turns.iter().enumerate() {
+        let base_ms = 1_796_000_000_000_u64 + (idx as u64) * 60_000;
+        lines.push(json!({
+            "type": "message",
+            "id": u_id,
+            "parentId": parent,
+            "timestamp": at((idx as u32) * 2),
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": prompt}],
+                "timestamp": base_ms,
+            }
+        }));
+        lines.push(json!({
+            "type": "message",
+            "id": a_id,
+            "parentId": u_id,
+            "timestamp": at((idx as u32) * 2 + 1),
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": answer}],
+                "provider": "scripted",
+                "model": "small",
+                "stopReason": "stop",
+                "timestamp": base_ms + 1_000,
+            }
+        }));
+        parent = Some(a_id);
+    }
+    write_lines(path, &lines);
+    lines.split_off(1)
+}
+
+/// Creates a broken opencode SQLite database whose discovery fails.
+fn broken_opencode(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let database = Connection::open(dir.join("opencode.db")).unwrap();
+    database
+        .execute_batch("CREATE TABLE unrelated (x INTEGER);")
+        .unwrap();
+}
+
+#[test]
+fn a_natively_rewound_pi_thread_is_not_added_to_after_its_process_ends() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let sessions_dir = world.user(".pi/agent/sessions/--work--");
+    let first_path = sessions_dir.join("2026-12-01T00-00-00-000Z_pi-rewind.jsonl");
+    let entries = write_pi_session(
+        &first_path,
+        "pi-rewind",
+        &repo,
+        &[
+            ("e1-u", "e1-a", "Hi", "Hello."),
+            ("e2-u", "e2-a", "Wrong", "Oh."),
+        ],
+    );
+    let mut scenario = pi_scenario(&[]);
+    scenario.pi.initial_entries = entries;
+    let pi = FakePi::install(&world.home, &scenario);
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &repo)
+        .thread("a", "Pi thread", json!({}))
+        .session("a", "pi", "pi-rewind");
+
+    let steady = world.start();
+    let report = steady.run(&["pi"], true, false);
+    assert_eq!(source(&report, "pi").new_threads, 1);
+    let thread = steady.only_thread();
+    let items = steady.items(&thread);
+    let answer = items
+        .iter()
+        .find(|item| matches!(&item.kind, ItemKind::AssistantMessage { text } if text == "Hello."))
+        .unwrap();
+    let rewound = steady.ask(RequestBody::ThreadRewind {
+        thread_id: thread.id.clone(),
+        target_item_id: answer.id.clone(),
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(rewound, Outcome::Result(_)), "{rewound:?}");
+    wait_for("pi native rewind command", || {
+        pi.was_sent("/stead-rewind e1-a").then_some(())
+    });
+    // Wait for Steady to settle the RewindTo command out of the outbox and for FakePi to record
+    // the native rewind marker without falling back to a Handoff.
+    let db_path = world.home.paths().database();
+    wait_for("outbox drained", || {
+        let conn = Connection::open(&db_path).ok()?;
+        let pending: i64 = conn
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .ok()?;
+        (pending == 0).then_some(())
+    });
+    let state_path = world.home.claude().with_file_name("fake-pi/state.json");
+    wait_for("pi native rewind persisted", || {
+        let text = fs::read_to_string(&state_path).ok()?;
+        let state: Value = serde_json::from_str(&text).ok()?;
+        let entries = state["pi_entries"].as_array()?;
+        entries
+            .iter()
+            .any(|entry| entry["data"]["rewoundTo"] == "e1-a")
+            .then_some(())
+    });
+    let sockets = world.home.holder_sockets();
+    assert_eq!(
+        sockets.len(),
+        1,
+        "native pi rewind must keep its holder running instead of falling back to Handoff"
+    );
+
+    // Stop Steady and kill the running pi holder so every non-rewind can_grow guard is clear when
+    // Steady comes back — only the live Rewind item in thread_log remains.
+    drop(steady);
+    for socket in sockets {
+        end_holder(&socket).expect("stop pi holder");
+    }
+    world.home.wait_for_no_process();
+
+    let steady = world.start();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let (sessions, next_sessions, dirty_sessions, outbox_len, queue_len, other_live, rewinds): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT
+                     (SELECT count(*) FROM harness_sessions),
+                     (SELECT count(*) FROM threads WHERE next_session IS NOT NULL),
+                     (SELECT count(*) FROM harness_sessions
+                      WHERE holder_id IS NOT NULL OR native_id IS NULL
+                         OR pending_rewind IS NOT NULL),
+                     (SELECT count(*) FROM outbox),
+                     (SELECT count(*) FROM thread_queue),
+                     (SELECT count(*) FROM thread_log
+                      WHERE entry ->> '$.body.item.type'
+                          IN ('turn_started', 'fresh_session', 'handoff')
+                        AND entry ->> '$.body.item.origin' = 'live'),
+                     (SELECT count(*) FROM thread_log
+                      WHERE entry ->> '$.body.item.type' = 'rewind'
+                        AND entry ->> '$.body.item.origin' = 'live')",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                sessions,
+                next_sessions,
+                dirty_sessions,
+                outbox_len,
+                queue_len,
+                other_live,
+                rewinds,
+            ),
+            (1, 0, 0, 0, 0, 0, 1)
+        );
+    }
+
+    // External records on the rewound session and a follow-on T3 session must not be imported.
+    write_pi_session(
+        &first_path,
+        "pi-rewind",
+        &repo,
+        &[
+            ("e1-u", "e1-a", "Hi", "Hello."),
+            ("e2-u", "e2-a", "Wrong", "Oh."),
+            ("e3-u", "e3-a", "More", "Yes."),
+        ],
+    );
+    let second_path = sessions_dir.join("2026-12-01T01-00-00-000Z_pi-later.jsonl");
+    write_pi_session(
+        &second_path,
+        "pi-later",
+        &repo,
+        &[("l1-u", "l1-a", "In T3", "Later.")],
+    );
+    t3.session("a", "pi", "pi-later");
+
+    let report = steady.run(&["pi"], true, false);
+    let pi_report = source(&report, "pi");
+    assert_eq!((pi_report.new_threads, pi_report.records_appended), (0, 0));
+    let skipped: Vec<_> = pi_report
+        .skipped
+        .iter()
+        .map(|it| (it.session_id.as_str(), it.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [("pi-later", "its T3 thread has gone on in Steady since")]
+    );
+    steady.only_thread();
+}
+
+#[test]
+fn a_t3_thread_is_not_missing_when_another_home_failed_to_read() {
+    let world = World::new();
+    let repo = world.repo("web");
+    // 1. Multi-harness thread where the second harness's source fails discovery.
+    broken_opencode(&world.user(".local/share/opencode"));
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &repo)
+        .thread("multi", "Multi-harness", json!({}))
+        .session("multi", "claudeAgent", FIRST)
+        .session("multi", "opencode", "oc-1")
+        .thread("claude-only", "Claude only", json!({}))
+        .session("claude-only", "claudeAgent", SECOND);
+
+    let steady = world.start();
+    let report = steady.run(&["claude", "opencode"], true, false);
+    assert!(source(&report, "opencode").failed.is_some(), "{report:#?}");
+    let missing: Vec<_> = source(&report, "claude")
+        .missing_content
+        .iter()
+        .map(|it| it.title.as_str())
+        .collect();
+    assert_eq!(missing, ["Claude only"]);
+
+    // 2. Two homes of one harness: default succeeds, second T3 instance fails discovery.
+    fs::remove_file(world.user(".local/share/opencode/opencode.db")).unwrap();
+    load_opencode(&world.user(".local/share/opencode"));
+    let broken_xdg = world.user("broken-xdg");
+    broken_opencode(&broken_xdg.join("opencode"));
+    t3.settings(&json!({
+        "providerInstances": {
+            "opencode-broken": {
+                "driver": "opencode",
+                "environment": [{"name": "XDG_DATA_HOME", "value": broken_xdg}]
+            }
+        }
+    }));
+    t3.thread("two-homes", "Two homes", json!({}))
+        .session_in("two-homes", "opencode", "opencode", "gone-1")
+        .session_in("two-homes", "opencode", "opencode-broken", "gone-2")
+        .thread("unlisted", "Unlisted instance", json!({}))
+        .session_in("unlisted", "opencode", "removed-instance", "gone-3")
+        .thread("healthy", "Healthy only", json!({}))
+        .session_in("healthy", "opencode", "opencode", "gone-4");
+
+    let report = steady.run(&["opencode"], true, false);
+    assert_eq!(report.sources.len(), 2, "{report:#?}");
+    assert!(report.sources[0].failed.is_none(), "{report:#?}");
+    assert!(report.sources[1].failed.is_some(), "{report:#?}");
+    let missing: Vec<_> = report
+        .sources
+        .iter()
+        .flat_map(|it| &it.missing_content)
+        .map(|it| it.title.as_str())
+        .collect();
+    assert_eq!(missing, ["Healthy only"]);
+}
+
+#[test]
+fn a_nested_t3_subagent_waits_when_its_parents_home_failed_to_read() {
+    let world = World::new();
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Root", "Done."));
+    world.claude(SECOND, &repo, &turn("two", 10, "Leaf", "Helped."));
+    broken_opencode(&world.user(".local/share/opencode"));
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("root", "Root", json!({}))
+        .session("root", "claudeAgent", FIRST)
+        .thread("mid", "Middle", subagent_of("root"))
+        .session("mid", "opencode", "oc-mid")
+        .thread("leaf", "Leaf", subagent_of("mid"))
+        .session("leaf", "claudeAgent", SECOND);
+
+    let steady = world.start();
+    let report = steady.run(&["claude", "opencode"], true, false);
+    assert!(source(&report, "opencode").failed.is_some(), "{report:#?}");
+    let skipped: Vec<_> = source(&report, "claude")
+        .skipped
+        .iter()
+        .map(|it| (it.session_id.as_str(), it.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [(SECOND, "the Subagent that started it has to come first")]
+    );
+    let outline = steady.outline(&steady.only_thread());
+    assert_eq!(outline, ["user: Root", "agent: Done."]);
+}
+
+#[test]
+fn a_post_cutoff_t3_thread_does_not_wait_for_a_session_being_written() {
+    let world = World::new();
+    FakeClaude::install(&world.home, &turns(&["From Stead."]));
+    world.claude(FIRST, Path::new("/"), &turn("one", 0, "Hi", "Hello."));
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &world.repo("web"))
+        .thread("a", "One", json!({"worktreePath": "/"}))
+        .session("a", "claudeAgent", FIRST);
+
+    let steady = world.start();
+    steady.migrate();
+    let follower = Follower::follow(world.home.connect().0, steady.only_thread().id);
+    follower.send("Go on");
+    follower.wait_for_turns(2);
+
+    // T3 adds a session currently being written, a later idle session, and an idle Fork of the
+    // session being written. Because the migrated Thread is already past cutoff, none of them may
+    // wait on the busy session.
+    t3.session("a", "claudeAgent", SECOND)
+        .session("a", "claudeAgent", THIRD);
+    let second_records = turn("two", 60, "In T3 busy", "Working.");
+    let busy = world.claude(SECOND, Path::new("/"), &second_records);
+    touch(&busy);
+    world.claude(THIRD, Path::new("/"), &turn("three", 120, "Later", "Done."));
+    let own = turn("four", 180, "Aside", "Sure.");
+    world.claude(
+        FOURTH,
+        Path::new("/"),
+        &branched(SECOND, &second_records, &own),
+    );
+
+    let report = steady.migrate();
+    assert_eq!(report.being_written, 0, "{report:#?}");
+    assert_eq!((report.new_threads, report.records_appended), (1, 0));
+    let skipped: Vec<_> = report
+        .skipped
+        .iter()
+        .map(|it| (it.session_id.as_str(), it.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            (SECOND, "its T3 thread has gone on in Steady since"),
+            (THIRD, "its T3 thread has gone on in Steady since"),
+        ]
+    );
+    let threads = steady.threads();
+    assert_eq!(threads.len(), 2, "{threads:#?}");
+    let fork = threads
+        .iter()
+        .find(|it| it.title.as_deref() != Some("One"))
+        .unwrap();
+    assert_eq!(fork.parent, None);
+    assert_eq!(
+        steady.outline(fork),
+        [
+            "user: In T3 busy",
+            "agent: Working.",
+            "user: Aside",
+            "agent: Sure.",
+        ]
+    );
 }

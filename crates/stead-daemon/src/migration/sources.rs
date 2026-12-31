@@ -153,6 +153,20 @@ fn resolved(dir: &Path) -> PathBuf {
     fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
 }
 
+/// Whether the home of `instance` for `harness` was read without error. When no home explicitly
+/// lists `instance`, every home of `harness` has to have been read without error.
+pub(super) fn was_read(sources: &[Source], harness: &str, instance: &str) -> bool {
+    let mut of_harness = sources.iter().filter(|it| it.harness == harness).peekable();
+    if of_harness.peek().is_none() {
+        return false;
+    }
+    let has_instance = |source: &&Source| source.instances.iter().any(|known| known == instance);
+    match of_harness.clone().find(has_instance) {
+        Some(source) => source.report.failed.is_none(),
+        None => of_harness.all(|source| source.report.failed.is_none()),
+    }
+}
+
 /// Adds a home unless it is there already.
 fn add(sources: &mut Vec<Source>, home: Home, profile: SourceProfile) {
     let identity = (resolved(&home.dir), home.pi.1.as_deref().map(resolved));

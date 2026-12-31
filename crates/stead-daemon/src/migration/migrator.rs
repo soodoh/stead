@@ -219,6 +219,13 @@ impl<'a> Migrator<'a> {
             if found.session.flagged.is_some() {
                 continue;
             }
+            if let Some(thread) = &current
+                && !self.can_grow(thread)?
+            {
+                // It is no Thread of its own either: Steady went another way with the same one.
+                self.skip(key, "its T3 thread has gone on in Steady since");
+                continue;
+            }
             // The sessions after one that has to wait do so too, or they would come before it.
             if is_waiting {
                 self.postpone(key, "an earlier session of its T3 thread has to come first");
@@ -226,13 +233,6 @@ impl<'a> Migrator<'a> {
             }
             if self.waits_for_writer(key) {
                 is_waiting = true;
-                continue;
-            }
-            if let Some(thread) = &current
-                && !self.can_grow(thread)?
-            {
-                // It is no Thread of its own either: Steady went another way with the same one.
-                self.skip(key, "its T3 thread has gone on in Steady since");
                 continue;
             }
             // A session can't be put before one that is there already.
