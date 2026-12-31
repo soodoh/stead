@@ -1054,7 +1054,7 @@ profile: string,
  */
 new_threads: number, 
 /**
- * The records of its sessions that were added to Threads there were already.
+ * The Thread log items that its sessions' new records came to, in Threads there were already.
  */
 records_appended: number, 
 /**
@@ -1067,7 +1067,8 @@ duplicates_collapsed: number,
  */
 being_written: number, 
 /**
- * The sessions left out because they hold no conversation.
+ * The sessions left out because nothing was said in them, or nothing yet since they were
+ * forked.
  */
 empty: number, 
 /**
@@ -1075,20 +1076,22 @@ empty: number,
  */
 flagged?: Array<LeftOutSession> | null, 
 /**
- * The sessions that weren't imported, or not to their end, for another reason.
+ * The sessions that weren't brought in, or not to their end, for another reason. A later run
+ * tries again.
  */
 skipped?: Array<LeftOutSession> | null, 
 /**
- * The T3 threads whose sessions are gone from the Harness's files.
+ * The T3 threads none of whose sessions are in the homes that were read.
  */
 missing_content?: Array<MissingContent> | null, 
 /**
- * Why nothing of this home was read, if that failed.
+ * Why nothing of this home was brought in, if it couldn't be read, or if its Harness profile
+ * couldn't be made.
  */
 failed?: string | null, };
 
 /**
- * A T3 thread whose Harness sessions are gone. T3's own copy of them is never read.
+ * A T3 thread whose Harness sessions weren't found. T3's own copy of them is never read.
  */
 export type MissingContent = { 
 /**

@@ -714,10 +714,10 @@ pub struct Mapped {
 }
 
 /// A Thread log entry from external catch-up or Migration, with the timestamp the Harness recorded
-/// or the time of the catch-up when none was recorded.
+/// or the one that the caller gave for an event without.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalEntry {
-    /// When the Harness recorded the event, or the catch-up time.
+    /// When the Harness recorded the event, or the time that the caller gave for one without.
     pub timestamp: Timestamp,
     /// The Turn the entry belongs to, if any.
     pub turn_id: Option<TurnId>,

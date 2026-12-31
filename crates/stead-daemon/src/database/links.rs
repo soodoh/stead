@@ -8,8 +8,8 @@
 //! - the Thread owns it.
 //!
 //! A Thread owns a pull request that the owner linked, and one from the branch of its own Worktree,
-//! which can be one that T3 Code made for a migrated Thread. It goes on owning that one when the
-//! Worktree moves on to another branch. A pull request from the branch of a checkout that isn't the
+//! or of the git worktree that T3 Code made for a migrated Thread. It goes on owning that one when
+//! the Worktree moves on to another branch. A pull request from the branch of a checkout that isn't the
 //! Thread's own is only context, like one that an agent, a workflow or T3 Code linked.
 
 use rusqlite::types::Type;

@@ -63,7 +63,7 @@ pub struct MigrationSource {
     pub profile: String,
     /// The Threads made for its sessions.
     pub new_threads: u64,
-    /// The records of its sessions that were added to Threads there were already.
+    /// The Thread log items that its sessions' new records came to, in Threads there were already.
     pub records_appended: u64,
     /// How often a session turned up once more: in this home after another, or in T3's store as
     /// well as in this home. Each session still counts once.
@@ -77,15 +77,17 @@ pub struct MigrationSource {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<LeftOutSession>>"))]
     pub flagged: Vec<LeftOutSession>,
-    /// The sessions that weren't imported, or not to their end, for another reason.
+    /// The sessions that weren't brought in, or not to their end, for another reason. A later run
+    /// tries again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<LeftOutSession>>"))]
     pub skipped: Vec<LeftOutSession>,
-    /// The T3 threads whose sessions are gone from the Harness's files.
+    /// The T3 threads none of whose sessions are in the homes that were read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<MissingContent>>"))]
     pub missing_content: Vec<MissingContent>,
-    /// Why nothing of this home was read, if that failed.
+    /// Why nothing of this home was brought in, if it couldn't be read, or if its Harness profile
+    /// couldn't be made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
 }
@@ -100,7 +102,7 @@ pub struct LeftOutSession {
     pub reason: String,
 }
 
-/// A T3 thread whose Harness sessions are gone. T3's own copy of them is never read.
+/// A T3 thread whose Harness sessions weren't found. T3's own copy of them is never read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct MissingContent {

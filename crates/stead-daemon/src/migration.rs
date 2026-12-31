@@ -3,7 +3,7 @@
 //!
 //! - [`sources`]: the Harness homes that are read;
 //! - [`discovery`]: the sessions in them, each once, and which ones make up one Thread;
-//! - [`import`]: making those Threads, and adding what is new to the ones from an earlier run;
+//! - [`migrator`]: making those Threads, and adding what is new to the ones from an earlier run;
 //! - [`events`]: putting a session's records and its Subagents' in the order of the Thread log.
 //!
 //! A session is identified by its Harness and the Harness's own id for it. Every item comes from
@@ -15,7 +15,7 @@
 
 mod discovery;
 mod events;
-mod import;
+mod migrator;
 mod sources;
 
 use std::path::Path;
@@ -29,9 +29,9 @@ use stead_protocol::server::DedupeKey;
 use crate::database::{dedupe, migration as db_migration};
 use crate::projects::ProjectContext;
 use crate::t3_store::{self, Location, Overlay, T3Read};
-use import::Importer;
+use migrator::Migrator;
 
-/// Held by the run under way. A second one would import what the first is about to.
+/// Held by the run under way. A second one would bring in what the first is about to.
 static RUNNING: Mutex<()> = Mutex::new(());
 
 /// What a `migration_run` asks for.
@@ -102,7 +102,7 @@ fn wanted(ids: &[String]) -> Result<Vec<&'static str>, &str> {
     Ok(sources::HARNESSES.into_iter().filter(is_wanted).collect())
 }
 
-/// Imports everything, or nothing in a dry run. It is `None` when Steady stops first.
+/// Brings in everything, or nothing in a dry run. It is `None` when Steady stops first.
 fn migrate(
     ctx: &ProjectContext,
     harnesses: &[&'static str],
@@ -123,7 +123,7 @@ fn migrate(
         ))
     })?;
     let discovery = discovery::discover(&mut sources, overlay.as_ref(), &attached, &subagents);
-    let importer = Importer::new(
+    let migrator = Migrator::new(
         ctx,
         sources,
         overlay,
@@ -133,7 +133,7 @@ fn migrate(
         request.dry_run,
         now,
     );
-    Ok(importer.run()?.map(|sources| MigrationReport {
+    Ok(migrator.run()?.map(|sources| MigrationReport {
         overlay: overlay_report,
         sources,
     }))

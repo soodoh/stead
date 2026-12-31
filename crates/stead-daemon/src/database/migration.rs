@@ -90,7 +90,7 @@ pub fn has_t3_worktree(connection: &Connection, thread_id: &ThreadId) -> rusqlit
 
 /// Whether Migration may still add to a Thread: it made the Thread, and Steady hasn't run a Turn
 /// there, nor is about to.
-pub fn is_open(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+pub fn can_grow(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
     let is_untouched: Option<bool> = connection
         .prepare_cached(
             "SELECT is_migrated AND next_session IS NULL AND NOT EXISTS (

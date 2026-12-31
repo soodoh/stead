@@ -26,8 +26,8 @@ pub(super) fn within(scope: &SubagentScope, events: Vec<SessionEvent>) -> Vec<Se
 }
 
 /// Puts the events of the Subagent `scope` among those of the session that started it: where it
-/// started, or else, for one that `has_started` before, where it ended this time. A Subagent whose
-/// start nothing tells of comes last, with a start and an end of its own, and `description`.
+/// started, or else, for one that `has_started` before, where it ended this time, or first. A
+/// Subagent whose start nothing tells of comes last, with a start and an end of its own, and `description`.
 pub(super) fn insert_subagent(
     events: &mut Vec<SessionEvent>,
     scope: &SubagentScope,

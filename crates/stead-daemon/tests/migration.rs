@@ -199,7 +199,7 @@ impl Running<'_> {
     }
 }
 
-/// The report on the only home of a Harness that has anything to say.
+/// The report on the first home of a Harness.
 #[track_caller]
 fn source<'a>(report: &'a MigrationReport, harness: &str) -> &'a MigrationSource {
     let mut sources = report.sources.iter().filter(|it| it.harness == harness);
@@ -382,7 +382,7 @@ fn claude_subagent(home: &Path, session: &str, agent: &str, call: &str, records:
     .unwrap();
 }
 
-/// Copies a directory, whose files then look as if nothing has written to them for an hour.
+/// Copies a directory, whose files then look as if nothing has written to them for hours.
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -399,8 +399,8 @@ fn copy(from: &Path, to: &Path) {
 
 fn age(path: &Path) {
     let file = File::options().write(true).open(path).unwrap();
-    let hour_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
-    file.set_modified(hour_ago).unwrap();
+    let long_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    file.set_modified(long_ago).unwrap();
 }
 
 fn pinned(path: &str) -> PathBuf {
@@ -829,7 +829,7 @@ fn nothing_more_is_added_once_steady_has_run_a_turn() {
 }
 
 #[test]
-fn a_session_that_steady_started_is_never_imported() {
+fn a_session_that_steady_started_is_never_brought_in() {
     let world = World::new();
     let claude = FakeClaude::install(&world.home, &turns(&["From Stead."]));
     let steady = world.start();
@@ -1567,4 +1567,200 @@ fn a_migrated_thread_owns_only_the_pull_request_of_its_own_worktree() {
     });
     let closed = steady.titled("Closed");
     assert_eq!(steady.record(&closed, |_| true)["archived"], json!(false));
+}
+
+#[test]
+fn a_fork_waits_for_a_parent_that_waits_itself() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let root = world.claude(FIRST, &repo, &first);
+    touch(&root);
+    let middle = branched(FIRST, &first, &turn("two", 60, "That way", "Right."));
+    world.claude(SECOND, &repo, &middle);
+    let last = branched(SECOND, &middle, &turn("three", 120, "Further", "Sure."));
+    world.claude(THIRD, &repo, &last);
+    let steady = world.start();
+    let report = steady.migrate();
+    assert_eq!((report.new_threads, report.skipped.len()), (0, 2));
+
+    age(&root);
+    assert_eq!(steady.migrate().new_threads, 3);
+    let threads = steady.threads();
+    let outlines: Vec<_> = threads.iter().map(|it| steady.outline(it)).collect();
+    assert_eq!(outlines[1], ["fork", "user: That way", "agent: Right."]);
+    assert_eq!(outlines[2], ["fork", "user: Further", "agent: Sure."]);
+}
+
+#[test]
+fn a_fork_is_one_even_if_its_parents_file_has_gone_since() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let parent = world.claude(FIRST, &repo, &first);
+    let steady = world.start();
+    steady.migrate();
+    fs::remove_file(parent).unwrap();
+    let own = turn("two", 60, "That way", "Right.");
+    world.claude(SECOND, &repo, &branched(FIRST, &first, &own));
+    assert_eq!(steady.migrate().new_threads, 1);
+    let threads = steady.threads();
+    assert_eq!(
+        steady.outline(&threads[1]),
+        ["fork", "user: That way", "agent: Right."]
+    );
+}
+
+#[test]
+fn a_t3_thread_whose_first_session_waits_is_made_whole_later() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let parent = world.claude(FIRST, &repo, &first);
+    touch(&parent);
+    let own = turn("two", 60, "That way", "Right.");
+    world.claude(SECOND, &repo, &branched(FIRST, &first, &own));
+    world.claude(THIRD, &repo, &turn("three", 120, "Later", "Later."));
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "Both", json!({}))
+        .session("a", "claudeAgent", SECOND)
+        .session("a", "claudeAgent", THIRD);
+    let steady = world.start();
+    assert_eq!(steady.migrate().new_threads, 0);
+
+    age(&parent);
+    assert_eq!(steady.migrate().new_threads, 2);
+    assert_eq!(
+        steady.outline(&steady.titled("Both")),
+        [
+            "fork",
+            "user: That way",
+            "agent: Right.",
+            "fresh session",
+            "user: Later",
+            "agent: Later."
+        ]
+    );
+}
+
+#[test]
+fn a_t3_thread_that_went_back_to_an_earlier_session_grows_there() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = world.claude(FIRST, &repo, &turn("one", 0, "Hi", "Hello."));
+    let second = world.claude(SECOND, &repo, &turn("two", 60, "Other", "Yes."));
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "Both", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .session("a", "claudeAgent", SECOND);
+    let steady = world.start();
+    steady.migrate();
+    go_on(
+        &first,
+        FIRST,
+        &repo,
+        "one-a",
+        &turn("three", 90, "Back", "Again."),
+    );
+    go_on(
+        &second,
+        SECOND,
+        &repo,
+        "two-a",
+        &turn("four", 120, "Forth", "Sure."),
+    );
+    let report = steady.migrate();
+    assert_eq!((report.records_appended, &report.skipped), (8, &vec![]));
+    let items = steady.items(&steady.only_thread());
+    let said: Vec<(u32, &str)> = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::UserMessage { text, .. } => Some((item.session_index, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, [(0, "Hi"), (1, "Other"), (0, "Back"), (1, "Forth")]);
+    assert_eq!(steady.migrate().records_appended, 0);
+}
+
+#[test]
+fn a_t3_subagent_stays_one_when_t3s_store_is_not_read_again() {
+    let world = World::new();
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Delegate it", "Done."));
+    let child = world.claude(SECOND, &repo, &turn("two", 10, "Do it", "I did."));
+    let below = world.claude(THIRD, &repo, &turn("three", 20, "Help", "I helped."));
+    let lineage = |parent: &str| json!({"lineage": {"parentThreadId": parent, "relationshipToParent": "subagent"}});
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "The parent", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .thread("b", "The child", lineage("a"))
+        .session("b", "claudeAgent", SECOND)
+        .thread("c", "The helper", lineage("b"))
+        .session("c", "claudeAgent", THIRD);
+    // The one in the middle has to come before the one that it started.
+    touch(&child);
+    let steady = world.start();
+    let report = steady.migrate();
+    assert_eq!((report.new_threads, report.being_written), (1, 1));
+    let thread = steady.only_thread();
+    assert_eq!(steady.outline(&thread).len(), 2);
+    age(&child);
+    steady.migrate();
+    let whole = steady.outline(&thread);
+    assert_eq!(whole[5], "  subagent: The helper");
+
+    go_on(
+        &below,
+        THIRD,
+        &repo,
+        "three-a",
+        &turn("last", 95, "And that", "Sure."),
+    );
+    let dry = steady.run(&["claude"], false, true);
+    let real = steady.run(&["claude"], false, false);
+    assert_eq!(dry, real);
+    let report = source(&real, "claude");
+    assert_eq!((report.new_threads, report.records_appended), (0, 2));
+    let grown = steady.outline(&steady.only_thread());
+    assert_eq!(grown[..8], whole[..]);
+    assert_eq!(grown[8..], ["  user: And that", "  agent: Sure."]);
+}
+
+#[test]
+fn a_thread_stays_one_when_t3_calls_its_session_a_subagents() {
+    let world = World::new();
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Delegate it", "Done."));
+    let child = world.claude(SECOND, &repo, &turn("two", 10, "Do it", "I did."));
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "The parent", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .thread(
+            "b",
+            "The child",
+            json!({"lineage": {"parentThreadId": "a", "relationshipToParent": "subagent"}}),
+        )
+        .session("b", "claudeAgent", SECOND);
+    let steady = world.start();
+    steady.run(&["claude"], false, false);
+    assert_eq!(steady.threads().len(), 2);
+    go_on(
+        &child,
+        SECOND,
+        &repo,
+        "two-a",
+        &turn("more", 90, "And this", "Yes."),
+    );
+    let report = steady.migrate();
+    assert_eq!((report.new_threads, report.records_appended), (0, 4));
+    assert_eq!(steady.outline(&steady.titled("Do it")).len(), 4);
 }

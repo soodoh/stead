@@ -23,7 +23,7 @@ pub(super) struct Unit {
     pub(super) t3: Option<usize>,
 }
 
-/// Everything that is there to import.
+/// Everything that is there to bring in.
 pub(super) struct Discovery {
     pub(super) found: HashMap<SessionKey, Found>,
     /// The Subagents and helpers that each session started, oldest first.
@@ -32,12 +32,13 @@ pub(super) struct Discovery {
     pub(super) units: Vec<Unit>,
     /// The unit that each session is in.
     pub(super) unit_of: HashMap<SessionKey, usize>,
-    /// The places of T3's Subagent threads that have sessions no Harness links to a parent, and
-    /// those sessions, each parent before its Subagents.
-    pub(super) t3_subagents: Vec<(usize, Vec<SessionKey>)>,
+    /// The sessions that no Harness links to a parent, but that T3 calls or once called a
+    /// Subagent's, each after the one that started it. With each is the place of T3's thread for it
+    /// among T3's, if T3 was asked and still has it.
+    pub(super) t3_subagents: Vec<(Option<usize>, SessionKey)>,
 }
 
-/// Lists the sessions in `sources`, and notes in the sources' reports what can't be imported.
+/// Lists the sessions in `sources`, and notes in the sources' reports what can't be read.
 pub(super) fn discover(
     sources: &mut [Source],
     overlay: Option<&Overlay>,
@@ -192,7 +193,7 @@ impl Discovery {
         false
     }
 
-    /// Reports the Subagents whose parent can't be imported. They belong to a Thread that there
+    /// Reports the Subagents whose parent has no Thread and gets none. They belong to a Thread that there
     /// isn't, and are never one themselves.
     fn report_orphans(
         &self,
@@ -263,16 +264,19 @@ impl Discovery {
                 let started = |found: &Found| found.session.parent.is_some();
                 is_there(key) && !self.found.get(key).is_some_and(started)
             };
-            let sessions: Vec<SessionKey> = of_thread
-                .into_iter()
-                .map(|(key, _)| key)
-                .filter(is_root)
-                .collect();
+            let sessions = of_thread.into_iter().map(|(key, _)| key).filter(is_root);
+            // Once a session is in a Thread as a Subagent's, it stays one.
+            let (nested, sessions): (Vec<SessionKey>, Vec<SessionKey>) = sessions
+                .partition(|key| thread.subagent_of.is_none() && subagents.contains_key(key));
+            self.t3_subagents
+                .extend(nested.into_iter().map(|key| (None, key)));
             if sessions.is_empty() {
                 continue;
             }
             if thread.subagent_of.is_some() {
-                self.t3_subagents.push((at, sessions));
+                let sessions = sessions.into_iter();
+                self.t3_subagents
+                    .extend(sessions.map(|key| (Some(at), key)));
             } else {
                 units.push(Unit {
                     sessions,
@@ -280,16 +284,19 @@ impl Discovery {
                 });
             }
         }
-        units.extend(
-            keys.iter()
-                .filter(|key| {
-                    !owners.contains_key(*key) && self.found[*key].session.parent.is_none()
-                })
-                .map(|key| Unit {
+        for key in keys {
+            if owners.contains_key(key) || self.found[key].session.parent.is_some() {
+                continue;
+            }
+            if subagents.contains_key(key) {
+                self.t3_subagents.push((None, key.clone()));
+            } else {
+                units.push(Unit {
                     sessions: vec![key.clone()],
                     t3: None,
-                }),
-        );
+                });
+            }
+        }
         // Threads are listed in the order that they are made in.
         units.sort_by_key(|unit| {
             let first = unit.sessions.iter().find_map(|key| self.found.get(key));

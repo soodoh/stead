@@ -411,6 +411,43 @@ pub fn mapping(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resul
         .query_row([thread_id.as_str()], |row| json::get(row, 0))
 }
 
+/// The mapper's state for a Thread's Harness session at `session_index`.
+pub fn mapping_of(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+) -> rusqlite::Result<MappingState> {
+    connection
+        .prepare_cached(
+            "SELECT mapping_state FROM harness_sessions
+             WHERE thread_id = ?1 AND session_index = ?2",
+        )?
+        .query_row(params![thread_id.as_str(), session_index], |row| {
+            json::get(row, 0)
+        })
+}
+
+/// Records how far Migration has read a Harness session, which need not be the Thread's current
+/// one: the one that `mapping` is for.
+pub fn set_read_to(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    last_anchor: &Anchor,
+    mapping: &MappingState,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE harness_sessions SET last_anchor = ?3, mapping_state = ?4
+         WHERE thread_id = ?1 AND session_index = ?2",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        mapping.session_index(),
+        json::encode(last_anchor)?,
+        json::encode(mapping)?,
+    ])?;
+    Ok(())
+}
+
 /// Replaces the mapper's state for a Thread's current Harness session.
 pub fn set_mapping(
     tx: &mut WriteTx<'_>,
