@@ -218,15 +218,44 @@ pub struct ClickEvent {
     pub socket_path: Option<PathBuf>,
 }
 
+/// Outcome of an asynchronous macOS notification authorization prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorizationOutcome {
+    /// The user granted notification permission.
+    Granted,
+    /// The user denied permission or macOS reported an authorization error.
+    Denied {
+        /// User-facing diagnostic reason for `doctor`.
+        reason: String,
+    },
+}
+
+/// Result of a non-blocking [`NotificationBackend::post`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostOutcome {
+    /// Delivery completed (or failed immediately), with an optional updated status for Steady.
+    Done(Option<NotifierStatus>),
+    /// macOS authorization status is not yet determined and a prompt is open asynchronously.
+    ///
+    /// The runtime keeps the notification pending (coalescing replacements and removing withdrawn
+    /// ids) until the backend finishes the prompt through [`AuthHandle`].
+    PendingAuthorization,
+}
+
 /// Abstraction over macOS's `UNUserNotificationCenter` and `NSApplication` lifecycle.
 pub trait NotificationBackend: Send + Sync {
     /// Queries whether notifications are currently available without prompting the user.
     fn status(&self) -> NotifierStatus;
 
-    /// Requests authorization if not yet determined, then posts or replaces the notification.
+    /// Attempts to post or replace `request` without blocking on an interactive permission prompt.
     ///
-    /// Returns `Some(status)` when delivery revealed a status change to report back to Steady.
-    fn post(&self, request: &PostRequest) -> Option<NotifierStatus>;
+    /// If authorization is not yet determined, starts the macOS authorization prompt
+    /// asynchronously and returns [`PostOutcome::PendingAuthorization`].
+    fn post(&self, request: &PostRequest) -> PostOutcome;
+
+    /// Submits `request` directly after authorization has been granted, returning any status
+    /// update for Steady.
+    fn deliver_authorized(&self, request: &PostRequest) -> Option<NotifierStatus>;
 
     /// Withdraws pending and delivered notifications matching `id`.
     fn withdraw(&self, id: &str);
@@ -242,9 +271,12 @@ pub struct RuntimeConfig {
     pub socket_path: Option<PathBuf>,
     /// Fallback socket path when neither `--socket` nor `userInfo` specifies one.
     pub default_socket_path: Option<PathBuf>,
-    /// How long to retry connecting to Steady after an unexpected disconnect or restart.
+    /// How long to retry connecting to Steady when no click is queued.
     pub reconnect_window: Duration,
-    /// Delay between reconnect attempts.
+    /// How long to keep retrying a queued click's target socket (must comfortably exceed Steady's
+    /// worst-case restart time, including holder recovery).
+    pub click_retry_window: Duration,
+    /// Delay between reconnect attempts to the same unreachable target socket.
     pub reconnect_interval: Duration,
     /// How long a click-launched helper waits for a click or default Steady before quitting.
     pub idle_timeout: Duration,
@@ -261,6 +293,7 @@ impl RuntimeConfig {
             socket_path: args.socket_path,
             default_socket_path: default_socket_path(),
             reconnect_window: Duration::from_secs(3),
+            click_retry_window: Duration::from_secs(60),
             reconnect_interval: Duration::from_millis(50),
             idle_timeout: Duration::from_secs(5),
             click_ack_timeout: Duration::from_secs(2),
@@ -271,6 +304,13 @@ impl RuntimeConfig {
 
 struct PendingClick {
     event: ClickEvent,
+    ack: Sender<bool>,
+}
+
+struct QueuedClick {
+    event: ClickEvent,
+    target: PathBuf,
+    deadline: Instant,
     ack: Sender<bool>,
 }
 
@@ -300,6 +340,20 @@ impl ClickHandle {
     }
 }
 
+/// Handle passed to a [`NotificationBackend`] to report asynchronous authorization prompt results
+/// back into [`run_runtime`].
+#[derive(Clone)]
+pub struct AuthHandle {
+    sender: Sender<RuntimeEvent>,
+}
+
+impl AuthHandle {
+    /// Delivers the user's authorization decision to [`run_runtime`]. Never blocks.
+    pub fn finish(&self, outcome: AuthorizationOutcome) {
+        let _ = self.sender.send(RuntimeEvent::Authorization(outcome));
+    }
+}
+
 /// Creates the `(ClickHandle, ClickInbox)` pair used to wire OS click callbacks to [`run_runtime`].
 pub fn click_channel(ack_timeout: Duration) -> (ClickHandle, ClickInbox) {
     let (sender, receiver) = mpsc::channel();
@@ -318,6 +372,15 @@ pub struct ClickInbox {
     receiver: Receiver<RuntimeEvent>,
 }
 
+impl ClickInbox {
+    /// Returns an [`AuthHandle`] feeding asynchronous authorization outcomes into this runtime.
+    pub fn auth_handle(&self) -> AuthHandle {
+        AuthHandle {
+            sender: self.sender.clone(),
+        }
+    }
+}
+
 enum RuntimeEvent {
     Daemon {
         conn_id: u64,
@@ -327,10 +390,29 @@ enum RuntimeEvent {
         conn_id: u64,
     },
     Click(PendingClick),
+    Authorization(AuthorizationOutcome),
 }
 
-/// Runs the Notifier's IPC session loop until Steady sends [`DaemonMessage::Shutdown`], Steady
-/// disappears past [`RuntimeConfig::reconnect_window`], or an idle launch times out.
+#[derive(Default)]
+struct AuthState {
+    in_flight: bool,
+    pending_posts: Vec<PostRequest>,
+}
+
+impl AuthState {
+    fn queue_post(&mut self, request: PostRequest) {
+        self.pending_posts
+            .retain(|existing| existing.id != request.id);
+        self.pending_posts.push(request);
+    }
+
+    fn withdraw(&mut self, id: &str) {
+        self.pending_posts.retain(|existing| existing.id != id);
+    }
+}
+
+/// Runs the Notifier's IPC session loop until Steady sends [`DaemonMessage::Shutdown`], every
+/// target socket's retry window expires, or an idle launch times out.
 ///
 /// Always calls [`NotificationBackend::quit`] before returning.
 pub fn run_runtime(
@@ -338,49 +420,64 @@ pub fn run_runtime(
     backend: Arc<dyn NotificationBackend>,
     inbox: ClickInbox,
 ) {
-    let mut queued_clicks: VecDeque<PendingClick> = VecDeque::new();
-    let mut target_socket =
-        match resolve_initial_connection(&config, &inbox.receiver, &mut queued_clicks) {
-            Some(path) => path,
-            None => {
-                fail_clicks(&mut queued_clicks);
-                backend.quit();
-                return;
-            }
-        };
+    run_runtime_with_connector(config, backend, inbox, |path| UnixStream::connect(path));
+}
+
+fn run_runtime_with_connector<F>(
+    config: RuntimeConfig,
+    backend: Arc<dyn NotificationBackend>,
+    inbox: ClickInbox,
+    mut connect: F,
+) where
+    F: FnMut(&Path) -> std::io::Result<UnixStream>,
+{
+    let mut queued_clicks: VecDeque<QueuedClick> = VecDeque::new();
+    let mut auth_state = AuthState::default();
+    let mut base_target: Option<PathBuf> = None;
+    let mut base_deadline: Option<Instant> = None;
+
+    match resolve_initial_connection(
+        &config,
+        &inbox.receiver,
+        &mut queued_clicks,
+        &mut auth_state,
+        &backend,
+    ) {
+        InitialTarget::Socket(path) => {
+            base_target = Some(path);
+            base_deadline = Some(Instant::now() + config.reconnect_window);
+        }
+        InitialTarget::FromClicks => {}
+        InitialTarget::IdleTimeout => {
+            fail_clicks(&mut queued_clicks);
+            backend.quit();
+            return;
+        }
+    }
 
     let mut next_conn_id: u64 = 1;
-    let mut reconnect_deadline: Option<Instant> = None;
+    let mut next_attempt: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut alt_threads: Vec<thread::JoinHandle<()>> = Vec::new();
     loop {
-        let deadline =
-            reconnect_deadline.unwrap_or_else(|| Instant::now() + config.reconnect_window);
-        let stream = match connect_with_retry(
-            &target_socket,
-            deadline,
+        alt_threads.retain(|handle| !handle.is_finished());
+        let Some((connected_socket, stream)) = connect_next_target(
+            &mut base_target,
+            &mut base_deadline,
+            &mut next_attempt,
             &config,
             &inbox.receiver,
             &mut queued_clicks,
-        ) {
-            ConnectOutcome::Connected(stream) => stream,
-            ConnectOutcome::SwitchSocket(alt) => {
-                target_socket = alt;
-                reconnect_deadline = None;
-                continue;
+            &mut auth_state,
+            &backend,
+            &mut connect,
+        ) else {
+            fail_clicks(&mut queued_clicks);
+            // Wait for any in-flight alternate-socket click retries before terminating the app.
+            for handle in alt_threads {
+                let _ = handle.join();
             }
-            ConnectOutcome::TimedOut => {
-                if let Some(alt) = queued_clicks
-                    .iter()
-                    .find_map(|pending| pending.event.socket_path.clone())
-                    .filter(|path| *path != target_socket)
-                {
-                    target_socket = alt;
-                    reconnect_deadline = None;
-                    continue;
-                }
-                fail_clicks(&mut queued_clicks);
-                backend.quit();
-                return;
-            }
+            backend.quit();
+            return;
         };
 
         let conn_id = next_conn_id;
@@ -388,11 +485,13 @@ pub fn run_runtime(
         match serve_connection(
             conn_id,
             stream,
-            &target_socket,
+            &connected_socket,
             &config,
             &backend,
             &inbox,
             &mut queued_clicks,
+            &mut auth_state,
+            &mut alt_threads,
         ) {
             ConnectionEnd::Shutdown => {
                 fail_clicks(&mut queued_clicks);
@@ -402,24 +501,16 @@ pub fn run_runtime(
             ConnectionEnd::Disconnected { handshook } => {
                 if handshook {
                     // A healthy session ended unexpectedly (e.g. Steady restart/upgrade):
-                    // start a fresh reconnect window.
-                    reconnect_deadline = Some(Instant::now() + config.reconnect_window);
+                    // start a fresh short reconnect window for this socket and allow an immediate
+                    // reconnect attempt.
+                    base_target = Some(connected_socket.clone());
+                    base_deadline = Some(Instant::now() + config.reconnect_window);
+                    next_attempt.remove(&connected_socket);
                 } else {
                     // Immediate disconnect before Welcome (e.g. peer rejected or version mismatch):
-                    // keep the same deadline and back off so we never hot-spin.
-                    reconnect_deadline = Some(deadline);
-                    let now = Instant::now();
-                    if now >= deadline {
-                        fail_clicks(&mut queued_clicks);
-                        backend.quit();
-                        return;
-                    }
-                    let wait = config
-                        .reconnect_interval
-                        .min(deadline.saturating_duration_since(now));
-                    if let Ok(RuntimeEvent::Click(pending)) = inbox.receiver.recv_timeout(wait) {
-                        queued_clicks.push_back(pending);
-                    }
+                    // keep existing deadlines untouched and back off this socket so we never spin.
+                    next_attempt
+                        .insert(connected_socket, Instant::now() + config.reconnect_interval);
                 }
             }
         }
@@ -431,19 +522,57 @@ enum ConnectionEnd {
     Disconnected { handshook: bool },
 }
 
-enum ConnectOutcome {
-    Connected(UnixStream),
-    SwitchSocket(PathBuf),
-    TimedOut,
+enum InitialTarget {
+    Socket(PathBuf),
+    FromClicks,
+    IdleTimeout,
+}
+
+fn enqueue_click(
+    pending: PendingClick,
+    fallback_target: Option<&Path>,
+    config: &RuntimeConfig,
+    queued_clicks: &mut VecDeque<QueuedClick>,
+    next_attempt: Option<&mut HashMap<PathBuf, Instant>>,
+) {
+    let target = pending
+        .event
+        .socket_path
+        .clone()
+        .or_else(|| fallback_target.map(Path::to_path_buf))
+        .or_else(|| config.default_socket_path.clone());
+    let Some(target) = target else {
+        let _ = pending.ack.send(false);
+        return;
+    };
+    if let Some(next_attempt) = next_attempt {
+        // Only clear backoff when no existing click is already retrying this target, so a
+        // newly introduced target is tried immediately without defeating backoff on one that
+        // just failed.
+        if !queued_clicks
+            .iter()
+            .any(|existing| existing.target == target)
+        {
+            next_attempt.remove(&target);
+        }
+    }
+    queued_clicks.push_back(QueuedClick {
+        event: pending.event,
+        target,
+        deadline: Instant::now() + config.click_retry_window,
+        ack: pending.ack,
+    });
 }
 
 fn resolve_initial_connection(
     config: &RuntimeConfig,
     events: &Receiver<RuntimeEvent>,
-    queued_clicks: &mut VecDeque<PendingClick>,
-) -> Option<PathBuf> {
+    queued_clicks: &mut VecDeque<QueuedClick>,
+    auth_state: &mut AuthState,
+    backend: &Arc<dyn NotificationBackend>,
+) -> InitialTarget {
     if let Some(path) = &config.socket_path {
-        return Some(path.clone());
+        return InitialTarget::Socket(path.clone());
     }
     // Relaunched by macOS (no `--socket` arg): wait briefly for a launch-triggering click whose
     // `userInfo` carries Steady's exact socket path, falling back to `default_socket_path` only if
@@ -454,20 +583,18 @@ fn resolve_initial_connection(
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return None;
+            return InitialTarget::IdleTimeout;
         }
         let step = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
         match events.recv_timeout(step) {
             Ok(RuntimeEvent::Click(pending)) => {
-                let target = pending
-                    .event
-                    .socket_path
-                    .clone()
-                    .or_else(|| config.default_socket_path.clone());
-                queued_clicks.push_back(pending);
-                if target.is_some() {
-                    return target;
+                enqueue_click(pending, None, config, queued_clicks, None);
+                if !queued_clicks.is_empty() {
+                    return InitialTarget::FromClicks;
                 }
+            }
+            Ok(RuntimeEvent::Authorization(outcome)) => {
+                apply_authorization_offline(outcome, auth_state, backend);
             }
             Ok(RuntimeEvent::Daemon { .. } | RuntimeEvent::Disconnected { .. }) => {}
             Err(RecvTimeoutError::Timeout) => {
@@ -476,69 +603,177 @@ fn resolve_initial_connection(
                     if let Some(default_path) = &config.default_socket_path
                         && UnixStream::connect(default_path).is_ok()
                     {
-                        return Some(default_path.clone());
+                        return InitialTarget::Socket(default_path.clone());
                     }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                return config.default_socket_path.clone();
+                return match &config.default_socket_path {
+                    Some(path) => InitialTarget::Socket(path.clone()),
+                    None => InitialTarget::IdleTimeout,
+                };
             }
         }
     }
 }
 
-fn connect_with_retry(
-    socket_path: &Path,
-    deadline: Instant,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates per-target retry deadlines, click queue and offline auth events without hidden global state"
+)]
+fn connect_next_target<F>(
+    base_target: &mut Option<PathBuf>,
+    base_deadline: &mut Option<Instant>,
+    next_attempt: &mut HashMap<PathBuf, Instant>,
     config: &RuntimeConfig,
     events: &Receiver<RuntimeEvent>,
-    queued_clicks: &mut VecDeque<PendingClick>,
-) -> ConnectOutcome {
+    queued_clicks: &mut VecDeque<QueuedClick>,
+    auth_state: &mut AuthState,
+    backend: &Arc<dyn NotificationBackend>,
+    connect: &mut F,
+) -> Option<(PathBuf, UnixStream)>
+where
+    F: FnMut(&Path) -> std::io::Result<UnixStream>,
+{
     loop {
-        drain_clicks(events, queued_clicks);
-        match UnixStream::connect(socket_path) {
-            Ok(stream) => return ConnectOutcome::Connected(stream),
-            Err(_) => {
-                // If a click arrived targeting a different Steady socket, switch immediately
-                // instead of stalling on an unreachable socket.
-                if let Some(alt) = queued_clicks
-                    .iter()
-                    .find_map(|pending| pending.event.socket_path.clone())
-                    .filter(|path| path != socket_path)
-                {
-                    return ConnectOutcome::SwitchSocket(alt);
+        while let Ok(event) = events.try_recv() {
+            match event {
+                RuntimeEvent::Click(pending) => {
+                    enqueue_click(
+                        pending,
+                        base_target.as_deref(),
+                        config,
+                        queued_clicks,
+                        Some(next_attempt),
+                    );
                 }
-                let now = Instant::now();
-                if now >= deadline {
-                    return ConnectOutcome::TimedOut;
+                RuntimeEvent::Authorization(outcome) => {
+                    apply_authorization_offline(outcome, auth_state, backend);
                 }
-                let wait = config
-                    .reconnect_interval
-                    .min(deadline.saturating_duration_since(now));
-                match events.recv_timeout(wait) {
-                    Ok(RuntimeEvent::Click(pending)) => queued_clicks.push_back(pending),
-                    Ok(RuntimeEvent::Daemon { .. } | RuntimeEvent::Disconnected { .. })
-                    | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                RuntimeEvent::Daemon { .. } | RuntimeEvent::Disconnected { .. } => {}
+            }
+        }
+
+        let now = Instant::now();
+        if base_deadline.is_some_and(|deadline| now >= deadline) {
+            *base_deadline = None;
+        }
+        expire_clicks(queued_clicks, now);
+
+        // Build the deduplicated list of distinct active target sockets.
+        let mut targets: Vec<PathBuf> = Vec::new();
+        if base_deadline.is_some()
+            && let Some(path) = base_target.as_ref()
+        {
+            targets.push(path.clone());
+        }
+        for click in queued_clicks.iter() {
+            if !targets.contains(&click.target) {
+                targets.push(click.target.clone());
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        next_attempt.retain(|path, _| targets.contains(path));
+
+        // Try each distinct target whose backoff has elapsed at most once per sweep.
+        for target in &targets {
+            if next_attempt.get(target).is_some_and(|&at| now < at) {
+                continue;
+            }
+            match connect(target) {
+                Ok(stream) => {
+                    next_attempt.remove(target);
+                    return Some((target.clone(), stream));
+                }
+                Err(_) => {
+                    next_attempt.insert(target.clone(), Instant::now() + config.reconnect_interval);
                 }
             }
         }
-    }
-}
 
-fn drain_clicks(events: &Receiver<RuntimeEvent>, queued_clicks: &mut VecDeque<PendingClick>) {
-    while let Ok(event) = events.try_recv() {
-        if let RuntimeEvent::Click(pending) = event {
-            queued_clicks.push_back(pending);
+        // Sleep until the earliest backoff expires or the earliest target deadline passes, waking
+        // immediately if a new click or authorization outcome arrives.
+        let mut wake_at: Option<Instant> = None;
+        let mut consider = |at: Instant| {
+            wake_at = Some(match wake_at {
+                Some(current) => current.min(at),
+                None => at,
+            });
+        };
+        if let Some(deadline) = *base_deadline {
+            consider(deadline);
+        }
+        for click in queued_clicks.iter() {
+            consider(click.deadline);
+        }
+        for target in &targets {
+            if let Some(&at) = next_attempt.get(target) {
+                consider(at);
+            }
+        }
+        let wait = wake_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .unwrap_or(config.reconnect_interval);
+        if wait.is_zero() {
+            continue;
+        }
+        match events.recv_timeout(wait) {
+            Ok(RuntimeEvent::Click(pending)) => {
+                enqueue_click(
+                    pending,
+                    base_target.as_deref(),
+                    config,
+                    queued_clicks,
+                    Some(next_attempt),
+                );
+            }
+            Ok(RuntimeEvent::Authorization(outcome)) => {
+                apply_authorization_offline(outcome, auth_state, backend);
+            }
+            Ok(RuntimeEvent::Daemon { .. } | RuntimeEvent::Disconnected { .. })
+            | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
     }
 }
 
-fn fail_clicks(queued_clicks: &mut VecDeque<PendingClick>) {
-    while let Some(pending) = queued_clicks.pop_front() {
-        let _ = pending.ack.send(false);
+fn expire_clicks(queued_clicks: &mut VecDeque<QueuedClick>, now: Instant) {
+    let mut kept = VecDeque::with_capacity(queued_clicks.len());
+    while let Some(click) = queued_clicks.pop_front() {
+        if now >= click.deadline {
+            let _ = click.ack.send(false);
+        } else {
+            kept.push_back(click);
+        }
+    }
+    *queued_clicks = kept;
+}
+
+fn fail_clicks(queued_clicks: &mut VecDeque<QueuedClick>) {
+    while let Some(click) = queued_clicks.pop_front() {
+        let _ = click.ack.send(false);
     }
 }
 
+fn apply_authorization_offline(
+    outcome: AuthorizationOutcome,
+    auth_state: &mut AuthState,
+    backend: &Arc<dyn NotificationBackend>,
+) {
+    auth_state.in_flight = false;
+    let pending = std::mem::take(&mut auth_state.pending_posts);
+    if matches!(outcome, AuthorizationOutcome::Granted) {
+        for request in pending {
+            let _ = backend.deliver_authorized(&request);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "holds the active connection state alongside shared retry queues, alt-click handles and auth state"
+)]
 fn serve_connection(
     conn_id: u64,
     mut writer: UnixStream,
@@ -546,7 +781,9 @@ fn serve_connection(
     config: &RuntimeConfig,
     backend: &Arc<dyn NotificationBackend>,
     inbox: &ClickInbox,
-    queued_clicks: &mut VecDeque<PendingClick>,
+    queued_clicks: &mut VecDeque<QueuedClick>,
+    auth_state: &mut AuthState,
+    alt_threads: &mut Vec<thread::JoinHandle<()>>,
 ) -> ConnectionEnd {
     let mut last_status = backend.status();
     let hello = NotifierMessage::Hello {
@@ -590,40 +827,103 @@ fn serve_connection(
     };
 
     // Tracks click acknowledgements currently in flight on this connection, keyed by notification id.
-    let mut awaiting_ack: HashMap<String, Vec<PendingClick>> = HashMap::new();
+    let mut awaiting_ack: HashMap<String, Vec<QueuedClick>> = HashMap::new();
     let mut handshook = false;
 
-    // Flush any clicks that arrived before this connection came up.
-    while let Some(pending) = queued_clicks.pop_front() {
-        if !dispatch_click(
-            pending,
-            &mut writer,
-            active_socket,
-            config,
-            &mut awaiting_ack,
-        ) {
-            requeue_inflight(&mut awaiting_ack, queued_clicks);
-            let _ = writer.shutdown(Shutdown::Both);
-            let _ = reader_thread.join();
-            return ConnectionEnd::Disconnected { handshook };
-        }
+    // Before `Welcome` arrives, only flush clicks targeting `active_socket` so a rejecting peer
+    // never steals queued clicks meant for other Steady sockets.
+    if !flush_queued_clicks(
+        queued_clicks,
+        true,
+        &mut writer,
+        active_socket,
+        config,
+        &mut awaiting_ack,
+        alt_threads,
+    ) {
+        requeue_inflight(&mut awaiting_ack, queued_clicks);
+        let _ = writer.shutdown(Shutdown::Both);
+        let _ = reader_thread.join();
+        return ConnectionEnd::Disconnected { handshook };
     }
 
-    let end = loop {
+    let end = 'session: loop {
         let Ok(event) = inbox.receiver.recv() else {
             break ConnectionEnd::Disconnected { handshook };
         };
 
         match event {
             RuntimeEvent::Click(pending) => {
+                let target = pending
+                    .event
+                    .socket_path
+                    .clone()
+                    .unwrap_or_else(|| active_socket.to_path_buf());
+                let click = QueuedClick {
+                    event: pending.event,
+                    target,
+                    deadline: Instant::now() + config.click_retry_window,
+                    ack: pending.ack,
+                };
+                if !handshook && click.target != active_socket {
+                    queued_clicks.push_back(click);
+                    continue;
+                }
                 if !dispatch_click(
-                    pending,
+                    click,
                     &mut writer,
                     active_socket,
                     config,
                     &mut awaiting_ack,
+                    alt_threads,
                 ) {
                     break ConnectionEnd::Disconnected { handshook };
+                }
+            }
+            RuntimeEvent::Authorization(outcome) => {
+                auth_state.in_flight = false;
+                let pending = std::mem::take(&mut auth_state.pending_posts);
+                match outcome {
+                    AuthorizationOutcome::Granted => {
+                        last_status = NotifierStatus::Ready;
+                        let mut write_failed = write_message(
+                            &mut writer,
+                            &NotifierMessage::Status {
+                                status: NotifierStatus::Ready,
+                            },
+                        )
+                        .is_err();
+                        // Deliver all pending notifications locally even if reporting Status to
+                        // Steady hits a disconnect mid-loop.
+                        for request in pending {
+                            if let Some(new_status) = backend.deliver_authorized(&request)
+                                && !write_failed
+                                && new_status != last_status
+                            {
+                                last_status = new_status.clone();
+                                if write_message(
+                                    &mut writer,
+                                    &NotifierMessage::Status { status: new_status },
+                                )
+                                .is_err()
+                                {
+                                    write_failed = true;
+                                }
+                            }
+                        }
+                        if write_failed {
+                            break 'session ConnectionEnd::Disconnected { handshook };
+                        }
+                    }
+                    AuthorizationOutcome::Denied { reason } => {
+                        drop(pending);
+                        let status = NotifierStatus::Unavailable { reason };
+                        last_status = status.clone();
+                        if write_message(&mut writer, &NotifierMessage::Status { status }).is_err()
+                        {
+                            break ConnectionEnd::Disconnected { handshook };
+                        }
+                    }
                 }
             }
             RuntimeEvent::Daemon { conn_id: id, .. }
@@ -639,7 +939,20 @@ fn serve_connection(
                 if protocol_version != PROTOCOL_VERSION {
                     break ConnectionEnd::Disconnected { handshook: false };
                 }
-                handshook = true;
+                if !handshook {
+                    handshook = true;
+                    if !flush_queued_clicks(
+                        queued_clicks,
+                        false,
+                        &mut writer,
+                        active_socket,
+                        config,
+                        &mut awaiting_ack,
+                        alt_threads,
+                    ) {
+                        break ConnectionEnd::Disconnected { handshook };
+                    }
+                }
             }
             RuntimeEvent::Daemon {
                 message:
@@ -654,7 +967,20 @@ fn serve_connection(
                     },
                 ..
             } => {
-                handshook = true;
+                if !handshook {
+                    handshook = true;
+                    if !flush_queued_clicks(
+                        queued_clicks,
+                        false,
+                        &mut writer,
+                        active_socket,
+                        config,
+                        &mut awaiting_ack,
+                        alt_threads,
+                    ) {
+                        break ConnectionEnd::Disconnected { handshook };
+                    }
+                }
                 let effective_socket = if socket_path.is_empty() {
                     active_socket.to_string_lossy().into_owned()
                 } else {
@@ -670,29 +996,68 @@ fn serve_connection(
                         &effective_socket,
                     ),
                 };
-                if let Some(new_status) = backend.post(&request)
-                    && new_status != last_status
-                {
-                    last_status = new_status.clone();
-                    if write_message(&mut writer, &NotifierMessage::Status { status: new_status })
-                        .is_err()
-                    {
-                        break ConnectionEnd::Disconnected { handshook };
+                if auth_state.in_flight {
+                    auth_state.queue_post(request);
+                    continue;
+                }
+                match backend.post(&request) {
+                    PostOutcome::PendingAuthorization => {
+                        auth_state.in_flight = true;
+                        auth_state.queue_post(request);
                     }
+                    PostOutcome::Done(Some(new_status)) if new_status != last_status => {
+                        last_status = new_status.clone();
+                        if write_message(
+                            &mut writer,
+                            &NotifierMessage::Status { status: new_status },
+                        )
+                        .is_err()
+                        {
+                            break ConnectionEnd::Disconnected { handshook };
+                        }
+                    }
+                    PostOutcome::Done(_) => {}
                 }
             }
             RuntimeEvent::Daemon {
                 message: DaemonMessage::Withdraw { id, .. },
                 ..
             } => {
-                handshook = true;
+                if !handshook {
+                    handshook = true;
+                    if !flush_queued_clicks(
+                        queued_clicks,
+                        false,
+                        &mut writer,
+                        active_socket,
+                        config,
+                        &mut awaiting_ack,
+                        alt_threads,
+                    ) {
+                        break ConnectionEnd::Disconnected { handshook };
+                    }
+                }
+                auth_state.withdraw(&id);
                 backend.withdraw(&id);
             }
             RuntimeEvent::Daemon {
                 message: DaemonMessage::ClickAck { id, .. },
                 ..
             } => {
-                handshook = true;
+                if !handshook {
+                    handshook = true;
+                    if !flush_queued_clicks(
+                        queued_clicks,
+                        false,
+                        &mut writer,
+                        active_socket,
+                        config,
+                        &mut awaiting_ack,
+                        alt_threads,
+                    ) {
+                        break ConnectionEnd::Disconnected { handshook };
+                    }
+                }
                 if let Some(waiters) = awaiting_ack.remove(&id) {
                     for pending in waiters {
                         let _ = pending.ack.send(true);
@@ -726,9 +1091,43 @@ fn serve_connection(
     end
 }
 
+fn flush_queued_clicks(
+    queued_clicks: &mut VecDeque<QueuedClick>,
+    only_active: bool,
+    writer: &mut UnixStream,
+    active_socket: &Path,
+    config: &RuntimeConfig,
+    awaiting_ack: &mut HashMap<String, Vec<QueuedClick>>,
+    alt_threads: &mut Vec<thread::JoinHandle<()>>,
+) -> bool {
+    expire_clicks(queued_clicks, Instant::now());
+    let mut deferred = VecDeque::new();
+    while let Some(click) = queued_clicks.pop_front() {
+        if only_active && click.target != active_socket {
+            deferred.push_back(click);
+            continue;
+        }
+        if !dispatch_click(
+            click,
+            writer,
+            active_socket,
+            config,
+            awaiting_ack,
+            alt_threads,
+        ) {
+            while let Some(rest) = deferred.pop_back() {
+                queued_clicks.push_front(rest);
+            }
+            return false;
+        }
+    }
+    *queued_clicks = deferred;
+    true
+}
+
 fn requeue_inflight(
-    awaiting_ack: &mut HashMap<String, Vec<PendingClick>>,
-    queued_clicks: &mut VecDeque<PendingClick>,
+    awaiting_ack: &mut HashMap<String, Vec<QueuedClick>>,
+    queued_clicks: &mut VecDeque<QueuedClick>,
 ) {
     for (_, waiters) in awaiting_ack.drain() {
         for pending in waiters {
@@ -737,72 +1136,91 @@ fn requeue_inflight(
     }
 }
 
-/// Sends a click either over the active socket (when targeting `active_socket`) or over a
-/// short-lived direct connection when the notification belongs to a different Steady socket.
+/// Sends a click either over the active socket (when targeting `active_socket`) or asynchronously
+/// over a direct connection when the notification belongs to a different Steady socket.
 ///
 /// Returns `false` if writing to the active connection failed (signalling disconnect).
 fn dispatch_click(
-    pending: PendingClick,
+    click: QueuedClick,
     writer: &mut UnixStream,
     active_socket: &Path,
     config: &RuntimeConfig,
-    awaiting_ack: &mut HashMap<String, Vec<PendingClick>>,
+    awaiting_ack: &mut HashMap<String, Vec<QueuedClick>>,
+    alt_threads: &mut Vec<thread::JoinHandle<()>>,
 ) -> bool {
-    let target = pending.event.socket_path.as_deref();
-    if let Some(other) = target
-        && other != active_socket
-    {
-        let acked = send_one_shot_click(other, &pending.event, config);
-        let _ = pending.ack.send(acked);
+    if click.target != active_socket {
+        alt_threads.retain(|handle| !handle.is_finished());
+        let config = config.clone();
+        if let Ok(handle) = thread::Builder::new()
+            .name("stead-notifier-click-alt".to_owned())
+            .spawn(move || {
+                let acked =
+                    send_one_shot_click_until(&click.target, &click.event, click.deadline, &config);
+                let _ = click.ack.send(acked);
+            })
+        {
+            alt_threads.push(handle);
+        }
         return true;
     }
 
     let message = NotifierMessage::Clicked {
-        id: pending.event.id.clone(),
-        object: pending.event.object.clone(),
-        needs_you_id: pending.event.needs_you_id.clone(),
+        id: click.event.id.clone(),
+        object: click.event.object.clone(),
+        needs_you_id: click.event.needs_you_id.clone(),
     };
     let ok = write_message(writer, &message).is_ok();
     awaiting_ack
-        .entry(pending.event.id.clone())
+        .entry(click.event.id.clone())
         .or_default()
-        .push(pending);
+        .push(click);
     ok
 }
 
 /// Delivers a single click to an alternate Steady socket and waits for [`DaemonMessage::ClickAck`].
 pub fn send_one_shot_click(socket_path: &Path, click: &ClickEvent, config: &RuntimeConfig) -> bool {
-    let deadline = Instant::now() + config.click_ack_timeout;
-    let mut stream = loop {
-        match UnixStream::connect(socket_path) {
-            Ok(stream) => break stream,
-            Err(_) => {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                thread::sleep(config.reconnect_interval.min(Duration::from_millis(25)));
-            }
-        }
-    };
-    if set_read_timeout(&stream, Some(config.click_ack_timeout)).is_err()
-        || set_write_timeout(&stream, Some(config.click_ack_timeout)).is_err()
-    {
-        return false;
-    }
+    send_one_shot_click_until(
+        socket_path,
+        click,
+        Instant::now() + config.click_retry_window,
+        config,
+    )
+}
+
+fn send_one_shot_click_until(
+    socket_path: &Path,
+    click: &ClickEvent,
+    deadline: Instant,
+    config: &RuntimeConfig,
+) -> bool {
     let clicked = NotifierMessage::Clicked {
         id: click.id.clone(),
         object: click.object.clone(),
         needs_you_id: click.needs_you_id.clone(),
     };
-    if write_message(&mut stream, &clicked).is_err() {
-        return false;
-    }
     loop {
-        match read_message::<_, DaemonMessage>(&mut stream) {
-            Ok(Some(DaemonMessage::ClickAck { id, .. })) if id == click.id => return true,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => return false,
+        if let Ok(mut stream) = UnixStream::connect(socket_path)
+            && set_read_timeout(&stream, Some(config.click_ack_timeout)).is_ok()
+            && set_write_timeout(&stream, Some(config.click_ack_timeout)).is_ok()
+            && write_message(&mut stream, &clicked).is_ok()
+        {
+            loop {
+                match read_message::<_, DaemonMessage>(&mut stream) {
+                    Ok(Some(DaemonMessage::ClickAck { id, .. })) if id == click.id => return true,
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep(
+            config
+                .reconnect_interval
+                .min(deadline.saturating_duration_since(now)),
+        );
     }
 }
 
@@ -834,7 +1252,7 @@ fn set_write_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Resu
 mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use stead_protocol::thread::RunId;
     use stead_protocol::thread_log::ThreadId;
@@ -845,6 +1263,8 @@ mod tests {
     struct FakeBackend {
         initial_status: Mutex<NotifierStatus>,
         post_result: Mutex<Option<NotifierStatus>>,
+        require_async_auth: AtomicBool,
+        prompt_count: AtomicUsize,
         posted: Mutex<Vec<PostRequest>>,
         withdrawn: Mutex<Vec<String>>,
         quit_called: AtomicBool,
@@ -855,6 +1275,8 @@ mod tests {
             Arc::new(Self {
                 initial_status: Mutex::new(NotifierStatus::Ready),
                 post_result: Mutex::new(None),
+                require_async_auth: AtomicBool::new(false),
+                prompt_count: AtomicUsize::new(0),
                 posted: Mutex::new(Vec::new()),
                 withdrawn: Mutex::new(Vec::new()),
                 quit_called: AtomicBool::new(false),
@@ -867,7 +1289,15 @@ mod tests {
             self.initial_status.lock().unwrap().clone()
         }
 
-        fn post(&self, request: &PostRequest) -> Option<NotifierStatus> {
+        fn post(&self, request: &PostRequest) -> PostOutcome {
+            if self.require_async_auth.load(Ordering::SeqCst) {
+                self.prompt_count.fetch_add(1, Ordering::SeqCst);
+                return PostOutcome::PendingAuthorization;
+            }
+            PostOutcome::Done(self.deliver_authorized(request))
+        }
+
+        fn deliver_authorized(&self, request: &PostRequest) -> Option<NotifierStatus> {
             self.posted.lock().unwrap().push(request.clone());
             self.post_result.lock().unwrap().clone()
         }
@@ -886,6 +1316,7 @@ mod tests {
             socket_path,
             default_socket_path: None,
             reconnect_window: Duration::from_secs(2),
+            click_retry_window: Duration::from_secs(2),
             reconnect_interval: Duration::from_millis(15),
             idle_timeout: Duration::from_millis(300),
             click_ack_timeout: Duration::from_secs(2),
@@ -1316,5 +1747,424 @@ mod tests {
         assert!(click_thread.join().unwrap());
         write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn queued_click_survives_slow_steady_restart_past_reconnect_window() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("slow-restart.sock");
+
+        let backend = FakeBackend::ready();
+        let (clicks, inbox) = click_channel(Duration::from_secs(2));
+        let mut config = fast_config(None);
+        // Short no-click reconnect window, longer click retry window for slow Steady startup.
+        config.reconnect_window = Duration::from_millis(80);
+        config.click_retry_window = Duration::from_secs(2);
+        config.reconnect_interval = Duration::from_millis(15);
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        let thread_obj = NotificationObject::Thread {
+            thread_id: ThreadId::new("slow-restart"),
+        };
+        let click_thread = thread::spawn({
+            let clicks = clicks.clone();
+            let socket_path = socket_path.clone();
+            let thread_obj = thread_obj.clone();
+            move || {
+                clicks.send_click(ClickEvent {
+                    id: "thread:slow-restart".to_owned(),
+                    object: Some(thread_obj),
+                    needs_you_id: None,
+                    socket_path: Some(socket_path),
+                })
+            }
+        });
+
+        // Bind Steady's socket well AFTER `reconnect_window` (80ms) has elapsed.
+        thread::sleep(Duration::from_millis(200));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        write_message(
+            &mut stream,
+            &DaemonMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Clicked {
+                id: "thread:slow-restart".to_owned(),
+                object: Some(thread_obj),
+                needs_you_id: None,
+            })
+        );
+        write_message(
+            &mut stream,
+            &DaemonMessage::ClickAck {
+                id: "thread:slow-restart".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(click_thread.join().unwrap());
+        write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn two_unreachable_sockets_with_queued_clicks_bound_attempts_and_exit() {
+        let dir = TempDir::new().unwrap();
+        let sock_a = dir.path().join("steady-a.sock");
+        let sock_b = dir.path().join("steady-b.sock");
+
+        let backend = FakeBackend::ready();
+        let (clicks, inbox) = click_channel(Duration::from_secs(2));
+        let mut config = fast_config(None);
+        config.reconnect_window = Duration::from_millis(80);
+        config.click_retry_window = Duration::from_millis(180);
+        config.reconnect_interval = Duration::from_millis(30);
+
+        let attempts_a = Arc::new(AtomicUsize::new(0));
+        let attempts_b = Arc::new(AtomicUsize::new(0));
+        let sock_a_match = sock_a.clone();
+        let sock_b_match = sock_b.clone();
+        let a_ref = Arc::clone(&attempts_a);
+        let b_ref = Arc::clone(&attempts_b);
+        let runtime_backend = Arc::clone(&backend);
+        let started = Instant::now();
+        let worker = thread::spawn(move || {
+            run_runtime_with_connector(config, runtime_backend, inbox, move |path| {
+                if path == sock_a_match {
+                    a_ref.fetch_add(1, Ordering::SeqCst);
+                } else if path == sock_b_match {
+                    b_ref.fetch_add(1, Ordering::SeqCst);
+                }
+                UnixStream::connect(path)
+            });
+        });
+
+        let click_a = thread::spawn({
+            let clicks = clicks.clone();
+            move || {
+                clicks.send_click(ClickEvent {
+                    id: "thread:a".to_owned(),
+                    object: Some(NotificationObject::Thread {
+                        thread_id: ThreadId::new("a"),
+                    }),
+                    needs_you_id: None,
+                    socket_path: Some(sock_a),
+                })
+            }
+        });
+        let click_b = thread::spawn({
+            let clicks = clicks.clone();
+            move || {
+                clicks.send_click(ClickEvent {
+                    id: "thread:b".to_owned(),
+                    object: Some(NotificationObject::Thread {
+                        thread_id: ThreadId::new("b"),
+                    }),
+                    needs_you_id: None,
+                    socket_path: Some(sock_b),
+                })
+            }
+        });
+
+        assert!(!click_a.join().unwrap());
+        assert!(!click_b.join().unwrap());
+        worker.join().unwrap();
+        let elapsed = started.elapsed();
+        let count_a = attempts_a.load(Ordering::SeqCst);
+        let count_b = attempts_b.load(Ordering::SeqCst);
+        let total_attempts = count_a + count_b;
+
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must expire cleanly instead of looping forever (elapsed: {elapsed:?})"
+        );
+        assert!(count_a >= 1, "socket A must be attempted at least once");
+        assert!(count_b >= 1, "socket B must be attempted at least once");
+        // 180ms / 30ms = ~6 sweeps across 2 sockets (~14 attempts max with timing jitter).
+        assert!(
+            (2..=30).contains(&total_attempts),
+            "expected bounded connect attempts across two unreachable sockets, got {total_attempts} (a={count_a}, b={count_b})"
+        );
+    }
+
+    #[test]
+    fn alt_socket_click_survives_primary_disconnect_and_slow_alt_restart() {
+        let dir = TempDir::new().unwrap();
+        let sock_a = dir.path().join("primary-a.sock");
+        let sock_b = dir.path().join("alt-b.sock");
+        let listener_a = UnixListener::bind(&sock_a).unwrap();
+
+        let backend = FakeBackend::ready();
+        let (clicks, inbox) = click_channel(Duration::from_secs(2));
+        let mut config = fast_config(Some(sock_a.clone()));
+        config.reconnect_window = Duration::from_millis(80);
+        config.click_retry_window = Duration::from_secs(2);
+        config.reconnect_interval = Duration::from_millis(15);
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        let (mut stream_a, _) = listener_a.accept().unwrap();
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream_a).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        write_message(
+            &mut stream_a,
+            &DaemonMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+
+        // Click arrives for alternate Steady B, which is currently mid-restart.
+        let thread_b = NotificationObject::Thread {
+            thread_id: ThreadId::new("alt-b"),
+        };
+        let click_b = thread::spawn({
+            let clicks = clicks.clone();
+            let sock_b = sock_b.clone();
+            let thread_b = thread_b.clone();
+            move || {
+                clicks.send_click(ClickEvent {
+                    id: "thread:alt-b".to_owned(),
+                    object: Some(thread_b),
+                    needs_you_id: None,
+                    socket_path: Some(sock_b),
+                })
+            }
+        });
+
+        // Wait briefly so the alt click is dispatched, then kill primary Steady A completely.
+        thread::sleep(Duration::from_millis(30));
+        drop(stream_a);
+        drop(listener_a);
+        let _ = std::fs::remove_file(&sock_a);
+
+        // Wait past primary Steady A's 80ms `reconnect_window`; the runtime must NOT quit while
+        // the alternate-socket click is still retrying.
+        thread::sleep(Duration::from_millis(160));
+        assert!(
+            !backend.quit_called.load(Ordering::SeqCst),
+            "must wait for in-flight alt-socket click retry before quitting"
+        );
+
+        let listener_b = UnixListener::bind(&sock_b).unwrap();
+        let (mut stream_b, _) = listener_b.accept().unwrap();
+        assert_eq!(
+            read_message::<_, NotifierMessage>(&mut stream_b).unwrap(),
+            Some(NotifierMessage::Clicked {
+                id: "thread:alt-b".to_owned(),
+                object: Some(thread_b),
+                needs_you_id: None,
+            })
+        );
+        write_message(
+            &mut stream_b,
+            &DaemonMessage::ClickAck {
+                id: "thread:alt-b".to_owned(),
+            },
+        )
+        .unwrap();
+
+        assert!(click_b.join().unwrap());
+        worker.join().unwrap();
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn late_authorization_grant_posts_pending_respects_withdraw_and_does_not_block_ipc() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("auth-grant.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let backend = FakeBackend::ready();
+        backend.require_async_auth.store(true, Ordering::SeqCst);
+        let (clicks, inbox) = click_channel(Duration::from_secs(2));
+        let auth = inbox.auth_handle();
+        let config = fast_config(Some(socket_path.clone()));
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        write_message(
+            &mut stream,
+            &DaemonMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+
+        let thread1 = NotificationObject::Thread {
+            thread_id: ThreadId::new("t-1"),
+        };
+        let thread2 = NotificationObject::Thread {
+            thread_id: ThreadId::new("t-2"),
+        };
+        let sock_str = socket_path.to_string_lossy().into_owned();
+
+        // First post opens the macOS permission prompt asynchronously; second replaces t-1;
+        // third queues t-2; withdraw removes t-2 before the user answers the prompt.
+        for (id, title, object) in [
+            ("thread:t-1", "First v1", thread1.clone()),
+            ("thread:t-1", "First v2", thread1.clone()),
+            ("thread:t-2", "Withdrawn", thread2),
+        ] {
+            write_message(
+                &mut stream,
+                &DaemonMessage::Post {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    body: "Turn finished".to_owned(),
+                    object,
+                    needs_you_id: None,
+                    socket_path: sock_str.clone(),
+                },
+            )
+            .unwrap();
+        }
+        write_message(
+            &mut stream,
+            &DaemonMessage::Withdraw {
+                id: "thread:t-2".to_owned(),
+            },
+        )
+        .unwrap();
+
+        // While the permission prompt is STILL open, IPC is completely unblocked: a click is
+        // forwarded and acknowledged immediately.
+        let click_thread = thread::spawn({
+            let clicks = clicks.clone();
+            let socket_path = socket_path.clone();
+            let thread1 = thread1.clone();
+            move || {
+                clicks.send_click(ClickEvent {
+                    id: "thread:t-1".to_owned(),
+                    object: Some(thread1),
+                    needs_you_id: None,
+                    socket_path: Some(socket_path),
+                })
+            }
+        });
+        assert_eq!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Clicked {
+                id: "thread:t-1".to_owned(),
+                object: Some(thread1),
+                needs_you_id: None,
+            })
+        );
+        write_message(
+            &mut stream,
+            &DaemonMessage::ClickAck {
+                id: "thread:t-1".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(click_thread.join().unwrap());
+        assert_eq!(backend.prompt_count.load(Ordering::SeqCst), 1);
+        assert!(backend.posted.lock().unwrap().is_empty());
+
+        // User grants permission late -> runtime reports Ready and delivers only t-1 ("First v2").
+        backend.require_async_auth.store(false, Ordering::SeqCst);
+        auth.finish(AuthorizationOutcome::Granted);
+
+        assert_eq!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Status {
+                status: NotifierStatus::Ready,
+            })
+        );
+
+        write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
+
+        let posted = backend.posted.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].id, "thread:t-1");
+        assert_eq!(posted[0].title, "First v2");
+        assert_eq!(*backend.withdrawn.lock().unwrap(), ["thread:t-2"]);
+    }
+
+    #[test]
+    fn late_authorization_denial_drops_pending_posts_and_reports_unavailable() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("auth-deny.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let backend = FakeBackend::ready();
+        backend.require_async_auth.store(true, Ordering::SeqCst);
+        let (_clicks, inbox) = click_channel(Duration::from_secs(2));
+        let auth = inbox.auth_handle();
+        let config = fast_config(Some(socket_path.clone()));
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        write_message(
+            &mut stream,
+            &DaemonMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+
+        write_message(
+            &mut stream,
+            &DaemonMessage::Post {
+                id: "thread:denied".to_owned(),
+                title: "Denied".to_owned(),
+                body: "Turn finished".to_owned(),
+                object: NotificationObject::Thread {
+                    thread_id: ThreadId::new("denied"),
+                },
+                needs_you_id: None,
+                socket_path: socket_path.to_string_lossy().into_owned(),
+            },
+        )
+        .unwrap();
+
+        // Wait until the prompt has been triggered before delivering the late denial.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while backend.prompt_count.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < wait_deadline, "prompt never triggered");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        auth.finish(AuthorizationOutcome::Denied {
+            reason: "notifications are disabled for Stead Notifier in System Settings".to_owned(),
+        });
+
+        assert_eq!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Status {
+                status: NotifierStatus::Unavailable {
+                    reason: "notifications are disabled for Stead Notifier in System Settings"
+                        .to_owned(),
+                },
+            })
+        );
+
+        write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert!(backend.posted.lock().unwrap().is_empty());
     }
 }

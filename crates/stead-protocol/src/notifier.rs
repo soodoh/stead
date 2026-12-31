@@ -106,8 +106,11 @@ pub enum NotifierMessage {
     },
 }
 
-/// Stable notification identifier for `object`, used so posting replaces and withdrawing removes
-/// the notification for that object even across Steady restarts.
+/// Stable notification identifier for `object`, used so posting replaces prior notifications and
+/// click callbacks map back to the object even after a Steady restart.
+///
+/// Steady does not currently withdraw notifications posted before a restart because live
+/// notification tracking in `stead-daemon::notifications` is kept in memory.
 pub fn notification_id(object: &NotificationObject) -> String {
     match object {
         NotificationObject::Thread { thread_id } => format!("thread:{}", thread_id.as_str()),

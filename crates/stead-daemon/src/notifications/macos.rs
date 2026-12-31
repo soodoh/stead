@@ -3,7 +3,7 @@
 //!
 //! Steady listens on [`Paths::notifier_socket`](crate::paths::Paths::notifier_socket) (admitting
 //! only connections from Steady's own user via [`listener::admit`]) and launches `Stead
-//! Notifier.app` via macOS LaunchServices (`open -g -a`). When the user clicks a notification,
+//! Notifier.app` via macOS LaunchServices (`open -g -n -a`). When the user clicks a notification,
 //! macOS relaunches `Stead Notifier.app` if needed, which connects back to Steady's local socket
 //! and sends `clicked <id>` into Steady's [`ClickRouter`](super::clicks::ClickRouter) — surviving
 //! Steady restarts and using the 10-minute click buffer when no `stead` client is connected.
@@ -260,7 +260,7 @@ pub struct MacosSink {
 
 impl MacosSink {
     /// Starts the macOS notification sink using the live Aqua session check, `libexec/stead/`
-    /// discovery, and macOS LaunchServices (`open -g -a`).
+    /// discovery, and macOS LaunchServices (`open -g -n -a`).
     pub fn start(
         socket_path: PathBuf,
         steady_binary: &Path,

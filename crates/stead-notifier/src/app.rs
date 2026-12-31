@@ -21,6 +21,7 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
 mod macos {
     use std::collections::BTreeMap;
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -40,16 +41,13 @@ mod macos {
     use stead_protocol::notifier::NotifierStatus;
 
     use crate::{
-        ClickHandle, LaunchArgs, NotificationBackend, PostRequest, RuntimeConfig,
-        USER_INFO_NEEDS_YOU_ID, USER_INFO_OBJECT, USER_INFO_SOCKET_PATH, click_channel,
-        decode_click, run_runtime,
+        AuthHandle, AuthorizationOutcome, ClickHandle, LaunchArgs, NotificationBackend,
+        PostOutcome, PostRequest, RuntimeConfig, USER_INFO_NEEDS_YOU_ID, USER_INFO_OBJECT,
+        USER_INFO_SOCKET_PATH, click_channel, decode_click, run_runtime,
     };
 
     /// How long to wait for non-interactive `UNUserNotificationCenter` completion handlers.
     const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
-
-    /// How long to wait when macOS is displaying the interactive notification permission prompt.
-    const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(60);
 
     /// User-facing diagnostic when notifications are turned off in System Settings.
     const DENIED_REASON: &str = "notifications are disabled for Stead Notifier in System Settings";
@@ -166,11 +164,17 @@ mod macos {
         }
     }
 
-    struct UserNotificationsBackend;
+    struct UserNotificationsBackend {
+        auth: AuthHandle,
+        auth_in_flight: Arc<AtomicBool>,
+    }
 
     impl UserNotificationsBackend {
-        fn new() -> Self {
-            Self
+        fn new(auth: AuthHandle) -> Self {
+            Self {
+                auth,
+                auth_in_flight: Arc::new(AtomicBool::new(false)),
+            }
         }
 
         fn authorization_status(&self) -> Result<UNAuthorizationStatus, String> {
@@ -186,64 +190,47 @@ mod macos {
                 .map_err(|_| "timed out querying macOS notification settings".to_owned())
         }
 
-        fn request_authorization(&self) -> Result<bool, String> {
+        /// Starts macOS's interactive permission prompt asynchronously without blocking the IPC
+        /// thread; whenever the user answers, the completion handler delivers the outcome via
+        /// [`AuthHandle`].
+        fn start_authorization(&self) {
+            if self.auth_in_flight.swap(true, Ordering::SeqCst) {
+                return;
+            }
             let center = UNUserNotificationCenter::currentNotificationCenter();
-            let (complete, rx) = one_shot_callback();
+            let auth = self.auth.clone();
+            let in_flight = Arc::clone(&self.auth_in_flight);
+            let completed = Mutex::new(false);
             let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
-                let result = if let Some(error) = NonNull::new(error) {
+                if let Ok(mut guard) = completed.lock() {
+                    if *guard {
+                        return;
+                    }
+                    *guard = true;
+                }
+                in_flight.store(false, Ordering::SeqCst);
+                let outcome = if let Some(error) = NonNull::new(error) {
                     // SAFETY: non-null `NSError` is valid for the duration of the callback.
                     let description = unsafe { error.as_ref() }.localizedDescription().to_string();
-                    Err(format!(
-                        "macOS notification authorization failed: {description}"
-                    ))
+                    AuthorizationOutcome::Denied {
+                        reason: format!("macOS notification authorization failed: {description}"),
+                    }
+                } else if granted.as_bool() {
+                    AuthorizationOutcome::Granted
                 } else {
-                    Ok(granted.as_bool())
+                    AuthorizationOutcome::Denied {
+                        reason: DENIED_REASON.to_owned(),
+                    }
                 };
-                complete(result);
+                auth.finish(outcome);
             });
             let options = UNAuthorizationOptions::Alert
                 | UNAuthorizationOptions::Sound
                 | UNAuthorizationOptions::Badge;
             center.requestAuthorizationWithOptions_completionHandler(options, &block);
-            rx.recv_timeout(AUTHORIZATION_TIMEOUT)
-                .map_err(|_| "timed out waiting for macOS notification authorization".to_owned())?
         }
 
-        fn ensure_authorized(&self) -> Result<(), String> {
-            // Re-check live settings on every post so a user revoking notifications in System
-            // Settings is detected and reported back to `doctor` immediately.
-            match self.authorization_status()? {
-                UNAuthorizationStatus::Authorized
-                | UNAuthorizationStatus::Provisional
-                | UNAuthorizationStatus::Ephemeral => Ok(()),
-                UNAuthorizationStatus::Denied => Err(DENIED_REASON.to_owned()),
-                _ => {
-                    if self.request_authorization()? {
-                        Ok(())
-                    } else {
-                        Err(DENIED_REASON.to_owned())
-                    }
-                }
-            }
-        }
-    }
-
-    impl NotificationBackend for UserNotificationsBackend {
-        fn status(&self) -> NotifierStatus {
-            match self.authorization_status() {
-                Ok(UNAuthorizationStatus::Denied) => NotifierStatus::Unavailable {
-                    reason: DENIED_REASON.to_owned(),
-                },
-                Ok(_) => NotifierStatus::Ready,
-                Err(reason) => NotifierStatus::Unavailable { reason },
-            }
-        }
-
-        fn post(&self, request: &PostRequest) -> Option<NotifierStatus> {
-            if let Err(reason) = self.ensure_authorized() {
-                return Some(NotifierStatus::Unavailable { reason });
-            }
-
+        fn deliver_now(&self, request: &PostRequest) -> Option<NotifierStatus> {
             let content = UNMutableNotificationContent::new();
             content.setTitle(&NSString::from_str(&request.title));
             content.setBody(&NSString::from_str(&request.body));
@@ -281,6 +268,44 @@ mod macos {
                 }),
             }
         }
+    }
+
+    impl NotificationBackend for UserNotificationsBackend {
+        fn status(&self) -> NotifierStatus {
+            match self.authorization_status() {
+                Ok(UNAuthorizationStatus::Denied) => NotifierStatus::Unavailable {
+                    reason: DENIED_REASON.to_owned(),
+                },
+                Ok(_) => NotifierStatus::Ready,
+                Err(reason) => NotifierStatus::Unavailable { reason },
+            }
+        }
+
+        fn post(&self, request: &PostRequest) -> PostOutcome {
+            // Re-check live settings on every post so revoking notifications in System Settings is
+            // detected and reported back to `doctor` immediately.
+            match self.authorization_status() {
+                Ok(
+                    UNAuthorizationStatus::Authorized
+                    | UNAuthorizationStatus::Provisional
+                    | UNAuthorizationStatus::Ephemeral,
+                ) => PostOutcome::Done(self.deliver_now(request)),
+                Ok(UNAuthorizationStatus::Denied) => {
+                    PostOutcome::Done(Some(NotifierStatus::Unavailable {
+                        reason: DENIED_REASON.to_owned(),
+                    }))
+                }
+                Ok(_) => {
+                    self.start_authorization();
+                    PostOutcome::PendingAuthorization
+                }
+                Err(reason) => PostOutcome::Done(Some(NotifierStatus::Unavailable { reason })),
+            }
+        }
+
+        fn deliver_authorized(&self, request: &PostRequest) -> Option<NotifierStatus> {
+            self.deliver_now(request)
+        }
 
         fn withdraw(&self, id: &str) {
             let center = UNUserNotificationCenter::currentNotificationCenter();
@@ -306,7 +331,11 @@ mod macos {
             }
         }
 
-        fn post(&self, _request: &PostRequest) -> Option<NotifierStatus> {
+        fn post(&self, _request: &PostRequest) -> PostOutcome {
+            PostOutcome::Done(Some(self.status()))
+        }
+
+        fn deliver_authorized(&self, _request: &PostRequest) -> Option<NotifierStatus> {
             Some(self.status())
         }
 
@@ -381,7 +410,7 @@ mod macos {
             // Keep a strong reference alive for the full lifetime of `app.run()`:
             // `UNUserNotificationCenter.delegate` is weak.
             _delegate_guard = Some(delegate);
-            Arc::new(UserNotificationsBackend::new())
+            Arc::new(UserNotificationsBackend::new(inbox.auth_handle()))
         } else {
             _delegate_guard = None;
             Arc::new(UnbundledBackend {
