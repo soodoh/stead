@@ -1242,13 +1242,16 @@ impl MappingState {
         self.stopped_work.push(id);
     }
 
+    /// Whether the user asked to stop this entry of the Background work.
+    pub fn is_work_stopped(&self, id: &BackgroundWorkId) -> bool {
+        self.stopped_work.contains(id)
+    }
+
     /// Whether the agent is to go on by itself if the process is lost with its Background work:
     /// because of an agent among it, or `any` of it, unless the user stopped that.
     pub fn loss_resumes(&self, any: bool) -> bool {
         let mut entries = self.background_entries().iter();
-        entries.any(|entry| {
-            (any || is_background_agent(entry)) && !self.stopped_work.contains(&entry.id)
-        })
+        entries.any(|entry| (any || is_background_agent(entry)) && !self.is_work_stopped(&entry.id))
     }
 
     /// Records that the last of the reported Background work ended.

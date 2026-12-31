@@ -1095,7 +1095,6 @@ fn settle(
     let work_before = turns::Work::of(&state);
     let had_open_requests = state.has_open_requests();
     let was_stopping = state.is_stopping();
-    let lost_work: Vec<BackgroundWork> = state.reported_background_work().to_vec();
     let had_pending_fresh = state.has_pending_fresh_session();
     let is_archived = threads::is_archived(tx, thread_id)?;
     let next_session_before = threads::next_session(tx, thread_id)?;
@@ -1111,8 +1110,9 @@ fn settle(
             .pending_rewind
             .is_some();
     let is_stopped_by_user = was_stopping || is_fresh_stop;
-    let has_lost_work =
-        !lost_work.is_empty() && !matches!(end, ProcessEnd::NeverStarted | ProcessEnd::NeverCameUp);
+    let lost_work = LostWork::of(&state, is_stopped_by_user);
+    let has_lost_work = state.has_reported_background_work()
+        && !matches!(end, ProcessEnd::NeverStarted | ProcessEnd::NeverCameUp);
     let lost_work_resumes = has_lost_work
         && !is_archived
         && !is_stopped_by_user
@@ -1182,12 +1182,12 @@ fn settle(
         now,
     )?;
     if has_lost_work {
-        let level = if is_stopped_by_user {
+        let level = if lost_work.ended.is_empty() {
             LogNoticeLevel::Info
         } else {
             LogNoticeLevel::Warning
         };
-        let text = lost_work_notice(&lost_work, is_stopped_by_user);
+        let text = lost_work.notice();
         crate::threads::add_item(
             tx,
             thread_id,
@@ -1242,7 +1242,7 @@ fn settle(
                 kind: SteadReasonKind::LostBackgroundWork,
                 threads: Vec::new(),
             }],
-            text: lost_work_note(&lost_work, was_stopping),
+            text: lost_work.note(),
         };
         stead_messages::queue_note(tx, thread_id, note)?;
     }
@@ -1295,23 +1295,47 @@ fn describe_background_work(entries: &[BackgroundWork]) -> String {
         .join("\n")
 }
 
-/// Formats the Thread log `notice` listing the Background work that stopped.
-fn lost_work_notice(entries: &[BackgroundWork], is_stopped_by_user: bool) -> String {
-    let list = describe_background_work(entries);
-    if is_stopped_by_user {
-        format!("Background work stopped by the user:\n{list}")
-    } else {
-        format!("Background work stopped when the Harness process ended:\n{list}")
-    }
+/// The Background work that was left when a Harness process ended.
+struct LostWork {
+    /// What ended only because the process did.
+    ended: Vec<BackgroundWork>,
+    /// What the user had stopped.
+    stopped: Vec<BackgroundWork>,
 }
 
-/// Formats the short Stead note telling the agent which Background work stopped.
-fn lost_work_note(entries: &[BackgroundWork], was_stopping: bool) -> String {
-    let list = describe_background_work(entries);
-    if was_stopping {
-        format!("The user stopped the following Background work:\n{list}")
-    } else {
-        format!("The following Background work stopped when the Harness process ended:\n{list}")
+impl LostWork {
+    /// The work in `state`, all of it stopped by the user if they ended the process.
+    fn of(state: &MappingState, is_stopped_by_user: bool) -> Self {
+        let entries = state.reported_background_work().iter().cloned();
+        let (stopped, ended) =
+            entries.partition(|entry| is_stopped_by_user || state.is_work_stopped(&entry.id));
+        Self { ended, stopped }
+    }
+
+    /// The text of the `notice` in the Thread log.
+    fn notice(&self) -> String {
+        self.describe(
+            "Background work stopped when the Harness process ended:",
+            "Background work stopped by the user:",
+        )
+    }
+
+    /// The text of the note from Stead that tells the agent.
+    fn note(&self) -> String {
+        self.describe(
+            "The following Background work stopped when the Harness process ended:",
+            "The user stopped the following Background work:",
+        )
+    }
+
+    /// Lists the entries under a heading for each way they stopped.
+    fn describe(&self, ended: &str, stopped: &str) -> String {
+        [(ended, &self.ended), (stopped, &self.stopped)]
+            .into_iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .map(|(heading, entries)| format!("{heading}\n{}", describe_background_work(entries)))
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 }
 

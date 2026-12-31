@@ -31,7 +31,9 @@ use stead_protocol::request::{
 };
 use stead_protocol::server::Principal;
 use stead_protocol::settings::SETTINGS_STATUS_KIND;
-use stead_protocol::thread::{BackgroundWork, BackgroundWorkKind, THREAD_RECORD_KIND, ThreadState};
+use stead_protocol::thread::{
+    BackgroundWork, BackgroundWorkId, BackgroundWorkKind, THREAD_RECORD_KIND, ThreadState,
+};
 use stead_protocol::thread_log::{
     Item, ItemKind, MessageSender, NoticeLevel, SteadReason, SteadReasonKind, ThreadId, TurnOutcome,
 };
@@ -1426,6 +1428,50 @@ fn a_subagent_that_the_owner_stopped_never_resumes_the_thread() {
     assert_eq!(told.len(), 1);
     assert!(told[0].0.contains("subagent: review PR"), "{told:?}");
     assert!(!told[0].0.contains("Continue where you left off"));
+}
+
+#[test]
+fn an_agent_that_goes_on_is_told_which_of_its_subagents_the_owner_stopped() {
+    let home = Home::new();
+    let claude = ScriptedBgClaude::install(
+        &home,
+        r#"[{"task_id":"sub-1","task_type":"local_agent","description":"review PR"},{"task_id":"sub-2","task_type":"local_agent","description":"audit deps"}]"#,
+    );
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start both");
+    thread.wait_for_turns(1);
+    let stopped = wait_for_thread_index(&home, &thread.thread_id, "two Subagents", |rec| {
+        let entries = rec["background_work"]["entries"].as_array()?;
+        let entry = entries.iter().find(|e| e["description"] == "review PR")?;
+        (entries.len() == 2).then(|| entry["id"].as_str().unwrap().to_owned())
+    });
+    let stop = RequestBody::BackgroundWorkStop {
+        thread_id: thread.thread_id.clone(),
+        work_id: BackgroundWorkId::new(stopped),
+    };
+    assert_eq!(
+        result(&thread.client, stop),
+        ResponseBody::BackgroundWorkStopRequested
+    );
+    // Claude is gone before it says that the Subagent is.
+    claude.set_tasks("[]");
+    claude.kill_last_holder();
+
+    let items = thread.wait_for_turns(2);
+    let told = stead_messages_in(&items);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].0.contains("Continue where you left off"));
+    let lists = "The following Background work stopped when the Harness process ended:\n\
+                 - subagent: audit deps\n\n\
+                 The user stopped the following Background work:\n\
+                 - subagent: review PR";
+    assert!(told[0].0.contains(lists), "{told:?}");
+    let notice = "Background work stopped when the Harness process ended:\n\
+                  - subagent: audit deps\n\n\
+                  Background work stopped by the user:\n\
+                  - subagent: review PR";
+    assert_eq!(notices(&items), [(NoticeLevel::Warning, notice.to_owned())]);
 }
 
 #[test]
