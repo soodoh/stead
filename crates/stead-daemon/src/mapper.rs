@@ -70,8 +70,8 @@ pub struct MappingState {
     session_index: u32,
     /// The running Turn.
     turn_id: Option<TurnId>,
-    /// Whether the message that started the running Turn is still to be echoed. Any other that is
-    /// echoed into it is a steer.
+    /// Whether an echo of the message that started the running Turn is still to give it that Turn.
+    /// Any other message that is echoed into it is a steer.
     #[serde(skip_serializing_if = "is_false")]
     awaits_opening: bool,
     /// Why the running Turn started, if one is running.
@@ -2597,22 +2597,23 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return false;
         }
         let probe = self.state.scheduled_resume.take().expect("checked above");
-        self.updates.read_from_stead.push(probe.item_id.clone());
-        self.entries.extend(probe.buffered);
-        if !probe.echoed {
-            self.set_turn_before_echo(probe.command_id, probe.item_id);
-        }
-        self.state.usage_limited = false;
+        self.commit_probe(probe);
         self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
         true
     }
 
-    /// Gives the scheduled resume's message the running Turn, which has worked on it or is about to
-    /// end without the Harness having echoed it. An echo that still comes only anchors it.
-    fn set_turn_before_echo(&mut self, command_id: CommandId, item_id: ItemId) {
-        self.state.awaits_opening = false;
-        self.set_turn(item_id.clone());
-        self.state.unechoed_resume = Some((command_id, item_id));
+    /// Writes what a scheduled resume's Turn held back, once the Turn has worked on its message or
+    /// is about to end. A message that the Harness hasn't echoed gets the Turn here, and an echo
+    /// that still comes only anchors it.
+    fn commit_probe(&mut self, probe: ScheduledResumeProbe) {
+        self.updates.read_from_stead.push(probe.item_id.clone());
+        self.entries.extend(probe.buffered);
+        if !probe.echoed {
+            self.state.awaits_opening = false;
+            self.set_turn(probe.item_id.clone());
+            self.state.unechoed_resume = Some((probe.command_id, probe.item_id));
+        }
+        self.state.usage_limited = false;
     }
 
     /// Clears only the ephemeral root Turn state left behind by an uncommitted scheduled-resume
@@ -2686,12 +2687,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         let probe = self.state.scheduled_resume.take().expect("checked above");
         self.state.live.clear_root();
         let log_outcome = self.outcome(outcome);
-        self.updates.read_from_stead.push(probe.item_id.clone());
-        self.entries.extend(probe.buffered);
-        if !probe.echoed {
-            self.set_turn_before_echo(probe.command_id, probe.item_id);
-        }
-        self.state.usage_limited = false;
+        self.commit_probe(probe);
         if matches!(log_outcome, log::TurnOutcome::Interrupted { .. }) || !self.state.is_turn_due()
         {
             self.state.interrupt_requested = false;

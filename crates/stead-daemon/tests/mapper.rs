@@ -3495,3 +3495,25 @@ fn a_scheduled_resume_message_echoed_late_is_neither_written_again_nor_the_users
         assert_eq!(titled.updates.title, None, "{label}");
     }
 }
+
+#[test]
+fn a_steer_after_the_work_on_an_unechoed_scheduled_resume_is_read_when_the_turn_ends() {
+    let mut new_id = sequential_ids();
+    let state = resuming(&mut new_id);
+    let state = map_event(state, &turn_started(), &mut new_id).state;
+    let work = Event::new(EventKind::AssistantMessageStarted {
+        message_id: MessageId::new("m1"),
+    });
+    let mut state = map_event(state, &work, &mut new_id).state;
+    state.user_message_accepted(CommandId::new("cmd-steer"), ItemId::new("steer"));
+    // The resume's message opened the Turn, so this one isn't taken for it.
+    let echoed = map_event(state, &echo("cmd-steer"), &mut new_id);
+    assert_eq!(patches(&echoed.entries), []);
+    let finish = turn_finished(HarnessOutcome::Completed);
+    let ended = map_event(echoed.state, &finish, &mut new_id);
+    assert!(
+        patches(&ended.entries)
+            .iter()
+            .any(|(id, patch)| *id == "steer" && matches!(patch, Patch::SetTurn { .. }))
+    );
+}
