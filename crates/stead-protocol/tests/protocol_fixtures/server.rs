@@ -442,7 +442,9 @@ impl RequestHandler for InMemorySteady {
     ) -> Option<RequestBody> {
         if !matches!(
             body,
-            RequestBody::ProjectClone { .. } | RequestBody::HarnessList
+            RequestBody::ProjectClone { .. }
+                | RequestBody::HarnessList
+                | RequestBody::ModelList { .. }
         ) {
             return Some(body);
         }

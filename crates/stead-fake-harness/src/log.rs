@@ -147,8 +147,17 @@ impl StdinLogEntry {
                 raw,
             },
             Some(
-                cmd @ ("get_state" | "prompt" | "steer" | "follow_up" | "abort" | "clear_queue"
-                | "compact" | "new_session" | "set_session_name" | "get_entries"),
+                cmd @ ("get_state"
+                | "get_available_models"
+                | "prompt"
+                | "steer"
+                | "follow_up"
+                | "abort"
+                | "clear_queue"
+                | "compact"
+                | "new_session"
+                | "set_session_name"
+                | "get_entries"),
             ) => Self {
                 seq,
                 kind: StdinFrameKind::RpcCommand,

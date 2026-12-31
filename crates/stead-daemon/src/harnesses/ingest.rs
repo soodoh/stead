@@ -686,6 +686,9 @@ fn apply_updates(
     if let Some(commands) = &updates.commands {
         harness_sessions::set_commands(tx, thread_id, commands)?;
     }
+    if let Some(models_update) = &updates.models {
+        record_session_models(tx, thread_id, models_update, profiles, now)?;
+    }
     if let Some(background_work) = &updates.background_work {
         harness_sessions::set_background_work(tx, thread_id, background_work)?;
     }
@@ -762,6 +765,40 @@ fn apply_updates(
         threads::touch_activity(tx, thread_id, now)?;
     }
     Ok(())
+}
+
+/// Persists the models reported by a live generic ACP session into `model_lists` for the
+/// Thread's Harness profile. Profiles whose Harness supports `ProbeKind::Models` (Claude, pi,
+/// agy) ignore live session model lists so partial session updates never overwrite probe results.
+fn record_session_models(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    update: &crate::mapper::ModelsUpdate,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(());
+    };
+    let Ok(profile) = profiles.find(&thread.profile) else {
+        return Ok(());
+    };
+    if crate::harnesses::adapter::HarnessAdapter::supports_models_probe(profile.harness) {
+        return Ok(());
+    }
+    let fingerprint = profiles
+        .resolve(&profile)
+        .ok()
+        .map(|launch| crate::model_list::probe_fingerprint(&profile, &launch));
+    crate::database::model_lists::record_session_models(
+        tx,
+        &profile.slug,
+        profile.harness.id,
+        fingerprint.as_deref(),
+        &update.models,
+        update.default_model.as_deref(),
+        now,
+    )
 }
 
 /// Whether a late `SuggestedReply` from the current process still matches the Thread's latest

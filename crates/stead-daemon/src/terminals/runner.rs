@@ -184,6 +184,7 @@ pub(super) struct PendingRemoval {
     pub(super) holder_paths: HolderPaths,
     pub(super) exit_seq: Option<Seq>,
     pub(super) holder_gone: bool,
+    pub(super) sign_in_profile: Option<String>,
 }
 
 /// What a runner leaves to [`super::Terminals`] when it ends.
@@ -221,6 +222,7 @@ pub(super) struct RunnerInit {
     pub(super) input_file: Option<PathBuf>,
     pub(super) initial_views: Vec<AttachedView>,
     pub(super) detached_since: Option<Timestamp>,
+    pub(super) sign_in_profile: Option<String>,
     pub(super) on_ended: Option<OnEnded>,
     pub(super) on_finish: OnFinish,
 }
@@ -278,6 +280,7 @@ pub(super) fn spawn_runner(
         publish_due: None,
         exit_retry: None,
         detached_since: init.detached_since,
+        sign_in_profile: init.sign_in_profile,
         closing: None,
         on_ended: init.on_ended,
         on_finish: Some(init.on_finish),
@@ -421,6 +424,7 @@ struct PtyRunner {
     /// than the Terminal alone, which would leave its holder behind.
     exit_retry: Option<ExitRetry>,
     detached_since: Option<Timestamp>,
+    sign_in_profile: Option<String>,
     closing: Option<Closing>,
     on_ended: Option<OnEnded>,
     on_finish: Option<OnFinish>,
@@ -1229,12 +1233,14 @@ impl PtyRunner {
             holder_paths: self.holder_paths.clone(),
             exit_seq: self.exit_seq,
             holder_gone,
+            sign_in_profile: self.sign_in_profile.clone(),
         }
     }
 
     /// Publishes why the Terminal ended, and removes its persisted row, Open items entry,
     /// Thread layout Pane/Tab (via `db_terminals::delete`), and index record, leaving only its
-    /// holder to be stopped next. The same transaction answers the requests of `closers`.
+    /// holder to be stopped next. The same transaction answers the requests of `closers` and
+    /// invalidates any cached model list for a sign-in Terminal's Harness profile.
     ///
     /// Returns whether the database write succeeded. If not, it drops `closers`, and
     /// [`super::Terminals`] handles any remaining removal once this runner has ended.
@@ -1245,9 +1251,13 @@ impl PtyRunner {
         };
         let record = self.record.clone();
         let holder_id = self.holder_id.clone();
+        let sign_in_profile = self.sign_in_profile.clone();
         let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
         let removed = self.context.database.write(move |tx| {
             remove_terminal_if_present(tx, &record, &holder_id, now)?;
+            if let Some(profile) = &sign_in_profile {
+                crate::database::model_lists::invalidate(tx, profile)?;
+            }
             answer_closed(tx, requests)
         });
         if let Err(error) = &removed {

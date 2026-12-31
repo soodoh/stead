@@ -165,12 +165,13 @@ pub struct SpawnWorktreeSetup {
 }
 
 /// The request that a Terminal is spawned for.
-#[derive(Clone, Copy)]
 struct SpawnRequest {
     key: DedupeKey,
     now: Timestamp,
     /// Its answer once the Terminal with this id runs.
     answer: fn(TerminalId) -> ResponseBody,
+    /// The Harness profile being signed in, when this Terminal is a sign-in Terminal.
+    sign_in_profile: Option<String>,
 }
 
 /// Events delivered asynchronously to the Terminals supervisor.
@@ -744,13 +745,16 @@ fn retry_due_removals(
         };
         let record = entry.item.record.clone();
         let holder_id = entry.item.holder_id.clone();
+        let sign_in_profile = entry.item.sign_in_profile.clone();
         let clock_now = (inner.context.clock)();
         let write_holder_id = holder_id.clone();
-        match inner
-            .context
-            .database
-            .write(move |tx| remove_terminal_if_present(tx, &record, &write_holder_id, clock_now))
-        {
+        match inner.context.database.write(move |tx| {
+            let applied = remove_terminal_if_present(tx, &record, &write_holder_id, clock_now)?;
+            if let Some(profile) = &sign_in_profile {
+                crate::database::model_lists::invalidate(tx, profile)?;
+            }
+            Ok(applied)
+        }) {
             Ok(applied) => {
                 let Some(entry) = pending.remove(&terminal_id) else {
                     continue;
@@ -868,8 +872,15 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     let is_stopping = || inner.stopping.load(Ordering::Relaxed);
                     let Context {
-                        profiles, upgrader, ..
+                        database,
+                        profiles,
+                        upgrader,
+                        ..
                     } = &*inner.context;
+                    let invalidate_slug = slug.clone();
+                    let _ = database.write(move |tx| {
+                        crate::database::model_lists::invalidate(tx, &invalidate_slug)
+                    });
                     harness_list::reprobe(profiles, upgrader, &slug, &is_stopping);
                 });
             }
@@ -1062,6 +1073,7 @@ fn recover_one_terminal(
                 input_file,
                 initial_views: Vec::new(),
                 detached_since: None,
+                sign_in_profile: None,
                 on_ended: None,
                 on_finish,
             })?;
@@ -1249,6 +1261,7 @@ impl Terminals {
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
         let events = self.inner.events.clone();
+        let sign_in_profile = profile.clone();
         let request = SpawnTerminal {
             project_id: None,
             thread_id: None,
@@ -1268,7 +1281,16 @@ impl Terminals {
             })),
         };
         let answer = |terminal_id| ResponseBody::ProfileSignInStarted { terminal_id };
-        self.spawn_for_request(request, None, SpawnRequest { key, now, answer })
+        self.spawn_for_request(
+            request,
+            None,
+            SpawnRequest {
+                key,
+                now,
+                answer,
+                sign_in_profile: Some(sign_in_profile),
+            },
+        )
     }
 
     /// Handles `RequestBody::TerminalOpen` with mutating request deduplication, `cwd` defaults
@@ -1299,7 +1321,16 @@ impl Terminals {
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
         let answer = |terminal_id| ResponseBody::TerminalOpened { terminal_id };
-        self.spawn_for_request(spawn_req, input_file, SpawnRequest { key, now, answer })
+        self.spawn_for_request(
+            spawn_req,
+            input_file,
+            SpawnRequest {
+                key,
+                now,
+                answer,
+                sign_in_profile: None,
+            },
+        )
     }
 
     /// Spawns the Terminal that `for_request` asks for, and answers it.
@@ -1309,9 +1340,10 @@ impl Terminals {
         input_file: Option<TerminalInputFile>,
         for_request: SpawnRequest,
     ) -> rusqlite::Result<Outcome> {
+        let answer = for_request.answer;
         let spawned = self.spawn_inner(request, input_file, Some(for_request), None)?;
         Ok(match spawned {
-            Ok(record) => Outcome::Result((for_request.answer)(record.id)),
+            Ok(record) => Outcome::Result(answer(record.id)),
             Err(error) => Outcome::Error(error),
         })
     }
@@ -1364,10 +1396,15 @@ impl Terminals {
         &self,
         mut request: SpawnTerminal,
         input_file: Option<TerminalInputFile>,
-        for_request: Option<SpawnRequest>,
+        mut for_request: Option<SpawnRequest>,
         worktree_id: Option<i64>,
     ) -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
-        let dedupe = for_request.map(|request| (request.key, request.now));
+        let sign_in_profile = for_request
+            .as_mut()
+            .and_then(|req| req.sign_in_profile.take());
+        let dedupe = for_request
+            .as_ref()
+            .map(|request| (request.key, request.now));
         let now = dedupe.map_or_else(|| (self.inner.context.clock)(), |(_, ts)| ts);
         let record_err =
             |error: RequestError| -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
@@ -1610,7 +1647,10 @@ impl Terminals {
                 }
                 holders::started(tx, &id, spawned.pid)?;
                 holders::answered(tx, &id, version)?;
-                if let Some(SpawnRequest { key, now, answer }) = for_request {
+                if let Some(SpawnRequest {
+                    key, now, answer, ..
+                }) = for_request
+                {
                     dedupe::record(tx, &key, now, &Outcome::Result(answer(opened_id)))?;
                 }
                 Ok(Ok(()))
@@ -1639,6 +1679,7 @@ impl Terminals {
                     input_file: runner_input_file.clone(),
                     initial_views,
                     detached_since: request.ephemeral.then_some(now),
+                    sign_in_profile,
                     on_ended: request.on_ended,
                     on_finish,
                 })
@@ -1983,6 +2024,7 @@ impl Terminals {
                     input_file: None,
                     initial_views,
                     detached_since: None,
+                    sign_in_profile: None,
                     on_ended: None,
                     on_finish,
                 });

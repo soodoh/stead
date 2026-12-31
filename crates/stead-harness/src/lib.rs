@@ -80,9 +80,10 @@ pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
-    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
-    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
-    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId,
+    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 pub use gemini::GeminiReader;
 pub use launch::{

@@ -4,11 +4,13 @@
 //! for an access level or for plan mode if its id is one that agents are known to use for that.
 //! Any other mode is left alone, because guessing wrong could allow more than the user did.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use super::wire::ConfigOption;
+use super::wire::{ConfigOption, ConfigOptionValue};
 use crate::capabilities::AccessLevel;
-use crate::event::EventKind;
+use crate::event::{EventKind, HarnessModel};
 
 /// Something about a session that can be set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +67,15 @@ struct Choice {
     current: String,
 }
 
+/// One model offered by an ACP session's `model` config option or legacy v1 `availableModels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ConfigModel {
+    id: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct SessionConfig {
     mode: Option<Choice>,
@@ -80,6 +91,23 @@ pub(super) struct SessionConfig {
     effort: Option<Choice>,
     reported_mode: Option<(Option<AccessLevel>, bool)>,
     reported_model: Option<(String, Option<String>)>,
+    /// Every model the session offers, in the agent's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    models: Vec<ConfigModel>,
+    /// Effort levels observed per model id (an ACP `thought_level` option lists only the current
+    /// model's efforts).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_efforts: BTreeMap<String, Vec<String>>,
+    /// Default effort level observed when a brand-new session opened on a model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    default_efforts: BTreeMap<String, String>,
+    /// The profile's default model, captured when a brand-new session opened without a chosen
+    /// model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+    /// The models list and default model most recently emitted in `EventKind::ModelsChanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_models: Option<(Vec<HarnessModel>, Option<String>)>,
 }
 
 /// The access level that a mode stands for.
@@ -108,12 +136,14 @@ fn normalized(mode: &str) -> String {
 
 impl SessionConfig {
     /// Takes the config options, which are always all of them.
-    pub(super) fn take_options(&mut self, options: Vec<ConfigOption>) {
+    pub(super) fn take_options(&mut self, options: Vec<ConfigOption>, is_initial_new: bool) {
         let is_option = |choice: &mut Choice| choice.option_id.is_some();
         // What v1 has methods for isn't among them.
         self.mode.take_if(|choice| is_option(choice));
         self.model.take_if(|choice| is_option(choice));
         self.effort = None;
+        let mut new_models: Option<Vec<ConfigModel>> = None;
+        let mut new_efforts: Option<Vec<String>> = None;
         for option in options {
             let slot = match option.setting {
                 Setting::Mode => &mut self.mode,
@@ -131,8 +161,46 @@ impl SessionConfig {
                 option_id: Some(option.id),
                 current: option.current,
             });
-            if option.setting == Setting::Mode {
-                self.modes = option.values;
+            match option.setting {
+                Setting::Mode => {
+                    self.modes = option.values.into_iter().map(|value| value.value).collect();
+                }
+                Setting::Model => {
+                    new_models = Some(
+                        option
+                            .values
+                            .into_iter()
+                            .map(|value| ConfigModel {
+                                name: value.name.unwrap_or_else(|| value.value.clone()),
+                                id: value.value,
+                                description: value.description,
+                            })
+                            .collect(),
+                    );
+                }
+                Setting::Effort => {
+                    new_efforts =
+                        Some(option.values.into_iter().map(|value| value.value).collect());
+                }
+            }
+        }
+        if let Some(models) = new_models
+            && !models.is_empty()
+        {
+            self.models = models;
+        }
+        if let Some(current_model) = self.model.as_ref().map(|choice| choice.current.clone()) {
+            if is_initial_new {
+                self.default_model = Some(current_model.clone());
+            }
+            if let Some(efforts) = new_efforts.filter(|efforts| !efforts.is_empty()) {
+                self.model_efforts.insert(current_model.clone(), efforts);
+                if is_initial_new
+                    && let Some(current_effort) =
+                        self.effort.as_ref().map(|choice| choice.current.clone())
+                {
+                    self.default_efforts.insert(current_model, current_effort);
+                }
             }
         }
         self.observe_mode();
@@ -150,12 +218,33 @@ impl SessionConfig {
         }
     }
 
-    /// Takes the model that some v1 agents have a method for, unless there is a config option.
-    pub(super) fn take_model(&mut self, current: String) {
-        self.model.get_or_insert(Choice {
-            option_id: None,
-            current,
-        });
+    /// Takes the model and available models that some v1 agents have a method for, unless there
+    /// is a config option.
+    pub(super) fn take_models(
+        &mut self,
+        current: String,
+        available: Vec<ConfigOptionValue>,
+        is_initial_new: bool,
+    ) {
+        if self.model.is_none() {
+            self.model = Some(Choice {
+                option_id: None,
+                current: current.clone(),
+            });
+            if !available.is_empty() {
+                self.models = available
+                    .into_iter()
+                    .map(|value| ConfigModel {
+                        name: value.name.unwrap_or_else(|| value.value.clone()),
+                        id: value.value,
+                        description: value.description,
+                    })
+                    .collect();
+            }
+            if is_initial_new {
+                self.default_model = Some(current);
+            }
+        }
     }
 
     /// Takes a mode that a v1 agent changed to by itself.
@@ -197,7 +286,7 @@ impl SessionConfig {
     }
 
     /// What is set now, where that isn't what was reported last.
-    pub(super) fn changes(&mut self) -> Vec<EventKind> {
+    pub(super) fn changes(&mut self, report_models: bool) -> Vec<EventKind> {
         let mut changes = Vec::new();
         if let Some(mode) = self.current_mode() {
             let plan_mode = is_plan(mode);
@@ -224,6 +313,27 @@ impl SessionConfig {
             if self.reported_model != now {
                 self.reported_model = now;
                 changes.push(EventKind::ModelChanged { model, effort });
+            }
+        }
+        if report_models && !self.models.is_empty() {
+            let models: Vec<HarnessModel> = self
+                .models
+                .iter()
+                .map(|model| HarnessModel {
+                    id: model.id.clone(),
+                    name: model.name.clone(),
+                    description: model.description.clone(),
+                    effort_levels: self.model_efforts.get(&model.id).cloned(),
+                    default_effort: self.default_efforts.get(&model.id).cloned(),
+                })
+                .collect();
+            let now = Some((models.clone(), self.default_model.clone()));
+            if self.reported_models != now {
+                self.reported_models = now;
+                changes.push(EventKind::ModelsChanged {
+                    models,
+                    default_model: self.default_model.clone(),
+                });
             }
         }
         changes

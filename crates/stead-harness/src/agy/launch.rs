@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use super::{DATA_DIR, data_dir};
 use crate::adapter::LaunchSettings;
 use crate::capabilities::Capabilities;
-use crate::event::{Anchor, NativeSessionId};
+use crate::event::{Anchor, HarnessModel, NativeSessionId};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile,
@@ -136,8 +136,8 @@ pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, Lau
 }
 
 /// It gets none of the profile's arguments, for the reason that [`sign_in`] gets none. `agy
-/// usage` has no `--settings`, so it reads the profile's settings from its home. A profile with
-/// no home still gets its usage asked, without them.
+/// usage` and `agy models` have no `--settings`, so they read the profile's settings from its
+/// home. A profile with no home still runs without them.
 pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let mut spec = base_spec(&request.profile, &request.cwd);
     match request.probe {
@@ -151,6 +151,12 @@ pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchEr
                 "--output-format".to_owned(),
                 "json".to_owned(),
             ]);
+        }
+        ProbeKind::Models => {
+            if request.profile.home_dir.is_some() {
+                add_home_and_settings(&mut spec, &request.profile, HOME_FLAG, DATA_DIR)?;
+            }
+            spec.args.push("models".to_owned());
         }
     }
     Ok(spec)
@@ -386,6 +392,122 @@ fn check_usage_status(status: Option<String>, error: Option<String>) -> Result<(
         return Err(OutputError::Failed(err));
     }
     Ok(())
+}
+
+/// Known effort suffixes in `agy models` output, in display order.
+const AGY_EFFORT_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Extracts models and grouped effort levels from `agy models` stdout.
+///
+/// Piped stdout emits `<id>\t<Display Name>` lines; TTY output uses two or more spaces between
+/// columns. Variant ids like `gemini-4-neon-high` with label `Gemini 4 Neon (High)` are grouped
+/// under their base model id (`gemini-4-neon`) to match `agy acp`'s `model` + `thought_level`
+/// config options.
+pub(super) fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+    let text = std::str::from_utf8(stdout)
+        .map_err(|err| OutputError::Malformed(format!("models output is not UTF-8: {err}")))?;
+    let mut models: Vec<HarnessModel> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("Fetching ") {
+            continue;
+        }
+        let Some((id, name)) = split_model_columns(line) else {
+            continue;
+        };
+        if let Some((base_id, base_name, effort)) = split_effort_variant(id, name) {
+            if let Some(existing) = models.iter_mut().find(|model| model.id == base_id) {
+                let levels = existing.effort_levels.get_or_insert_with(Vec::new);
+                if !levels.iter().any(|level| level == effort) {
+                    levels.push(effort.to_owned());
+                    levels.sort_by_key(|level| {
+                        AGY_EFFORT_ORDER
+                            .iter()
+                            .position(|known| known == level)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+            } else {
+                models.push(HarnessModel {
+                    id: base_id.to_owned(),
+                    name: base_name.to_owned(),
+                    description: None,
+                    effort_levels: Some(vec![effort.to_owned()]),
+                    default_effort: None,
+                });
+            }
+        } else if !models.iter().any(|model| model.id == id) {
+            models.push(HarnessModel {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description: None,
+                effort_levels: None,
+                default_effort: None,
+            });
+        }
+    }
+    if models.is_empty() {
+        return Err(OutputError::Malformed("models output is empty".to_owned()));
+    }
+    Ok(ProbeReport::Models {
+        models,
+        default_model: None,
+    })
+}
+
+fn split_model_columns(line: &str) -> Option<(&str, &str)> {
+    if let Some((id, name)) = line.split_once('\t') {
+        let id = id.trim();
+        let name = name.trim();
+        if id.is_empty() || id.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let name = if name.is_empty() { id } else { name };
+        return Some((id, name));
+    }
+    if let Some((id, name)) = line.split_once("  ") {
+        let id = id.trim();
+        let name = name.trim();
+        if id.is_empty() || id.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let name = if name.is_empty() { id } else { name };
+        return Some((id, name));
+    }
+    if !line.chars().any(char::is_whitespace) {
+        return Some((line, line));
+    }
+    None
+}
+
+fn split_effort_variant<'a>(
+    id: &'a str,
+    name: &'a str,
+) -> Option<(&'a str, &'a str, &'static str)> {
+    let effort = AGY_EFFORT_ORDER.iter().copied().find(|effort| {
+        id.len() > effort.len() + 1
+            && id.as_bytes()[id.len() - effort.len() - 1] == b'-'
+            && id[id.len() - effort.len()..].eq_ignore_ascii_case(effort)
+    })?;
+    let base_id = &id[..id.len() - effort.len() - 1];
+    let stripped_name = name.strip_suffix(')')?;
+    let (base_name, paren) = stripped_name.rsplit_once('(')?;
+    let base_name = base_name.trim();
+    if base_name.is_empty() || !effort_label_matches(effort, paren.trim()) {
+        return None;
+    }
+    Some((base_id, base_name, effort))
+}
+
+fn effort_label_matches(effort: &str, label: &str) -> bool {
+    match effort {
+        "xhigh" => {
+            label.eq_ignore_ascii_case("xhigh")
+                || label.eq_ignore_ascii_case("extra high")
+                || label.eq_ignore_ascii_case("extra")
+        }
+        _ => label.eq_ignore_ascii_case(effort),
+    }
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {

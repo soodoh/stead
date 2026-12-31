@@ -90,7 +90,7 @@ use crate::event::{
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, OneShotLaunchRequest,
-    OutputError, ProbeLaunchRequest, SignInLaunchRequest,
+    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use crate::model_option::{
     DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
@@ -2062,6 +2062,14 @@ impl Adapter for PiAdapter {
 
     fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
         launch::probe(request)
+    }
+
+    fn probe_stdin(&self, probe: ProbeKind) -> Vec<u8> {
+        launch::probe_stdin(probe)
+    }
+
+    fn parse_probe(&self, probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+        launch::parse_probe(probe, stdout)
     }
 
     /// Encodes the images that every provider takes, for a model that takes any. pi's `get_state`

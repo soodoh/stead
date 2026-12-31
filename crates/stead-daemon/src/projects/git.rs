@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -739,18 +739,42 @@ pub(crate) fn run_cancellable(
     Err(format!("`{label}` failed: {message}"))
 }
 
-/// Runs `command` in a process group of its own, which is killed once `deadline` has passed or
-/// `is_stopping`, and returns how it ended and what it wrote, with its stdout only if
-/// `capture_stdout`. `upgrader` is held off while the process starts. An error message names it as
-/// `label`.
-pub(crate) fn output_cancellable(
+/// Why [`output_cancellable_with_stdin`] did not finish running the command.
+#[derive(Debug)]
+pub(crate) enum CancellableError {
+    /// Steady is shutting down.
+    Stopping,
+    /// `deadline` elapsed before the command completed.
+    TimedOut,
+    /// Spawning or waiting on the command failed.
+    Io(io::Error),
+}
+
+/// Runs `command` in a process group of its own, optionally writing `stdin_bytes` to its stdin
+/// before closing it. Kills the whole process group if `deadline` elapses or `is_stopping`
+/// becomes `true`. Holds `upgrader` off while spawning.
+///
+/// When `capture_stderr` is `false`, stderr is still drained to a sink so the child cannot block
+/// on a full pipe, while ensuring stderr bytes (which can contain secrets) are neither stored nor
+/// returned. When `max_stdout_bytes` is set, stdout capture is capped at that many bytes and any
+/// excess is drained to a sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by git and model_list probes"
+)]
+pub(crate) fn output_cancellable_with_stdin(
     mut command: Command,
-    label: &str,
+    stdin_bytes: Option<Vec<u8>>,
     deadline: Option<Instant>,
     capture_stdout: bool,
+    capture_stderr: bool,
+    max_stdout_bytes: Option<usize>,
     upgrader: Option<&Upgrader>,
     is_stopping: &dyn Fn() -> bool,
-) -> Result<Output, String> {
+) -> Result<Output, CancellableError> {
+    if stdin_bytes.is_some() {
+        command.stdin(Stdio::piped());
+    }
     command
         .stdout(if capture_stdout {
             Stdio::piped()
@@ -768,36 +792,55 @@ pub(crate) fn output_cancellable(
         });
     }
     if is_stopping() {
-        return Err("Steady is stopping".to_owned());
+        return Err(CancellableError::Stopping);
     }
-    let failed = |error: io::Error| format!("cannot run `{label}`: {error}");
-    let mut git = spawn_guarded(&mut command, upgrader).map_err(failed)?;
-    let stdout_reader = git.stdout.take().map(|mut pipe| {
+    let mut child = spawn_guarded(&mut command, upgrader).map_err(CancellableError::Io)?;
+    let group = libc::pid_t::try_from(child.id()).expect("a process id fits");
+    if let Some(bytes) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
         thread::spawn(move || {
             let mut stdout = Vec::new();
-            let _ = pipe.read_to_end(&mut stdout);
+            match max_stdout_bytes {
+                Some(cap) => {
+                    let _ = (&mut pipe).take(cap as u64).read_to_end(&mut stdout);
+                    let _ = io::copy(&mut pipe, &mut io::sink());
+                }
+                None => {
+                    let _ = pipe.read_to_end(&mut stdout);
+                }
+            }
             stdout
         })
     });
-    let mut pipe = git.stderr.take().expect("it is piped");
+    let mut pipe = child.stderr.take().expect("it is piped");
     let reading = thread::spawn(move || {
         let mut stderr = Vec::new();
-        let _ = pipe.read_to_end(&mut stderr);
+        if capture_stderr {
+            let _ = pipe.read_to_end(&mut stderr);
+        } else {
+            let _ = io::copy(&mut pipe, &mut io::sink());
+        }
         stderr
     });
     let status = loop {
-        if let Some(status) = git.try_wait().map_err(failed)? {
+        if let Some(status) = child.try_wait().map_err(CancellableError::Io)? {
             break status;
         }
         if is_stopping() {
-            kill_group(&git);
-            let _ = git.wait();
-            return Err("Steady is stopping".to_owned());
+            kill_group(&child);
+            let _ = child.wait();
+            return Err(CancellableError::Stopping);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            kill_group(&git);
-            let _ = git.wait();
-            return Err(format!("`{label}` timed out"));
+            kill_group(&child);
+            let _ = child.wait();
+            return Err(CancellableError::TimedOut);
         }
         thread::sleep(POLL_INTERVAL);
     };
@@ -808,10 +851,12 @@ pub(crate) fn output_cancellable(
             .is_some_and(|reader| !reader.is_finished())
     {
         if is_stopping() {
-            return Err("Steady is stopping".to_owned());
+            kill_group_id(group);
+            return Err(CancellableError::Stopping);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(format!("`{label}` timed out"));
+            kill_group_id(group);
+            return Err(CancellableError::TimedOut);
         }
         thread::sleep(Duration::from_millis(1));
     }
@@ -826,12 +871,46 @@ pub(crate) fn output_cancellable(
     })
 }
 
+/// Runs `command` in a process group of its own, which is killed once `deadline` has passed or
+/// `is_stopping`, and returns how it ended and what it wrote, with its stdout only if
+/// `capture_stdout`. `upgrader` is held off while the process starts. An error message names it as
+/// `label`.
+pub(crate) fn output_cancellable(
+    command: Command,
+    label: &str,
+    deadline: Option<Instant>,
+    capture_stdout: bool,
+    upgrader: Option<&Upgrader>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<Output, String> {
+    output_cancellable_with_stdin(
+        command,
+        None,
+        deadline,
+        capture_stdout,
+        true,
+        None,
+        upgrader,
+        is_stopping,
+    )
+    .map_err(|error| match error {
+        CancellableError::Stopping => "Steady is stopping".to_owned(),
+        CancellableError::TimedOut => format!("`{label}` timed out"),
+        CancellableError::Io(err) => format!("cannot run `{label}`: {err}"),
+    })
+}
+
 /// Kills `leader`, which leads its process group and hasn't been waited for, with all its group,
 /// such as the `ssh` that git runs.
 fn kill_group(leader: &Child) {
     let group = libc::pid_t::try_from(leader.id()).expect("a process id fits");
-    // SAFETY: `kill` takes no pointers, and no other group can have the id of a process that
-    // hasn't been waited for.
+    kill_group_id(group);
+}
+
+fn kill_group_id(group: libc::pid_t) {
+    // SAFETY: `kill` takes no pointers; callers only signal a process group whose leader was
+    // spawned in its own session (`setsid`) and whose group still holds an open pipe or hasn't
+    // been waited for.
     unsafe {
         libc::kill(-group, libc::SIGKILL);
     }

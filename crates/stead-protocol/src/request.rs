@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::diagnostics::{DoctorReport, HolderInfo, HolderSignal};
-use crate::harness::HarnessInfo;
+use crate::harness::{HarnessInfo, ModelInfo, ModelListError};
 use crate::layout::ThreadLayout;
 use crate::migration::MigrationReport;
 use crate::pairing::{Device, OutstandingPairingCode, PairingCode, PairingCodeRef, PairingLink};
@@ -806,6 +806,23 @@ pub enum RequestBody {
     ///
     /// It can take some seconds, because Steady runs each binary it finds to ask for its version.
     HarnessList,
+    /// Asks which models a Harness profile has, and which effort levels each takes. Steady answers
+    /// [`ResponseBody::ModelList`].
+    ///
+    /// It can take some seconds when Steady reads the list from the Harness, so later requests can
+    /// be answered first.
+    ModelList {
+        /// The Harness profile's slug.
+        profile: String,
+        /// Read the list from the Harness again, instead of returning the stored one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        refresh: bool,
+        /// A Thread whose current model should be included with unknown effort levels if the
+        /// Harness doesn't list it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<ThreadId>,
+    },
     /// Asks what is wrong with Steady, and what it runs on. Steady answers
     /// [`ResponseBody::Doctor`].
     ///
@@ -1008,6 +1025,7 @@ impl RequestBody {
             | Self::SettingsText
             | Self::SecretList
             | Self::HarnessList
+            | Self::ModelList { .. }
             | Self::Doctor
             | Self::HoldersList
             | Self::DevicesList
@@ -1766,6 +1784,25 @@ pub enum ResponseBody {
         /// Every Harness: the ones with an adapter of their own first, then the others that speak
         /// ACP, and last the plain `acp` one.
         harnesses: Vec<HarnessInfo>,
+    },
+    /// The answer to [`RequestBody::ModelList`].
+    ModelList {
+        /// The Harness profile's slug.
+        profile: String,
+        /// The models: `model_order` first, then the Harness's own order, plus `custom_models` and
+        /// any Thread's current model. Hidden models stay in the list with `hidden: true`.
+        models: Vec<ModelInfo>,
+        /// The id of the profile's default model, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
+        /// When the Harness's model list was last read, or omitted when Steady has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_at: Option<Timestamp>,
+        /// Set when Steady has no list (with `read_at` omitted) or when the latest read failed
+        /// (with `read_at` and `models` keeping the last list).
+        // Boxed, so that not every response is as large as this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Box<ModelListError>>,
     },
     /// The answer to [`RequestBody::Doctor`].
     Doctor {

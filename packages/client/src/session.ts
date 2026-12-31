@@ -471,6 +471,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_text":
 		case "secret_list":
 		case "harness_list":
+		case "model_list":
 		case "doctor":
 		case "holders_list":
 		case "devices_list":

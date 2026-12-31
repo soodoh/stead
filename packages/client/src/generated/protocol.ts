@@ -1376,6 +1376,65 @@ thread_id: string,
 title: string, };
 
 /**
+ * A model that a Harness profile offers, in the answer to a
+ * [`model_list`](crate::request::RequestBody::ModelList).
+ */
+export type ModelInfo = { 
+/**
+ * The Harness's id for the model, passed in `thread_create` and `thread_set_options`.
+ */
+id: string, 
+/**
+ * What people call it.
+ */
+name: string, 
+/**
+ * What the Harness says about it, if anything.
+ */
+description?: string | null, 
+/**
+ * The effort levels the model takes, in order, if known. Empty means the model takes no
+ * effort level; omitted means Steady doesn't know which levels it takes.
+ */
+effort_levels?: Array<string> | null, 
+/**
+ * The effort level the model uses by default, if known.
+ */
+default_effort?: string | null, 
+/**
+ * Whether the profile's `hidden_models` hides this model.
+ */
+hidden: boolean, 
+/**
+ * Whether the profile's `favorite_models` marks this model as a favourite.
+ */
+favorite: boolean, 
+/**
+ * Whether this model comes from the profile's `custom_models`.
+ */
+custom: boolean, };
+
+/**
+ * Why Steady has no list, or why the latest read failed.
+ */
+export type ModelListError = { 
+/**
+ * Machine-readable reason.
+ */
+reason: ModelListReason, 
+/**
+ * Human-readable explanation, with no secrets or raw Harness output.
+ */
+message: string, };
+
+/**
+ * Why Steady has no model list for a profile, or why the latest read failed.
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type ModelListReason = "no_session_yet" | "profile_unavailable" | "read_failed" | "timed_out";
+
+/**
  * A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
  * Environment index record lists the ones on offer.
  */
@@ -2603,7 +2662,20 @@ value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove",
 /**
  * Its name.
  */
-name: string, } | { "type": "harness_list" } | { "type": "doctor" } | { "type": "holders_list" } | { "type": "holder_kill", 
+name: string, } | { "type": "harness_list" } | { "type": "model_list", 
+/**
+ * The Harness profile's slug.
+ */
+profile: string, 
+/**
+ * Read the list from the Harness again, instead of returning the stored one.
+ */
+refresh?: boolean | null, 
+/**
+ * A Thread whose current model should be included with unknown effort levels if the
+ * Harness doesn't list it.
+ */
+thread_id?: ThreadId | null, } | { "type": "doctor" } | { "type": "holders_list" } | { "type": "holder_kill", 
 /**
  * The holder, as a [`HolderInfo::id`] names it.
  */
@@ -2931,7 +3003,29 @@ names: Array<string>, } | { "type": "secret_removed" } | { "type": "harness_list
  * Every Harness: the ones with an adapter of their own first, then the others that speak
  * ACP, and last the plain `acp` one.
  */
-harnesses: Array<HarnessInfo>, } | { "type": "doctor", 
+harnesses: Array<HarnessInfo>, } | { "type": "model_list", 
+/**
+ * The Harness profile's slug.
+ */
+profile: string, 
+/**
+ * The models: `model_order` first, then the Harness's own order, plus `custom_models` and
+ * any Thread's current model. Hidden models stay in the list with `hidden: true`.
+ */
+models: Array<ModelInfo>, 
+/**
+ * The id of the profile's default model, if known.
+ */
+default_model?: string | null, 
+/**
+ * When the Harness's model list was last read, or omitted when Steady has none.
+ */
+read_at?: Timestamp | null, 
+/**
+ * Set when Steady has no list (with `read_at` omitted) or when the latest read failed
+ * (with `read_at` and `models` keeping the last list).
+ */
+error?: ModelListError | null, } | { "type": "doctor", 
 /**
  * What Steady found.
  */

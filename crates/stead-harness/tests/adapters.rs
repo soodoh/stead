@@ -173,6 +173,11 @@ fn acp() -> String {
                 open_requests: &[],
                 held_commands: &["c-wait", "c-wait-model"],
             },
+            Frozen {
+                file: "v1-models.json",
+                open_requests: &[],
+                held_commands: &[],
+            },
         ],
         launch_option: None,
         migrate: |_| {},

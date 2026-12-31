@@ -12,8 +12,9 @@ use super::modes::{ConfigChange, Setting};
 use super::usage::TokenUsage;
 use super::v2;
 use super::wire::{
-    self, Agent, Change, ConfigOption, Opened, Outgoing, Permission, PromptAnswer, PromptContent,
-    Reopen, SessionUpdate, Setup, Subject, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
+    self, Agent, Change, ConfigOption, ConfigOptionValue, Opened, Outgoing, Permission,
+    PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
+    ToolCallPatch, ToolCallProgress, Update,
 };
 use crate::blocks::BlockKind;
 use crate::command::ContentBlock;
@@ -111,11 +112,52 @@ pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
     #[serde(rename_all = "camelCase")]
     struct Models {
         current_model_id: String,
+        #[serde(default)]
+        available_models: Vec<ModelEntry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ModelEntry {
+        model_id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
     }
     let answer = Option::<Answer>::deserialize(answer)?.unwrap_or_default();
     let modes = answer.modes.map(|modes| {
         let ids = modes.available_modes.iter().map(|mode| mode.id.to_string());
         (modes.current_mode_id.to_string(), ids.collect())
+    });
+    let models = answer.models.map(|models| {
+        let available = models
+            .available_models
+            .into_iter()
+            .filter_map(|model| {
+                let id = model.model_id.trim().to_owned();
+                if id.is_empty() {
+                    return None;
+                }
+                let name = model
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let description = model
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(ConfigOptionValue {
+                    value: id,
+                    name,
+                    description,
+                })
+            })
+            .collect();
+        (models.current_model_id, available)
     });
     Ok(Opened {
         session_id: answer.session_id.map(|id| id.to_string()),
@@ -123,7 +165,7 @@ pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
             &answer.config_options,
         ))?,
         modes,
-        model: answer.models.map(|models| models.current_model_id),
+        models,
         commands: Vec::new(),
     })
 }

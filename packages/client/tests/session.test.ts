@@ -1319,5 +1319,8 @@ describe("ClientSession Terminal streams", () => {
 			event: { type: "disconnected" },
 		});
 		expect(isMutatingRequest({ type: "steady_stop" })).toBe(true);
+		expect(isMutatingRequest({ type: "model_list", profile: "claude" })).toBe(
+			false,
+		);
 	});
 });

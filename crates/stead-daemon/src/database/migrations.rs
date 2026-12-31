@@ -1065,6 +1065,29 @@ pub const MIGRATIONS: &[&str] = &[
         ON pairing_codes (minted_by)
         WHERE minted_by IS NOT NULL;
 ",
+    "
+    -- Cached model lists and effort levels per Harness profile (#767).
+    CREATE TABLE model_lists (
+        profile TEXT PRIMARY KEY,
+        -- The Harness id the cached list belongs to.
+        harness TEXT NOT NULL,
+        -- SHA-256 fingerprint of launch-affecting profile settings when `models` was read.
+        fingerprint TEXT,
+        -- Harness version string reported when `models` was read, if known.
+        harness_version TEXT,
+        -- JSON array of `stead_harness::HarnessModel`, or NULL if no list has been read yet.
+        models TEXT,
+        -- The Harness's default model id, if known.
+        default_model TEXT,
+        -- Unix time in milliseconds when `models` was read, or NULL if none yet.
+        read_at INTEGER,
+        -- Sanitized `ModelListError` JSON from the latest failed read, if any.
+        last_error TEXT,
+        -- Set to 1 after a sign-in so the next `model_list` re-reads from the Harness while
+        -- keeping the previous list if that read fails.
+        invalidated INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

@@ -56,8 +56,8 @@ use crate::event::{
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
-    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
-    ProbeLaunchRequest, SignInLaunchRequest,
+    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
+    ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use crate::model_option::{
     DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption,
@@ -1845,6 +1845,14 @@ impl Adapter for ClaudeAdapter {
 
     fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
         launch::probe(request)
+    }
+
+    fn probe_stdin(&self, probe: ProbeKind) -> Vec<u8> {
+        launch::probe_stdin(probe)
+    }
+
+    fn parse_probe(&self, probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+        launch::parse_probe(probe, stdout)
     }
 
     fn open_requests(&self) -> Vec<Event> {

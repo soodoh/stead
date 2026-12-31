@@ -18,12 +18,13 @@ use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, Version
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Anchor, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
+    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    WithdrawalOutcome,
 };
 use stead_harness::launch::{
-    HeadlessLaunchRequest, LaunchError, LaunchProfile, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    SignInLaunchRequest,
+    HeadlessLaunchRequest, LaunchError, LaunchProfile, OutputError, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, SignInLaunchRequest,
 };
 
 /// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
@@ -168,6 +169,98 @@ fn the_version_probe_runs_claude_version_and_reads_its_answer() {
     assert!(matches!(
         adapter().probe_launch_spec(&request),
         Err(LaunchError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initialize() {
+    let request = ProbeLaunchRequest {
+        cwd: "/tmp".into(),
+        probe: ProbeKind::Models,
+        profile: LaunchProfile {
+            binary: Some("/opt/claude".into()),
+            extra_args: vec!["--model".to_owned(), "sonnet".to_owned()],
+            env: [("FOO".to_owned(), "bar".to_owned())].into(),
+            home_dir: Some("/homes/work".into()),
+            ..LaunchProfile::default()
+        },
+    };
+    let spec = adapter().probe_launch_spec(&request).unwrap();
+    assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+    assert_eq!(
+        spec.args,
+        [
+            "--model",
+            "sonnet",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+        ]
+    );
+
+    let stdin = adapter().probe_stdin(ProbeKind::Models);
+    let stdin_json: Value = serde_json::from_slice(&stdin).unwrap();
+    assert_eq!(stdin_json["type"], "control_request");
+    assert_eq!(stdin_json["request"]["subtype"], "initialize");
+
+    let recorded = include_bytes!("../fixtures/claude/2.1.348/models.json");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter().parse_probe(ProbeKind::Models, recorded).unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model.as_deref(), Some("default"));
+    assert_eq!(models.len(), 6);
+    assert_eq!(
+        models[0],
+        HarnessModel {
+            id: "default".to_owned(),
+            name: "Default (recommended)".to_owned(),
+            description: Some(
+                "Use the default model (currently Opus 5.5) · $4/$20 per Mtok".to_owned()
+            ),
+            effort_levels: Some(vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ]),
+            default_effort: None,
+        }
+    );
+    assert_eq!(models[1].id, "opus");
+    assert_eq!(models[1].name, "Opus");
+    assert_eq!(models[5].id, "claude-haiku-4-5-20251001");
+    assert_eq!(models[5].name, "Haiku 4.5");
+    assert_eq!(models[5].effort_levels, Some(Vec::new()));
+
+    // Unauthenticated Claude writes `system/ui_invalidate` before `control_response`.
+    let compact: Value = serde_json::from_slice(recorded).unwrap();
+    let with_noise = format!("{{\"type\":\"system\",\"subtype\":\"ui_invalidate\"}}\n{compact}\n");
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_noise.as_bytes()),
+        Ok(ProbeReport::Models { models, .. }) if models.len() == 6
+    ));
+
+    let failed = br#"{"type":"control_response","response":{"subtype":"error","request_id":"stead-models","error":"not allowed"}}"#;
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, failed),
+        Err(OutputError::Failed(_))
+    ));
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, b"not json"),
+        Err(OutputError::Malformed(_))
     ));
 }
 

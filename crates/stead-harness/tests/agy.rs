@@ -14,8 +14,8 @@ use stead_harness::agy::{AgyAdapter, AgyReader};
 use stead_harness::capabilities::{AccessLevel, Capability, HarnessVersion, TestedVersionRange};
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, AnchorKind, BackgroundWorkReport, Event, EventKind, NativeSessionId, NoticeLevel,
-    SubagentScope, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
+    Anchor, AnchorKind, BackgroundWorkReport, Event, EventKind, HarnessModel, NativeSessionId,
+    NoticeLevel, SubagentScope, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
 };
 use stead_harness::launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile,
@@ -1666,6 +1666,91 @@ fn one_shot_and_usage_probe_specs_and_parsers() {
     ));
     assert!(matches!(
         adapter.parse_probe(ProbeKind::Usage, b""),
+        Err(OutputError::Malformed(_))
+    ));
+
+    // `agy models` uses `--gemini_dir` and omits `agy acp` extra_args.
+    let models_spec = adapter
+        .probe_launch_spec(&ProbeLaunchRequest {
+            cwd: "/work".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile {
+                binary: Some("/opt/agy".into()),
+                extra_args: vec!["--include-default-customizations".to_owned()],
+                home_dir: Some("/home/dev/.gemini".into()),
+                api_key: Some("k-secret".to_owned()),
+                auth_method: Some(AgyAuth::ApiKey),
+                ..LaunchProfile::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        models_spec.args,
+        ["--gemini_dir", "/home/dev/.gemini", "models"]
+    );
+    assert_eq!(
+        models_spec.env.get("GEMINI_API_KEY").map(String::as_str),
+        Some("k-secret")
+    );
+    assert_eq!(models_spec.home_files.len(), 1);
+    assert!(adapter.probe_stdin(ProbeKind::Models).is_empty());
+
+    let recorded = include_bytes!("../fixtures/agy/1.6.4/models.txt");
+    assert_eq!(
+        adapter.parse_probe(ProbeKind::Models, recorded),
+        Ok(ProbeReport::Models {
+            models: vec![
+                HarnessModel {
+                    id: "gemini-4-neon".to_owned(),
+                    name: "Gemini 4 Neon".to_owned(),
+                    description: None,
+                    effort_levels: Some(vec![
+                        "low".to_owned(),
+                        "medium".to_owned(),
+                        "high".to_owned(),
+                        "xhigh".to_owned(),
+                    ]),
+                    default_effort: None,
+                },
+                HarnessModel {
+                    id: "gemini-3.1-pro".to_owned(),
+                    name: "Gemini 3.1 Pro".to_owned(),
+                    description: None,
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: None,
+                },
+            ],
+            default_model: None,
+        })
+    );
+    // Single-line ungrouped models keep their full id and unknown effort levels.
+    assert_eq!(
+        adapter.parse_probe(
+            ProbeKind::Models,
+            b"gemini-3.1-flash-lite\tGemini 3.1 Flash Lite\nclaude-opus-4-6-thinking  Claude Opus 4.6 (Thinking)\n"
+        ),
+        Ok(ProbeReport::Models {
+            models: vec![
+                HarnessModel {
+                    id: "gemini-3.1-flash-lite".to_owned(),
+                    name: "Gemini 3.1 Flash Lite".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+                HarnessModel {
+                    id: "claude-opus-4-6-thinking".to_owned(),
+                    name: "Claude Opus 4.6 (Thinking)".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: None,
+        })
+    );
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Models, b""),
         Err(OutputError::Malformed(_))
     ));
 }

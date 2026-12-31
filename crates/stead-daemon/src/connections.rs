@@ -32,6 +32,7 @@ use crate::attachments::AttachmentFiles;
 use crate::database::Database;
 use crate::devices::Devices;
 use crate::diagnostics::Diagnostics;
+use crate::model_list::ModelLists;
 use crate::notifications::clicks::{ClickRouter, ConnectedClient};
 use crate::profile::ProfileSource;
 use crate::projects::ProjectContext;
@@ -316,6 +317,8 @@ pub struct Context {
     pub clicks: Arc<ClickRouter>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Cached model lists and effort levels per Harness profile.
+    pub model_lists: Arc<ModelLists>,
     /// Answers the requests on Steady itself.
     pub diagnostics: Arc<Diagnostics>,
     /// The open connections, which hear of the database's commits.
@@ -397,6 +400,7 @@ impl Sessions {
         let begun = self.begun.clone();
         let withdrawals = Arc::clone(&context.withdrawals);
         let profiles = context.profiles.clone();
+        let model_lists = Arc::clone(&context.model_lists);
         let diagnostics = Arc::clone(&context.diagnostics);
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
@@ -467,6 +471,7 @@ impl Sessions {
                     }),
                     withdrawals,
                     profiles,
+                    model_lists,
                     diagnostics,
                     failure: failure.clone(),
                     build,
