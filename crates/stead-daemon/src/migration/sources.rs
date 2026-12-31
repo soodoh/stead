@@ -4,13 +4,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use stead_harness::agy::DATA_DIR_FLAG;
 use stead_harness::{
     AgyReader, ClaudeReader, CodexReader, CopilotReader, GeminiReader, OpencodeReader, PiReader,
     SessionReader,
 };
 use stead_protocol::migration::MigrationSource;
 
-use crate::profile::{AGY_DATA_DIR_FLAG, ContinuationKey, HarnessProfile, Profiles, agy_data_dir};
+use crate::profile::{ContinuationKey, HarnessProfile, Profiles, agy_data_dir};
 use crate::t3_store::{self, Overlay, ProviderInstance};
 
 /// The ids of the Harnesses whose sessions can be read.
@@ -128,22 +129,35 @@ pub(super) fn all(
         for instance in instances {
             if harness_id(instance.harness) == harness {
                 let home = home_of_instance(profiles, harness, instance);
-                let profile = profile_for_instance(profiles, &home, instance, fallback);
-                add(&mut sources, home, profile).push(instance.id.clone());
+                // T3 doesn't say where else an instance of pi keeps sessions. A profile's home in
+                // the same directory has all of what is in there.
+                let same_dir = |source: &&mut Source| {
+                    source.harness == harness && source.identity.0 == resolved(&home.dir)
+                };
+                if let Some(source) = sources.iter_mut().find(same_dir) {
+                    source.instances.push(instance.id.clone());
+                    continue;
+                }
+                let profile = profile_for_instance(profiles, &sources, &home, instance, fallback);
+                add(&mut sources, home, profile);
+                let source = sources.last_mut().expect("the home was just added");
+                source.instances.push(instance.id.clone());
             }
         }
     }
     sources
 }
 
-/// Adds a home unless it is there already, and returns the T3 instances of the one there is.
-fn add(sources: &mut Vec<Source>, home: Home, profile: SourceProfile) -> &mut Vec<String> {
-    let resolved = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+/// A directory with links resolved, as far as it is there.
+fn resolved(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
+}
+
+/// Adds a home unless it is there already.
+fn add(sources: &mut Vec<Source>, home: Home, profile: SourceProfile) {
     let identity = (resolved(&home.dir), home.pi.1.as_deref().map(resolved));
-    let known = sources
-        .iter()
-        .position(|source| source.harness == home.harness && source.identity == identity);
-    let at = known.unwrap_or_else(|| {
+    let is_known = |source: &Source| source.harness == home.harness && source.identity == identity;
+    if !sources.iter().any(is_known) {
         sources.push(Source {
             harness: home.harness,
             key: ContinuationKey {
@@ -169,9 +183,7 @@ fn add(sources: &mut Vec<Source>, home: Home, profile: SourceProfile) -> &mut Ve
             instances: Vec::new(),
             identity,
         });
-        sources.len() - 1
-    });
-    &mut sources[at].instances
+    }
 }
 
 fn home_of_profile(profiles: &Profiles, harness: &'static str, profile: &HarnessProfile) -> Home {
@@ -229,9 +241,10 @@ fn home_of_instance(
     }
 }
 
-/// The profile for the home of a T3 instance that no profile has.
+/// The profile for the home of a T3 instance that none of the `sources` has.
 fn profile_for_instance(
     profiles: &Profiles,
+    sources: &[Source],
     home: &Home,
     instance: &ProviderInstance,
     fallback: &str,
@@ -239,7 +252,9 @@ fn profile_for_instance(
     if home.harness != "agy" {
         return SourceProfile::Known(fallback.to_owned());
     }
-    let taken = |slug: &str| profiles.is_configured(slug);
+    let taken = |slug: &str| {
+        profiles.is_configured(slug) || sources.iter().any(|it| it.profile.slug() == slug)
+    };
     let base = format!("t3-{}", instance.id);
     let slug = (2..)
         .map(|n| format!("{base}-{n}"))
@@ -247,7 +262,7 @@ fn profile_for_instance(
         .filter(|_| taken(&base))
         .unwrap_or(base);
     let args = if home.dir.ends_with(T3_AGY_DATA_DIR) {
-        vec![AGY_DATA_DIR_FLAG.to_owned(), T3_AGY_DATA_DIR.to_owned()]
+        vec![DATA_DIR_FLAG.to_owned(), T3_AGY_DATA_DIR.to_owned()]
     } else {
         Vec::new()
     };

@@ -38,18 +38,23 @@ pub(super) struct Discovery {
     pub(super) t3_subagents: Vec<(Option<usize>, SessionKey)>,
 }
 
-/// Lists the sessions in `sources`, and notes in the sources' reports what can't be read.
+/// Lists the sessions in `sources`, and notes in the sources' reports what can't be read. It is
+/// `None` when Steady stops first.
 pub(super) fn discover(
     sources: &mut [Source],
     overlay: Option<&Overlay>,
     attached: &HashMap<SessionKey, Attached>,
     subagents: &HashMap<SessionKey, Subagent>,
-) -> Discovery {
-    let owners = t3_owners(sources, overlay);
+    is_stopping: &dyn Fn() -> bool,
+) -> Option<Discovery> {
+    let owners = t3_owners(overlay);
     let mut found: HashMap<SessionKey, Found> = HashMap::new();
     // In the order they were found in, which the reports keep.
     let mut keys = Vec::new();
     for at in 0..sources.len() {
+        if is_stopping() {
+            return None;
+        }
         let sessions = match sources[at].reader.sessions().discover() {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -95,9 +100,17 @@ pub(super) fn discover(
         unit_of: HashMap::new(),
         t3_subagents: Vec::new(),
     };
-    discovery.report_orphans(&keys, sources, attached, subagents);
+    for key in &keys {
+        // An earlier run brought these in.
+        if !subagents.contains_key(key)
+            && let Some(reason) = discovery.why_orphaned(key)
+        {
+            let report = &mut sources[discovery.found[key].source].report;
+            report.skipped.push(left_out(key, reason));
+        }
+    }
     discovery.group(&keys, sources, overlay, &owners, attached, subagents);
-    discovery
+    Some(discovery)
 }
 
 pub(super) fn left_out(key: &SessionKey, reason: impl Into<String>) -> LeftOutSession {
@@ -107,17 +120,14 @@ pub(super) fn left_out(key: &SessionKey, reason: impl Into<String>) -> LeftOutSe
     }
 }
 
-/// The T3 thread that each session of the Harnesses in `sources` belongs to. A session that several
-/// have is the oldest one's.
-fn t3_owners(sources: &[Source], overlay: Option<&Overlay>) -> HashMap<SessionKey, usize> {
-    let wanted: HashSet<&str> = sources.iter().map(|source| source.harness).collect();
+/// The T3 thread that each session belongs to, also those of Harnesses that this run doesn't read:
+/// an earlier one can have. A session that several have is the oldest one's.
+fn t3_owners(overlay: Option<&Overlay>) -> HashMap<SessionKey, usize> {
     let mut owners = HashMap::new();
     let threads = overlay.map_or(&[][..], |overlay| &overlay.threads);
     for (at, thread) in threads.iter().enumerate() {
         for session in &thread.sessions {
-            if let Some(harness) = session.harness.map(harness_id)
-                && wanted.contains(harness)
-            {
+            if let Some(harness) = session.harness.map(harness_id) {
                 let key = (harness.to_owned(), session.native_id.clone());
                 owners.entry(key).or_insert(at);
             }
@@ -163,19 +173,6 @@ fn children(
 }
 
 impl Discovery {
-    /// The session at the top of the one that started `key`, which may not have been found.
-    fn root_of(&self, key: &SessionKey) -> SessionKey {
-        let mut root = key.clone();
-        let mut seen = HashSet::new();
-        while seen.insert(root.clone())
-            && let Some(found) = self.found.get(&root)
-            && let Some(parent) = &found.session.parent
-        {
-            root = (root.0, parent.session_id.clone());
-        }
-        root
-    }
-
     /// Whether a program is writing to `key` or to one of its Subagents.
     pub(super) fn is_being_written(&self, key: &SessionKey) -> bool {
         let mut left = vec![key];
@@ -193,32 +190,28 @@ impl Discovery {
         false
     }
 
-    /// Reports the Subagents whose parent has no Thread and gets none. They belong to a Thread that there
-    /// isn't, and are never one themselves.
-    fn report_orphans(
-        &self,
-        keys: &[SessionKey],
-        sources: &mut [Source],
-        attached: &HashMap<SessionKey, Attached>,
-        subagents: &HashMap<SessionKey, Subagent>,
-    ) {
-        for key in keys {
-            let Found { source, session } = &self.found[key];
-            if session.parent.is_none() || session.flagged.is_some() || subagents.contains_key(key)
-            {
-                continue;
-            }
-            let root = self.root_of(key);
-            let reason = match self.found.get(&root) {
-                Some(root) if root.session.flagged.is_some() => {
-                    "the session that started it can't be read"
-                }
-                Some(_) => continue,
-                None if attached.contains_key(&root) => continue,
-                None => "the session that started it is gone",
-            };
-            sources[*source].report.skipped.push(left_out(key, reason));
+    /// Why a Subagent can't be nested in the ones above it, if it can't. It belongs to a Thread that
+    /// can't be told or read, and is never one itself.
+    fn why_orphaned(&self, key: &SessionKey) -> Option<&'static str> {
+        let session = &self.found[key].session;
+        if session.flagged.is_some() {
+            return None;
         }
+        let mut seen = HashSet::from([&session.session_id]);
+        let mut parent = session.parent.as_ref();
+        while let Some(link) = parent {
+            if !seen.insert(&link.session_id) {
+                return Some("the sessions that started it started each other");
+            }
+            let Some(above) = self.found.get(&beside(key, &link.session_id)) else {
+                return Some("a session that started it is gone");
+            };
+            if above.session.flagged.is_some() {
+                return Some("a session that started it can't be read");
+            }
+            parent = above.session.parent.as_ref();
+        }
+        None
     }
 
     /// Sorts the sessions into units, and reports T3's threads whose sessions are gone.
@@ -253,7 +246,10 @@ impl Discovery {
                     || attached.contains_key(key)
                     || subagents.contains_key(key)
             };
-            if let Some((first, instance)) = of_thread.first()
+            let is_wanted = |(key, _): &&(SessionKey, &str)| {
+                sources.iter().any(|source| source.harness == key.0)
+            };
+            if let Some((first, instance)) = of_thread.iter().find(is_wanted)
                 && !of_thread.iter().any(|(key, _)| is_there(key))
             {
                 report_missing(sources, first, instance, &thread.id, &thread.title);
@@ -297,6 +293,9 @@ impl Discovery {
                 });
             }
         }
+        // One above another can be as old, or even newer.
+        self.t3_subagents
+            .sort_by_key(|(t3, _)| t3.map_or(0, |at| t3_depth(overlay, at)));
         // Threads are listed in the order that they are made in.
         units.sort_by_key(|unit| {
             let first = unit.sessions.iter().find_map(|key| self.found.get(key));
@@ -308,6 +307,21 @@ impl Discovery {
         }
         self.units = units;
     }
+}
+
+/// How many T3 threads are above the one at `at`.
+fn t3_depth(overlay: Option<&Overlay>, mut at: usize) -> usize {
+    let threads = overlay.map_or(&[][..], |overlay| &overlay.threads);
+    let mut depth = 0;
+    // No more are above it than there are, unless they started each other.
+    while depth < threads.len()
+        && let Some(parent) = &threads[at].subagent_of
+        && let Some(above) = threads.iter().position(|thread| thread.id == *parent)
+    {
+        at = above;
+        depth += 1;
+    }
+    depth
 }
 
 /// Reports a T3 thread none of whose sessions are left, for the home that its first one was in. If
@@ -338,4 +352,63 @@ fn report_missing(
 /// The key of `session` in the same Harness as `key`.
 pub(super) fn beside(key: &SessionKey, session: &NativeSessionId) -> SessionKey {
     (key.0.clone(), session.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use stead_harness::{FlagReason, ParentLink};
+
+    use super::*;
+
+    /// Subagents, each by its name with that of the session that started it, and those that can't be
+    /// read.
+    fn discovery(links: &[(&str, Option<&str>)], flagged: &[&str]) -> Discovery {
+        let found = links.iter().map(|(name, parent)| {
+            let mut session = DiscoveredSession::new(NativeSessionId::new(*name));
+            session.parent = parent.map(|parent| ParentLink {
+                session_id: NativeSessionId::new(parent),
+                subagent: None,
+            });
+            let is_flagged = flagged.contains(name);
+            session.flagged = is_flagged.then_some(FlagReason::MissingTranscript);
+            (key(name), Found { source: 0, session })
+        });
+        Discovery {
+            found: found.collect(),
+            children: HashMap::new(),
+            units: Vec::new(),
+            unit_of: HashMap::new(),
+            t3_subagents: Vec::new(),
+        }
+    }
+
+    fn key(name: &str) -> SessionKey {
+        ("agy".to_owned(), NativeSessionId::new(name))
+    }
+
+    #[test]
+    fn a_subagent_is_orphaned_by_whatever_is_wrong_above_it() {
+        let nested = [("root", None), ("b", Some("root")), ("c", Some("b"))];
+        let why = |flagged: &[&str], name| discovery(&nested, flagged).why_orphaned(&key(name));
+        assert_eq!(why(&[], "c"), None);
+        assert_eq!(why(&[], "root"), None);
+        for flagged in ["b", "root"] {
+            let reason = Some("a session that started it can't be read");
+            assert_eq!(why(&[flagged], "c"), reason, "{flagged}");
+        }
+        // That one is reported as such.
+        assert_eq!(why(&["b"], "b"), None);
+
+        let gone = discovery(&[("b", Some("root")), ("c", Some("b"))], &[]);
+        for name in ["b", "c"] {
+            let reason = gone.why_orphaned(&key(name));
+            assert_eq!(reason, Some("a session that started it is gone"));
+        }
+        let circle = discovery(&[("b", Some("c")), ("c", Some("b"))], &[]);
+        let reason = circle.why_orphaned(&key("b"));
+        assert_eq!(
+            reason,
+            Some("the sessions that started it started each other")
+        );
+    }
 }

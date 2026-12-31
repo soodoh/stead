@@ -7,7 +7,10 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::super::events::{introduced, within};
 use super::super::sources::harness_id;
-use super::{Migrator, add_entries, add_subagents, finish, is_seen, last_anchor, records};
+use super::{
+    CHANGED_MEANWHILE, Migrator, Nested, add_entries, add_subagents, finish, is_seen, last_anchor,
+    records,
+};
 use crate::database::migration::{self as db_migration, SessionKey, Subagent};
 use crate::mapper::MappingState;
 use crate::t3_store::T3Thread;
@@ -69,6 +72,12 @@ impl Migrator<'_> {
             (None, None) => return Ok(()),
         };
         if !self.can_grow(&thread_id)? {
+            if known.is_none() {
+                self.skip(
+                    key,
+                    "the T3 thread that started it has gone on in Steady since",
+                );
+            }
             return Ok(());
         }
         if self.waits_for_writer(key) {
@@ -77,7 +86,7 @@ impl Migrator<'_> {
         let of_owner = self.subagents.get(&owner).cloned();
         let session_index = match &of_owner {
             Some(owner) => owner.session_index,
-            None => self.current_index(&thread_id),
+            None => self.current_index(&thread_id)?,
         };
         let place = (thread_id, session_index);
         let mapping = of_owner.as_ref().and_then(|owner| owner.mapping.clone());
@@ -100,26 +109,31 @@ impl Migrator<'_> {
         };
         let last_anchor = last_anchor(&events).or(after);
         let mut events = within(&scope, events);
-        let mut nested = Vec::new();
+        let mut nested = Nested::default();
         let place_of_known = known.is_some().then_some(&place);
-        self.nest(key, &mut events, &mapping, place_of_known, &mut nested)?;
+        self.nest(
+            key,
+            &mut events,
+            &mapping,
+            place_of_known,
+            Some(&scope),
+            &mut nested,
+        )?;
         if events.is_empty() {
             return Ok(());
         }
         let start = self.session(key).created_at;
         if !mapping.has_subagent(&scope) {
             let title = t3.map(|t3| self.t3_thread(t3).title.clone());
-            events = introduced(&scope, events, title.as_deref().unwrap_or("Subagent"));
-            if let Some(above) = &above {
-                for event in &mut events {
-                    event.event.scope.get_or_insert_with(|| above.clone());
-                }
-            }
+            let title = title.as_deref().unwrap_or("Subagent");
+            events = introduced(&scope, events, title, above.as_ref());
         }
-        let batch = self.map(events, start, mapping, last_anchor, nested)?;
-        if !self.new_threads.contains(&place.0) {
-            self.source(key).report.records_appended += records(&batch.entries);
-        }
+        let batch = self.map(events, start, mapping, last_anchor, nested.read)?;
+        let appended = if self.new_threads.contains(&place.0) {
+            0
+        } else {
+            records(&batch.entries)
+        };
         let mapping = Some(batch.mapping);
         let mut read = vec![(
             key.clone(),
@@ -139,26 +153,36 @@ impl Migrator<'_> {
                 },
             ));
         }
-        self.subagents.extend(read.iter().cloned());
         if self.dry_run {
+            self.source(key).report.records_appended += appended;
+            self.subagents.extend(read);
             return Ok(());
         }
         let profiles = self.ctx.profiles.current();
         let now = self.now;
-        self.ctx.database.write(move |tx| {
+        let written = read.clone();
+        let is_written = self.ctx.database.write(move |tx| {
             let thread_id = &place.0;
             if !db_migration::can_grow(tx, thread_id)? {
-                return Ok(());
+                return Ok(false);
             }
             let was_seen = is_seen(tx, thread_id)?;
             add_entries(tx, thread_id, batch.entries)?;
-            for (key, subagent) in &read {
+            for (key, subagent) in &written {
                 db_migration::set_subagent(tx, key, subagent)?;
             }
             add_subagents(tx, &place, &batch.subagents)?;
             finish(tx, thread_id, None, was_seen)?;
-            index::publish(tx, thread_id, &profiles, now)
-        })
+            index::publish(tx, thread_id, &profiles, now)?;
+            Ok(true)
+        })?;
+        if is_written {
+            self.source(key).report.records_appended += appended;
+            self.subagents.extend(read);
+        } else {
+            self.postpone(key, CHANGED_MEANWHILE);
+        }
+        Ok(())
     }
 
     /// The Subagent whose row has the mapper's state for `key`: itself, or the topmost of those it
@@ -204,7 +228,15 @@ impl Migrator<'_> {
             at = parent;
             if threads[at].subagent_of.is_some() {
                 let above = sessions(&threads[at]);
-                if above.iter().any(|key| self.postponed.contains(key)) {
+                // A run that doesn't read its Harness can't tell whether it is still to come.
+                let is_unread = |key: &SessionKey| {
+                    let is_read = self.sources.iter().any(|source| source.harness == key.0);
+                    !is_read
+                        && !self.subagents.contains_key(key)
+                        && !self.attached.contains_key(key)
+                };
+                let has_to_wait = |key| self.postponed.contains(key) || is_unread(key);
+                if above.iter().any(has_to_wait) {
                     return Parent::NotYet;
                 }
                 let mut above = above.into_iter();

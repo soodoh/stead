@@ -15,7 +15,7 @@ use stead_protocol::migration::MigrationSource;
 use stead_protocol::project::Project;
 use stead_protocol::thread::ThreadParent;
 use stead_protocol::thread_log::{
-    EntryBody, HandoffReason, Item, ItemId, ItemKind, Origin, SubagentId, ThreadId,
+    EntryBody, HandoffReason, Item, ItemId, ItemKind, Origin, Patch, SubagentId, ThreadId,
 };
 
 use super::discovery::{Discovery, Unit, left_out};
@@ -40,6 +40,9 @@ use workspace::new_thread;
 /// message as the title.
 const MAX_HARNESS_TITLE_CHARS: usize = 120;
 
+/// Why a session is left for a later run when Steady wrote to its Thread at the same moment.
+const CHANGED_MEANWHILE: &str = "its Thread changed in the meantime";
+
 /// One run.
 pub(super) struct Migrator<'a> {
     ctx: &'a ProjectContext,
@@ -56,6 +59,9 @@ pub(super) struct Migrator<'a> {
     thread_of_t3: HashMap<usize, ThreadId>,
     /// The Threads that this run made.
     new_threads: HashSet<ThreadId>,
+    /// The anchors of the items that a dry run would have added in each place, for the Forks that
+    /// would be linked to them.
+    planned: HashMap<Place, HashSet<String>>,
     /// The Project of each directory looked at, if it is in one.
     projects: HashMap<String, Option<Project>>,
     dry_run: bool,
@@ -75,6 +81,14 @@ struct Batch {
 struct ReadSubagent {
     key: SessionKey,
     last_anchor: Option<Anchor>,
+}
+
+/// What was read of the Subagents below a session.
+#[derive(Default)]
+struct Nested {
+    read: Vec<ReadSubagent>,
+    /// The ones looked at. A broken home can have them start each other.
+    seen: HashSet<SessionKey>,
 }
 
 /// A place in the Thread log: a Thread and one of its Harness sessions.
@@ -106,6 +120,7 @@ impl<'a> Migrator<'a> {
             postponed: HashSet::new(),
             thread_of_t3: HashMap::new(),
             new_threads: HashSet::new(),
+            planned: HashMap::new(),
             projects: HashMap::new(),
             dry_run,
             now,
@@ -191,6 +206,7 @@ impl<'a> Migrator<'a> {
         for (place, key) in sessions.iter().enumerate() {
             if let Some(attached) = self.attached.get(key).cloned() {
                 self.catch_up(key, &attached)?;
+                is_waiting |= self.postponed.contains(key);
                 current = Some(attached.thread_id);
                 continue;
             }
@@ -209,12 +225,17 @@ impl<'a> Migrator<'a> {
                 is_waiting = true;
                 continue;
             }
+            if let Some(thread) = &current
+                && !self.can_grow(thread)?
+            {
+                // It is no Thread of its own either: Steady went another way with the same one.
+                self.skip(key, "its T3 thread has gone on in Steady since");
+                continue;
+            }
+            // A session can't be put before one that is there already.
             let later = &sessions[place + 1..];
-            let goes_on_in = match &current {
-                Some(thread) if self.can_take(thread, later)? => Some(thread.clone()),
-                _ => None,
-            };
-            match goes_on_in {
+            let goes_on_in = current.clone();
+            match goes_on_in.filter(|thread| !self.has_any(thread, later)) {
                 Some(thread) => self.add_session(key, &thread)?,
                 None => {
                     if let Some(thread) = self.create_thread(key, t3, place == 0)? {
@@ -230,14 +251,12 @@ impl<'a> Migrator<'a> {
         Ok(())
     }
 
-    /// Whether a session can become the last one of `thread`, when the `later` ones aren't there
-    /// already.
-    fn can_take(&self, thread: &ThreadId, later: &[SessionKey]) -> rusqlite::Result<bool> {
-        let is_in_thread = |key: &SessionKey| {
+    /// Whether any of `sessions` is in `thread`.
+    fn has_any(&self, thread: &ThreadId, sessions: &[SessionKey]) -> bool {
+        sessions.iter().any(|key| {
             let attached = self.attached.get(key);
             attached.is_some_and(|attached| attached.thread_id == *thread)
-        };
-        Ok(!later.iter().any(is_in_thread) && self.can_grow(thread)?)
+        })
     }
 
     fn can_grow(&self, thread: &ThreadId) -> rusqlite::Result<bool> {
@@ -248,12 +267,59 @@ impl<'a> Migrator<'a> {
         database.read(|connection| db_migration::can_grow(connection, thread))
     }
 
-    /// The last of a Thread's sessions.
-    fn current_index(&self, thread: &ThreadId) -> u32 {
+    /// The last of a Thread's sessions, those that a dry run would have added included.
+    fn current_index(&self, thread: &ThreadId) -> rusqlite::Result<u32> {
+        let database = &self.ctx.database;
+        let stored = database
+            .read(|connection| harness_sessions::current_optional(connection, thread))?
+            .map_or(0, |session| session.index);
         let of_thread = self.attached.values();
         let of_thread = of_thread.filter(|attached| attached.thread_id == *thread);
         let last = of_thread.map(|attached| attached.session_index).max();
-        last.unwrap_or(0)
+        Ok(last.unwrap_or(0).max(stored))
+    }
+
+    /// The items of a session in the Thread log that were neither rewound nor a Subagent's, by the
+    /// record that each is for. In a dry run, those that would be there have no id.
+    fn items_by_anchor(&self, place: &Place) -> rusqlite::Result<HashMap<String, ItemId>> {
+        let (thread, session_index) = place;
+        let database = &self.ctx.database;
+        let log = database.read(|connection| thread_log::snapshot(connection, thread))?;
+        let items = log.iter().flat_map(|(_, items)| items.as_slice());
+        let of_session = items.filter(|item| {
+            item.session_index == *session_index
+                && item.scope.is_none()
+                && item.rewound_by.is_none()
+        });
+        let stored = of_session
+            .filter_map(|item| Some((item.anchor.as_ref()?.as_str().to_owned(), item.id.clone())));
+        let planned = self.planned.get(place).into_iter().flatten();
+        let planned = planned.map(|anchor| (anchor.clone(), ItemId::new("")));
+        Ok(planned.chain(stored).collect())
+    }
+
+    /// Notes what a dry run would have added to the Thread log.
+    fn plan(&mut self, place: &Place, entries: &[ExternalEntry]) {
+        let mut anchors: HashMap<&ItemId, &str> = HashMap::new();
+        let mut unscoped = HashSet::new();
+        for entry in entries {
+            match &entry.body {
+                EntryBody::Create { item } if item.scope.is_none() => {
+                    unscoped.insert(&item.id);
+                    let anchor = item.anchor.as_ref();
+                    anchors.extend(anchor.map(|anchor| (&item.id, anchor.as_str())));
+                }
+                EntryBody::Patch {
+                    item_id,
+                    patch: Patch::SetAnchor { anchor },
+                } if unscoped.contains(item_id) => {
+                    anchors.insert(item_id, anchor.as_str());
+                }
+                _ => {}
+            }
+        }
+        let planned = self.planned.entry(place.clone()).or_default();
+        planned.extend(anchors.into_values().map(str::to_owned));
     }
 
     // Reading.
@@ -303,20 +369,22 @@ impl<'a> Migrator<'a> {
         Ok(anchors.collect())
     }
 
-    /// Puts what is new of the Subagents that `key` started among its `events`. `place` is where in
-    /// the Thread log they are, unless the Thread is new.
+    /// Puts what is new of the Subagents that `key` started among its `events`, which are those of
+    /// the Subagent `above` if it is one. `place` is where in the Thread log they are, unless the
+    /// Thread is new.
     fn nest(
         &mut self,
         key: &SessionKey,
         events: &mut Vec<SessionEvent>,
         mapping: &MappingState,
         place: Option<&Place>,
-        read: &mut Vec<ReadSubagent>,
+        above: Option<&SubagentScope>,
+        nested: &mut Nested,
     ) -> rusqlite::Result<()> {
         let children = self.discovery.children.get(key).cloned();
         for child in children.unwrap_or_default() {
             let session = self.session(&child);
-            if session.flagged.is_some() || read.iter().any(|read| read.key == child) {
+            if session.flagged.is_some() || !nested.seen.insert(child.clone()) {
                 continue;
             }
             let link = session.parent.as_ref().and_then(|it| it.subagent.clone());
@@ -350,15 +418,18 @@ impl<'a> Migrator<'a> {
             };
             let last_anchor = last_anchor(&of_child).or(after);
             let scope = link.unwrap_or_else(|| scope_of(&of_child, child.1.as_str()));
+            // One that has said nothing yet is as new to a later run.
+            if last_anchor.is_some() || !of_child.is_empty() {
+                nested.read.push(ReadSubagent {
+                    key: child.clone(),
+                    last_anchor,
+                });
+            }
             let mut of_child = within(&scope, of_child);
-            read.push(ReadSubagent {
-                key: child.clone(),
-                last_anchor,
-            });
-            self.nest(&child, &mut of_child, mapping, place, read)?;
+            self.nest(&child, &mut of_child, mapping, place, Some(&scope), nested)?;
             let has_started = mapping.has_subagent(&scope);
             let description = description.unwrap_or_else(|| "Subagent".to_owned());
-            insert_subagent(events, &scope, of_child, has_started, &description);
+            insert_subagent(events, &scope, of_child, has_started, &description, above);
         }
         Ok(())
     }
@@ -380,10 +451,10 @@ impl<'a> Migrator<'a> {
             Err(error) => return Ok(Err(error)),
         };
         let last_anchor = last_anchor(&events);
-        let mut subagents = Vec::new();
-        self.nest(key, &mut events, &mapping, place, &mut subagents)?;
+        let mut nested = Nested::default();
+        self.nest(key, &mut events, &mapping, place, None, &mut nested)?;
         let start = self.session(key).created_at;
-        self.map(events, start, mapping, last_anchor, subagents)
+        self.map(events, start, mapping, last_anchor, nested.read)
             .map(Ok)
     }
 
@@ -449,6 +520,8 @@ impl<'a> Migrator<'a> {
             if !self.write_thread(key, &thread_id, t3, fork, batch)? {
                 return Ok(None);
             }
+        } else {
+            self.plan(&(thread_id.clone(), 0), &batch.entries);
         }
         self.source(key).report.new_threads += 1;
         self.new_threads.insert(thread_id.clone());
@@ -545,7 +618,7 @@ impl<'a> Migrator<'a> {
 
     /// Adds a session to the end of a Thread as its current one.
     fn add_session(&mut self, key: &SessionKey, thread_id: &ThreadId) -> rusqlite::Result<()> {
-        let before = self.current_index(thread_id);
+        let before = self.current_index(thread_id)?;
         let place = (thread_id.clone(), before + 1);
         let batch = match self.read_batch(key, None, MappingState::new(place.1), None)? {
             Ok(batch) => batch,
@@ -558,10 +631,10 @@ impl<'a> Migrator<'a> {
             self.source(key).report.empty += 1;
             return Ok(());
         }
-        if !self.new_threads.contains(thread_id) {
-            self.source(key).report.records_appended += records(&batch.entries);
-        }
-        if !self.dry_run {
+        let appended = records(&batch.entries);
+        if self.dry_run {
+            self.plan(&place, &batch.entries);
+        } else {
             if !self.add_profile(key)? {
                 self.postponed.insert(key.clone());
                 return Ok(());
@@ -570,13 +643,18 @@ impl<'a> Migrator<'a> {
             let (slug, continuation_key) = (source.profile.slug().to_owned(), source.key.clone());
             let last_activity = last_activity(self.session(key), &batch.entries);
             let profiles = self.ctx.profiles.current();
-            let (key, now) = (key.clone(), self.now);
-            self.ctx.database.write(move |tx| {
+            let (known_key, now) = (key.clone(), self.now);
+            let is_written = self.ctx.database.write(move |tx| {
+                let key = known_key;
                 let (thread_id, session_index) = &place;
                 if db_migration::is_known(tx, &key)? || !db_migration::can_grow(tx, thread_id)? {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let previous = harness_sessions::current(tx, thread_id)?;
+                // The entries are for the session after the one that was the last.
+                if previous.index != before {
+                    return Ok(false);
+                }
                 let is_same_home = previous.continuation_key.as_ref() == Some(&continuation_key);
                 // T3 doesn't say how it went on. In the same home it had no reason to hand over.
                 let (start, marker) = if is_same_home {
@@ -620,8 +698,16 @@ impl<'a> Migrator<'a> {
                     db_threads::set_options(tx, &options)?;
                 }
                 finish(tx, thread_id, last_activity, was_seen)?;
-                index::publish(tx, thread_id, &profiles, now)
+                index::publish(tx, thread_id, &profiles, now)?;
+                Ok(true)
             })?;
+            if !is_written {
+                self.postpone(key, CHANGED_MEANWHILE);
+                return Ok(());
+            }
+        }
+        if !self.new_threads.contains(thread_id) {
+            self.source(key).report.records_appended += appended;
         }
         self.attach(key, thread_id, before + 1);
         Ok(())
@@ -655,22 +741,26 @@ impl<'a> Migrator<'a> {
                 return Ok(());
             }
         };
-        self.source(key).report.records_appended += records(&batch.entries);
-        let has_news = batch.last_anchor.is_some() || !batch.entries.is_empty();
-        if self.dry_run || !has_news {
+        let appended = records(&batch.entries);
+        if self.dry_run {
+            self.plan(&place, &batch.entries);
+            self.source(key).report.records_appended += appended;
+            return Ok(());
+        }
+        if batch.last_anchor.is_none() && batch.entries.is_empty() {
             return Ok(());
         }
         let last_activity = last_activity(self.session(key), &batch.entries);
         let profiles = self.ctx.profiles.current();
         let now = self.now;
-        self.ctx.database.write(move |tx| {
+        let is_written = self.ctx.database.write(move |tx| {
             let thread_id = &place.0;
             // An external catch-up can have come first.
             let session = harness_sessions::get(tx, thread_id, place.1)?;
             let last_anchor = session.and_then(|session| session.last_anchor);
             let is_unchanged = last_anchor.as_ref() == Some(&after);
             if !is_unchanged || !db_migration::can_grow(tx, thread_id)? {
-                return Ok(());
+                return Ok(false);
             }
             let was_seen = is_seen(tx, thread_id)?;
             add_entries(tx, thread_id, batch.entries)?;
@@ -678,8 +768,15 @@ impl<'a> Migrator<'a> {
             let last_anchor = batch.last_anchor.unwrap_or(after);
             harness_sessions::set_read_to(tx, thread_id, &last_anchor, &batch.mapping)?;
             finish(tx, thread_id, last_activity, was_seen)?;
-            index::publish(tx, thread_id, &profiles, now)
-        })
+            index::publish(tx, thread_id, &profiles, now)?;
+            Ok(true)
+        })?;
+        if is_written {
+            self.source(key).report.records_appended += appended;
+        } else {
+            self.postpone(key, CHANGED_MEANWHILE);
+        }
+        Ok(())
     }
 }
 

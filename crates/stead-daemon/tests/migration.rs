@@ -24,7 +24,7 @@ use stead_daemon::session::SteadyRequests;
 use stead_protocol::forge::{PullRequestCard, THREAD_LINKS_RECORD_KIND, ThreadLinksRecord};
 use stead_protocol::migration::{MigrationReport, MigrationSource, T3OverlayReport};
 use stead_protocol::project::Project;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{THREAD_RECORD_KIND, Thread, ThreadParent};
 use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, Origin};
@@ -1763,4 +1763,558 @@ fn a_thread_stays_one_when_t3_calls_its_session_a_subagents() {
     let report = steady.migrate();
     assert_eq!((report.new_threads, report.records_appended), (0, 4));
     assert_eq!(steady.outline(&steady.titled("Do it")).len(), 4);
+}
+
+/// The records of a session that the Agent SDK forked from `parent`, which gives what it copies ids
+/// of its own, with `own` after them.
+fn forked_by_sdk(parent: &str, copied: &[Value], own: &[Value]) -> Vec<Value> {
+    let mut records = branched(parent, copied, own);
+    for record in &mut records[..copied.len()] {
+        record["uuid"] = json!(format!("new-{}", record["uuid"].as_str().unwrap()));
+    }
+    records
+}
+
+#[test]
+fn a_fork_with_ids_of_its_own_is_linked_where_it_left_its_parent() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let mut parent = first.clone();
+    parent.extend(turn("two", 60, "This way", "Left."));
+    world.claude(FIRST, &repo, &parent);
+    let own = turn("three", 120, "That way", "Right.");
+    let fork = forked_by_sdk(FIRST, &first, &own);
+    world.claude(SECOND, &repo, &fork);
+    // This one left the Fork at an item that the Fork has from its own parent.
+    let own = turn("four", 180, "Another way", "Up.");
+    let again = forked_by_sdk(SECOND, &fork[..2], &own);
+    world.claude(THIRD, &repo, &again);
+    let steady = world.start();
+    let dry = steady.run(&["claude"], true, true);
+    let real = steady.run(&["claude"], true, false);
+    assert_eq!(dry, real);
+    let report = source(&real, "claude");
+    assert_eq!((report.new_threads, &report.skipped), (3, &vec![]));
+
+    let threads = steady.threads();
+    let items = steady.items(&threads[0]);
+    let is_answer = |item: &&Item| matches!(&item.kind, ItemKind::AssistantMessage { text } if text == "Hello.");
+    let answer = items.iter().find(is_answer).unwrap();
+    for (fork, said) in [
+        (&threads[1], "user: That way"),
+        (&threads[2], "user: Another way"),
+    ] {
+        assert_eq!(steady.outline(fork)[..2], ["fork", said]);
+        let Some(ThreadParent::Fork { thread_id, item_id }) = fork.parent.as_deref() else {
+            panic!("not a Fork: {fork:#?}");
+        };
+        assert_eq!(*thread_id, threads[0].id);
+        let at = items.iter().find(|item| item.id == *item_id).unwrap();
+        assert_eq!(at.anchor, answer.anchor);
+    }
+}
+
+#[test]
+fn a_fork_is_one_even_if_its_parent_took_the_fork_point_back_since() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let mut both = first.clone();
+    both.extend(turn("two", 60, "This way", "Left."));
+    let parent = world.claude(FIRST, &repo, &both);
+    let steady = world.start();
+    steady.migrate();
+    write_lines(&parent, &chained(FIRST, &repo, &first));
+    let own = turn("three", 120, "Further", "Sure.");
+    world.claude(SECOND, &repo, &branched(FIRST, &both, &own));
+    steady.migrate();
+    let fork = &steady.threads()[1];
+    assert_eq!(
+        steady.outline(fork),
+        ["fork", "user: Further", "agent: Sure."]
+    );
+}
+
+const AGY_MAIN: &str = "00000000-0000-4000-8000-000000000001";
+const AGY_SUBAGENT: &str = "00000000-0000-4000-8000-000000000002";
+const AGY_FORK: &str = "00000000-0000-4000-8000-000000000003";
+
+fn agy_transcript(home: &Path, conversation: &str) -> PathBuf {
+    let logs = home
+        .join("brain")
+        .join(conversation)
+        .join(".system_generated/logs");
+    logs.join("transcript_full.jsonl")
+}
+
+#[test]
+fn an_agy_fork_at_a_step_without_a_record_is_linked_to_the_one_before() {
+    let world = World::new();
+    let agy = world.user(".gemini/antigravity-cli");
+    install_agy(&agy);
+    for conversation in [AGY_MAIN, AGY_FORK] {
+        let path = agy_transcript(&agy, conversation);
+        let mut records = read_lines(&path);
+        // The Fork was made at this step.
+        records.retain(|record| record["step_index"] != json!(9));
+        write_lines(&path, &records);
+    }
+    let steady = world.start();
+    steady.run(&["agy"], false, false);
+    let threads = steady.threads();
+    let is_fork = |thread: &&Thread| thread.parent.is_some();
+    let fork = threads.iter().find(is_fork).expect("the Fork is one");
+    assert_eq!(
+        steady.outline(fork),
+        [
+            "fork",
+            "user: Add a changelog entry instead.",
+            "agent: Which version is it for?"
+        ]
+    );
+}
+
+fn read_lines(path: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(path).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_copilot_fork_after_a_subagents_record_is_linked_to_the_item_before() {
+    let world = World::new();
+    let copilot = world.user(".copilot");
+    copy(&pinned("copilot/1.0.129"), &copilot);
+    let log = |session: &str| {
+        let session = format!("session-state/00000000-0000-4000-8000-0000000000{session}");
+        copilot.join(session).join("events.jsonl")
+    };
+    let mut parent = read_lines(&log("01"));
+    let is_scoped = |record: &&Value| {
+        record["type"] == json!("assistant.message") && record["agentId"].is_string()
+    };
+    let mut late = parent.iter().rev().find(is_scoped).unwrap().clone();
+    late["id"] = json!("00000000-0000-4000-9000-000000000001");
+    let last_prompt = parent
+        .iter()
+        .rposition(|record| record["type"] == json!("user.message"))
+        .unwrap();
+    // The Fork goes on with a Turn like the parent's last, whose records have ids of their own.
+    let own = parent[last_prompt..].iter().map(|record| {
+        let text = record.to_string().replace("-4000-8000-", "-4000-a000-");
+        serde_json::from_str::<Value>(&text).unwrap()
+    });
+    let own: Vec<Value> = own.collect();
+    let mut fork = read_lines(&log("58"));
+    let note = fork.pop().unwrap();
+    parent.push(late.clone());
+    fork.extend([late, note]);
+    fork.extend(own);
+    write_lines(&log("01"), &parent);
+    write_lines(&log("58"), &fork);
+    let steady = world.start();
+    steady.run(&["copilot"], false, false);
+    let threads = steady.threads();
+    let forks: Vec<_> = threads.iter().filter(|it| it.parent.is_some()).collect();
+    assert_eq!(forks.len(), 1, "{threads:#?}");
+    let outline = steady.outline(forks[0]);
+    assert_eq!(outline.len(), 3, "{outline:?}");
+}
+
+#[test]
+fn a_t3_thread_of_two_harnesses_can_come_in_with_a_run_for_each() {
+    let world = World::new();
+    install_pinned(&world);
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Hi", "Hello."));
+    let codex = "00000000-0000-4000-8000-000000000001";
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "Both", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .session("a", "codex", codex);
+    let steady = world.start();
+    steady.run(&["claude"], true, false);
+    let thread = steady.titled("Both");
+    let dry = steady.run(&["codex"], true, true);
+    assert_eq!(dry, steady.run(&["codex"], true, false));
+    assert_eq!(steady.titled("Both").id, thread.id);
+    let outline = steady.outline(&thread);
+    assert_eq!(outline[..3], ["user: Hi", "agent: Hello.", "handoff"]);
+}
+
+#[test]
+fn a_t3_subagent_of_another_harness_is_nested_in_a_run_of_its_own() {
+    let world = World::new();
+    copy(&pinned("codex/0.180.0/session"), &world.user(".codex"));
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Hi", "Hello."));
+    let codex = "00000000-0000-4000-8000-000000000001";
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "The parent", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .session("a", "codex", "gone")
+        .thread("b", "The child", subagent_of("a"))
+        .session("b", "codex", codex);
+    let steady = world.start();
+    steady.run(&["claude"], true, false);
+    let report = steady.run(&["codex"], true, false);
+    // One of its sessions is still here.
+    assert_eq!(source(&report, "codex").missing_content, []);
+    let outline = steady.outline(&steady.titled("The parent"));
+    assert_eq!(outline[2], "subagent: The child");
+    assert!(outline[3].starts_with("  user: "), "{outline:?}");
+}
+
+/// What T3 has of a thread that `parent` started as a Subagent.
+fn subagent_of(parent: &str) -> Value {
+    json!({"lineage": {"parentThreadId": parent, "relationshipToParent": "subagent"}})
+}
+
+#[test]
+fn a_t3_thread_that_went_on_after_steadys_first_turn_gets_no_second_thread() {
+    let world = World::new();
+    FakeClaude::install(&world.home, &turns(&["From Stead."]));
+    world.claude(FIRST, Path::new("/"), &turn("one", 0, "Hi", "Hello."));
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &world.repo("web"))
+        .thread("a", "One", json!({"worktreePath": "/"}))
+        .session("a", "claudeAgent", FIRST);
+    let steady = world.start();
+    steady.migrate();
+    let follower = Follower::follow(world.home.connect().0, steady.only_thread().id);
+    follower.send("Go on");
+    follower.wait_for_turns(2);
+
+    t3.session("a", "claudeAgent", SECOND);
+    world.claude(SECOND, Path::new("/"), &turn("two", 60, "In T3", "Yes."));
+    let report = steady.migrate();
+    assert_eq!((report.new_threads, report.records_appended), (0, 0));
+    let skipped: Vec<_> = report.skipped.iter().map(|it| &it.session_id).collect();
+    assert_eq!(skipped, [SECOND]);
+    steady.only_thread();
+}
+
+#[test]
+fn a_thread_that_leaves_its_session_in_steady_is_not_added_to() {
+    let world = World::new();
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Hi", "Hello."));
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &repo)
+        .thread("a", "One", json!({}))
+        .session("a", "claudeAgent", FIRST);
+    let steady = world.start();
+    steady.migrate();
+    let thread = steady.only_thread();
+    let fresh = steady.ask(RequestBody::ThreadFreshSession {
+        thread_id: thread.id.clone(),
+        on_background_work: None,
+    });
+    assert_eq!(
+        fresh,
+        Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+    );
+
+    t3.session("a", "claudeAgent", SECOND);
+    world.claude(SECOND, &repo, &turn("two", 60, "In T3", "Yes."));
+    let report = steady.migrate();
+    assert_eq!((report.new_threads, report.records_appended), (0, 0));
+    assert_eq!(
+        steady.outline(&steady.only_thread()),
+        ["user: Hi", "agent: Hello.", "fresh session"]
+    );
+}
+
+#[test]
+fn a_rewound_thread_is_not_added_to() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let mut records = turn("one", 0, "Hi", "Hello.");
+    records.extend(turn("two", 60, "Wrong", "Oh."));
+    let transcript = world.claude(FIRST, &repo, &records);
+    // Rewinding needs the Harness.
+    FakeClaude::install(&world.home, &turns(&["Unused."]));
+    let steady = world.start();
+    steady.migrate();
+    let thread = steady.only_thread();
+    let items = steady.items(&thread);
+    let is_answer = |item: &&Item| matches!(&item.kind, ItemKind::AssistantMessage { text } if text == "Hello.");
+    let answer = items.iter().find(is_answer).unwrap();
+    let rewound = steady.ask(RequestBody::ThreadRewind {
+        thread_id: thread.id.clone(),
+        target_item_id: answer.id.clone(),
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(rewound, Outcome::Result(_)), "{rewound:?}");
+    let more = turn("three", 90, "More", "Yes.");
+    go_on(&transcript, FIRST, &repo, "two-a", &more);
+    assert_eq!(steady.migrate().records_appended, 0);
+}
+
+#[test]
+fn what_follows_a_session_that_waits_again_waits_too() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let busy = world.claude(FIRST, &repo, &first);
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &repo)
+        .thread("a", "One", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .session("a", "claudeAgent", SECOND);
+    let steady = world.start();
+    steady.migrate();
+
+    let second = turn("two", 60, "More", "Sure.");
+    go_on(&busy, FIRST, &repo, "one-a", &second);
+    touch(&busy);
+    world.claude(SECOND, &repo, &turn("three", 120, "Later", "Later."));
+    // It has the Turn that isn't in its parent's Thread yet.
+    let mut both = first.clone();
+    both.extend(second);
+    let own = turn("four", 180, "Aside", "Yes.");
+    world.claude(THIRD, &repo, &branched(FIRST, &both, &own));
+    let report = steady.migrate();
+    assert_eq!((report.new_threads, report.records_appended), (0, 0));
+    assert_eq!((report.being_written, report.skipped.len()), (1, 2));
+
+    age(&busy);
+    assert_eq!(steady.migrate().new_threads, 1);
+    assert_eq!(
+        steady.outline(&steady.titled("One")),
+        [
+            "user: Hi",
+            "agent: Hello.",
+            "user: More",
+            "agent: Sure.",
+            "fresh session",
+            "user: Later",
+            "agent: Later."
+        ]
+    );
+    let threads = steady.threads();
+    let fork = threads.iter().find(|it| it.parent.is_some()).unwrap();
+    let Some(ThreadParent::Fork { item_id, .. }) = fork.parent.as_deref() else {
+        panic!("not a Fork: {fork:#?}");
+    };
+    let items = steady.items(&steady.titled("One"));
+    let at = items.iter().find(|item| item.id == *item_id).unwrap();
+    assert_eq!(at.anchor.as_ref().unwrap().as_str(), "two-a");
+}
+
+#[test]
+fn a_fork_after_what_its_parents_thread_lacks_keeps_all_of_it() {
+    let world = World::new();
+    FakeClaude::install(&world.home, &turns(&["From Stead."]));
+    let first = turn("one", 0, "Hi", "Hello.");
+    let parent = world.claude(FIRST, Path::new("/"), &first);
+    let steady = world.start();
+    steady.migrate();
+    let follower = Follower::follow(world.home.connect().0, steady.only_thread().id);
+    follower.send("Go on");
+    follower.wait_for_turns(2);
+    // Nothing more comes into the Thread, so it never gets this Turn.
+    let second = turn("two", 60, "In T3", "Yes.");
+    go_on(&parent, FIRST, Path::new("/"), "one-a", &second);
+    let mut both = first;
+    both.extend(second);
+    let own = turn("three", 120, "Aside", "Sure.");
+    world.claude(SECOND, Path::new("/"), &branched(FIRST, &both, &own));
+    assert_eq!(steady.migrate().new_threads, 1);
+    let threads = steady.threads();
+    let fork = threads.last().unwrap();
+    assert_eq!(fork.parent, None);
+    assert_eq!(steady.outline(fork).len(), 6);
+}
+
+#[test]
+fn a_subagent_that_had_said_nothing_yet_is_read_once_it_has() {
+    let world = World::new();
+    let home = world.user(".claude");
+    let repo = world.repo("web");
+    let mut records = vec![user("one-u", 0, "Look at it")];
+    records.extend(runs_subagent("look", 1, "abc"));
+    records.push(says("one-a", 5, "It is fine."));
+    world.claude(FIRST, &repo, &records);
+    claude_subagent(&home, FIRST, "abc", "toolu_look", &[]);
+    let transcript = home.join(format!("projects/-work/{FIRST}/subagents/agent-abc.jsonl"));
+    age(&transcript);
+    let steady = world.start();
+    steady.migrate();
+    assert_eq!(steady.outline(&steady.only_thread()).len(), 4);
+
+    let looked = turn("sub", 2, "Look", "I see it.");
+    claude_subagent(&home, FIRST, "abc", "toolu_look", &looked);
+    assert_eq!(steady.migrate().records_appended, 2);
+    let outline = steady.outline(&steady.only_thread());
+    assert!(outline.contains(&"  user: Look".to_owned()), "{outline:?}");
+}
+
+#[test]
+fn a_subagent_that_nothing_tells_of_is_nested_in_the_one_above_it() {
+    let world = World::new();
+    let home = world.user(".claude");
+    let mut records = vec![user("one-u", 0, "Look at it")];
+    records.extend(runs_subagent("look", 1, "abc"));
+    records.push(says("one-a", 5, "It is fine."));
+    world.claude(FIRST, Path::new("/work"), &records);
+    claude_subagent(
+        &home,
+        FIRST,
+        "abc",
+        "toolu_look",
+        &turn("sub", 2, "Look", "I see it."),
+    );
+    claude_subagent(
+        &home,
+        FIRST,
+        "def",
+        "toolu_none",
+        &turn("low", 3, "Help", "Helped."),
+    );
+    let meta = home.join(format!(
+        "projects/-work/{FIRST}/subagents/agent-def.meta.json"
+    ));
+    let below = json!({"agentType": "Explore", "description": "Helper", "parentAgentId": "abc"});
+    fs::write(&meta, below.to_string()).unwrap();
+    let steady = world.start();
+    steady.migrate();
+    let items = steady.items(&steady.only_thread());
+    let started = |wanted: &str| {
+        let is_it = |item: &&Item| {
+            matches!(&item.kind,
+                ItemKind::SubagentStarted { description, .. } if description == wanted)
+        };
+        let item = items.iter().find(is_it).unwrap();
+        let ItemKind::SubagentStarted { subagent_id, .. } = &item.kind else {
+            unreachable!()
+        };
+        (subagent_id.clone(), item.scope.clone())
+    };
+    assert_eq!(started("Look around").1, None);
+    assert_eq!(started("Helper").1, Some(started("Look around").0));
+}
+
+#[test]
+fn t3_subagents_are_nested_whatever_order_t3_lists_them_in() {
+    let world = World::new();
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Delegate it", "Done."));
+    world.claude(SECOND, &repo, &turn("two", 10, "Do it", "I did."));
+    world.claude(THIRD, &repo, &turn("three", 20, "Help", "I helped."));
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &repo)
+        .thread("m", "The parent", json!({}))
+        .session("m", "claudeAgent", FIRST)
+        .thread("z", "The child", subagent_of("m"))
+        .session("z", "claudeAgent", SECOND)
+        .thread("a", "The helper", subagent_of("z"))
+        .session("a", "claudeAgent", THIRD);
+    t3.update("UPDATE orchestration_v2_projection_threads SET created_at = '2026-12-01'");
+    let steady = world.start();
+    steady.migrate();
+    let outline = steady.outline(&steady.only_thread());
+    assert!(
+        outline.contains(&"  subagent: The helper".to_owned()),
+        "{outline:?}"
+    );
+}
+
+#[test]
+fn each_new_agy_home_of_t3s_gets_a_profile_of_its_own() {
+    let world = World::new();
+    let settings = format!(
+        "{NO_AUTO_ARCHIVE}[profiles.t3-agy]\nharness = \"agy\"\nhome = \"{}\"\n",
+        world.user("other").display()
+    );
+    world.home.configure(&settings);
+    let instance = |home: &Path| {
+        json!({"driver": "acpRegistry", "config": {"agentId": "agy"},
+            "environment": [{"name": "GEMINI_HOME", "value": home}]})
+    };
+    let homes = [world.user("agy-one"), world.user("agy-two")];
+    for home in &homes {
+        install_agy(&home.join("antigravity-cli"));
+    }
+    // The second home has conversations of its own.
+    let brain = homes[1].join("antigravity-cli/brain");
+    for name in [AGY_MAIN, AGY_SUBAGENT, AGY_FORK] {
+        let other = name.replace("-8000-", "-9000-");
+        fs::rename(brain.join(name), brain.join(other)).unwrap();
+    }
+    fs::remove_dir_all(homes[1].join("antigravity-cli/conversations")).unwrap();
+    fs::remove_file(homes[1].join("antigravity-cli/conversation_summaries.db")).unwrap();
+    world.t3().settings(&json!({"providerInstances":
+        {"agy": instance(&homes[0]), "agy-2": instance(&homes[1])}}));
+    let steady = world.start();
+    let report = steady.run(&["agy"], true, false);
+    let of_t3 = report.sources.iter().filter(|it| it.new_threads > 0);
+    let slugs: Vec<&str> = of_t3.map(|source| source.profile.as_str()).collect();
+    assert_eq!(slugs, ["t3-agy-2", "t3-agy-2-2"], "{report:#?}");
+    assert!(report.sources.iter().all(|source| source.failed.is_none()));
+}
+
+#[test]
+fn t3s_pi_home_is_the_profiles_even_with_a_session_directory() {
+    let world = World::new();
+    install_pinned(&world);
+    world.t3().settings(&json!({}));
+    let elsewhere = world.user("pi-sessions");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let options = world.home.options();
+    let variables = Arc::clone(&options.variables);
+    let steady = world.start_with(Options {
+        variables: Arc::new(move |name| match name {
+            "PI_CODING_AGENT_SESSION_DIR" => Some(elsewhere.clone().into()),
+            _ => variables(name),
+        }),
+        ..options
+    });
+    let report = steady.run(&["pi"], true, false);
+    assert_eq!(report.sources.len(), 1, "{report:#?}");
+    assert_eq!(report.sources[0].duplicates_collapsed, 0);
+    assert!(report.sources[0].new_threads > 0);
+}
+
+#[test]
+fn a_subagent_whose_root_is_gone_since_is_reported() {
+    let world = World::new();
+    let agy = world.user(".gemini/antigravity-cli");
+    install_agy(&agy);
+    let of = |name: &str| agy.join("brain").join(name);
+    let aside = world.user("aside");
+    fs::rename(of(AGY_SUBAGENT), &aside).unwrap();
+    fs::remove_dir_all(agy.join("conversations")).unwrap();
+    let steady = world.start();
+    steady.run(&["agy"], false, false);
+    fs::rename(&aside, of(AGY_SUBAGENT)).unwrap();
+    fs::remove_dir_all(of(AGY_MAIN)).unwrap();
+    let index = Connection::open(agy.join("conversation_summaries.db")).unwrap();
+    let table: String = index
+        .query_row(
+            "SELECT name FROM sqlite_schema WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let key: String = index
+        .query_row(
+            &format!("SELECT name FROM pragma_table_info('{table}')"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let delete = format!("DELETE FROM {table} WHERE {key} = '{AGY_MAIN}'");
+    assert_eq!(index.execute(&delete, []).unwrap(), 1);
+    drop(index);
+    let report = steady.run(&["agy"], false, false);
+    let skipped = &source(&report, "agy").skipped;
+    let ids: Vec<&str> = skipped.iter().map(|it| it.session_id.as_str()).collect();
+    assert_eq!(ids, [AGY_SUBAGENT]);
 }

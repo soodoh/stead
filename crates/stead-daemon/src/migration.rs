@@ -109,6 +109,11 @@ fn migrate(
     request: &MigrationRequest,
     now: Timestamp,
 ) -> rusqlite::Result<Option<MigrationReport>> {
+    let is_stopping = || ctx.clones.is_stopping();
+    // It can have waited for another run.
+    if is_stopping() {
+        return Ok(None);
+    }
     let (overlay_report, overlay) = if request.t3_overlay {
         read_overlay(ctx)
     } else {
@@ -122,7 +127,17 @@ fn migrate(
             db_migration::subagents(connection)?,
         ))
     })?;
-    let discovery = discovery::discover(&mut sources, overlay.as_ref(), &attached, &subagents);
+    let overlay_ref = overlay.as_ref();
+    let discovery = discovery::discover(
+        &mut sources,
+        overlay_ref,
+        &attached,
+        &subagents,
+        &is_stopping,
+    );
+    let Some(discovery) = discovery else {
+        return Ok(None);
+    };
     let migrator = Migrator::new(
         ctx,
         sources,

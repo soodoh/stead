@@ -27,13 +27,14 @@ pub(super) fn within(scope: &SubagentScope, events: Vec<SessionEvent>) -> Vec<Se
 
 /// Puts the events of the Subagent `scope` among those of the session that started it: where it
 /// started, or else, for one that `has_started` before, where it ended this time, or first. A
-/// Subagent whose start nothing tells of comes last, with a start and an end of its own, and `description`.
+/// Subagent whose start nothing tells of comes last, [`introduced`] below `above`.
 pub(super) fn insert_subagent(
     events: &mut Vec<SessionEvent>,
     scope: &SubagentScope,
     of_subagent: Vec<SessionEvent>,
     has_started: bool,
     description: &str,
+    above: Option<&SubagentScope>,
 ) {
     if of_subagent.is_empty() {
         return;
@@ -55,22 +56,25 @@ pub(super) fn insert_subagent(
         (Some(start), _) => start + 1,
         (None, end) if has_started => end.unwrap_or(0),
         _ => {
-            events.extend(introduced(scope, of_subagent, description));
+            events.extend(introduced(scope, of_subagent, description, above));
             return;
         }
     };
     events.splice(at..at, of_subagent);
 }
 
-/// The events of a Subagent between a start and an end that no Harness recorded.
+/// The events of a Subagent between a start and an end that no Harness recorded, with `description`.
+/// The Subagent `above` started it, or else the session's own agent.
 pub(super) fn introduced(
     scope: &SubagentScope,
     of_subagent: Vec<SessionEvent>,
     description: &str,
+    above: Option<&SubagentScope>,
 ) -> Vec<SessionEvent> {
-    let unrecorded = |timestamp: Option<Timestamp>, kind| SessionEvent {
-        timestamp,
-        event: Event::new(kind),
+    let unrecorded = |timestamp: Option<Timestamp>, kind| {
+        let mut event = Event::new(kind);
+        event.scope = above.cloned();
+        SessionEvent { timestamp, event }
     };
     let started = EventKind::SubagentStarted {
         subagent: scope.clone(),

@@ -264,6 +264,35 @@ fn sign_in_opens_the_tui_in_the_profiles_home_with_its_settings() {
 }
 
 #[test]
+fn headless_launch_writes_settings_where_the_arguments_have_agy_look() {
+    let adapter = AgyAdapter::new(
+        Path::new("/work"),
+        HeadlessSession::New { session_id: None },
+    )
+    .unwrap();
+    let mut request = HeadlessLaunchRequest::new_session("/work");
+    request.profile = LaunchProfile {
+        extra_args: vec!["--app-data-dir".to_owned(), "antigravity-acp".to_owned()],
+        home_dir: Some("/home/dev/.gemini-work".into()),
+        api_key: Some("secret-gemini-key".to_owned()),
+        auth_method: Some(AgyAuth::ApiKey),
+        ..LaunchProfile::default()
+    };
+    let spec = adapter.headless_launch_spec(&request).unwrap();
+    let paths: Vec<_> = spec.home_files.iter().map(|it| &it.relative_path).collect();
+    assert_eq!(paths, [Path::new("antigravity-acp/settings.json")]);
+
+    // Signing in starts the TUI without the profile's arguments.
+    let request = SignInLaunchRequest {
+        cwd: "/work".into(),
+        profile: request.profile,
+    };
+    let spec = adapter.sign_in_launch_spec(&request).unwrap();
+    let paths: Vec<_> = spec.home_files.iter().map(|it| &it.relative_path).collect();
+    assert_eq!(paths, [Path::new("antigravity-cli/settings.json")]);
+}
+
+#[test]
 fn headless_launch_writes_settings_and_env_without_exposing_api_key_in_json() {
     let adapter = AgyAdapter::new(
         Path::new("/work"),

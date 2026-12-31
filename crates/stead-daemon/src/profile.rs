@@ -390,20 +390,13 @@ impl Profiles {
     }
 }
 
-/// The argument of agy that names the directory in its home that it keeps everything in.
-pub(crate) const AGY_DATA_DIR_FLAG: &str = "--app-data-dir";
-
 /// The directory in the agy home `home` that `profile` has agy keep its conversations in, which is
-/// agy's own unless the profile's arguments name another. T3 Code names one.
+/// agy's own unless the profile's arguments name another. T3 Code names one. A Continuation key has
+/// only the home, so profiles that share a home have to name the same directory for a Thread to go
+/// on in its session under either.
 pub(crate) fn agy_data_dir(home: &Path, profile: Option<&HarnessProfile>) -> PathBuf {
     let args = profile.map_or(&[][..], |profile| &profile.settings.args);
-    let named = args.iter().enumerate().find_map(|(at, arg)| {
-        match arg.strip_prefix(AGY_DATA_DIR_FLAG)? {
-            "" => args.get(at + 1).map(String::as_str),
-            rest => rest.strip_prefix('='),
-        }
-    });
-    home.join(named.unwrap_or(stead_harness::agy::DATA_DIR))
+    home.join(stead_harness::agy::data_dir(args))
 }
 
 /// The program called `name` in the first directory of `path`, a PATH, that has it.
@@ -1020,9 +1013,15 @@ mod tests {
         for args in [
             &["--sandbox", "--app-data-dir", "antigravity-acp"][..],
             &["--app-data-dir=antigravity-acp"],
+            &["--app-data-dir", "other", "--app-data-dir=antigravity-acp"],
+            &["--app-data-dir=antigravity-acp", "--app-data-dir="],
         ] {
             assert_eq!(dir(args), Path::new("/home/agy/antigravity-acp"));
         }
+        assert_eq!(
+            dir(&["--app-data-dir=/elsewhere"]),
+            Path::new("/home/agy/antigravity-cli")
+        );
         let unknown = agy_data_dir(Path::new("/home/agy"), None);
         assert_eq!(unknown, Path::new("/home/agy/antigravity-cli"));
     }
