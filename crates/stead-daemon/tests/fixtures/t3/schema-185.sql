@@ -8,7 +8,8 @@
 -- 185 (v0.1.18), migrations 165-185 added indexes, triggers, search refreshes and columns on
 -- tables the reader does not touch; none altered the tables, columns or payload fields read here.
 -- Benign optional fields added by v0.1.18 (`lineage.workflowStep`, `pullRequests[].repositoryWebUrl`
--- and `pullRequests[].endedWatch`) appear on rows below so tests confirm they are ignored.
+-- and `pullRequests[].endedWatch`), plus the existing optional `forkedFrom.providerTurnId`, appear
+-- on rows below so tests confirm they are ignored.
 
 PRAGMA journal_mode = WAL;
 
