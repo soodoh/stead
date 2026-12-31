@@ -79,10 +79,12 @@ impl EditorFiles {
         if is_waiting || !self.folder.is_dir() {
             return;
         }
-        let failure = self.files.iter().find_map(|(path, contents)| {
-            let error = write_if_stale(path, contents).err()?;
-            Some(format!("{}: {error}", path.display()))
-        });
+        let mut failure = None;
+        for (path, contents) in &self.files {
+            if let Err(error) = write_if_stale(path, contents) {
+                failure.get_or_insert_with(|| format!("{}: {error}", path.display()));
+            }
+        }
         if let Some(reason) = &failure
             && failure != self.failure
         {

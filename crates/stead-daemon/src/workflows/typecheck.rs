@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use stead_engine::{LoadError, ModuleError};
 
 use super::editor::{self, CONFIG_NAME, DECLARATIONS_NAME};
 use super::status::{LoadFailure, Problem};
@@ -97,10 +98,22 @@ impl TypeCheck<'_> {
         upgrader: &Upgrader,
         is_stopping: &dyn Fn() -> bool,
     ) -> Result<(), LoadFailure> {
-        let files = files.map(|file| self.root.join(file));
-        let files: Vec<_> = std::iter::once(PathBuf::from(DECLARATIONS_NAME))
+        // JSON can't name a path that isn't UTF-8.
+        if self.root.to_str().is_none() {
+            let root = self.root.display();
+            return Err(LoadFailure::to_check(format!(
+                "`tsc` can't check a workflows folder with a non-UTF-8 path: {root}"
+            )));
+        }
+        let files = files.map(|file| {
+            let path = self.root.join(file).into_os_string().into_string();
+            path.map_err(|path| {
+                LoadError::Module(ModuleError::InvalidUtf8Path { path: path.into() })
+            })
+        });
+        let files = std::iter::once(Ok(DECLARATIONS_NAME.to_owned()))
             .chain(files)
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let config = json!({
             "compilerOptions": editor::compiler_options(),
             "files": files,

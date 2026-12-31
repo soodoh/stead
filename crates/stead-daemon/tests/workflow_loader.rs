@@ -157,9 +157,24 @@ fn a_type_error_refuses_every_change_until_it_is_mended_and_needs_you_says_where
     write(&home, "other.ts", &returning("other", "1"));
     let steady = home.start(home.options());
     wait_for_active(&steady, &["good", "other"]);
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let error_of_client = || {
+        let (_, records) = client.environment_index(index)?;
+        let mut items = records
+            .of_kind(needs_you::RECORD_KIND)
+            .map(|(_, item)| item);
+        Some(
+            items
+                .find(|item| item["kind"] == "workflow_load_error")
+                .cloned(),
+        )
+    };
 
     write(&home, "other.ts", &returning("other", "\"one\""));
     let error = wait_for_load_error(&steady, "TS2322");
+    let got = wait_for("the load error at the client", || error_of_client()?);
+    assert_eq!(got, error);
     let file = folder(&home).join("other.ts");
     assert_eq!(error["file"], json!(file));
     assert_eq!(error["line"], 2);
@@ -179,6 +194,9 @@ fn a_type_error_refuses_every_change_until_it_is_mended_and_needs_you_says_where
     write(&home, "other.ts", &returning("other", "1"));
     wait_for_active(&steady, &["better", "other"]);
     wait_for_no_load_error(&steady);
+    wait_for("the end of the load error at the client", || {
+        error_of_client()?.is_none().then_some(())
+    });
 }
 
 #[test]
@@ -204,6 +222,53 @@ fn a_workflow_that_type_checks_but_cannot_be_evaluated_is_refused_too() {
     write(&home, "bad.ts", &returning("bad", "1"));
     wait_for_active(&steady, &["bad", "good"]);
     wait_for_no_load_error(&steady);
+}
+
+#[test]
+fn an_error_thrown_outside_the_users_code_is_placed_where_the_users_code_led_to_it() {
+    let home = home();
+    write(&home, "bad.ts", &returning("good", "1"));
+    let steady = home.start(home.options());
+    wait_for_active(&steady, &["good"]);
+
+    let unnamed = "import { workflow } from \"stead\";\n\
+                   \n\
+                   export default workflow(\"\", {}, async () => {});\n";
+    let too_late = "import { daily, workflow } from \"stead\";\n\
+                    export default workflow(\"late\", {\n\
+                        triggers: [\n\
+                            daily(\"25:00\"),\n\
+                        ],\n\
+                    }, async () => {});\n";
+    let early = "import { step } from \"stead\"; \
+                 await step(\"early\", { returns: s.number() }, async () => 1);";
+    let after = |line: &str| format!("{}{line}\n", returning("good", "1"));
+    for (source, text, line) in [
+        (unnamed, "name", 3),
+        (too_late, "HH:MM", 4),
+        (&after(early), "outside a Run", 3),
+        (&after("JSON.parse(\"{\");"), "JSON", 3),
+        (&after("eval(\"{\");"), "unexpected token", 3),
+        (&after("eval(\"throw new Error('inside')\");"), "inside", 3),
+    ] {
+        write(&home, "bad.ts", source);
+        let error = wait_for_load_error(&steady, text);
+        assert_eq!(
+            error["file"],
+            json!(folder(&home).join("bad.ts")),
+            "{error}"
+        );
+        assert_eq!(error["line"], line, "{error}");
+        assert_eq!(error["errors"][0]["file"], "bad.ts", "{error}");
+        assert_eq!(error["errors"][0]["line"], line, "{error}");
+    }
+
+    // Nothing says which file an `import()` in an `eval` is from.
+    let hidden = after("await eval(\"import('./missing.ts')\");");
+    write(&home, "bad.ts", &hidden);
+    let error = wait_for_load_error(&steady, "missing.ts");
+    assert_eq!(error["file"], json!(folder(&home)), "{error}");
+    assert_eq!(error["errors"][0].get("file"), None, "{error}");
 }
 
 #[test]
@@ -447,6 +512,16 @@ fn a_type_check_that_could_not_run_is_tried_again_by_itself() {
 }
 
 #[test]
+fn an_editor_file_that_cannot_be_written_does_not_keep_the_other_one_from_it() {
+    let home = home();
+    write(&home, ".stead", "not a directory");
+    let steady = home.start(home.options());
+    write(&home, "first.ts", &returning("first", "1"));
+    wait_for_active(&steady, &["first"]);
+    assert!(folder(&home).join("tsconfig.json").is_file());
+}
+
+#[test]
 fn what_other_programs_leave_in_the_folder_does_not_refuse_the_workflows() {
     let home = home();
     // An editor's lock is a link to nowhere. A directory is where a file for editors goes.
@@ -457,6 +532,62 @@ fn what_other_programs_leave_in_the_folder_does_not_refuse_the_workflows() {
     let steady = home.start(home.options());
     wait_for_active(&steady, &["first"]);
     assert_eq!(load_error(&steady), None);
+}
+
+#[test]
+fn what_is_named_like_declarations_but_is_no_file_does_not_refuse_the_workflows() {
+    let home = home();
+    write(&home, "_lib/one.ts", "export const one = 1;\n");
+    write(&home, "globals.d.ts", "declare const fromGlobals: 7;\n");
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(target, folder(&home).join(name)).unwrap();
+    };
+    link("missing.d.ts", "dangling.d.ts");
+    link("_lib", "directory.d.ts");
+    let pipe = folder(&home).join("pipe.d.ts");
+    assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    // The declarations that are a file still count.
+    let checked = format!(
+        "{}export type Seven = typeof fromGlobals;\n",
+        returning("first", "1")
+    );
+    write(&home, "first.ts", &checked);
+    let steady = home.start(home.options());
+    wait_for_active(&steady, &["first"]);
+    assert_eq!(load_error(&steady), None);
+}
+
+/// macOS has no such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_that_is_not_utf_8_is_a_load_error_that_ends_with_it() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = home();
+    write(&home, "first.ts", &returning("first", "1"));
+    let steady = home.start(home.options());
+    wait_for_active(&steady, &["first"]);
+
+    let lib = folder(&home).join("_lib");
+    fs::create_dir(&lib).unwrap();
+    let declarations = lib.join(OsStr::from_bytes(b"bad\xff.d.ts"));
+    fs::write(&declarations, "").unwrap();
+    wait_for_load_error(&steady, "non-UTF-8 path in workflows folder");
+    fs::remove_file(&declarations).unwrap();
+    wait_for_no_load_error(&steady);
+
+    // The folder itself can have such a name behind a link.
+    let elsewhere = home.root().join(OsStr::from_bytes(b"dotfiles\xff"));
+    fs::rename(folder(&home), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder(&home)).unwrap();
+    steady.workflows().reload();
+    wait_for_load_error(&steady, "a workflows folder with a non-UTF-8 path");
+    fs::remove_file(folder(&home)).unwrap();
+    fs::rename(&elsewhere, folder(&home)).unwrap();
+    steady.workflows().reload();
+    wait_for_active(&steady, &["first"]);
+    wait_for_no_load_error(&steady);
 }
 
 #[test]

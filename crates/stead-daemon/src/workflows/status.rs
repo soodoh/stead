@@ -124,7 +124,7 @@ impl From<LoadError> for LoadFailure {
                 | ModuleError::ExternalImport { importer, .. }
                 | ModuleError::EscapesRoot { importer, .. }
                 | ModuleError::NotFound { importer, .. },
-            ) => Problem::in_file(importer, &error),
+            ) if is_users_module(importer) => Problem::in_file(importer, &error),
             LoadError::Module(ModuleError::Strip(strip)) => Problem::in_file(&strip.file, &error),
             LoadError::Module(_) => Problem::new(error.to_string()),
             LoadError::Definition(
@@ -136,7 +136,11 @@ impl From<LoadError> for LoadFailure {
             LoadError::DuplicateWorkflow { second_entry, .. } => {
                 Problem::in_file(second_entry, &error)
             }
-            LoadError::Script { entry, error } => match error.frames.first() {
+            LoadError::Script { entry, error } => match error
+                .frames
+                .iter()
+                .find(|frame| is_users_module(&frame.file))
+            {
                 Some(frame) => Problem {
                     line: frame.line,
                     column: frame.column,
@@ -147,6 +151,12 @@ impl From<LoadError> for LoadFailure {
         };
         problem.into()
     }
+}
+
+/// Whether a module that the engine names is a file of the user's. Those are all `.ts` files. The
+/// others are the `stead` module's, the engine's own and an `eval`'s, such as `<input>`.
+fn is_users_module(name: &str) -> bool {
+    name.ends_with(".ts")
 }
 
 /// Makes the Workflows that were `loaded` from `folder` the active ones and withdraws the load
