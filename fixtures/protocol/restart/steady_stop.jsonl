@@ -1,0 +1,18 @@
+{"step":"setup","about":"A steady_stop request (with or without all) is mutating and answered with steady_stopping before Steady closes connections with stopped_on_request.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"now":"2026-01-01T00:00:00.000Z","outcomes":[{"result":{"type":"steady_stopping"}},{"result":{"type":"steady_stopping"}}]}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"action","action":{"type":"request","body":{"type":"steady_stop"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398f"}}
+{"step":"client","frame":{"type":"request","id":1,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398f","body":{"type":"steady_stop"}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"steady_stopping"}}}
+{"step":"client_event","event":{"type":"response","request_id":1,"result":{"type":"steady_stopping"}}}
+{"step":"action","action":{"type":"request","body":{"type":"steady_stop","all":true},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398e"}}
+{"step":"client","frame":{"type":"request","id":2,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398e","body":{"type":"steady_stop","all":true}}}
+{"step":"server","frame":{"type":"response","id":2,"result":{"type":"steady_stopping"}}}
+{"step":"client_event","event":{"type":"response","request_id":2,"result":{"type":"steady_stopping"}}}
+{"step":"server_close_with_reason","reason":"stopped_on_request"}
+{"step":"server","frame":{"type":"close","reason":"stopped_on_request"}}
+{"step":"client_event","event":{"type":"closed","reason":"stopped_on_request"}}
+{"step":"server_closes"}
+{"step":"client_event","event":{"type":"disconnected"}}

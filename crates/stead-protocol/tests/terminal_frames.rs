@@ -628,3 +628,14 @@ fn open_items_layout_edit_mutates_and_round_trips_edited_and_conflict() {
         }),
     );
 }
+
+#[test]
+fn terminal_end_reason_stopped_by_user_round_trips() {
+    let reason = TerminalEndReason::StoppedByUser;
+    let golden = json!({ "type": "stopped_by_user" });
+    assert_eq!(serde_json::to_value(&reason).unwrap(), golden);
+    assert_eq!(
+        serde_json::from_value::<TerminalEndReason>(golden).unwrap(),
+        reason
+    );
+}

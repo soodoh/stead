@@ -92,7 +92,7 @@ use crate::stream::{
 use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
 use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
-use crate::{ControlFrame, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
+use crate::{CloseReason, ControlFrame, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
 
 mod queue;
 
@@ -591,6 +591,17 @@ where
     pub fn handle_broken_frame(&mut self, error: &ProtocolError) {
         if self.state != State::Closed {
             self.send(error.closing_frame());
+            self.close();
+        }
+    }
+
+    /// Closes the connection cleanly with `reason`, after every frame the client is still owed.
+    ///
+    /// Sends a [`ControlFrame::Close`] frame and then ends the session. Does nothing if the
+    /// session has already closed.
+    pub fn close_with_reason(&mut self, reason: CloseReason) {
+        if self.state != State::Closed {
+            self.send(ControlFrame::Close { reason });
             self.close();
         }
     }

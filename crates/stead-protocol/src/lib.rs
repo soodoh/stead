@@ -72,7 +72,7 @@ pub mod thread_log;
 pub mod usage_report;
 mod wire;
 
-pub use control::ControlFrame;
+pub use control::{CloseReason, ControlFrame};
 pub use wire::{
     Ed25519PublicKey, Ed25519Signature, Nonce, ParseWireValueError, Timestamp, Ulid, UuidV7,
 };

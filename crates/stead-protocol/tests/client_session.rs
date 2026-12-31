@@ -22,7 +22,7 @@ use stead_protocol::stream::{
 };
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId, TurnCause};
-use stead_protocol::{ControlFrame, Ed25519PublicKey, Ed25519Signature, Nonce, Ulid};
+use stead_protocol::{CloseReason, ControlFrame, Ed25519PublicKey, Ed25519Signature, Nonce, Ulid};
 
 fn build() -> Build {
     Build {
@@ -777,6 +777,45 @@ fn pinned_environment_id_rejects_a_mismatched_server_before_sending_hello_and_al
             outcome: Outcome::Result(ResponseBody::Pong),
         })]
     );
+}
+
+#[test]
+fn close_frame_emits_closed_event_without_stopping_reconnect() {
+    let mut session = open_session();
+    session.handle_frame(Frame::Control(ControlFrame::Close {
+        reason: CloseReason::StoppedOnRequest,
+    }));
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::Closed {
+            reason: CloseReason::StoppedOnRequest,
+        })]
+    );
+    assert!(!session.is_stopped());
+
+    // When the transport drops right after, Disconnected follows and reconnect works.
+    session.disconnected();
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::Disconnected)]
+    );
+    connect(&mut session);
+    assert!(session.is_open());
+
+    // A Close frame arriving during handshake also surfaces its reason.
+    session.disconnected();
+    drain(&mut session);
+    session.connected();
+    session.handle_frame(Frame::Control(ControlFrame::Close {
+        reason: CloseReason::StoppedOnRequest,
+    }));
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::Closed {
+            reason: CloseReason::StoppedOnRequest,
+        })]
+    );
+    assert!(!session.is_stopped());
 }
 
 #[test]

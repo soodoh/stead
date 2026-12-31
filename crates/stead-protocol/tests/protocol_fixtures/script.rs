@@ -135,7 +135,7 @@ use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ThreadId};
-use stead_protocol::{Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
+use stead_protocol::{CloseReason, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
 
 /// One parsed script.
 #[derive(Debug)]
@@ -344,6 +344,9 @@ pub enum Step {
     },
     NotificationClicked {
         click: NotificationClicked,
+    },
+    ServerCloseWithReason {
+        reason: CloseReason,
     },
     ClientEvent {
         event: Value,

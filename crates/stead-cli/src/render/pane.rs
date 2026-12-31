@@ -193,6 +193,7 @@ fn ending(reason: Option<&TerminalEndReason>) -> String {
         Some(TerminalEndReason::HolderLost) => "Ended with its holder".to_owned(),
         Some(TerminalEndReason::IdleTimeout) => "Ended after 10 minutes unseen".to_owned(),
         Some(TerminalEndReason::Closed) => "Closed".to_owned(),
+        Some(TerminalEndReason::StoppedByUser) => "Stopped by user".to_owned(),
         _ => "Ended".to_owned(),
     }
 }

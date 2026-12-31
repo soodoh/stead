@@ -111,12 +111,11 @@ fn hold_pending_after_probe(
     Ok(true)
 }
 
-/// Ends everything that a Thread does, along with its Harness's process. The messages that the
-/// agent hasn't read are over too, but one that is sent from now on goes to the next process.
-pub(super) fn end_all(
+/// Holds the Thread's queue, clears pending turn notifications, auto-resume notes, unsent
+/// messages, and outbox, and marks its mapping state as stopping by the user.
+pub(crate) fn prepare_end_all(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     queue::hold(tx, thread_id, now)?;
@@ -125,7 +124,18 @@ pub(super) fn end_all(
     db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
     messages::end_never_sent(tx, thread_id, now)?;
     outbox::clear(tx, thread_id)?;
-    harness_sessions::update_mapping(tx, thread_id, MappingState::stop)?;
+    harness_sessions::update_mapping(tx, thread_id, MappingState::stop)
+}
+
+/// Ends everything that a Thread does, along with its Harness's process. The messages that the
+/// agent hasn't read are over too, but one that is sent from now on goes to the next process.
+pub(super) fn end_all(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    prepare_end_all(tx, thread_id, now)?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {
         // Its runner ends it.
         tx.wake_harness(thread_id);

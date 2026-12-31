@@ -192,6 +192,7 @@ pub fn run(script: &Script) -> Result<(), String> {
             | Step::TerminalOutput { .. }
             | Step::OtherViewResizes { .. }
             | Step::NotificationClicked { .. }
+            | Step::ServerCloseWithReason { .. }
             | Step::Action {
                 action: Action::AdvanceClock { .. },
             } => {}

@@ -61,6 +61,7 @@ pub use options::{
     rename_profile, set as set_options, settle_pending_switch,
 };
 pub use rewind::{RewindPoint, rewind, rewind_before, rewind_with_files};
+pub(crate) use stop::prepare_end_all;
 pub use stop::stop;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
