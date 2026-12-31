@@ -88,7 +88,8 @@ fn format_for(media_type: &str) -> Option<(ImageFormat, &'static str)> {
 /// lock; `Runner` itself runs on a per-Thread OS thread rather than a shared async runtime) with
 /// bounded memory, applies EXIF orientation, shrinks to fit within [`MAX_SIDE`] and
 /// [`MAX_IMAGE_BYTES`], and converts TIFF/BMP (or oversized PNG/WebP/GIF) to a format Harnesses
-/// accept. AVIF and HEIC are excluded because decoding them requires native C codecs.
+/// accept. Unsupported formats (such as AVIF and HEIC, whose decoders require native C codecs)
+/// return an error so the caller sends the original path with a notice.
 pub(crate) fn shrink(media_type: &str, bytes: Vec<u8>) -> Result<ShrunkImage, ShrinkError> {
     let Some((format, canonical)) = format_for(media_type) else {
         return Err(ShrinkError::new(format!(

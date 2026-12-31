@@ -346,9 +346,10 @@ pub(crate) fn may_embed(command: &Command) -> bool {
 }
 
 /// Puts the images and PDFs of the messages among `commands` into them, as far as the Harness and
-/// its model take them and they fit. Supported images are decoded, oriented, shrunk, and converted
-/// before checking the message budget or handing them to the adapter; the stored original never
-/// changes. Returns warning notices for images that couldn't be decoded and were left as paths.
+/// its model take them and they fit. Images are decoded, oriented, shrunk, and converted before
+/// checking the message budget or handing them to the adapter; the stored original never changes.
+/// Returns warning notices for images that couldn't be decoded (including unsupported formats) and
+/// were left as paths.
 pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) -> Vec<String> {
     let mut notices = Vec::new();
     for command in commands {
@@ -399,12 +400,17 @@ fn embed_file(
     media_type: &str,
     room: usize,
 ) -> io::Result<EmbedOutcome> {
-    if shrink::is_supported(media_type) {
+    if media_type.starts_with("image/") {
         if room <= AROUND_A_FILE || !adapter_takes_image(adapter, media_type) {
             return Ok(EmbedOutcome::LeaveAsPath);
         }
-        let Some(contents) = read_bounded(path, MAX_ATTACHMENT_LEN)? else {
-            return Ok(EmbedOutcome::LeaveAsPath);
+        let contents = if shrink::is_supported(media_type) {
+            let Some(contents) = read_bounded(path, MAX_ATTACHMENT_LEN)? else {
+                return Ok(EmbedOutcome::LeaveAsPath);
+            };
+            contents
+        } else {
+            Vec::new()
         };
         let shrunk = match shrink::shrink(media_type, contents) {
             Ok(shrunk) => shrunk,

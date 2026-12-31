@@ -1064,3 +1064,98 @@ fn a_corrupt_image_is_sent_as_its_path_with_a_notice() {
     assert_eq!(prompt["message"], format!("[broken.png]\n{path}"));
     assert_eq!(prompt.get("images"), None);
 }
+
+#[test]
+fn avif_and_heic_are_sent_as_paths_with_a_notice_to_image_harnesses_and_without_to_others() {
+    let cases = [
+        (
+            "photo.avif",
+            "image/avif",
+            b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00".as_slice(),
+        ),
+        (
+            "photo.heic",
+            "image/heic",
+            b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00".as_slice(),
+        ),
+    ];
+
+    for (name, media_type, bytes) in cases {
+        // Claude takes native images, so undecodable AVIF/HEIC falls back to its path + notice.
+        let home = Home::new();
+        FakeClaude::install(&home, &turns(&["Seen"]));
+        let _steady = start(&home);
+        let thread = Follower::of_a_new_thread(&home);
+        let file = upload(&thread.client, name, bytes);
+        assert_eq!(file.media_type, media_type);
+        send(&thread, name, &[&file]);
+        let items = thread.wait_for_turns(1);
+        let path = path_of(&thread.client, &file).unwrap();
+        assert_eq!(
+            claude_was_sent(&home),
+            [
+                json!({ "type": "text", "text": name }),
+                json!({ "type": "text", "text": mention(&path) }),
+            ]
+        );
+        let notices = notices_of(&items);
+        assert_eq!(notices.len(), 1, "{name}: {notices:?}");
+        assert_eq!(notices[0].0, NoticeLevel::Warning);
+        assert!(notices[0].1.contains(media_type), "{name}: {notices:?}");
+
+        // Image-capable ACP accepts any `image/*` natively, so it must still get path + notice.
+        for takes_images in [true, false] {
+            let home = Home::new();
+            let mut scenario = Scenario::acp_v1().with_turn(says("Seen"));
+            scenario.acp.supports_image = takes_images;
+            let scenario_file = home.root().join("scenario.json");
+            scenario.write_to_file(&scenario_file).unwrap();
+            let steady = Path::new(env!("CARGO_BIN_EXE_steady"));
+            let (agent, log) = (home.root().join("agent"), home.root().join("stdin.jsonl"));
+            write_script(
+                &agent,
+                &format!(
+                    r#"exec "{}" --scenario "{}" --stdin-log "{}" "$@""#,
+                    steady.with_file_name("stead-fake-harness").display(),
+                    scenario_file.display(),
+                    log.display(),
+                ),
+            );
+            home.configure(&format!(
+                "[profiles.agent]\nharness = \"acp\"\nbinary_path = \"{}\"\n",
+                agent.display()
+            ));
+            let _steady = start(&home);
+            let thread =
+                Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("agent")));
+            let file = upload(&thread.client, name, bytes);
+            assert_eq!(file.media_type, media_type);
+            send(&thread, name, &[&file]);
+            let items = thread.wait_for_turns(1);
+            let path = path_of(&thread.client, &file).unwrap();
+            let log = read_complete_stdin_log(&log).unwrap();
+            let sent = &log
+                .iter()
+                .find(|entry| entry.raw["method"] == "session/prompt")
+                .unwrap()
+                .raw["params"]["prompt"];
+            assert_eq!(sent[0], json!({ "type": "text", "text": name }));
+            assert_eq!(
+                sent[1]["type"], "resource_link",
+                "{name} takes={takes_images}: {sent}"
+            );
+            assert_eq!(sent[1]["uri"], format!("file://{}", path.display()));
+            let notices: Vec<_> = notices_of(&items)
+                .into_iter()
+                .filter(|(_, text)| text.contains("decode"))
+                .collect();
+            if takes_images {
+                assert_eq!(notices.len(), 1, "{name}: {notices:?}");
+                assert_eq!(notices[0].0, NoticeLevel::Warning);
+                assert!(notices[0].1.contains(media_type), "{name}: {notices:?}");
+            } else {
+                assert!(notices.is_empty(), "{name}: {notices:?}");
+            }
+        }
+    }
+}
