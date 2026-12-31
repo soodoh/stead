@@ -6,6 +6,7 @@ mod needs;
 mod output;
 mod project;
 mod secret;
+mod terminal;
 mod thread;
 mod turn;
 
@@ -26,6 +27,7 @@ pub use needs::NeedsCommand;
 pub use project::{ProjectCommand, ProjectTarget};
 pub use secret::SecretCommand;
 use stead_protocol::Ulid;
+pub use terminal::TerminalCommand;
 pub use thread::{AccessLevelArg, OriginArg, PlanModeArg, SearchKindArg, Target, ThreadCommand};
 
 macro_rules! exit_codes_help {
@@ -149,6 +151,9 @@ pub enum Command {
     /// Manage Threads: create, list, message, control, inspect and search.
     #[command(subcommand)]
     Thread(ThreadCommand),
+    /// Open, list, restart and close the Terminals that the user sees in a Thread.
+    #[command(subcommand)]
+    Terminal(TerminalCommand),
     /// Manage Projects: list, add, clone, rename, move, remove and delete.
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -279,6 +284,7 @@ fn connect_and_run(
     let mut link = Link::new(client, timeout);
     match command {
         Command::Thread(command) => thread::run(command, cli, &mut link, stdout),
+        Command::Terminal(command) => terminal::run(command, cli, &mut link, stdout),
         Command::Project(command) => project::run(command, cli, &mut link, stdout),
         Command::Needs(command) => needs::run(command, cli, &mut link, stdout),
         Command::Config(args) => config::run_env(args, cli, &mut link, stdout),

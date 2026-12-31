@@ -9,6 +9,21 @@ use stead_protocol::{Timestamp, Ulid};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// `word` as one word of a command line, for a POSIX shell and for fish alike.
+pub(crate) fn shell_quoted(word: &str) -> String {
+    let mut quoted = String::from("'");
+    for character in word.chars() {
+        match character {
+            // Between quotes, only fish would take it for an escape.
+            '\\' => quoted.push_str(r"'\\'"),
+            '\'' => quoted.push_str(r"'\''"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// How a Turn ended, in words.
 pub(crate) fn outcome_name(outcome: TurnOutcome) -> &'static str {
     match outcome {
