@@ -5,7 +5,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -111,22 +111,49 @@ impl Sink for FakeSink {
     }
 }
 
-/// A holder that Steady has no record of, running `sleep`.
-fn orphan(home: &Home, id: &str) -> (PathBuf, u32) {
+/// A holder that Steady has no record of, running `binary`.
+fn orphan(home: &Home, id: &str, binary: &str, args: &[&str]) -> (PathBuf, u32) {
     let runtime = home.paths().runtime;
     let state = home.paths().state;
     let id = HolderId::new(id).unwrap();
     let paths = HolderPaths::from_dirs(&runtime, &state, &id);
     let socket = paths.socket.clone();
-    let request = HolderSpawnRequest::new(
-        env!("CARGO_BIN_EXE_steady"),
-        id,
-        paths,
-        SpawnSpec::new("/bin/sleep", "/").arg("600"),
-    );
+    let spawn = args
+        .iter()
+        .fold(SpawnSpec::new(binary, "/"), |spawn, arg| spawn.arg(*arg));
+    let request = HolderSpawnRequest::new(env!("CARGO_BIN_EXE_steady"), id, paths, spawn);
     let (client, spawned) = HolderClient::spawn(&request).unwrap();
     client.close();
     (socket, spawned.pid)
+}
+
+/// Makes a repository a Project.
+fn add_project(home: &Home, client: &Client) {
+    let repository = home.root().join("repository");
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&repository)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let add = client.request(RequestBody::ProjectAdd {
+        path: repository.to_str().unwrap().to_owned(),
+        title: None,
+    });
+    assert!(matches!(
+        outcome(client, add),
+        Outcome::Result(ResponseBody::ProjectAdded { .. })
+    ));
+}
+
+/// Runs `steady doctor` on `home`.
+fn steady_doctor(home: &Home) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_steady"))
+        .arg("doctor")
+        .env_clear()
+        .env("STEAD_HOME", home.root())
+        .output()
+        .unwrap()
 }
 
 /// Ends the holder on a socket when a test is done with it, whether or not it passed.
@@ -253,21 +280,7 @@ fn doctor_warns_of_a_missing_github_login_once_there_is_a_project() {
     let (client, _) = home.connect();
     assert_eq!(doctor(&client).github_login, None);
 
-    let repository = home.root().join("repository");
-    let init = Command::new("git")
-        .args(["init", "--quiet"])
-        .arg(&repository)
-        .status()
-        .unwrap();
-    assert!(init.success());
-    let add = client.request(RequestBody::ProjectAdd {
-        path: repository.to_str().unwrap().to_owned(),
-        title: None,
-    });
-    assert!(matches!(
-        outcome(&client, add),
-        Outcome::Result(ResponseBody::ProjectAdded { .. })
-    ));
+    add_project(&home, &client);
 
     let report = doctor(&client);
     assert_eq!(report.github_login, Some(false));
@@ -301,18 +314,7 @@ fn doctor_takes_gh_token_for_a_github_login() {
         ..options(&home)
     });
     let (client, _) = home.connect();
-    let repository = home.root().join("repository");
-    let init = Command::new("git")
-        .args(["init", "--quiet"])
-        .arg(&repository)
-        .status()
-        .unwrap();
-    assert!(init.success());
-    let add = client.request(RequestBody::ProjectAdd {
-        path: repository.to_str().unwrap().to_owned(),
-        title: None,
-    });
-    outcome(&client, add);
+    add_project(&home, &client);
 
     assert_eq!(doctor(&client).github_login, Some(true));
 }
@@ -377,16 +379,7 @@ fn steady_doctor_prints_the_report_of_the_running_steady() {
     let home = Home::new();
     home.configure("keep_awake = \"yes\"\n");
     install(&home, "claude", "echo '2.1.348 (Claude Code)'");
-    let run = || {
-        Command::new(env!("CARGO_BIN_EXE_steady"))
-            .arg("doctor")
-            .env_clear()
-            .env("STEAD_HOME", home.root())
-            .output()
-            .unwrap()
-    };
-
-    let stopped = run();
+    let stopped = steady_doctor(&home);
     assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
     let stderr = String::from_utf8(stopped.stderr).unwrap();
     assert!(stderr.contains("isn't running"), "{stderr}");
@@ -397,7 +390,7 @@ fn steady_doctor_prints_the_report_of_the_running_steady() {
         build: build::current(),
         ..options(&home)
     });
-    let running = run();
+    let running = steady_doctor(&home);
     assert_eq!(running.status.code(), Some(0), "{running:?}");
     let stdout = String::from_utf8(running.stdout).unwrap();
     // The warnings come first.
@@ -427,7 +420,7 @@ fn holders_list_has_each_holder_and_the_orphans_and_holder_kill_signals_one() {
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
     wait_for("the prompt", || claude.was_sent("Go").then_some(()));
-    let (socket, orphan_holder) = orphan(&home, "lost-and-found");
+    let (socket, orphan_holder) = orphan(&home, "lost-and-found", "/bin/sleep", &["600"]);
     let _end = EndOnDrop(socket.clone());
 
     let listed = holders(&client);
@@ -506,6 +499,43 @@ fn an_orphan_socket_that_nothing_answers_on_is_listed_and_can_be_removed() {
     assert_eq!(listed[0].child_pid, None);
     assert_eq!(kill(&client, "stale", HolderSignal::Kill), killed());
     assert!(!socket.exists());
+}
+
+#[test]
+fn steady_doctor_names_the_binary_that_a_profile_does_not_find() {
+    let home = Home::new();
+    home.configure("[profiles.gone]\nharness = \"pi\"\nbinary_path = \"/nowhere/pi\"\n");
+    let _steady = home.start(Options {
+        build: build::current(),
+        ..options(&home)
+    });
+
+    let output = steady_doctor(&home);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("profile gone: missing: /nowhere/pi"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn an_orphan_ends_with_a_child_that_takes_its_time() {
+    let home = Home::new();
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let ready = home.root().join("ready");
+    let script = format!(
+        "trap 'sleep 3; exit' TERM; : > '{}'; while :; do sleep 0.1; done",
+        ready.display()
+    );
+    let (socket, _) = orphan(&home, "slow", "/bin/sh", &["-c", &script]);
+    let _end = EndOnDrop(socket.clone());
+    wait_for("the trap", || ready.exists().then_some(()));
+
+    assert_eq!(kill(&client, "slow", HolderSignal::Terminate), killed());
+
+    wait_for("the end of the orphan", || (!socket.exists()).then_some(()));
 }
 
 /// The `caffeinate` or `systemd-inhibit` on Steady's PATH, which notes each run.

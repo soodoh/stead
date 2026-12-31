@@ -73,6 +73,13 @@ pub enum HolderState {
     Incompatible,
 }
 
+impl HolderState {
+    /// Whether Steady expects nothing more of the holder.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Exited | Self::Lost)
+    }
+}
+
 /// A holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holder {

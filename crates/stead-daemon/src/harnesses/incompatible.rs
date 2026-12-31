@@ -80,7 +80,7 @@ fn kill(pid: libc::pid_t) -> io::Result<()> {
 
 /// The processes that `parent` started.
 #[cfg(target_os = "linux")]
-fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+pub(crate) fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     let mut children = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let name = entry?.file_name();
@@ -103,7 +103,7 @@ fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
 
 /// The processes that `parent` started.
 #[cfg(target_os = "macos")]
-fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+pub(crate) fn children(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
     // A holder has one.
     let mut children: [libc::pid_t; 64] = [0; 64];
     let len = std::mem::size_of_val(&children) as libc::c_int;

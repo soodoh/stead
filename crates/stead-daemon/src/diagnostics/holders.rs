@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::thread;
 
 use stead_holder::client::HolderClient;
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -25,9 +25,6 @@ use super::processes::{self, Process};
 use crate::database::holders::{self, Holder};
 use crate::listener::peer_pid;
 
-/// How long `holder_kill` waits for an orphan's child to end, before it leaves the holder as it is.
-const ORPHAN_END_TIMEOUT: Duration = Duration::from_secs(2);
-
 impl Diagnostics {
     /// The holders that Steady knows, in the order of their ids, and then the orphans. One that
     /// is recorded as ended and that nothing answers for is gone, and isn't among them.
@@ -36,30 +33,19 @@ impl Diagnostics {
         // is never taken for an orphan.
         let mut sockets = self.sockets();
         let recorded = self.database.read(holders::all)?;
-        let processes = self.processes().unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot list the processes");
-            Vec::new()
-        });
         let mut listed = Vec::new();
         for holder in recorded {
             sockets.remove(holder.id.as_str());
             let pid = listener_of(&holder.paths.socket);
-            let is_over = matches!(
-                holder.state,
-                holders::HolderState::Exited | holders::HolderState::Lost
-            );
-            if is_over && pid.is_none() {
+            if holder.state.is_over() && pid.is_none() {
                 continue;
             }
-            listed.push(info(
-                holder.id.as_str(),
-                Some(&holder),
-                pid.and_then(|pid| child_of(&processes, pid)),
-            ));
+            let child = pid.and_then(|pid| self.listed_child(pid));
+            listed.push(info(holder.id.as_str(), Some(&holder), child.as_ref()));
         }
         for (id, socket) in sockets {
-            let child = listener_of(&socket).and_then(|pid| child_of(&processes, pid));
-            listed.push(info(&id, None, child));
+            let child = listener_of(&socket).and_then(|pid| self.listed_child(pid));
+            listed.push(info(&id, None, child.as_ref()));
         }
         Ok(listed)
     }
@@ -86,36 +72,36 @@ impl Diagnostics {
         };
         let Some(pid) = listener_of(&socket) else {
             // An orphan that nothing answers for leaves only its socket.
-            if recorded.is_none() && is_socket(&socket) {
+            if recorded.is_none() && is_stale(&socket) {
                 return Ok(sent(fs::remove_file(&socket)));
             }
             return Ok(unknown("there is none with that id"));
         };
         // Steady reads a holder that it still expects something of, which a second connection
         // would put an end to.
-        let is_read = recorded.is_some_and(|holder| {
-            !matches!(
-                holder.state,
-                holders::HolderState::Exited | holders::HolderState::Lost
-            )
-        });
+        let is_read = recorded.is_some_and(|holder| !holder.state.is_over());
         if !is_read && end_unread(&socket, signal) {
             return Ok(Outcome::Result(ResponseBody::HolderKilled));
         }
-        let child = self
-            .processes()
-            .map(|processes| child_of(&processes, pid).cloned());
-        Ok(match child {
+        Ok(match self.child(pid) {
             Ok(Some(child)) => sent(send(child.pid, signal)),
             Ok(None) => unknown("its child has ended"),
             Err(error) => sent(Err(error)),
         })
     }
 
-    /// Every process. Listing them can start a program.
-    fn processes(&self) -> io::Result<Vec<Process>> {
+    /// The child of the holder `pid`. Looking for it can start a program.
+    fn child(&self, pid: u32) -> io::Result<Option<Process>> {
         let _starting = self.upgrader.hold_off();
-        processes::all()
+        processes::child_of(pid)
+    }
+
+    /// The child of the holder `pid`, for a list, which does without it when it can't be found.
+    fn listed_child(&self, pid: u32) -> Option<Process> {
+        self.child(pid).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot find a holder's child");
+            None
+        })
     }
 
     /// The holder sockets in the runtime directory, by the ids of their holders.
@@ -139,17 +125,20 @@ fn is_socket(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
+/// Whether nothing listens on the socket at `path` any more. Another failure to connect says
+/// nothing of that.
+fn is_stale(path: &Path) -> bool {
+    is_socket(path)
+        && UnixStream::connect(path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+}
+
 /// The pid of the holder that listens on `socket`, if one does.
 fn listener_of(socket: &Path) -> Option<u32> {
     let stream = UnixStream::connect(socket).ok()?;
     u32::try_from(peer_pid(&stream).ok()?)
         .ok()
         .filter(|&pid| pid > 1)
-}
-
-/// A holder's child, which is its only one.
-fn child_of(processes: &[Process], holder: u32) -> Option<&Process> {
-    processes.iter().find(|process| process.parent == holder)
 }
 
 fn info(id: &str, holder: Option<&Holder>, child: Option<&Process>) -> HolderInfo {
@@ -182,10 +171,10 @@ fn info(id: &str, holder: Option<&Holder>, child: Option<&Process>) -> HolderInf
     }
 }
 
-/// Signals the child of a holder that Steady doesn't read, and if that ends it, takes note of
-/// its exit, which ends the holder. Returns `false` when the holder can't be spoken to.
+/// Signals the child of a holder that Steady doesn't read, and reads the holder from then on, so
+/// that it ends once its child has. Returns `false` when the holder can't be spoken to.
 fn end_unread(socket: &Path, signal: HolderSignal) -> bool {
-    let Ok(mut holder) = HolderClient::connect(socket) else {
+    let Ok(holder) = HolderClient::connect(socket) else {
         return false;
     };
     let signal = match signal {
@@ -197,28 +186,28 @@ fn end_unread(socket: &Path, signal: HolderSignal) -> bool {
     if holder.signal(signal).is_err() || holder.read_from(Seq::default()).is_err() {
         return false;
     }
-    let deadline = Instant::now() + ORPHAN_END_TIMEOUT;
-    // The holder closes the connection once its spool is gone.
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match holder.next_message_timeout(left) {
-            Ok(Some(HolderMessage::Record(record))) => {
-                if matches!(record.record, Record::Exit { .. })
-                    && holder.acknowledge(record.seq).is_err()
-                {
-                    break;
-                }
+    // The child may take its time, or go on, as after an interrupt, so nothing waits for it here.
+    // A later `holder_kill` connects anew, which takes this connection's place.
+    thread::Builder::new()
+        .name("steady-orphan".to_owned())
+        .spawn(move || see_out(holder))
+        .is_ok()
+}
+
+/// Reads a holder until it closes the connection, which it does once its exit is taken note of.
+fn see_out(mut holder: HolderClient) {
+    while let Ok(Some(message)) = holder.next_message() {
+        let asked = match message {
+            HolderMessage::Record(record) if matches!(record.record, Record::Exit { .. }) => {
+                holder.acknowledge(record.seq)
             }
-            Ok(Some(HolderMessage::CursorOutOfRange { acknowledged, .. })) => {
-                if holder.read_from(acknowledged).is_err() {
-                    break;
-                }
-            }
-            Ok(Some(_)) => {}
-            // The child goes on, as it may after an interrupt.
-            Ok(None) | Err(_) => break,
+            HolderMessage::CursorOutOfRange { acknowledged, .. } => holder.read_from(acknowledged),
+            _ => continue,
+        };
+        if asked.is_err() {
+            return;
         }
     }
-    true
 }
 
 /// Sends `signal` to the process group that `pid` leads, or else to `pid` alone.

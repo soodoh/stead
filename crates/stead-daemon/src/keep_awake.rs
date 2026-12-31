@@ -51,6 +51,14 @@ impl Lease {
         Suspended { _held: held }
     }
 
+    fn hold(&self, start: impl FnOnce() -> io::Result<Child>) {
+        self.held().hold(start);
+    }
+
+    fn release(&self) {
+        self.held().release();
+    }
+
     fn held(&self) -> MutexGuard<'_, Held> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -176,7 +184,7 @@ fn run(context: &Context, Notifications(woken): &Notifications, stopping: &Atomi
             break;
         }
     }
-    context.upgrader.awake().held().release();
+    context.upgrader.awake().release();
 }
 
 fn reconcile(context: &Context) {
@@ -195,16 +203,12 @@ fn reconcile(context: &Context) {
                 false
             });
     if !wanted {
-        context.upgrader.awake().held().release();
+        context.upgrader.awake().release();
         return;
     }
     // An upgrade would hand a child that is being started the descriptors.
     let _starting = context.upgrader.hold_off();
-    context
-        .upgrader
-        .awake()
-        .held()
-        .hold(|| start(&context.variables));
+    context.upgrader.awake().hold(|| start(&context.variables));
 }
 
 /// Starts the program that keeps the machine awake until it is ended.

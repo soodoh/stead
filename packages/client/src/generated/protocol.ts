@@ -273,7 +273,7 @@ settings: string,
 log: string, };
 
 /**
- * Steady's health, as `steady doctor` and `stead doctor` print it.
+ * Steady's health, which `steady doctor` prints.
  */
 export type DoctorReport = { 
 /**

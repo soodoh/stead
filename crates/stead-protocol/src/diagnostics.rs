@@ -10,7 +10,7 @@ use crate::settings::SettingsStatus;
 use crate::terminal::TerminalId;
 use crate::thread_log::ThreadId;
 
-/// Steady's health, as `steady doctor` and `stead doctor` print it.
+/// Steady's health, which `steady doctor` prints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DoctorReport {
@@ -138,7 +138,8 @@ pub enum NotificationBackendState {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServicePlacement {
-    /// In a unit of the systemd user manager.
+    /// In a unit of the systemd user manager, which need not be one of its own: a Steady that was
+    /// started from a terminal is in that terminal's.
     Systemd {
         /// The unit, such as a `.service` or a transient `.scope`.
         unit: String,

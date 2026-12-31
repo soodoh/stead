@@ -130,11 +130,13 @@ fn write_report(text: &mut String, report: &DoctorReport) -> std::fmt::Result {
     write_section(text, "web push", report.web_push.as_ref())
 }
 
-/// A Harness that is there, with each profile that runs something else.
+/// A Harness that is there or that the settings have a profile of, with each profile that runs
+/// something else.
 fn write_harness(text: &mut String, harness: &HarnessInfo) -> std::fmt::Result {
-    let HarnessBinary::Found { .. } = harness.binary else {
+    let is_missing = matches!(harness.binary, HarnessBinary::Missing { .. });
+    if is_missing && !harness.profiles.iter().any(|profile| profile.configured) {
         return Ok(());
-    };
+    }
     let tested = harness.tested_versions.as_deref().unwrap_or("none");
     let describe = |binary: &HarnessBinary| match binary {
         HarnessBinary::Found {
@@ -153,7 +155,7 @@ fn write_harness(text: &mut String, harness: &HarnessInfo) -> std::fmt::Result {
     };
     writeln!(text, "  {}: {}", harness.name, describe(&harness.binary))?;
     for profile in &harness.profiles {
-        if profile.binary != harness.binary {
+        if profile.binary != harness.binary || is_missing && profile.configured {
             let binary = describe(&profile.binary);
             writeln!(text, "    profile {}: {binary}", profile.slug)?;
         }

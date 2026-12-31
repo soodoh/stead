@@ -24,5 +24,5 @@ Because of this, Steady is **crash-only**. Every start is a recovery, and an upg
   - On systemd, each holder runs in its own transient scope with no `PartOf=`, because `setsid` doesn't leave a cgroup.
   - Under launchd, the plist sets `AbandonProcessGroup`.
   - In a container, Steady runs in a restart loop under tini, so a Steady crash never takes down the container. Recreating the container, as an image upgrade does, still ends every holder.
-  - `stead stop --all` is the only command that kills holders.
+  - `stead stop --all` is the only command that kills every holder. A `holder_kill` request ends one that the user chose.
 - Each live object costs one extra process. A Terminal's holder takes a few MB for 10k lines of scrollback.
