@@ -1,10 +1,12 @@
 import {
 	type Build,
 	Client,
+	type ClientAuth,
 	type ClientConfig,
 	type ClientEvent,
 	type ClientKind,
 	type Cursor,
+	type DeviceSigner,
 	decodeFrame,
 	encodeFrame,
 	PROTOCOL_MAJOR,
@@ -13,8 +15,11 @@ import {
 	type TerminalId,
 	type TerminalSize,
 	type ThreadId,
+	type Ulid,
 	type UuidV7,
+	webCryptoSigner,
 } from "../src/index.ts";
+import { fromHex, importTestKey } from "./ed25519.ts";
 import { ManualClock } from "./manual-clock.ts";
 import {
 	createInMemoryTransport,
@@ -22,11 +27,19 @@ import {
 	type InMemoryTransport,
 } from "./memory-transport.ts";
 
+/** How a script's client authenticates. A `private_key` is a raw Ed25519 seed in hex. */
+type AuthSetup =
+	| { type: "local" }
+	| { type: "device"; device_id: Ulid; private_key: string }
+	| { type: "pair"; code: string; device_name: string; private_key: string };
+
 interface ClientSetup {
 	protocol_major?: number;
 	build?: Build;
 	capabilities?: string[];
 	client_kind?: ClientKind;
+	auth?: AuthSetup;
+	pinned_environment_id?: Ulid;
 }
 
 interface ServerSetup {
@@ -218,9 +231,58 @@ function decodeClientControlFrame(
 	}
 }
 
-/** The bytes a script spells as lowercase hex. */
-function fromHex(hex: string): Uint8Array {
-	return new Uint8Array(Buffer.from(hex, "hex"));
+/** A signer that lets the runner wait until the client has used every signature it asked for. */
+class SettlingSigner implements DeviceSigner {
+	private readonly signer: DeviceSigner;
+	private pending: Promise<unknown> = Promise.resolve();
+
+	constructor(signer: DeviceSigner) {
+		this.signer = signer;
+	}
+
+	get publicKey() {
+		return this.signer.publicKey;
+	}
+
+	sign(message: Uint8Array<ArrayBuffer>) {
+		const signature = this.signer.sign(message);
+		this.pending = signature;
+		return signature;
+	}
+
+	async settled(): Promise<void> {
+		await this.pending;
+		// The client's own reactions to the signature all run before the next macrotask.
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+}
+
+async function signerFor(
+	auth: AuthSetup | undefined,
+): Promise<SettlingSigner | undefined> {
+	if (auth === undefined || auth.type === "local") {
+		return undefined;
+	}
+	const keys = await importTestKey(auth.private_key);
+	return new SettlingSigner(await webCryptoSigner(keys));
+}
+
+function clientAuth(
+	auth: AuthSetup | undefined,
+	signer: DeviceSigner | undefined,
+): ClientAuth {
+	if (auth === undefined || auth.type === "local" || signer === undefined) {
+		return { type: "local" };
+	}
+	if (auth.type === "device") {
+		return { type: "device", deviceId: auth.device_id, signer };
+	}
+	return {
+		type: "pair",
+		code: auth.code,
+		deviceName: auth.device_name,
+		signer,
+	};
 }
 
 /** `event` as a script spells it, with its Terminal bytes in lowercase hex. */
@@ -241,16 +303,18 @@ function asScripted(event: ClientEvent): unknown {
  * Plays `script` in client mode against `Client` over an in-memory transport.
  * Returns `undefined` on success, or an error string describing the first divergence.
  */
-export function playScriptAgainstClient(
+export async function playScriptAgainstClient(
 	script: FixtureScript,
-): string | undefined {
+): Promise<string | undefined> {
 	const clientSetup = script.setup.client;
+	const signer = await signerFor(clientSetup?.auth);
 	const config: ClientConfig = {
 		protocolMajor: clientSetup?.protocol_major ?? PROTOCOL_MAJOR,
 		build: clientSetup?.build ?? script.setup.server.build,
 		capabilities: clientSetup?.capabilities ?? [],
 		clientKind: clientSetup?.client_kind ?? "stead",
-		auth: { type: "local" },
+		auth: clientAuth(clientSetup?.auth, signer),
+		pinnedEnvironmentId: clientSetup?.pinned_environment_id,
 	};
 
 	const clock = new ManualClock();
@@ -285,6 +349,7 @@ export function playScriptAgainstClient(
 					}
 					current = conn.steady;
 					current.sendJson(step.frame);
+					await signer?.settled();
 					break;
 				}
 				case "server_closes": {

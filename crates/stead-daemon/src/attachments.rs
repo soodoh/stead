@@ -6,8 +6,10 @@
 //! when Steady starts, and along with those that came due, so a crash between writing a file and its
 //! row leaves nothing behind.
 
+mod shrink;
+
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -344,8 +346,12 @@ pub(crate) fn may_embed(command: &Command) -> bool {
 }
 
 /// Puts the images and PDFs of the messages among `commands` into them, as far as the Harness and
-/// its model take them and they fit. Every other file stays a path.
-pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) {
+/// its model take them and they fit. Images are decoded, oriented, shrunk, and converted before
+/// checking the message budget or handing them to the adapter; the stored original never changes.
+/// Returns warning notices for images that couldn't be decoded (including unsupported formats) and
+/// were left as paths.
+pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) -> Vec<String> {
+    let mut notices = Vec::new();
     for command in commands {
         let content = match &mut command.body {
             CommandBody::Prompt { content } | CommandBody::Steer { content } => content,
@@ -364,19 +370,28 @@ pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) {
             let Some((path, media_type)) = native_candidate(block) else {
                 continue;
             };
-            let embedded = match embed_file(adapter, path, media_type, room) {
-                Ok(embedded) => embedded,
+            match embed_file(adapter, path, media_type, room) {
+                Ok(EmbedOutcome::Embedded(attachment, len)) => {
+                    room -= len;
+                    *block = ContentBlock::attachment(attachment);
+                }
+                Ok(EmbedOutcome::Notice(text)) => {
+                    notices.push(text);
+                }
+                Ok(EmbedOutcome::LeaveAsPath) => {}
                 Err(error) => {
                     tracing::warn!(%error, "cannot read an Attachment for a Harness");
-                    None
                 }
-            };
-            if let Some((attachment, len)) = embedded {
-                room -= len;
-                *block = ContentBlock::attachment(attachment);
             }
         }
     }
+    notices
+}
+
+enum EmbedOutcome {
+    Embedded(Attachment, usize),
+    Notice(String),
+    LeaveAsPath,
 }
 
 fn embed_file(
@@ -384,20 +399,73 @@ fn embed_file(
     path: &Path,
     media_type: &str,
     room: usize,
-) -> io::Result<Option<(Attachment, usize)>> {
+) -> io::Result<EmbedOutcome> {
+    if media_type.starts_with("image/") {
+        if room <= AROUND_A_FILE || !adapter_takes_image(adapter, media_type) {
+            return Ok(EmbedOutcome::LeaveAsPath);
+        }
+        let contents = if shrink::is_supported(media_type) {
+            let Some(contents) = read_bounded(path, MAX_ATTACHMENT_LEN)? else {
+                return Ok(EmbedOutcome::LeaveAsPath);
+            };
+            contents
+        } else {
+            Vec::new()
+        };
+        let shrunk = match shrink::shrink(media_type, contents) {
+            Ok(shrunk) => shrunk,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "cannot decode an image Attachment");
+                return Ok(EmbedOutcome::Notice(format!(
+                    "Stead couldn't decode an attached image, so it sent the file's path instead ({error})."
+                )));
+            }
+        };
+        let len = estimated_encoded_len(shrunk.bytes.len());
+        if len > room {
+            return Ok(EmbedOutcome::LeaveAsPath);
+        }
+        return Ok(
+            match adapter.native_attachment(shrunk.media_type, &shrunk.bytes) {
+                Some(attachment) => EmbedOutcome::Embedded(attachment, len),
+                None => EmbedOutcome::LeaveAsPath,
+            },
+        );
+    }
     let size = usize::try_from(fs::metadata(path)?.len()).unwrap_or(usize::MAX);
-    let len = size
-        .div_ceil(3)
-        .saturating_mul(4)
-        .saturating_add(AROUND_A_FILE);
+    let len = estimated_encoded_len(size);
     // Nothing is read for a Harness that doesn't take this sort of file.
     if len > room || adapter.native_attachment(media_type, b"").is_none() {
-        return Ok(None);
+        return Ok(EmbedOutcome::LeaveAsPath);
     }
     let contents = fs::read(path)?;
-    Ok(adapter
-        .native_attachment(media_type, &contents)
-        .map(|attachment| (attachment, len)))
+    Ok(match adapter.native_attachment(media_type, &contents) {
+        Some(attachment) => EmbedOutcome::Embedded(attachment, len),
+        None => EmbedOutcome::LeaveAsPath,
+    })
+}
+
+fn adapter_takes_image(adapter: &HarnessAdapter, media_type: &str) -> bool {
+    adapter.native_attachment(media_type, b"").is_some()
+        || adapter.native_attachment("image/png", b"").is_some()
+        || adapter.native_attachment("image/jpeg", b"").is_some()
+}
+
+fn estimated_encoded_len(size: usize) -> usize {
+    size.div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(AROUND_A_FILE)
+}
+
+fn read_bounded(path: &Path, max_len: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let limit = u64::try_from(max_len).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_len {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 /// The file of a block, if it is an image or a PDF. Nothing else is put into a message itself.

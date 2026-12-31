@@ -5,6 +5,7 @@ import {
 	encodeFrame,
 	type WireMessage,
 } from "./codec.ts";
+import type { DeviceSigner } from "./device-key.ts";
 import type {
 	Cursor,
 	RequestBody,
@@ -150,7 +151,7 @@ export class Client {
 		this.flushOutputs();
 	}
 
-	/** Connects to Steady over `options.dial`, reconnecting with backoff until closed or rejected. */
+	/** Connects to Steady over `options.dial`, reconnecting with backoff until closed, rejected or unreachable. */
 	static connect(options: ClientOptions): Client {
 		return new Client(options);
 	}
@@ -268,8 +269,8 @@ export class Client {
 	 * Reconnects immediately when waiting in backoff (for example when a page returns to the
 	 * foreground or regains connectivity). If the live connection has been silent past
 	 * `DEAD_AFTER_MS` before its keepalive timer fired (and is not draining an upload), drops
-	 * it and reconnects right away. Does nothing while connected and healthy, rejected, or
-	 * closed.
+	 * it and reconnects right away. Does nothing while connected and healthy, rejected,
+	 * unreachable, or closed.
 	 */
 	reconnectNow(): void {
 		const live = this.live;
@@ -312,6 +313,9 @@ export class Client {
 						break;
 					case "send":
 						this.sendFrame(output.frame);
+						break;
+					case "sign":
+						void this.sign(output.signer, output.challenge);
 						break;
 					case "close":
 						this.closeLive();
@@ -470,6 +474,19 @@ export class Client {
 		}
 		live.sentAt = this.clock.now();
 		live.buffered = live.connection.bufferedAmount ?? 0;
+	}
+
+	private async sign(
+		signer: DeviceSigner,
+		challenge: Uint8Array<ArrayBuffer>,
+	): Promise<void> {
+		try {
+			this.session.authSigned(challenge, await signer.sign(challenge));
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			this.session.authSigningFailed(challenge, reason);
+		}
+		this.flushOutputs();
 	}
 
 	private closeLive(): void {
