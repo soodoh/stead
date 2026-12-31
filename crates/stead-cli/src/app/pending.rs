@@ -67,7 +67,8 @@ pub(crate) struct PendingMessages {
     edit: Option<Editing>,
     too_late: Option<TooLate>,
     withdrawals: Vec<Withdrawal>,
-    /// The edits of queued messages that Steady hasn't answered.
+    /// The edits of queued messages that Steady hasn't answered, without those that something newer
+    /// was decided after.
     saving: Vec<(RequestBody, Written)>,
     /// The messages that go the other way than Steady's settings say, which it was asked for.
     undecided: Vec<(ThreadId, Written)>,
@@ -97,6 +98,8 @@ struct Editing {
     composer: Composer,
     /// The text that the composer began with.
     began_with: String,
+    /// Whether that is from an earlier edit, which only this one has now.
+    is_unsaved: bool,
     /// What the queue had as the edit began. A message that a Stop puts back there is a new one.
     queued: Vec<ItemId>,
 }
@@ -120,6 +123,7 @@ impl Editing {
     fn follow_into_queue(&mut self, id: ItemId, original: Written) {
         self.id = id;
         self.held = Held::Queue;
+        self.is_unsaved = false;
         self.began_with.clone_from(&original.text);
         self.original = original;
     }
@@ -136,7 +140,8 @@ impl Editing {
     }
 
     fn is_changed(&self) -> bool {
-        self.composer.text() != self.began_with
+        self.is_unsaved
+            || self.composer.text() != self.began_with
             || refs(self.composer.attachments()) != refs(&self.original.attachments)
     }
 }
@@ -406,6 +411,11 @@ fn change_queue(queue: &mut ThreadQueue, thread: &ThreadId, body: &RequestBody) 
     }
 }
 
+/// Whether this asks to change the text of this queued message.
+fn is_edit_of(body: &RequestBody, id: &ItemId) -> bool {
+    matches!(body, RequestBody::ThreadQueueEdit { item_id, .. } if item_id == id)
+}
+
 /// Where the message is that is being edited, if one is.
 fn place_of_edited(messages: &[PendingMessage]) -> Option<usize> {
     let mut messages = messages.iter();
@@ -446,6 +456,11 @@ impl PendingMessages {
             self.too_late = None;
         }
         is_over
+    }
+
+    /// Has the answers to the edits of this message not matter any more that were saved so far.
+    fn supersede_saves(&mut self, id: &ItemId) {
+        self.saving.retain(|(body, _)| !is_edit_of(body, id));
     }
 
     /// How many messages to this Thread wait for Steady's settings.
@@ -557,6 +572,7 @@ impl App {
             original,
             held,
             began_with: composer.text().to_owned(),
+            is_unsaved: held == Held::Asked,
             composer,
             queued,
         });
@@ -608,6 +624,7 @@ impl App {
     /// change meanwhile.
     fn take_back_from(&mut self, withdrawal: Withdrawal) -> Option<Effect> {
         let Withdrawal { thread_id, id, .. } = &withdrawal;
+        self.pending_messages.supersede_saves(id);
         let mut asked = self.pending_messages.withdrawals.iter_mut();
         if let Some(asked) = asked.find(|it| it.thread_id == *thread_id && it.id == *id) {
             asked.then = withdrawal.then;
@@ -683,6 +700,7 @@ impl App {
             thread.forget_sent(&original.text);
             thread.note_sent(&written.text);
         }
+        self.pending_messages.supersede_saves(&item_id);
         let files = refs(&written.attachments);
         let body = RequestBody::ThreadQueueEdit {
             thread_id,
@@ -750,6 +768,21 @@ impl App {
         if let Some(thread) = &mut self.thread {
             thread.forget_sent(text);
         }
+    }
+
+    /// Ends the edit of a message that stays as it is. What was changed is kept as the Draft. Returns
+    /// whether anything was.
+    fn end_edit_too_late(&mut self) -> bool {
+        let edit = self.pending_messages.edit.as_ref();
+        let is_kept =
+            edit.is_some_and(|edit| edit.is_changed() && !edit.composer.text().trim().is_empty());
+        if is_kept {
+            self.keep_edit_as_draft();
+        } else {
+            self.pending_messages.edit = None;
+            self.start_composer();
+        }
+        is_kept
     }
 
     /// Puts what is being written in place of a message in front of the Draft, where it can be
@@ -867,7 +900,19 @@ impl App {
     fn selected_at(&self, messages: &[PendingMessage]) -> Option<usize> {
         let selected = self.pending_messages.selected.as_ref()?;
         let same_id = messages.iter().position(|it| it.id == selected.id);
-        let same_text = || messages.iter().position(|it| it.text == selected.text);
+        let same_text = || {
+            let items = &self.thread.as_ref()?.items;
+            let is_withdrawn = matches!(
+                items.get(&selected.id)?.kind,
+                ItemKind::UserMessage {
+                    withdrawn: true,
+                    ..
+                }
+            );
+            let mut messages = messages.iter();
+            let at = messages.position(|it| it.text == selected.text);
+            at.filter(|_| is_withdrawn && !selected.is_cancelled)
+        };
         same_id.or_else(same_text)
     }
 
@@ -1064,13 +1109,16 @@ impl App {
                 },
                 _,
             ) if is_gone => {
-                let written = saved.unwrap_or_default();
+                let Some(written) = saved else {
+                    return Vec::new();
+                };
                 let is_open = self.view().open_thread() == Some(&thread_id);
                 let edit = self.pending_messages.edit.as_mut();
                 // Another edit goes on from what this one wrote.
                 let then = match edit.filter(|edit| is_open && edit.id == item_id) {
                     Some(edit) => {
                         edit.held = Held::Asked;
+                        edit.is_unsaved = true;
                         Then::Edit
                     }
                     None => Then::Send(written.clone()),
@@ -1100,11 +1148,12 @@ impl App {
                 self.inform("It has been sent already".to_owned());
             }
             (RequestBody::ThreadQueueEdit { thread_id, .. }, Outcome::Error(error)) => {
-                let written = saved.unwrap_or_default();
-                if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
-                    thread.forget_sent(&written.text);
+                if let Some(written) = saved {
+                    if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
+                        thread.forget_sent(&written.text);
+                    }
+                    self.put_in_draft(thread_id, written);
                 }
-                self.put_in_draft(thread_id, written);
                 self.fail(error.message);
             }
             (_, Outcome::Error(error)) => self.fail(error.message),
@@ -1174,14 +1223,14 @@ impl App {
                     (Then::Send(written), None) => {
                         return Some(self.send_again(thread_id.clone(), written));
                     }
-                    (Then::Cancel, Some(copy)) => {
+                    (Then::Cancel | Then::Nothing, Some(copy)) => {
                         return Some(Effect::Request(RequestBody::ThreadQueueCancel {
                             thread_id: thread_id.clone(),
                             item_id: copy,
                         }));
                     }
                     (Then::Cancel, None) => self.inform("Cancelled the message".to_owned()),
-                    (Then::Nothing, _) => {}
+                    (Then::Nothing, None) => {}
                 }
                 return None;
             }
@@ -1190,36 +1239,20 @@ impl App {
         };
         // It stays as it is, and what was written in its place is kept.
         let is_kept = match then {
-            Then::Edit => {
-                let edit = self.pending_messages.edit.as_ref();
-                // While a message can't be taken back, there is no use for its own text.
-                let is_worth_it = refusal.is_none() || edit.is_some_and(Editing::is_changed);
-                if is_worth_it {
-                    self.keep_edit_as_draft();
-                } else {
-                    self.pending_messages.edit = None;
-                    self.start_composer();
-                }
-                is_worth_it
-            }
+            Then::Edit => self.end_edit_too_late(),
             Then::Send(written) => {
                 self.put_in_draft(thread_id.clone(), written);
                 true
             }
             Then::Cancel | Then::Nothing => false,
         };
-        let kept = if is_kept {
-            "; your edit is in the Draft"
-        } else {
-            ""
-        };
         match refusal {
-            Some(refusal) => self.fail(format!("{refusal}{kept}")),
+            Some(refusal) => self.fail(format!("{refusal}{}", kept_text(is_kept))),
             None => {
                 if is_open {
                     self.say_too_late(id, original);
                 }
-                self.inform(format!("The agent had read the message already{kept}"));
+                self.inform(too_late_text(is_kept));
             }
         }
         None
@@ -1265,9 +1298,13 @@ impl App {
         let item = thread.items.get(&edit.id)?;
         if item.turn_id.is_some() {
             let (id, original) = (edit.id.clone(), edit.original.clone());
-            self.keep_edit_as_draft();
+            let is_kept = self.end_edit_too_late();
+            if is_kept {
+                // An earlier edit that comes back is a part of this one.
+                self.pending_messages.supersede_saves(&id);
+            }
             self.say_too_late(&id, original);
-            self.inform("The agent has read the message; your edit is in the Draft".to_owned());
+            self.inform(too_late_text(is_kept));
             return None;
         }
         edit.held = Held::Sent;
@@ -1287,6 +1324,8 @@ impl App {
             return None;
         }
         edit.held = Held::Asked;
+        let mut saving = self.pending_messages.saving.iter();
+        edit.is_unsaved |= saving.any(|(body, _)| is_edit_of(body, &edit.id));
         let withdrawal = Withdrawal {
             thread_id: thread.id.clone(),
             id: edit.id.clone(),
@@ -1330,4 +1369,20 @@ impl App {
             at,
         });
     }
+}
+
+/// What the bottom bar adds where an edit `is_kept` though its message stays as it is.
+fn kept_text(is_kept: bool) -> &'static str {
+    if is_kept {
+        "; your edit is in the Draft"
+    } else {
+        ""
+    }
+}
+
+fn too_late_text(is_kept: bool) -> String {
+    format!(
+        "The agent had read the message already{}",
+        kept_text(is_kept)
+    )
 }

@@ -1053,6 +1053,81 @@ fn the_selection_waits_for_a_message_between_the_queue_and_the_log() {
 }
 
 #[test]
+fn a_message_that_is_read_while_it_is_only_looked_at_leaves_the_draft_alone() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    type_text(&mut driver, "a draft");
+    log.stream(&mut driver, [user("s1", "use the old parser")]);
+    driver.key(alt(NEXT_OLDER));
+    log.stream(&mut driver, [set_turn("s1")]);
+    assert_eq!(states(&driver), ["↑ already read"]);
+    assert_eq!(written(&driver), "a draft");
+}
+
+#[test]
+fn an_edit_that_is_opened_again_is_kept_if_its_message_cannot_be_taken_back() {
+    let steady = FakeSteady::new();
+    refuse(&steady, ErrorCode::UnknownQueuedMessage, |body| {
+        matches!(body, RequestBody::ThreadQueueEdit { .. })
+    });
+    refuse(&steady, ErrorCode::UnsupportedCapability, |body| {
+        matches!(body, RequestBody::ThreadMessageWithdraw { .. })
+    });
+    accept(&steady);
+    put_queue(&steady, &[("q1", "run the tests")]);
+    let (mut driver, _log) = open(&steady, TAKES_BACK);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    driver.key(KeyCode::Enter);
+    driver.key(alt(NEXT_OLDER));
+    wait_until(&mut driver, |driver| {
+        driver.screen().contains("your edit is in the Draft")
+    });
+    assert_eq!(written(&driver), "run the tests!");
+}
+
+#[test]
+fn a_late_answer_to_a_first_edit_does_not_undo_the_second() {
+    let steady = FakeSteady::new();
+    refuse(&steady, ErrorCode::UnknownQueuedMessage, |body| {
+        matches!(body, RequestBody::ThreadQueueEdit { .. })
+    });
+    accept(&steady);
+    put_queue(&steady, &[("q1", "run the tests")]);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    // On its way before anything is saved.
+    log.append([user("q1", "run the tests")]);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    driver.key(KeyCode::Enter);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogEntry { .. }));
+    driver.key(KeyCode::Enter);
+    wait_for_answer(&mut driver, is_withdrawal);
+    let again = send("run the tests!!", Some(FollowUp::Steer));
+    let expected = [edit("q1", "run the tests!"), withdraw("q1"), again];
+    assert_requests(&steady, 0, &expected);
+}
+
+#[test]
+fn the_selection_does_not_go_to_another_message_that_says_the_same() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    put_queue(&steady, &[("q1", "continue"), ("q2", "continue")]);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "Qk");
+    put_queue(&steady, &[("q2", "continue")]);
+    driver.wait_for(is_index_change);
+    driver.key(KeyCode::Char('d'));
+    log.stream(&mut driver, [user("q1", "continue")]);
+    driver.key(KeyCode::Char('d'));
+    assert_requests(&steady, 0, &[withdraw("q1")]);
+}
+
+#[test]
 fn emacs_has_the_same_keys_for_the_messages() {
     let steady = FakeSteady::new();
     accept(&steady);
