@@ -1,13 +1,15 @@
 //! Golden JSON for every Thread log entry kind. The files in `golden/thread_log/` are the
 //! wire format: each one must decode to the value written here, and that value must encode
 //! back to the file token for token, in the same field order. Change a file only when the
-//! wire changes on purpose.
+//! wire changes on purpose. Between them they show every field of `Item`, and every variant and
+//! field of `ItemKind` and `Patch`.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fmt::Debug;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stead_protocol::Timestamp;
 use stead_protocol::thread::{BackgroundWork, BackgroundWorkId, BackgroundWorkKind};
 use stead_protocol::thread_log::{
@@ -21,14 +23,12 @@ use stead_protocol::thread_log::{
     TurnId, TurnOutcome,
 };
 
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/thread_log")
+}
+
 fn golden_text(name: &str) -> String {
-    let path: PathBuf = [
-        env!("CARGO_MANIFEST_DIR"),
-        "tests/golden/thread_log",
-        &format!("{name}.json"),
-    ]
-    .iter()
-    .collect();
+    let path = golden_dir().join(format!("{name}.json"));
     std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
@@ -143,14 +143,6 @@ fn turn_started() {
         }
     );
     for cause in [
-        TurnCause::BackgroundWork {
-            finished: vec![BackgroundWork {
-                id: BackgroundWorkId::new("bg-1"),
-                kind: BackgroundWorkKind::Command,
-                description: "npm test".to_owned(),
-                started_at: Some(at("2026-12-18T09:29:00.000Z")),
-            }],
-        },
         TurnCause::BackgroundWork { finished: vec![] },
         TurnCause::Harness,
     ] {
@@ -161,6 +153,24 @@ fn turn_started() {
         let wire = serde_json::to_string(&item).unwrap();
         assert_eq!(serde_json::from_str::<Item>(&wire).unwrap(), item);
     }
+}
+
+#[test]
+fn turn_started_by_background_work() {
+    golden_kind(
+        "create_turn_started_with_cause",
+        42,
+        ItemKind::TurnStarted {
+            cause: TurnCause::BackgroundWork {
+                finished: vec![BackgroundWork {
+                    id: BackgroundWorkId::new("bg-1"),
+                    kind: BackgroundWorkKind::Command,
+                    description: "npm test".to_owned(),
+                    started_at: Some(at("2026-12-18T09:29:00.000Z")),
+                }],
+            },
+        },
+    );
 }
 
 #[test]
@@ -237,6 +247,21 @@ fn user_message() {
     golden(
         "create_user_message",
         create(2, "2026-12-18T09:30:00.120Z", item),
+    );
+}
+
+#[test]
+fn a_withdrawn_user_message() {
+    golden_kind_between_turns(
+        "create_user_message_withdrawn",
+        43,
+        0,
+        ItemKind::UserMessage {
+            text: "Never mind.".to_owned(),
+            attachments: Vec::new(),
+            withdrawn: true,
+            sender: None,
+        },
     );
 }
 
@@ -1005,4 +1030,101 @@ fn a_known_kind_with_malformed_fields_is_an_error() {
         }
     });
     assert!(serde_json::from_value::<Entry>(entry).is_err());
+}
+
+/// The names that `src/thread_log.rs` declares in the type `name`: the fields of a struct, or
+/// each variant of an enum but `Unknown` by its tag, with each of the variant's fields as
+/// `tag.field`. They are read from the source, so that a new one is among them with no list to
+/// add it to. A tag is the variant in `snake_case` and a field's name is its identifier, so a
+/// `#[serde(rename)]` would show up here as a name that no golden file has.
+fn declared(name: &str) -> BTreeSet<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/thread_log.rs");
+    let file = syn::parse_file(&std::fs::read_to_string(&path).unwrap())
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    let field_name = |field: &syn::Field| {
+        let ident = field.ident.as_ref();
+        ident
+            .unwrap_or_else(|| panic!("{name} has a field without a name"))
+            .to_string()
+    };
+    let snake_case = |variant: &syn::Ident| {
+        let mut tag = String::new();
+        for letter in variant.to_string().chars() {
+            if letter.is_ascii_uppercase() && !tag.is_empty() {
+                tag.push('_');
+            }
+            tag.push(letter.to_ascii_lowercase());
+        }
+        tag
+    };
+    for item in &file.items {
+        match item {
+            syn::Item::Struct(found) if found.ident == name => {
+                return found.fields.iter().map(field_name).collect();
+            }
+            syn::Item::Enum(found) if found.ident == name => {
+                let mut names = BTreeSet::new();
+                for variant in found.variants.iter().filter(|v| v.ident != "Unknown") {
+                    let tag = snake_case(&variant.ident);
+                    for field in &variant.fields {
+                        names.insert(format!("{tag}.{}", field_name(field)));
+                    }
+                    names.insert(tag);
+                }
+                return names;
+            }
+            _ => {}
+        }
+    }
+    panic!("no type {name} in {}", path.display());
+}
+
+fn keys(object: &Value) -> impl Iterator<Item = &String> {
+    object.as_object().expect("a JSON object").keys()
+}
+
+/// Removes from `missing` what `object` shows of a tagged enum: its tag, and each of its fields
+/// as `tag.field`.
+fn cover_tagged(missing: &mut BTreeSet<String>, object: &Value) {
+    let tag = object["type"].as_str().expect("a type tag");
+    missing.remove(tag);
+    for key in keys(object) {
+        missing.remove(&format!("{tag}.{key}"));
+    }
+}
+
+/// The TypeScript client decodes these files and compares what it gets with them, so a field
+/// that none of them has could be dropped there unnoticed.
+#[test]
+fn every_item_kind_and_patch_field_is_in_a_golden_file() {
+    let mut fields = declared("Item");
+    // Flattened: its fields are the ones `ItemKind` declares.
+    fields.remove("kind");
+    let mut kinds = declared("ItemKind");
+    let mut patches = declared("Patch");
+
+    for file in std::fs::read_dir(golden_dir()).unwrap() {
+        let file = file.unwrap().file_name().into_string().unwrap();
+        let name = file.strip_suffix(".json").expect("a JSON file");
+        let golden: Value = serde_json::from_str(&golden_text(name)).unwrap();
+        if name.starts_with("create_") {
+            let item = &golden["body"]["item"];
+            keys(item).for_each(|key| _ = fields.remove(key));
+            cover_tagged(&mut kinds, item);
+        } else if name.starts_with("patch_") {
+            cover_tagged(&mut patches, &golden["body"]["patch"]);
+        } else if name == "snapshot_items" {
+            for item in golden.as_array().expect("an array of items") {
+                keys(item).for_each(|key| _ = fields.remove(key));
+            }
+        }
+    }
+
+    assert!(
+        fields.is_empty() && kinds.is_empty() && patches.is_empty(),
+        "no golden file in tests/golden/thread_log/ has these fields of Item {fields:?}, these \
+         kinds or fields of ItemKind {kinds:?}, or these patches or fields of Patch {patches:?}: \
+         add them to a create_*.json or patch_*.json file and assert it with `golden`, or, for \
+         a field of Item that only the fold sets, to snapshot_items.json"
+    );
 }
