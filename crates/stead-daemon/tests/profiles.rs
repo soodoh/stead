@@ -1769,42 +1769,40 @@ fn in_ambient_harness_env(test_name: &str) -> bool {
     false
 }
 
-#[test]
-fn fake_claude_isolates_home_and_honors_profile_overrides() {
-    if !in_ambient_harness_env("fake_claude_isolates_home_and_honors_profile_overrides") {
-        return;
-    }
+fn assert_harness_home_isolation(
+    test_name: &str,
+    slug: &str,
+    home_var: &str,
+    ambient_value: &str,
+    home: &Home,
+    env: impl Fn(&str) -> Option<String>,
+) {
     let host_home = std::env::var("HOME").ok();
-    assert_eq!(
-        std::env::var("CLAUDE_CONFIG_DIR").as_deref(),
-        Ok("/ambient/claude")
-    );
+    assert_eq!(std::env::var(home_var).as_deref(), Ok(ambient_value));
 
-    let home = Home::new();
     let expected_home = home.root().join("user");
-    let claude = FakeClaude::install(&home, &turns(&["One", "Two", "Three"]));
-    let _steady = home.start(options(&home));
+    let _steady = home.start(options(home));
 
-    // Default implicit `claude` profile isolates HOME to `<root>/user` and strips ambient
-    // `CLAUDE_CONFIG_DIR`.
-    let thread = Follower::of_a_new_thread(&home);
+    // Default implicit profile isolates HOME to `<root>/user` and strips ambient `home_var`.
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile(slug)));
     thread.send("Default");
     assert_eq!(
         outcomes(&thread.wait_for_turns(1)),
-        [TurnOutcome::Completed]
+        [TurnOutcome::Completed],
+        "{test_name}"
     );
-    let observed_home = claude.env("HOME");
+    let observed_home = env("HOME");
     assert_eq!(observed_home.as_deref(), expected_home.to_str());
     assert_ne!(observed_home, host_home);
-    assert_eq!(claude.env("CLAUDE_CONFIG_DIR"), None);
+    assert_eq!(env(home_var), None);
 
-    // Explicit `[profiles.claude.env] HOME` overrides HOME while ambient `CLAUDE_CONFIG_DIR`
-    // stays stripped.
+    // Explicit `[profiles.<slug>.env] HOME` overrides HOME while ambient `home_var` stays
+    // stripped.
     let custom_home = home.root().join("custom-home");
     reconfigure(
-        &home,
+        home,
         &format!(
-            "[profiles.claude.env]\nHOME = \"{}\"\n",
+            "[profiles.{slug}.env]\nHOME = \"{}\"\n",
             custom_home.display()
         ),
     );
@@ -1814,16 +1812,16 @@ fn fake_claude_isolates_home_and_honors_profile_overrides() {
         outcomes(&thread.wait_for_turns(2)),
         [TurnOutcome::Completed; 2]
     );
-    assert_eq!(claude.env("HOME").as_deref(), custom_home.to_str());
-    assert_eq!(claude.env("CLAUDE_CONFIG_DIR"), None);
+    assert_eq!(env("HOME").as_deref(), custom_home.to_str());
+    assert_eq!(env(home_var), None);
 
-    // Explicit `[profiles.claude] home` sets `CLAUDE_CONFIG_DIR` while keeping explicit `HOME`.
-    let custom_claude = home.root().join("custom-claude");
+    // Explicit `[profiles.<slug>] home` sets `home_var` while keeping explicit `HOME`.
+    let custom_harness_home = home.root().join(format!("custom-{slug}"));
     reconfigure(
-        &home,
+        home,
         &format!(
-            "[profiles.claude]\nhome = \"{}\"\n\n[profiles.claude.env]\nHOME = \"{}\"\n",
-            custom_claude.display(),
+            "[profiles.{slug}]\nhome = \"{}\"\n\n[profiles.{slug}.env]\nHOME = \"{}\"\n",
+            custom_harness_home.display(),
             custom_home.display()
         ),
     );
@@ -1833,74 +1831,42 @@ fn fake_claude_isolates_home_and_honors_profile_overrides() {
         outcomes(&thread.wait_for_turns(3)),
         [TurnOutcome::Completed; 3]
     );
-    assert_eq!(claude.env("HOME").as_deref(), custom_home.to_str());
-    assert_eq!(
-        claude.env("CLAUDE_CONFIG_DIR").as_deref(),
-        custom_claude.to_str()
+    assert_eq!(env("HOME").as_deref(), custom_home.to_str());
+    assert_eq!(env(home_var).as_deref(), custom_harness_home.to_str());
+}
+
+#[test]
+fn fake_claude_isolates_home_and_honors_profile_overrides() {
+    let test_name = "fake_claude_isolates_home_and_honors_profile_overrides";
+    if !in_ambient_harness_env(test_name) {
+        return;
+    }
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One", "Two", "Three"]));
+    assert_harness_home_isolation(
+        test_name,
+        "claude",
+        "CLAUDE_CONFIG_DIR",
+        "/ambient/claude",
+        &home,
+        |name| claude.env(name),
     );
 }
 
 #[test]
 fn fake_pi_isolates_home_and_honors_profile_overrides() {
-    if !in_ambient_harness_env("fake_pi_isolates_home_and_honors_profile_overrides") {
+    let test_name = "fake_pi_isolates_home_and_honors_profile_overrides";
+    if !in_ambient_harness_env(test_name) {
         return;
     }
-    let host_home = std::env::var("HOME").ok();
-    assert_eq!(
-        std::env::var("PI_CODING_AGENT_DIR").as_deref(),
-        Ok("/ambient/pi")
-    );
-
     let home = Home::new();
-    let expected_home = home.root().join("user");
     let pi = FakePi::install(&home, &pi_scenario(&["One", "Two", "Three"]));
-    let _steady = home.start(options(&home));
-
-    // Default implicit `pi` profile isolates HOME to `<root>/user` and strips ambient
-    // `PI_CODING_AGENT_DIR`.
-    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
-    thread.send("Default");
-    assert_eq!(
-        outcomes(&thread.wait_for_turns(1)),
-        [TurnOutcome::Completed]
-    );
-    let observed_home = pi.env("HOME");
-    assert_eq!(observed_home.as_deref(), expected_home.to_str());
-    assert_ne!(observed_home, host_home);
-    assert_eq!(pi.env("PI_CODING_AGENT_DIR"), None);
-
-    // Explicit `[profiles.pi.env] HOME` overrides HOME while ambient `PI_CODING_AGENT_DIR` stays
-    // stripped.
-    let custom_home = home.root().join("custom-home");
-    reconfigure(
+    assert_harness_home_isolation(
+        test_name,
+        "pi",
+        "PI_CODING_AGENT_DIR",
+        "/ambient/pi",
         &home,
-        &format!("[profiles.pi.env]\nHOME = \"{}\"\n", custom_home.display()),
+        |name| pi.env(name),
     );
-    home.wait_for_no_process();
-    thread.send("Override HOME");
-    assert_eq!(
-        outcomes(&thread.wait_for_turns(2)),
-        [TurnOutcome::Completed; 2]
-    );
-    assert_eq!(pi.env("HOME").as_deref(), custom_home.to_str());
-    assert_eq!(pi.env("PI_CODING_AGENT_DIR"), None);
-
-    // Explicit `[profiles.pi] home` sets `PI_CODING_AGENT_DIR` while keeping explicit `HOME`.
-    let custom_pi = home.root().join("custom-pi");
-    reconfigure(
-        &home,
-        &format!(
-            "[profiles.pi]\nhome = \"{}\"\n\n[profiles.pi.env]\nHOME = \"{}\"\n",
-            custom_pi.display(),
-            custom_home.display()
-        ),
-    );
-    home.wait_for_no_process();
-    thread.send("Override both");
-    assert_eq!(
-        outcomes(&thread.wait_for_turns(3)),
-        [TurnOutcome::Completed; 3]
-    );
-    assert_eq!(pi.env("HOME").as_deref(), custom_home.to_str());
-    assert_eq!(pi.env("PI_CODING_AGENT_DIR").as_deref(), custom_pi.to_str());
 }

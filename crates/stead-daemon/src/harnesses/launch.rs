@@ -554,8 +554,12 @@ fn prepare(
             .current()
             .get::<crate::settings::sections::Harness>()
             .oom_score_adj;
-        let home_var = profile.harness.home.as_ref().and_then(|home| home.variable);
-        let mut spawn = spawn_spec(launch, home_dir.as_deref(), home_var, profiles.variables())?;
+        let mut spawn = spawn_spec(
+            launch,
+            home_dir.as_deref(),
+            home_variable(profile.harness),
+            profiles.variables(),
+        )?;
         if oom_score_adj > 0 {
             spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
         }
@@ -678,14 +682,13 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
         cwd: profiles.user_home(),
         profile: profiles.resolve(&profile)?,
     };
-    let home_var = profile.harness.home.as_ref().and_then(|home| home.variable);
     HarnessAdapter::without_session(profile.harness)
         .sign_in_launch_spec(&request)
         .and_then(|launch| {
             spawn_spec(
                 launch,
                 request.profile.home_dir.as_deref(),
-                home_var,
+                home_variable(profile.harness),
                 profiles.variables(),
             )
         })
@@ -765,11 +768,15 @@ pub(crate) fn direct_command(
     Ok(command)
 }
 
+fn home_variable(harness: &Harness) -> Option<&'static str> {
+    harness.home.as_ref().and_then(|home| home.variable)
+}
+
 /// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
-/// `home_dir` before returning so the Harness starts with the settings it expects, sets non-empty
-/// UTF-8 `HOME` from `variables` unless `launch.env` already overrides it, and removes `home_var`
-/// when neither `launch.env` nor `variables` supplies a non-empty value so ambient runner env
-/// cannot diverge from `Profiles::home_dir`.
+/// `home_dir` before returning so the Harness starts with the settings it expects, forwards
+/// non-empty UTF-8 `HOME` (and `home_var`, when set) from `variables` unless `launch.env` already
+/// overrides it, and removes `home_var` when neither `launch.env` nor `variables` supplies a
+/// non-empty value so ambient runner env cannot diverge from `Profiles::home_dir`.
 fn spawn_spec(
     launch: LaunchSpec,
     home_dir: Option<&Path>,
@@ -800,9 +807,15 @@ fn spawn_spec(
     }
     if let Some(var) = home_var
         && !spawn.env.contains_key(var)
-        && variables(var).is_none_or(|value| value.is_empty())
     {
-        spawn.env_remove.push(var.to_owned());
+        match variables(var).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                if let Some(value) = value.to_str() {
+                    spawn.env.insert(var.to_owned(), value.to_owned());
+                }
+            }
+            None => spawn.env_remove.push(var.to_owned()),
+        }
     }
     Ok(spawn)
 }
@@ -1714,6 +1727,10 @@ mod tests {
         );
     }
 
+    fn empty_variables() -> Variables {
+        std::sync::Arc::new(|_| None)
+    }
+
     #[test]
     fn a_holder_runs_what_the_adapter_asked_for_without_multiplexer_vars() {
         let mut launch = LaunchSpec::new("claude", "/repo");
@@ -1721,9 +1738,8 @@ mod tests {
         launch
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/home/claude".to_owned());
-        let empty_vars: Variables = std::sync::Arc::new(|_| None);
         assert_eq!(
-            spawn_spec(launch, None, Some("CLAUDE_CONFIG_DIR"), &empty_vars),
+            spawn_spec(launch, None, Some("CLAUDE_CONFIG_DIR"), &empty_variables()),
             Ok(SpawnSpec::new("claude", "/repo")
                 .args(["-p", "--verbose"])
                 .env_remove("TMUX")
@@ -1793,7 +1809,8 @@ mod tests {
         );
         assert!(!spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
 
-        // Non-empty `home_var` in `variables` is left to be inherited.
+        // Non-empty `home_var` in `variables` is forwarded (when UTF-8) instead of relying on
+        // process inheritance, and non-UTF-8 values are left to be inherited verbatim.
         let host_vars: Variables = std::sync::Arc::new(|name| match name {
             "HOME" => Some("/host/user".into()),
             "PI_CODING_AGENT_DIR" => Some("/host/pi".into()),
@@ -1807,6 +1824,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spec.env.get("HOME").map(String::as_str), Some("/host/user"));
+        assert_eq!(
+            spec.env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some("/host/pi")
+        );
+        assert!(
+            !spec
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        let non_utf8_home_var: Variables = std::sync::Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &non_utf8_home_var,
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("PI_CODING_AGENT_DIR"));
         assert!(
             !spec
                 .env_remove
@@ -1874,7 +1914,7 @@ mod tests {
         missing_home
             .home_files
             .push(HomeFile::utf8("antigravity-cli/settings.json", "{}"));
-        let empty_vars: Variables = std::sync::Arc::new(|_| None);
+        let empty_vars = empty_variables();
         assert!(spawn_spec(missing_home, None, None, &empty_vars).is_err());
 
         for bad in [
@@ -1913,7 +1953,7 @@ mod tests {
             )
             .with_mode(0o600),
         );
-        let empty_vars: Variables = std::sync::Arc::new(|_| None);
+        let empty_vars = empty_variables();
         spawn_spec(spec.clone(), Some(&home), None, &empty_vars).unwrap();
         let merged: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(
