@@ -424,7 +424,8 @@ impl E2e {
             let killed = match kills.get(&pid) {
                 Some(Ok(())) => "sent".to_owned(),
                 Some(Err(error)) => format!("failed: {error}"),
-                None => "not tried".to_owned(),
+                // It appeared after the last pass, and is killed below.
+                None => "sent after this look".to_owned(),
             };
             let process = describe(pid);
             error.push_str(&format!("\n  pid {pid}: {process}; SIGKILL {killed}"));

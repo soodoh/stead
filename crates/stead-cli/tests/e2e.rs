@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use common::app_driver::AppDriver;
-use common::e2e::{E2e, HolderEvent, HolderExit, PtyHolder, kill};
+use common::e2e::{E2e, HolderEvent, HolderExit, Process, PtyHolder, kill};
 use common::probe_app::ProbeApp;
 use common::{PATIENCE, Scratch, wait_for, write_script};
 use serde_json::{Value, json};
@@ -166,12 +166,17 @@ fn teardown_ends_a_detached_holder_and_its_claude() {
     assert_ends(claude);
 }
 
+/// A process on `e2e`'s `STEAD_HOME` that stays until it is killed.
+fn sleeper(e2e: &E2e) -> Process {
+    let mut sleep = e2e.command("sleep");
+    sleep.arg("60");
+    e2e.spawn(sleep)
+}
+
 #[test]
 fn a_process_that_outlives_teardown_is_named_with_its_state_and_what_kill_said() {
     let e2e = E2e::new("e2e-survivor");
-    let mut sleep = e2e.command("sleep");
-    sleep.arg("60");
-    let survivor = e2e.spawn(sleep);
+    let survivor = sleeper(&e2e);
 
     let refused = |_| Err(io::Error::from_raw_os_error(libc::EPERM));
     let error = e2e
@@ -191,9 +196,7 @@ fn a_process_that_outlives_teardown_is_named_with_its_state_and_what_kill_said()
 #[test]
 fn teardown_looks_once_more_after_its_last_kill() {
     let e2e = E2e::new("e2e-last-look");
-    let mut sleep = e2e.command("sleep");
-    sleep.arg("60");
-    let mut survivor = e2e.spawn(sleep);
+    let mut survivor = sleeper(&e2e);
 
     // With no time to wait, the only kill is the last one.
     let ended = e2e.end_processes_within(Duration::ZERO, |_| {
