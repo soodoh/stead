@@ -146,6 +146,10 @@ pub struct MappingState {
     /// In-flight tentative probe from a durable `Resume at reset` timer or retry.
     #[serde(skip_serializing_if = "Option::is_none")]
     scheduled_resume: Option<ScheduledResumeProbe>,
+    /// The scheduled resume's message and the command that sent it, when the message got its Turn
+    /// before the Harness echoed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unechoed_resume: Option<(CommandId, ItemId)>,
     /// Whether the last Turn ended as `Interrupted`.
     #[serde(skip_serializing_if = "is_false")]
     last_turn_interrupted: bool,
@@ -2593,11 +2597,22 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return false;
         }
         let probe = self.state.scheduled_resume.take().expect("checked above");
-        self.updates.read_from_stead.push(probe.item_id);
+        self.updates.read_from_stead.push(probe.item_id.clone());
         self.entries.extend(probe.buffered);
+        if !probe.echoed {
+            self.set_turn_before_echo(probe.command_id, probe.item_id);
+        }
         self.state.usage_limited = false;
         self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
         true
+    }
+
+    /// Gives the scheduled resume's message the running Turn, which has worked on it or is about to
+    /// end without the Harness having echoed it. An echo that still comes only anchors it.
+    fn set_turn_before_echo(&mut self, command_id: CommandId, item_id: ItemId) {
+        self.state.awaits_opening = false;
+        self.set_turn(item_id.clone());
+        self.state.unechoed_resume = Some((command_id, item_id));
     }
 
     /// Clears only the ephemeral root Turn state left behind by an uncommitted scheduled-resume
@@ -2659,16 +2674,23 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if !self.probe_owns_current_turn() {
             return false;
         }
-        let probe = self.state.scheduled_resume.take().expect("checked above");
-        if probe.cancelled || probe.refused {
+        if self.state.is_scheduled_resume_suppressed() {
+            let probe = self.state.scheduled_resume.take().expect("checked above");
             self.settle_suppressed_probe(probe);
             return true;
         }
-        self.state.unconfirmed.clear();
+        // The Harness reported only the end of the Turn, and the message needs one all the same.
+        if self.state.turn_id.is_none() {
+            self.start_turn(TurnCause::Message);
+        }
+        let probe = self.state.scheduled_resume.take().expect("checked above");
         self.state.live.clear_root();
         let log_outcome = self.outcome(outcome);
-        self.updates.read_from_stead.push(probe.item_id);
+        self.updates.read_from_stead.push(probe.item_id.clone());
         self.entries.extend(probe.buffered);
+        if !probe.echoed {
+            self.set_turn_before_echo(probe.command_id, probe.item_id);
+        }
         self.state.usage_limited = false;
         if matches!(log_outcome, log::TurnOutcome::Interrupted { .. }) || !self.state.is_turn_due()
         {
@@ -2755,6 +2777,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.usage_limited = false;
                 if !probe.in_turn {
                     self.state.echoed.push(probe.item_id);
+                } else if !probe.echoed {
+                    self.set_turn(probe.item_id);
                 }
                 self.updates.scheduled_resume = Some(ScheduledResumeEvent::Failed);
                 None
@@ -2815,6 +2839,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.interrupt_requested &= self.state.turn_due;
         self.state.stopping = false;
         self.state.pending_fresh_session = false;
+        self.state.unechoed_resume = None;
         self.state.work_ended_at = None;
         self.state.stopped_work.clear();
         self.state.pending_plan_mode = None;
@@ -2930,6 +2955,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// Anchors the item Steady wrote for this message, or writes one if it wrote none. The
     /// message's Turn is the running one, or else the next.
     fn user_message(&mut self, command_id: Option<&CommandId>, content: &[ContentBlock]) {
+        let unechoed = &mut self.state.unechoed_resume;
+        if let Some((_, item_id)) = unechoed.take_if(|(sent, _)| Some(&*sent) == command_id) {
+            self.anchor(item_id);
+            return;
+        }
         if let Some(command_id) = command_id
             && let Some(probe) = &mut self.state.scheduled_resume
             && probe.command_id == *command_id
