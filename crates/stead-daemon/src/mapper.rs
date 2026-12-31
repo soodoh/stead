@@ -150,6 +150,10 @@ pub struct MappingState {
     /// before the Harness echoed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     unechoed_resume: Option<(CommandId, ItemId)>,
+    /// A scheduled resume promoted before its Turn started, still waiting in `accepted` until the
+    /// Harness echoes it or the Turn opened for it ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    promoted_before_turn: Option<CommandId>,
     /// Whether the last Turn ended as `Interrupted`.
     #[serde(skip_serializing_if = "is_false")]
     last_turn_interrupted: bool,
@@ -817,6 +821,7 @@ impl MappingState {
             interrupt_requested: self.interrupt_requested,
             usage_limited: self.usage_limited,
             scheduled_resume: self.scheduled_resume,
+            promoted_before_turn: self.promoted_before_turn,
             ..Self::default()
         }
     }
@@ -1121,17 +1126,28 @@ impl MappingState {
     }
 
     /// Promotes an active non-refused scheduled-resume probe into an ordinary non-retried
-    /// `Resume now` Turn, returning any buffered entries to append to the Thread log.
+    /// `Resume now` Turn. An un-echoed message gets the running Turn at once (including its
+    /// `SetTurn` in the returned entries and leaving `accepted` empty), or waits in `accepted`
+    /// until its Turn when none runs. Returns the buffered entries plus any `SetTurn` it added.
     pub fn promote_scheduled_resume(&mut self) -> Vec<MappedEntry> {
-        let Some(probe) = self.scheduled_resume.take() else {
+        let Some(mut probe) = self.scheduled_resume.take() else {
             return Vec::new();
         };
         self.usage_limited = false;
         self.last_turn_interrupted = false;
         self.from_stead = Some(probe.item_id.clone());
         if !probe.echoed {
-            self.turn_due = true;
-            self.accepted.insert(probe.command_id, probe.item_id);
+            if probe.in_turn && self.turn_id.is_some() {
+                if let Some(entry) =
+                    self.take_turn_for_unechoed_resume(probe.command_id, probe.item_id)
+                {
+                    probe.buffered.push(entry);
+                }
+            } else {
+                self.turn_due = true;
+                self.promoted_before_turn = Some(probe.command_id.clone());
+                self.accepted.insert(probe.command_id, probe.item_id);
+            }
         } else if self.turn_id.is_none() {
             self.turn_due = true;
             self.echoed.push(probe.item_id);
@@ -1373,6 +1389,25 @@ impl MappingState {
         } else {
             ThreadState::Idle
         }
+    }
+
+    /// Gives an unechoed scheduled resume the running Turn and remembers it so a later echo only
+    /// anchors it. Returns the `SetTurn` entry for the caller to append or buffer.
+    fn take_turn_for_unechoed_resume(
+        &mut self,
+        command_id: CommandId,
+        item_id: ItemId,
+    ) -> Option<MappedEntry> {
+        self.awaits_opening = false;
+        self.unechoed_resume = Some((command_id, item_id.clone()));
+        let turn_id = self.turn_id.clone()?;
+        Some(MappedEntry {
+            turn_id: Some(turn_id.clone()),
+            body: EntryBody::Patch {
+                item_id,
+                patch: Patch::SetTurn { turn_id },
+            },
+        })
     }
 
     /// Whether a message still has a Turn to come.
@@ -1651,6 +1686,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 if self.state.turn_usage_limited {
                     outcome = log::TurnOutcome::Failed;
                 }
+                self.settle_promoted_resume();
                 // A request this Turn didn't use may still stop the one that is due.
                 if matches!(outcome, log::TurnOutcome::Interrupted { .. })
                     || !self.state.is_turn_due()
@@ -2611,10 +2647,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     fn commit_probe(&mut self, probe: ScheduledResumeProbe) {
         self.updates.read_from_stead.push(probe.item_id.clone());
         self.entries.extend(probe.buffered);
-        if !probe.echoed {
-            self.state.awaits_opening = false;
-            self.set_turn(probe.item_id.clone());
-            self.state.unechoed_resume = Some((probe.command_id, probe.item_id));
+        if !probe.echoed
+            && let Some(entry) = self
+                .state
+                .take_turn_for_unechoed_resume(probe.command_id, probe.item_id)
+        {
+            self.entries.push(entry);
         }
         self.state.usage_limited = false;
     }
@@ -2703,6 +2741,22 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         true
     }
 
+    /// Gives a scheduled resume promoted before its Turn started the Turn that opened for it, if
+    /// that Turn ended without echoing the message.
+    fn settle_promoted_resume(&mut self) {
+        if self.state.is_stead_turn
+            && self.state.awaits_opening
+            && let Some(cmd_id) = self.state.promoted_before_turn.take()
+            && let Some(item_id) = self.state.accepted.remove(&cmd_id)
+        {
+            self.updates.withdrawal_settled |= self.state.withdrawals.remove(&cmd_id).is_some();
+            if let Some(entry) = self.state.take_turn_for_unechoed_resume(cmd_id, item_id) {
+                self.entries.push(entry);
+            }
+            self.state.turn_due = !self.state.accepted.is_empty();
+        }
+    }
+
     fn finish_turn(&mut self, outcome: log::TurnOutcome) {
         for item_id in std::mem::take(&mut self.state.unconfirmed) {
             self.set_turn(item_id);
@@ -2786,6 +2840,22 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             None
         };
         self.close_open_items();
+        let settle_promoted = self.state.turn_id.is_some()
+            && self
+                .state
+                .promoted_before_turn
+                .as_ref()
+                .is_some_and(|sent| {
+                    !kept.contains(sent) && !self.state.withdrawing().any(|id| id == sent)
+                });
+        if settle_promoted {
+            self.settle_promoted_resume();
+        }
+        if self.state.turn_id.is_some()
+            && let Some((_, item_id)) = &self.state.unechoed_resume
+        {
+            self.updates.unread_from_stead.push(item_id.clone());
+        }
         if self.state.turn_id.is_some() {
             self.finish_turn(outcome);
         }
@@ -2793,7 +2863,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         for command_id in &withdrawing {
             self.end_withdrawn(command_id);
         }
-        self.updates.withdrawal_settled =
+        self.updates.withdrawal_settled |=
             !self.state.withdrawals.is_empty() || !withdrawing.is_empty();
         self.state.withdrawals.clear();
         let (waiting, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
@@ -2839,6 +2909,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.stopping = false;
         self.state.pending_fresh_session = false;
         self.state.unechoed_resume = None;
+        self.state
+            .promoted_before_turn
+            .take_if(|sent| !kept.contains(sent));
         self.state.work_ended_at = None;
         self.state.stopped_work.clear();
         self.state.pending_plan_mode = None;
@@ -2922,6 +2995,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return;
         };
         let again = Command::new(CommandId::new(self.id()), command.body.clone());
+        if self.state.promoted_before_turn.as_ref() == Some(&command.id) {
+            self.state.promoted_before_turn = Some(again.id.clone());
+        }
         self.state
             .accepted
             .insert(again.id.clone(), item_id.clone());
@@ -2939,6 +3015,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     fn end_withdrawn(&mut self, command_id: &CommandId) {
         let state = self.state.withdrawals.get(command_id).copied();
         if let Some(item_id) = self.state.message_withdrawn(command_id) {
+            self.state
+                .promoted_before_turn
+                .take_if(|sent| sent == command_id);
             if state == Some(WithdrawalState::AskedToRequeue) {
                 self.updates.requeued.push(item_id.clone());
             }
@@ -3077,6 +3156,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if let Some(command_id) = command_id
             && let Some(item_id) = self.state.accepted.remove(command_id)
         {
+            self.state
+                .promoted_before_turn
+                .take_if(|sent| sent == command_id);
             self.updates.withdrawal_settled |= self.state.withdrawals.remove(command_id).is_some();
             let attached_note = self.state.attached_notes.remove(command_id);
             if let Some(note_id) = &attached_note {
