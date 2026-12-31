@@ -8,8 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use clap::CommandFactory;
 use common::{FakeSteady, Scratch, write_script};
-use stead_cli::build;
+use stead_cli::{Cli, build};
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
@@ -54,6 +55,51 @@ fn help_documents_global_flags_and_exit_codes() {
             stdout.contains(expected),
             "missing {expected:?} in:\n{stdout}"
         );
+    }
+}
+
+#[test]
+fn help_ends_with_for_agents_section_and_every_named_command_exists() {
+    let output = Command::new(env!("CARGO_BIN_EXE_stead"))
+        .arg("--help")
+        .output()
+        .expect("run stead --help");
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let expected_section = "\
+For agents:
+  Use `--json` for machine-readable output (JSON lines with `--follow`). Exit codes: 0 ok, 1 negative answer, 2 usage or request error, 3 version mismatch, 4 Steady unreachable.
+  Read and change settings with `stead config get` and `stead config set` (`--device` for this Device's `config.toml`), and Thread options with `stead thread options`.
+  A Thread command without `--thread` acts on `$STEAD_THREAD`, your own Thread, so a bare `stead thread stop` stops the agent that ran it.
+";
+    assert!(
+        stdout.ends_with(expected_section),
+        "expected help to end with For agents section:\n{stdout}"
+    );
+
+    let root = Cli::command();
+    let mut named_commands = Vec::new();
+    let mut rest = expected_section;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let end = after.find('`').expect("closing backtick");
+        let span = &after[..end];
+        if let Some(sub) = span.strip_prefix("stead ") {
+            named_commands.push(sub.split_whitespace().collect::<Vec<_>>());
+        }
+        rest = &after[end + 1..];
+    }
+    assert!(!named_commands.is_empty());
+    for words in named_commands {
+        let mut cmd = &root;
+        for word in &words {
+            cmd = cmd.find_subcommand(word).unwrap_or_else(|| {
+                panic!(
+                    "command `stead {}` named in For agents does not exist",
+                    words.join(" ")
+                )
+            });
+        }
     }
 }
 

@@ -2,7 +2,9 @@
 
 mod config;
 mod link;
+mod needs;
 mod output;
+mod project;
 mod secret;
 mod thread;
 mod turn;
@@ -20,20 +22,46 @@ use crate::connect::{Connections, EnvironmentName, LocalConnectConfig};
 use crate::tui;
 pub use config::{ConfigAction, ConfigArgs};
 use link::{Failure, Link};
+pub use needs::NeedsCommand;
+pub use project::{ProjectCommand, ProjectTarget};
 pub use secret::SecretCommand;
 use stead_protocol::Ulid;
-pub use thread::ThreadCommand;
+pub use thread::{AccessLevelArg, OriginArg, PlanModeArg, SearchKindArg, Target, ThreadCommand};
 
-/// Frozen exit-code contract documented in `stead --help`.
-///
-/// Changing any code's meaning or adding a new one is a breaking change to the CLI.
-pub const EXIT_CODES_HELP: &str = "\
+macro_rules! exit_codes_help {
+    () => {
+        "\
 Exit codes:
   0  ok
   1  negative answer (for example, `stead busy` when idle, or an incomplete Turn)
   2  usage or request error
   3  version mismatch
-  4  Steady unreachable";
+  4  Steady unreachable"
+    };
+}
+
+macro_rules! for_agents_help {
+    () => {
+        "\
+For agents:
+  Use `--json` for machine-readable output (JSON lines with `--follow`). Exit codes: 0 ok, 1 negative answer, 2 usage or request error, 3 version mismatch, 4 Steady unreachable.
+  Read and change settings with `stead config get` and `stead config set` (`--device` for this Device's `config.toml`), and Thread options with `stead thread options`.
+  A Thread command without `--thread` acts on `$STEAD_THREAD`, your own Thread, so a bare `stead thread stop` stops the agent that ran it."
+    };
+}
+
+/// Frozen exit-code contract documented in `stead --help`.
+///
+/// Changing any code's meaning or adding a new one is a breaking change to the CLI.
+pub const EXIT_CODES_HELP: &str = exit_codes_help!();
+
+/// Agent-facing guidance appended at the end of `stead --help`.
+pub const FOR_AGENTS_HELP: &str = for_agents_help!();
+
+/// Environment variable Steady sets to the caller's Project id.
+pub(super) const PROJECT_VARIABLE: &str = "STEAD_PROJECT";
+
+const AFTER_HELP: &str = concat!(exit_codes_help!(), "\n\n", for_agents_help!());
 
 /// The frozen CLI exit-code contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,7 +117,7 @@ impl AutoStartPolicy {
     name = "stead",
     version,
     about = "Stead terminal client for Steady.",
-    after_help = EXIT_CODES_HELP
+    after_help = AFTER_HELP
 )]
 pub struct Cli {
     /// Target Environment name (defaults to the local Environment).
@@ -118,9 +146,15 @@ pub struct Cli {
 /// The nouns of `stead`'s noun-verb commands.
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Create, list, message, interrupt and show Threads.
+    /// Manage Threads: create, list, message, control, inspect and search.
     #[command(subcommand)]
     Thread(ThreadCommand),
+    /// Manage Projects: list, add, clone, rename, move, remove and delete.
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// List and answer Needs you items.
+    #[command(subcommand)]
+    Needs(NeedsCommand),
     /// Read, change, edit or print the schema of settings.
     Config(ConfigArgs),
     /// Manage secrets in Steady's secret store.
@@ -242,6 +276,8 @@ fn connect_and_run(
     let mut link = Link::new(client, timeout);
     match command {
         Command::Thread(command) => thread::run(command, cli, &mut link, stdout),
+        Command::Project(command) => project::run(command, cli, &mut link, stdout),
+        Command::Needs(command) => needs::run(command, cli, &mut link, stdout),
         Command::Config(args) => config::run_env(args, cli, &mut link, stdout),
         Command::Secret(command) => secret::run(command, cli, &mut link, stdout),
     }
