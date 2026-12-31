@@ -6,12 +6,14 @@ use std::process::ExitCode;
 use stead_daemon::paths::Paths;
 use stead_daemon::start::Started;
 use stead_daemon::upgrade::descriptors::Inherited;
-use stead_daemon::{build, hold, serve, settings, start};
+use stead_daemon::{build, diagnostics, hold, serve, settings, start};
 
-const USAGE: &str = "usage: steady <serve | start | hold | config schema | --build | --version>
+const USAGE: &str =
+    "usage: steady <serve | start | doctor | hold | config schema | --build | --version>
 
   serve      run Steady in the foreground
   start      start a detached Steady, and wait until its socket accepts
+  doctor     report what is wrong with the running Steady, and what it runs on
   hold       start a detached holder process for one child
   config schema
              print the JSON Schema of steady.toml
@@ -38,6 +40,7 @@ fn main() -> ExitCode {
         ["config", "schema"] => run_config_schema(),
         ["serve"] => run_serve(),
         ["start"] => run_start(),
+        ["doctor"] => run_doctor(),
         ["--help" | "-h"] => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -104,6 +107,28 @@ fn run_serve() -> ExitCode {
         Err(error) => {
             eprintln!("steady: {error}");
             ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn run_doctor() -> ExitCode {
+    let paths = match paths() {
+        Ok(paths) => paths,
+        Err(code) => return code,
+    };
+    let report = match diagnostics::cli::report(&paths) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("steady: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match write!(io::stdout(), "{}", diagnostics::cli::render(&report)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("steady: cannot print the report: {error}");
+            ExitCode::FAILURE
         }
     }
 }

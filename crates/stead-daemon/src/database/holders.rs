@@ -149,6 +149,14 @@ pub fn get(connection: &Connection, id: &HolderId) -> rusqlite::Result<Option<Ho
         .optional()
 }
 
+/// Every holder, in the order of their ids.
+pub fn all(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    connection
+        .prepare_cached(select!("ORDER BY id"))?
+        .query_map([], decode)?
+        .collect()
+}
+
 /// The Thread Harness holders whose processes have exited.
 pub fn exited_for_threads(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
     threads_in_state(connection, HolderState::Exited)

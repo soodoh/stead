@@ -398,6 +398,15 @@ describe("ClientSession (sans-IO core)", () => {
 		).toBe(false);
 		expect(isMutatingRequest({ type: "project_list" })).toBe(false);
 		expect(isMutatingRequest({ type: "harness_list" })).toBe(false);
+		expect(isMutatingRequest({ type: "doctor" })).toBe(false);
+		expect(isMutatingRequest({ type: "holders_list" })).toBe(false);
+		expect(
+			isMutatingRequest({
+				type: "holder_kill",
+				holder_id: "h",
+				signal: "terminate",
+			}),
+		).toBe(true);
 		expect(
 			isMutatingRequest({ type: "project_resolve", cwd: "/code/stead" }),
 		).toBe(false);

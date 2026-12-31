@@ -30,6 +30,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::attachments::AttachmentFiles;
 use crate::database::Database;
+use crate::diagnostics::Diagnostics;
 use crate::notifications::clicks::{ClickRouter, ConnectedClient};
 use crate::profile::ProfileSource;
 use crate::projects::ProjectContext;
@@ -270,6 +271,8 @@ pub struct Context {
     pub clicks: Arc<ClickRouter>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Answers the requests on Steady itself.
+    pub diagnostics: Arc<Diagnostics>,
     /// The open connections, which hear of the database's commits.
     pub connections: OpenConnections,
     /// Says when a Harness has answered about a message that is to be taken back.
@@ -345,6 +348,7 @@ impl Sessions {
         let begun = self.begun.clone();
         let withdrawals = Arc::clone(&context.withdrawals);
         let profiles = context.profiles.clone();
+        let diagnostics = Arc::clone(&context.diagnostics);
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
         let socket = Arc::new(socket);
@@ -412,6 +416,7 @@ impl Sessions {
                     }),
                     withdrawals,
                     profiles,
+                    diagnostics,
                     failure: failure.clone(),
                     build,
                     upgrader,
