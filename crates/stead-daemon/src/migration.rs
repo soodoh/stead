@@ -1,10 +1,10 @@
 //! Migration: brings the Harness sessions on this machine that Steady didn't start in as Threads
 //! (ADR 0017), for the `migration_run` request.
 //!
-//! - [`sources`]: the Harness homes that are read;
-//! - [`discovery`]: the sessions in them, each once, and which ones make up one Thread;
-//! - [`migrator`]: making those Threads, and adding what is new to the ones from an earlier run;
-//! - [`events`]: putting a session's records and its Subagents' in the order of the Thread log.
+//! - `sources`: the Harness homes that are read;
+//! - `discovery`: the sessions in them, each once, and which ones make up one Thread;
+//! - `migrator`: making those Threads, and adding what is new to the ones from an earlier run;
+//! - `events`: putting a session's records and its Subagents' in the order of the Thread log.
 //!
 //! A session is identified by its Harness and the Harness's own id for it. Every item comes from
 //! the Harness's own files. T3 Code's store only says which sessions belong together, and the
