@@ -95,7 +95,7 @@ impl SourceMapTable {
                 continue;
             };
 
-            let (function, location) = split_frame_function_and_location(rest);
+            let (function, location) = self.split_frame(rest);
             let (file, line, column) = parse_location(location);
             let remapped = self.remap_frame(function, file, line, column);
             lines.push(format_frame(&remapped));
@@ -106,6 +106,23 @@ impl SourceMapTable {
             stack: lines.join("\n"),
             frames,
         }
+    }
+
+    /// Splits `function (location)`. A file or function name may itself contain ` (`, so the split
+    /// whose location names a mapped module wins, the longest such name first. Frames of other
+    /// files split at the last ` (`.
+    fn split_frame<'a>(&self, rest: &'a str) -> (Option<&'a str>, &'a str) {
+        let Some(inner) = rest.strip_suffix(')') else {
+            return (None, rest);
+        };
+        inner
+            .match_indices(" (")
+            .map(|(at, separator)| (&inner[..at], &inner[at + separator.len()..]))
+            .find(|(_, location)| self.maps.contains_key(parse_location(location).0))
+            .or_else(|| inner.rsplit_once(" ("))
+            .map_or((None, rest), |(function, location)| {
+                (Some(function), location)
+            })
     }
 
     fn remap_frame(
@@ -136,15 +153,6 @@ impl SourceMapTable {
             column,
         }
     }
-}
-
-fn split_frame_function_and_location(rest: &str) -> (Option<&str>, &str) {
-    if let Some(without_paren) = rest.strip_suffix(')')
-        && let Some((func, location)) = without_paren.rsplit_once(" (")
-    {
-        return (Some(func), location);
-    }
-    (None, rest)
 }
 
 fn parse_location(location: &str) -> (&str, Option<u32>, Option<u32>) {
@@ -394,6 +402,34 @@ export function compute(p: Payload): ResultKind {
                 line: None,
                 column: None,
             }
+        );
+    }
+
+    #[test]
+    fn splits_frames_whose_names_contain_a_parenthesis() {
+        let mut table = SourceMapTable::default();
+        for name in ["copy).ts", "daily (copy).ts"] {
+            let module = strip_typescript(name, "throw 1;").expect("module strips");
+            table.insert(name.to_owned(), module.source_map);
+        }
+
+        let mapped = table.remap_stack(
+            "    at <anonymous> (daily (copy).ts:1:1)\n    at retry (once) (daily (copy).ts:1:1)\n    at retry (once) (native)\n    at daily (copy).ts:1:1\n",
+        );
+
+        let names: Vec<_> = mapped
+            .frames
+            .iter()
+            .map(|frame| (frame.function.as_deref(), frame.file.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (Some("<anonymous>"), "daily (copy).ts"),
+                (Some("retry (once)"), "daily (copy).ts"),
+                (Some("retry (once)"), "native"),
+                (None, "daily (copy).ts"),
+            ]
         );
     }
 
