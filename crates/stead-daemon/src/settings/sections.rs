@@ -175,7 +175,8 @@ choices! {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct KeepAwake {
-    /// Keep the machine awake while a Turn runs. On by default on macOS, and off elsewhere.
+    /// Keep the machine awake while a Turn runs, or a Thread has Background work. On by default
+    /// on macOS, and off elsewhere.
     pub keep_awake: Option<bool>,
 }
 

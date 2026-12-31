@@ -29,6 +29,7 @@ use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
+use crate::diagnostics::Diagnostics;
 use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
@@ -559,6 +560,8 @@ pub struct SteadyCore {
     pub withdrawals: Arc<Withdrawals>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Answers the requests on Steady itself.
+    pub diagnostics: Arc<Diagnostics>,
     /// Set once the database has failed.
     pub failure: StorageFailure,
     /// This Steady's build.
@@ -623,6 +626,24 @@ impl RequestHandler for SteadyCore {
                         let is_stopping = || requests.is_stopping();
                         let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
                         Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+                    });
+                    return None;
+                }
+                RequestBody::Doctor => {
+                    let diagnostics = Arc::clone(&self.diagnostics);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        let report = Box::new(diagnostics.doctor(&is_stopping)?);
+                        Ok(Outcome::Result(ResponseBody::Doctor { report }))
+                    });
+                    return None;
+                }
+                RequestBody::HoldersList => {
+                    let diagnostics = Arc::clone(&self.diagnostics);
+                    self.begun.begin(id, move || {
+                        let holders = diagnostics.holders_list()?;
+                        Ok(Outcome::Result(ResponseBody::HoldersList { holders }))
                     });
                     return None;
                 }
@@ -748,6 +769,22 @@ impl RequestHandler for SteadyCore {
                         kept: report.kept,
                         pruned_pull_refs: report.pruned_pull_refs,
                     });
+                    database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
+                });
+                None
+            }
+            RequestBody::HolderKill { holder_id, signal } => {
+                let database = Arc::clone(&self.database);
+                let diagnostics = Arc::clone(&self.diagnostics);
+                let requests = Arc::clone(&self.projects.clones);
+                self.begun.begin(id, move || {
+                    let _under_way = requests.begin(key);
+                    if let Some(recorded) =
+                        database.write(move |tx| dedupe::current(tx, &key, now))?
+                    {
+                        return Ok(recorded);
+                    }
+                    let outcome = diagnostics.holder_kill(&holder_id, signal)?;
                     database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
                 });
                 None

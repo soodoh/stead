@@ -33,6 +33,7 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, Res
 use stead_protocol::server::{BuildMismatchDecision, DedupeKey};
 
 use crate::database::{Database, WriteTx, dedupe};
+use crate::keep_awake::Lease;
 use crate::listener;
 use crate::lock::InstanceLock;
 
@@ -90,6 +91,7 @@ pub struct Upgrader {
     under_way: RwLock<()>,
     listener: OnceLock<UnixListener>,
     lock: InstanceLock,
+    awake: Lease,
 }
 
 impl Upgrader {
@@ -99,7 +101,13 @@ impl Upgrader {
             under_way: RwLock::new(()),
             listener: OnceLock::new(),
             lock,
+            awake: Lease::default(),
         }
+    }
+
+    /// What keeps the machine awake.
+    pub(crate) fn awake(&self) -> &Lease {
+        &self.awake
     }
 
     /// Takes over the listener that Steady accepts connections from. It is called once.
@@ -279,6 +287,8 @@ impl Upgrader {
             git_sha = build.git_sha,
             "upgrading in place"
         );
+        // The new Steady has this pid, so it couldn't tell that the child is there.
+        let _asleep = self.awake.suspend();
         match descriptors::exec_serve(target, self.lock.as_fd(), listener.as_fd()) {
             Ok(never) => match never {},
             Err(error) => UpgradeError::Exec(error),

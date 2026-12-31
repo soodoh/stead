@@ -391,6 +391,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_text":
 		case "secret_list":
 		case "harness_list":
+		case "doctor":
+		case "holders_list":
 		case "project_list":
 		case "project_resolve":
 		case "view_activity":
@@ -444,6 +446,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_replace":
 		case "secret_set":
 		case "secret_remove":
+		case "holder_kill":
 		case "profile_sign_in":
 		case "project_add":
 		case "project_clone":

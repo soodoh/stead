@@ -21,6 +21,7 @@
 //! [`forge`] holds the pull requests and issues a Thread is linked to,
 //! [`harness`] holds the Harnesses that Steady knows and their profiles,
 //! [`migration`] holds what a Migration found and did,
+//! [`diagnostics`] holds what `doctor` reports and the holders that `holders_list` lists,
 //! [`quota`] holds per-billing-account quota records,
 //! [`usage_report`] holds the Cost & tokens usage report request and response,
 //! [`notification`] holds the clicks on notifications,
@@ -46,6 +47,7 @@ mod base64_bytes;
 pub mod client;
 pub mod codec;
 mod control;
+pub mod diagnostics;
 pub mod environment_index;
 pub mod forge;
 pub mod git_status;

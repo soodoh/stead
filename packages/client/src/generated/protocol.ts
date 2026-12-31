@@ -236,6 +236,138 @@ kind: DiffTurnLabelKind, };
 export type DiffTurnLabelKind = "pulled" | "merged" | "pulled_and_merged";
 
 /**
+ * Where Steady keeps its files, each an absolute path on the Environment.
+ */
+export type DoctorPaths = { 
+/**
+ * The runtime directory, with the holders' sockets.
+ */
+runtime: string, 
+/**
+ * The data directory.
+ */
+data: string, 
+/**
+ * The state directory.
+ */
+state: string, 
+/**
+ * The config directory.
+ */
+config: string, 
+/**
+ * The Unix socket that clients connect to.
+ */
+socket: string, 
+/**
+ * The database.
+ */
+database: string, 
+/**
+ * `steady.toml`, which need not exist.
+ */
+settings: string, 
+/**
+ * The log.
+ */
+log: string, };
+
+/**
+ * Steady's health, which `steady doctor` prints.
+ */
+export type DoctorReport = { 
+/**
+ * What is wrong, the gravest first. Empty when Steady found nothing.
+ */
+warnings: Array<DoctorWarning>, 
+/**
+ * Steady's build.
+ */
+build: Build, 
+/**
+ * Where Steady keeps its files.
+ */
+paths: DoctorPaths, 
+/**
+ * How many holders are registered, or are running without being registered. They are what a
+ * [`holders_list`](crate::request::RequestBody::HoldersList) lists.
+ */
+holder_count: number, 
+/**
+ * Every Harness that Steady knows, installed or not, with the version of each and the
+ * versions that Stead was tested with.
+ */
+harnesses: Array<HarnessInfo>, 
+/**
+ * Why `steady.toml` is refused, while it is. The settings then are the last good ones.
+ */
+settings_error?: SettingsStatus | null, 
+/**
+ * Whether each way of showing notifications on the Environment works.
+ */
+notification_backends: Array<NotificationBackend>, 
+/**
+ * What keeps Steady apart from the login session that started it.
+ */
+placement: ServicePlacement, 
+/**
+ * Whether systemd keeps the user's services after they log out. It is left out where there
+ * is no systemd user manager, such as in a container or on macOS.
+ */
+lingering?: boolean | null, 
+/**
+ * The `PATH` that Steady runs with, which it finds Harnesses on. It is left out when Steady
+ * has none.
+ */
+path?: string | null, 
+/**
+ * The ids of the Harnesses whose own binary isn't on that `PATH`.
+ */
+missing_from_path: Array<string>, 
+/**
+ * Whether there is a GitHub login, from `GH_TOKEN` or `gh auth token`. It is only looked for
+ * while there are Projects, and left out otherwise.
+ */
+github_login?: boolean | null, 
+/**
+ * The network listener and the TLS in front of it. Left out until Steady reports on them.
+ */
+listener?: DoctorSection | null, 
+/**
+ * Web Push. Left out until Steady reports on it.
+ */
+web_push?: DoctorSection | null, };
+
+/**
+ * A part of a [`DoctorReport`] on one feature, which clients print as it is.
+ */
+export type DoctorSection = { 
+/**
+ * What to tell the user, line by line.
+ */
+lines: Array<string>, };
+
+/**
+ * Something in a [`DoctorReport`] that the user should fix.
+ */
+export type DoctorWarning = { 
+/**
+ * What it is about.
+ */
+kind: DoctorWarningKind, 
+/**
+ * What is wrong, and what to do, for people.
+ */
+message: string, };
+
+/**
+ * What a [`DoctorWarning`] is about.
+ *
+ * Later work may add kinds, so matches outside this crate need a wildcard arm.
+ */
+export type DoctorWarningKind = "lingering_off" | "settings_refused" | "github_login_missing";
+
+/**
  * A 64-byte Ed25519 signature over a handshake challenge.
  *
  * On the wire it is 128 lowercase hex digits.
@@ -336,7 +468,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range" | "unknown_holder" | "holder_kill_failed";
 
 /**
  * Structured details attached to a [`RequestError`] for error codes that carry them.
@@ -573,6 +705,68 @@ client_kind: ClientKind,
  * How the client proves who it is.
  */
 auth: Auth, };
+
+/**
+ * A holder: the process that keeps one Harness or Terminal process alive while Steady is away.
+ */
+export type HolderInfo = { 
+/**
+ * Its id, which a [`holder_kill`](crate::request::RequestBody::HolderKill) names it by.
+ */
+id: string, 
+/**
+ * What it holds. It is left out for an orphan, which only its socket tells of.
+ */
+kind?: HolderKind | null, 
+/**
+ * What it runs for. It is left out for an orphan.
+ */
+owner?: HolderOwner | null, 
+/**
+ * The process id of its child. It is left out once the child has ended, and while nothing
+ * answers on the holder's socket.
+ */
+child_pid?: number | null, 
+/**
+ * The child's command line.
+ */
+command?: string | null, 
+/**
+ * The memory that the child has resident, in bytes, without that of its own children.
+ */
+rss_bytes?: number | null, 
+/**
+ * What has become of it.
+ */
+state: HolderState, };
+
+/**
+ * What a holder holds.
+ */
+export type HolderKind = "pipe" | "pty";
+
+/**
+ * What a holder runs for.
+ */
+export type HolderOwner = { "type": "thread", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "terminal", 
+/**
+ * The Terminal.
+ */
+terminal_id: TerminalId, } | { "type": "one_shot" };
+
+/**
+ * The signal that a [`holder_kill`](crate::request::RequestBody::HolderKill) sends.
+ */
+export type HolderSignal = "interrupt" | "terminate" | "kill" | "hangup";
+
+/**
+ * What has become of a holder.
+ */
+export type HolderState = "spawning" | "running" | "exited" | "lost" | "incompatible" | "orphan";
 
 /**
  * How large an image is, in pixels as they are stored, before any rotation that its metadata asks
@@ -1181,6 +1375,32 @@ export type Nonce = string;
  * How serious an [`ItemKind::Notice`] is.
  */
 export type NoticeLevel = "info" | "warning" | "error";
+
+/**
+ * Whether one way of showing notifications works.
+ */
+export type NotificationBackend = { 
+/**
+ * What shows the notifications.
+ */
+name: string, 
+/**
+ * Whether that works.
+ */
+state: NotificationBackendState, };
+
+/**
+ * The state of a [`NotificationBackend`].
+ */
+export type NotificationBackendState = { "type": "connecting" } | { "type": "ready", 
+/**
+ * What is on the other side, such as a notification server's name and version.
+ */
+server: string, } | { "type": "unavailable", 
+/**
+ * Why, for people.
+ */
+reason: string, };
 
 /**
  * The user clicked a notification.
@@ -2235,7 +2455,15 @@ value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove",
 /**
  * Its name.
  */
-name: string, } | { "type": "harness_list" } | { "type": "profile_sign_in", 
+name: string, } | { "type": "harness_list" } | { "type": "doctor" } | { "type": "holders_list" } | { "type": "holder_kill", 
+/**
+ * The holder, as a [`HolderInfo::id`] names it.
+ */
+holder_id: string, 
+/**
+ * The signal to send.
+ */
+signal: HolderSignal, } | { "type": "profile_sign_in", 
 /**
  * The profile's slug.
  */
@@ -2543,7 +2771,15 @@ names: Array<string>, } | { "type": "secret_removed" } | { "type": "harness_list
  * Every Harness: the ones with an adapter of their own first, then the others that speak
  * ACP, and last the plain `acp` one.
  */
-harnesses: Array<HarnessInfo>, } | { "type": "profile_sign_in_started", 
+harnesses: Array<HarnessInfo>, } | { "type": "doctor", 
+/**
+ * What Steady found.
+ */
+report: DoctorReport, } | { "type": "holders_list", 
+/**
+ * The holders that Steady knows, in the order of their ids, and then the orphans.
+ */
+holders: Array<HolderInfo>, } | { "type": "holder_killed" } | { "type": "profile_sign_in_started", 
 /**
  * The sign-in Terminal's id.
  */
@@ -2639,6 +2875,15 @@ capabilities: Array<string>,
  * A fresh nonce for this connection, which network auth signs (M3).
  */
 nonce: Nonce, };
+
+/**
+ * How Steady was started, which decides what can end it along with a login session.
+ */
+export type ServicePlacement = { "type": "systemd", 
+/**
+ * The unit, such as a `.service` or a transient `.scope`.
+ */
+unit: string, } | { "type": "setsid" };
 
 /**
  * One change to `steady.toml`. Comments, the order of the settings and everything else in the

@@ -23,9 +23,11 @@ use crate::attachments::{self, AttachmentFiles};
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
+use crate::diagnostics::Diagnostics;
 use crate::forge::{self, Forge, github};
 use crate::git_status;
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
+use crate::keep_awake;
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
@@ -349,6 +351,7 @@ struct Steady {
     // Harnesses and the Terminals stop before the database closes, and that before the lock is
     // released.
     forge: Option<forge::monitor::Monitor>,
+    keep_awake: Option<keep_awake::Monitor>,
     workflows: Option<workflows::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,
     titles: Option<titles::Monitor>,
@@ -401,6 +404,9 @@ struct Steady {
     titles_notifier: titles::Notifier,
     /// Taken by the titles worker when it starts.
     titles_notifications: Option<titles::Notifications>,
+    keep_awake_notifier: keep_awake::Notifier,
+    /// Taken by the keep-awake monitor when it starts.
+    keep_awake_notifications: Option<keep_awake::Notifications>,
     notify_notifier: notifications::Notifier,
     /// Taken by the notification monitor when it starts.
     notify_notifications: Option<notifications::Notifications>,
@@ -434,12 +440,14 @@ impl Steady {
         let (quota_notifier, quota_notifications) = quota::notifier();
         let (titles_notifier, titles_notifications) = titles::notifier();
         let (notify_notifier, notify_notifications) = notifications::notifier();
+        let (keep_awake_notifier, keep_awake_notifications) = keep_awake::notifier();
         let view_activity = Arc::<ViewActivityTracker>::default();
         let clicks = Arc::new(ClickRouter::new(Arc::clone(&view_activity)));
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
             forge: None,
+            keep_awake: None,
             workflows: None,
             worktrees_cleanup: None,
             notify: None,
@@ -482,6 +490,8 @@ impl Steady {
             quota_notifications: Some(quota_notifications),
             titles_notifier,
             titles_notifications: Some(titles_notifications),
+            keep_awake_notifier,
+            keep_awake_notifications: Some(keep_awake_notifications),
             notify_notifier,
             notify_notifications: Some(notify_notifications),
             sinks: Arc::new([]),
@@ -521,6 +531,7 @@ impl Recovery for Steady {
         let quota_notifier = self.quota_notifier.clone();
         let titles_notifier = self.titles_notifier.clone();
         let notify_notifier = self.notify_notifier.clone();
+        let keep_awake_notifier = self.keep_awake_notifier.clone();
         let on_notification_fact = Arc::clone(&self.options.on_notification_fact);
         let on_thread_deleted = Arc::clone(&self.options.on_thread_deleted);
         let settings_files = Arc::clone(&self.settings_files);
@@ -542,6 +553,9 @@ impl Recovery for Steady {
                     on_thread_deleted(deleted.clone());
                     notify_notifier.thread_deleted(&deleted.thread_id);
                     notifier.thread_deleted(deleted.clone());
+                }
+                if changes.index || !changes.logs.is_empty() {
+                    keep_awake_notifier.changed();
                 }
                 connections.logs_changed(&changes.logs);
                 if changes.index {
@@ -868,6 +882,23 @@ impl Recovery for Steady {
             paths: self.paths.clone(),
             steady_binary: self.options.steady_binary.clone(),
         })?);
+        let keep_awake_notifications = self
+            .keep_awake_notifications
+            .take()
+            .expect("the phase runs once");
+        let settings = self.profiles().settings;
+        let notifier = self.keep_awake_notifier.clone();
+        settings.subscribe(move |_| notifier.changed());
+        self.keep_awake = Some(keep_awake::Monitor::start(
+            keep_awake::Context {
+                database: Arc::clone(database),
+                settings,
+                upgrader: Arc::clone(&self.upgrader),
+                variables: Arc::clone(&self.options.variables),
+            },
+            &self.keep_awake_notifier,
+            keep_awake_notifications,
+        )?);
         Ok(())
     }
 
@@ -912,6 +943,14 @@ impl Recovery for Steady {
             view_activity: Arc::clone(&self.view_activity),
             clicks: Arc::clone(&self.clicks),
             profiles: self.profiles(),
+            diagnostics: Arc::new(Diagnostics {
+                build: self.options.build.clone(),
+                paths: self.paths.clone(),
+                database: Arc::clone(database),
+                profiles: self.profiles(),
+                upgrader: Arc::clone(&self.upgrader),
+                sinks: Arc::clone(&self.sinks),
+            }),
             connections: self.connections.clone(),
             withdrawals: Arc::clone(&self.withdrawals),
             upgrader: Arc::clone(&self.upgrader),
