@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use stead_protocol::thread_log::StoredAttachment;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -365,6 +366,8 @@ pub struct Composer {
     recalled: Option<usize>,
     /// The column that moving up and down keeps to, through shorter rows.
     column: Option<usize>,
+    /// The files that go out with the text.
+    attachments: Vec<StoredAttachment>,
 }
 
 impl Default for Composer {
@@ -418,6 +421,7 @@ impl Composer {
             step: None,
             killed: Content::default(),
             recalled: None,
+            attachments: Vec::new(),
             column: None,
         }
     }
@@ -652,6 +656,31 @@ impl Composer {
     fn token_ending_at_cursor(&self) -> Option<Range<usize>> {
         let range = self.token_at_cursor()?;
         (range.end == self.cursor).then_some(range)
+    }
+
+    /// The files that go out with the text.
+    pub fn attachments(&self) -> &[StoredAttachment] {
+        &self.attachments
+    }
+
+    /// Has these files, and no others, go out with the text.
+    pub fn set_attachments(&mut self, attachments: Vec<StoredAttachment>) {
+        self.attachments = attachments;
+    }
+
+    /// Adds these files to the ones that are there already.
+    pub fn attach(&mut self, attachments: impl IntoIterator<Item = StoredAttachment>) {
+        for attachment in attachments {
+            let is_there = |it: &StoredAttachment| it.content_ref == attachment.content_ref;
+            if !self.attachments.iter().any(is_there) {
+                self.attachments.push(attachment);
+            }
+        }
+    }
+
+    /// Hands out the files, which leave the composer.
+    pub fn take_attachments(&mut self) -> Vec<StoredAttachment> {
+        std::mem::take(&mut self.attachments)
     }
 
     /// Puts `text` in the place of what is there, which can be undone.

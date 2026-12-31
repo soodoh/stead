@@ -825,7 +825,13 @@ impl Recovery for Steady {
         )?);
         let (clicks, clock) = (Arc::clone(&self.clicks), Arc::clone(&self.options.clock));
         let on_click = Arc::new(move |click| clicks.clicked(click, clock()));
-        self.sinks = (self.options.notification_sinks)(on_click).into();
+        let sink_context = sink::SinkContext {
+            on_click,
+            paths: self.paths.clone(),
+            steady_binary: self.options.steady_binary.clone(),
+            variables: Arc::clone(&self.options.variables),
+        };
+        self.sinks = (self.options.notification_sinks)(sink_context).into();
         let notify_notifications = self
             .notify_notifications
             .take()

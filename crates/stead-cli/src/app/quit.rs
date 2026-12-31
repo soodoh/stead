@@ -23,7 +23,10 @@ impl ViewState<'_> {
             CancelStep::LeaveInsert
         } else if self.status == ThreadStatus::Working {
             CancelStep::Interrupt
-        } else if self.is_thread() && self.tab_id().is_none() && !self.composer.text().is_empty() {
+        } else if self.is_thread()
+            && self.tab_id().is_none()
+            && !(self.composer.text().is_empty() && self.composer.attachments().is_empty())
+        {
             CancelStep::ClearComposer
         } else {
             CancelStep::Quit
@@ -38,8 +41,14 @@ impl App {
             CancelStep::LeaveInsert => self.composer_mut().enter_normal(),
             CancelStep::Interrupt => return self.interrupt().into_iter().collect(),
             CancelStep::ClearComposer => {
-                // Unlike what was sent, it can be brought back with `u`.
-                self.composer_mut().replace("");
+                let composer = self.composer_mut();
+                // Unlike what was sent, the text can be brought back with `u`. The files stay
+                // until the next press.
+                if composer.text().is_empty() {
+                    composer.take_attachments();
+                } else {
+                    composer.replace("");
+                }
             }
             CancelStep::Quit => return self.confirm_quit(Action::Cancel, asked),
         }

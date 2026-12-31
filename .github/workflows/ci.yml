@@ -107,6 +107,7 @@ jobs:
             crates/stead-daemon/src/logging.rs
             crates/stead-daemon/src/notifications.rs
             crates/stead-daemon/src/notifications/freedesktop.rs
+            crates/stead-daemon/src/notifications/macos.rs
             crates/stead-daemon/src/notifications/sink.rs
             crates/stead-daemon/src/paths.rs
             crates/stead-daemon/src/profile.rs
@@ -153,6 +154,7 @@ jobs:
             crates/stead-daemon/tests/model_options.rs
             crates/stead-daemon/tests/needs_you.rs
             crates/stead-daemon/tests/notifications.rs
+            crates/stead-daemon/tests/notifier.rs
             crates/stead-daemon/tests/open_items.rs
             crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/project_roots.rs
@@ -195,6 +197,7 @@ jobs:
             crates/stead-harness/tests/pi_reader/discover.rs
             crates/stead-harness/tests/session_check.rs
             crates/stead-holder
+            crates/stead-notifier
             crates/stead-vt # native code
             scripts/ghostty-src.test.ts
             scripts/ghostty-src.ts
@@ -204,6 +207,7 @@ jobs:
             scripts/probe-claude.ts
             scripts/with-macos-tmpdir.test.ts
             scripts/with-macos-tmpdir.ts
+            xtask/src/notifier_app.rs
             xtask/src/record/pty.rs
           )
           # A path that was moved or deleted would silently stop matching.

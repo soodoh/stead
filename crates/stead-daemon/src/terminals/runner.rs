@@ -176,6 +176,16 @@ pub(super) struct HolderLoss {
     pub(super) holder_id: HolderId,
 }
 
+/// A Terminal whose removal failed after its program exited (or its holder disconnected while
+/// ephemeral or closing with no closer) and must be retried by the supervisor.
+pub(super) struct PendingRemoval {
+    pub(super) record: TerminalRecord,
+    pub(super) holder_id: HolderId,
+    pub(super) holder_paths: HolderPaths,
+    pub(super) exit_seq: Option<Seq>,
+    pub(super) holder_gone: bool,
+}
+
 /// What a runner leaves to [`super::Terminals`] when it ends.
 pub(super) enum RunnerOutcome {
     /// The Terminal has ended and its holder is gone. It keeps its Views, which see an empty
@@ -191,6 +201,8 @@ pub(super) enum RunnerOutcome {
     Unreachable,
     /// The Terminal is gone, or Steady is stopping.
     Removed,
+    /// Removing the Terminal failed; the supervisor retries until storage works again.
+    RemovalPending(Box<PendingRemoval>),
 }
 
 /// Called when a runner ends, with the inbox that may hold commands it no longer handles.
@@ -440,7 +452,8 @@ impl PtyRunner {
             .writer
             .read_from(self.exit_seq.unwrap_or(self.acked_cursor));
         loop {
-            if self.check_timers() {
+            if let Some(outcome) = self.check_timers() {
+                finish_outcome = outcome;
                 break;
             }
             let event = match self.next_timeout() {
@@ -536,8 +549,8 @@ impl PtyRunner {
         earliest
     }
 
-    /// Runs periodic timers. Returns `true` when the runner has finished and should exit.
-    fn check_timers(&mut self) -> bool {
+    /// Runs periodic timers. Returns `Some(outcome)` when the runner has finished and should exit.
+    fn check_timers(&mut self) -> Option<RunnerOutcome> {
         let now = Instant::now();
         if self.input_ack_due.is_some_and(|due| due <= now) {
             self.flush_input_ack();
@@ -571,7 +584,7 @@ impl PtyRunner {
                 return self.begin_close(TerminalEndReason::IdleTimeout, None);
             }
         }
-        false
+        None
     }
 
     fn handle_command(&mut self, command: RunnerCommand) -> LoopAction {
@@ -675,13 +688,10 @@ impl PtyRunner {
                 self.palette = Some(palette);
                 LoopAction::Continue
             }
-            RunnerCommand::Close { reason, closer } => {
-                if self.begin_close(reason, closer) {
-                    LoopAction::Exit(RunnerOutcome::Removed)
-                } else {
-                    LoopAction::Continue
-                }
-            }
+            RunnerCommand::Close { reason, closer } => match self.begin_close(reason, closer) {
+                Some(outcome) => LoopAction::Exit(outcome),
+                None => LoopAction::Continue,
+            },
             RunnerCommand::ParkForRestart { reply } => {
                 let Some(exit_seq) = self.exit_seq else {
                     let _ = reply.send(Err(RequestError {
@@ -870,15 +880,13 @@ impl PtyRunner {
                 self.input_ack_due = None;
                 self.unwritten.clear();
                 if self.closing.is_some() {
-                    self.finish_close();
-                    return LoopAction::Exit(RunnerOutcome::Removed);
+                    return LoopAction::Exit(self.finish_close());
                 }
                 let reason = exit_reason(status);
                 if self.record.on_exit == TerminalOnExit::Close
                     || self.record.kind == TerminalKind::SignIn
                 {
-                    self.end_holder_and_remove(reason, Vec::new());
-                    return LoopAction::Exit(RunnerOutcome::Removed);
+                    return LoopAction::Exit(self.end_holder_and_remove(reason, Vec::new()));
                 }
                 // Keep the holder alive (do NOT acknowledge `exit_seq`) so late attaches and
                 // Steady restarts still receive the program's last screen until Restart or close.
@@ -992,13 +1000,19 @@ impl PtyRunner {
                 || (TerminalEndReason::HolderLost, Vec::new()),
                 |closing| (closing.reason, closing.closers),
             );
+            let retry_on_failure = closers.is_empty();
+            let holder_gone = matches!(dropped, Dropped::Gone);
             self.remove_input_file();
-            if self.remove_terminal(&reason, &mut closers) {
-                let ended = matches!(dropped, Dropped::Gone)
+            let removed = self.remove_terminal(&reason, &mut closers);
+            if removed {
+                let ended = holder_gone
                     || stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
                 self.forget_holder(ended);
             }
             self.tell_removed(reason, closers);
+            if !removed && retry_on_failure {
+                return RunnerOutcome::RemovalPending(Box::new(self.pending_removal(holder_gone)));
+            }
             return RunnerOutcome::Removed;
         }
         if let Dropped::Unreachable(reason) = dropped {
@@ -1135,12 +1149,16 @@ impl PtyRunner {
         ParkedViews::new(self.record.size, views)
     }
 
-    /// Starts closing this Terminal. Returns `true` if the close finished immediately (already
-    /// exited), or `false` if waiting for the child to exit after `SIGHUP`.
-    fn begin_close(&mut self, reason: TerminalEndReason, closer: Option<Closer>) -> bool {
+    /// Starts closing this Terminal. Returns `Some(outcome)` if the close finished immediately
+    /// (already exited), or `None` if waiting for the child to exit after `SIGHUP`.
+    fn begin_close(
+        &mut self,
+        reason: TerminalEndReason,
+        closer: Option<Closer>,
+    ) -> Option<RunnerOutcome> {
         if let Some(closing) = &mut self.closing {
             closing.closers.extend(closer);
-            return false;
+            return None;
         }
         self.closing = Some(Closing {
             reason,
@@ -1148,26 +1166,34 @@ impl PtyRunner {
             closers: closer.into_iter().collect(),
         });
         if self.exit_seq.is_some() {
-            self.finish_close();
-            return true;
+            return Some(self.finish_close());
         }
         // If the connection has dropped, `HolderDisconnected` comes next and takes it from there.
         let _ = self.writer.signal(Signal::Hangup);
-        false
+        None
     }
 
-    fn finish_close(&mut self) {
+    fn finish_close(&mut self) -> RunnerOutcome {
         let Some(closing) = self.closing.take() else {
-            return;
+            return RunnerOutcome::Removed;
         };
-        self.end_holder_and_remove(closing.reason, closing.closers);
+        self.end_holder_and_remove(closing.reason, closing.closers)
     }
 
     /// Removes a Terminal whose program has exited, and then lets its holder go. In that order,
     /// a crash in between leaves a holder without a Terminal, which the next Steady ends.
-    fn end_holder_and_remove(&mut self, reason: TerminalEndReason, mut closers: Vec<Closer>) {
+    ///
+    /// When removal fails and no closer is waiting to retry it, returns
+    /// [`RunnerOutcome::RemovalPending`] so the supervisor retries until storage works again.
+    fn end_holder_and_remove(
+        &mut self,
+        reason: TerminalEndReason,
+        mut closers: Vec<Closer>,
+    ) -> RunnerOutcome {
+        let retry_on_failure = closers.is_empty();
         self.remove_input_file();
-        if self.remove_terminal(&reason, &mut closers) {
+        let removed = self.remove_terminal(&reason, &mut closers);
+        if removed {
             if let Some(exit_seq) = self.exit_seq {
                 let _ = self.writer.acknowledge(exit_seq);
             }
@@ -1182,6 +1208,21 @@ impl PtyRunner {
             closers.append(&mut late);
         }
         self.tell_removed(reason, closers);
+        if !removed && retry_on_failure {
+            RunnerOutcome::RemovalPending(Box::new(self.pending_removal(false)))
+        } else {
+            RunnerOutcome::Removed
+        }
+    }
+
+    fn pending_removal(&self, holder_gone: bool) -> PendingRemoval {
+        PendingRemoval {
+            record: self.record.clone(),
+            holder_id: self.holder_id.clone(),
+            holder_paths: self.holder_paths.clone(),
+            exit_seq: self.exit_seq,
+            holder_gone,
+        }
     }
 
     /// Publishes why the Terminal ended, and removes its persisted row, Open items entry,
@@ -1189,24 +1230,17 @@ impl PtyRunner {
     /// holder to be stopped next. The same transaction answers the requests of `closers`.
     ///
     /// Returns whether the database write succeeded. If not, it drops `closers`, and
-    /// [`super::Terminals`] removes the Terminal for them once this runner has ended.
+    /// [`super::Terminals`] handles any remaining removal once this runner has ended.
     fn remove_terminal(&mut self, reason: &TerminalEndReason, closers: &mut Vec<Closer>) -> bool {
         let now = (self.context.clock)();
         self.record.state = TerminalState::Ended {
             reason: reason.clone(),
         };
         let record = self.record.clone();
+        let holder_id = self.holder_id.clone();
         let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
         let removed = self.context.database.write(move |tx| {
-            if record.ephemeral {
-                if environment_index::get(tx, TERMINAL_RECORD_KIND, record.id.as_str())?.is_some() {
-                    db_terminals::publish_record(tx, &record, now)?;
-                    db_terminals::delete_index_record(tx, &record.id, now)?;
-                }
-            } else if db_terminals::get(tx, &record.id)?.is_some() {
-                db_terminals::publish_record(tx, &record, now)?;
-                db_terminals::delete(tx, &record.id, now)?;
-            }
+            remove_terminal_if_present(tx, &record, &holder_id, now)?;
             answer_closed(tx, requests)
         });
         if let Err(error) = &removed {
@@ -1554,6 +1588,33 @@ fn uses_holder(
 ) -> rusqlite::Result<bool> {
     Ok(db_terminals::get(tx, terminal_id)?
         .is_some_and(|current| current.holder_id.as_ref() == Some(holder_id)))
+}
+
+/// Publishes `record`'s final state and removes its persisted row (for non-ephemeral Terminals)
+/// or Environment index record (for ephemeral ones). A non-ephemeral Terminal is removed only
+/// while it still uses `expected_holder`.
+///
+/// Returns whether a matching Terminal was still present and removed.
+pub(super) fn remove_terminal_if_present(
+    tx: &mut WriteTx<'_>,
+    record: &TerminalRecord,
+    expected_holder: &HolderId,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    if record.ephemeral {
+        if environment_index::get(tx, TERMINAL_RECORD_KIND, record.id.as_str())?.is_none() {
+            return Ok(false);
+        }
+        db_terminals::publish_record(tx, record, now)?;
+        db_terminals::delete_index_record(tx, &record.id, now)?;
+        Ok(true)
+    } else {
+        if !uses_holder(tx, &record.id, expected_holder)? {
+            return Ok(false);
+        }
+        db_terminals::publish_record(tx, record, now)?;
+        db_terminals::delete(tx, &record.id, now)
+    }
 }
 
 /// Persists a program's exit, its holder's cursor and state together with the Terminal's, in one
@@ -2279,6 +2340,161 @@ mod tests {
             .unwrap();
         assert!(term_row.is_none());
         assert!(index_row.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_terminal_if_present_rolls_back_and_skips_deleted_or_restarted_terminals() {
+        let now = Timestamp::from_unix_millis(1_000).unwrap();
+        let (dir, db) = open_test_db("stead-remove-guards", now);
+        let (stored, old_holder_id) =
+            seed_terminal_and_holder(&db, &dir, "term-rem-1", "01HOLD00000000000000000007", now);
+        let mut ended_record = stored.to_record();
+        ended_record.state = exited();
+
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fails BEFORE DELETE ON terminals \
+                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
+            )
+        })
+        .unwrap();
+
+        let (failed_rec, failed_id) = (ended_record.clone(), old_holder_id.clone());
+        assert!(
+            db.write(move |tx| remove_terminal_if_present(tx, &failed_rec, &failed_id, now))
+                .is_err()
+        );
+        let (term_row, holder_row, index_row) = db
+            .read(|c| {
+                Ok((
+                    db_terminals::get(c, &stored.id)?,
+                    holders::get(c, &old_holder_id)?,
+                    environment_index::get(c, TERMINAL_RECORD_KIND, stored.id.as_str())?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(term_row.unwrap().state, TerminalState::Running);
+        assert_eq!(holder_row.unwrap().state, HolderState::Running);
+        let record: TerminalRecord = serde_json::from_value(index_row.unwrap()).unwrap();
+        assert_eq!(record.state, TerminalState::Running);
+
+        db.write(|tx| tx.execute_batch("DROP TRIGGER fails"))
+            .unwrap();
+
+        // A stale holder must not remove a Terminal that has been restarted with a new holder.
+        let new_holder_id =
+            restart_with_new_holder(&db, &dir, &stored, "01HOLD00000000000000000008", now);
+        let (stale_rec, stale_id) = (ended_record.clone(), old_holder_id);
+        assert!(
+            !db.write(move |tx| remove_terminal_if_present(tx, &stale_rec, &stale_id, now))
+                .unwrap()
+        );
+        assert!(
+            db.read(|c| db_terminals::get(c, &stored.id))
+                .unwrap()
+                .is_some()
+        );
+
+        // Matching holder removes both the Terminal row and its index record.
+        let (applied_rec, applied_id) = (ended_record.clone(), new_holder_id.clone());
+        assert!(
+            db.write(move |tx| { remove_terminal_if_present(tx, &applied_rec, &applied_id, now) })
+                .unwrap()
+        );
+        let (term_row, index_row) = db
+            .read(|c| {
+                Ok((
+                    db_terminals::get(c, &stored.id)?,
+                    environment_index::get(c, TERMINAL_RECORD_KIND, stored.id.as_str())?,
+                ))
+            })
+            .unwrap();
+        assert!(term_row.is_none());
+        assert!(index_row.is_none());
+
+        // Retrying after deletion is a no-op and never resurrects the index record.
+        assert!(
+            !db.write(move |tx| {
+                remove_terminal_if_present(tx, &ended_record, &new_holder_id, now)
+            })
+            .unwrap()
+        );
+        assert!(
+            db.read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, stored.id.as_str()))
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_terminal_if_present_handles_ephemeral_index_record_and_rollback() {
+        let now = Timestamp::from_unix_millis(1_000).unwrap();
+        let (dir, db) = open_test_db("stead-remove-ephemeral", now);
+        let holder_id = HolderId::new("01HOLD00000000000000000009").unwrap();
+        let mut record = TerminalRecord {
+            id: TerminalId::new("term-rem-eph-1"),
+            project_id: None,
+            thread_id: None,
+            kind: TerminalKind::SignIn,
+            title: None,
+            cwd: "/tmp".to_owned(),
+            foreground_program: None,
+            size: TerminalSize::new(80, 24).unwrap(),
+            state: TerminalState::Running,
+            ephemeral: true,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+            on_exit: TerminalOnExit::Close,
+        };
+        let initial = record.clone();
+        db.write(move |tx| db_terminals::publish_record(tx, &initial, now))
+            .unwrap();
+        record.state = exited();
+
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fails BEFORE DELETE ON index_records \
+                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
+            )
+        })
+        .unwrap();
+        let (failed_rec, failed_id) = (record.clone(), holder_id.clone());
+        assert!(
+            db.write(move |tx| remove_terminal_if_present(tx, &failed_rec, &failed_id, now))
+                .is_err()
+        );
+        let index_row = db
+            .read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, record.id.as_str()))
+            .unwrap()
+            .unwrap();
+        let stored_record: TerminalRecord = serde_json::from_value(index_row).unwrap();
+        assert_eq!(stored_record.state, TerminalState::Running);
+
+        db.write(|tx| tx.execute_batch("DROP TRIGGER fails"))
+            .unwrap();
+        let (applied_rec, applied_id) = (record.clone(), holder_id.clone());
+        assert!(
+            db.write(move |tx| { remove_terminal_if_present(tx, &applied_rec, &applied_id, now) })
+                .unwrap()
+        );
+        assert!(
+            db.read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, record.id.as_str()))
+                .unwrap()
+                .is_none()
+        );
+        let id = record.id.clone();
+        assert!(
+            !db.write(move |tx| remove_terminal_if_present(tx, &record, &holder_id, now))
+                .unwrap()
+        );
+        assert!(
+            db.read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, id.as_str()))
+                .unwrap()
+                .is_none()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
