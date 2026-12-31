@@ -3,6 +3,7 @@ import {
 	cpSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -16,7 +17,8 @@ let scratch: string;
 let libexec: string;
 
 beforeAll(() => {
-	scratch = mkdtempSync(join(tmpdir(), "dist-tsc-"));
+	// macOS has a link to its temporary directory, and `tsc` names files relative to the real path.
+	scratch = mkdtempSync(join(realpathSync(tmpdir()), "dist-tsc-"));
 	libexec = join(scratch, "libexec/stead");
 	stageTsc(libexec);
 });
