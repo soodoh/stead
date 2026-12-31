@@ -107,6 +107,8 @@ struct Storage {
     responders: Vec<Responder>,
     recorded_responses: HashMap<DedupeKey, RecordedResponse>,
     requests: Vec<Request>,
+    /// The requests in `requests` that the session has handled, with any snapshot sent.
+    handled_requests: Vec<Request>,
     /// Raw JSON of every incoming request frame (`{ id, client_request_id?, body }`), keeping
     /// fields of request types this protocol build decodes as `RequestBody::Unsupported`.
     raw_requests: Vec<Value>,
@@ -495,6 +497,8 @@ struct Shared {
     next_connection_id: AtomicU64,
     /// Notified after each recorded request.
     request_recorded: Condvar,
+    /// Notified after each handled request.
+    request_handled: Condvar,
     /// Notified after each recorded Terminal input or resize.
     terminal_recorded: Arc<Condvar>,
     /// `None` once the fake Steady has stopped.
@@ -508,6 +512,7 @@ impl Shared {
             storage: Arc::new(Mutex::new(Storage::default())),
             next_connection_id: AtomicU64::new(1),
             request_recorded: Condvar::new(),
+            request_handled: Condvar::new(),
             terminal_recorded: Arc::new(Condvar::new()),
             connections: Mutex::new(Some(Vec::new())),
         })
@@ -562,7 +567,11 @@ impl Shared {
             raw_reader.push(&buf[..read]);
             while let Some(frame) = decoder.next_frame().expect("the client's frames decode") {
                 let raw_request = raw_reader.next_request();
-                if let Frame::Control(ControlFrame::Request(request)) = &frame {
+                let request = match &frame {
+                    Frame::Control(ControlFrame::Request(request)) => Some(request.clone()),
+                    _ => None,
+                };
+                if let Some(request) = &request {
                     let mut storage = self.lock();
                     storage.requests.push(request.clone());
                     if let Some(raw) = raw_request {
@@ -572,6 +581,10 @@ impl Shared {
                     self.request_recorded.notify_all();
                 }
                 served.drive(|session| session.handle_frame(frame, now()));
+                if let Some(request) = request {
+                    self.lock().handled_requests.push(request);
+                    self.request_handled.notify_all();
+                }
             }
         }
     }
@@ -905,6 +918,15 @@ impl FakeSteady {
                 .iter()
                 .find(|request| matches(&request.body))
                 .cloned()
+        })
+    }
+
+    /// Like [`wait_for_request`](Self::wait_for_request), but waits until the request has been
+    /// handled. What is appended after a handled subscription is never in its snapshot.
+    pub fn wait_for_handled_request(&self, matches: impl Fn(&RequestBody) -> bool) -> Request {
+        self.wait_for_recorded(&self.shared.request_handled, "handled request", |storage| {
+            let mut requests = storage.handled_requests.iter();
+            requests.find(|request| matches(&request.body)).cloned()
         })
     }
 
