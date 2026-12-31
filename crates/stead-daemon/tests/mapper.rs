@@ -3530,3 +3530,136 @@ fn a_message_the_user_sends_the_harness_while_a_scheduled_resume_is_armed_is_the
     });
     assert!(map_event(state, &typed, &mut new_id).updates.owner_activity);
 }
+
+#[test]
+fn a_scheduled_resume_promoted_in_turn_gets_its_turn_when_the_turn_fails_before_the_echo() {
+    for echo_after_finish in [false, true] {
+        let label = format!("echo_after_finish: {echo_after_finish}");
+        let mut new_id = sequential_ids();
+        let state = resuming(&mut new_id);
+        let mut state = map_event(state, &turn_started(), &mut new_id).state;
+        let mut entries = state.promote_scheduled_resume();
+        assert_eq!(state.thread_state(), ThreadState::Working, "{label}");
+
+        let finish = turn_finished(HarnessOutcome::Failed {
+            error: "boom".to_owned(),
+        });
+        if echo_after_finish {
+            let ended = map_event(state, &finish, &mut new_id);
+            assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+            entries.extend(ended.entries);
+            state = ended.state;
+        }
+
+        let echoed = map_event(state, &resume_echo(), &mut new_id);
+        assert!(!echoed.updates.owner_activity, "{label}");
+        assert!(
+            matches!(
+                patches(&echoed.entries)[..],
+                [("resume-item", Patch::SetAnchor { .. })]
+            ),
+            "{label}: {:#?}",
+            echoed.entries
+        );
+        assert_eq!(echoed.entries.len(), 1, "{label}");
+        assert_eq!(echoed.entries[0].turn_id, None, "{label}");
+        entries.extend(echoed.entries);
+        state = echoed.state;
+
+        if !echo_after_finish {
+            let ended = map_event(state, &finish, &mut new_id);
+            assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+            entries.extend(ended.entries);
+            state = ended.state;
+        }
+
+        assert_resume_message_gets_its_turn(&entries, &label);
+        assert_eq!(state.thread_state(), ThreadState::Idle, "{label}");
+        let title = Event::new(EventKind::TitleChanged {
+            title: "Resume".to_owned(),
+        });
+        assert_eq!(map_event(state, &title, &mut new_id).updates.title, None);
+    }
+}
+
+#[test]
+fn a_scheduled_resume_promoted_before_its_turn_gets_that_turn_when_it_ends_without_echo() {
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let mut entries = state.promote_scheduled_resume();
+    assert_eq!(state.thread_state(), ThreadState::Working);
+
+    let started = map_event(state, &turn_started(), &mut new_id);
+    entries.extend(started.entries);
+    let ended = map_event(
+        started.state,
+        &turn_finished(HarnessOutcome::Failed {
+            error: "boom".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+    entries.extend(ended.entries);
+
+    let echoed = map_event(ended.state, &resume_echo(), &mut new_id);
+    assert!(!echoed.updates.owner_activity);
+    assert!(
+        matches!(
+            patches(&echoed.entries)[..],
+            [("resume-item", Patch::SetAnchor { .. })]
+        ),
+        "{:#?}",
+        echoed.entries
+    );
+    assert_eq!(echoed.entries.len(), 1);
+    assert_eq!(echoed.entries[0].turn_id, None);
+    entries.extend(echoed.entries);
+
+    assert_resume_message_gets_its_turn(&entries, "promoted before TurnStarted");
+    let title = Event::new(EventKind::TitleChanged {
+        title: "Resume".to_owned(),
+    });
+    assert_eq!(
+        map_event(echoed.state, &title, &mut new_id).updates.title,
+        None
+    );
+}
+
+#[test]
+fn an_already_echoed_scheduled_resume_promoted_in_turn_keeps_its_single_turn_assignment() {
+    for cause in [TurnCause::Message, TurnCause::Harness] {
+        let label = format!("cause: {cause:?}");
+        let mut new_id = sequential_ids();
+        let state = resuming(&mut new_id);
+        let started = map_event(
+            state,
+            &Event::new(EventKind::TurnStarted { cause }),
+            &mut new_id,
+        );
+        let echoed = map_event(started.state, &resume_echo(), &mut new_id);
+        let mut state = echoed.state;
+        let mut entries = state.promote_scheduled_resume();
+        let ended = map_event(
+            state,
+            &turn_finished(HarnessOutcome::Completed),
+            &mut new_id,
+        );
+        assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+        entries.extend(ended.entries);
+        assert_resume_message_gets_its_turn(&entries, &label);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(
+                    &e.body,
+                    EntryBody::Patch {
+                        item_id,
+                        patch: Patch::SetAnchor { .. },
+                    } if item_id.as_str() == "resume-item"
+                ))
+                .count(),
+            1,
+            "{label}"
+        );
+    }
+}
