@@ -63,14 +63,35 @@ static SIGNAL_STOPPED: AtomicBool = AtomicBool::new(false);
 /// Reset to `-1` by [`SignalGuard::drop`] before the pipe is closed.
 static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(target_os = "linux")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` returns the current thread's `errno` address and is
+    // async-signal-safe.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__error` returns the current thread's `errno` address and is async-signal-safe.
+    unsafe { libc::__error() }
+}
+
 extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     SIGNAL_STOPPED.store(true, Ordering::SeqCst);
     let fd = SIGNAL_WAKE_FD.load(Ordering::Acquire);
     if fd >= 0 {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // SAFETY: `errno_ptr()` returns a valid, aligned thread-local `c_int` pointer.
+        let saved_errno = unsafe { *errno_ptr() };
         let byte: u8 = 1;
         // SAFETY: `write(2)` is async-signal-safe; `fd` is a non-blocking pipe write end kept
-        // open until after `SignalGuard` restores handlers and resets `SIGNAL_WAKE_FD` to -1.
+        // open until after `SignalGuard` clears `SIGNAL_WAKE_FD` and restores handlers.
         let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // SAFETY: restores the interrupted thread's `errno` per POSIX `signal-safety(7)`.
+        unsafe {
+            *errno_ptr() = saved_errno;
+        }
     }
 }
 
@@ -129,14 +150,16 @@ impl Shutdown {
             Ok(prev) => prev,
             Err(error) => {
                 SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+                SIGNAL_STOPPED.store(false, Ordering::SeqCst);
                 return Err(error);
             }
         };
         let prev_int = match install_handler(libc::SIGINT) {
             Ok(prev) => prev,
             Err(error) => {
-                let _ = restore_handler(libc::SIGTERM, &prev_term);
                 SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+                let _ = restore_handler(libc::SIGTERM, &prev_term);
+                SIGNAL_STOPPED.store(false, Ordering::SeqCst);
                 return Err(error);
             }
         };
@@ -223,9 +246,10 @@ pub struct SignalGuard {
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
+        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
         let _ = restore_handler(libc::SIGTERM, &self.prev_term);
         let _ = restore_handler(libc::SIGINT, &self.prev_int);
-        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+        SIGNAL_STOPPED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -235,7 +259,7 @@ fn install_handler(signal: libc::c_int) -> io::Result<libc::sigaction> {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = handle_stop_signal as *const () as usize;
-        action.sa_flags = 0;
+        action.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&raw mut action.sa_mask);
         let mut previous: libc::sigaction = std::mem::zeroed();
         if libc::sigaction(signal, &raw const action, &raw mut previous) != 0 {
@@ -573,8 +597,9 @@ fn wait_until_stopped(paths: &Paths, steady_pid: Option<libc::pid_t>) -> Result<
     if !lock_released {
         return Err("Steady did not finish stopping in time".to_owned());
     }
-    if let Some(pid) = steady_pid {
-        let pid_deadline = Instant::now() + Duration::from_secs(5);
+    let own_pid = libc::pid_t::try_from(std::process::id()).ok();
+    if let Some(pid) = steady_pid.filter(|&pid| Some(pid) != own_pid) {
+        let pid_deadline = Instant::now() + Duration::from_secs(1);
         while process_alive(pid) && Instant::now() < pid_deadline {
             thread::sleep(POLL_INTERVAL);
         }
@@ -870,10 +895,44 @@ fn process_alive(pid: libc::pid_t) -> bool {
         return false;
     }
     // SAFETY: `kill(pid, 0)` probes liveness without sending a signal.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
+    let alive = unsafe { libc::kill(pid, 0) } == 0
+        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    alive && !is_zombie(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: libc::pid_t) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|stat| parse_linux_proc_stat_is_zombie(&stat))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_is_zombie(stat: &str) -> bool {
+    let Some(rparen) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[rparen + 1..].trim_start().as_bytes().first().copied();
+    matches!(state, Some(b'Z' | b'X' | b'x'))
+}
+
+#[cfg(target_os = "macos")]
+fn is_zombie(pid: libc::pid_t) -> bool {
+    /// `SZOMB` in `sys/proc.h`.
+    const ZOMBIE: u32 = 5;
+    // SAFETY: `proc_bsdinfo` is plain data for which zeroes are valid.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let written =
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        written == size && info.pbi_status == ZOMBIE
     }
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_zombie(_pid: libc::pid_t) -> bool {
+    false
 }
 
 fn cleanup_dead_holder_files(socket: &Path, spool: Option<&Path>) {
@@ -884,6 +943,11 @@ fn cleanup_dead_holder_files(socket: &Path, spool: Option<&Path>) {
     remove_file_if_present(socket);
     if let Some(spool) = spool {
         remove_file_if_present(spool);
+        if let Some(name) = spool.file_name() {
+            let mut tmp_name = name.to_os_string();
+            tmp_name.push(".tmp");
+            remove_file_if_present(&spool.with_file_name(tmp_name));
+        }
     }
 }
 
@@ -1081,5 +1145,98 @@ mod tests {
         let result = send_stop_over_socket(&mut client_end, true).unwrap();
         assert!(matches!(result, SocketStop::Stopping { all_handled: true }));
         server.join().unwrap();
+    }
+
+    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn install_signals_sets_sa_restart_and_drop_resets_signal_state() {
+        let _lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shutdown = Arc::new(Shutdown::new_for_serve().unwrap());
+        let guard = shutdown.install_signals().unwrap();
+
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: querying current `sigaction` with null `act` does not alter handlers.
+            let current = unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                assert_eq!(
+                    libc::sigaction(signal, std::ptr::null(), &raw mut current),
+                    0
+                );
+                current
+            };
+            assert_ne!(
+                current.sa_flags & libc::SA_RESTART,
+                0,
+                "signal {signal} handler must set SA_RESTART"
+            );
+        }
+
+        SIGNAL_STOPPED.store(true, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(SIGNAL_WAKE_FD.load(Ordering::Acquire), -1);
+        assert!(!SIGNAL_STOPPED.load(Ordering::SeqCst));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn handle_stop_signal_preserves_errno_when_wake_pipe_is_full() {
+        let _lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shutdown = Arc::new(Shutdown::new_for_serve().unwrap());
+        // Fill the non-blocking wake pipe until a 1-byte `write(2)` fails with `EAGAIN`.
+        let chunk = [1_u8; 4096];
+        loop {
+            // SAFETY: `wake_tx` is a live non-blocking pipe owned by `shutdown`.
+            let n = unsafe {
+                libc::write(
+                    shutdown.wake_tx.as_raw_fd(),
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+        let byte = 1_u8;
+        loop {
+            // SAFETY: `wake_tx` is a live non-blocking pipe owned by `shutdown`.
+            let n =
+                unsafe { libc::write(shutdown.wake_tx.as_raw_fd(), (&raw const byte).cast(), 1) };
+            if n <= 0 {
+                break;
+            }
+        }
+
+        SIGNAL_STOPPED.store(false, Ordering::SeqCst);
+        SIGNAL_WAKE_FD.store(shutdown.wake_tx.as_raw_fd(), Ordering::Release);
+        // SAFETY: `errno_ptr()` returns this thread's `errno` address.
+        unsafe {
+            *errno_ptr() = libc::ENOSPC;
+        }
+        handle_stop_signal(libc::SIGTERM);
+        // SAFETY: `errno_ptr()` returns this thread's `errno` address.
+        let after = unsafe { *errno_ptr() };
+        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+        let stopped = SIGNAL_STOPPED.swap(false, Ordering::SeqCst);
+
+        assert!(stopped);
+        assert_eq!(after, libc::ENOSPC, "signal handler must not clobber errno");
+    }
+
+    #[test]
+    fn linux_proc_stat_parser_detects_zombies_with_spaces_and_parens_in_comm() {
+        assert!(parse_linux_proc_stat_is_zombie(
+            "1234 (my (steady) proc) Z 1 2 3"
+        ));
+        assert!(parse_linux_proc_stat_is_zombie("1234 (steady) X 1 2 3"));
+        assert!(!parse_linux_proc_stat_is_zombie(
+            "1234 (my (Z) proc) S 1 2 3"
+        ));
+        assert!(!parse_linux_proc_stat_is_zombie("malformed"));
     }
 }

@@ -13,6 +13,10 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::thread;
+#[cfg(any(target_os = "macos", test))]
+use std::time::{Duration, Instant};
 
 use crate::diagnostics::LINGERING_OFF_WARNING;
 #[cfg(target_os = "linux")]
@@ -257,17 +261,81 @@ pub fn collect_service_env_from(
     env
 }
 
+/// Rejects NUL, CR, LF, XML 1.0 illegal C0 control characters (`0x01..=0x08`, `0x0B`, `0x0C`,
+/// `0x0E..=0x1F`), DEL (`0x7F`), and XML 1.0 non-characters (`U+FFFE`, `U+FFFF`).
+fn has_disallowed_control_char(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F' | '\u{FFFE}' | '\u{FFFF}'
+        )
+    })
+}
+
+fn validate_binary_path(binary: &Path) -> Result<&str, String> {
+    let text = binary.to_str().ok_or_else(|| {
+        format!(
+            "binary path is not valid UTF-8 and cannot be written to a service definition: {}",
+            binary.display()
+        )
+    })?;
+    if text.is_empty() {
+        return Err("binary path cannot be empty".to_owned());
+    }
+    if has_disallowed_control_char(text) {
+        return Err(format!(
+            "binary path contains control characters and cannot be written to a service definition: {text:?}"
+        ));
+    }
+    Ok(text)
+}
+
+fn validate_env_entry(key: &str, value: &str, for_systemd: bool) -> Result<(), String> {
+    let invalid_key = key.is_empty()
+        || key.contains('=')
+        || has_disallowed_control_char(key)
+        || (for_systemd
+            && key
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '%')));
+    if invalid_key {
+        return Err(format!(
+            "environment variable name {key:?} cannot be written to a service definition"
+        ));
+    }
+    if has_disallowed_control_char(value) {
+        return Err(format!(
+            "environment variable {key:?} contains control characters and cannot be written to a service definition"
+        ));
+    }
+    Ok(())
+}
+
 fn clean_env_value(value: OsString) -> Option<String> {
     let text = value.into_string().ok()?;
-    if text.is_empty() || text.contains(['\0', '\r', '\n']) {
+    if text.is_empty() || has_disallowed_control_char(&text) {
         return None;
     }
     Some(text)
 }
 
+/// Special executable prefix characters recognized by systemd's `ExecStart=` (`systemd.service(5)`).
+const SYSTEMD_EXEC_PREFIXES: &[char] = &['-', '@', '+', '!', ':', '|'];
+
 /// Renders the Linux systemd user unit file (`steady.service`).
-pub fn render_systemd_unit(binary: &Path, env: &BTreeMap<String, String>) -> String {
-    let exec_start = format!("{} serve", escape_systemd_arg(&binary.to_string_lossy()));
+pub fn render_systemd_unit(
+    binary: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let binary_str = validate_binary_path(binary)?;
+    for (key, value) in env {
+        validate_env_entry(key, value, true)?;
+    }
+    // Prefix with `:` (`EXEC_COMMAND_NO_ENV_EXPAND`) when the executable path contains `$` so
+    // systemd preserves both `command->path` and `argv[0]` literally (systemd does not env-expand
+    // `command->path`, so doubling `$` to `$$` would exec the wrong path).
+    let prefix = if binary_str.contains('$') { ":" } else { "" };
+    let exec_start = format!("{prefix}{} serve", escape_systemd_arg(binary_str));
     let mut unit = String::new();
     let _ = writeln!(
         unit,
@@ -275,7 +343,6 @@ pub fn render_systemd_unit(binary: &Path, env: &BTreeMap<String, String>) -> Str
     );
     let _ = writeln!(unit, "[Unit]");
     let _ = writeln!(unit, "Description=Steady daemon");
-    let _ = writeln!(unit, "After=default.target");
     let _ = writeln!(unit);
     let _ = writeln!(unit, "[Service]");
     let _ = writeln!(unit, "Type=simple");
@@ -296,41 +363,27 @@ pub fn render_systemd_unit(binary: &Path, env: &BTreeMap<String, String>) -> Str
     let _ = writeln!(unit);
     let _ = writeln!(unit, "[Install]");
     let _ = writeln!(unit, "WantedBy=default.target");
-    unit
+    Ok(unit)
 }
 
-/// Escapes a single argument for systemd's `ExecStart=` (both `%` specifiers and `$` env
-/// expansion, plus quoting when whitespace or shell-like punctuation is present).
+/// Escapes a single argument for systemd's `ExecStart=` (`%` specifiers, plus quoting when
+/// whitespace, shell-like punctuation, or a systemd command prefix is present). `$` is left
+/// literal; callers prefix `ExecStart=` with `:` when `$` is present.
 fn escape_systemd_arg(arg: &str) -> String {
     let needs_quotes = arg.is_empty()
         || arg
             .chars()
             .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | ';'))
-        || arg.starts_with(['-', '@', '+', '!', ':']);
+        || arg.starts_with(SYSTEMD_EXEC_PREFIXES);
     if needs_quotes {
-        format!("\"{}\"", escape_systemd_exec_quoted(arg))
+        format!("\"{}\"", escape_systemd_quoted(arg))
     } else {
-        arg.replace('%', "%%").replace('$', "$$")
+        arg.replace('%', "%%")
     }
 }
 
-/// Escapes a value placed inside `"..."` in `ExecStart=` (escapes `\`, `"`, `%`, and `$`).
-fn escape_systemd_exec_quoted(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '%' => out.push_str("%%"),
-            '$' => out.push_str("$$"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Escapes a value placed inside `"..."` in `Environment=` (systemd expands `%` specifiers but
-/// not `$` variables there).
+/// Escapes a value placed inside `"..."` in `ExecStart=` or `Environment=` (`\`, `"`, and `%`
+/// specifiers).
 fn escape_systemd_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -366,8 +419,8 @@ pub fn parse_systemd_exec_start(unit: &str) -> Option<PathBuf> {
         if rest.is_empty() {
             continue;
         }
-        // Skip optional systemd command prefixes (`-`, `@`, `+`, `!`, `:`).
-        let rest = rest.trim_start_matches(['-', '@', '+', '!', ':']);
+        // Skip optional systemd command prefixes (`-`, `@`, `+`, `!`, `:`, `|`).
+        let rest = rest.trim_start_matches(SYSTEMD_EXEC_PREFIXES);
         let arg = parse_systemd_first_arg(rest)?;
         return Some(PathBuf::from(arg));
     }
@@ -396,12 +449,6 @@ fn parse_systemd_first_arg(input: &str) -> Option<String> {
                     }
                     out.push('%');
                 }
-                '$' => {
-                    if chars.peek() == Some(&'$') {
-                        chars.next();
-                    }
-                    out.push('$');
-                }
                 other => out.push(other),
             }
         } else {
@@ -413,12 +460,6 @@ fn parse_systemd_first_arg(input: &str) -> Option<String> {
                     }
                     out.push('%');
                 }
-                '$' => {
-                    if chars.peek() == Some(&'$') {
-                        chars.next();
-                    }
-                    out.push('$');
-                }
                 other => out.push(other),
             }
         }
@@ -427,7 +468,14 @@ fn parse_systemd_first_arg(input: &str) -> Option<String> {
 }
 
 /// Renders the macOS launchd user agent plist (`dev.stead.steady.plist`).
-pub fn render_launchd_plist(binary: &Path, env: &BTreeMap<String, String>) -> String {
+pub fn render_launchd_plist(
+    binary: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let binary_str = validate_binary_path(binary)?;
+    for (key, value) in env {
+        validate_env_entry(key, value, false)?;
+    }
     let mut plist = String::new();
     let _ = writeln!(plist, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     let _ = writeln!(
@@ -440,11 +488,7 @@ pub fn render_launchd_plist(binary: &Path, env: &BTreeMap<String, String>) -> St
     let _ = writeln!(plist, "\t<string>{LAUNCHD_LABEL}</string>");
     let _ = writeln!(plist, "\t<key>ProgramArguments</key>");
     let _ = writeln!(plist, "\t<array>");
-    let _ = writeln!(
-        plist,
-        "\t\t<string>{}</string>",
-        escape_xml(&binary.to_string_lossy())
-    );
+    let _ = writeln!(plist, "\t\t<string>{}</string>", escape_xml(binary_str));
     let _ = writeln!(plist, "\t\t<string>serve</string>");
     let _ = writeln!(plist, "\t</array>");
     let _ = writeln!(plist, "\t<key>RunAtLoad</key>");
@@ -471,7 +515,7 @@ pub fn render_launchd_plist(binary: &Path, env: &BTreeMap<String, String>) -> St
     }
     let _ = writeln!(plist, "</dict>");
     let _ = writeln!(plist, "</plist>");
-    plist
+    Ok(plist)
 }
 
 fn escape_xml(text: &str) -> String {
@@ -651,7 +695,7 @@ mod platform {
             systemd_unit_path().map_err(|error| format!("cannot find unit path: {error}"))?;
         let service_env = collect_service_env()
             .map_err(|error| format!("cannot collect service environment: {error}"))?;
-        let unit = render_systemd_unit(steady, &service_env);
+        let unit = render_systemd_unit(steady, &service_env)?;
         atomic::prepare(&unit_path, unit.as_bytes(), Access::Mode(0o644))
             .and_then(|replacement| replacement.put_in_place())
             .map_err(|error| format!("cannot write {}: {error}", unit_path.display()))?;
@@ -659,14 +703,15 @@ mod platform {
         run_systemctl(&systemctl, &["daemon-reload"])?;
         run_systemctl(&systemctl, &["enable", SYSTEMD_UNIT_NAME])?;
 
-        // If a standalone Steady is already holding the lock outside this unit, stop it cleanly
-        // without stopping holders before starting the systemd service.
+        // If a standalone Steady is already holding the lock outside this unit (even mid-startup
+        // before binding `steady.sock`), stop it cleanly without stopping holders before starting
+        // the systemd service.
         let unit_active = Command::new(&systemctl)
             .args(["--user", "is-active", "--quiet", SYSTEMD_UNIT_NAME])
             .stdin(Stdio::null())
             .status()
             .is_ok_and(|status| status.success());
-        if !unit_active && accepts(&paths.socket()) {
+        if !unit_active {
             let _ = stop::stop(paths, false)?;
         }
 
@@ -689,9 +734,7 @@ mod platform {
 
         // Stop Steady cleanly with `stopped_on_request` while leaving every holder running.
         // Because the unit uses `Restart=on-failure`, a clean exit 0 does not respawn it.
-        if accepts(&paths.socket()) {
-            let _ = stop::stop(paths, false)?;
-        }
+        let _ = stop::stop(paths, false)?;
 
         if let Some(systemctl) = optional_systemctl() {
             let _ = Command::new(&systemctl)
@@ -762,6 +805,128 @@ mod platform {
 }
 
 #[cfg(target_os = "macos")]
+const LAUNCHD_BOOTOUT_WAIT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+const LAUNCHD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(target_os = "macos")]
+const LAUNCHD_BOOTSTRAP_ATTEMPTS: usize = 15;
+#[cfg(target_os = "macos")]
+const LAUNCHD_BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchctlResult {
+    code: Option<i32>,
+    status: String,
+    stderr: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl LaunchctlResult {
+    fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// Errors indicating the target launchd domain does not exist or cannot accept `bootstrap`
+    /// (for example `gui/<uid>` over headless SSH).
+    fn is_domain_unavailable(&self) -> bool {
+        if matches!(self.code, Some(113 | 125)) {
+            return true;
+        }
+        let lower = self.stderr.to_ascii_lowercase();
+        lower.contains("could not find domain")
+            || lower.contains("domain does not support")
+            || lower.contains("no such process")
+    }
+
+    /// Transient errors `launchd` returns while an asynchronous `bootout` is still finishing.
+    fn is_transient_bootstrap_error(&self) -> bool {
+        if matches!(self.code, Some(5 | 17 | 36 | 37)) {
+            return true;
+        }
+        let lower = self.stderr.to_ascii_lowercase();
+        lower.contains("input/output error")
+            || lower.contains("operation now in progress")
+            || lower.contains("operation already in progress")
+            || lower.contains("service already bootstrapped")
+    }
+
+    fn format_error(&self, domain: &str) -> String {
+        format!(
+            "launchctl bootstrap {domain} failed ({}): {}",
+            self.status,
+            self.stderr.trim()
+        )
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bootout_and_wait(
+    domains: &[String],
+    mut bootout: impl FnMut(&str),
+    mut is_loaded: impl FnMut(&str) -> bool,
+    timeout: Duration,
+    mut sleep: impl FnMut(Duration),
+    poll_interval: Duration,
+) {
+    for domain in domains {
+        bootout(domain);
+        let deadline = Instant::now() + timeout;
+        while is_loaded(domain) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            sleep(poll_interval);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bootstrap_launchd_agent(
+    gui_domain: &str,
+    user_domain: &str,
+    mut domain_available: impl FnMut(&str) -> bool,
+    mut bootstrap: impl FnMut(&str) -> Result<LaunchctlResult, String>,
+    mut sleep: impl FnMut(Duration),
+    attempts: usize,
+    retry_delay: Duration,
+) -> Result<(), String> {
+    let mut try_domain = |domain: &str| -> Result<Result<(), LaunchctlResult>, String> {
+        let mut last = None;
+        for attempt in 0..attempts.max(1) {
+            let result = bootstrap(domain)?;
+            if result.success() {
+                return Ok(Ok(()));
+            }
+            if result.is_domain_unavailable() || !result.is_transient_bootstrap_error() {
+                return Ok(Err(result));
+            }
+            last = Some(result);
+            if attempt + 1 < attempts {
+                sleep(retry_delay);
+            }
+        }
+        Ok(Err(last.expect("at least one bootstrap attempt runs")))
+    };
+
+    if domain_available(gui_domain) {
+        match try_domain(gui_domain)? {
+            Ok(()) => return Ok(()),
+            Err(result) if !result.is_domain_unavailable() => {
+                // `gui/<uid>` is available; never silently misplace Steady into `user/<uid>`.
+                return Err(result.format_error(gui_domain));
+            }
+            Err(_) => {}
+        }
+    }
+
+    match try_domain(user_domain)? {
+        Ok(()) => Ok(()),
+        Err(result) => Err(result.format_error(user_domain)),
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod platform {
     use super::*;
 
@@ -776,16 +941,34 @@ mod platform {
         [format!("gui/{uid}"), format!("user/{uid}")]
     }
 
+    fn launchctl_print_ok(launchctl: &Path, target: &str) -> bool {
+        Command::new(launchctl)
+            .args(["print", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     fn bootout(launchctl: &Path) {
-        for domain in domains() {
-            let target = format!("{domain}/{LAUNCHD_LABEL}");
-            let _ = Command::new(launchctl)
-                .args(["bootout", &target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        let domains = domains();
+        bootout_and_wait(
+            &domains,
+            |domain| {
+                let target = format!("{domain}/{LAUNCHD_LABEL}");
+                let _ = Command::new(launchctl)
+                    .args(["bootout", &target])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            },
+            |domain| launchctl_print_ok(launchctl, &format!("{domain}/{LAUNCHD_LABEL}")),
+            LAUNCHD_BOOTOUT_WAIT,
+            thread::sleep,
+            LAUNCHD_POLL_INTERVAL,
+        );
     }
 
     pub(super) fn install(paths: &Paths, steady: &Path) -> Result<InstallReport, String> {
@@ -793,7 +976,7 @@ mod platform {
             launchd_plist_path().map_err(|error| format!("cannot find plist path: {error}"))?;
         let service_env = collect_service_env()
             .map_err(|error| format!("cannot collect service environment: {error}"))?;
-        let plist = render_launchd_plist(steady, &service_env);
+        let plist = render_launchd_plist(steady, &service_env)?;
         atomic::prepare(&plist_path, plist.as_bytes(), Access::Mode(0o644))
             .and_then(|replacement| replacement.put_in_place())
             .map_err(|error| format!("cannot write {}: {error}", plist_path.display()))?;
@@ -801,43 +984,44 @@ mod platform {
         let launchctl = launchctl_binary();
         // Stop any running Steady cleanly without stopping holders before (re-)bootstrapping the
         // launchd agent. `KeepAlive.SuccessfulExit=false` ensures a clean exit 0 won't respawn it.
-        if accepts(&paths.socket()) {
-            let _ = stop::stop(paths, false)?;
-        }
+        let _ = stop::stop(paths, false)?;
         bootout(&launchctl);
 
-        let mut last_error = String::new();
-        for domain in domains() {
-            let output = Command::new(&launchctl)
-                .arg("bootstrap")
-                .arg(&domain)
-                .arg(&plist_path)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|error| format!("cannot run launchctl bootstrap: {error}"))?;
-            if output.status.success() {
-                return Ok(InstallReport {
-                    unit_path: plist_path,
-                    binary_path: steady.to_path_buf(),
-                    warnings: Vec::new(),
-                });
-            }
-            last_error = format!(
-                "launchctl bootstrap {domain} failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Err(last_error)
+        let [gui_domain, user_domain] = domains();
+        bootstrap_launchd_agent(
+            &gui_domain,
+            &user_domain,
+            |domain| launchctl_print_ok(&launchctl, domain),
+            |domain| {
+                let output = Command::new(&launchctl)
+                    .arg("bootstrap")
+                    .arg(domain)
+                    .arg(&plist_path)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|error| format!("cannot run launchctl bootstrap: {error}"))?;
+                Ok(LaunchctlResult {
+                    code: output.status.code(),
+                    status: output.status.to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                })
+            },
+            thread::sleep,
+            LAUNCHD_BOOTSTRAP_ATTEMPTS,
+            LAUNCHD_BOOTSTRAP_RETRY_DELAY,
+        )?;
+        Ok(InstallReport {
+            unit_path: plist_path,
+            binary_path: steady.to_path_buf(),
+            warnings: Vec::new(),
+        })
     }
 
     pub(super) fn uninstall(paths: &Paths) -> Result<UninstallReport, String> {
         let plist_path =
             launchd_plist_path().map_err(|error| format!("cannot find plist path: {error}"))?;
 
-        if accepts(&paths.socket()) {
-            let _ = stop::stop(paths, false)?;
-        }
+        let _ = stop::stop(paths, false)?;
         bootout(&launchctl_binary());
 
         let removed = match fs::remove_file(&plist_path) {
@@ -869,15 +1053,9 @@ mod platform {
             }
         };
         let launchctl = launchctl_binary();
-        let loaded = domains().into_iter().any(|domain| {
-            Command::new(&launchctl)
-                .args(["print", &format!("{domain}/{LAUNCHD_LABEL}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        });
+        let loaded = domains()
+            .into_iter()
+            .any(|domain| launchctl_print_ok(&launchctl, &format!("{domain}/{LAUNCHD_LABEL}")));
         let manager_state = Some(format!(
             "launchd ({})",
             if loaded { "loaded" } else { "not loaded" }
@@ -928,7 +1106,11 @@ mod tests {
         env.insert("XDG_CONFIG_HOME".to_owned(), "/home/u/cfg%1".to_owned());
 
         let binary = Path::new("/opt/stead/bin/steady");
-        let unit = render_systemd_unit(binary, &env);
+        let unit = render_systemd_unit(binary, &env).unwrap();
+        assert!(
+            !unit.contains("After=default.target"),
+            "After=default.target with WantedBy=default.target creates a systemd ordering cycle: {unit}"
+        );
         assert!(unit.contains("ExecStart=/opt/stead/bin/steady serve\n"));
         assert!(unit.contains("Restart=on-failure\n"));
         assert!(unit.contains("OOMPolicy=continue\n"));
@@ -939,25 +1121,120 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target\n"));
         assert_eq!(parse_systemd_exec_start(&unit), Some(binary.to_path_buf()));
 
-        // Paths with spaces, quotes, backslashes, percent signs, and `$` escape and parse cleanly.
+        // Paths with spaces, quotes, backslashes, percent signs, and `$` use the `:` prefix
+        // (`EXEC_COMMAND_NO_ENV_EXPAND`) instead of doubling `$` (which systemd doesn't expand
+        // in `command->path`) and round-trip cleanly.
         let tricky = Path::new(r#"/opt/My "Stead" $HOME %1\dir/steady"#);
-        let tricky_unit = render_systemd_unit(tricky, &BTreeMap::new());
-        assert!(tricky_unit.contains("$$HOME"), "{tricky_unit}");
+        let tricky_unit = render_systemd_unit(tricky, &BTreeMap::new()).unwrap();
+        assert!(
+            tricky_unit
+                .contains("ExecStart=:\"/opt/My \\\"Stead\\\" $HOME %%1\\\\dir/steady\" serve\n"),
+            "{tricky_unit}"
+        );
+        assert!(!tricky_unit.contains("$$HOME"), "{tricky_unit}");
         assert_eq!(
             parse_systemd_exec_start(&tricky_unit),
             Some(tricky.to_path_buf())
         );
 
         let dollar_unquoted = Path::new("/opt/$USER/steady");
-        let dollar_unit = render_systemd_unit(dollar_unquoted, &BTreeMap::new());
+        let dollar_unit = render_systemd_unit(dollar_unquoted, &BTreeMap::new()).unwrap();
         assert!(
-            dollar_unit.contains("ExecStart=/opt/$$USER/steady serve\n"),
+            dollar_unit.contains("ExecStart=:/opt/$USER/steady serve\n"),
             "{dollar_unit}"
         );
+        assert!(!dollar_unit.contains("$$USER"), "{dollar_unit}");
         assert_eq!(
             parse_systemd_exec_start(&dollar_unit),
             Some(dollar_unquoted.to_path_buf())
         );
+
+        // Literal `$$` in a path is preserved verbatim (never collapsed by the parser).
+        let literal_double_dollar = Path::new("/opt/$$literal/steady");
+        let double_dollar_unit =
+            render_systemd_unit(literal_double_dollar, &BTreeMap::new()).unwrap();
+        assert!(
+            double_dollar_unit.contains("ExecStart=:/opt/$$literal/steady serve\n"),
+            "{double_dollar_unit}"
+        );
+        assert_eq!(
+            parse_systemd_exec_start(&double_dollar_unit),
+            Some(literal_double_dollar.to_path_buf())
+        );
+
+        // `|` prefix character is quoted when part of the path and skipped as an ExecStart prefix.
+        let pipe_prefix = Path::new("|pipe/steady");
+        let pipe_unit = render_systemd_unit(pipe_prefix, &BTreeMap::new()).unwrap();
+        assert!(
+            pipe_unit.contains("ExecStart=\"|pipe/steady\" serve\n"),
+            "{pipe_unit}"
+        );
+        assert_eq!(
+            parse_systemd_exec_start(&pipe_unit),
+            Some(pipe_prefix.to_path_buf())
+        );
+
+        let pipe_and_dollar = Path::new("|pipe$var/steady");
+        let pipe_dollar_unit = render_systemd_unit(pipe_and_dollar, &BTreeMap::new()).unwrap();
+        assert!(
+            pipe_dollar_unit.contains("ExecStart=:\"|pipe$var/steady\" serve\n"),
+            "{pipe_dollar_unit}"
+        );
+        assert_eq!(
+            parse_systemd_exec_start(&pipe_dollar_unit),
+            Some(pipe_and_dollar.to_path_buf())
+        );
+
+        assert_eq!(
+            parse_systemd_exec_start("[Service]\nExecStart=|/opt/stead/steady serve\n"),
+            Some(PathBuf::from("/opt/stead/steady"))
+        );
+    }
+
+    #[test]
+    fn render_service_definitions_reject_non_utf8_and_control_characters() {
+        let non_utf8 = Path::new(OsStr::from_bytes(b"/opt/\xff/steady"));
+        assert!(render_systemd_unit(non_utf8, &BTreeMap::new()).is_err());
+        assert!(render_launchd_plist(non_utf8, &BTreeMap::new()).is_err());
+
+        for bad_path in [
+            Path::new(""),
+            Path::new("/opt/a\nb/steady"),
+            Path::new("/opt/a\rb/steady"),
+            Path::new("/opt/a\x01b/steady"),
+            Path::new("/opt/a\x0bb/steady"),
+            Path::new("/opt/a\x1fb/steady"),
+        ] {
+            assert!(
+                render_systemd_unit(bad_path, &BTreeMap::new()).is_err(),
+                "expected systemd error for {bad_path:?}"
+            );
+            assert!(
+                render_launchd_plist(bad_path, &BTreeMap::new()).is_err(),
+                "expected launchd error for {bad_path:?}"
+            );
+        }
+
+        let good_bin = Path::new("/opt/stead/steady");
+        for (k, v) in [
+            ("PATH", "/bin\nExecStart=/evil"),
+            ("PATH", "/bin\r/usr/bin"),
+            ("PATH", "/bin\x08/usr/bin"),
+            ("BAD=KEY", "/bin"),
+            ("BAD\nKEY", "/bin"),
+            ("", "/bin"),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert(k.to_owned(), v.to_owned());
+            assert!(
+                render_systemd_unit(good_bin, &env).is_err(),
+                "expected systemd error for env {k:?}={v:?}"
+            );
+            assert!(
+                render_launchd_plist(good_bin, &env).is_err(),
+                "expected launchd error for env {k:?}={v:?}"
+            );
+        }
     }
 
     #[test]
@@ -967,7 +1244,7 @@ mod tests {
         env.insert("STEAD_HOME".to_owned(), "/Users/me/a&b<c>".to_owned());
 
         let binary = Path::new("/Users/me/bin & tools/steady");
-        let plist = render_launchd_plist(binary, &env);
+        let plist = render_launchd_plist(binary, &env).unwrap();
         assert!(plist.contains("<string>dev.stead.steady</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(plist.contains(
@@ -976,6 +1253,102 @@ mod tests {
         assert!(plist.contains("<key>AbandonProcessGroup</key>\n\t<true/>"));
         assert!(plist.contains("<string>/Users/me/a&amp;b&lt;c&gt;</string>"));
         assert_eq!(parse_launchd_program(&plist), Some(binary.to_path_buf()));
+    }
+
+    #[test]
+    fn launchd_bootout_waits_for_async_unload_and_bootstrap_retries_gui_without_misplacing() {
+        let domains = vec!["gui/501".to_owned(), "user/501".to_owned()];
+        let mut polls = 0usize;
+        let mut sleeps = 0usize;
+        bootout_and_wait(
+            &domains,
+            |_| {},
+            |domain| {
+                if domain == "gui/501" {
+                    polls += 1;
+                    polls <= 2
+                } else {
+                    false
+                }
+            },
+            Duration::from_secs(1),
+            |_| sleeps += 1,
+            Duration::from_millis(1),
+        );
+        assert_eq!(polls, 3);
+        assert_eq!(sleeps, 2);
+
+        // Transient `5: Input/output error` on an available `gui/501` retries and stays in `gui/501`.
+        let mut calls = Vec::new();
+        bootstrap_launchd_agent(
+            "gui/501",
+            "user/501",
+            |domain| domain == "gui/501",
+            |domain| {
+                calls.push(domain.to_owned());
+                if calls.len() < 3 {
+                    Ok(LaunchctlResult {
+                        code: Some(5),
+                        status: "exit status: 5".to_owned(),
+                        stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+                    })
+                } else {
+                    Ok(LaunchctlResult {
+                        code: Some(0),
+                        status: "exit status: 0".to_owned(),
+                        stderr: String::new(),
+                    })
+                }
+            },
+            |_| {},
+            5,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(calls, vec!["gui/501", "gui/501", "gui/501"]);
+
+        // Persistent error on available `gui/501` returns Err instead of falling back to `user/501`.
+        let mut persistent_calls = Vec::new();
+        let err = bootstrap_launchd_agent(
+            "gui/501",
+            "user/501",
+            |domain| domain == "gui/501",
+            |domain| {
+                persistent_calls.push(domain.to_owned());
+                Ok(LaunchctlResult {
+                    code: Some(5),
+                    status: "exit status: 5".to_owned(),
+                    stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+                })
+            },
+            |_| {},
+            3,
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert!(err.contains("gui/501"), "{err}");
+        assert_eq!(persistent_calls, vec!["gui/501", "gui/501", "gui/501"]);
+
+        // When `gui/501` is unavailable (headless SSH), falls back to `user/501`.
+        let mut headless_calls = Vec::new();
+        bootstrap_launchd_agent(
+            "gui/501",
+            "user/501",
+            |_| false,
+            |domain| {
+                headless_calls.push(domain.to_owned());
+                Ok(LaunchctlResult {
+                    code: Some(0),
+                    status: "exit status: 0".to_owned(),
+                    stderr: String::new(),
+                })
+            },
+            |_| {},
+            3,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(headless_calls, vec!["user/501"]);
     }
 
     #[test]

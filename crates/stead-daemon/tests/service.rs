@@ -149,6 +149,7 @@ case "$cmd" in
         ExecStart=*)
           rest="${{line#ExecStart=}}"
           exec_bin="${{rest% serve}}"
+          exec_bin="${{exec_bin#:}}"
           exec_bin="${{exec_bin#\"}}"
           exec_bin="${{exec_bin%\"}}"
           ;;
@@ -509,6 +510,106 @@ exit 0"#,
         let stop = scratch.run(&["stop"]);
         assert!(stop.status.success(), "{stop:?}");
     }
+
+    #[test]
+    fn service_uninstall_waits_for_locked_steady_before_socket_binds() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use stead_daemon::build;
+        use stead_daemon::lock::InstanceLock;
+        use stead_protocol::ControlFrame;
+        use stead_protocol::Nonce;
+        use stead_protocol::codec::{Frame, length_prefixed};
+        use stead_protocol::handshake::{Capabilities, PROTOCOL_MAJOR, ServerHello};
+        use stead_protocol::request::{Outcome, Request, RequestBody, Response, ResponseBody};
+
+        let scratch = Scratch::new();
+        let fake = FakeSystemd::install(&scratch, "yes");
+        fs::create_dir_all(scratch.home()).unwrap();
+
+        // Hold `steady.lock` BEFORE `steady.sock` exists so `accepts(&paths.socket())` is false
+        // when `steady service uninstall` starts.
+        let lock = InstanceLock::acquire(&scratch.home().join("steady.lock")).unwrap();
+        let socket_path = scratch.socket();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let _lock = lock;
+            thread::sleep(Duration::from_millis(150));
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+
+            let send = |stream: &mut UnixStream, frame: ControlFrame| {
+                let bytes = length_prefixed::encode(&Frame::Control(frame)).unwrap();
+                stream.write_all(&bytes).unwrap();
+            };
+            send(
+                &mut stream,
+                ControlFrame::ServerHello(ServerHello {
+                    protocol_major: PROTOCOL_MAJOR,
+                    build: build::current(),
+                    environment_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+                    capabilities: Capabilities::new(),
+                    nonce: Nonce::from_bytes([0; Nonce::LEN]),
+                }),
+            );
+
+            let mut decoder = length_prefixed::Decoder::new();
+            let mut buf = [0_u8; 4096];
+            let mut next_frame = |stream: &mut UnixStream| loop {
+                if let Some(Frame::Control(frame)) = decoder.next_frame().unwrap() {
+                    return frame;
+                }
+                let n = std::io::Read::read(stream, &mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF while waiting for stop request");
+                decoder.push(&buf[..n]);
+            };
+
+            assert!(matches!(next_frame(&mut stream), ControlFrame::Hello(_)));
+            send(&mut stream, ControlFrame::Welcome {});
+            let req = next_frame(&mut stream);
+            assert!(matches!(
+                req,
+                ControlFrame::Request(Request {
+                    id: 1,
+                    body: RequestBody::SteadyStop { all: false },
+                    ..
+                })
+            ));
+            send(
+                &mut stream,
+                ControlFrame::Response(Response {
+                    id: 1,
+                    outcome: Outcome::Result(ResponseBody::SteadyStopping),
+                }),
+            );
+            send(
+                &mut stream,
+                ControlFrame::Close {
+                    reason: CloseReason::StoppedOnRequest,
+                },
+            );
+            drop(stream);
+            drop(listener);
+            let _ = stopped_tx.send(());
+            // `_lock` drops here, letting `steady service uninstall`'s `wait_until_stopped` finish.
+        });
+
+        let path = format!("{}:/usr/bin:/bin", fake.bin.display());
+        let uninstall = scratch
+            .steady(&["service", "uninstall"])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(uninstall.status.success(), "{uninstall:?}");
+        stopped_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "service uninstall must wait on steady.lock and stop Steady once its socket binds",
+        );
+        server.join().unwrap();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -549,11 +650,22 @@ case "$cmd" in
     exit 0
     ;;
   print)
-    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-      echo "state = running"
-      exit 0
-    fi
-    exit 113
+    case "${{2:-}}" in
+      */*/*)
+        if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+          echo "state = running"
+          exit 0
+        fi
+        exit 113
+        ;;
+      gui/*|user/*)
+        echo "domain = ${{2}}"
+        exit 0
+        ;;
+      *)
+        exit 113
+        ;;
+    esac
     ;;
   bootstrap)
     plist="$3"

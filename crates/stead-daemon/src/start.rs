@@ -19,6 +19,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
@@ -67,6 +69,10 @@ pub enum Started {
 /// accepts on `paths`' socket, and waits for the socket to accept. Another Steady that
 /// starts at the same time counts as success: the loser of the lock exits, and the
 /// winner's socket accepts.
+///
+/// On macOS, per-user Mach bootstrap placement temporarily switches the process's
+/// `TASK_BOOTSTRAP_PORT` around spawning (serialized across concurrent in-process callers
+/// and restored before returning).
 pub fn start(paths: &Paths, steady: &Path) -> io::Result<Started> {
     let socket = paths.socket();
     if accepts(&socket) {
@@ -145,6 +151,10 @@ fn spawn_placed(steady: &Path, rel_overrides: &[(&str, PathBuf)]) -> io::Result<
     }
 
     #[cfg(target_os = "macos")]
+    let _bootstrap_lock = BOOTSTRAP_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    #[cfg(target_os = "macos")]
     let _bootstrap = match attach_per_user_bootstrap() {
         Ok(guard) => Some(guard),
         Err(error) => {
@@ -206,6 +216,9 @@ fn spawn_systemd_transient(
         stderr
     }))
 }
+
+#[cfg(target_os = "macos")]
+static BOOTSTRAP_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(target_os = "macos")]
 const TASK_BOOTSTRAP_PORT: libc::c_int = 4;
