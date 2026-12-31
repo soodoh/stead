@@ -4018,6 +4018,14 @@ impl ChildPollState {
         is_cut_off_recipient(id, &self.subagent_parents, &self.cut_off_nested)
     }
 
+    /// Whether `id` is cut off in transcripts with no later clear boundary or active causal
+    /// watermark protecting it.
+    fn is_active_cut_off_in_transcript(&self, id: &NativeSessionId) -> bool {
+        self.cut_off_nested.contains(id)
+            && !self.is_cleared_later(id)
+            && !self.is_protected_by_clear_watermark(id)
+    }
+
     /// Whether `id` is a nested Subagent cut off from root `send_message` at the live frontier,
     /// replaying `unread_live` in chronological order.
     fn is_cut_off_live(&self, id: &NativeSessionId) -> bool {
@@ -4731,6 +4739,57 @@ impl ChildPollState {
             self.answered_since_told.insert(id.clone());
         }
         self.stopped_nested.insert(id);
+    }
+
+    /// Marks an already-cut-off nested Subagent `id` as `stopped_while_idle` once its completion
+    /// is read in its starter's transcript, folding any unawaited answer debt when
+    /// `was_awaited_run` is false.
+    fn note_idle_cut_off_completion(
+        &mut self,
+        id: &NativeSessionId,
+        was_awaited_run: bool,
+        stopped_in_poll: &mut BTreeSet<NativeSessionId>,
+    ) {
+        stopped_in_poll.insert(id.clone());
+        self.stopped_while_idle.insert(id.clone());
+        if !was_awaited_run {
+            self.note_unawaited_nested_answer(id);
+            self.fold_unawaited_nested_into_stop(id, false);
+        }
+    }
+
+    /// Settles stopped/idle accounting for a `messaged_with_start` nested Subagent whose runs in
+    /// this poll all finished (`count.is_over()`).
+    fn settle_completed_messaged_with_start(
+        &mut self,
+        id: NativeSessionId,
+        count: &RunCount,
+        has_pending_live_stop: bool,
+        deferred_finished: &[Vec<Event>],
+    ) {
+        if has_pending_live_stop || self.stopped_nested.contains(&id) {
+            let told_steady = last_deferred_is_stopped(deferred_finished, &id);
+            let mut run = StoppedNestedRun::from_run_count(count);
+            run.post_clear = self.is_cleared_later(&id);
+            if self.stopped_by_starter.contains(&id) {
+                run.stop_by_starter();
+            }
+            if !has_pending_live_stop
+                && !told_steady
+                && run.balance <= 0
+                && !run.post_clear
+                && !self.is_protected_by_clear_watermark(&id)
+            {
+                self.stopped_while_idle.insert(id.clone());
+            }
+            self.record_stopped_nested(id, run, told_steady);
+        } else if self.is_active_cut_off_in_transcript(&id) {
+            self.stopped_while_idle.insert(id.clone());
+            let run = StoppedNestedRun::from_run_count(count);
+            if run.balance < 0 {
+                self.record_stopped_nested(id, run, false);
+            }
+        }
     }
 
     /// Records that `id`'s own starter stopped it in its transcript, returning whether it still
@@ -6405,16 +6464,13 @@ impl AgyAdapter {
                                                 false,
                                             );
                                         } else if is_pre_stop
-                                            && next.cut_off_nested.contains(&id)
-                                            && !next.is_cleared_later(&id)
-                                            && !next.is_protected_by_clear_watermark(&id)
+                                            && next.is_active_cut_off_in_transcript(&id)
                                         {
-                                            stopped_in_poll.insert(id.clone());
-                                            next.stopped_while_idle.insert(id.clone());
-                                            if !was_awaited_run {
-                                                next.note_unawaited_nested_answer(&id);
-                                                next.fold_unawaited_nested_into_stop(&id, false);
-                                            }
+                                            next.note_idle_cut_off_completion(
+                                                &id,
+                                                was_awaited_run,
+                                                &mut stopped_in_poll,
+                                            );
                                         } else if !was_awaited_run {
                                             next.note_unawaited_nested_answer(&id);
                                         } else if !was_running_nested {
@@ -6482,32 +6538,12 @@ impl AgyAdapter {
                     stopped_by_parent.remove(&id);
                     // A stopped Subagent sends nothing, so a stop came only after its last run.
                     prune_stopped_event(&mut deferred_finished, &id);
-                    if has_pending_live_stop || next.stopped_nested.contains(&id) {
-                        let told_steady = last_deferred_is_stopped(&deferred_finished, &id);
-                        let mut run = StoppedNestedRun::from_run_count(&count);
-                        run.post_clear = next.is_cleared_later(&id);
-                        if next.stopped_by_starter.contains(&id) {
-                            run.stop_by_starter();
-                        }
-                        if !has_pending_live_stop
-                            && !told_steady
-                            && run.balance <= 0
-                            && !next.is_cleared_later(&id)
-                            && !next.is_protected_by_clear_watermark(&id)
-                        {
-                            next.stopped_while_idle.insert(id.clone());
-                        }
-                        next.record_stopped_nested(id, run, told_steady);
-                    } else if next.cut_off_nested.contains(&id)
-                        && !next.is_cleared_later(&id)
-                        && !next.is_protected_by_clear_watermark(&id)
-                    {
-                        next.stopped_while_idle.insert(id.clone());
-                        let run = StoppedNestedRun::from_run_count(&count);
-                        if run.balance < 0 {
-                            next.record_stopped_nested(id, run, false);
-                        }
-                    }
+                    next.settle_completed_messaged_with_start(
+                        id,
+                        &count,
+                        has_pending_live_stop,
+                        &deferred_finished,
+                    );
                 } else if !next.stopped_by_starter.contains(&id) {
                     let mut run = StoppedNestedRun::from_run_count(&count);
                     run.post_clear = next.is_cleared_later(&id);
