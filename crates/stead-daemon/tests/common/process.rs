@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use stead_client::{Client, ClientConfig, ClientEvent, RequestId};
 use stead_daemon::build;
+use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
+use stead_holder::paths::{HolderId, HolderPaths};
+use stead_protocol::CloseReason;
 use stead_protocol::handshake::ClientKind;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
@@ -34,6 +37,33 @@ pub fn restart(client: &Client, path: &Path) -> Outcome {
 
 pub fn restarted() -> Outcome {
     Outcome::Result(ResponseBody::SteadyRestarted)
+}
+
+/// Waits for `ClientEvent::Closed { reason: expected }` followed by `ClientEvent::Disconnected`.
+pub fn wait_for_closed_then_disconnected(client: &Client, expected: CloseReason) {
+    let deadline = Instant::now() + PATIENCE;
+    let mut saw_closed = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = client
+            .events()
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("timed out waiting for Closed({expected:?})/Disconnected"));
+        match event {
+            ClientEvent::Closed { reason } => {
+                assert_eq!(reason, expected);
+                saw_closed = true;
+            }
+            ClientEvent::Disconnected => {
+                assert!(
+                    saw_closed,
+                    "expected ClientEvent::Closed({expected:?}) before Disconnected"
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A scratch directory with a `STEAD_HOME` and separate XDG directories, which a correctly
@@ -65,6 +95,32 @@ impl Scratch {
 
     pub fn home(&self) -> PathBuf {
         self.root.join("home")
+    }
+
+    /// Writes `steady.toml` inside this scratch `STEAD_HOME`.
+    pub fn configure(&self, config: &str) {
+        let dir = self.home().join("config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("steady.toml"), config).unwrap();
+    }
+
+    /// Spawns a detached orphan holder running `program` with `args` inside this scratch home.
+    pub fn spawn_orphan_holder(&self, id: &str, program: &Path, args: &[&str]) -> PathBuf {
+        let holder_id = HolderId::new(id).unwrap();
+        let paths = HolderPaths::from_dirs(&self.home(), &self.home().join("state"), &holder_id);
+        fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.spool.parent().unwrap()).unwrap();
+        let mut spawn = SpawnSpec::new(program, &self.root);
+        spawn.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let request = HolderSpawnRequest::new(
+            env!("CARGO_BIN_EXE_steady"),
+            holder_id,
+            paths.clone(),
+            spawn,
+        );
+        let (client, _spawned) = HolderClient::spawn(&request).expect("spawn orphan holder");
+        client.close();
+        paths.socket
     }
 
     /// Where Steady looks for `claude` first. It is empty unless a test puts one there.

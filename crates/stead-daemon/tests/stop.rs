@@ -12,14 +12,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common::claude::FakeClaude;
-use common::process::{Scratch, restart, restarted};
+use common::process::{Scratch, restart, restarted, wait_for_closed_then_disconnected};
 use common::{Home, NO_AUTO_TITLES, PATIENCE, next_event, outcome, wait_for, write_script};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, Scenario, TurnSpec};
-use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
-use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::codec::{Frame, websocket};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::terminal::{
@@ -40,12 +38,6 @@ fn init_git_repo(dir: &Path) {
         .status()
         .unwrap();
     assert!(status.success(), "git init failed");
-}
-
-fn configure_scratch(scratch: &Scratch, config: &str) {
-    let dir = scratch.home().join("config");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("steady.toml"), config).unwrap();
 }
 
 fn create_project_and_thread(client: &Client, repo: &Path) -> ThreadId {
@@ -83,50 +75,6 @@ fn open_command_terminal(client: &Client, thread_id: &ThreadId, command: &str) -
     match outcome(client, open) {
         Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) => terminal_id,
         other => panic!("TerminalOpen failed: {other:?}"),
-    }
-}
-
-fn spawn_orphan_holder(scratch: &Scratch, id: &str, program: &Path, args: &[&str]) -> PathBuf {
-    let holder_id = HolderId::new(id).unwrap();
-    let paths = HolderPaths::from_dirs(&scratch.home(), &scratch.home().join("state"), &holder_id);
-    fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
-    fs::create_dir_all(paths.spool.parent().unwrap()).unwrap();
-    let mut spawn = SpawnSpec::new(program, &scratch.root);
-    spawn.args = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let request = HolderSpawnRequest::new(
-        env!("CARGO_BIN_EXE_steady"),
-        holder_id,
-        paths.clone(),
-        spawn,
-    );
-    let (client, _spawned) = HolderClient::spawn(&request).expect("spawn orphan holder");
-    client.close();
-    paths.socket
-}
-
-fn wait_for_closed_then_disconnected(client: &Client, expected: CloseReason) {
-    let deadline = Instant::now() + PATIENCE;
-    let mut saw_closed = false;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let event = client
-            .events()
-            .recv_timeout(left)
-            .unwrap_or_else(|_| panic!("timed out waiting for Closed({expected:?})/Disconnected"));
-        match event {
-            ClientEvent::Closed { reason } => {
-                assert_eq!(reason, expected);
-                saw_closed = true;
-            }
-            ClientEvent::Disconnected => {
-                assert!(
-                    saw_closed,
-                    "expected ClientEvent::Closed({expected:?}) before Disconnected"
-                );
-                return;
-            }
-            _ => {}
-        }
     }
 }
 
@@ -194,7 +142,7 @@ fn waiting_scenario() -> Scenario {
 #[test]
 fn steady_stop_leaves_holders_running_and_sends_stopped_on_request() {
     let mut scratch = Scratch::new();
-    configure_scratch(&scratch, NO_AUTO_TITLES);
+    scratch.configure(NO_AUTO_TITLES);
     let fake = FakeClaude::install_at(&scratch.bin().join("claude"), &waiting_scenario());
     let repo = scratch.root.join("repo");
     init_git_repo(&repo);
@@ -247,7 +195,7 @@ fn steady_stop_leaves_holders_running_and_sends_stopped_on_request() {
 #[test]
 fn steady_stop_all_stops_all_holders_and_marks_owned_objects_stopped_by_user() {
     let mut scratch = Scratch::new();
-    configure_scratch(&scratch, NO_AUTO_TITLES);
+    scratch.configure(NO_AUTO_TITLES);
     let fake = FakeClaude::install_at(&scratch.bin().join("claude"), &waiting_scenario());
     let repo = scratch.root.join("repo");
     init_git_repo(&repo);
@@ -269,12 +217,7 @@ fn steady_stop_all_stops_all_holders_and_marks_owned_objects_stopped_by_user() {
         (fake.launches().len() == 1 && fake.was_sent("hold on")).then_some(())
     });
     let terminal_id = open_command_terminal(&client, &thread_id, "sleep 60");
-    let _orphan = spawn_orphan_holder(
-        &scratch,
-        "orphan_stop_all",
-        Path::new("/bin/sleep"),
-        &["60"],
-    );
+    let _orphan = scratch.spawn_orphan_holder("orphan_stop_all", Path::new("/bin/sleep"), &["60"]);
     wait_for("three holders", || {
         (scratch.holder_sockets().len() == 3).then_some(())
     });
@@ -333,7 +276,7 @@ fn steady_stop_all_stops_all_holders_and_marks_owned_objects_stopped_by_user() {
 #[test]
 fn steady_stop_all_escalates_sighup_sigterm_sigkill() {
     let mut scratch = Scratch::new();
-    configure_scratch(&scratch, NO_AUTO_TITLES);
+    scratch.configure(NO_AUTO_TITLES);
     scratch.serve();
 
     let term_log = scratch.root.join("trap-hup.log");
@@ -362,8 +305,8 @@ while :; do sleep 1; done"#,
         ),
     );
 
-    let _h1 = spawn_orphan_holder(&scratch, "escalate_term", &trap_hup, &[]);
-    let _h2 = spawn_orphan_holder(&scratch, "escalate_kill", &trap_hup_term, &[]);
+    let _h1 = scratch.spawn_orphan_holder("escalate_term", &trap_hup, &[]);
+    let _h2 = scratch.spawn_orphan_holder("escalate_kill", &trap_hup_term, &[]);
     wait_for("both trap scripts ready", || {
         let a = fs::read_to_string(&term_log).unwrap_or_default();
         let b = fs::read_to_string(&kill_log).unwrap_or_default();
@@ -395,14 +338,10 @@ while :; do sleep 1; done"#,
 fn sigterm_and_sigint_send_stopped_on_request_and_leave_holders_running() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let mut scratch = Scratch::new();
-        configure_scratch(&scratch, NO_AUTO_TITLES);
+        scratch.configure(NO_AUTO_TITLES);
         scratch.serve();
-        let holder_sock = spawn_orphan_holder(
-            &scratch,
-            "signal_survivor",
-            Path::new("/bin/sleep"),
-            &["60"],
-        );
+        let holder_sock =
+            scratch.spawn_orphan_holder("signal_survivor", Path::new("/bin/sleep"), &["60"]);
         let client = scratch.connect();
         let pid = scratch.pid();
 
@@ -419,7 +358,7 @@ fn sigterm_and_sigint_send_stopped_on_request_and_leave_holders_running() {
 #[test]
 fn kill_9_and_execve_upgrade_never_send_stopped_on_request() {
     let mut scratch = Scratch::new();
-    configure_scratch(&scratch, NO_AUTO_TITLES);
+    scratch.configure(NO_AUTO_TITLES);
     scratch.serve();
     let client = scratch.connect();
 
@@ -474,7 +413,7 @@ fn steady_stop_when_not_running_never_starts_steady_and_all_stops_leftover_holde
     assert!(!scratch.home().join("data/steady.db").exists());
 
     // Offline `steady stop --all` stops orphan holders without starting Steady.
-    let orphan = spawn_orphan_holder(&scratch, "offline_orphan", Path::new("/bin/sleep"), &["60"]);
+    let orphan = scratch.spawn_orphan_holder("offline_orphan", Path::new("/bin/sleep"), &["60"]);
     UnixStream::connect(&orphan).unwrap();
     let output = scratch.run(&["stop", "--all"]);
     assert!(output.status.success(), "{output:?}");

@@ -11,3 +11,8 @@
 {"step":"client","frame":{"type":"request","id":2,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398e","body":{"type":"steady_stop","all":true}}}
 {"step":"server","frame":{"type":"response","id":2,"result":{"type":"steady_stopping"}}}
 {"step":"client_event","event":{"type":"response","request_id":2,"result":{"type":"steady_stopping"}}}
+{"step":"server_close_with_reason","reason":"stopped_on_request"}
+{"step":"server","frame":{"type":"close","reason":"stopped_on_request"}}
+{"step":"client_event","event":{"type":"closed","reason":"stopped_on_request"}}
+{"step":"server_closes"}
+{"step":"client_event","event":{"type":"disconnected"}}

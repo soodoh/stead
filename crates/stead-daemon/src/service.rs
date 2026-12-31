@@ -15,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::diagnostics::LINGERING_OFF_WARNING;
+#[cfg(target_os = "linux")]
+use crate::diagnostics::systemd::{has_user_manager, parse_linger};
 use crate::paths::{Paths, current_uid};
 use crate::profile::find_on_path;
 use crate::settings::atomic::{self, Access};
@@ -214,6 +216,14 @@ fn clean_lexical_preserving_symlinks(path: &Path) -> PathBuf {
     }
 }
 
+fn absolutize(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_relative() {
+        clean_lexical_preserving_symlinks(&cwd.join(path))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Collects the caller environment variables to record in a systemd unit or launchd plist:
 /// `PATH`, `STEAD_HOME`, and any set `XDG_*` directory variables.
 pub fn collect_service_env() -> io::Result<BTreeMap<String, String>> {
@@ -234,12 +244,7 @@ pub fn collect_service_env_from(
         let Some(raw) = var(name).filter(|v| !v.is_empty()) else {
             continue;
         };
-        let path = Path::new(&raw);
-        let resolved = if path.is_relative() {
-            clean_lexical_preserving_symlinks(&cwd.join(path))
-        } else {
-            path.to_path_buf()
-        };
+        let resolved = absolutize(Path::new(&raw), cwd);
         if let Some(value) = clean_env_value(resolved.into_os_string()) {
             env.insert(name.to_owned(), value);
         }
@@ -258,15 +263,6 @@ fn clean_env_value(value: OsString) -> Option<String> {
         return None;
     }
     Some(text)
-}
-
-/// Whether a systemd user manager is present on Linux (`$XDG_RUNTIME_DIR/systemd/private` exists).
-#[cfg(target_os = "linux")]
-pub(crate) fn has_systemd_user_manager(var: impl Fn(&str) -> Option<OsString>) -> bool {
-    let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
-        return false;
-    };
-    Path::new(&runtime).join("systemd/private").exists()
 }
 
 /// Renders the Linux systemd user unit file (`steady.service`).
@@ -303,7 +299,8 @@ pub fn render_systemd_unit(binary: &Path, env: &BTreeMap<String, String>) -> Str
     unit
 }
 
-/// Escapes a single argument for systemd's `ExecStart=`.
+/// Escapes a single argument for systemd's `ExecStart=` (both `%` specifiers and `$` env
+/// expansion, plus quoting when whitespace or shell-like punctuation is present).
 fn escape_systemd_arg(arg: &str) -> String {
     let needs_quotes = arg.is_empty()
         || arg
@@ -311,14 +308,29 @@ fn escape_systemd_arg(arg: &str) -> String {
             .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | ';'))
         || arg.starts_with(['-', '@', '+', '!', ':']);
     if needs_quotes {
-        format!("\"{}\"", escape_systemd_quoted(arg))
+        format!("\"{}\"", escape_systemd_exec_quoted(arg))
     } else {
-        arg.replace('%', "%%")
+        arg.replace('%', "%%").replace('$', "$$")
     }
 }
 
-/// Escapes a value placed inside `"..."` in a systemd unit directive (`ExecStart=` or
-/// `Environment=`).
+/// Escapes a value placed inside `"..."` in `ExecStart=` (escapes `\`, `"`, `%`, and `$`).
+fn escape_systemd_exec_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escapes a value placed inside `"..."` in `Environment=` (systemd expands `%` specifiers but
+/// not `$` variables there).
 fn escape_systemd_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -384,6 +396,12 @@ fn parse_systemd_first_arg(input: &str) -> Option<String> {
                     }
                     out.push('%');
                 }
+                '$' => {
+                    if chars.peek() == Some(&'$') {
+                        chars.next();
+                    }
+                    out.push('$');
+                }
                 other => out.push(other),
             }
         } else {
@@ -394,6 +412,12 @@ fn parse_systemd_first_arg(input: &str) -> Option<String> {
                         chars.next();
                     }
                     out.push('%');
+                }
+                '$' => {
+                    if chars.peek() == Some(&'$') {
+                        chars.next();
+                    }
+                    out.push('$');
                 }
                 other => out.push(other),
             }
@@ -495,20 +519,9 @@ fn systemd_unit_path_from(
     cwd: &Path,
 ) -> io::Result<PathBuf> {
     let config_dir = if let Some(xdg) = var("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        let p = Path::new(&xdg);
-        if p.is_relative() {
-            clean_lexical_preserving_symlinks(&cwd.join(p))
-        } else {
-            p.to_path_buf()
-        }
+        absolutize(Path::new(&xdg), cwd)
     } else if let Some(home) = var("HOME").filter(|v| !v.is_empty()) {
-        let p = Path::new(&home);
-        let base = if p.is_relative() {
-            clean_lexical_preserving_symlinks(&cwd.join(p))
-        } else {
-            p.to_path_buf()
-        };
-        base.join(".config")
+        absolutize(Path::new(&home), cwd).join(".config")
     } else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -531,13 +544,7 @@ fn launchd_plist_path_from(
     let home = var("HOME")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-    let p = Path::new(&home);
-    let base = if p.is_relative() {
-        clean_lexical_preserving_symlinks(&cwd.join(p))
-    } else {
-        p.to_path_buf()
-    };
-    Ok(base
+    Ok(absolutize(Path::new(&home), cwd)
         .join("Library/LaunchAgents")
         .join(format!("{LAUNCHD_LABEL}.plist")))
 }
@@ -575,7 +582,7 @@ mod platform {
          run `steady serve` under your machine's own supervisor instead";
 
     fn require_systemctl() -> Result<PathBuf, String> {
-        if !has_systemd_user_manager(|name| env::var_os(name)) {
+        if !has_user_manager(|name| env::var_os(name)) {
             return Err(NO_SYSTEMD_MESSAGE.to_owned());
         }
         let path_var = env::var_os("PATH").unwrap_or_default();
@@ -583,7 +590,7 @@ mod platform {
     }
 
     fn optional_systemctl() -> Option<PathBuf> {
-        if !has_systemd_user_manager(|name| env::var_os(name)) {
+        if !has_user_manager(|name| env::var_os(name)) {
             return None;
         }
         let path_var = env::var_os("PATH")?;
@@ -621,7 +628,7 @@ mod platform {
     }
 
     fn check_lingering() -> Option<bool> {
-        if !has_systemd_user_manager(|name| env::var_os(name)) {
+        if !has_user_manager(|name| env::var_os(name)) {
             return None;
         }
         let path_var = env::var_os("PATH")?;
@@ -635,11 +642,7 @@ mod platform {
         if !output.status.success() {
             return None;
         }
-        match String::from_utf8_lossy(&output.stdout).trim() {
-            "yes" => Some(true),
-            "no" => Some(false),
-            _ => None,
-        }
+        parse_linger(&output.stdout)
     }
 
     pub(super) fn install(paths: &Paths, steady: &Path) -> Result<InstallReport, String> {
@@ -936,12 +939,24 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target\n"));
         assert_eq!(parse_systemd_exec_start(&unit), Some(binary.to_path_buf()));
 
-        // Paths with spaces, quotes, backslashes, and percent signs escape and parse cleanly.
-        let tricky = Path::new(r#"/opt/My "Stead" %1\dir/steady"#);
+        // Paths with spaces, quotes, backslashes, percent signs, and `$` escape and parse cleanly.
+        let tricky = Path::new(r#"/opt/My "Stead" $HOME %1\dir/steady"#);
         let tricky_unit = render_systemd_unit(tricky, &BTreeMap::new());
+        assert!(tricky_unit.contains("$$HOME"), "{tricky_unit}");
         assert_eq!(
             parse_systemd_exec_start(&tricky_unit),
             Some(tricky.to_path_buf())
+        );
+
+        let dollar_unquoted = Path::new("/opt/$USER/steady");
+        let dollar_unit = render_systemd_unit(dollar_unquoted, &BTreeMap::new());
+        assert!(
+            dollar_unit.contains("ExecStart=/opt/$$USER/steady serve\n"),
+            "{dollar_unit}"
+        );
+        assert_eq!(
+            parse_systemd_exec_start(&dollar_unit),
+            Some(dollar_unquoted.to_path_buf())
         );
     }
 

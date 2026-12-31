@@ -586,6 +586,10 @@ pub fn run(script: &Script) -> Result<(), String> {
                 session.notification_clicked(click.clone());
                 continue;
             }
+            Step::ServerCloseWithReason { reason } => {
+                session.close_with_reason(*reason);
+                continue;
+            }
             Step::Append { thread_id, entries } => {
                 change_thread_log(&storage, &mut session, thread_id, line, |log| {
                     log.entries.extend(entries.iter().cloned());

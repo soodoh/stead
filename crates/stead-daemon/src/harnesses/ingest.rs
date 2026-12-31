@@ -550,13 +550,7 @@ pub fn settle_stopped_by_user(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    queue::hold(tx, thread_id, now)?;
-    turns::forget(tx, thread_id)?;
-    crate::threads::stead_messages::forget_interrupted_turn(tx, thread_id)?;
-    db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
-    crate::threads::messages::end_never_sent(tx, thread_id, now)?;
-    outbox::clear(tx, thread_id)?;
-    harness_sessions::update_mapping(tx, thread_id, MappingState::stop)?;
+    crate::threads::prepare_end_all(tx, thread_id, now)?;
     let mut ref_syncs = Vec::new();
     settle(
         tx,

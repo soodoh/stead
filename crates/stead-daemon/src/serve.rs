@@ -1041,10 +1041,12 @@ impl Recovery for Steady {
             &mut handler,
         );
         // Stop accepting network connections before closing existing sessions so no new session
-        // starts after the close-reason broadcast.
+        // starts after the close-reason broadcast. Hold off upgrades so a `SIGTERM`/`SIGINT`
+        // racing an in-flight `execve` never sends `stopped_on_request` before `execve` succeeds.
         drop(web);
         drop(handler);
         if let Some(reason) = self.shutdown.close_reason() {
+            let _stopping = self.upgrader.hold_off();
             self.connections.close_all_with_reason(reason, CLOSE_GRACE);
         }
         drop(sessions);

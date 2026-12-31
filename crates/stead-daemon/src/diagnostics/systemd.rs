@@ -1,5 +1,6 @@
 //! What systemd has to do with how Steady runs. There is none outside Linux.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -42,6 +43,26 @@ fn user_unit(cgroups: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether a systemd user manager is present on Linux (`$XDG_RUNTIME_DIR/systemd/private` exists).
+pub(crate) fn has_user_manager(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    Path::new(&runtime).join("systemd/private").exists()
+}
+
+/// Parses stdout of `loginctl show-user <uid> --property=Linger --value`.
+pub(crate) fn parse_linger(stdout: &[u8]) -> Option<bool> {
+    match String::from_utf8_lossy(stdout).trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether systemd keeps the user's services after they log out, or `None` where there is no
 /// systemd user manager, or `loginctl` doesn't say.
 pub(super) fn lingering(
@@ -49,12 +70,7 @@ pub(super) fn lingering(
     upgrader: &Upgrader,
     is_stopping: &dyn Fn() -> bool,
 ) -> Option<bool> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let runtime = variables("XDG_RUNTIME_DIR")?;
-    // The user manager's own socket. A container has none.
-    if !Path::new(&runtime).join("systemd/private").exists() {
+    if !has_user_manager(|name| variables(name)) {
         return None;
     }
     let mut loginctl = Command::new(find_on_path("loginctl", &variables("PATH")?)?);
@@ -72,11 +88,7 @@ pub(super) fn lingering(
     )
     .inspect_err(|error| tracing::debug!(%error, "cannot tell whether lingering is on"))
     .ok()?;
-    match String::from_utf8_lossy(&printed).trim() {
-        "yes" => Some(true),
-        "no" => Some(false),
-        _ => None,
-    }
+    parse_linger(&printed)
 }
 
 #[cfg(test)]

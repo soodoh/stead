@@ -9,22 +9,13 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
-use common::process::Scratch;
-use common::{NO_AUTO_TITLES, PATIENCE, outcome, wait_for, write_script};
-use stead_client::{Client, ClientEvent};
-use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
-use stead_holder::paths::{HolderId, HolderPaths};
+use common::process::{Scratch, wait_for_closed_then_disconnected};
+use common::{NO_AUTO_TITLES, outcome, wait_for, write_script};
+use stead_client::Client;
 use stead_protocol::CloseReason;
 use stead_protocol::harness::HarnessBinary;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
-
-fn configure_scratch(scratch: &Scratch, config: &str) {
-    let dir = scratch.home().join("config");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("steady.toml"), config).unwrap();
-}
 
 fn install_fake_claude_version(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
@@ -58,50 +49,6 @@ fn doctor_path(client: &Client) -> Option<String> {
     match outcome(client, req) {
         Outcome::Result(ResponseBody::Doctor { report }) => report.path,
         other => panic!("Doctor failed: {other:?}"),
-    }
-}
-
-fn spawn_orphan_holder(scratch: &Scratch, id: &str) -> PathBuf {
-    let holder_id = HolderId::new(id).unwrap();
-    let paths = HolderPaths::from_dirs(&scratch.home(), &scratch.home().join("state"), &holder_id);
-    fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
-    fs::create_dir_all(paths.spool.parent().unwrap()).unwrap();
-    let mut spawn = SpawnSpec::new("/bin/sleep", &scratch.root);
-    spawn.args = vec!["60".to_owned()];
-    let request = HolderSpawnRequest::new(
-        env!("CARGO_BIN_EXE_steady"),
-        holder_id,
-        paths.clone(),
-        spawn,
-    );
-    let (client, _spawned) = HolderClient::spawn(&request).expect("spawn orphan holder");
-    client.close();
-    paths.socket
-}
-
-fn wait_for_closed_then_disconnected(client: &Client, expected: CloseReason) {
-    let deadline = Instant::now() + PATIENCE;
-    let mut saw_closed = false;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let event = client
-            .events()
-            .recv_timeout(left)
-            .unwrap_or_else(|_| panic!("timed out waiting for Closed({expected:?})/Disconnected"));
-        match event {
-            ClientEvent::Closed { reason } => {
-                assert_eq!(reason, expected);
-                saw_closed = true;
-            }
-            ClientEvent::Disconnected => {
-                assert!(
-                    saw_closed,
-                    "expected Closed({expected:?}) before Disconnected"
-                );
-                return;
-            }
-            _ => {}
-        }
     }
 }
 
@@ -295,7 +242,7 @@ exit 0"#,
     #[test]
     fn service_install_records_env_warns_linger_refreshes_and_uninstall_preserves_holders() {
         let scratch = Scratch::new();
-        configure_scratch(&scratch, NO_AUTO_TITLES);
+        scratch.configure(NO_AUTO_TITLES);
         let fake = FakeSystemd::install(&scratch, "no");
 
         let caller_only_bin = scratch.root.join("caller-only-bin");
@@ -384,7 +331,8 @@ exit 0"#,
         assert_eq!(doctor_path(&refreshed_client), Some(refreshed_path.clone()));
 
         // Uninstall stops Steady with stopped_on_request, leaves holders alive, and removes unit.
-        let holder = spawn_orphan_holder(&scratch, "uninstall_survivor");
+        let holder =
+            scratch.spawn_orphan_holder("uninstall_survivor", Path::new("/bin/sleep"), &["60"]);
         let uninstall = scratch
             .steady(&["service", "uninstall"])
             .env("PATH", &refreshed_path)
@@ -415,7 +363,7 @@ exit 0"#,
     #[test]
     fn service_install_uses_stable_symlink_survives_upgrade_and_status_reports_missing_binary() {
         let scratch = Scratch::new();
-        configure_scratch(&scratch, NO_AUTO_TITLES);
+        scratch.configure(NO_AUTO_TITLES);
         let fake = FakeSystemd::install(&scratch, "yes");
 
         let v1 = scratch.root.join("releases/v1/steady");
@@ -498,7 +446,7 @@ exit 0"#,
     #[test]
     fn steady_start_uses_systemd_run_with_caller_env_and_falls_back_to_setsid() {
         let mut scratch = Scratch::new();
-        configure_scratch(&scratch, NO_AUTO_TITLES);
+        scratch.configure(NO_AUTO_TITLES);
         let fake = FakeSystemd::install(&scratch, "yes");
 
         let caller_only_bin = scratch.root.join("caller-start-bin");
@@ -676,7 +624,7 @@ esac"#,
     #[test]
     fn macos_service_install_symlink_upgrade_env_and_uninstall() {
         let scratch = Scratch::new();
-        configure_scratch(&scratch, NO_AUTO_TITLES);
+        scratch.configure(NO_AUTO_TITLES);
         let fake = FakeLaunchd::install(&scratch);
 
         let v1 = scratch.root.join("releases/v1/steady");
@@ -737,7 +685,11 @@ esac"#,
         assert!(status_ok.status.success(), "{status_ok:?}");
 
         // Uninstall stops Steady with stopped_on_request and leaves holders alive.
-        let holder = spawn_orphan_holder(&scratch, "macos_uninstall_survivor");
+        let holder = scratch.spawn_orphan_holder(
+            "macos_uninstall_survivor",
+            Path::new("/bin/sleep"),
+            &["60"],
+        );
         let uninstall = scratch
             .steady(&["service", "uninstall"])
             .env("PATH", &initial_path)
@@ -779,7 +731,7 @@ esac"#,
     #[test]
     fn macos_steady_start_passes_caller_path_and_finds_harness() {
         let mut scratch = Scratch::new();
-        configure_scratch(&scratch, NO_AUTO_TITLES);
+        scratch.configure(NO_AUTO_TITLES);
         let caller_only_bin = scratch.root.join("caller-macos-bin");
         let fake_claude = install_fake_claude_version(&caller_only_bin);
         let path = format!("{}:/usr/bin:/bin", caller_only_bin.display());

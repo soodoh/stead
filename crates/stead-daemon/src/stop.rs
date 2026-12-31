@@ -1,11 +1,10 @@
 //! Clean shutdown (`steady stop [--all]`, `SIGTERM`, `SIGINT`), connection closing with
 //! [`CloseReason::StoppedOnRequest`], and `SIGHUP -> SIGTERM -> SIGKILL` holder teardown.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -13,27 +12,28 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use stead_client::{Client, ClientConfig, ClientEvent};
 use stead_holder::client::{ClientError, HolderClient};
-use stead_holder::paths::HolderId;
 use stead_holder::protocol::{HolderMessage, PROTOCOL_VERSION, Signal};
 use stead_holder::spool::{Record, Seq};
-use stead_protocol::handshake::ClientKind;
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::codec::{Frame, length_prefixed};
+use stead_protocol::handshake::{Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
+use stead_protocol::request::{Outcome, Request, RequestBody, Response, ResponseBody};
 use stead_protocol::terminal::{TerminalEndReason, TerminalId, TerminalState};
 use stead_protocol::thread_log::ThreadId;
-use stead_protocol::{CloseReason, Timestamp};
+use stead_protocol::{CloseReason, ControlFrame, Timestamp};
 
 use crate::build;
 use crate::database::holders::{self, Holder, HolderOwner, HolderState};
 use crate::database::{
     self, Database, harness_sessions, projects as db_projects, terminals as db_terminals, threads,
 };
+use crate::diagnostics::holders::{holder_sockets, is_socket};
 use crate::harnesses;
 use crate::listener::peer_pid;
 use crate::lock::{InstanceLock, LockError};
 use crate::paths::Paths;
 use crate::profile::{self, Profiles};
+use crate::random;
 use crate::settings;
 use crate::settings::files::SettingsFiles;
 
@@ -120,9 +120,9 @@ impl Shutdown {
 
     /// Installs `SIGTERM` and `SIGINT` handlers that wake this shutdown controller.
     ///
-    /// Restores the previous handlers when the returned [`SignalGuard`] is dropped. Must be
-    /// dropped before `self` so the wakeup pipe remains valid while the handler is installed.
-    pub fn install_signals(&self) -> io::Result<SignalGuard> {
+    /// The returned [`SignalGuard`] holds a clone of `self`, so `Drop` always restores the
+    /// previous handlers and clears `SIGNAL_WAKE_FD` before `wake_tx` can be closed.
+    pub fn install_signals(self: &Arc<Self>) -> io::Result<SignalGuard> {
         SIGNAL_STOPPED.store(false, Ordering::SeqCst);
         SIGNAL_WAKE_FD.store(self.wake_tx.as_raw_fd(), Ordering::Release);
         let prev_term = match install_handler(libc::SIGTERM) {
@@ -143,6 +143,7 @@ impl Shutdown {
         Ok(SignalGuard {
             prev_term,
             prev_int,
+            _shutdown: Arc::clone(self),
         })
     }
 
@@ -212,10 +213,12 @@ impl Shutdown {
     }
 }
 
-/// Restores `SIGTERM` and `SIGINT` handlers when dropped.
+/// Restores `SIGTERM` and `SIGINT` handlers when dropped, before releasing its reference to
+/// [`Shutdown`] (so `wake_tx` stays open while the signal handler can still run).
 pub struct SignalGuard {
     prev_term: libc::sigaction,
     prev_int: libc::sigaction,
+    _shutdown: Arc<Shutdown>,
 }
 
 impl Drop for SignalGuard {
@@ -295,74 +298,227 @@ pub enum StopOutcome {
 /// When `all` is `false`, Steady exits cleanly and leaves every holder running. When `all` is
 /// `true`, Steady also stops every holder (`SIGHUP -> SIGTERM -> SIGKILL`) and marks owned
 /// objects ended: stopped by user. Waits until Steady has exited and released its lock.
+///
+/// Reuses the single probed Unix socket connection. If the running Steady is of a different build
+/// (for example after upgrading a symlinked install), stops it via `SIGTERM` to its verified
+/// peer PID instead of sending `hello` (which would otherwise trigger an in-place `execve`
+/// upgrade or `build_mismatch` refusal).
 pub fn stop(paths: &Paths, all: bool) -> Result<StopOutcome, String> {
     let socket = paths.socket();
-    let Some(stream) = connect_running_steady(paths, &socket) else {
+    let Some(mut stream) = connect_running_steady(paths, &socket) else {
         if all {
             return stop_offline_holders(paths);
         }
         return Ok(StopOutcome::NotRunning);
     };
     let steady_pid = peer_pid(&stream).ok();
-    drop(stream);
-
-    let config = ClientConfig::local(build::current(), ClientKind::Other);
-    let client = Client::connect_unix(config, socket);
-    let requested = client.request(RequestBody::SteadyStop { all });
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut acknowledged_all = false;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            drop(client);
-            return Err("Steady did not answer the stop request in time".to_owned());
+    let acknowledged_all = match send_stop_over_socket(&mut stream, all)? {
+        SocketStop::Stopping { all_handled } => all_handled,
+        SocketStop::AlreadyClosing => false,
+        SocketStop::BuildMismatch => {
+            drop(stream);
+            signal_steady_term(steady_pid)?;
+            false
         }
-        match client.events().recv_timeout(left) {
-            Ok(ClientEvent::Response {
-                request_id,
-                outcome,
-            }) if request_id == requested => {
-                drop(client);
-                match outcome {
-                    Outcome::Result(ResponseBody::SteadyStopping) => {
-                        acknowledged_all = all;
-                        break;
-                    }
-                    Outcome::Result(other) => {
-                        return Err(format!("Steady answered stop with {other:?}"));
-                    }
-                    Outcome::Error(error) => return Err(error.message),
-                }
-            }
-            Ok(ClientEvent::Closed {
-                reason: CloseReason::StoppedOnRequest,
-            }) => {
-                // Steady is already shutting down on request (e.g. racing stop or SIGTERM).
-                drop(client);
-                break;
-            }
-            Ok(ClientEvent::Rejected { reason }) => {
-                drop(client);
-                return Err(format!("Steady refused the connection: {reason:?}"));
-            }
-            Ok(ClientEvent::Unreachable { reason }) => {
-                drop(client);
-                return Err(reason);
-            }
-            Ok(_) => {}
-            Err(_) => {
-                drop(client);
-                return Err("Steady did not answer the stop request in time".to_owned());
-            }
-        }
-    }
+    };
 
     wait_until_stopped(paths, steady_pid)?;
     if all && !acknowledged_all {
-        // We raced with a plain stop/SIGTERM that didn't stop holders; finish `--all` offline.
+        // Either we stopped a mismatched-build Steady via `SIGTERM`, or we raced with a plain
+        // stop/`SIGTERM` that didn't stop holders; finish `--all` offline under the lock.
         let _ = stop_offline_holders(paths)?;
     }
     Ok(StopOutcome::Stopped)
+}
+
+enum SocketStop {
+    Stopping { all_handled: bool },
+    AlreadyClosing,
+    BuildMismatch,
+}
+
+fn send_stop_over_socket(stream: &mut UnixStream, all: bool) -> Result<SocketStop, String> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut decoder = length_prefixed::Decoder::new();
+    let own_build = build::current();
+
+    // 1. Read `server_hello` first so a build mismatch never triggers `execve` or a refusal.
+    let server_hello = match read_control_frame(stream, &mut decoder, deadline)? {
+        Some(ControlFrame::ServerHello(hello)) => hello,
+        Some(ControlFrame::Close {
+            reason: CloseReason::StoppedOnRequest,
+        })
+        | None => return Ok(SocketStop::AlreadyClosing),
+        Some(other) => {
+            return Err(format!(
+                "Steady sent unexpected initial frame during stop: {other:?}"
+            ));
+        }
+    };
+    if server_hello.protocol_major != PROTOCOL_MAJOR || server_hello.build != own_build {
+        return Ok(SocketStop::BuildMismatch);
+    }
+
+    // 2. Complete local handshake.
+    write_control_frame(
+        stream,
+        &ControlFrame::Hello(Hello {
+            protocol_major: PROTOCOL_MAJOR,
+            build: own_build,
+            capabilities: Capabilities::new(),
+            client_kind: ClientKind::Other,
+            auth: Auth::Local,
+        }),
+        deadline,
+    )?;
+    match read_control_frame(stream, &mut decoder, deadline)? {
+        Some(ControlFrame::Welcome {}) => {}
+        Some(ControlFrame::Close {
+            reason: CloseReason::StoppedOnRequest,
+        })
+        | None => return Ok(SocketStop::AlreadyClosing),
+        Some(ControlFrame::Rejected { reason }) => {
+            return Err(format!("Steady refused the stop connection: {reason:?}"));
+        }
+        Some(other) => {
+            return Err(format!(
+                "Steady sent unexpected handshake frame during stop: {other:?}"
+            ));
+        }
+    }
+
+    // 3. Send `steady_stop` with a fresh UUIDv7 `client_request_id` and wait for confirmation.
+    let client_request_id = random::uuid_v7(system_time())
+        .map_err(|error| format!("cannot generate request id: {error}"))?;
+    write_control_frame(
+        stream,
+        &ControlFrame::Request(Request {
+            id: 1,
+            client_request_id: Some(client_request_id),
+            body: RequestBody::SteadyStop { all },
+        }),
+        deadline,
+    )?;
+
+    loop {
+        match read_control_frame(stream, &mut decoder, deadline)? {
+            Some(ControlFrame::Response(Response { id: 1, outcome })) => match outcome {
+                Outcome::Result(ResponseBody::SteadyStopping) => {
+                    return Ok(SocketStop::Stopping { all_handled: all });
+                }
+                Outcome::Result(other) => {
+                    return Err(format!("Steady answered stop with {other:?}"));
+                }
+                Outcome::Error(error) => return Err(error.message),
+            },
+            Some(ControlFrame::Close {
+                reason: CloseReason::StoppedOnRequest,
+            })
+            | None => return Ok(SocketStop::AlreadyClosing),
+            Some(_) => {}
+        }
+    }
+}
+
+fn write_control_frame(
+    stream: &mut UnixStream,
+    frame: &ControlFrame,
+    deadline: Instant,
+) -> Result<(), String> {
+    let encoded = length_prefixed::encode(&Frame::Control(frame.clone()))
+        .map_err(|error| format!("cannot encode stop frame: {error}"))?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("Steady did not answer the stop request in time".to_owned());
+    }
+    set_write_timeout(stream, left)
+        .map_err(|error| format!("cannot set stop write timeout: {error}"))?;
+    stream
+        .write_all(&encoded)
+        .map_err(|error| format!("cannot send stop frame to Steady: {error}"))
+}
+
+fn read_control_frame(
+    stream: &mut UnixStream,
+    decoder: &mut length_prefixed::Decoder,
+    deadline: Instant,
+) -> Result<Option<ControlFrame>, String> {
+    let mut buf = [0_u8; 4096];
+    loop {
+        match decoder.next_frame() {
+            Ok(Some(Frame::Control(frame))) => return Ok(Some(frame)),
+            Ok(Some(Frame::Stream { .. })) => continue,
+            Ok(None) => {}
+            Err(error) => return Err(format!("Steady sent a malformed frame: {error}")),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("Steady did not answer the stop request in time".to_owned());
+        }
+        set_read_timeout(stream, left)
+            .map_err(|error| format!("cannot set stop read timeout: {error}"))?;
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => decoder.push(&buf[..n]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err("Steady did not answer the stop request in time".to_owned());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(format!("cannot read Steady's stop response: {error}")),
+        }
+    }
+}
+
+/// Sets `stream`'s read timeout, ignoring macOS's `EINVAL` once the peer has closed the socket
+/// while unread bytes remain buffered.
+fn set_read_timeout(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_read_timeout(Some(timeout)) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
+/// Sets `stream`'s write timeout, ignoring macOS's `EINVAL` once the peer has closed the socket.
+fn set_write_timeout(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_write_timeout(Some(timeout)) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
+fn signal_steady_term(steady_pid: Option<libc::pid_t>) -> Result<(), String> {
+    let Some(pid) = steady_pid.filter(|&pid| pid > 1) else {
+        return Err(
+            "cannot stop a Steady of another build because its peer PID is unavailable".to_owned(),
+        );
+    };
+    // SAFETY: `pid > 1`, obtained from Unix socket peer credentials of the running Steady.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot send SIGTERM to Steady (pid {pid}): {error}"
+    ))
 }
 
 /// Connects to a running Steady, retrying briefly if `steady.lock` is held while Steady is still
@@ -820,25 +976,6 @@ fn mark_owned_objects_stopped(
     Ok(())
 }
 
-/// Holder socket files currently in `paths.runtime/h`, keyed by holder id.
-fn holder_sockets(paths: &Paths) -> BTreeMap<String, PathBuf> {
-    let Ok(entries) = fs::read_dir(paths.runtime.join("h")) else {
-        return BTreeMap::new();
-    };
-    entries
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            let name = path.file_name()?.to_str()?.strip_suffix(".sock")?;
-            let id = HolderId::new(name).ok()?.as_str().to_owned();
-            is_socket(&path).then_some((id, path))
-        })
-        .collect()
-}
-
-fn is_socket(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
-}
-
 fn system_time() -> Timestamp {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -847,4 +984,102 @@ fn system_time() -> Timestamp {
         .ok()
         .and_then(Timestamp::from_unix_millis)
         .expect("the system clock is before the year 10000")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stead_protocol::Nonce;
+    use stead_protocol::handshake::{Build, ServerHello};
+
+    fn send_frame(stream: &mut UnixStream, frame: ControlFrame) {
+        let bytes = length_prefixed::encode(&Frame::Control(frame)).unwrap();
+        stream.write_all(&bytes).unwrap();
+    }
+
+    #[test]
+    fn send_stop_over_socket_detects_build_mismatch_without_sending_hello() {
+        let (mut client_end, mut server_end) = UnixStream::pair().unwrap();
+        let other_build = Build {
+            version: "9.9.9".to_owned(),
+            git_sha: "0000000000000000000000000000000000000000".to_owned(),
+        };
+        send_frame(
+            &mut server_end,
+            ControlFrame::ServerHello(ServerHello {
+                protocol_major: PROTOCOL_MAJOR,
+                build: other_build,
+                environment_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+                capabilities: Capabilities::new(),
+                nonce: Nonce::from_bytes([0; Nonce::LEN]),
+            }),
+        );
+
+        let result = send_stop_over_socket(&mut client_end, false).unwrap();
+        assert!(matches!(result, SocketStop::BuildMismatch));
+        drop(client_end);
+
+        // No `hello` frame was sent, so an older Steady is never accidentally execve-upgraded.
+        let mut buf = [0_u8; 64];
+        assert_eq!(server_end.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn send_stop_over_socket_returns_immediately_on_racing_close() {
+        let (mut client_end, mut server_end) = UnixStream::pair().unwrap();
+        send_frame(
+            &mut server_end,
+            ControlFrame::Close {
+                reason: CloseReason::StoppedOnRequest,
+            },
+        );
+        drop(server_end);
+
+        let result = send_stop_over_socket(&mut client_end, true).unwrap();
+        assert!(matches!(result, SocketStop::AlreadyClosing));
+    }
+
+    #[test]
+    fn send_stop_over_socket_sends_steady_stop_for_matching_build() {
+        let (mut client_end, mut server_end) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            send_frame(
+                &mut server_end,
+                ControlFrame::ServerHello(ServerHello {
+                    protocol_major: PROTOCOL_MAJOR,
+                    build: build::current(),
+                    environment_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+                    capabilities: Capabilities::new(),
+                    nonce: Nonce::from_bytes([1; Nonce::LEN]),
+                }),
+            );
+            let mut decoder = length_prefixed::Decoder::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            assert!(matches!(
+                read_control_frame(&mut server_end, &mut decoder, deadline).unwrap(),
+                Some(ControlFrame::Hello(_))
+            ));
+            send_frame(&mut server_end, ControlFrame::Welcome {});
+            let req = read_control_frame(&mut server_end, &mut decoder, deadline).unwrap();
+            assert!(matches!(
+                req,
+                Some(ControlFrame::Request(Request {
+                    id: 1,
+                    client_request_id: Some(_),
+                    body: RequestBody::SteadyStop { all: true },
+                }))
+            ));
+            send_frame(
+                &mut server_end,
+                ControlFrame::Response(Response {
+                    id: 1,
+                    outcome: Outcome::Result(ResponseBody::SteadyStopping),
+                }),
+            );
+        });
+
+        let result = send_stop_over_socket(&mut client_end, true).unwrap();
+        assert!(matches!(result, SocketStop::Stopping { all_handled: true }));
+        server.join().unwrap();
+    }
 }

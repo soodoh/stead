@@ -21,9 +21,9 @@ use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
 
 pub mod cli;
-mod holders;
+pub(crate) mod holders;
 mod processes;
-mod systemd;
+pub(crate) mod systemd;
 
 /// What the diagnostics look at.
 pub struct Diagnostics {

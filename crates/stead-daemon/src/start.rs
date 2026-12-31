@@ -27,13 +27,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "linux")]
 use stead_protocol::Timestamp;
 
+#[cfg(target_os = "linux")]
+use crate::diagnostics::systemd::has_user_manager;
 use crate::paths::{self, Paths};
 #[cfg(target_os = "linux")]
 use crate::profile::find_on_path;
 #[cfg(target_os = "linux")]
 use crate::random;
-#[cfg(target_os = "linux")]
-use crate::service::has_systemd_user_manager;
 
 /// How long `steady start` waits for the new Steady's socket to accept.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -129,7 +129,7 @@ pub fn collect_transient_env(
 fn spawn_placed(steady: &Path, rel_overrides: &[(&str, PathBuf)]) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        if has_systemd_user_manager(|name| env::var_os(name))
+        if has_user_manager(|name| env::var_os(name))
             && let Some(path_var) = env::var_os("PATH")
             && let Some(systemd_run) = find_on_path("systemd-run", &path_var)
         {
@@ -145,11 +145,13 @@ fn spawn_placed(steady: &Path, rel_overrides: &[(&str, PathBuf)]) -> io::Result<
     }
 
     #[cfg(target_os = "macos")]
-    {
-        if let Err(error) = attach_per_user_bootstrap() {
-            tracing::debug!(%error, "per-user Mach bootstrap unavailable; falling back to setsid");
+    let _bootstrap = match attach_per_user_bootstrap() {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            eprintln!("steady: per-user bootstrap unavailable ({error}); falling back to setsid");
+            None
         }
-    }
+    };
 
     spawn_detached(steady, rel_overrides)
 }
@@ -205,11 +207,51 @@ fn spawn_systemd_transient(
     }))
 }
 
+#[cfg(target_os = "macos")]
+const TASK_BOOTSTRAP_PORT: libc::c_int = 4;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn task_get_special_port(
+        task: libc::mach_port_t,
+        which_port: libc::c_int,
+        special_port: *mut libc::mach_port_t,
+    ) -> libc::kern_return_t;
+    fn task_set_special_port(
+        task: libc::mach_port_t,
+        which_port: libc::c_int,
+        special_port: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+
+/// Restores the caller's original `TASK_BOOTSTRAP_PORT` once `spawn_detached` has forked, so
+/// in-process callers of [`start`] do not keep a mutated Mach bootstrap namespace.
+#[cfg(target_os = "macos")]
+struct BootstrapGuard {
+    task: libc::mach_port_t,
+    previous: libc::mach_port_t,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for BootstrapGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.previous` is a live Mach send right returned by `task_get_special_port`.
+        unsafe {
+            let _ = task_set_special_port(self.task, TASK_BOOTSTRAP_PORT, self.previous);
+            let _ = mach_port_deallocate(self.task, self.previous);
+        }
+    }
+}
+
 /// Moves this process into the user's per-user Mach bootstrap namespace (the same mechanism
 /// `tmux` uses on macOS) so the detached `steady serve` and its holders survive login-session
 /// teardown while inheriting the caller's environment.
 #[cfg(target_os = "macos")]
-fn attach_per_user_bootstrap() -> io::Result<()> {
+fn attach_per_user_bootstrap() -> io::Result<BootstrapGuard> {
     type MachPortT = libc::mach_port_t;
     type KernReturnT = libc::kern_return_t;
     type BootstrapGetRootFn = unsafe extern "C" fn(MachPortT, *mut MachPortT) -> KernReturnT;
@@ -220,24 +262,7 @@ fn attach_per_user_bootstrap() -> io::Result<()> {
         *mut MachPortT,
     ) -> KernReturnT;
 
-    // `TASK_BOOTSTRAP_PORT` in `<mach/task_special_ports.h>` is 4.
-    // `task_set_bootstrap_port` is a C preprocessor macro over `task_set_special_port`.
-    const TASK_BOOTSTRAP_PORT: libc::c_int = 4;
     const MACH_PORT_NULL: MachPortT = 0;
-
-    unsafe extern "C" {
-        fn task_get_special_port(
-            task: MachPortT,
-            which_port: libc::c_int,
-            special_port: *mut MachPortT,
-        ) -> KernReturnT;
-        fn task_set_special_port(
-            task: MachPortT,
-            which_port: libc::c_int,
-            special_port: MachPortT,
-        ) -> KernReturnT;
-        fn mach_port_deallocate(task: MachPortT, name: MachPortT) -> KernReturnT;
-    }
 
     // Resolve private liblaunch SPIs dynamically so builds never hard-link non-SDK symbols.
     // SAFETY: `dlsym` with `RTLD_DEFAULT` and NUL-terminated static C strings is safe.
@@ -277,11 +302,11 @@ fn attach_per_user_bootstrap() -> io::Result<()> {
     let mut root_port: MachPortT = MACH_PORT_NULL;
     // SAFETY: `current_bootstrap` is a valid Mach send right.
     let kr_root = unsafe { bootstrap_get_root(current_bootstrap, &raw mut root_port) };
-    // SAFETY: release our send right to `current_bootstrap`.
-    unsafe {
-        let _ = mach_port_deallocate(task, current_bootstrap);
-    }
     if kr_root != libc::KERN_SUCCESS || root_port == MACH_PORT_NULL {
+        // SAFETY: release our send right to `current_bootstrap` before failing.
+        unsafe {
+            let _ = mach_port_deallocate(task, current_bootstrap);
+        }
         return Err(io::Error::other(format!(
             "bootstrap_get_root failed: {kr_root}"
         )));
@@ -302,6 +327,10 @@ fn attach_per_user_bootstrap() -> io::Result<()> {
         let _ = mach_port_deallocate(task, root_port);
     }
     if kr_user != libc::KERN_SUCCESS || per_user_port == MACH_PORT_NULL {
+        // SAFETY: release our send right to `current_bootstrap` before failing.
+        unsafe {
+            let _ = mach_port_deallocate(task, current_bootstrap);
+        }
         return Err(io::Error::other(format!(
             "bootstrap_look_up_per_user failed: {kr_user}"
         )));
@@ -314,11 +343,18 @@ fn attach_per_user_bootstrap() -> io::Result<()> {
         let _ = mach_port_deallocate(task, per_user_port);
     }
     if kr_set != libc::KERN_SUCCESS {
+        // SAFETY: release our send right to `current_bootstrap` before failing.
+        unsafe {
+            let _ = mach_port_deallocate(task, current_bootstrap);
+        }
         return Err(io::Error::other(format!(
             "task_set_special_port(TASK_BOOTSTRAP_PORT) failed: {kr_set}"
         )));
     }
-    Ok(())
+    Ok(BootstrapGuard {
+        task,
+        previous: current_bootstrap,
+    })
 }
 
 /// Whether something accepts connections on the socket at `path`.
