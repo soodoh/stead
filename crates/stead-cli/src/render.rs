@@ -22,6 +22,7 @@ pub(crate) mod motion;
 pub mod outline;
 mod output_box;
 mod pane;
+mod pending;
 pub(crate) mod popover;
 mod popup;
 mod quick_select;
@@ -219,6 +220,8 @@ struct ThreadAreas {
     conversation: Rect,
     /// The box for the output of commands, which is empty if there is none.
     output: Rect,
+    /// The Pending messages, which is empty if there are none.
+    pending: Rect,
     /// The composer's top border.
     border: Rect,
     composer: Rect,
@@ -238,10 +241,13 @@ impl ThreadAreas {
             area.height,
         );
         // The status line has a row too.
-        let output = output_box::height(view, area.height.saturating_sub(composer + 1));
-        let [conversation, output, border, composer, status] = Layout::vertical([
+        let room = area.height.saturating_sub(composer + 1);
+        let pending = pending::height(view, room);
+        let output = output_box::height(view, room.saturating_sub(pending));
+        let [conversation, output, pending, border, composer, status] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(output),
+            Constraint::Length(pending),
             Constraint::Length(1),
             Constraint::Length(composer - 1),
             Constraint::Length(1),
@@ -254,6 +260,7 @@ impl ThreadAreas {
             },
             conversation,
             output,
+            pending,
             border: Rect {
                 x: area.x,
                 width: area.width,
@@ -539,6 +546,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 && let Some(hit) = popover::hit(body.y, areas.border, popover, at)
             {
                 Some(hit)
+            } else if areas.pending.contains(at) {
+                pending::message_at(view, areas.pending, at)
             } else if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at)
@@ -661,6 +670,12 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let areas = ThreadAreas::new(view, area);
     draw_conversation(frame, view, &areas);
     output_box::draw(frame, view, areas.output);
+    let marks = Rect {
+        x: areas.edge.x,
+        width: areas.edge.width,
+        ..areas.pending
+    };
+    pending::draw(frame, view, marks, areas.pending);
     let has_focus = view.focus == Focus::Composer;
     let label = composer_label(view);
     let widget = composer::ComposerWidget {
@@ -686,7 +701,7 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 }
 
 /// What the line above the composer says: where what is written in a Subagent View goes, or
-/// which files go out with the message.
+/// that a Pending message is edited, and which files go out with the message.
 fn composer_label(view: &ViewState<'_>) -> Option<String> {
     if let Some(subagent) = view.open_subagent() {
         let label = if subagent.controls.steer {
@@ -696,9 +711,16 @@ fn composer_label(view: &ViewState<'_>) -> Option<String> {
         };
         return Some(label.to_owned());
     }
+    let editing = view.is_editing_pending().then(|| {
+        let key = view.loaded.keymap.key_for(view.context, Action::Send);
+        let save = key.map(|key| format!(" · {key} saves, empty cancels"));
+        format!("editing{}", save.unwrap_or_default())
+    });
     let files = view.composer.attachments().iter();
     let names: Vec<_> = files.map(|file| one_line(&file.name)).collect();
-    (!names.is_empty()).then(|| format!(" attached: {} ", names.join(", ")))
+    let attached = (!names.is_empty()).then(|| format!("attached: {}", names.join(", ")));
+    let said: Vec<_> = editing.into_iter().chain(attached).collect();
+    (!said.is_empty()).then(|| format!(" {} ", said.join(" · ")))
 }
 
 /// Draws the conversation, and the cursor as a thicker part of the line at its left.
@@ -778,6 +800,13 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         } else {
             hint
         })
+    } else if let Some(hint) = pending::key_hint(view, false) {
+        let room = usize::from(area.width).saturating_sub(width_of(&spans) + 2);
+        if hint.width() > room {
+            pending::key_hint(view, true)
+        } else {
+            Some(hint)
+        }
     } else if view.scroll > 0 {
         Some("↓ more below".to_owned())
     } else {

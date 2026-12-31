@@ -26,6 +26,7 @@ use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain}
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
+use crate::app::pending::unread_messages;
 use crate::app::{Hit, ThreadStatus, ViewState};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
@@ -345,7 +346,12 @@ pub(crate) fn matches(view: &ViewState<'_>, width: u16, query: &str) -> Vec<(Ite
     };
     let conversation = Conversation::new(view, Size::new(width, 0));
     let mut counted = find.counted.borrow_mut();
-    let items = view.view_items().filter(|item| is_searched(item));
+    let all = conversation.items;
+    let unread = unread_messages(all).into_iter().map(|at| &all[at].id);
+    let unread: HashSet<&ItemId> = unread.collect();
+    let items = view
+        .view_items()
+        .filter(|item| is_searched(item) && !unread.contains(&item.id));
     let matches = items.flat_map(|item| {
         let known = counted.get(&item.id).filter(|(at, _)| *at == width);
         let count = known.map(|(_, count)| *count).unwrap_or_else(|| {

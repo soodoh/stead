@@ -24,7 +24,9 @@ use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
-use stead_protocol::thread::{HarnessCommand, RunId, Thread, ThreadState};
+use stead_protocol::thread::{
+    HarnessCommand, RunId, THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue, ThreadState,
+};
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
 use crate::config::ProjectKey;
@@ -290,6 +292,8 @@ fn readable_layouts<'de, D: Deserializer<'de>>(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Index {
     threads: BTreeMap<ThreadId, ThreadRecord>,
+    /// The messages that Steady holds for the Threads.
+    queues: BTreeMap<ThreadId, ThreadQueue>,
     projects: BTreeMap<String, ProjectRecord>,
     needs_you: BTreeMap<String, NeedsYouRecord>,
     git_status: BTreeMap<String, GitStatusRecord>,
@@ -316,6 +320,7 @@ impl Index {
                 .collect()
         }
         let threads = all(records, "thread", |id| ThreadId::new(id));
+        self.queues = all(records, THREAD_QUEUE_RECORD_KIND, |id| ThreadId::new(id));
         self.projects = all(records, "project", str::to_owned);
         self.needs_you = all(records, "needs_you", str::to_owned);
         self.git_status = all(records, "git_status", str::to_owned);
@@ -359,6 +364,7 @@ impl Index {
         self.is_live |= matches!(kind.as_str(), "thread" | "project");
         match kind.as_str() {
             "thread" => set(&mut self.threads, ThreadId::new(key), value),
+            THREAD_QUEUE_RECORD_KIND => set(&mut self.queues, ThreadId::new(key), value),
             "project" => set(&mut self.projects, key.clone(), value),
             "needs_you" => set(&mut self.needs_you, key.clone(), value),
             "git_status" => set(&mut self.git_status, key.clone(), value),
@@ -438,6 +444,16 @@ impl Index {
     pub(crate) fn draft_attachments(&self, id: &ThreadId) -> &[StoredAttachment] {
         let thread = self.threads.get(id);
         thread.map_or(&[], |thread| &thread.draft_attachments)
+    }
+
+    /// The messages that Steady holds for this Thread, if there are any.
+    pub(crate) fn queue(&self, id: &ThreadId) -> Option<&ThreadQueue> {
+        self.queues.get(id)
+    }
+
+    /// The same, to make a change that Steady has made before its record comes.
+    pub(crate) fn queue_mut(&mut self, id: &ThreadId) -> Option<&mut ThreadQueue> {
+        self.queues.get_mut(id)
     }
 
     /// The `needs_you` record with this key.

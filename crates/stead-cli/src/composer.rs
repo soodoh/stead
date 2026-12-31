@@ -709,6 +709,22 @@ impl Composer {
         self.keep_cursor_on_text();
     }
 
+    /// Puts `text` after what is there, on lines of its own. The cursor stays where it is.
+    pub fn append(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut after = Content::plain(text);
+        if !self.content.text.is_empty() {
+            after.text.insert(0, '\n');
+        }
+        let cursor = self.cursor;
+        let end = self.content.len();
+        self.edit(None, end..end, &after);
+        self.cursor = cursor;
+        self.keep_cursor_on_text();
+    }
+
     /// Starts a new line. In a Markdown list, it starts the next item, and in an empty item it ends
     /// the list.
     pub fn newline(&mut self) {

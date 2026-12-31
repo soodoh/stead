@@ -640,6 +640,7 @@ fn the_help_lists_what_each_focus_can_do() {
         let regions = [
             Context::Sidebar,
             Context::Conversation,
+            Context::Pending,
             Context::Page,
             PAGES[3],
             Context::Diff,

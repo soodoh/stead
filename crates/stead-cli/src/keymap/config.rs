@@ -37,6 +37,8 @@ pub struct KeysConfig {
     pub conversation: Bindings,
     /// Keys for the composer, by its mode.
     pub composer: ComposerBindings,
+    /// Keys for the selected pending message above the composer.
+    pub pending: Bindings,
     /// Keys for a page, such as Needs you or Usage.
     pub page: PageBindings,
     /// Keys for the diff View.
@@ -226,7 +228,7 @@ impl JsonSchema for Remap {
 impl KeysConfig {
     /// Every context's table. The one of every page comes before each page's own, which goes over
     /// it.
-    pub(super) fn tables(&self) -> [(Context, &Bindings); 17] {
+    pub(super) fn tables(&self) -> [(Context, &Bindings); 18] {
         let (composer, page) = (&self.composer, &self.page);
         [
             (Context::Global, &self.global),
@@ -235,6 +237,7 @@ impl KeysConfig {
             (Context::Composer(ComposerMode::Insert), &composer.insert),
             (Context::Composer(ComposerMode::Normal), &composer.normal),
             (Context::Composer(ComposerMode::Emacs), &composer.emacs),
+            (Context::Pending, &self.pending),
             (Context::Page, &page.every),
             (Context::OnPage(Page::Workflows), &page.workflows),
             (Context::OnPage(Page::PullRequests), &page.pull_requests),

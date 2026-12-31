@@ -9,6 +9,7 @@ use stead_protocol::thread_log::{
     Item, ItemId, ItemKind, ItemStatus, NoticeLevel, Origin, SubagentId, TurnId, TurnOutcome,
 };
 
+use crate::app::pending::unread_messages;
 use crate::config::{
     CommandOutput, Conversation as Settings, FinishedTurns, Messages, Subagents, Thinking,
     ToolCalls,
@@ -281,10 +282,15 @@ impl<'a> Layout<'a> {
                 scope = start.scope.as_ref();
             }
         }
+        // They have rows of their own above the composer.
+        let unread: HashSet<usize> = unread_messages(items).into_iter().collect();
         // What a Subagent does shows in it, but for what always shows. If the log doesn't say that
         // it started, there is nothing to show it in.
         let mut main = Vec::new();
         for (at, item) in items.iter().enumerate() {
+            if unread.contains(&at) {
+                continue;
+            }
             // In a Subagent's View only what it did shows, whoever in it did that.
             if root.is_some_and(|root| !is_within(item, root, &starts)) {
                 continue;

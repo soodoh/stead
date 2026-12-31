@@ -276,7 +276,7 @@ impl<'a> ViewState<'a> {
             .map(|id| Pane::Terminal(id.clone()));
         let has_pane = match self.focus {
             Focus::Terminal => true,
-            Focus::Composer | Focus::Conversation | Focus::Placeholder => false,
+            Focus::Composer | Focus::Conversation | Focus::Pending | Focus::Placeholder => false,
             Focus::Sidebar | Focus::Panel | Focus::Page => last() == pane.as_ref(),
         };
         pane.filter(|_| has_pane).unwrap_or(Pane::Conversation)

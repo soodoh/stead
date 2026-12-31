@@ -123,7 +123,7 @@ fn the_smallest_messages_have_a_bubble_too() {
     let steady = FakeSteady::new();
     let mut files = user("m2", "");
     files["item"]["attachments"] = json!([{ "type": "path", "path": "a.log" }]);
-    let driver = open_log(&steady, [user("m1", "y"), files]);
+    let driver = open_log(&steady, [read(user("m1", "y")), read(files)]);
     assert_shows(&driver, "│ y │");
     // Without a text, the files come right under the border.
     let first = find(&driver, "│ attached: a.log │");
@@ -888,7 +888,7 @@ fn items_say_where_they_came_from() {
             create("c1", json!({ "type": "external_catch_up" })),
             from("external", tool("t2", "cargo test", "completed")),
             from("external", tool("t3", "cargo build", "completed")),
-            user("m2", "From here"),
+            read(user("m2", "From here")),
         ],
     );
     assert_pages!(driver, "origins");
