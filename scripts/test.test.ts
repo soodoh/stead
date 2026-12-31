@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { planTest } from "./test.ts";
 
@@ -297,3 +299,65 @@ test("CLI --dry-run prints the planned commands without running cargo", () => {
 		"cargo nextest run --locked",
 	]);
 });
+
+test.skipIf(process.platform !== "linux")(
+	"CLI fails, prints test details, and kills a detached survivor left by nextest",
+	() => {
+		const dir = mkdtempSync(join(tmpdir(), "stead-test-script-survivor-"));
+		const pidFile = join(dir, "pid");
+		const fakeCargo = join(dir, "cargo");
+		writeFileSync(
+			fakeCargo,
+			`#!/bin/sh
+if [ "$1" = "nextest" ]; then
+	setsid sh -c 'printf "%s" "$$" > "$1"; exec sleep 30' _ "${pidFile}" </dev/null >/dev/null 2>&1 &
+	i=0
+	while [ ! -s "${pidFile}" ] && [ "$i" -lt 200 ]; do
+		sleep 0.01
+		i=$((i + 1))
+	done
+fi
+exit 0
+`,
+			{ mode: 0o755 },
+		);
+		let leakedPid: number | undefined;
+		try {
+			const script = join(import.meta.dir, "test.ts");
+			const result = Bun.spawnSync(
+				[process.execPath, script, "-p", "stead-harness"],
+				{
+					env: {
+						...process.env,
+						PATH: `${dir}:${process.env.PATH ?? ""}`,
+						NEXTEST_BINARY_ID: "stead-harness::fake",
+						NEXTEST_TEST_NAME: "fake_nextest_leak",
+					},
+				},
+			);
+			leakedPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(leakedPid).toBeGreaterThan(0);
+			expect(result.exitCode).not.toBe(0);
+			const stderr = result.stderr.toString();
+			expect(stderr).toContain(String(leakedPid));
+			expect(stderr).toContain("stead-harness::fake");
+			expect(stderr).toContain("fake_nextest_leak");
+			let alive = true;
+			try {
+				process.kill(leakedPid, 0);
+			} catch (error) {
+				alive = (error as NodeJS.ErrnoException).code !== "ESRCH";
+			}
+			expect(alive).toBe(false);
+		} finally {
+			if (leakedPid !== undefined && leakedPid > 0) {
+				try {
+					process.kill(leakedPid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);

@@ -2,6 +2,7 @@
 // Runs `cargo nextest run --locked` after building only the companion binaries that the selected
 // crates' tests launch (never `xtask`).
 // Usage: bun scripts/test.ts [--dry-run] [nextest-args...] (or `mise run test -- ...`)
+import { runWithSurvivorCheck } from "./with-macos-tmpdir.ts";
 
 const DAEMON_COMPANIONS = ["stead-daemon", "stead-fake-harness"];
 const ALL_COMPANIONS = ["stead-cli", ...DAEMON_COMPANIONS];
@@ -96,11 +97,20 @@ if (import.meta.main) {
 		}
 	} else {
 		for (const command of commands) {
-			const result = Bun.spawnSync(command, {
-				stdio: ["inherit", "inherit", "inherit"],
-			});
-			if (!result.success) {
-				process.exit(result.exitCode ?? 1);
+			if (command[0] === "cargo" && command[1] === "nextest") {
+				const exitCode = await runWithSurvivorCheck(command, {
+					prefix: "test",
+				});
+				if (exitCode !== 0) {
+					process.exit(exitCode);
+				}
+			} else {
+				const result = Bun.spawnSync(command, {
+					stdio: ["inherit", "inherit", "inherit"],
+				});
+				if (!result.success) {
+					process.exit(result.exitCode ?? 1);
+				}
 			}
 		}
 	}
