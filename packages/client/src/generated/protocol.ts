@@ -75,7 +75,7 @@ device_id: Ulid,
 /**
  * The Ed25519 signature over [`device_auth_challenge`].
  */
-signature: Ed25519Signature, } | { "type": "unsupported" };
+signature: Ed25519Signature, } | { "type": "pair" } & PairAuth | { "type": "unsupported" };
 
 /**
  * One thing a Harness keeps running after the Turn that started it moved on or ended.
@@ -154,7 +154,7 @@ export type ClientKind = "stead" | "web" | "other";
  *
  * Later work may add reasons, so matches outside this crate need a wildcard arm.
  */
-export type CloseReason = "stopped_on_request" | "unsupported";
+export type CloseReason = "stopped_on_request" | "device_revoked" | "unsupported";
 
 /**
  * A reference to content Steady stores, such as a pasted image.
@@ -167,7 +167,13 @@ export type ContentRef = string;
  * Like every enum on the wire, it is internally tagged with a `type` field, and its
  * names are snake_case.
  */
-export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": "hello" } & Hello | { "type": "welcome", } | { "type": "rejected", 
+export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": "hello" } & Hello | { "type": "welcome", 
+/**
+ * The new Device's id, after [`Auth::Pair`](crate::handshake::Auth::Pair) only. The
+ * client keeps it, and uses [`Auth::Device`](crate::handshake::Auth::Device) from its next
+ * connection on.
+ */
+device_id?: Ulid | null, } | { "type": "rejected", 
 /**
  * Why the server refused it.
  */
@@ -210,9 +216,58 @@ epoch: Epoch,
 seq: number, };
 
 /**
+ * A Device that is paired with this Environment.
+ */
+export type Device = { 
+/**
+ * The Device's id, which Steady assigned when it paired.
+ */
+id: Ulid, 
+/**
+ * What the Device called itself when it paired.
+ */
+name: DeviceName, 
+/**
+ * What kind of client paired.
+ */
+client_kind: ClientKind, 
+/**
+ * What the Device may do.
+ */
+role: DeviceRole, 
+/**
+ * When it paired.
+ */
+paired_at: Timestamp, 
+/**
+ * When it was last connected, as far as Steady has recorded.
+ */
+last_seen_at?: Timestamp | null, 
+/**
+ * The Route it was last connected through, as Steady saw it, such as the host and port it
+ * asked for. It is for people, and has no fixed form.
+ */
+last_route?: string | null, };
+
+/**
  * A paired Device's id.
  */
 export type DeviceId = string;
+
+/**
+ * What a Device is called, such as `iPhone · Safari`.
+ *
+ * It is 1 to [`MAX_DEVICE_NAME_LEN`] bytes of UTF-8 with no control characters, and no white
+ * space around it. The new Device picks it, and other clients show it, so a name must not be able
+ * to drive their terminal. It having no newline also keeps
+ * [`pair_auth_challenge`](crate::handshake::pair_auth_challenge) unambiguous.
+ */
+export type DeviceName = string;
+
+/**
+ * What a Device may do. Every v1 Device may do everything.
+ */
+export type DeviceRole = "full" | "unknown";
 
 /**
  * Which range a [`RequestBody::ThreadDiff`] asks for.
@@ -379,6 +434,13 @@ message: string, };
 export type DoctorWarningKind = "lingering_off" | "settings_refused" | "github_login_missing";
 
 /**
+ * A 32-byte Ed25519 public key identifying a Device.
+ *
+ * On the wire it is 64 lowercase hex digits.
+ */
+export type Ed25519PublicKey = string;
+
+/**
  * A 64-byte Ed25519 signature over a handshake challenge.
  *
  * On the wire it is 128 lowercase hex digits.
@@ -479,7 +541,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range" | "unknown_holder" | "holder_kill_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range" | "unknown_holder" | "holder_kill_failed" | "unknown_device" | "unknown_pairing_code";
 
 /**
  * Structured details attached to a [`RequestError`] for error codes that carry them.
@@ -1478,9 +1540,80 @@ layouts: { [key in ThreadId]: ThreadLayout }, };
 export type Origin = "live" | "external" | "migrated";
 
 /**
+ * A pairing code that a new Device can still pair with. The code itself isn't in it: Steady tells
+ * it only to the client that mints it.
+ */
+export type OutstandingPairingCode = { 
+/**
+ * The id that names the code without giving it away.
+ */
+id: Ulid, 
+/**
+ * When it was minted.
+ */
+minted_at: Timestamp, 
+/**
+ * When it stops working.
+ */
+expires_at: Timestamp, };
+
+/**
  * One of Stead's pages.
  */
 export type Page = "workflows" | "pull_requests" | "issues" | "usage";
+
+/**
+ * What a new Device sends to pair, in [`Auth::Pair`].
+ */
+export type PairAuth = { 
+/**
+ * The code, which a client that Steady trusts has minted.
+ */
+code: PairingCode, 
+/**
+ * The new Device's Ed25519 public key.
+ */
+public_key: Ed25519PublicKey, 
+/**
+ * What to call the new Device.
+ */
+device_name: DeviceName, 
+/**
+ * The Ed25519 signature over [`pair_auth_challenge`].
+ */
+signature: Ed25519Signature, };
+
+/**
+ * A one-time code that lets a new Device pair.
+ *
+ * On the wire it is 8 uppercase Crockford base32 characters, such as `7K3M9QXZ`. Its `Debug` form
+ * doesn't give it away.
+ */
+export type PairingCode = string;
+
+/**
+ * Names a pairing code to revoke.
+ */
+export type PairingCodeRef = { "type": "id", 
+/**
+ * The [`OutstandingPairingCode::id`].
+ */
+id: Ulid, } | { "type": "code", 
+/**
+ * The code.
+ */
+code: PairingCode, };
+
+/**
+ * The link that a new Device pairs with:
+ * `https://<route-host>/pair#env=<environment-id>&code=<code>`.
+ *
+ * The code is in the fragment, which a browser never sends, so it reaches no server's or proxy's
+ * log. The client checks that the `server_hello` it gets has the link's Environment id before it
+ * sends anything, with
+ * [`with_pinned_environment_id`](crate::client::ClientConfig::with_pinned_environment_id).
+ */
+export type PairingLink = string;
 
 /**
  * A Pane, showing one Terminal.
@@ -1920,7 +2053,7 @@ server_build: Build,
 /**
  * Which side to upgrade so the builds match.
  */
-upgrade: Upgrade, } | { "type": "auth_failed" } | { "type": "device_revoked" } | { "type": "local_auth_not_allowed" };
+upgrade: Upgrade, } | { "type": "auth_failed" } | { "type": "device_revoked" } | { "type": "pairing_code_invalid" } | { "type": "local_auth_not_allowed" };
 
 /**
  * A request from the client.
@@ -2562,7 +2695,15 @@ path: string, } | { "type": "steady_stop",
 /**
  * Whether to stop every running holder too. Defaults to `false`.
  */
-all?: boolean | null, } | { "type": "unsupported" };
+all?: boolean | null, } | { "type": "pair_mint" } | { "type": "devices_list" } | { "type": "device_revoke", 
+/**
+ * The Device.
+ */
+device_id: Ulid, } | { "type": "pair_code_revoke", 
+/**
+ * Which code.
+ */
+pairing_code: PairingCodeRef, } | { "type": "unsupported" };
 
 /**
  * Why a request failed: a code for programs and a message for people.
@@ -2830,7 +2971,37 @@ deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view
 /**
  * The aggregated Cost & tokens report for this Environment.
  */
-report: UsageReport, } | { "type": "steady_restarted" } | { "type": "steady_stopping" };
+report: UsageReport, } | { "type": "steady_restarted" } | { "type": "steady_stopping" } | { "type": "pair_minted", 
+/**
+ * The id that names the code from here on, as in [`ResponseBody::DevicesList`].
+ */
+code_id: Ulid, 
+/**
+ * The code. It works once.
+ */
+code: PairingCode, 
+/**
+ * When the code stops working,
+ * [`PAIRING_CODE_LIFETIME`](crate::pairing::PAIRING_CODE_LIFETIME) after it was minted.
+ */
+expires_at: Timestamp, 
+/**
+ * The Environment that the new Device pairs with.
+ */
+environment_id: Ulid, 
+/**
+ * The link that carries all of it. There is none when Steady knows no address that others
+ * can reach it at.
+ */
+link?: PairingLink | null, } | { "type": "devices_list", 
+/**
+ * Every paired Device that hasn't been revoked.
+ */
+devices: Array<Device>, 
+/**
+ * Every pairing code that a new Device can still pair with.
+ */
+pairing_codes: Array<OutstandingPairingCode>, } | { "type": "device_revoked" } | { "type": "pair_code_revoked" };
 
 /**
  * What a pull request's reviews come to.
@@ -2887,7 +3058,7 @@ environment_id: Ulid,
  */
 capabilities: Array<string>, 
 /**
- * A fresh nonce for this connection, which network auth signs (M3).
+ * A fresh nonce for this connection, which network auth signs.
  */
 nonce: Nonce, };
 

@@ -166,15 +166,23 @@ describe("wire codec", () => {
 		});
 	});
 
-	test("decodes rejected with device_revoked", () => {
-		const frame: ControlFrame = {
-			type: "rejected",
-			reason: { type: "device_revoked" },
-		};
-		expect(decodeFrame(JSON.stringify(frame))).toEqual({
-			kind: "control",
-			frame,
-		});
+	test("decodes the frames of pairing and Device revocation", () => {
+		const frames: ControlFrame[] = [
+			{ type: "rejected", reason: { type: "device_revoked" } },
+			{ type: "rejected", reason: { type: "pairing_code_invalid" } },
+			{ type: "close", reason: "device_revoked" },
+			{ type: "welcome" },
+			{ type: "welcome", device_id: "01KCRT0000DEVC000000000001" },
+		];
+		for (const frame of frames) {
+			expect(decodeFrame(JSON.stringify(frame))).toEqual({
+				kind: "control",
+				frame,
+			});
+		}
+		expect(() => decodeFrame('{"type":"welcome","device_id":7}')).toThrow(
+			CodecError,
+		);
 	});
 
 	test("decodes close frames and maps unknown reasons to unsupported", () => {

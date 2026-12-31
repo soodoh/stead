@@ -98,7 +98,9 @@ fn valid_device_auth_opens_as_device_principal() {
     assert!(session.is_open());
     assert_eq!(
         drain(&mut session),
-        [Output::Send(Frame::Control(ControlFrame::Welcome {}))]
+        [Output::Send(Frame::Control(ControlFrame::Welcome {
+            device_id: None
+        }))]
     );
 
     // A mutating request is scoped under Principal::Device(device).
@@ -278,7 +280,9 @@ fn a_second_hello_after_device_auth_closes_with_protocol_error() {
     send(&mut session, device_hello(device, &key, env, &nonce));
     assert_eq!(
         drain(&mut session),
-        [Output::Send(Frame::Control(ControlFrame::Welcome {}))]
+        [Output::Send(Frame::Control(ControlFrame::Welcome {
+            device_id: None
+        }))]
     );
 
     // Replaying hello on the same connection is a protocol error and closes the session.
@@ -318,7 +322,9 @@ fn device_auth_also_works_over_a_local_listener() {
     assert!(session.is_open());
     assert_eq!(
         drain(&mut session),
-        [Output::Send(Frame::Control(ControlFrame::Welcome {}))]
+        [Output::Send(Frame::Control(ControlFrame::Welcome {
+            device_id: None
+        }))]
     );
     let client_request_id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap();
     send(

@@ -396,7 +396,7 @@ fn send_stop_over_socket(stream: &mut UnixStream, all: bool) -> Result<SocketSto
         deadline,
     )?;
     match read_control_frame(stream, &mut decoder, deadline)? {
-        Some(ControlFrame::Welcome {}) => {}
+        Some(ControlFrame::Welcome { .. }) => {}
         Some(ControlFrame::Close {
             reason: CloseReason::StoppedOnRequest,
         })
@@ -1123,7 +1123,7 @@ mod tests {
                 read_control_frame(&mut server_end, &mut decoder, deadline).unwrap(),
                 Some(ControlFrame::Hello(_))
             ));
-            send_frame(&mut server_end, ControlFrame::Welcome {});
+            send_frame(&mut server_end, ControlFrame::Welcome { device_id: None });
             let req = read_control_frame(&mut server_end, &mut decoder, deadline).unwrap();
             assert!(matches!(
                 req,

@@ -100,7 +100,7 @@ impl ServerEnd {
         }));
         let hello = self.receive();
         assert!(matches!(hello, ControlFrame::Hello(_)), "{hello:?}");
-        self.send(ControlFrame::Welcome {});
+        self.send(ControlFrame::Welcome { device_id: None });
     }
 
     fn pong(&mut self, id: u64) {

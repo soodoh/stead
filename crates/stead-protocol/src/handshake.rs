@@ -19,6 +19,7 @@ use aws_lc_rs::encoding::AsBigEndian;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use serde::{Deserialize, Serialize};
 
+use crate::pairing::{DeviceName, PairingCode};
 use crate::{Ed25519PublicKey, Ed25519Signature, Nonce, Ulid};
 
 /// The protocol major this build speaks. It stays 0 until the v1 release.
@@ -35,6 +36,27 @@ pub const DEVICE_AUTH_DOMAIN: &str = "stead-device-auth-v1";
 /// independent of any transport URL or scheme.
 pub fn device_auth_challenge(environment_id: Ulid, nonce: &Nonce, device_id: Ulid) -> Vec<u8> {
     format!("{DEVICE_AUTH_DOMAIN}\n{environment_id}\n{nonce}\n{device_id}").into_bytes()
+}
+
+/// The domain-separation protocol tag prefixed to every [`pair_auth_challenge`]. It isn't
+/// [`DEVICE_AUTH_DOMAIN`], so neither proof can stand in for the other.
+pub const PAIR_AUTH_DOMAIN: &str = "stead-pair-auth-v1";
+
+/// The fixed, domain-separated byte string a new Device signs for [`Auth::Pair`], to prove that it
+/// holds the private key of `public_key`:
+/// `stead-pair-auth-v1\n<environment_id>\n<nonce>\n<code>\n<public_key>\n<device_name>`.
+///
+/// Every field but the last has a fixed length, in its canonical ASCII wire form, and the last, the
+/// [`DeviceName`] in UTF-8, has no newline, so the encoding is unambiguous.
+pub fn pair_auth_challenge(
+    environment_id: Ulid,
+    nonce: &Nonce,
+    code: &PairingCode,
+    public_key: &Ed25519PublicKey,
+    device_name: &DeviceName,
+) -> Vec<u8> {
+    format!("{PAIR_AUTH_DOMAIN}\n{environment_id}\n{nonce}\n{code}\n{public_key}\n{device_name}")
+        .into_bytes()
 }
 
 /// Something that holds a Device's Ed25519 private key and can sign handshake challenges.
@@ -176,7 +198,7 @@ pub struct ServerHello {
     pub environment_id: Ulid,
     /// The server's capability flags.
     pub capabilities: Capabilities,
-    /// A fresh nonce for this connection, which network auth signs (M3).
+    /// A fresh nonce for this connection, which network auth signs.
     pub nonce: Nonce,
 }
 
@@ -227,11 +249,30 @@ pub enum Auth {
         /// The Ed25519 signature over [`device_auth_challenge`].
         signature: Ed25519Signature,
     },
+    /// A new Device [pairs](crate::pairing) with a one-time code, and proves that it holds the
+    /// private key of the public key it registers by signing [`pair_auth_challenge`]. The
+    /// `welcome` that answers it carries the new Device's id.
+    // Boxed, so that not every frame is as large as this one.
+    Pair(Box<PairAuth>),
     /// An auth block of a kind this build doesn't know, such as one from a newer build.
     /// It never authenticates, but it still decodes, so a client of another build is told
     /// about the build mismatch rather than failing to parse.
     #[serde(other)]
     Unsupported,
+}
+
+/// What a new Device sends to pair, in [`Auth::Pair`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PairAuth {
+    /// The code, which a client that Steady trusts has minted.
+    pub code: PairingCode,
+    /// The new Device's Ed25519 public key.
+    pub public_key: Ed25519PublicKey,
+    /// What to call the new Device.
+    pub device_name: DeviceName,
+    /// The Ed25519 signature over [`pair_auth_challenge`].
+    pub signature: Ed25519Signature,
 }
 
 /// Why the server refused a [`Hello`].
@@ -252,6 +293,10 @@ pub enum RejectReason {
     AuthFailed,
     /// The Device was paired with this Environment and has since been revoked.
     DeviceRevoked,
+    /// The code of an [`Auth::Pair`] can't be used to pair: Steady didn't mint it, or it has
+    /// expired, or was used, revoked or [invalidated](crate::pairing::MAX_WRONG_PAIRING_ATTEMPTS).
+    /// A trusted client has to mint a new one.
+    PairingCodeInvalid,
     /// The client sent [`Auth::Local`] over a connection that isn't local, such as `/ws`.
     LocalAuthNotAllowed,
 }

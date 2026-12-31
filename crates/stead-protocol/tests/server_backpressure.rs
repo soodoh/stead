@@ -268,7 +268,7 @@ fn what_is_not_a_frame_closes_the_connection_with_the_reason() {
     );
     // The session is over.
     session.handle_broken_frame(&error);
-    send(&mut session, ControlFrame::Welcome {});
+    send(&mut session, ControlFrame::Welcome { device_id: None });
     assert_eq!(drain(&mut session), []);
 }
 

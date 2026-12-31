@@ -1,0 +1,16 @@
+{"step":"setup","about":"Another client revokes a Device that has just paired. Steady closes its live connection with device_revoked, and refuses the Device when it reconnects.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","next_nonces":["202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"],"listener":"ws"},"now":"2026-01-01T00:00:00.000Z","pairing_codes":[{"id":"01KCRT0000C0DE000000000001","code":"7K3M9QXZ","expires_at":"2026-01-01T00:05:00.000Z"}],"next_device_ids":["01KCRT0000DEVC000000000001"],"client":{"client_kind":"stead","auth":{"type":"pair","code":"7K3M9QXZ","device_name":"work-mac","private_key":"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"}}}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"pair","code":"7K3M9QXZ","public_key":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a","device_name":"work-mac","signature":"ad1046c13bb00495cdf6dfadcdcb0511c59f700585819e525a2d930423e5d1d8d28f18b4401ddde09a12cd8e3cd82d4402e303754a19031c255146aea5d48102"}}}
+{"step":"server","frame":{"type":"welcome","device_id":"01KCRT0000DEVC000000000001"}}
+{"step":"client_event","event":{"type":"paired","device_id":"01KCRT0000DEVC000000000001"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"other_client_revokes_device","device_id":"01KCRT0000DEVC000000000001"}
+{"step":"server","frame":{"type":"close","reason":"device_revoked"}}
+{"step":"client_event","event":{"type":"closed","reason":"device_revoked"}}
+{"step":"server_closes"}
+{"step":"client_event","event":{"type":"disconnected"}}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"device","device_id":"01KCRT0000DEVC000000000001","signature":"44a4db8c069d9fb5544c6223df8d6465d1fedf919fdfea41a6658d22964d8db20b95ac336118b6bce93b33e94c7160ee84ab258c1b927ab8e185a04bec4dd30a"}}}
+{"step":"server","frame":{"type":"rejected","reason":{"type":"device_revoked"}}}
+{"step":"client_event","event":{"type":"rejected","reason":{"type":"device_revoked"}}}
+{"step":"server_closes"}

@@ -13,7 +13,8 @@
 //!   such as a [`Request`](request::Request)'s `id`: the client picks it, and it is a
 //!   number below 2^53.
 //!
-//! [`handshake`] holds the messages that open a connection, [`request`] holds the request
+//! [`handshake`] holds the messages that open a connection, [`pairing`] holds what lets a new Device
+//! open one, [`request`] holds the request
 //! envelope the client uses once it is open, [`stream`] holds the subscriptions it streams
 //! through, [`environment_index`] holds the Environment index's records, [`settings`] holds the
 //! one about Steady's settings and what changes them, [`project`] holds a Project's metadata,
@@ -59,6 +60,7 @@ pub mod migration;
 pub mod notification;
 pub mod notifier;
 pub mod open_items;
+pub mod pairing;
 pub mod project;
 pub mod quota;
 pub mod request;

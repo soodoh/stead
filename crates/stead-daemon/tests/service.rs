@@ -569,7 +569,7 @@ exit 0"#,
             };
 
             assert!(matches!(next_frame(&mut stream), ControlFrame::Hello(_)));
-            send(&mut stream, ControlFrame::Welcome {});
+            send(&mut stream, ControlFrame::Welcome { device_id: None });
             let req = next_frame(&mut stream);
             assert!(matches!(
                 req,

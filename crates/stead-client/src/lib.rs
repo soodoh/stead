@@ -381,7 +381,9 @@ impl Client {
                 .ok_or(EnvironmentConnectError::MissingDeviceId)?;
             let signer = signer
                 .or_else(|| match &config.auth {
-                    ClientAuth::Device { signer, .. } => Some(Arc::clone(signer)),
+                    ClientAuth::Device { signer, .. } | ClientAuth::Pair { signer, .. } => {
+                        Some(Arc::clone(signer))
+                    }
                     ClientAuth::Local => None,
                 })
                 .ok_or(EnvironmentConnectError::MissingDeviceSigner)?;
