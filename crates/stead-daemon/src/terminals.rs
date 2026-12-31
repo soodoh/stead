@@ -746,9 +746,11 @@ fn retry_due_removals(
         let holder_id = entry.item.holder_id.clone();
         let clock_now = (inner.context.clock)();
         let write_holder_id = holder_id.clone();
-        match inner.context.database.write(move |tx| {
-            remove_terminal_if_present(tx, &record, Some(&write_holder_id), clock_now)
-        }) {
+        match inner
+            .context
+            .database
+            .write(move |tx| remove_terminal_if_present(tx, &record, &write_holder_id, clock_now))
+        {
             Ok(applied) => {
                 let Some(entry) = pending.remove(&terminal_id) else {
                     continue;

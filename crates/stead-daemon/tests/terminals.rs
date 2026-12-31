@@ -4059,6 +4059,29 @@ fn open_with_failed_removal(log_mark: u64) -> (Home, Opened, TerminalId, Holder)
     (home, at, terminal, holder)
 }
 
+fn wait_for_removed(
+    home: &Home,
+    steady: &RunningSteady,
+    terminal: &TerminalId,
+    holder_id: &HolderId,
+) {
+    wait_for(
+        "the Terminal, index record, holder row, and socket to be removed",
+        || {
+            let (db_terminal, db_holder) = terminal_and_holder_rows(steady, terminal, holder_id);
+            let index = steady
+                .database()
+                .read(|conn| environment_index::get(conn, TERMINAL_RECORD_KIND, terminal.as_str()))
+                .unwrap();
+            (db_terminal.is_none()
+                && index.is_none()
+                && db_holder.is_none()
+                && home.holder_sockets().is_empty())
+            .then_some(())
+        },
+    );
+}
+
 #[test]
 fn a_terminal_with_on_exit_close_is_removed_once_storage_works_again() {
     let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
@@ -4080,11 +4103,7 @@ fn a_terminal_with_on_exit_close_is_removed_once_storage_works_again() {
 
     allow_updates(&at.steady);
     wait_for_index_record_absent(&at.client, at.index, &terminal, "removal after recovery");
-    wait_for("the holder row and socket to be removed", || {
-        let (db_terminal, db_holder) = terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
-        (db_terminal.is_none() && db_holder.is_none() && home.holder_sockets().is_empty())
-            .then_some(())
-    });
+    wait_for_removed(&home, &at.steady, &terminal, &holder.id);
 }
 
 #[test]
@@ -4110,20 +4129,7 @@ fn a_pending_removal_retry_does_not_block_close_restart_or_shutdown() {
             Outcome::Error(error) if error.code == ErrorCode::UnknownTerminal => {}
             other => panic!("expected TerminalClosed or UnknownTerminal, got {other:?}"),
         }
-        wait_for("the holder row and socket to be removed", || {
-            let (db_terminal, db_holder) =
-                terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
-            let index = at
-                .steady
-                .database()
-                .read(|conn| environment_index::get(conn, TERMINAL_RECORD_KIND, terminal.as_str()))
-                .unwrap();
-            (db_terminal.is_none()
-                && index.is_none()
-                && db_holder.is_none()
-                && home.holder_sockets().is_empty())
-            .then_some(())
-        });
+        wait_for_removed(&home, &at.steady, &terminal, &holder.id);
     }
 
     // 2. TerminalRestart answers TerminalRunning while pending, then UnknownTerminal once removed.
@@ -4144,12 +4150,7 @@ fn a_pending_removal_retry_does_not_block_close_restart_or_shutdown() {
 
         allow_updates(&at.steady);
         wait_for_index_record_absent(&at.client, at.index, &terminal, "removal after recovery");
-        wait_for("the holder row and socket to be removed", || {
-            let (db_terminal, db_holder) =
-                terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
-            (db_terminal.is_none() && db_holder.is_none() && home.holder_sockets().is_empty())
-                .then_some(())
-        });
+        wait_for_removed(&home, &at.steady, &terminal, &holder.id);
         let restart = at.client.request(RequestBody::TerminalRestart {
             terminal_id: terminal.clone(),
         });
@@ -4180,11 +4181,7 @@ fn a_pending_removal_retry_does_not_block_close_restart_or_shutdown() {
         let (client, _) = home.connect();
         let index = client.subscribe_environment_index();
         wait_for_index_record_absent(&client, index, &terminal, "removal on next start");
-        wait_for("the holder row and socket to be removed on restart", || {
-            let (db_terminal, db_holder) = terminal_and_holder_rows(&steady, &terminal, &holder.id);
-            (db_terminal.is_none() && db_holder.is_none() && home.holder_sockets().is_empty())
-                .then_some(())
-        });
+        wait_for_removed(&home, &steady, &terminal, &holder.id);
     }
 }
 

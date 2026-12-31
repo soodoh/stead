@@ -1240,7 +1240,7 @@ impl PtyRunner {
         let holder_id = self.holder_id.clone();
         let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
         let removed = self.context.database.write(move |tx| {
-            remove_terminal_if_present(tx, &record, Some(&holder_id), now)?;
+            remove_terminal_if_present(tx, &record, &holder_id, now)?;
             answer_closed(tx, requests)
         });
         if let Err(error) = &removed {
@@ -1591,14 +1591,14 @@ fn uses_holder(
 }
 
 /// Publishes `record`'s final state and removes its persisted row (for non-ephemeral Terminals)
-/// or Environment index record (for ephemeral ones). When `expected_holder` is `Some`, a
-/// non-ephemeral Terminal is removed only while it still uses that holder.
+/// or Environment index record (for ephemeral ones). A non-ephemeral Terminal is removed only
+/// while it still uses `expected_holder`.
 ///
 /// Returns whether a matching Terminal was still present and removed.
 pub(super) fn remove_terminal_if_present(
     tx: &mut WriteTx<'_>,
     record: &TerminalRecord,
-    expected_holder: Option<&HolderId>,
+    expected_holder: &HolderId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
     if record.ephemeral {
@@ -1609,11 +1609,7 @@ pub(super) fn remove_terminal_if_present(
         db_terminals::delete_index_record(tx, &record.id, now)?;
         Ok(true)
     } else {
-        let matches = match expected_holder {
-            Some(holder_id) => uses_holder(tx, &record.id, holder_id)?,
-            None => db_terminals::get(tx, &record.id)?.is_some(),
-        };
-        if !matches {
+        if !uses_holder(tx, &record.id, expected_holder)? {
             return Ok(false);
         }
         db_terminals::publish_record(tx, record, now)?;
@@ -2366,7 +2362,7 @@ mod tests {
 
         let (failed_rec, failed_id) = (ended_record.clone(), old_holder_id.clone());
         assert!(
-            db.write(move |tx| remove_terminal_if_present(tx, &failed_rec, Some(&failed_id), now))
+            db.write(move |tx| remove_terminal_if_present(tx, &failed_rec, &failed_id, now))
                 .is_err()
         );
         let (term_row, holder_row, index_row) = db
@@ -2391,7 +2387,7 @@ mod tests {
             restart_with_new_holder(&db, &dir, &stored, "01HOLD00000000000000000008", now);
         let (stale_rec, stale_id) = (ended_record.clone(), old_holder_id);
         assert!(
-            !db.write(move |tx| remove_terminal_if_present(tx, &stale_rec, Some(&stale_id), now))
+            !db.write(move |tx| remove_terminal_if_present(tx, &stale_rec, &stale_id, now))
                 .unwrap()
         );
         assert!(
@@ -2403,10 +2399,8 @@ mod tests {
         // Matching holder removes both the Terminal row and its index record.
         let (applied_rec, applied_id) = (ended_record.clone(), new_holder_id.clone());
         assert!(
-            db.write(move |tx| {
-                remove_terminal_if_present(tx, &applied_rec, Some(&applied_id), now)
-            })
-            .unwrap()
+            db.write(move |tx| { remove_terminal_if_present(tx, &applied_rec, &applied_id, now) })
+                .unwrap()
         );
         let (term_row, index_row) = db
             .read(|c| {
@@ -2422,7 +2416,7 @@ mod tests {
         // Retrying after deletion is a no-op and never resurrects the index record.
         assert!(
             !db.write(move |tx| {
-                remove_terminal_if_present(tx, &ended_record, Some(&new_holder_id), now)
+                remove_terminal_if_present(tx, &ended_record, &new_holder_id, now)
             })
             .unwrap()
         );
@@ -2469,7 +2463,7 @@ mod tests {
         .unwrap();
         let (failed_rec, failed_id) = (record.clone(), holder_id.clone());
         assert!(
-            db.write(move |tx| remove_terminal_if_present(tx, &failed_rec, Some(&failed_id), now))
+            db.write(move |tx| remove_terminal_if_present(tx, &failed_rec, &failed_id, now))
                 .is_err()
         );
         let index_row = db
@@ -2483,10 +2477,8 @@ mod tests {
             .unwrap();
         let (applied_rec, applied_id) = (record.clone(), holder_id.clone());
         assert!(
-            db.write(move |tx| {
-                remove_terminal_if_present(tx, &applied_rec, Some(&applied_id), now)
-            })
-            .unwrap()
+            db.write(move |tx| { remove_terminal_if_present(tx, &applied_rec, &applied_id, now) })
+                .unwrap()
         );
         assert!(
             db.read(|c| environment_index::get(c, TERMINAL_RECORD_KIND, record.id.as_str()))
@@ -2495,7 +2487,7 @@ mod tests {
         );
         let id = record.id.clone();
         assert!(
-            !db.write(move |tx| remove_terminal_if_present(tx, &record, Some(&holder_id), now))
+            !db.write(move |tx| remove_terminal_if_present(tx, &record, &holder_id, now))
                 .unwrap()
         );
         assert!(
