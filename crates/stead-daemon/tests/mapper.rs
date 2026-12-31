@@ -3416,6 +3416,7 @@ fn a_scheduled_resume_message_gets_its_turn_when_the_turn_ends_before_its_echo()
 fn a_scheduled_resume_message_gets_a_turn_when_the_harness_reports_only_its_end() {
     let mut new_id = sequential_ids();
     let state = resuming(&mut new_id);
+    assert!(!state.is_owner_turn());
     let ended = map_event(
         state,
         &turn_finished(HarnessOutcome::Completed),
@@ -3478,6 +3479,7 @@ fn a_scheduled_resume_message_echoed_late_is_neither_written_again_nor_the_users
             echoed.entries
         );
         assert_eq!(echoed.entries.len(), 1, "{label}");
+        assert_eq!(echoed.entries[0].turn_id, None, "{label}");
         entries.extend(echoed.entries);
         state = echoed.state;
         if !after_the_turn {
@@ -3516,4 +3518,15 @@ fn a_steer_after_the_work_on_an_unechoed_scheduled_resume_is_read_when_the_turn_
             .iter()
             .any(|(id, patch)| *id == "steer" && matches!(patch, Patch::SetTurn { .. }))
     );
+}
+
+#[test]
+fn a_message_the_user_sends_the_harness_while_a_scheduled_resume_is_armed_is_theirs() {
+    let mut new_id = sequential_ids();
+    let state = resuming(&mut new_id);
+    let typed = Event::new(EventKind::UserMessage {
+        command_id: None,
+        content: vec![ContentBlock::text("Hello")],
+    });
+    assert!(map_event(state, &typed, &mut new_id).updates.owner_activity);
 }
