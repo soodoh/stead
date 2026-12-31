@@ -7,7 +7,7 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{
     CWD, Log, THREAD, asked, assert_hides, assert_shows, click_on, completed, control, create,
-    find, is_snapshot, patch, read, set_turn, started, type_text, user,
+    find, is_snapshot, patch, read, set_turn, started, text, type_text, user,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
@@ -45,6 +45,13 @@ fn put_queue(steady: &FakeSteady, messages: &[(&str, &str)]) {
         return steady.delete_index_record("thread_queue", THREAD);
     }
     steady.upsert_index_record("thread_queue", THREAD, queue(messages));
+}
+
+/// The same, held as after a Stop.
+fn put_held_queue(steady: &FakeSteady, messages: &[(&str, &str)]) {
+    let mut held = queue(messages);
+    held["held"] = true.into();
+    steady.upsert_index_record("thread_queue", THREAD, held);
 }
 
 fn queue(messages: &[(&str, &str)]) -> Value {
@@ -132,6 +139,147 @@ fn the_message_that_starts_a_turn_is_never_pending() {
     log.stream(&mut driver, [user("m3", "in English")]);
     assert_eq!(rows(&driver).len(), 1);
     assert_hides(&driver, "│ in English");
+}
+
+/// `stead` on the Thread whose log so far is these entries.
+fn open_log<'a>(steady: &'a FakeSteady, bodies: Vec<Value>) -> (Driver, Log<'a>) {
+    let project = json!({ "path": CWD, "title": "stead" });
+    steady.upsert_index_record("project", "stead", project);
+    put_thread(steady, TAKES_BACK);
+    let mut log = Log::new(steady);
+    log.append(bodies);
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    driver.tick_at(0);
+    (driver, log)
+}
+
+/// A message from Stead for this reason, which the agent hasn't read.
+fn from_stead(id: &str, reason: &str) -> Value {
+    let mut message = user(
+        id,
+        "[Stead] This is an automatic message, not from the user.",
+    );
+    message["item"]["sender"] = json!({ "type": "stead", "reasons": [{ "type": reason }] });
+    message
+}
+
+#[test]
+fn a_note_from_stead_that_goes_along_with_a_message_does_not_make_it_pending() {
+    let steady = FakeSteady::new();
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    let note = from_stead("n1", "lost_background_work");
+    log.stream(
+        &mut driver,
+        [completed("f1"), note, user("m2", "and the docs")],
+    );
+    assert_eq!(rows(&driver), [""; 0]);
+    assert_shows(&driver, "│ and the docs │");
+    // The Turn that the message starts is due, so the next one waits for it.
+    log.stream(&mut driver, [user("m3", "in English")]);
+    assert_eq!(rows(&driver).len(), 1);
+}
+
+#[test]
+fn a_message_from_stead_that_starts_a_turn_makes_the_next_one_pending() {
+    let steady = FakeSteady::new();
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    let resume = from_stead("n1", "interrupted_turn");
+    log.stream(
+        &mut driver,
+        [completed("f1"), resume, user("m2", "and the docs")],
+    );
+    assert_eq!(rows(&driver).len(), 1);
+}
+
+#[test]
+fn a_log_that_begins_inside_a_turn_tells_when_that_has_ended() {
+    // A steer that was read, and what the agent did, in a Turn whose start isn't loaded.
+    let reply = text("a1", "assistant_message", "Done.");
+    for first in [read(user("s1", "use the old parser")), reply] {
+        let steady = FakeSteady::new();
+        let (mut driver, mut log) = open_log(&steady, vec![first]);
+        log.stream(&mut driver, [user("s2", "in Rust")]);
+        assert_eq!(rows(&driver).len(), 1);
+        log.stream(&mut driver, [set_turn("s2"), completed("f1")]);
+        log.stream(&mut driver, [user("m2", "and the docs")]);
+        assert_eq!(rows(&driver), [""; 0]);
+        assert_shows(&driver, "│ and the docs │");
+    }
+}
+
+#[test]
+fn a_fork_that_ends_with_a_message_waits_for_nothing() {
+    let steady = FakeSteady::new();
+    let origin = json!({
+        "type": "fork_origin",
+        "parent_thread_id": "01KCRT00000000000000000002",
+        "parent_item_id": "p1",
+    });
+    // Its Turn isn't copied with it.
+    let copied = read(user("m1", "Fix the build"));
+    let (mut driver, mut log) = open_log(&steady, vec![create("o1", origin), copied]);
+    log.stream(&mut driver, [user("m2", "and the docs")]);
+    assert_eq!(rows(&driver), [""; 0]);
+    assert_shows(&driver, "│ and the docs │");
+}
+
+#[test]
+fn a_message_stays_pending_while_the_turn_of_an_earlier_one_is_due() {
+    let steady = FakeSteady::new();
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(
+        &mut driver,
+        [user("s1", "one"), completed("f1"), user("m2", "two")],
+    );
+    assert_eq!(rows(&driver).len(), 2);
+    // The next Turn takes only the first.
+    let next = "01KCRT000000000000000TVRN2";
+    let entry = |seq: u64, body: Value| {
+        let entry = json!({
+            "seq": seq,
+            "timestamp": "2026-12-22T10:00:00.000Z",
+            "turn_id": next,
+            "body": body,
+        });
+        serde_json::from_value(entry).unwrap()
+    };
+    let taken = patch("s1", json!({ "type": "set_turn", "turn_id": next }));
+    let start = create("started2", json!({ "type": "turn_started" }));
+    steady.append_thread_log(&thread(), [entry(7, start), entry(8, taken)]);
+    driver.wait_for(
+        |event| matches!(event, ClientEvent::ThreadLogEntry { cursor, .. } if cursor.seq == 8),
+    );
+    assert_shows(&driver, "│ one │");
+    assert_eq!(rows(&driver).len(), 1);
+    assert!(rows(&driver)[0].contains("two"));
+    // The same with the start of the first Turn not loaded.
+    let steady = FakeSteady::new();
+    let mut steer = user("s1", "one");
+    steer["item"]["turn_id"] = next.into();
+    put_thread(&steady, TAKES_BACK);
+    let mut entries = vec![entry(1, steer)];
+    entries.extend(
+        [completed("f1"), user("m2", "two")]
+            .into_iter()
+            .zip([2, 3])
+            .map(|(body, seq)| {
+                let mut entry =
+                    json!({ "seq": seq, "timestamp": "2026-12-22T10:00:00.000Z", "body": body });
+                if seq == 2 {
+                    entry["turn_id"] = common::open_thread::TURN.into();
+                }
+                serde_json::from_value(entry).unwrap()
+            }),
+    );
+    entries.push(entry(
+        4,
+        create("started2", json!({ "type": "turn_started" })),
+    ));
+    steady.append_thread_log(&thread(), entries);
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    assert_eq!(rows(&driver).len(), 1);
 }
 
 #[test]
@@ -1012,7 +1160,7 @@ fn an_edit_follows_its_message_that_a_stop_put_back() {
     log.stream(&mut driver, [user("s1", "use the old parser")]);
     driver.key(alt(NEXT_OLDER));
     log.stream(&mut driver, [patch("s1", json!({ "type": "withdraw" }))]);
-    put_queue(&steady, &[("n1", "use the old parser")]);
+    put_held_queue(&steady, &[("n1", "use the old parser")]);
     driver.wait_for(is_index_change);
     assert_eq!(states(&driver), ["✎ editing"]);
     type_text(&mut driver, "!");
@@ -1027,7 +1175,7 @@ fn a_message_that_a_stop_put_back_first_is_not_sent_twice() {
     let (mut driver, mut log) = open(&steady, TAKES_BACK);
     log.stream(&mut driver, [user("s1", "use the old parser")]);
     // This is on its way, and comes before the answer does.
-    put_queue(&steady, &[("n1", "use the old parser")]);
+    put_held_queue(&steady, &[("n1", "use the old parser")]);
     driver.key(alt(NEXT_OLDER));
     type_text(&mut driver, "!");
     driver.key(KeyCode::Enter);
@@ -1144,6 +1292,73 @@ fn emacs_has_the_same_keys_for_the_messages() {
     driver.key(control('z'));
     driver.key(KeyCode::Char('q'));
     assert_requests(&steady, 0, &[edit("q2", "update the PR!"), send_now("q1")]);
+}
+
+#[test]
+fn another_preset_changes_the_keys_of_an_open_edit() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    put_queue(&steady, TWO);
+    let (mut driver, _log) = open(&steady, TAKES_BACK);
+    driver.key(alt(NEXT_OLDER));
+    driver.key(KeyCode::Esc);
+    driver.save_config("keys.preset = 'emacs'");
+    driver.key(KeyCode::End);
+    type_text(&mut driver, " x");
+    assert_eq!(written(&driver), "update the PR x");
+    // Back in vim, Esc leaves INSERT again.
+    driver.save_config("keys.preset = 'vim'");
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "x");
+    assert_eq!(written(&driver), "update the PR");
+}
+
+#[test]
+fn a_enter_goes_to_the_end_of_the_conversation() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    let long = vec!["line"; 80].join("  \n");
+    log.stream(&mut driver, [text("a1", "assistant_message", &long)]);
+    driver.key(KeyCode::PageUp);
+    assert_shows(&driver, "more below");
+    type_text(&mut driver, "and the docs");
+    driver.key(alt(KeyCode::Enter));
+    assert_hides(&driver, "more below");
+}
+
+#[test]
+fn a_new_message_that_says_the_same_is_not_taken_for_one_that_a_stop_put_back() {
+    let steady = FakeSteady::new();
+    steady.respond_with(|body, _| {
+        matches!(body, RequestBody::ThreadSend { .. }).then(|| {
+            Outcome::Result(ResponseBody::ThreadSent {
+                item_id: ItemId::new("n1"),
+                queued: true,
+            })
+        })
+    });
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(&mut driver, [user("s1", "continue")]);
+    type_text(&mut driver, "continue");
+    driver.key(KeyCode::Enter);
+    wait_for_answer(&mut driver, |it| {
+        matches!(it, ResponseBody::ThreadSent { .. })
+    });
+    // Its record comes only after the other one was cancelled, and before that is answered.
+    put_queue(&steady, &[("n1", "continue")]);
+    click_on(&mut driver, "↑ sent");
+    driver.key(KeyCode::Char('d'));
+    wait_for_answer(&mut driver, is_withdrawal);
+    assert_shows(&driver, "Cancelled the message");
+    // Nothing else went out before this.
+    driver.key(control('c'));
+    steady.wait_for_request(|body| matches!(body, RequestBody::ThreadInterrupt { .. }));
+    let interrupt = RequestBody::ThreadInterrupt {
+        thread_id: thread(),
+    };
+    assert_requests(&steady, 1, &[withdraw("s1"), interrupt]);
 }
 
 #[test]

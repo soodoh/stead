@@ -1081,7 +1081,8 @@ impl App {
                     app.loaded = *loaded;
                     // Any other gets it with the focus.
                     let subagents = app.subagent_composers.values_mut();
-                    for composer in subagents.chain([&mut app.composer]) {
+                    let edited = app.pending_messages.composer_mut();
+                    for composer in subagents.chain([&mut app.composer]).chain(edited) {
                         composer.set_preset(app.loaded.keymap.preset());
                     }
                     if !app.view().pulse().is_smooth()
@@ -1727,7 +1728,12 @@ impl App {
                 Outcome::Result(result),
             ) => {
                 self.index.sent(&thread_id);
-                if let ResponseBody::ThreadSent { queued: true, .. } = result {
+                if let ResponseBody::ThreadSent {
+                    queued: true,
+                    item_id,
+                } = result
+                {
+                    self.pending_messages.queued(item_id);
                     // It isn't in the conversation until it is sent.
                     self.inform("Queued until the Turn ends".to_owned());
                 }

@@ -9,6 +9,7 @@
 //! message then [waits for the answer](Withdrawal). An edit has a composer of its own, so that the
 //! Draft stays as it is.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use stead_protocol::request::{
@@ -72,6 +73,8 @@ pub(crate) struct PendingMessages {
     saving: Vec<(RequestBody, Written)>,
     /// The messages that go the other way than Steady's settings say, which it was asked for.
     undecided: Vec<(ThreadId, Written)>,
+    /// The messages that were queued from here.
+    queued_here: HashSet<ItemId>,
 }
 
 #[derive(Clone, Debug)]
@@ -436,6 +439,11 @@ pub(super) fn is_request(body: &RequestBody) -> bool {
 }
 
 impl PendingMessages {
+    /// Takes note of a message that was sent from here and queued.
+    pub(super) fn queued(&mut self, id: ItemId) {
+        self.queued_here.insert(id);
+    }
+
     /// The composer of the message that is being edited.
     pub(super) fn composer(&self) -> Option<&Composer> {
         self.edit.as_ref().map(|edit| &edit.composer)
@@ -589,10 +597,18 @@ impl App {
     }
 
     /// The new id of a message that a Stop has put back in the queue, which didn't have it when it
-    /// had these.
+    /// had these. A message that was queued from here isn't one, though it may say the same.
     fn put_back_as(&self, thread_id: &ThreadId, text: &str, queued: &[ItemId]) -> Option<ItemId> {
+        let is_send = |body: &RequestBody| matches!(body, RequestBody::ThreadSend { text: sent, .. } if sent == text);
+        // Which one that is isn't known until it is answered.
+        if self.unanswered.values().any(is_send) {
+            return None;
+        }
         let messages = &self.index.queue(thread_id)?.messages;
-        let is_it = |it: &&QueuedMessage| it.text == text && !queued.contains(&it.id);
+        let queued_here = &self.pending_messages.queued_here;
+        let is_it = |it: &&QueuedMessage| {
+            it.text == text && !queued.contains(&it.id) && !queued_here.contains(&it.id)
+        };
         messages.iter().find(is_it).map(|it| it.id.clone())
     }
 
@@ -1063,7 +1079,9 @@ impl App {
         text: String,
         attachments: Vec<StoredAttachment>,
     ) -> Option<Effect> {
-        let thread_id = self.thread.as_ref()?.id.clone();
+        let thread = self.thread.as_mut()?;
+        thread.main.scroll = 0;
+        let thread_id = thread.id.clone();
         let written = Written { text, attachments };
         self.pending_messages.undecided.push((thread_id, written));
         Some(Effect::Request(RequestBody::SettingsText))
