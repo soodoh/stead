@@ -27,7 +27,7 @@ mod threads;
 
 /// The T3 schema versions the reader was tested on. A store's version is the highest
 /// migration T3 has applied to it.
-pub const TESTED_SCHEMA_VERSIONS: &[i64] = &[164];
+pub const TESTED_SCHEMA_VERSIONS: &[i64] = &[164, 185];
 
 /// How long a read waits for a lock T3 holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -253,6 +253,7 @@ impl Harness {
             "antigravity" => Some(Self::Agy),
             "pi" => Some(Self::Pi),
             "opencode" => Some(Self::Opencode),
+            "githubCopilot" => Some(Self::Copilot),
             _ => None,
         }
     }
