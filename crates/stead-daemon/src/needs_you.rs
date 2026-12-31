@@ -2,7 +2,7 @@
 //! same id, a [`RECORD_KIND`] record of the Environment index, from which every client shows it.
 //! A resolved item is deleted from both.
 //!
-//! [`create`], [`update`] and [`resolve`] work on any kind of item. Each runs in the
+//! [`create`], [`update`], [`put`] and [`resolve`] work on any kind of item. Each runs in the
 //! transaction that changes what the item is about, so the two never disagree. A feature with a
 //! new kind names it with [`Kind::new`], puts what only that kind has in [`Content::details`],
 //! and resolves the item once the user no longer has to act.
@@ -13,8 +13,8 @@
 //! [`Owner`]'s `thread_id` or `run_id` when it has one, and the details beside them.
 //!
 //! Steady's own kinds are a Thread's approval requests and questions, which
-//! [`open_requests`](crate::database::open_requests) creates and resolves, and an error in
-//! `steady.toml`.
+//! [`open_requests`](crate::database::open_requests) creates and resolves, an error in
+//! `steady.toml`, and Workflows that [`workflows`](crate::workflows) can't load.
 
 use std::borrow::Cow;
 
@@ -48,6 +48,8 @@ impl Kind {
     pub const QUESTION: Self = Self::new("question");
     /// `steady.toml` is refused.
     pub const SETTINGS_ERROR: Self = Self::new("settings_error");
+    /// The Workflows in the workflows folder are refused.
+    pub const WORKFLOW_LOAD_ERROR: Self = Self::new("workflow_load_error");
 
     /// The kind that records call `name`.
     pub const fn new(name: &'static str) -> Self {
@@ -194,6 +196,19 @@ pub fn update(
         ..item
     };
     Ok(write(tx, item, now)?.map(|()| true))
+}
+
+/// Has the item with the id of `item` say what `item` does, or [creates](create) it when there is
+/// none. The user is notified only of a new one. It refuses as [`create`] does.
+pub fn put(
+    tx: &mut WriteTx<'_>,
+    item: NewItem,
+    now: Timestamp,
+) -> rusqlite::Result<Result<(), RecordTooLarge>> {
+    match update(tx, &item.id, item.content.clone(), State::OPEN, now)? {
+        Ok(false) => create(tx, item, now),
+        updated => Ok(updated.map(|_| ())),
+    }
 }
 
 /// Removes the item with this id, which no longer waits on the user. Returns whether there was

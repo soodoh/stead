@@ -92,6 +92,17 @@ pub fn list(
         .collect()
 }
 
+/// The ids of the Harnesses whose own binary isn't on the PATH that `profiles` find it on.
+pub fn missing_from_path(profiles: &Profiles) -> Vec<String> {
+    catalogue::HARNESSES
+        .iter()
+        // The plain `acp` one has none until a profile names it.
+        .filter(|harness| harness.binary.is_some())
+        .filter(|harness| profiles.binary(&HarnessProfile::own(harness)).is_err())
+        .map(|harness| harness.id.to_owned())
+        .collect()
+}
+
 /// Asks the Harness of the profile called `slug` for its version again, after a sign-in, unless
 /// `is_stopping`. The answer goes to the log. A [`list`] asks for itself.
 pub fn reprobe(

@@ -9,6 +9,7 @@ import {
 	MAX_U32,
 } from "./decode.ts";
 import type {
+	CloseReason,
 	ControlFrame,
 	Cursor,
 	IndexRecord,
@@ -114,6 +115,19 @@ function decodeNotificationObject(
 	}
 }
 
+function decodeCloseReason(value: unknown): CloseReason | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	switch (value) {
+		case "stopped_on_request":
+		case "device_revoked":
+			return value;
+		default:
+			return "unsupported";
+	}
+}
+
 function isStringArray(value: unknown): boolean {
 	return (
 		Array.isArray(value) && value.every((entry) => typeof entry === "string")
@@ -149,6 +163,7 @@ function isRejectReason(value: unknown): boolean {
 		case "major_mismatch":
 		case "auth_failed":
 		case "device_revoked":
+		case "pairing_code_invalid":
 		case "local_auth_not_allowed":
 			return true;
 		case "build_mismatch":
@@ -162,7 +177,10 @@ function isRequestError(value: unknown): boolean {
 	return (
 		isRecord(value) &&
 		typeof value.code === "string" &&
-		typeof value.message === "string"
+		typeof value.message === "string" &&
+		(value.details === undefined ||
+			value.details === null ||
+			isTaggedObject(value.details))
 	);
 }
 
@@ -211,7 +229,8 @@ const CONTROL_FRAME_DECODERS: Record<
 		isTaggedObject(frame.auth)
 			? (frame as ControlFrame)
 			: undefined,
-	welcome: (frame) => frame as ControlFrame,
+	welcome: (frame) =>
+		isOptionalString(frame.device_id) ? (frame as ControlFrame) : undefined,
 	rejected: (frame) =>
 		isRejectReason(frame.reason) ? (frame as ControlFrame) : undefined,
 	request: (frame) =>
@@ -358,6 +377,10 @@ const CONTROL_FRAME_DECODERS: Record<
 			...(typeof needs_you_id === "string" && { needs_you_id }),
 			...(typeof activation_token === "string" && { activation_token }),
 		};
+	},
+	close: (frame) => {
+		const reason = decodeCloseReason(frame.reason);
+		return reason !== undefined ? { type: "close", reason } : undefined;
 	},
 	protocol_error: (frame) =>
 		typeof frame.reason === "string" ? (frame as ControlFrame) : undefined,

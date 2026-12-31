@@ -1379,3 +1379,160 @@ fn truncated_session_and_migrated_database_catch_up_cleanly() {
         );
     }
 }
+
+#[test]
+fn an_external_writer_found_by_a_view_ends_the_background_work_and_the_next_message_says_so() {
+    lose_background_work_to_an_external_writer(false);
+}
+
+#[test]
+fn an_external_writer_found_by_a_message_ends_the_background_work_and_that_message_says_so() {
+    lose_background_work_to_an_external_writer(true);
+}
+
+fn lose_background_work_to_an_external_writer(is_found_by_message: bool) {
+    use common::write_script;
+    use stead_protocol::thread_log::{MessageSender, NoticeLevel, SteadReason, SteadReasonKind};
+
+    let home = Home::new();
+    let dir = home.paths().state.join("catchup-bg");
+    fs::create_dir_all(&dir).unwrap();
+    let launches_file = dir.join("launches");
+    let tasks_file = dir.join("tasks.json");
+    let stdin_file = dir.join("stdin.jsonl");
+    fs::write(
+        &tasks_file,
+        r#"[{"task_id":"bg-1","task_type":"local_bash","description":"cargo watch"}]"#,
+    )
+    .unwrap();
+    let script = format!(
+        r#"
+trap 'exit 143' TERM
+echo "$PPID $*" >> "{launches}"
+session_id="s-ext"
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--session-id" ] || [ "$prev" = "--resume" ]; then
+        session_id="$arg"
+    fi
+    prev="$arg"
+done
+field() {{ printf '%s' "$line" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }}
+answer() {{ printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":%s}}}}\n' "$(field request_id)" "$1"; }}
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{stdin}"
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            answer '{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","commands":[],"models":[]}}'
+            ;;
+        *'"subtype":"get_settings"'*)
+            answer '{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}'
+            ;;
+        *'"type":"control_request"'*)
+            answer '{{}}'
+            ;;
+        *'"type":"user"'*)
+            uuid=$(field uuid)
+            tasks=$(cat "{tasks}")
+            printf '{{"type":"system","subtype":"init","session_id":"%s","claude_code_version":"2.1.348","user_message_uuids":["%s"]}}\n' "$session_id" "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"%s","message":{{"role":"user","content":[{{"type":"text","text":"ok"}}]}}}}\n' "$uuid" "$session_id"
+            if [ -n "$tasks" ] && [ "$tasks" != "[]" ]; then
+                printf '{{"type":"system","subtype":"background_tasks_changed","tasks":%s}}\n' "$tasks"
+            fi
+            printf '{{"type":"assistant","uuid":"a-%s","session_id":"%s","message":{{"id":"m-%s","role":"assistant","model":"claude-haiku-5-5","content":[{{"type":"text","text":"Done"}}],"stop_reason":"end_turn"}}}}\n' "$uuid" "$session_id" "$uuid"
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"%s","result":"Done"}}\n' "$session_id"
+            ;;
+    esac
+done
+"#,
+        launches = launches_file.display(),
+        stdin = stdin_file.display(),
+        tasks = tasks_file.display(),
+    );
+    write_script(&home.claude(), &script);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    let after_1 = thread.wait_for_turns(1);
+    let launches = fs::read_to_string(&launches_file).unwrap();
+    let session_id = session_after(launches.lines().next().unwrap(), "--session-id").unwrap();
+    let u1 = anchor_of(&after_1, |k| matches!(k, ItemKind::UserMessage { .. }));
+    let a1 = anchor_of(&after_1, |k| matches!(k, ItemKind::AssistantMessage { .. }));
+
+    // External writer adds Turn 2 while Background work (`cargo watch`) is still running.
+    fs::write(&tasks_file, "[]").unwrap();
+    write_jsonl(
+        &claude_transcript_path(&home, &session_id),
+        &[
+            claude_user(&session_id, &u1, None, 1, "First"),
+            claude_assistant(&session_id, &a1, &u1, 2, "msg_1", "Done"),
+            claude_user(&session_id, "u-ext-2", Some(&a1), 10, "From CLI"),
+            claude_assistant(
+                &session_id,
+                "a-ext-2",
+                "u-ext-2",
+                11,
+                "msg_2",
+                "External reply",
+            ),
+        ],
+    );
+
+    // The stale process must be replaced at once despite active Background work, and the Thread log
+    // gets a Warning notice listing what stopped.
+    if is_found_by_message {
+        thread.send("After external");
+    } else {
+        let (viewer, _) = home.connect();
+        let _viewed = Follower::follow(viewer, thread.thread_id.clone()).wait_for_turns(2);
+        wait_for_no_process(&home);
+    }
+
+    let items = thread.wait_until("lost-work notice after external catch-up", |items| {
+        items.iter().any(|item| {
+            matches!(
+                &item.kind,
+                ItemKind::Notice {
+                    level: NoticeLevel::Warning,
+                    text,
+                } if text.contains("command: cargo watch")
+            )
+        })
+    });
+
+    // The message launches process #2 and delivers the note from Stead.
+    if !is_found_by_message {
+        assert_eq!(outcomes(&items).len(), 2);
+        thread.send("After external");
+    }
+    let items = thread.wait_for_turns(3);
+    assert!(
+        items.iter().any(|item| {
+            matches!(
+                &item.kind,
+                ItemKind::UserMessage {
+                    text,
+                    sender: Some(MessageSender::Stead { reasons }),
+                    ..
+                } if text.contains("command: cargo watch")
+                    && reasons.as_slice()
+                        == [SteadReason {
+                            kind: SteadReasonKind::LostBackgroundWork,
+                            threads: Vec::new(),
+                        }]
+            )
+        }),
+        "expected LostBackgroundWork note on replacement process: {:?}",
+        shape(&items)
+    );
+    let given = fs::read_to_string(&stdin_file).unwrap();
+    let last_message = given
+        .lines()
+        .rfind(|line| line.contains(r#""type":"user""#));
+    let last_message = last_message.unwrap();
+    assert!(last_message.contains("After external") && last_message.contains("cargo watch"));
+    assert_eq!(
+        fs::read_to_string(&launches_file).unwrap().lines().count(),
+        2
+    );
+}

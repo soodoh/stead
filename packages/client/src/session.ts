@@ -10,6 +10,7 @@ import type {
 	Auth,
 	Build,
 	ClientKind,
+	CloseReason,
 	ControlFrame,
 	Cursor,
 	EnvironmentIndexChange,
@@ -119,6 +120,7 @@ export interface EnvironmentIndexState {
 export type ClientEvent =
 	| { type: "connected"; environment_id: Ulid }
 	| { type: "disconnected" }
+	| { type: "closed"; reason: CloseReason }
 	| { type: "rejected"; reason: RejectReason }
 	| ({ type: "response"; request_id: RequestId } & (
 			| { result: ResponseBody }
@@ -391,6 +393,9 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_text":
 		case "secret_list":
 		case "harness_list":
+		case "doctor":
+		case "holders_list":
+		case "devices_list":
 		case "project_list":
 		case "project_resolve":
 		case "view_activity":
@@ -411,6 +416,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_stop":
 		case "thread_interrupt":
 		case "thread_set_options":
+		case "thread_apply_profile_settings":
+		case "thread_cancel_profile_switch":
 		case "thread_fresh_session":
 		case "thread_fork":
 		case "thread_rewind":
@@ -430,6 +437,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_regenerate_title":
 		case "thread_link":
 		case "worktree_prune":
+		case "migration_run":
 		case "subagent_stop":
 		case "subagent_background":
 		case "subagent_steer":
@@ -441,6 +449,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_replace":
 		case "secret_set":
 		case "secret_remove":
+		case "holder_kill":
 		case "profile_sign_in":
 		case "project_add":
 		case "project_clone":
@@ -452,7 +461,11 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "terminal_close":
 		case "terminal_restart":
 		case "open_items_layout_edit":
+		case "pair_mint":
+		case "device_revoke":
+		case "pair_code_revoke":
 		case "steady_restart":
+		case "steady_stop":
 			return true;
 		default: {
 			const exhaustive: never = body;
@@ -666,6 +679,15 @@ export class ClientSession {
 			this.state = { kind: "rejected" };
 			this.emitEvent({ type: "rejected", reason: control.reason });
 			this.outputs.push({ kind: "close" });
+			return;
+		}
+		if (
+			control.type === "close" &&
+			(this.state.kind === "awaiting_server_hello" ||
+				this.state.kind === "awaiting_welcome" ||
+				this.state.kind === "open")
+		) {
+			this.emitEvent({ type: "closed", reason: control.reason });
 			return;
 		}
 		if (this.state.kind === "open") {

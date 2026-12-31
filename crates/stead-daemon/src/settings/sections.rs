@@ -175,7 +175,8 @@ choices! {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct KeepAwake {
-    /// Keep the machine awake while a Turn runs. On by default on macOS, and off elsewhere.
+    /// Keep the machine awake while a Turn runs, or a Thread has Background work. On by default
+    /// on macOS, and off elsewhere.
     pub keep_awake: Option<bool>,
 }
 
@@ -316,7 +317,8 @@ pub struct Threads {
     /// Where a new Thread works.
     #[schemars(extend("x-project" = "overridable"))]
     pub default_workspace: NewWorkspace,
-    /// Go on by itself with a Turn that was cut off, such as by a restart of the machine.
+    /// Go on by itself with a Turn that was cut off, such as by a restart of the machine, or when its
+    /// Subagents were.
     #[schemars(extend("x-project" = "overridable"))]
     pub continue_after_interruption: bool,
 }
@@ -652,7 +654,7 @@ pub struct Workflows {
     pub enabled: bool,
     /// Type-check Workflows with `tsc --noEmit` before activating a new version.
     pub typecheck: bool,
-    /// Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.
+    /// Path to the `tsc` binary to use for type-checking, instead of the bundled one.
     pub tsc: Option<String>,
     /// How long to wait before each retry of a paused Run whose Workflow sets no `resumeAfter`.
     pub resume_after: Vec<Span>,

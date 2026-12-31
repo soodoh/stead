@@ -118,6 +118,9 @@ pub struct SessionProcess {
     pub runs_with: Option<RunsWith>,
     /// Whether another program wrote to the session, making this process stale.
     pub stale: bool,
+    /// Whether the owner asked to apply pending profile settings now, without waiting for
+    /// Background work.
+    pub replace_now: bool,
 }
 
 /// Adds a Thread's first Harness session.
@@ -147,6 +150,40 @@ pub fn create_first_fork(
         json::encode_optional(continuation_key)?,
         json::encode_optional(model_options)?,
         json::encode(&state)?,
+    ])?;
+    Ok(())
+}
+
+/// A Harness session that Migration read from the Harness's files.
+pub struct ReadSession {
+    /// How it started, unless it is the Thread's first.
+    pub start: Option<SessionStart>,
+    /// The Harness's own id for it.
+    pub native_id: NativeSessionId,
+    /// The Harness, and the home it was found in.
+    pub continuation_key: ContinuationKey,
+    /// The last of its records that is in the Thread log.
+    pub last_anchor: Option<Anchor>,
+    /// The mapper's state after that, which has the session's place among the Thread's.
+    pub mapping: MappingState,
+}
+
+/// Adds a Harness session that Migration read, which becomes the Thread's current one.
+pub fn add_read(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    session: &ReadSession,
+) -> rusqlite::Result<()> {
+    insert(tx, thread_id, session.start.clone(), &session.mapping)?;
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions
+         SET native_id = ?2, continuation_key = ?3, last_anchor = ?4, resumable = 1"
+    ))?
+    .execute(params![
+        thread_id.as_str(),
+        session.native_id.as_str(),
+        json::encode(&session.continuation_key)?,
+        json::encode_optional(session.last_anchor.as_ref())?,
     ])?;
     Ok(())
 }
@@ -183,7 +220,7 @@ fn take_waiting_messages(
     state: &MappingState,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    for item_id in state.accepted_items() {
+    for item_id in state.waiting_items() {
         thread_log::move_to_session(tx, thread_id, item_id, state.session_index(), now)?;
     }
     Ok(())
@@ -238,25 +275,38 @@ pub fn follow(
     native_id: &NativeSessionId,
     in_turn: bool,
 ) -> rusqlite::Result<()> {
+    follow_as(tx, thread_id, SessionStart::Harness, native_id, in_turn)
+}
+
+/// Follows a Thread's Harness to the session `native_id` on the same live process, recording how
+/// the new session started (`SessionStart::Harness` or `SessionStart::Fresh`).
+pub fn follow_as(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    start: SessionStart,
+    native_id: &NativeSessionId,
+    in_turn: bool,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(current!(
         "INSERT INTO harness_sessions
          (thread_id, session_index, start, native_id, resumable, harness_version, capabilities,
           commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-          runs_with, model_options)
+          runs_with, process_replace_now, model_options)
          SELECT thread_id, session_index + 1, ?2, ?3, ?4, harness_version, capabilities,
              commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-             runs_with, model_options
+             runs_with, process_replace_now, model_options
          FROM harness_sessions"
     ))?
     .execute(params![
         thread_id.as_str(),
-        json::encode(&SessionStart::Harness)?,
+        json::encode(&start)?,
         native_id.as_str(),
         in_turn
     ])?;
     tx.prepare_cached(
         "UPDATE harness_sessions
-         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0
+         SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0,
+             process_replace_now = 0
          WHERE thread_id = ?1 AND session_index <
          (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)",
     )?
@@ -275,7 +325,8 @@ pub fn get(
         .prepare_cached(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
-                 runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply
+                 runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
+                 process_replace_now
              FROM harness_sessions
              WHERE thread_id = ?1 AND session_index = ?2",
         )?
@@ -292,7 +343,8 @@ pub fn current_optional(
         .prepare_cached(current!(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
-                 runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply
+                 runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
+                 process_replace_now
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], decode_session)
@@ -310,6 +362,7 @@ fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
             adapter_state: json::get(row, 11)?,
             runs_with: json::get_optional(row, 12)?,
             stale: row.get(13)?,
+            replace_now: row.get(17)?,
         }),
         None => None,
     };
@@ -358,6 +411,43 @@ pub fn mapping(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resul
         .query_row([thread_id.as_str()], |row| json::get(row, 0))
 }
 
+/// The mapper's state for a Thread's Harness session at `session_index`.
+pub fn mapping_of(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+) -> rusqlite::Result<MappingState> {
+    connection
+        .prepare_cached(
+            "SELECT mapping_state FROM harness_sessions
+             WHERE thread_id = ?1 AND session_index = ?2",
+        )?
+        .query_row(params![thread_id.as_str(), session_index], |row| {
+            json::get(row, 0)
+        })
+}
+
+/// Records how far Migration has read a Harness session, which need not be the Thread's current
+/// one: the one that `mapping` is for.
+pub fn set_read_to(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    last_anchor: &Anchor,
+    mapping: &MappingState,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE harness_sessions SET last_anchor = ?3, mapping_state = ?4
+         WHERE thread_id = ?1 AND session_index = ?2",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        mapping.session_index(),
+        json::encode(last_anchor)?,
+        json::encode(mapping)?,
+    ])?;
+    Ok(())
+}
+
 /// Replaces the mapper's state for a Thread's current Harness session.
 pub fn set_mapping(
     tx: &mut WriteTx<'_>,
@@ -395,7 +485,7 @@ pub fn start_process(
         "UPDATE harness_sessions
          SET native_id = ?2, continuation_key = ?3, capabilities = NULL, commands = NULL,
              background_work = NULL, holder_id = ?4, adapter_state = ?5, runs_with = ?6,
-             process_stale = 0"
+             process_stale = 0, process_replace_now = 0"
     ))?
     .execute(params![
         thread_id.as_str(),
@@ -452,7 +542,7 @@ pub fn end_process(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Resu
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
          SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0,
-             commands = NULL"
+             process_replace_now = 0, commands = NULL"
     ))?
     .execute([thread_id.as_str()])?;
     Ok(())
@@ -596,6 +686,57 @@ pub fn mark_process_stale(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlit
         tx.wake_harness(thread_id);
     }
     Ok(())
+}
+
+/// Marks the running process of a Thread's current Harness session for immediate replacement
+/// without waiting for Background work, and wakes its runner.
+pub fn mark_process_replace_now(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<()> {
+    let updated = tx
+        .prepare_cached(
+            "UPDATE harness_sessions SET process_replace_now = 1
+             WHERE thread_id = ?1 AND holder_id IS NOT NULL AND session_index =
+             (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)",
+        )?
+        .execute([thread_id.as_str()])?;
+    if updated > 0 {
+        tx.wake_harness(thread_id);
+    }
+    Ok(())
+}
+
+/// Clears `process_replace_now` on a Thread's current Harness session if it is set.
+pub fn clear_process_replace_now(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE harness_sessions SET process_replace_now = 0
+         WHERE thread_id = ?1 AND process_replace_now = 1 AND session_index =
+         (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)",
+    )?
+    .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Thread ids whose current running Harness session has `process_replace_now = 1`.
+pub fn threads_marked_replace_now(connection: &Connection) -> rusqlite::Result<Vec<ThreadId>> {
+    connection
+        .prepare_cached(
+            "SELECT hs.thread_id
+             FROM harness_sessions hs
+             WHERE hs.holder_id IS NOT NULL
+               AND hs.process_replace_now = 1
+               AND hs.session_index = (
+                   SELECT max(session_index)
+                   FROM harness_sessions
+                   WHERE thread_id = hs.thread_id
+               )",
+        )?
+        .query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
 }
 
 /// Records what a Thread's current Harness session reported about itself.

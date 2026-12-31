@@ -732,6 +732,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ConnectionState::Connecting => "connecting".yellow(),
         ConnectionState::Connected => "connected".green(),
         ConnectionState::Reconnecting => "reconnecting".yellow(),
+        ConnectionState::Stopped => "stopped".yellow(),
     };
     let spinner = view.pulse().spinner();
     let status = match view.status {

@@ -87,8 +87,10 @@ impl ViewState<'_> {
                 })
                 .collect();
             let name = group_name(kind);
+            let shown_record = self.page_state.shown_record.as_ref();
+            let has_shown = shown_record.is_some_and(|id| rows.iter().any(|row| row.id == *id));
             (!rows.is_empty()).then(|| Group {
-                folded: self.is_folded(&name, false),
+                folded: self.is_folded(&name, false) && !has_shown,
                 name,
                 title: title.to_owned(),
                 rows,

@@ -270,7 +270,7 @@ fn is_diff_response(event: &ClientEvent) -> bool {
             outcome: Outcome::Result(ResponseBody::ThreadDiff { .. }) | Outcome::Error(_),
             ..
         }
-    )
+    ) && !common::is_view_response(event)
 }
 
 #[track_caller]
@@ -553,6 +553,7 @@ fn f1_help_shows_diff_context_and_esc_closes_panel() {
         RequestBody::ThreadDiff { .. } => Some(Outcome::Error(RequestError {
             code: ErrorCode::NotAGitRepository,
             message: "the Thread's directory isn't inside a git repository".to_owned(),
+            details: None,
         })),
         _ => None,
     });

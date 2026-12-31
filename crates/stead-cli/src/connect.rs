@@ -10,17 +10,19 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvError, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection};
-use stead_protocol::Ulid;
+use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, RouteDialer};
 use stead_protocol::handshake::{Build, ClientKind};
+use stead_protocol::notification::CLICKS_CAPABILITY;
+use stead_protocol::{CloseReason, Ulid};
 
 pub use error::{ConnectError, format_build, format_rejection, rejection_exit_status};
 pub use launcher::{
     ALREADY_RUNNING_EXIT_CODE, ProcessSteadyLauncher, StartOutput, StartSpawnError, SteadyLauncher,
-    resolve_steady_binary,
+    resolve_steady_binary, steady_beside_stead,
 };
 pub use stead_client::local_socket_path;
 
@@ -134,6 +136,16 @@ impl LocalConnectConfig {
         self
     }
 
+    /// Advertises [`CLICKS_CAPABILITY`] in `hello.capabilities` so Steady delivers live and
+    /// buffered notification clicks to this client. Only the interactive TUI should call this;
+    /// one-off CLI commands omit it so they never consume a buffered click.
+    pub fn with_notification_clicks(mut self) -> Self {
+        self.client_config
+            .capabilities
+            .insert(CLICKS_CAPABILITY.to_owned());
+        self
+    }
+
     /// Sets the retry timeout after running `steady start`.
     pub fn with_start_timeout(mut self, timeout: Duration) -> Self {
         self.start_timeout = timeout;
@@ -159,7 +171,32 @@ impl LocalConnectConfig {
     }
 }
 
+/// What the dialer does when the local Steady doesn't answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WhenUnanswered {
+    /// Start it once that has happened a few times, since it can only have died.
+    #[default]
+    StartIfDead,
+    /// Only wait, since it said that it stopped on request.
+    Wait,
+    /// Start it at once, since the user asked for it.
+    StartNow,
+}
+
+/// What the app and the dialer, which runs on the client's thread, share about the local Steady.
+#[derive(Debug, Default)]
+struct LocalSteady {
+    when_unanswered: WhenUnanswered,
+    /// Why starting it failed, when the user asked for it, until the app takes it.
+    failure: Option<String>,
+}
+
+fn lock(steady: &Mutex<LocalSteady>) -> MutexGuard<'_, LocalSteady> {
+    steady.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct ManagedClient {
+    steady: Arc<Mutex<LocalSteady>>,
     client: Client,
     client_build: Build,
     socket_path: PathBuf,
@@ -246,12 +283,18 @@ impl Connections {
     /// Once connected, if the local Steady later dies, `stead-client` reconnects with
     /// backoff and `connect` triggers `steady start` again after
     /// `config.restart_after_failures` (default 2) failed reconnect attempts.
+    ///
+    /// A Steady that closes the connection as `stopped_on_request` is not dead: `connect` goes on
+    /// reconnecting, but doesn't start it until [`start_steady`](Self::start_steady), or until
+    /// one that came back by other means has been connected to and has died.
     pub fn connect_local(mut config: LocalConnectConfig) -> Result<Self, ConnectError> {
         let initial_stream = connect_initial_stream(&mut config)?;
         let client_build = config.client_config.build.clone();
         let socket_path = config.socket_path.clone();
 
+        let steady = Arc::new(Mutex::new(LocalSteady::default()));
         let mut dialer = LocalDialer {
+            steady: Arc::clone(&steady),
             initial_stream: Some(initial_stream),
             socket_path: config.socket_path,
             auto_start: config.auto_start,
@@ -260,15 +303,41 @@ impl Connections {
             restart_after_failures: config.restart_after_failures.max(1),
         };
 
-        let client =
-            Client::with_dialer(config.client_config, config.reconnect_backoff, move || {
-                dialer.dial()
-            });
+        let observed = Arc::clone(&steady);
+        let mut was_connected = false;
+        let route = RouteDialer::new("", move || dialer.dial()).with_observer(move |event| {
+            match event {
+                // Only of a Steady that this client has been connected to. A new command that finds
+                // one on its way out starts it, as every new command does.
+                ClientEvent::Closed {
+                    reason: CloseReason::StoppedOnRequest,
+                } if was_connected => {
+                    let mut steady = lock(&observed);
+                    // Asked for while it was still on its way out, it is started once it is gone.
+                    if steady.when_unanswered != WhenUnanswered::StartNow {
+                        steady.when_unanswered = WhenUnanswered::Wait;
+                    }
+                }
+                // Not once the socket accepts, which that of a Steady on its way out may.
+                ClientEvent::Connected { .. } => {
+                    was_connected = true;
+                    *lock(&observed) = LocalSteady::default();
+                }
+                _ => {}
+            }
+        });
+        let client = Client::with_routes(
+            config.client_config,
+            config.reconnect_backoff,
+            None,
+            vec![route],
+        );
 
         let mut clients = BTreeMap::new();
         clients.insert(
             EnvironmentName::Local,
             ManagedClient {
+                steady,
                 client,
                 client_build,
                 socket_path,
@@ -285,6 +354,30 @@ impl Connections {
     /// Returns the underlying `stead-client` [`Client`] for `environment`, if connected.
     pub fn client(&self, environment: &EnvironmentName) -> Option<&Client> {
         self.clients.get(environment).map(|managed| &managed.client)
+    }
+
+    /// Starts the local Steady that stopped on request, because the user asked for it. It does
+    /// nothing while Steady isn't stopped.
+    pub fn start_steady(&self) {
+        let Some(managed) = self.clients.get(&EnvironmentName::Local) else {
+            return;
+        };
+        let mut steady = lock(&managed.steady);
+        if steady.when_unanswered == WhenUnanswered::Wait {
+            *steady = LocalSteady {
+                when_unanswered: WhenUnanswered::StartNow,
+                failure: None,
+            };
+            drop(steady);
+            managed.client.dial_now();
+        }
+    }
+
+    /// Why the last [`start_steady`](Self::start_steady) failed, once. Steady is then still
+    /// stopped.
+    pub fn take_start_failure(&self) -> Option<String> {
+        let managed = self.clients.get(&EnvironmentName::Local)?;
+        lock(&managed.steady).failure.take()
     }
 
     /// Returns the underlying `stead-client` [`Client`] for the local Environment.
@@ -337,6 +430,7 @@ impl Connections {
 }
 
 struct LocalDialer {
+    steady: Arc<Mutex<LocalSteady>>,
     initial_stream: Option<UnixStream>,
     socket_path: PathBuf,
     auto_start: AutoStartPolicy,
@@ -358,23 +452,62 @@ impl LocalDialer {
             }
             Err(error) => {
                 if self.auto_start.allows_auto_start() && is_auto_start_trigger(&error) {
-                    self.consecutive_failures += 1;
-                    if self.consecutive_failures >= self.restart_after_failures {
-                        self.consecutive_failures = 0;
-                        // Try once immediately after `steady start` returns; if the socket
-                        // is not yet accepting, let `stead-client`'s interruptible backoff
-                        // handle further retries so dropping `Client` never blocks.
-                        if let Ok(output) = self.launcher.start_steady()
-                            && output.is_success()
-                            && let Ok(stream) = UnixStream::connect(&self.socket_path)
-                        {
-                            return Connection::unix(stream);
+                    let when_unanswered = lock(&self.steady).when_unanswered;
+                    match when_unanswered {
+                        WhenUnanswered::StartIfDead => {
+                            self.consecutive_failures += 1;
+                            if self.consecutive_failures >= self.restart_after_failures {
+                                self.consecutive_failures = 0;
+                                if let Ok(output) = self.launcher.start_steady()
+                                    && let Some(connection) = self.connect_to_started(&output)
+                                {
+                                    return connection;
+                                }
+                            }
+                        }
+                        WhenUnanswered::Wait => self.consecutive_failures = 0,
+                        WhenUnanswered::StartNow => {
+                            if let Some(connection) = self.start_as_asked() {
+                                return connection;
+                            }
                         }
                     }
                 }
                 Err(error)
             }
         }
+    }
+
+    /// Tries once, right after `steady start` returns. If the socket is not yet accepting,
+    /// `stead-client`'s interruptible backoff handles further retries, so dropping `Client` never
+    /// blocks.
+    fn connect_to_started(&self, start: &StartOutput) -> Option<io::Result<Connection>> {
+        if !start.is_success() {
+            return None;
+        }
+        let stream = UnixStream::connect(&self.socket_path).ok()?;
+        Some(Connection::unix(stream))
+    }
+
+    fn start_as_asked(&mut self) -> Option<io::Result<Connection>> {
+        self.consecutive_failures = 0;
+        let start = self.launcher.start_steady();
+        let failure = match &start {
+            Ok(output) if output.is_success() => None,
+            Ok(output) => Some((&output.path, output.stderr.trim().to_owned())),
+            Err(error) => Some((&error.path, error.source.to_string())),
+        };
+        let mut steady = lock(&self.steady);
+        if let Some((path, why)) = failure {
+            *steady = LocalSteady {
+                when_unanswered: WhenUnanswered::Wait,
+                failure: Some(format!("`{} start` failed: {why}", path.display())),
+            };
+            return None;
+        }
+        steady.when_unanswered = WhenUnanswered::StartIfDead;
+        drop(steady);
+        self.connect_to_started(&start.ok()?)
     }
 }
 

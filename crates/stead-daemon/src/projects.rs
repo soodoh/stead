@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use stead_protocol::Timestamp;
+use stead_protocol::migration::{MISSING_PROJECT_PATH, MISSING_PROJECT_TITLE};
 use stead_protocol::project::{Project, ProjectId};
 use stead_protocol::request::{
     ErrorCode, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
@@ -660,6 +661,7 @@ fn prepare_existing_repo(
         return Err(RequestError {
             code: ErrorCode::InvalidProjectPath,
             message: "the path isn't an absolute path to an existing directory".to_owned(),
+            details: None,
         });
     }
     let repo_path = git::resolve_repo_with_upgrader(dir, upgrader).map_err(resolve_error)?;
@@ -667,6 +669,50 @@ fn prepare_existing_repo(
     Ok(PreparedRepo {
         path: repo_path,
         remote_url,
+    })
+}
+
+/// The Project of the repository that `dir` is in, which Migration adds if there is none, with
+/// `title`. The inner value is `None` for a directory in no repository. The caller holds off an
+/// upgrade.
+pub(crate) fn ensure(
+    ctx: &ProjectContext,
+    dir: &str,
+    title: Option<String>,
+    now: Timestamp,
+) -> rusqlite::Result<Option<Project>> {
+    let Ok(prepared) = prepare_existing_repo(dir, None) else {
+        return Ok(None);
+    };
+    let (project, is_new) = ctx.database.write(move |tx| {
+        if let Some(project) = db_projects::by_path(tx, &prepared.path)? {
+            return Ok((Some(project), false));
+        }
+        Ok((insert_project(tx, prepared, title, now)?.ok(), true))
+    })?;
+    if is_new {
+        refresh_live_settings(ctx);
+        link_threads(&ctx.database, &ctx.profiles, now, None)?;
+    }
+    Ok(project)
+}
+
+/// The one missing Project that holds the migrated Threads whose directory is gone.
+pub(crate) fn ensure_missing(ctx: &ProjectContext, now: Timestamp) -> rusqlite::Result<Project> {
+    ctx.database.write(move |tx| {
+        if let Some(project) = db_projects::by_path(tx, MISSING_PROJECT_PATH)? {
+            return Ok(project);
+        }
+        let project = Project {
+            id: ProjectId::new(fresh_id(now)?.to_string()),
+            path: MISSING_PROJECT_PATH.to_owned(),
+            title: Some(MISSING_PROJECT_TITLE.to_owned()),
+            found_by_root: false,
+            missing: true,
+            remote_url: None,
+        };
+        db_projects::create(tx, &project, now)?;
+        Ok(project)
     })
 }
 
@@ -1096,6 +1142,7 @@ fn delete(
                     message:
                         "deleting a Project permanently deletes its Threads; set `confirm` to true"
                             .to_owned(),
+                    details: None,
                 })));
             }
             match db_projects::get(connection, project_id)? {
@@ -1260,10 +1307,7 @@ fn check_optional_title(title: Option<&str>) -> Result<(), RequestError> {
 
 /// A [`RequestError`].
 fn refusal(code: ErrorCode, message: impl Into<String>) -> RequestError {
-    RequestError {
-        code,
-        message: message.into(),
-    }
+    RequestError::new(code, message)
 }
 
 fn resolve_error(error: git::ResolveError) -> RequestError {
@@ -1273,10 +1317,7 @@ fn resolve_error(error: git::ResolveError) -> RequestError {
             ErrorCode::InvalidProjectPath
         }
     };
-    RequestError {
-        code,
-        message: error.to_string(),
-    }
+    RequestError::new(code, error.to_string())
 }
 
 fn unknown_project() -> Outcome {

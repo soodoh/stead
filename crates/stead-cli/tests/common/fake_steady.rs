@@ -23,14 +23,18 @@ use stead_client::{Backoff, Client, ClientConfig, Connection, Keepalive};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
-use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
+use stead_protocol::notification::{CLICKS_CAPABILITY, NotificationClicked};
+use stead_protocol::pairing::PairingCode;
+use stead_protocol::request::{
+    ErrorCode, Outcome, Request, RequestBody, RequestError, ResponseBody,
+};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
     DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
-    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, NewDevice, Output,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, ServerConfig, ServerSession, StoredPairingCode, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{
@@ -39,7 +43,7 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
-use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid};
+use stead_protocol::{CloseReason, ControlFrame, Nonce, Timestamp, Ulid};
 
 use super::PATIENCE;
 
@@ -115,6 +119,18 @@ struct Storage {
     terminals: HashMap<TerminalId, ScriptedTerminal>,
     terminal_inputs: Vec<RecordedTerminalInput>,
     terminal_resizes: Vec<RecordedTerminalResize>,
+    pending_click: Option<NotificationClicked>,
+    hello_capabilities: Vec<Capabilities>,
+    /// The build in every `hello`, in order.
+    hello_builds: Vec<Build>,
+    /// Whether the next `doctor` request finds it stopping on request instead.
+    stops_at_doctor: bool,
+    /// Connection ids whose `hello` advertised `CLICKS_CAPABILITY`.
+    click_clients: Vec<u64>,
+    /// The build that the next `steady_restart` restarts into.
+    restart_into: Option<Build>,
+    /// The build of the fake Steady since it restarted.
+    restarted_into: Option<Build>,
 }
 
 /// One connection's handle to the shared storage as a server session's Steady core.
@@ -122,6 +138,16 @@ struct ConnCore {
     id: u64,
     storage: Arc<Mutex<Storage>>,
     terminal_recorded: Arc<Condvar>,
+    ending: Ending,
+}
+
+/// How a connection is to end rather than say anything more, once it is to.
+#[derive(Clone, Default)]
+struct Ending {
+    /// It drops, as it would when Steady replaces itself.
+    dropped: Arc<AtomicBool>,
+    /// It says that Steady stopped on request first.
+    stopped: Arc<AtomicBool>,
 }
 
 impl ConnCore {
@@ -151,6 +177,18 @@ impl DeviceRegistry for ConnCore {
     }
 }
 
+impl PairingCodeStore for ConnCore {
+    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
+        None
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+
+    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
+        None
+    }
+}
+
 impl DedupeStore for ConnCore {
     fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
         self.lock().recorded_responses.get(key).cloned()
@@ -170,6 +208,26 @@ impl RequestHandler for ConnCore {
         if let Some(recorded) = dedupe_key.and_then(|key| storage.recorded_responses.get(&key)) {
             return recorded.outcome.clone();
         }
+        // As a real Steady does, it records the answer and then replaces itself, so the client
+        // hears it on its next connection.
+        if let RequestBody::SteadyRestart { .. } = &body
+            && let Some(key) = dedupe_key
+            && let Some(build) = storage.restart_into.take()
+        {
+            let outcome = Outcome::Result(ResponseBody::SteadyRestarted);
+            let recorded = RecordedResponse {
+                recorded_at: now,
+                outcome: outcome.clone(),
+            };
+            storage.recorded_responses.insert(key, recorded);
+            storage.restarted_into = Some(build);
+            self.ending.dropped.store(true, Ordering::Release);
+            return outcome;
+        }
+        if body == RequestBody::Doctor && std::mem::take(&mut storage.stops_at_doctor) {
+            self.ending.stopped.store(true, Ordering::Release);
+            self.ending.dropped.store(true, Ordering::Release);
+        }
         let refused = match &body {
             RequestBody::TerminalRestart { terminal_id } => {
                 restart_refusal(&storage.index, terminal_id).map(Outcome::Error)
@@ -185,6 +243,7 @@ impl RequestHandler for ConnCore {
                 Outcome::Error(RequestError {
                     code: ErrorCode::UnknownRequest,
                     message: format!("the fake Steady has no response for {body:?}"),
+                    details: None,
                 })
             });
         if let Some(key) = dedupe_key {
@@ -222,6 +281,7 @@ fn restart_refusal(index: &IndexRecords, terminal_id: &TerminalId) -> Option<Req
     Some(RequestError {
         code,
         message: message.to_owned(),
+        details: None,
     })
 }
 
@@ -237,6 +297,7 @@ impl TerminalSource for ConnCore {
             return Err(RequestError {
                 code: ErrorCode::UnknownTerminal,
                 message: "the fake Steady has no such Terminal".to_owned(),
+                details: None,
             });
         };
         let snapshot = match &terminal.state {
@@ -422,6 +483,7 @@ struct Served {
     id: u64,
     stream: UnixStream,
     session: Mutex<ServerSession<ConnCore>>,
+    ending: Ending,
 }
 
 impl Served {
@@ -429,6 +491,13 @@ impl Served {
     fn drive(&self, input: impl FnOnce(&mut ServerSession<ConnCore>)) {
         let mut session = lock(&self.session);
         input(&mut session);
+        if self.ending.dropped.load(Ordering::Acquire) {
+            if self.ending.stopped.load(Ordering::Acquire) {
+                let _ = (&self.stream).write_all(&stopped_on_request());
+            }
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return;
+        }
         while let Some(output) = session.poll_output() {
             // Either fails only when the client has gone, which ends the reads too.
             let _ = match output {
@@ -525,9 +594,10 @@ impl Shared {
         let Some(connections) = connections.as_mut() else {
             return Err(ErrorKind::ConnectionRefused.into());
         };
+        let restarted_into = self.lock().restarted_into.clone();
         let config = ServerConfig {
             environment_id: ENVIRONMENT_ID.parse().unwrap(),
-            build: self.build.clone(),
+            build: restarted_into.unwrap_or_else(|| self.build.clone()),
             capabilities: Capabilities::new(),
             listener: Listener::Local,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
@@ -535,8 +605,10 @@ impl Shared {
         };
         let id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         let nonce = Nonce::from_bytes([7; Nonce::LEN]);
+        let ending = Ending::default();
         let core = ConnCore {
             id,
+            ending: ending.clone(),
             storage: Arc::clone(&self.storage),
             terminal_recorded: Arc::clone(&self.terminal_recorded),
         };
@@ -544,6 +616,7 @@ impl Shared {
             id,
             stream,
             session: Mutex::new(ServerSession::new(config, nonce, core)),
+            ending,
         });
         let reader = {
             let (shared, served) = (Arc::clone(self), Arc::clone(&served));
@@ -564,6 +637,13 @@ impl Shared {
             raw_reader.push(&buf[..read]);
             while let Some(frame) = decoder.next_frame().expect("the client's frames decode") {
                 let raw_request = raw_reader.next_request();
+                if let Frame::Control(ControlFrame::Hello(hello)) = &frame {
+                    self.lock().hello_builds.push(hello.build.clone());
+                }
+                let hello_caps = match &frame {
+                    Frame::Control(ControlFrame::Hello(hello)) => Some(hello.capabilities.clone()),
+                    _ => None,
+                };
                 let request = match &frame {
                     Frame::Control(ControlFrame::Request(request)) => Some(request.clone()),
                     _ => None,
@@ -578,6 +658,22 @@ impl Shared {
                     self.request_recorded.notify_all();
                 }
                 served.drive(|session| session.handle_frame(frame, now()));
+                if let Some(caps) = hello_caps {
+                    let pending = {
+                        let mut storage = self.lock();
+                        let takes_clicks = caps.contains(CLICKS_CAPABILITY);
+                        storage.hello_capabilities.push(caps);
+                        if takes_clicks {
+                            storage.click_clients.push(served.id);
+                            storage.pending_click.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(click) = pending {
+                        served.drive(|session| session.notification_clicked(click));
+                    }
+                }
                 if let Some(request) = request {
                     self.lock().handled_requests.push(request);
                     self.request_handled.notify_all();
@@ -654,8 +750,21 @@ impl FakeSteady {
     /// A `stead-client` connected in memory, which reconnects at once when it is dropped. It
     /// never pings by itself, so that [`requests`](Self::requests) holds only what the app asked.
     pub fn client(&self) -> Client {
+        self.client_with_capabilities(Capabilities::new())
+    }
+
+    /// Like [`client`](Self::client), advertising [`CLICKS_CAPABILITY`] as the interactive TUI
+    /// does.
+    pub fn tui_client(&self) -> Client {
+        let mut caps = Capabilities::new();
+        caps.insert(CLICKS_CAPABILITY.to_owned());
+        self.client_with_capabilities(caps)
+    }
+
+    fn client_with_capabilities(&self, capabilities: Capabilities) -> Client {
         let shared = Arc::clone(&self.shared);
-        let config = ClientConfig::local(self.shared.build.clone(), ClientKind::Stead);
+        let mut config = ClientConfig::local(self.shared.build.clone(), ClientKind::Stead);
+        config.capabilities = capabilities;
         let backoff = Backoff {
             initial: Duration::from_millis(5),
             max: Duration::from_millis(50),
@@ -668,6 +777,40 @@ impl FakeSteady {
                 dead_after: Duration::MAX,
             }))
         })
+    }
+
+    /// Buffers a pending notification click to flush right after `welcome` on the next connection
+    /// that advertises [`CLICKS_CAPABILITY`].
+    pub fn set_pending_click(&self, click: NotificationClicked) {
+        self.shared.lock().pending_click = Some(click);
+    }
+
+    /// Sends a live `notification_clicked` frame to the last connected client that advertised
+    /// [`CLICKS_CAPABILITY`], or buffers it if none is connected.
+    pub fn send_notification_clicked(&self, click: NotificationClicked) {
+        let target = {
+            let mut storage = self.shared.lock();
+            match storage.click_clients.last().copied() {
+                Some(id) => Some(id),
+                None => {
+                    storage.pending_click = Some(click);
+                    return;
+                }
+            }
+        };
+        if let Some(target_id) = target {
+            for (served, _) in lock(&self.shared.connections).iter().flatten() {
+                if served.id == target_id {
+                    served.drive(|session| session.notification_clicked(click.clone()));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The capability sets advertised by every `hello` frame received so far.
+    pub fn hello_capabilities(&self) -> Vec<Capabilities> {
+        self.shared.lock().hello_capabilities.clone()
     }
 
     /// Appends `entries` to the log of `thread_id`, creating the Thread if it is new, and
@@ -1004,6 +1147,42 @@ impl FakeSteady {
             .unwrap_or_default();
         Shared::close(dropped);
     }
+}
+
+impl FakeSteady {
+    /// Has the next `doctor` request find it stopping on request instead of answering.
+    pub fn stop_at_next_doctor(&self) {
+        self.shared.lock().stops_at_doctor = true;
+    }
+
+    /// The build in every `hello` so far.
+    pub fn hello_builds(&self) -> Vec<Build> {
+        self.shared.lock().hello_builds.clone()
+    }
+
+    /// Has the next `steady_restart` restart it into `build`.
+    pub fn restart_into(&self, build: Build) {
+        self.shared.lock().restart_into = Some(build);
+    }
+
+    /// Stops as a real Steady does when asked to: it says so on every connection, and then is
+    /// gone, with its socket. Dropping it instead is a crash, which says nothing.
+    pub fn stop_on_request(self) {
+        let close = stopped_on_request();
+        for (served, _) in lock(&self.shared.connections).iter().flatten() {
+            let _writing = lock(&served.session);
+            // It fails only when the client has gone.
+            let _ = (&served.stream).write_all(&close);
+        }
+    }
+}
+
+/// The frame by which Steady says that it stopped on request.
+pub fn stopped_on_request() -> Vec<u8> {
+    let close = Frame::Control(ControlFrame::Close {
+        reason: CloseReason::StoppedOnRequest,
+    });
+    length_prefixed::encode(&close).unwrap()
 }
 
 impl Drop for FakeSteady {

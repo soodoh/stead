@@ -398,6 +398,15 @@ describe("ClientSession (sans-IO core)", () => {
 		).toBe(false);
 		expect(isMutatingRequest({ type: "project_list" })).toBe(false);
 		expect(isMutatingRequest({ type: "harness_list" })).toBe(false);
+		expect(isMutatingRequest({ type: "doctor" })).toBe(false);
+		expect(isMutatingRequest({ type: "holders_list" })).toBe(false);
+		expect(
+			isMutatingRequest({
+				type: "holder_kill",
+				holder_id: "h",
+				signal: "terminate",
+			}),
+		).toBe(true);
 		expect(
 			isMutatingRequest({ type: "project_resolve", cwd: "/code/stead" }),
 		).toBe(false);
@@ -435,7 +444,20 @@ describe("ClientSession (sans-IO core)", () => {
 		const subagent_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 		for (const body of [
 			{ type: "thread_set_options", thread_id, options: { model: "opus" } },
+			{
+				type: "thread_set_options",
+				thread_id,
+				options: { profile: "work" },
+				on_background_work: "when_finished",
+			},
+			{ type: "thread_apply_profile_settings", thread_id },
+			{ type: "thread_cancel_profile_switch", thread_id },
 			{ type: "thread_fresh_session", thread_id },
+			{
+				type: "thread_fresh_session",
+				thread_id,
+				on_background_work: "keep",
+			},
 			{
 				type: "thread_fork",
 				thread_id,
@@ -507,6 +529,7 @@ describe("ClientSession (sans-IO core)", () => {
 			{ type: "thread_regenerate_title", thread_id },
 			{ type: "worktree_prune" },
 			{ type: "worktree_prune", dry_run: true },
+			{ type: "migration_run", t3_overlay: true },
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}
@@ -1276,5 +1299,25 @@ describe("ClientSession Terminal streams", () => {
 			});
 		}
 		expect(session.drainOutputs()).toEqual([]);
+	});
+
+	test("emits closed event on close frame without stopping reconnect", () => {
+		const session = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(session);
+		session.handleFrame(
+			control({ type: "close", reason: "stopped_on_request" }),
+		);
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: { type: "closed", reason: "stopped_on_request" },
+			},
+		]);
+		session.transportDisconnected(100);
+		expect(session.drainOutputs()).toContainEqual({
+			kind: "event",
+			event: { type: "disconnected" },
+		});
+		expect(isMutatingRequest({ type: "steady_stop" })).toBe(true);
 	});
 });

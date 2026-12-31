@@ -75,7 +75,7 @@ device_id: Ulid,
 /**
  * The Ed25519 signature over [`device_auth_challenge`].
  */
-signature: Ed25519Signature, } | { "type": "unsupported" };
+signature: Ed25519Signature, } | { "type": "pair" } & PairAuth | { "type": "unsupported" };
 
 /**
  * One thing a Harness keeps running after the Turn that started it moved on or ended.
@@ -150,6 +150,13 @@ export type ChoiceId = string;
 export type ClientKind = "stead" | "web" | "other";
 
 /**
+ * Why Steady is closing a connection cleanly, sent in [`ControlFrame::Close`].
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type CloseReason = "stopped_on_request" | "device_revoked" | "unsupported";
+
+/**
  * A reference to content Steady stores, such as a pasted image.
  */
 export type ContentRef = string;
@@ -160,11 +167,21 @@ export type ContentRef = string;
  * Like every enum on the wire, it is internally tagged with a `type` field, and its
  * names are snake_case.
  */
-export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": "hello" } & Hello | { "type": "welcome", } | { "type": "rejected", 
+export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": "hello" } & Hello | { "type": "welcome", 
+/**
+ * The new Device's id, after [`Auth::Pair`](crate::handshake::Auth::Pair) only. The
+ * client keeps it, and uses [`Auth::Device`](crate::handshake::Auth::Device) from its next
+ * connection on.
+ */
+device_id?: Ulid | null, } | { "type": "rejected", 
 /**
  * Why the server refused it.
  */
-reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "notification_clicked" } & NotificationClicked | { "type": "protocol_error", 
+reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "notification_clicked" } & NotificationClicked | { "type": "close", 
+/**
+ * Why Steady is closing the connection.
+ */
+reason: CloseReason, } | { "type": "protocol_error", 
 /**
  * Why the connection is closing, for people rather than programs.
  */
@@ -199,9 +216,58 @@ epoch: Epoch,
 seq: number, };
 
 /**
+ * A Device that is paired with this Environment.
+ */
+export type Device = { 
+/**
+ * The Device's id, which Steady assigned when it paired.
+ */
+id: Ulid, 
+/**
+ * What the Device called itself when it paired.
+ */
+name: DeviceName, 
+/**
+ * What kind of client paired.
+ */
+client_kind: ClientKind, 
+/**
+ * What the Device may do.
+ */
+role: DeviceRole, 
+/**
+ * When it paired.
+ */
+paired_at: Timestamp, 
+/**
+ * When it was last connected, as far as Steady has recorded.
+ */
+last_seen_at?: Timestamp | null, 
+/**
+ * The Route it was last connected through, as Steady saw it, such as the host and port it
+ * asked for. It is for people, and has no fixed form.
+ */
+last_route?: string | null, };
+
+/**
  * A paired Device's id.
  */
 export type DeviceId = string;
+
+/**
+ * What a Device is called, such as `iPhone · Safari`.
+ *
+ * It is 1 to [`MAX_DEVICE_NAME_LEN`] bytes of UTF-8 with no control characters, and no white
+ * space around it. The new Device picks it, and other clients show it, so a name must not be able
+ * to drive their terminal. It having no newline also keeps
+ * [`pair_auth_challenge`](crate::handshake::pair_auth_challenge) unambiguous.
+ */
+export type DeviceName = string;
+
+/**
+ * What a Device may do. Every v1 Device may do everything.
+ */
+export type DeviceRole = "full" | "unknown";
 
 /**
  * Which range a [`RequestBody::ThreadDiff`] asks for.
@@ -234,6 +300,145 @@ kind: DiffTurnLabelKind, };
  * Why a Turn is labelled in [`ResponseBody::ThreadDiff`]: it pulled or merged external commits.
  */
 export type DiffTurnLabelKind = "pulled" | "merged" | "pulled_and_merged";
+
+/**
+ * Where Steady keeps its files, each an absolute path on the Environment.
+ */
+export type DoctorPaths = { 
+/**
+ * The runtime directory, with the holders' sockets.
+ */
+runtime: string, 
+/**
+ * The data directory.
+ */
+data: string, 
+/**
+ * The state directory.
+ */
+state: string, 
+/**
+ * The config directory.
+ */
+config: string, 
+/**
+ * The Unix socket that clients connect to.
+ */
+socket: string, 
+/**
+ * The database.
+ */
+database: string, 
+/**
+ * `steady.toml`, which need not exist.
+ */
+settings: string, 
+/**
+ * The log.
+ */
+log: string, };
+
+/**
+ * Steady's health, which `steady doctor` prints.
+ */
+export type DoctorReport = { 
+/**
+ * What is wrong, the gravest first. Empty when Steady found nothing.
+ */
+warnings: Array<DoctorWarning>, 
+/**
+ * Steady's build.
+ */
+build: Build, 
+/**
+ * Where Steady keeps its files.
+ */
+paths: DoctorPaths, 
+/**
+ * How many holders are registered, or are running without being registered. They are what a
+ * [`holders_list`](crate::request::RequestBody::HoldersList) lists.
+ */
+holder_count: number, 
+/**
+ * Every Harness that Steady knows, installed or not, with the version of each and the
+ * versions that Stead was tested with.
+ */
+harnesses: Array<HarnessInfo>, 
+/**
+ * Why `steady.toml` is refused, while it is. The settings then are the last good ones.
+ */
+settings_error?: SettingsStatus | null, 
+/**
+ * Whether each way of showing notifications on the Environment works.
+ */
+notification_backends: Array<NotificationBackend>, 
+/**
+ * What keeps Steady apart from the login session that started it.
+ */
+placement: ServicePlacement, 
+/**
+ * Whether systemd keeps the user's services after they log out. It is left out where there
+ * is no systemd user manager, such as in a container or on macOS.
+ */
+lingering?: boolean | null, 
+/**
+ * The `PATH` that Steady runs with, which it finds Harnesses on. It is left out when Steady
+ * has none.
+ */
+path?: string | null, 
+/**
+ * The ids of the Harnesses whose own binary isn't on that `PATH`.
+ */
+missing_from_path: Array<string>, 
+/**
+ * Whether there is a GitHub login, from `GH_TOKEN` or `gh auth token`. It is only looked for
+ * while there are Projects, and left out otherwise.
+ */
+github_login?: boolean | null, 
+/**
+ * The network listener and the TLS in front of it. Left out until Steady reports on them.
+ */
+listener?: DoctorSection | null, 
+/**
+ * Web Push. Left out until Steady reports on it.
+ */
+web_push?: DoctorSection | null, };
+
+/**
+ * A part of a [`DoctorReport`] on one feature, which clients print as it is.
+ */
+export type DoctorSection = { 
+/**
+ * What to tell the user, line by line.
+ */
+lines: Array<string>, };
+
+/**
+ * Something in a [`DoctorReport`] that the user should fix.
+ */
+export type DoctorWarning = { 
+/**
+ * What it is about.
+ */
+kind: DoctorWarningKind, 
+/**
+ * What is wrong, and what to do, for people.
+ */
+message: string, };
+
+/**
+ * What a [`DoctorWarning`] is about.
+ *
+ * Later work may add kinds, so matches outside this crate need a wildcard arm.
+ */
+export type DoctorWarningKind = "lingering_off" | "settings_refused" | "github_login_missing";
+
+/**
+ * A 32-byte Ed25519 public key identifying a Device.
+ *
+ * On the wire it is 64 lowercase hex digits.
+ */
+export type Ed25519PublicKey = string;
 
 /**
  * A 64-byte Ed25519 signature over a handshake challenge.
@@ -336,7 +541,18 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range" | "unknown_holder" | "holder_kill_failed" | "unknown_device" | "unknown_pairing_code";
+
+/**
+ * Structured details attached to a [`RequestError`] for error codes that carry them.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type ErrorDetails = { "type": "background_work_running", 
+/**
+ * The Thread's running Background work entries that would stop with the process.
+ */
+background_work?: Array<BackgroundWork> | null, } | { "type": "unknown" };
 
 /**
  * One fuzzy file-path match returned by [`RequestBody::FileSearch`].
@@ -369,6 +585,14 @@ name: string,
  * Whether it is the Terminal's own shell (the process the holder started).
  */
 is_shell: boolean, };
+
+/**
+ * What a [`RequestBody::ThreadFreshSession`] does with Background work running on the Thread's
+ * process.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type FreshSessionBackgroundWork = "stop" | "keep";
 
 /**
  * Live git status for a Project's repository or a Thread's directory, published to the
@@ -554,6 +778,68 @@ client_kind: ClientKind,
  * How the client proves who it is.
  */
 auth: Auth, };
+
+/**
+ * A holder: the process that keeps one Harness or Terminal process alive while Steady is away.
+ */
+export type HolderInfo = { 
+/**
+ * Its id, which a [`holder_kill`](crate::request::RequestBody::HolderKill) names it by.
+ */
+id: string, 
+/**
+ * What it holds. It is left out for an orphan, which only its socket tells of.
+ */
+kind?: HolderKind | null, 
+/**
+ * What it runs for. It is left out for an orphan.
+ */
+owner?: HolderOwner | null, 
+/**
+ * The process id of its child. It is left out once the child has ended, and while nothing
+ * answers on the holder's socket.
+ */
+child_pid?: number | null, 
+/**
+ * The child's command line.
+ */
+command?: string | null, 
+/**
+ * The memory that the child has resident, in bytes, without that of its own children.
+ */
+rss_bytes?: number | null, 
+/**
+ * What has become of it.
+ */
+state: HolderState, };
+
+/**
+ * What a holder holds.
+ */
+export type HolderKind = "pipe" | "pty";
+
+/**
+ * What a holder runs for.
+ */
+export type HolderOwner = { "type": "thread", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "terminal", 
+/**
+ * The Terminal.
+ */
+terminal_id: TerminalId, } | { "type": "one_shot" };
+
+/**
+ * The signal that a [`holder_kill`](crate::request::RequestBody::HolderKill) sends.
+ */
+export type HolderSignal = "interrupt" | "terminate" | "kill" | "hangup";
+
+/**
+ * What has become of a holder.
+ */
+export type HolderState = "spawning" | "running" | "exited" | "lost" | "incompatible" | "orphan";
 
 /**
  * How large an image is, in pixels as they are stored, before any rotation that its metadata asks
@@ -972,6 +1258,19 @@ export type LayoutNode = PaneNode | SplitNode;
 export type LayoutVersion = 1;
 
 /**
+ * A Harness session that a Migration left out.
+ */
+export type LeftOutSession = { 
+/**
+ * The Harness's own id for it.
+ */
+session_id: string, 
+/**
+ * Why, for the user.
+ */
+reason: string, };
+
+/**
  * Whether a pull request can be merged into its base.
  *
  * Later work may add more, so matches outside this crate need a wildcard arm.
@@ -987,6 +1286,90 @@ export type MessageSender = { "type": "stead",
  * message's order. Empty when Steady only recognized the message in a Harness session.
  */
 reasons: Array<SteadReason>, };
+
+/**
+ * What a Migration found and did. A dry run's says what a real one would do.
+ */
+export type MigrationReport = { 
+/**
+ * What came of T3 Code's metadata.
+ */
+overlay: T3OverlayReport, 
+/**
+ * Each Harness home that was read.
+ */
+sources: Array<MigrationSource>, };
+
+/**
+ * What a Migration found and did in one Harness home.
+ */
+export type MigrationSource = { 
+/**
+ * The Harness's id.
+ */
+harness: string, 
+/**
+ * The directory that was read.
+ */
+home: string, 
+/**
+ * The slug of the Harness profile that its new Threads run under.
+ */
+profile: string, 
+/**
+ * The Threads made for its sessions.
+ */
+new_threads: number, 
+/**
+ * The Thread log items that its sessions' new records came to, in Threads there were already.
+ */
+records_appended: number, 
+/**
+ * How often a session turned up once more: in this home after another, or in T3's store as
+ * well as in this home. Each session still counts once.
+ */
+duplicates_collapsed: number, 
+/**
+ * The sessions left for a later run, because a program is writing to them.
+ */
+being_written: number, 
+/**
+ * The sessions left out because nothing was said in them, or nothing yet since they were
+ * forked.
+ */
+empty: number, 
+/**
+ * The sessions whose conversation can't be read, such as agy's without a transcript.
+ */
+flagged?: Array<LeftOutSession> | null, 
+/**
+ * The sessions that weren't brought in, or not to their end, for another reason. A later run
+ * tries again.
+ */
+skipped?: Array<LeftOutSession> | null, 
+/**
+ * The T3 threads none of whose sessions were found, where the homes of all their Harnesses were
+ * read.
+ */
+missing_content?: Array<MissingContent> | null, 
+/**
+ * Why nothing of this home was brought in, if it couldn't be read, or if its Harness profile
+ * couldn't be made.
+ */
+failed?: string | null, };
+
+/**
+ * A T3 thread whose Harness sessions weren't found. T3's own copy of them is never read.
+ */
+export type MissingContent = { 
+/**
+ * T3's id for the thread.
+ */
+thread_id: string, 
+/**
+ * Its title in T3.
+ */
+title: string, };
 
 /**
  * A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
@@ -1067,6 +1450,32 @@ export type Nonce = string;
 export type NoticeLevel = "info" | "warning" | "error";
 
 /**
+ * Whether one way of showing notifications works.
+ */
+export type NotificationBackend = { 
+/**
+ * What shows the notifications.
+ */
+name: string, 
+/**
+ * Whether that works.
+ */
+state: NotificationBackendState, };
+
+/**
+ * The state of a [`NotificationBackend`].
+ */
+export type NotificationBackendState = { "type": "connecting" } | { "type": "ready", 
+/**
+ * What is on the other side, such as a notification server's name and version.
+ */
+server: string, } | { "type": "unavailable", 
+/**
+ * Why, for people.
+ */
+reason: string, };
+
+/**
  * The user clicked a notification.
  */
 export type NotificationClicked = { 
@@ -1131,9 +1540,80 @@ layouts: { [key in ThreadId]: ThreadLayout }, };
 export type Origin = "live" | "external" | "migrated";
 
 /**
+ * A pairing code that a new Device can still pair with. The code itself isn't in it: Steady tells
+ * it only to the client that mints it.
+ */
+export type OutstandingPairingCode = { 
+/**
+ * The id that names the code without giving it away.
+ */
+id: Ulid, 
+/**
+ * When it was minted.
+ */
+minted_at: Timestamp, 
+/**
+ * When it stops working.
+ */
+expires_at: Timestamp, };
+
+/**
  * One of Stead's pages.
  */
 export type Page = "workflows" | "pull_requests" | "issues" | "usage";
+
+/**
+ * What a new Device sends to pair, in [`Auth::Pair`].
+ */
+export type PairAuth = { 
+/**
+ * The code, which a client that Steady trusts has minted.
+ */
+code: PairingCode, 
+/**
+ * The new Device's Ed25519 public key.
+ */
+public_key: Ed25519PublicKey, 
+/**
+ * What to call the new Device.
+ */
+device_name: DeviceName, 
+/**
+ * The Ed25519 signature over [`pair_auth_challenge`].
+ */
+signature: Ed25519Signature, };
+
+/**
+ * A one-time code that lets a new Device pair.
+ *
+ * On the wire it is 8 uppercase Crockford base32 characters, such as `7K3M9QXZ`. Its `Debug` form
+ * doesn't give it away.
+ */
+export type PairingCode = string;
+
+/**
+ * Names a pairing code to revoke.
+ */
+export type PairingCodeRef = { "type": "id", 
+/**
+ * The [`OutstandingPairingCode::id`].
+ */
+id: Ulid, } | { "type": "code", 
+/**
+ * The code.
+ */
+code: PairingCode, };
+
+/**
+ * The link that a new Device pairs with:
+ * `https://<route-host>/pair#env=<environment-id>&code=<code>`.
+ *
+ * The code is in the fragment, which a browser never sends, so it reaches no server's or proxy's
+ * log. The client checks that the `server_hello` it gets has the link's Environment id before it
+ * sends anything, with
+ * [`with_pinned_environment_id`](crate::client::ClientConfig::with_pinned_environment_id).
+ */
+export type PairingLink = string;
 
 /**
  * A Pane, showing one Terminal.
@@ -1213,6 +1693,13 @@ export type ProfileSlug = string;
  * How a Thread's context came along when it switched Harness profile.
  */
 export type ProfileSwitch = "native" | "handoff";
+
+/**
+ * When a profile switch takes effect while Background work runs on the Thread's process.
+ *
+ * Later work may add variants, so matches outside this crate need a wildcard arm.
+ */
+export type ProfileSwitchTiming = "now" | "when_finished";
 
 /**
  * A Project's metadata: one git repository on an Environment.
@@ -1566,7 +2053,7 @@ server_build: Build,
 /**
  * Which side to upgrade so the builds match.
  */
-upgrade: Upgrade, } | { "type": "auth_failed" } | { "type": "device_revoked" } | { "type": "local_auth_not_allowed" };
+upgrade: Upgrade, } | { "type": "auth_failed" } | { "type": "device_revoked" } | { "type": "pairing_code_invalid" } | { "type": "local_auth_not_allowed" };
 
 /**
  * A request from the client.
@@ -1851,11 +2338,29 @@ thread_id: ThreadId,
 /**
  * What to change.
  */
-options: ThreadOptions, } | { "type": "thread_fresh_session", 
+options: ThreadOptions, 
+/**
+ * What to do when switching profile while Background work runs on the current process.
+ * Without this, Steady refuses with [`ErrorCode::BackgroundWorkRunning`].
+ */
+on_background_work?: ProfileSwitchTiming | null, } | { "type": "thread_apply_profile_settings", 
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "thread_fork", 
+thread_id: ThreadId, } | { "type": "thread_cancel_profile_switch", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "thread_fresh_session", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * What to do when Background work runs on the current process. Without this, Steady
+ * refuses with [`ErrorCode::BackgroundWorkRunning`].
+ */
+on_background_work?: FreshSessionBackgroundWork | null, } | { "type": "thread_fork", 
 /**
  * The Thread to fork from.
  */
@@ -1965,6 +2470,21 @@ thread_id: ThreadId, } | { "type": "worktree_prune",
 /**
  * Preview what would be removed and why each remaining Worktree is kept, without
  * deleting anything.
+ */
+dry_run?: boolean | null, } | { "type": "migration_run", 
+/**
+ * The ids of the Harnesses whose sessions to bring in: `claude`, `pi`, `agy`, `codex`,
+ * `gemini`, `opencode` or `copilot`. All of them without any. Another one is refused with
+ * [`ErrorCode::UnknownHarness`].
+ */
+harnesses?: Array<string> | null, 
+/**
+ * Whether what T3 Code on this machine knows about the sessions decides their Threads'
+ * titles, Projects and more.
+ */
+t3_overlay: boolean, 
+/**
+ * Whether to change nothing, and only report what a run would do.
  */
 dry_run?: boolean | null, } | { "type": "thread_link", 
 /**
@@ -2079,7 +2599,15 @@ value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove",
 /**
  * Its name.
  */
-name: string, } | { "type": "harness_list" } | { "type": "profile_sign_in", 
+name: string, } | { "type": "harness_list" } | { "type": "doctor" } | { "type": "holders_list" } | { "type": "holder_kill", 
+/**
+ * The holder, as a [`HolderInfo::id`] names it.
+ */
+holder_id: string, 
+/**
+ * The signal to send.
+ */
+signal: HolderSignal, } | { "type": "profile_sign_in", 
 /**
  * The profile's slug.
  */
@@ -2163,7 +2691,19 @@ object: ViewedObject, } | { "type": "usage_report" } & UsageReportRequest | { "t
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
-path: string, } | { "type": "unsupported" };
+path: string, } | { "type": "steady_stop", 
+/**
+ * Whether to stop every running holder too. Defaults to `false`.
+ */
+all?: boolean | null, } | { "type": "pair_mint" } | { "type": "devices_list" } | { "type": "device_revoke", 
+/**
+ * The Device.
+ */
+device_id: Ulid, } | { "type": "pair_code_revoke", 
+/**
+ * Which code.
+ */
+pairing_code: PairingCodeRef, } | { "type": "unsupported" };
 
 /**
  * Why a request failed: a code for programs and a message for people.
@@ -2176,7 +2716,12 @@ code: ErrorCode,
 /**
  * What went wrong, for people rather than programs.
  */
-message: string, };
+message: string, 
+/**
+ * Structured details for error codes that carry them, such as
+ * [`ErrorCode::BackgroundWorkRunning`].
+ */
+details?: ErrorDetails | null, };
 
 /**
  * The answer to an item that waited on the user: an approval request or a question.
@@ -2297,7 +2842,7 @@ outcome: WithdrawalOutcome, } | { "type": "thread_queue_edited" } | { "type": "t
 /**
  * The Thread as it is now.
  */
-thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_forked", 
+thread: Thread, } | { "type": "thread_profile_settings_applied" } | { "type": "thread_profile_switch_cancelled" } | { "type": "thread_fresh_session_started" } | { "type": "thread_forked", 
 /**
  * The new forked Thread.
  */
@@ -2342,7 +2887,15 @@ kept: Array<KeptWorktree>,
  * Hidden `refs/stead/pulls/<n>` refs deleted by this sweep (or that would be deleted in
  * a dry run).
  */
-pruned_pull_refs: Array<PrunedPullRef>, } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+pruned_pull_refs: Array<PrunedPullRef>, } | { "type": "migration_ran", 
+/**
+ * Whether this was a dry run, which changed nothing.
+ */
+dry_run?: boolean | null, 
+/**
+ * What it found and did.
+ */
+report: MigrationReport, } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -2374,7 +2927,15 @@ names: Array<string>, } | { "type": "secret_removed" } | { "type": "harness_list
  * Every Harness: the ones with an adapter of their own first, then the others that speak
  * ACP, and last the plain `acp` one.
  */
-harnesses: Array<HarnessInfo>, } | { "type": "profile_sign_in_started", 
+harnesses: Array<HarnessInfo>, } | { "type": "doctor", 
+/**
+ * What Steady found.
+ */
+report: DoctorReport, } | { "type": "holders_list", 
+/**
+ * The holders that Steady knows, in the order of their ids, and then the orphans.
+ */
+holders: Array<HolderInfo>, } | { "type": "holder_killed" } | { "type": "profile_sign_in_started", 
 /**
  * The sign-in Terminal's id.
  */
@@ -2410,7 +2971,37 @@ deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view
 /**
  * The aggregated Cost & tokens report for this Environment.
  */
-report: UsageReport, } | { "type": "steady_restarted" };
+report: UsageReport, } | { "type": "steady_restarted" } | { "type": "steady_stopping" } | { "type": "pair_minted", 
+/**
+ * The id that names the code from here on, as in [`ResponseBody::DevicesList`].
+ */
+code_id: Ulid, 
+/**
+ * The code. It works once.
+ */
+code: PairingCode, 
+/**
+ * When the code stops working,
+ * [`PAIRING_CODE_LIFETIME`](crate::pairing::PAIRING_CODE_LIFETIME) after it was minted.
+ */
+expires_at: Timestamp, 
+/**
+ * The Environment that the new Device pairs with.
+ */
+environment_id: Ulid, 
+/**
+ * The link that carries all of it. There is none when Steady knows no address that others
+ * can reach it at.
+ */
+link?: PairingLink | null, } | { "type": "devices_list", 
+/**
+ * Every paired Device that hasn't been revoked.
+ */
+devices: Array<Device>, 
+/**
+ * Every pairing code that a new Device can still pair with.
+ */
+pairing_codes: Array<OutstandingPairingCode>, } | { "type": "device_revoked" } | { "type": "pair_code_revoked" };
 
 /**
  * What a pull request's reviews come to.
@@ -2467,9 +3058,18 @@ environment_id: Ulid,
  */
 capabilities: Array<string>, 
 /**
- * A fresh nonce for this connection, which network auth signs (M3).
+ * A fresh nonce for this connection, which network auth signs.
  */
 nonce: Nonce, };
+
+/**
+ * How Steady was started, which decides what can end it along with a login session.
+ */
+export type ServicePlacement = { "type": "systemd", 
+/**
+ * The unit, such as a `.service` or a transient `.scope`.
+ */
+unit: string, } | { "type": "setsid" };
 
 /**
  * One change to `steady.toml`. Comments, the order of the settings and everything else in the
@@ -2669,6 +3269,32 @@ size: TerminalSize, } | { "type": "unsupported" };
 export type SubagentId = string;
 
 /**
+ * What came of T3 Code's metadata in a Migration.
+ */
+export type T3OverlayReport = { "type": "used", 
+/**
+ * What in it couldn't be made sense of. Each text is fixed and quotes nothing.
+ */
+problems?: Array<T3Problem> | null, } | { "type": "skipped", 
+/**
+ * Why, for the user.
+ */
+reason: string, } | { "type": "not_found" };
+
+/**
+ * Something in T3's store that couldn't be made sense of.
+ */
+export type T3Problem = { 
+/**
+ * What is wrong.
+ */
+problem: string, 
+/**
+ * How many times.
+ */
+count: number, };
+
+/**
  * A Tab other than the conversation Tab.
  */
 export type Tab = { 
@@ -2712,7 +3338,7 @@ signal: number, } | { "type": "spawn_failed",
 /**
  * Why it failed, for people rather than programs.
  */
-message: string, } | { "type": "holder_lost" } | { "type": "idle_timeout" } | { "type": "closed" };
+message: string, } | { "type": "holder_lost" } | { "type": "idle_timeout" } | { "type": "closed" } | { "type": "stopped_by_user" };
 
 /**
  * A Steady-assigned Terminal id.
@@ -3649,7 +4275,19 @@ thread_id: ThreadId, } | { "type": "project",
 /**
  * The Project.
  */
-project_id: ProjectId, } | { "type": "unsupported" };
+project_id: ProjectId, } | { "type": "subagent", 
+/**
+ * The parent Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Subagent.
+ */
+subagent_id: SubagentId, } | { "type": "terminal", 
+/**
+ * The Terminal.
+ */
+terminal_id: TerminalId, } | { "type": "needs_you" } | { "type": "settings" } | { "type": "unsupported" };
 
 /**
  * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is

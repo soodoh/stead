@@ -14,6 +14,7 @@ use super::tabs::NEEDS_NEWER;
 use super::terminal_popup::PopupPlace;
 use super::{App, Effect, PaneState};
 use crate::keymap::{KeyCommand, OnExit, RunIn};
+use crate::text::shell_quoted;
 
 /// The name of the file that `prefix E` gives the editor.
 const SCROLLBACK_FILE: &str = "scrollback.txt";
@@ -63,7 +64,7 @@ impl Launch {
         let mut command = format!(r#"exec /bin/sh -c 'eval "{expansion} \"\$@\""' sh"#);
         for argument in arguments {
             command.push(' ');
-            command.push_str(&quoted(argument));
+            command.push_str(&shell_quoted(argument));
         }
         Self {
             command,
@@ -102,21 +103,6 @@ impl Launch {
             ..TerminalOpen::default()
         }
     }
-}
-
-/// `word` as one word of a command line, for a POSIX shell and for fish alike.
-fn quoted(word: &str) -> String {
-    let mut quoted = String::from("'");
-    for character in word.chars() {
-        match character {
-            // Between quotes, only fish would take it for an escape.
-            '\\' => quoted.push_str(r"'\\'"),
-            '\'' => quoted.push_str(r"'\''"),
-            other => quoted.push(other),
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 /// The end of `text`, as much as an input file holds, from the start of a line.

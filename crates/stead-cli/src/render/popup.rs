@@ -89,10 +89,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         } => {
             let picker = Picker::new(view, *kind, query, selected.as_ref(), area);
             let title = match kind {
-                PickerKind::Threads => "Threads",
-                PickerKind::Projects => "Projects",
-                PickerKind::Commands => "Command Palette",
-                PickerKind::Files => "Files",
+                PickerKind::Threads => match view.picker_environment {
+                    Some(env) => format!("Threads ({env})"),
+                    None => "Threads".to_owned(),
+                },
+                PickerKind::Projects => "Projects".to_owned(),
+                PickerKind::Commands => "Command Palette".to_owned(),
+                PickerKind::Files => "Files".to_owned(),
             };
             let footer_text = if *kind == PickerKind::Files {
                 "Enter edits · file:line · Esc closes"
@@ -101,7 +104,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             } else {
                 "Enter opens · Esc closes"
             };
-            draw_frame(frame, picker.outer, title, footer_text);
+            draw_frame(frame, picker.outer, &title, footer_text);
             let inner = inside(picker.outer);
             let room = usize::from(inner.width).saturating_sub(3);
             // The end of a long query is what is being typed.

@@ -14,7 +14,14 @@ use super::{Harness, Location, Problems, ProviderInstance, count, expand_home};
 
 /// The drivers Stead has a Harness for that T3 has an instance of, under the driver's name,
 /// without being told.
-const DEFAULT_INSTANCES: [&str; 5] = ["antigravity", "claudeAgent", "codex", "opencode", "pi"];
+const DEFAULT_INSTANCES: [&str; 6] = [
+    "antigravity",
+    "claudeAgent",
+    "codex",
+    "githubCopilot",
+    "opencode",
+    "pi",
+];
 
 /// A Project's settings only turn these instances on or off, so they aren't read.
 #[derive(Default, Deserialize)]

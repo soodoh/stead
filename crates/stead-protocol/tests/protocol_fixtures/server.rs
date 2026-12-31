@@ -9,16 +9,17 @@ use stead_protocol::Timestamp;
 use stead_protocol::codec::Frame;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::handshake::Build;
+use stead_protocol::pairing::{PairingCode, PairingCodeRef};
 use stead_protocol::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
     DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
-    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, NewDevice, Output,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, ServerConfig, ServerSession, StoredPairingCode, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -26,7 +27,8 @@ use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 use stead_protocol::{Nonce, Ulid};
 
 use crate::script::{
-    Action, Hex, ListenerSetup, PolicyAnswer, Script, Step, TerminalSetup, ThreadLogSetup,
+    Action, Hex, ListenerSetup, PairingCodeSetup, PolicyAnswer, Script, Step, TerminalSetup,
+    ThreadLogSetup,
 };
 
 /// Steady core in memory: the hooks, answering as the script's setup says, and the
@@ -40,6 +42,10 @@ struct InMemorySteady {
 struct Storage {
     count: u64,
     devices: HashMap<Ulid, RegisteredDevice>,
+    pairing_codes: Vec<PairingCodeSetup>,
+    next_device_ids: VecDeque<Ulid>,
+    /// The Devices whose revocation the session hasn't been told of.
+    revocations: Vec<Ulid>,
     dedupe: HashMap<DedupeKey, RecordedResponse>,
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
     environment_index: Option<EnvironmentIndex>,
@@ -89,7 +95,55 @@ impl Terminal {
     }
 }
 
+impl PairingCodeSetup {
+    fn stored(&self) -> StoredPairingCode {
+        StoredPairingCode {
+            expires_at: self.expires_at,
+            wrong_attempts: self.wrong_attempts,
+            used: self.used,
+        }
+    }
+}
+
 impl Storage {
+    fn pairing_code(&mut self, code: &PairingCode) -> Option<&mut PairingCodeSetup> {
+        self.pairing_codes.iter_mut().find(|it| it.code == *code)
+    }
+
+    /// Revokes the Device and the pairing codes it minted.
+    fn revoke_device(&mut self, device_id: Ulid) -> Outcome {
+        let Some(device) = self.devices.get_mut(&device_id) else {
+            return Outcome::Error(RequestError::new(
+                ErrorCode::UnknownDevice,
+                "there is no such Device",
+            ));
+        };
+        device.revoked = true;
+        self.pairing_codes
+            .retain(|code| code.minted_by != Some(device_id));
+        self.revocations.push(device_id);
+        Outcome::Result(ResponseBody::DeviceRevoked)
+    }
+
+    fn revoke_pairing_code(&mut self, code: &PairingCodeRef, now: Timestamp) -> Outcome {
+        let named = |it: &PairingCodeSetup| match code {
+            PairingCodeRef::Id { id } => it.id == *id,
+            PairingCodeRef::Code { code } => it.code == *code,
+        };
+        let at = self
+            .pairing_codes
+            .iter()
+            .position(|it| named(it) && it.stored().is_outstanding(now));
+        let Some(at) = at else {
+            return Outcome::Error(RequestError::new(
+                ErrorCode::UnknownPairingCode,
+                "no such pairing code is outstanding",
+            ));
+        };
+        self.pairing_codes.remove(at);
+        Outcome::Result(ResponseBody::PairCodeRevoked)
+    }
+
     fn terminal(&mut self, terminal_id: &TerminalId) -> &mut Terminal {
         self.terminals
             .get_mut(terminal_id)
@@ -273,10 +327,10 @@ impl TerminalSource for InMemorySteady {
     ) -> Result<TerminalSnapshot, RequestError> {
         let mut storage = self.storage.borrow_mut();
         if !storage.terminals.contains_key(terminal_id) {
-            return Err(RequestError {
-                code: ErrorCode::UnknownTerminal,
-                message: "there is no such Terminal".to_owned(),
-            });
+            return Err(RequestError::new(
+                ErrorCode::UnknownTerminal,
+                "there is no such Terminal",
+            ));
         }
         storage.resize(terminal_id, size);
         let terminal = storage.terminal(terminal_id);
@@ -336,6 +390,42 @@ impl DeviceRegistry for InMemorySteady {
     }
 }
 
+impl PairingCodeStore for InMemorySteady {
+    fn pairing_code(&mut self, code: &PairingCode) -> Option<StoredPairingCode> {
+        let mut storage = self.storage.borrow_mut();
+        storage.pairing_code(code).map(|it| it.stored())
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, code: &PairingCode) {
+        if let Some(code) = self.storage.borrow_mut().pairing_code(code) {
+            code.wrong_attempts += 1;
+        }
+    }
+
+    fn pair_device(
+        &mut self,
+        code: &PairingCode,
+        device: NewDevice,
+        now: Timestamp,
+    ) -> Option<Ulid> {
+        let mut storage = self.storage.borrow_mut();
+        storage
+            .pairing_code(code)
+            .filter(|it| it.stored().is_outstanding(now))?
+            .used = true;
+        let device_id = storage
+            .next_device_ids
+            .pop_front()
+            .expect("the setup has an id for every Device that pairs");
+        let registered = RegisteredDevice {
+            public_key: device.public_key,
+            revoked: false,
+        };
+        storage.devices.insert(device_id, registered);
+        Some(device_id)
+    }
+}
+
 impl DedupeStore for InMemorySteady {
     fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
         self.storage.borrow().dedupe.get(key).cloned()
@@ -384,6 +474,10 @@ impl RequestHandler for InMemorySteady {
                 Outcome::Result(ResponseBody::TestIncremented {
                     count: storage.count,
                 })
+            }
+            RequestBody::DeviceRevoke { device_id } => storage.revoke_device(device_id),
+            RequestBody::PairCodeRevoke { pairing_code } => {
+                storage.revoke_pairing_code(&pairing_code, now)
             }
             other => storage
                 .outcomes
@@ -476,6 +570,14 @@ fn deliver_terminal_events(
     }
 }
 
+/// Tells the session of the Devices that have been revoked, as Steady core would after committing.
+fn deliver_revocations(storage: &RefCell<Storage>, session: &mut ServerSession<InMemorySteady>) {
+    let revocations = std::mem::take(&mut storage.borrow_mut().revocations);
+    for device_id in revocations {
+        session.device_revoked(device_id);
+    }
+}
+
 /// Plays `script` against a fresh server session, or says where it diverged.
 pub fn run(script: &Script) -> Result<(), String> {
     let setup = &script.setup.server;
@@ -509,6 +611,8 @@ pub fn run(script: &Script) -> Result<(), String> {
                 )
             })
             .collect(),
+        pairing_codes: script.setup.pairing_codes.clone(),
+        next_device_ids: script.setup.next_device_ids.iter().copied().collect(),
         thread_logs: script
             .setup
             .thread_logs
@@ -533,6 +637,11 @@ pub fn run(script: &Script) -> Result<(), String> {
         .chain(setup.next_nonces.iter().copied())
         .collect();
     let mut connect = || {
+        // The Views and the slow requests of the connection before are gone with it.
+        for terminal in storage.borrow_mut().terminals.values_mut() {
+            terminal.views.clear();
+        }
+        storage.borrow_mut().begun.clear();
         let nonce = nonces.pop_front().unwrap_or(setup.nonce);
         let steady = InMemorySteady {
             answer: script.setup.build_mismatch_policy,
@@ -543,6 +652,7 @@ pub fn run(script: &Script) -> Result<(), String> {
     let mut session = connect();
     let mut now = script.setup.now;
     let mut client_reads = true;
+    let mut closed = false;
 
     for (index, step) in script.steps.iter().enumerate() {
         // Line 1 is the setup.
@@ -550,6 +660,9 @@ pub fn run(script: &Script) -> Result<(), String> {
         let expected = match step {
             Step::Server { frame } => {
                 client_reads = true;
+                if std::mem::take(&mut closed) {
+                    session = connect();
+                }
                 Observed::Sent(frame.clone())
             }
             Step::ServerStream { stream_id, bytes } => {
@@ -566,6 +679,7 @@ pub fn run(script: &Script) -> Result<(), String> {
                 }
                 session.handle_frame(client_frame(step, line)?, now);
                 deliver_terminal_events(&storage, &mut session);
+                deliver_revocations(&storage, &mut session);
                 continue;
             }
             Step::ClientStopsReading => {
@@ -584,6 +698,18 @@ pub fn run(script: &Script) -> Result<(), String> {
             }
             Step::NotificationClicked { click } => {
                 session.notification_clicked(click.clone());
+                continue;
+            }
+            Step::OtherClientRevokesDevice { device_id } => {
+                let outcome = storage.borrow_mut().revoke_device(*device_id);
+                if let Outcome::Error(error) = outcome {
+                    return Err(format!("line {line}: {}", error.message));
+                }
+                deliver_revocations(&storage, &mut session);
+                continue;
+            }
+            Step::ServerCloseWithReason { reason } => {
+                session.close_with_reason(*reason);
                 continue;
             }
             Step::Append { thread_id, entries } => {
@@ -623,13 +749,9 @@ pub fn run(script: &Script) -> Result<(), String> {
             Step::Action {
                 action: Action::DropTransport,
             } => {
-                // Whatever the session still had to send is lost with the transport, and its
-                // Views are gone.
-                for terminal in storage.borrow_mut().terminals.values_mut() {
-                    terminal.views.clear();
-                }
-                storage.borrow_mut().begun.clear();
+                // Whatever the session still had to send is lost with the transport.
                 session = connect();
+                closed = false;
                 continue;
             }
             Step::Action {
@@ -660,7 +782,7 @@ pub fn run(script: &Script) -> Result<(), String> {
             output = session.poll_output();
         }
         match output.map(observe) {
-            Some(observed) if observed == expected => {}
+            Some(observed) if observed == expected => closed = observed == Observed::Closed,
             Some(observed) => {
                 return Err(format!(
                     "line {line}: expected {expected:?}, but the server did {observed:?}"

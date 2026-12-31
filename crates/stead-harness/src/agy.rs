@@ -74,6 +74,29 @@ use transcript::Record;
 /// `conversations/`, and `conversation_summaries.db`.
 pub const DATA_DIR: &str = "antigravity-cli";
 
+/// The argument of `agy acp` that names another directory than [`DATA_DIR`].
+pub const DATA_DIR_FLAG: &str = "--app-data-dir";
+
+/// The directory in its home that agy keeps everything in when it is launched with `args`: the last
+/// one that they name, or else [`DATA_DIR`]. A name that is no single directory counts for nothing,
+/// because Stead can't tell what is in there.
+pub fn data_dir(args: &[String]) -> &str {
+    let named = args.iter().enumerate().rev().filter_map(|(at, arg)| {
+        match arg.strip_prefix(DATA_DIR_FLAG)? {
+            "" => args.get(at + 1).map(String::as_str),
+            rest => rest.strip_prefix('='),
+        }
+    });
+    let is_name = |name: &&str| {
+        let mut parts = Path::new(name).components();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(_)), None)
+        )
+    };
+    named.into_iter().find(is_name).unwrap_or(DATA_DIR)
+}
+
 /// How recently a conversation's files must have changed for it to count as being written.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
 

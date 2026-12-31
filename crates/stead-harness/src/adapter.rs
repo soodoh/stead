@@ -21,7 +21,7 @@ use crate::capabilities::{
     Capabilities, HarnessVersion, NativeSessionSynthesis, TestedVersionRange,
 };
 use crate::command::{Attachment, Command, CommandId};
-use crate::event::{Event, EventKind};
+use crate::event::{BackgroundWorkId, Event, EventKind, SubagentScope};
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
     ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
@@ -477,6 +477,12 @@ pub trait Adapter: Sized {
     /// after a restart even when the Harness doesn't. An adapter without approvals or questions
     /// returns an empty list.
     fn open_requests(&self) -> Vec<Event>;
+
+    /// The id of the entry that a running Subagent has, or would get, in the
+    /// [Background work](EventKind::BackgroundWorkChanged) that the Harness reports.
+    fn work_of_subagent(&self, subagent: &SubagentScope) -> BackgroundWorkId {
+        BackgroundWorkId::new(subagent.as_str())
+    }
 
     /// Checks answers to an open question, so that Steady can refuse them before it records
     /// them. Whatever is wrong with them, the question stays open.

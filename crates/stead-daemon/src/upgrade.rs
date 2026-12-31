@@ -33,8 +33,10 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, Res
 use stead_protocol::server::{BuildMismatchDecision, DedupeKey};
 
 use crate::database::{Database, WriteTx, dedupe};
+use crate::keep_awake::Lease;
 use crate::listener;
 use crate::lock::InstanceLock;
+use crate::stop::Shutdown;
 
 pub mod descriptors;
 pub mod policy;
@@ -60,6 +62,8 @@ enum UpgradeError {
     OtherBuild(Build),
     /// This Steady has no listener yet to hand over.
     NotListening,
+    /// This Steady is already stopping and must not exec into a new process.
+    Stopping,
     /// `execve` failed.
     Exec(io::Error),
 }
@@ -77,6 +81,7 @@ impl fmt::Display for UpgradeError {
                 build.version, build.git_sha
             ),
             Self::NotListening => f.write_str("Steady is still starting"),
+            Self::Stopping => f.write_str("Steady is stopping"),
             Self::Exec(error) => write!(f, "cannot exec it: {error}"),
         }
     }
@@ -90,6 +95,8 @@ pub struct Upgrader {
     under_way: RwLock<()>,
     listener: OnceLock<UnixListener>,
     lock: InstanceLock,
+    awake: Lease,
+    shutdown: Option<Arc<Shutdown>>,
 }
 
 impl Upgrader {
@@ -99,7 +106,31 @@ impl Upgrader {
             under_way: RwLock::new(()),
             listener: OnceLock::new(),
             lock,
+            awake: Lease::default(),
+            shutdown: None,
         }
+    }
+
+    /// An upgrader that refuses to `execve` once `shutdown` has started.
+    pub fn with_shutdown(lock: InstanceLock, shutdown: Arc<Shutdown>) -> Self {
+        Self {
+            under_way: RwLock::new(()),
+            listener: OnceLock::new(),
+            lock,
+            awake: Lease::default(),
+            shutdown: Some(shutdown),
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.is_stopping())
+    }
+
+    /// What keeps the machine awake.
+    pub(crate) fn awake(&self) -> &Lease {
+        &self.awake
     }
 
     /// Takes over the listener that Steady accepts connections from. It is called once.
@@ -148,6 +179,7 @@ impl Upgrader {
         let failed = Outcome::Error(RequestError {
             code: ErrorCode::RestartFailed,
             message: format!("cannot restart into {}: {error}", target.display()),
+            details: None,
         });
         database.write(move |tx| {
             dedupe::record(tx, &key, now, &failed)?;
@@ -213,8 +245,16 @@ impl Upgrader {
     fn begin(&self) -> Result<RwLockWriteGuard<'_, ()>, UpgradeError> {
         let deadline = Instant::now() + PATIENCE;
         loop {
+            if self.is_stopping() {
+                return Err(UpgradeError::Stopping);
+            }
             match self.under_way.try_write() {
-                Ok(guard) => return Ok(guard),
+                Ok(guard) => {
+                    if self.is_stopping() {
+                        return Err(UpgradeError::Stopping);
+                    }
+                    return Ok(guard);
+                }
                 Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
                 Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
                     return Err(UpgradeError::Busy);
@@ -269,6 +309,9 @@ impl Upgrader {
     /// Replaces this process with `target`, of build `build`, and returns why it couldn't.
     /// Nothing else may be under way.
     fn exec(&self, target: &Path, build: &Build) -> UpgradeError {
+        if self.is_stopping() {
+            return UpgradeError::Stopping;
+        }
         let Some(listener) = self.listener.get() else {
             return UpgradeError::NotListening;
         };
@@ -278,6 +321,8 @@ impl Upgrader {
             git_sha = build.git_sha,
             "upgrading in place"
         );
+        // The new Steady has this pid, so it couldn't tell that the child is there.
+        let _asleep = self.awake.suspend();
         match descriptors::exec_serve(target, self.lock.as_fd(), listener.as_fd()) {
             Ok(never) => match never {},
             Err(error) => UpgradeError::Exec(error),
@@ -293,6 +338,7 @@ pub fn check(body: &RequestBody) -> Option<RequestError> {
     (!Path::new(path).is_absolute()).then(|| RequestError {
         code: ErrorCode::InvalidSteadyPath,
         message: "the path of the `steady` to run is empty or isn't absolute".to_owned(),
+        details: None,
     })
 }
 

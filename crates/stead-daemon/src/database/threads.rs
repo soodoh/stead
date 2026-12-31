@@ -8,7 +8,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
-    THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadParent, ThreadState,
+    THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadOptions, ThreadParent, ThreadState,
     UsageLimitResume,
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
@@ -27,7 +27,7 @@ pub enum TitleSource {
 }
 
 impl TitleSource {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Generated => "generated",
@@ -112,10 +112,10 @@ pub struct TitleState {
 }
 
 use super::attachments::{self, UsedBy};
-use super::harness_sessions::SessionStart;
+use super::harness_sessions::{self, SessionStart};
 use super::thread_log::{from_sql, to_sql};
 use super::{
-    WriteTx, environment_index, get_timestamp, json, links, open_items, search, terminals,
+    WriteTx, environment_index, get_timestamp, holders, json, links, open_items, search, terminals,
     usage_limit_resumes, worktrees,
 };
 use crate::needs_you::{self, Owner};
@@ -148,6 +148,8 @@ pub struct ThreadMetadata {
     pub pr_close_cancelled_at: Option<Timestamp>,
     /// Whether #84's end-of-step archive hook asked to archive this Thread once blockers clear.
     pub pending_step_archive: bool,
+    /// A profile switch waiting for the Thread's Background work to finish, if any.
+    pub pending_profile_switch: Option<ThreadOptions>,
 }
 
 /// Selects the columns that [`decode`] reads.
@@ -246,7 +248,7 @@ pub fn metadata(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
                  plan_mode, parent, model_options, owner_activity_at, resets_at,
                  pinned, archived_at, draft, read_seq, pr_close_cancelled_at, pending_step_archive,
-                 draft_attachments
+                 draft_attachments, pending_profile_switch
              FROM threads WHERE id = ?1",
         )?
         .query_row([thread_id.as_str()], |row| {
@@ -262,6 +264,7 @@ pub fn metadata(
                 pr_close_cancelled_at: get_optional_timestamp(row, 18)?,
                 pending_step_archive: row.get(19)?,
                 draft_attachments: json::get(row, 20)?,
+                pending_profile_switch: json::get_optional(row, 21)?,
             })
         })
         .optional()
@@ -285,10 +288,14 @@ pub fn all_ids(connection: &Connection) -> rusqlite::Result<Vec<ThreadId>> {
         .collect()
 }
 
-/// The ids of every Thread under `profile`, oldest first.
+/// The ids of every Thread under `profile` or with a waiting switch to `profile`, oldest first.
 pub fn ids_by_profile(connection: &Connection, profile: &str) -> rusqlite::Result<Vec<ThreadId>> {
     connection
-        .prepare_cached("SELECT id FROM threads WHERE profile = ?1 ORDER BY position")?
+        .prepare_cached(
+            "SELECT id FROM threads
+             WHERE profile = ?1 OR pending_profile_switch ->> '$.profile' = ?1
+             ORDER BY position",
+        )?
         .query_map([profile], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
         .collect()
 }
@@ -607,6 +614,28 @@ pub fn state(
         .optional()
 }
 
+/// Whether a Turn runs, or is about to, in any Thread, or a Harness has Background work.
+pub fn is_agent_working(connection: &Connection) -> rusqlite::Result<bool> {
+    let has_working = connection
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM threads WHERE state = ?1)")?
+        .query_row([json::encode(&ThreadState::Working)?], |row| row.get(0))?;
+    if has_working {
+        return Ok(true);
+    }
+    // A Turn that waits for an answer still runs, and Background work goes on after its Turn.
+    // Both need a process, so only the Threads with one are looked into.
+    for holder in holders::open_for_threads(connection)? {
+        let Some(thread_id) = holder.thread_id() else {
+            continue;
+        };
+        let mapping = harness_sessions::mapping(connection, thread_id).optional()?;
+        if mapping.is_some_and(|it| it.is_working_visible() || it.has_background_work()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Records what a Thread is doing now. While its Worktree's setup has failed, that is
 /// [`SetupFailed`](ThreadState::SetupFailed), unless something else waits on the user.
 pub fn set_state(
@@ -652,10 +681,62 @@ pub fn set_options(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()
     Ok(())
 }
 
-/// Moves every Thread under the profile `from` to `to`, its new slug.
+/// Moves every Thread under the profile `from` to `to`, its new slug, including any waiting
+/// profile switch targeting `from`.
 pub fn rename_profile(tx: &mut WriteTx<'_>, from: &str, to: &str) -> rusqlite::Result<()> {
     tx.prepare_cached("UPDATE threads SET profile = ?2 WHERE profile = ?1")?
         .execute([from, to])?;
+    tx.prepare_cached(
+        "UPDATE threads
+         SET pending_profile_switch = json_set(pending_profile_switch, '$.profile', ?2)
+         WHERE pending_profile_switch ->> '$.profile' = ?1",
+    )?
+    .execute([from, to])?;
+    Ok(())
+}
+
+/// The profile switch waiting for a Thread's Background work to finish, if any.
+pub fn pending_profile_switch(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<ThreadOptions>> {
+    connection
+        .prepare_cached("SELECT pending_profile_switch FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| json::get_optional(row, 0))
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Stores or clears a profile switch waiting for a Thread's Background work to finish.
+pub fn set_pending_profile_switch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    options: Option<&ThreadOptions>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET pending_profile_switch = ?2 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), json::encode_optional(options)?,])?;
+    Ok(())
+}
+
+/// Whether a Thread's agent goes on by itself after any Background work is lost, and not only
+/// Subagents.
+pub fn resume_any_lost_work(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT resume_any_lost_work FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
+/// Sets [`resume_any_lost_work`], for a Delegated thread or a workflow step's Thread (M4).
+pub fn set_resume_any_lost_work(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    enabled: bool,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET resume_any_lost_work = ?2 WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), enabled])?;
     Ok(())
 }
 
@@ -1052,6 +1133,7 @@ pub fn delete_with_options(
         "outbox",
         "thread_queue",
         "stead_messages",
+        "migrated_subagents",
         "harness_sessions",
         "thread_log",
         "turn_ends",

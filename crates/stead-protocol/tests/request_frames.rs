@@ -2,7 +2,6 @@
 //! error. Also of the record that says what is wrong with Steady's settings.
 
 use serde_json::{Value, json};
-use stead_protocol::ControlFrame;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
     ErrorCode, Outcome, Page, Request, RequestBody, RequestError, Response, ResponseBody,
@@ -11,7 +10,9 @@ use stead_protocol::request::{
 use stead_protocol::settings::{
     SecretText, SettingsEdit, SettingsRevision, SettingsScope, SettingsStatus,
 };
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::terminal::TerminalId;
+use stead_protocol::thread_log::{SubagentId, ThreadId};
+use stead_protocol::{CloseReason, ControlFrame};
 
 /// Asserts that `frame` is exactly `golden` on the wire, both ways.
 fn assert_golden(frame: ControlFrame, golden: Value) {
@@ -410,6 +411,109 @@ fn view_activity_and_view_close_carry_threads_and_projects() {
 }
 
 #[test]
+fn view_activity_and_view_close_carry_subagent_terminal_needs_you_and_settings() {
+    let thread_id = ThreadId::new("01HF7YAT00TESTTHREAD000000");
+    let subagent_id = SubagentId::new("01HF7YAT00TESTSUBAGENT0000");
+    let terminal_id = TerminalId::new("01HF7YAT00TESTTERMINAL0000");
+    for (object, golden_object) in [
+        (
+            ViewedObject::Subagent {
+                thread_id,
+                subagent_id,
+            },
+            json!({
+                "type": "subagent",
+                "thread_id": "01HF7YAT00TESTTHREAD000000",
+                "subagent_id": "01HF7YAT00TESTSUBAGENT0000",
+            }),
+        ),
+        (
+            ViewedObject::Terminal { terminal_id },
+            json!({ "type": "terminal", "terminal_id": "01HF7YAT00TESTTERMINAL0000" }),
+        ),
+        (ViewedObject::NeedsYou, json!({ "type": "needs_you" })),
+        (ViewedObject::Settings, json!({ "type": "settings" })),
+    ] {
+        assert_request(
+            RequestBody::ViewActivity {
+                object: object.clone(),
+                focused: true,
+                last_input: "2026-12-24T12:00:00.000Z".parse().unwrap(),
+            },
+            false,
+            json!({
+                "type": "view_activity",
+                "object": golden_object,
+                "focused": true,
+                "last_input": "2026-12-24T12:00:00.000Z",
+            }),
+        );
+        assert_request(
+            RequestBody::ViewClose { object },
+            false,
+            json!({
+                "type": "view_close",
+                "object": golden_object,
+            }),
+        );
+    }
+}
+
+#[test]
+fn view_activity_and_view_close_are_dropped_while_disconnected() {
+    use stead_protocol::Nonce;
+    use stead_protocol::client::{ClientConfig, ClientSession};
+    use stead_protocol::handshake::{Build, ClientKind, ServerHello};
+
+    let build = Build {
+        version: "0.1.0".to_owned(),
+        git_sha: "0000000000000000000000000000000000000000".to_owned(),
+    };
+    let mut session = ClientSession::new(ClientConfig::local(build.clone(), ClientKind::Stead));
+    // While disconnected, view_activity and view_close are never queued for the next connection.
+    session.request(
+        RequestBody::ViewActivity {
+            object: ViewedObject::NeedsYou,
+            focused: true,
+            last_input: "2026-12-24T12:00:00.000Z".parse().unwrap(),
+        },
+        None,
+    );
+    session.request(
+        RequestBody::ViewClose {
+            object: ViewedObject::Settings,
+        },
+        None,
+    );
+    session.connected();
+    session.handle_frame(stead_protocol::codec::Frame::Control(
+        ControlFrame::ServerHello(ServerHello {
+            protocol_major: stead_protocol::handshake::PROTOCOL_MAJOR,
+            build,
+            environment_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+            capabilities: Default::default(),
+            nonce: Nonce::from_bytes([1; Nonce::LEN]),
+        }),
+    ));
+    let _ = std::iter::from_fn(|| session.poll_output()).count();
+    session.handle_frame(stead_protocol::codec::Frame::Control(
+        ControlFrame::Welcome { device_id: None },
+    ));
+    let sent: Vec<_> = std::iter::from_fn(|| session.poll_output())
+        .filter_map(|out| match out {
+            stead_protocol::client::Output::Send(stead_protocol::codec::Frame::Control(
+                ControlFrame::Request(req),
+            )) => Some(req.body),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "expected no stale view requests, got {sent:?}"
+    );
+}
+
+#[test]
 fn a_settings_status_says_what_is_wrong_and_where() {
     let status = SettingsStatus {
         file: "/home/me/.config/stead/steady.toml".to_owned(),
@@ -444,10 +548,7 @@ fn a_response_carries_the_request_id_and_a_typed_error() {
         assert_golden(
             ControlFrame::Response(Response {
                 id: 9,
-                outcome: Outcome::Error(RequestError {
-                    code,
-                    message: "why".to_owned(),
-                }),
+                outcome: Outcome::Error(RequestError::new(code, "why")),
             }),
             json!({
                 "type": "response",
@@ -456,4 +557,37 @@ fn a_response_carries_the_request_id_and_a_typed_error() {
             }),
         );
     }
+}
+
+#[test]
+fn steady_stop_and_close_frame_wire_shapes() {
+    assert_request(
+        RequestBody::SteadyStop { all: false },
+        true,
+        json!({ "type": "steady_stop" }),
+    );
+    assert_request(
+        RequestBody::SteadyStop { all: true },
+        true,
+        json!({ "type": "steady_stop", "all": true }),
+    );
+    assert_result(
+        ResponseBody::SteadyStopping,
+        json!({ "type": "steady_stopping" }),
+    );
+    assert_golden(
+        ControlFrame::Close {
+            reason: CloseReason::StoppedOnRequest,
+        },
+        json!({ "type": "close", "reason": "stopped_on_request" }),
+    );
+    // An unknown close reason from a newer Steady decodes as Unsupported.
+    let unknown: ControlFrame =
+        serde_json::from_value(json!({ "type": "close", "reason": "maintenance" })).unwrap();
+    assert_eq!(
+        unknown,
+        ControlFrame::Close {
+            reason: CloseReason::Unsupported,
+        }
+    );
 }

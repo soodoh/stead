@@ -37,9 +37,10 @@ pub mod adapter;
 pub mod catch_up;
 pub(crate) mod incompatible;
 mod ingest;
-pub use ingest::settle_stopped;
+pub(crate) use ingest::Ids;
 #[cfg(test)]
 pub(crate) use ingest::{ProcessEnd, end_process, record_events};
+pub use ingest::{settle_stopped, settle_stopped_by_user};
 mod launch;
 pub use launch::{can_resume, sign_in};
 pub(crate) use launch::{direct_command, stage as stage_state_file, write_home_files};
@@ -273,6 +274,17 @@ impl Supervisor {
                     None => self.start_runner(thread_id, None),
                 },
                 Event::SettingsChanged => {
+                    let profiles = self.context.profiles.current();
+                    let now = (self.context.clock)();
+                    if let Err(error) = self.context.database.write(move |tx| {
+                        crate::harnesses::replacement::clear_obsolete_replace_now(tx, &profiles)?;
+                        crate::threads::index::publish_all(tx, &profiles, now)
+                    }) {
+                        tracing::error!(
+                            %error,
+                            "cannot republish Threads after settings changed"
+                        );
+                    }
                     for runner in self.runners.values() {
                         runner.control.settings_changed();
                     }

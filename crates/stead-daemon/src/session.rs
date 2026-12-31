@@ -9,14 +9,16 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
 use stead_protocol::handshake::Build;
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::request::{
     ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
 };
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, DeviceRegistry,
-    EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, TerminalSnapshot,
-    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, NewDevice,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, StoredPairingCode, TerminalSnapshot, TerminalSource, TerminalViewId,
+    ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::settings::SettingsEdit;
 use stead_protocol::stream::Cursor;
@@ -29,14 +31,17 @@ use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
+use crate::diagnostics::Diagnostics;
 use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
 use crate::harnesses::catch_up;
+use crate::migration::{self, MigrationRequest};
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
+use crate::stop::Shutdown;
 use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
 use crate::threads::{self, NewThread, NewThreadDefaults, RewindPoint, Withdrawal};
@@ -119,17 +124,27 @@ impl Requests for SteadyRequests {
                     title,
                     options: options.map(|it| *it).unwrap_or_default(),
                     defaults: NewThreadDefaults::All,
+                    resume_any_lost_work: false,
                 },
                 repo,
                 profiles,
                 now,
             ),
-            RequestBody::ThreadSetOptions { thread_id, options } => {
-                threads::set_options(tx, &thread_id, options, profiles, now)
+            RequestBody::ThreadSetOptions {
+                thread_id,
+                options,
+                on_background_work,
+            } => threads::set_options(tx, &thread_id, options, on_background_work, profiles, now),
+            RequestBody::ThreadApplyProfileSettings { thread_id } => {
+                threads::apply_profile_settings(tx, &thread_id, profiles, now)
             }
-            RequestBody::ThreadFreshSession { thread_id } => {
-                threads::start_fresh_session(tx, &thread_id, profiles, now)
+            RequestBody::ThreadCancelProfileSwitch { thread_id } => {
+                threads::cancel_profile_switch(tx, &thread_id, profiles, now)
             }
+            RequestBody::ThreadFreshSession {
+                thread_id,
+                on_background_work,
+            } => threads::start_fresh_session(tx, &thread_id, on_background_work, profiles, now),
             RequestBody::ThreadFork {
                 thread_id,
                 item_id,
@@ -311,6 +326,7 @@ fn unknown_request() -> Outcome {
     Outcome::Error(RequestError {
         code: ErrorCode::UnknownRequest,
         message: "this Steady doesn't answer the request type".to_owned(),
+        details: None,
     })
 }
 
@@ -319,6 +335,7 @@ fn unsent_outcome() -> Outcome {
     Outcome::Error(RequestError {
         code: ErrorCode::UnknownRequest,
         message: "the database failed".to_owned(),
+        details: None,
     })
 }
 
@@ -546,12 +563,16 @@ pub struct SteadyCore {
     pub withdrawals: Arc<Withdrawals>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Answers the requests on Steady itself.
+    pub diagnostics: Arc<Diagnostics>,
     /// Set once the database has failed.
     pub failure: StorageFailure,
     /// This Steady's build.
     pub build: Build,
     /// Replaces this Steady when the client asks for it, or is newer.
     pub upgrader: Arc<Upgrader>,
+    /// Coordinates requested clean shutdown (`steady stop [--all]`).
+    pub shutdown: Arc<Shutdown>,
     /// The connection, which says what program a local client is.
     pub socket: Arc<Socket>,
 }
@@ -577,6 +598,19 @@ impl BuildMismatchPolicy for SteadyCore {
 impl DeviceRegistry for SteadyCore {
     fn device(&mut self, _device_id: Ulid) -> Option<RegisteredDevice> {
         // Persistent paired Devices land in #211.
+        None
+    }
+}
+
+impl PairingCodeStore for SteadyCore {
+    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
+        // Minting, storing and using pairing codes land in #211.
+        None
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+
+    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
         None
     }
 }
@@ -610,6 +644,24 @@ impl RequestHandler for SteadyCore {
                         let is_stopping = || requests.is_stopping();
                         let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
                         Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+                    });
+                    return None;
+                }
+                RequestBody::Doctor => {
+                    let diagnostics = Arc::clone(&self.diagnostics);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        let report = Box::new(diagnostics.doctor(&is_stopping)?);
+                        Ok(Outcome::Result(ResponseBody::Doctor { report }))
+                    });
+                    return None;
+                }
+                RequestBody::HoldersList => {
+                    let diagnostics = Arc::clone(&self.diagnostics);
+                    self.begun.begin(id, move || {
+                        let holders = diagnostics.holders_list()?;
+                        Ok(Outcome::Result(ResponseBody::HoldersList { holders }))
                     });
                     return None;
                 }
@@ -726,6 +778,7 @@ impl RequestHandler for SteadyCore {
                         return Ok(Outcome::Error(RequestError {
                             code: ErrorCode::WorktreeFailed,
                             message: "Steady is stopping".to_owned(),
+                            details: None,
                         }));
                     }
                     let outcome = Outcome::Result(ResponseBody::WorktreePruned {
@@ -736,6 +789,37 @@ impl RequestHandler for SteadyCore {
                     });
                     database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
                 });
+                None
+            }
+            RequestBody::HolderKill { holder_id, signal } => {
+                let database = Arc::clone(&self.database);
+                let diagnostics = Arc::clone(&self.diagnostics);
+                let requests = Arc::clone(&self.projects.clones);
+                self.begun.begin(id, move || {
+                    let _under_way = requests.begin(key);
+                    if let Some(recorded) =
+                        database.write(move |tx| dedupe::current(tx, &key, now))?
+                    {
+                        return Ok(recorded);
+                    }
+                    let outcome = diagnostics.holder_kill(&holder_id, signal)?;
+                    database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
+                });
+                None
+            }
+            RequestBody::MigrationRun {
+                harnesses,
+                t3_overlay,
+                dry_run,
+            } => {
+                let request = MigrationRequest {
+                    harnesses,
+                    t3_overlay,
+                    dry_run,
+                };
+                let projects = self.projects.clone();
+                self.begun
+                    .begin(id, move || migration::run(&projects, key, &request, now));
                 None
             }
             RequestBody::ThreadCreate { .. } => {
@@ -876,6 +960,25 @@ impl RequestHandler for SteadyCore {
             let target = PathBuf::from(path);
             let outcome = self.upgrader.restart(&self.database, target, key, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        if let (None, RequestBody::SteadyStop { all }) = (&refusal, &body) {
+            let all = *all;
+            let _stopping = self.upgrader.hold_off();
+            let outcome = self.database.write(move |tx| {
+                let mut fresh = false;
+                let outcome = dedupe::once(tx, &key, now, |_| {
+                    fresh = true;
+                    Ok(Outcome::Result(ResponseBody::SteadyStopping))
+                })?;
+                Ok((fresh, outcome))
+            });
+            let Some((fresh, outcome)) = self.failure.check(outcome) else {
+                return unsent_outcome();
+            };
+            if fresh {
+                self.shutdown.request(all);
+            }
+            return outcome;
         }
         // Check for external writes before accepting a Turn, Fork, or Rewind so imported external
         // Turns precede the operation in the Thread log and any stale headless process is replaced.

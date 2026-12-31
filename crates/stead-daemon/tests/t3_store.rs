@@ -95,9 +95,28 @@ fn a_schema_it_was_not_tested_on_is_unsupported_with_a_notice_and_nothing_else()
         assert_eq!(unsupported.found, Some(100_000));
         assert_eq!(
             unsupported.to_string(),
-            "T3's store has schema version 100000, and this Steady was tested on 164"
+            "T3's store has schema version 100000, and this Steady was tested on 164, 185"
         );
     }
+
+    // An untested version between tested ones is still rejected, not accepted by a range.
+    let home = T3Home::new();
+    home.generate(185)
+        .execute_batch("DELETE FROM effect_sql_migrations WHERE migration_id = 185")
+        .unwrap();
+    let T3Read::Unsupported(unsupported) = home.read() else {
+        panic!("expected unsupported");
+    };
+    assert_eq!(unsupported.found, Some(184));
+    assert_eq!(
+        unsupported.to_string(),
+        "T3's store has schema version 184, and this Steady was tested on 164, 185"
+    );
+}
+
+#[test]
+fn schema_164_and_185_are_the_tested_versions() {
+    assert_eq!(TESTED_SCHEMA_VERSIONS, &[164, 185]);
 }
 
 #[test]
@@ -388,6 +407,7 @@ fn each_provider_instance_has_its_harness_and_home() {
                 Harness::GeminiCli,
                 "/made-up/gemini-user/.gemini"
             ),
+            instance("githubCopilot", Harness::Copilot, user(".copilot")),
             instance("opencode", Harness::Opencode, user(".local/share/opencode")),
             // `~` is not expanded in this variable, and a relative one counts for nothing.
             instance(
@@ -430,7 +450,14 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
     let ids = |overlay: &Overlay| -> Vec<String> {
         overlay.instances.iter().map(|i| i.id.clone()).collect()
     };
-    let defaults = ["antigravity", "claudeAgent", "codex", "opencode", "pi"];
+    let defaults = [
+        "antigravity",
+        "claudeAgent",
+        "codex",
+        "githubCopilot",
+        "opencode",
+        "pi",
+    ];
 
     fs::remove_file(home.settings()).unwrap();
     let overlay = home.overlay();
@@ -456,7 +483,10 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
     )
     .unwrap();
     let overlay = home.overlay();
-    assert_eq!(ids(&overlay), ["antigravity", "codex", "opencode", "pi"]);
+    assert_eq!(
+        ids(&overlay),
+        ["antigravity", "codex", "githubCopilot", "opencode", "pi"]
+    );
     assert_eq!(
         overlay
             .problems
@@ -475,7 +505,13 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
     let overlay = home.overlay();
     assert_eq!(
         ids(&overlay),
-        ["antigravity", "claudeAgent", "opencode", "pi"]
+        [
+            "antigravity",
+            "claudeAgent",
+            "githubCopilot",
+            "opencode",
+            "pi"
+        ]
     );
     assert_eq!(
         overlay
@@ -534,7 +570,16 @@ fn an_instance_whose_home_is_not_absolute_is_counted_and_left_out() {
     .unwrap();
     let overlay = home.overlay();
     let ids: Vec<_> = overlay.instances.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ids, ["antigravity", "claudeAgent", "codex", "opencode"]);
+    assert_eq!(
+        ids,
+        [
+            "antigravity",
+            "claudeAgent",
+            "codex",
+            "githubCopilot",
+            "opencode"
+        ]
+    );
     assert_eq!(
         overlay
             .problems
@@ -550,7 +595,7 @@ fn its_summary_is_counts_and_nothing_from_the_store() {
     assert_eq!(
         home.read().summary(),
         "T3 store: read at schema version 164
-provider instances: 22 (Claude 5, Codex 6, agy 3, pi 3, opencode 3, Gemini CLI 1, Copilot 1)
+provider instances: 23 (Claude 5, Codex 6, agy 3, pi 3, opencode 3, Gemini CLI 1, Copilot 2)
 Projects: 2
 threads: 12
   pinned: 1
@@ -618,6 +663,98 @@ fn t3s_home_is_dot_t3_unless_t3code_home_says_otherwise() {
         );
     }
     assert_eq!(resolve(&[("T3CODE_HOME", "/srv/t3")]), None);
+}
+
+#[test]
+fn schema_164_and_185_return_the_same_metadata() {
+    let home_164 = T3Home::new();
+    let _t3_164 = home_164.generate(164);
+    let overlay_164 = home_164.overlay();
+
+    let home_185 = T3Home::new();
+    let _t3_185 = home_185.generate(185);
+    let overlay_185 = home_185.overlay();
+
+    let rel_instances = |home: &T3Home, overlay: &Overlay| {
+        overlay
+            .instances
+            .iter()
+            .map(|inst| {
+                let path = inst
+                    .home
+                    .strip_prefix(&home.root)
+                    .map(|rel| PathBuf::from("$HOME").join(rel))
+                    .unwrap_or_else(|_| inst.home.clone());
+                (inst.id.clone(), inst.harness, path)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(overlay_164.schema_version, 164);
+    assert_eq!(overlay_185.schema_version, 185);
+    assert_eq!(
+        rel_instances(&home_164, &overlay_164),
+        rel_instances(&home_185, &overlay_185)
+    );
+    assert_eq!(overlay_164.threads, overlay_185.threads);
+    assert_eq!(overlay_164.problems, overlay_185.problems);
+}
+
+#[test]
+fn a_session_of_the_built_in_github_copilot_driver_belongs_to_copilot() {
+    let home = T3Home::new();
+    home.generate(185)
+        .execute_batch(
+            "INSERT INTO orchestration_v2_projection_threads VALUES
+                 ('thread-copilot-default', 'project-tools', 'Built-in Copilot',
+                  '2030-01-01T15:00:00.000Z', NULL, NULL, '{\"worktreePath\": null}'),
+                 ('thread-copilot-custom', 'project-tools', 'Custom Copilot',
+                  '2030-01-01T16:00:00.000Z', NULL, NULL, '{\"worktreePath\": null}');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                 ('pt-copilot-default', 'thread-copilot-default', 'githubCopilot',
+                  'githubCopilot', 1,
+                  '{\"createdAt\": \"2030-01-01T15:00:00.000Z\",
+                    \"nativeThreadRef\": {\"nativeId\": \"copilot-builtin-default\"}}'),
+                 ('pt-copilot-custom', 'thread-copilot-custom', 'githubCopilot',
+                  'copilot-builtin-custom', 1,
+                  '{\"createdAt\": \"2030-01-01T16:00:00.000Z\",
+                    \"nativeThreadRef\": {\"nativeId\": \"copilot-builtin-custom\"}}');",
+        )
+        .unwrap();
+    fs::write(
+        home.settings(),
+        r#"{"providerInstances": {"copilot-builtin-custom": {"driver": "githubCopilot",
+            "environment": [{"name": "COPILOT_HOME", "value": "/made-up/copilot-builtin"}]}}}"#,
+    )
+    .unwrap();
+    let overlay = home.overlay();
+    assert!(overlay.instances.contains(&instance(
+        "githubCopilot",
+        Harness::Copilot,
+        home.root.join(".copilot")
+    )));
+    assert!(overlay.instances.contains(&instance(
+        "copilot-builtin-custom",
+        Harness::Copilot,
+        "/made-up/copilot-builtin"
+    )));
+    assert_eq!(
+        thread(&overlay, "thread-copilot-default").sessions,
+        [session(
+            "githubCopilot",
+            Some(Harness::Copilot),
+            "copilot-builtin-default"
+        )]
+    );
+    assert_eq!(
+        thread(&overlay, "thread-copilot-custom").sessions,
+        [NativeSession {
+            driver: "githubCopilot".to_owned(),
+            instance: "copilot-builtin-custom".to_owned(),
+            harness: Some(Harness::Copilot),
+            native_id: NativeSessionId::new("copilot-builtin-custom"),
+        }]
+    );
 }
 
 #[test]

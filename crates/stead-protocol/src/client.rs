@@ -45,10 +45,11 @@ use serde::{Serialize, Serializer};
 use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
 use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
-    Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, RejectReason,
-    ServerHello, device_auth_challenge,
+    Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, PairAuth,
+    RejectReason, ServerHello, device_auth_challenge, pair_auth_challenge,
 };
 use crate::notification::NotificationClicked;
+use crate::pairing::{DeviceName, PairingCode};
 use crate::request::{
     ErrorCode, MAX_ATTACHMENT_LEN, Outcome, Request, RequestBody, RequestError, Response,
     ResponseBody,
@@ -60,7 +61,7 @@ use crate::stream::{
 };
 use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
-use crate::{ControlFrame, Ulid, UuidV7};
+use crate::{CloseReason, ControlFrame, Ulid, UuidV7};
 
 /// How a [`ClientSession`] proves who it is in every `hello`.
 #[derive(Clone, Debug)]
@@ -74,6 +75,21 @@ pub enum ClientAuth {
         /// The Device's id, assigned when it paired with this Environment.
         device_id: Ulid,
         /// Signs each connection's challenge with this Device's Ed25519 key.
+        signer: Arc<dyn DeviceSigner>,
+    },
+    /// A new Device that [pairs](crate::pairing) with a one-time code. Once it has, the session
+    /// authenticates as that Device on every later connection, as [`ClientAuth::Device`] does.
+    ///
+    /// If the connection drops after Steady has used up the code but before its `welcome` arrives,
+    /// the next one is refused with [`RejectReason::PairingCodeInvalid`]. The user then needs a new
+    /// code, and can revoke the Device that Steady registered.
+    Pair {
+        /// The code, such as from a [`PairingLink`](crate::pairing::PairingLink).
+        code: PairingCode,
+        /// What to call the new Device.
+        device_name: DeviceName,
+        /// Signs each connection's challenge with the new Device's Ed25519 key, whose public key
+        /// it registers.
         signer: Arc<dyn DeviceSigner>,
     },
 }
@@ -132,6 +148,34 @@ impl ClientConfig {
         }
     }
 
+    /// A client of this build and kind, speaking [`PROTOCOL_MAJOR`] with no capability flags, that
+    /// [pairs](crate::pairing) as a new Device with `code`, and then goes on as that Device.
+    /// [`ClientEvent::Paired`] tells the Device's id, for the app to keep.
+    ///
+    /// When the code came in a [`PairingLink`](crate::pairing::PairingLink), also
+    /// [pin](Self::with_pinned_environment_id) the link's Environment id, so that no other server
+    /// gets the code.
+    pub fn pair(
+        build: Build,
+        client_kind: ClientKind,
+        code: PairingCode,
+        device_name: DeviceName,
+        signer: impl DeviceSigner + 'static,
+    ) -> Self {
+        Self {
+            protocol_major: PROTOCOL_MAJOR,
+            build,
+            capabilities: Capabilities::new(),
+            client_kind,
+            auth: ClientAuth::Pair {
+                code,
+                device_name,
+                signer: Arc::new(signer),
+            },
+            pinned_environment_id: None,
+        }
+    }
+
     /// Pins the Environment id this client expects in every `server_hello`.
     #[must_use]
     pub fn with_pinned_environment_id(mut self, environment_id: Ulid) -> Self {
@@ -139,20 +183,43 @@ impl ClientConfig {
         self
     }
 
-    fn hello(&self, server_hello: &ServerHello, auth: &ClientAuth) -> Hello {
+    /// The answer to `server_hello`. `paired_as` is the Device that the session has paired as.
+    fn hello(
+        &self,
+        server_hello: &ServerHello,
+        auth: &ClientAuth,
+        paired_as: Option<Ulid>,
+    ) -> Hello {
+        let ServerHello {
+            environment_id,
+            nonce,
+            ..
+        } = server_hello;
+        let as_device = |device_id, signer: &Arc<dyn DeviceSigner>| Auth::Device {
+            device_id,
+            signature: signer.sign(&device_auth_challenge(*environment_id, nonce, device_id)),
+        };
         let auth = match auth {
             ClientAuth::Local => Auth::Local,
-            ClientAuth::Device { device_id, signer } => {
-                let challenge = device_auth_challenge(
-                    server_hello.environment_id,
-                    &server_hello.nonce,
-                    *device_id,
-                );
-                Auth::Device {
-                    device_id: *device_id,
-                    signature: signer.sign(&challenge),
+            ClientAuth::Device { device_id, signer } => as_device(*device_id, signer),
+            ClientAuth::Pair {
+                code,
+                device_name,
+                signer,
+            } => match paired_as {
+                Some(device_id) => as_device(device_id, signer),
+                None => {
+                    let public_key = signer.public_key();
+                    let challenge =
+                        pair_auth_challenge(*environment_id, nonce, code, &public_key, device_name);
+                    Auth::Pair(Box::new(PairAuth {
+                        code: code.clone(),
+                        public_key,
+                        device_name: device_name.clone(),
+                        signature: signer.sign(&challenge),
+                    }))
                 }
-            }
+            },
         };
         Hello {
             protocol_major: self.protocol_major,
@@ -179,6 +246,13 @@ pub struct RequestId(pub u64);
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClientEvent {
+    /// Steady registered the client as a new Device, because it asked to pair. The app keeps the
+    /// id: with it and the same key, a later session authenticates as [`ClientAuth::Device`].
+    /// [`ClientEvent::Connected`] follows.
+    Paired {
+        /// The new Device's id.
+        device_id: Ulid,
+    },
     /// The server welcomed the client, and the connection is open. Subscriptions resume and
     /// unanswered requests are re-sent from here.
     Connected {
@@ -187,6 +261,15 @@ pub enum ClientEvent {
     },
     /// The open connection dropped. The client reconnects; nothing is lost.
     Disconnected,
+    /// Steady sent a [`ControlFrame::Close`] before closing the connection.
+    ///
+    /// Unlike [`ClientEvent::Rejected`], the session does not stop: [`ClientEvent::Disconnected`]
+    /// follows when the transport closes (if the connection was open), and the client can still
+    /// reconnect if Steady starts again.
+    Closed {
+        /// Why Steady closed the connection.
+        reason: CloseReason,
+    },
     /// The server refused the client's `hello`. The session stops: it sends nothing more,
     /// and its owner should not reconnect.
     Rejected {
@@ -489,6 +572,8 @@ pub struct ClientSession {
     config: ClientConfig,
     /// Per-connection auth override set by [`connected_with_auth`](Self::connected_with_auth).
     connection_auth: Option<ClientAuth>,
+    /// The Device that the session has [paired](ClientAuth::Pair) as.
+    paired_as: Option<Ulid>,
     state: State,
     outputs: VecDeque<Output>,
     next_request_id: u64,
@@ -508,6 +593,7 @@ impl ClientSession {
         Self {
             config,
             connection_auth: None,
+            paired_as: None,
             state: State::Disconnected,
             outputs: VecDeque::new(),
             next_request_id: 1,
@@ -543,9 +629,10 @@ impl ClientSession {
     }
 
     /// The transport dropped, or its owner closed it. Every request in flight on it stays
-    /// tracked and is re-sent on the next connection, every Thread log and Environment
-    /// index subscription resumes from its committed cursor, and every View of a Terminal is
-    /// attached again.
+    /// tracked and is re-sent on the next connection (except connection-scoped `view_activity` and
+    /// `view_close` requests, which clients send fresh after reconnect), every Thread log and
+    /// Environment index subscription resumes from its committed cursor, and every View of a
+    /// Terminal is attached again.
     pub fn disconnected(&mut self) {
         match self.state {
             State::Stopped => return,
@@ -562,9 +649,12 @@ impl ClientSession {
         self.next_wire_id = 1;
         self.in_flight.clear();
         // Frames not yet sent belonged to the old connection; what they asked for is
-        // re-sent on the next one. Events still stand.
+        // re-sent on the next one, except connection-scoped view reports that the app sends
+        // fresh after each reconnect. Events still stand.
         self.outputs
             .retain(|output| matches!(output, Output::Event(_)));
+        self.requests
+            .retain(|_, request| !is_connection_scoped_view_request(&request.body));
         // Subscriptions don't outlive the connection on the server, so neither does an
         // unsubscribe's wait.
         for subscription_id in std::mem::take(&mut self.closing).into_keys() {
@@ -623,10 +713,15 @@ impl ClientSession {
                 }
                 let auth = self.connection_auth.take();
                 let auth = auth.as_ref().unwrap_or(&self.config.auth);
-                self.send(ControlFrame::Hello(self.config.hello(&server_hello, auth)));
+                let hello = self.config.hello(&server_hello, auth, self.paired_as);
+                self.send(ControlFrame::Hello(hello));
                 self.state = State::AwaitingWelcome(server_hello.environment_id);
             }
-            (State::AwaitingWelcome(environment_id), ControlFrame::Welcome {}) => {
+            (State::AwaitingWelcome(environment_id), ControlFrame::Welcome { device_id }) => {
+                if let Some(device_id) = device_id {
+                    self.paired_as = Some(device_id);
+                    self.event(ClientEvent::Paired { device_id });
+                }
                 self.open(environment_id);
             }
             (State::AwaitingWelcome(_), ControlFrame::Rejected { reason }) => {
@@ -655,6 +750,12 @@ impl ClientSession {
             (State::Open, ControlFrame::NotificationClicked(click)) => {
                 self.event(ClientEvent::NotificationClicked { click });
             }
+            (
+                State::AwaitingServerHello | State::AwaitingWelcome(_) | State::Open,
+                ControlFrame::Close { reason },
+            ) => {
+                self.event(ClientEvent::Closed { reason });
+            }
             // The server is closing the connection, and the transport will drop.
             (_, ControlFrame::ProtocolError { .. }) => {}
             // Anything else breaks the protocol, or belongs to a subscription the app has
@@ -669,6 +770,8 @@ impl ClientSession {
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
     /// An `attachment_upload` that fits in no frame is answered here, as the server would.
+    /// Connection-scoped `view_activity` and `view_close` requests are dropped instead of queued
+    /// while disconnected.
     /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log),
     /// [`subscribe_thread_log_tail`](Self::subscribe_thread_log_tail),
     /// [`subscribe_environment_index`](Self::subscribe_environment_index) and
@@ -681,11 +784,14 @@ impl ClientSession {
         if fits_in_no_frame(&body) {
             self.event(ClientEvent::Response {
                 request_id,
-                outcome: Outcome::Error(RequestError {
-                    code: ErrorCode::AttachmentTooLarge,
-                    message: format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
-                }),
+                outcome: Outcome::Error(RequestError::new(
+                    ErrorCode::AttachmentTooLarge,
+                    format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
+                )),
             });
+            return request_id;
+        }
+        if is_connection_scoped_view_request(&body) && self.state != State::Open {
             return request_id;
         }
         let request = TrackedRequest {
@@ -1302,6 +1408,15 @@ impl ClientSession {
     fn event(&mut self, event: ClientEvent) {
         self.outputs.push_back(Output::Event(event));
     }
+}
+
+/// Whether `body` holds for the current connection only and is sent anew by the client after
+/// reconnect rather than queued or replayed.
+fn is_connection_scoped_view_request(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::ViewActivity { .. } | RequestBody::ViewClose { .. }
+    )
 }
 
 /// Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself.

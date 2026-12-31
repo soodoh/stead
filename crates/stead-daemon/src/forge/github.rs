@@ -111,7 +111,50 @@ enum Api {
 
 /// A login. It has no `Debug`, so that it can't end up in the log.
 #[derive(Clone)]
-struct Token(String);
+pub(crate) struct Token(String);
+
+/// Finds the login of the Environment that `variables` name. It runs `gh` where `GH_TOKEN`
+/// doesn't give one.
+pub(crate) fn find_login(
+    variables: &Variables,
+    upgrader: &Upgrader,
+    is_stopping: &dyn Fn() -> bool,
+) -> Option<Token> {
+    let as_token = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Token(text.to_owned()))
+    };
+    let variable = variables("GH_TOKEN");
+    if let Some(token) = variable
+        .as_deref()
+        .and_then(OsStr::to_str)
+        .and_then(as_token)
+    {
+        return Some(token);
+    }
+    let path = variables("PATH")?;
+    let mut gh = Command::new(find_on_path("gh", &path)?);
+    gh.args(["auth", "token", "--hostname", GITHUB])
+        .stdin(Stdio::null());
+    if let Some(home) = variables("HOME") {
+        gh.env("HOME", home);
+    }
+    let printed = run_cancellable(
+        gh,
+        "gh auth token",
+        Some(Instant::now() + LOGIN_TIMEOUT),
+        true,
+        Some(upgrader),
+        is_stopping,
+    );
+    match printed {
+        Ok(printed) => as_token(&String::from_utf8_lossy(&printed)),
+        Err(error) => {
+            tracing::debug!(%error, "gh has no login");
+            None
+        }
+    }
+}
 
 /// An answer that is still good while GitHub says so.
 struct Answer {
@@ -236,50 +279,13 @@ impl GitHub {
                 token.clone()
             }
             _ => {
-                let token = self.log_in();
+                let is_stopping = || self.is_stopping.load(Ordering::SeqCst);
+                let token = find_login(&self.variables, &self.upgrader, &is_stopping);
                 *login = Some((now, token.clone()));
                 token
             }
         };
         token.ok_or(ForgeError::NoLogin)
-    }
-
-    /// Finds the login of this Environment.
-    fn log_in(&self) -> Option<Token> {
-        let as_token = |text: &str| {
-            let text = text.trim();
-            (!text.is_empty()).then(|| Token(text.to_owned()))
-        };
-        let variable = (self.variables)("GH_TOKEN");
-        if let Some(token) = variable
-            .as_deref()
-            .and_then(OsStr::to_str)
-            .and_then(as_token)
-        {
-            return Some(token);
-        }
-        let path = (self.variables)("PATH")?;
-        let mut gh = Command::new(find_on_path("gh", &path)?);
-        gh.args(["auth", "token", "--hostname", GITHUB])
-            .stdin(Stdio::null());
-        if let Some(home) = (self.variables)("HOME") {
-            gh.env("HOME", home);
-        }
-        let printed = run_cancellable(
-            gh,
-            "gh auth token",
-            Some(Instant::now() + LOGIN_TIMEOUT),
-            true,
-            Some(&self.upgrader),
-            &|| self.is_stopping.load(Ordering::SeqCst),
-        );
-        match printed {
-            Ok(printed) => as_token(&String::from_utf8_lossy(&printed)),
-            Err(error) => {
-                tracing::debug!(%error, "gh has no login");
-                None
-            }
-        }
     }
 
     /// The body of a response, unless it is a refusal.

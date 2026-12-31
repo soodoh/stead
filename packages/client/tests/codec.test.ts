@@ -166,15 +166,43 @@ describe("wire codec", () => {
 		});
 	});
 
-	test("decodes rejected with device_revoked", () => {
-		const frame: ControlFrame = {
-			type: "rejected",
-			reason: { type: "device_revoked" },
+	test("decodes the frames of pairing and Device revocation", () => {
+		const frames: ControlFrame[] = [
+			{ type: "rejected", reason: { type: "device_revoked" } },
+			{ type: "rejected", reason: { type: "pairing_code_invalid" } },
+			{ type: "close", reason: "device_revoked" },
+			{ type: "welcome" },
+			{ type: "welcome", device_id: "01KCRT0000DEVC000000000001" },
+		];
+		for (const frame of frames) {
+			expect(decodeFrame(JSON.stringify(frame))).toEqual({
+				kind: "control",
+				frame,
+			});
+		}
+		expect(() => decodeFrame('{"type":"welcome","device_id":7}')).toThrow(
+			CodecError,
+		);
+	});
+
+	test("decodes close frames and maps unknown reasons to unsupported", () => {
+		const stopped: ControlFrame = {
+			type: "close",
+			reason: "stopped_on_request",
 		};
-		expect(decodeFrame(JSON.stringify(frame))).toEqual({
+		expect(decodeFrame(JSON.stringify(stopped))).toEqual({
 			kind: "control",
-			frame,
+			frame: stopped,
 		});
+		expect(
+			decodeFrame(JSON.stringify({ type: "close", reason: "maintenance" })),
+		).toEqual({
+			kind: "control",
+			frame: { type: "close", reason: "unsupported" },
+		});
+		for (const broken of [{ type: "close" }, { type: "close", reason: 42 }]) {
+			expect(() => decodeFrame(JSON.stringify(broken))).toThrow(CodecError);
+		}
 	});
 
 	test("rejects a terminal_attached response without a size and a snapshot length", () => {
@@ -250,6 +278,8 @@ describe("wire codec", () => {
 			'{"type":"response","id":1}',
 			'{"type":"response","id":1,"result":{"type":"pong"},"error":{"code":"unknown_request","message":"both"}}',
 			'{"type":"response","id":1,"error":{"code":"unknown_request"}}',
+			'{"type":"response","id":1,"error":{"code":"background_work_running","message":"busy","details":"not_an_object"}}',
+			'{"type":"response","id":1,"error":{"code":"background_work_running","message":"busy","details":{}}}',
 			'{"type":"protocol_error"}',
 			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":80,"rows":24}}',
 			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":0,"rows":24},"snapshot_len":0}',

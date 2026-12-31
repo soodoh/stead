@@ -247,8 +247,8 @@ pub fn unpin(
 }
 
 /// Answers `thread_archive`: marks the Thread archived, unpins it, ends all of its Terminals,
-/// stops its Background work and unfinished Delegated threads, and drops waiting messages from
-/// Stead.
+/// stops its Background work and unfinished Delegated threads, and drops the messages from
+/// Stead that wait to start a Turn.
 pub fn archive(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -531,6 +531,7 @@ fn archive_thread(
 ) -> rusqlite::Result<()> {
     threads::set_pinned(tx, thread_id, false)?;
     threads::set_archived_at(tx, thread_id, Some(now))?;
+    threads::set_pending_profile_switch(tx, thread_id, None)?;
     threads::clear_auto_title_pending(tx, thread_id)?;
     db_terminals::delete_by_thread(tx, thread_id, now)?;
     db_terminals::delete_ephemeral_by_thread(tx, thread_id, now)?;
@@ -542,7 +543,7 @@ fn archive_thread(
     } else if thread_queue::has_messages(tx, thread_id)? {
         queue::hold(tx, thread_id, now)?;
     }
-    // After `end_all`, so any unread Stead message that `end_never_sent` put back is dropped too.
+    // After `end_all`, so what `end_never_sent` put back is dropped too, but for the notes.
     db_stead_messages::clear_waiting(tx, thread_id)?;
     turns::archived(tx, thread_id)?;
     if mode == ArchiveMode::Manual {

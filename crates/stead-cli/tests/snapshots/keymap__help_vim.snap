@@ -19,6 +19,7 @@ C-Space F               Pick a file to edit
 F1, C-Space ?           Show the keys
 C-Space C-Space         Send the prefix key itself
 C-Space d               Quit; Steady keeps running
+C-Space S               Start Steady after it stopped on request
 C-Space t               Show or hide the conversation's terminal Pane
 A-v, C-Space %          Split, or open the conversation's Pane, beside
 A-s, C-Space "          Split, or open the conversation's Pane, below

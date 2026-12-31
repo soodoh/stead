@@ -162,6 +162,7 @@ fn open(steady: &FakeSteady) -> (Driver, impl Fn(&mut Driver)) {
             error: RequestError {
                 code: ErrorCode::UnknownThread,
                 message: "the Thread log is gone from the disk of this Environment".to_owned(),
+                details: None,
             },
         });
     };

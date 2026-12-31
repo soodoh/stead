@@ -877,6 +877,7 @@ fn describe(reason: &TerminalEndReason) -> String {
         TerminalEndReason::Signaled { signal } => format!("signal {signal} ended it"),
         TerminalEndReason::SpawnFailed { message } => message.clone(),
         TerminalEndReason::HolderLost => "its Terminal was lost".to_owned(),
+        TerminalEndReason::StoppedByUser => "its Terminal was stopped by user".to_owned(),
         _ => "its Terminal was closed".to_owned(),
     }
 }
@@ -885,6 +886,7 @@ fn invalid_workspace(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidWorkspace,
         message: message.into(),
+        details: None,
     }
 }
 
@@ -893,6 +895,7 @@ pub fn worktree_failed(reason: String) -> RequestError {
     RequestError {
         code: ErrorCode::WorktreeFailed,
         message: format!("Stead couldn't make the Worktree: {reason}"),
+        details: None,
     }
 }
 

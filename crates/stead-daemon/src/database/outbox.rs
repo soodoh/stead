@@ -105,6 +105,13 @@ pub fn wants_process(connection: &Connection, thread_id: &ThreadId) -> rusqlite:
         && !worktrees::holds_back(connection, thread_id)?)
 }
 
+/// Replaces what a command that the Thread's adapter hasn't been given does.
+pub fn set_body(tx: &mut WriteTx<'_>, command: &Command) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE outbox SET body = ?2 WHERE command_id = ?1 AND NOT given")?
+        .execute([command.id.as_str(), &json::encode(&command.body)?])?;
+    Ok(())
+}
+
 /// Records that the Thread's adapter was given these commands.
 pub fn give(tx: &mut WriteTx<'_>, command_ids: &[CommandId]) -> rusqlite::Result<()> {
     let mut give = tx.prepare_cached("UPDATE outbox SET given = 1 WHERE command_id = ?1")?;
@@ -297,7 +304,8 @@ pub fn settle(
             | CommandBody::StopSubagent { .. }
             | CommandBody::BackgroundSubagent { .. }
             | CommandBody::SteerSubagent { .. }
-            | CommandBody::StopBackgroundWork { .. } => true,
+            | CommandBody::StopBackgroundWork { .. }
+            | CommandBody::FreshSession => true,
             _ => false,
         };
         if is_over {

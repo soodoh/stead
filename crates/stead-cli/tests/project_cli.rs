@@ -121,6 +121,7 @@ fn list_add_clone_rename_move_remove_and_delete() {
                 return Some(Outcome::Error(RequestError {
                     code: ErrorCode::ProjectHasThreads,
                     message: "the Project still has Threads; pass force to remove it".to_owned(),
+                    details: None,
                 }));
             }
             Some(Outcome::Result(ResponseBody::ProjectRemoved))

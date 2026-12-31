@@ -100,6 +100,12 @@ description = "Build the web UI into packages/web/dist"
 depends = ["install"]
 run = "bun run build:web"
 
+[tasks."dist:tsc"]
+description = "Put the pinned tsc and stead.d.ts into a release's libexec/stead/, e.g. `mise run dist:tsc out/libexec/stead`"
+depends = ["install"]
+usage = 'arg "<libexec_dir>" help="the directory to put them in"'
+run = 'bun scripts/dist-tsc.ts "$usage_libexec_dir"'
+
 [tasks."check:test"]
 description = "Build the web UI and run tests (CI's Test job)"
 # Builds the web UI before the Rust tests so Steady embeds the real build rather than the placeholder.
@@ -109,11 +115,13 @@ env = { INSTA_UPDATE = "no" }
 run = [
   "bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked",
   "bun scripts/with-macos-tmpdir.ts cargo test --doc --workspace --locked",
-  "bun test",
+  "bun scripts/with-macos-tmpdir.ts --symlink bun test",
 ]
 
 [tasks."check:test-musl"]
 description = "Rust tests on x86_64 musl, on Linux x86_64 only (CI's Test (x86_64 musl) job)"
+# stead-daemon's tests type-check Workflows with the TypeScript that this installs.
+depends = ["install"]
 # Not beside the other test tasks: two full suites at once overload a shared machine and time out.
 wait_for = ["check:test", "check:stress"]
 env = { INSTA_UPDATE = "no" }
@@ -130,6 +138,8 @@ bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked --target
 
 [tasks."check:stress"]
 description = "Stress-run the changed integration test binaries (CI's Stress jobs)"
+# stead-daemon's tests type-check Workflows with the TypeScript that this installs.
+depends = ["install"]
 # After check:test, to reuse its build, and because two test runs at once overload a shared machine.
 wait_for = ["check:test"]
 env = { INSTA_UPDATE = "no" }

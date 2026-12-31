@@ -975,6 +975,44 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE threads ADD COLUMN draft_attachments TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE thread_queue ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
 ",
+    "
+    -- Safe process replacement and passive messages from Stead (#468).
+    -- `process_replace_now` bypasses waiting for Background work when the owner asks to apply new
+    -- profile settings now.
+    ALTER TABLE harness_sessions ADD COLUMN process_replace_now INTEGER NOT NULL DEFAULT 0;
+    -- Durable waiting profile switch (`ThreadOptions` as JSON) waiting for Background work to end.
+    ALTER TABLE threads ADD COLUMN pending_profile_switch TEXT;
+    -- Internal option (for Delegated threads and workflow steps) to resume on any lost Background
+    -- work, not only Subagents.
+    ALTER TABLE threads ADD COLUMN resume_any_lost_work INTEGER NOT NULL DEFAULT 0;
+    -- Whether a waiting message from Stead starts a Turn of its own (1), or rides along with the
+    -- next message without starting a Turn (0).
+    ALTER TABLE stead_messages ADD COLUMN starts_turn INTEGER NOT NULL DEFAULT 1;
+",
+    "
+    -- Migration of the Harness sessions that Steady didn't start (#201).
+    -- Whether Migration made the Thread, so that later runs may add to it.
+    ALTER TABLE threads ADD COLUMN is_migrated INTEGER NOT NULL DEFAULT 0;
+    -- Whether its directory is a git worktree that T3 Code made for it. It counts as the Thread's
+    -- own for pull requests, but Steady never removes it, so it isn't among the `worktrees`.
+    ALTER TABLE threads ADD COLUMN has_t3_worktree INTEGER NOT NULL DEFAULT 0;
+
+    -- The Subagents that Migration read from a Harness session of their own.
+    CREATE TABLE migrated_subagents (
+        harness TEXT NOT NULL,
+        native_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        -- The Thread's Harness session that it belongs to.
+        session_index INTEGER NOT NULL,
+        -- The last of its records that is in the Thread log, as JSON.
+        last_anchor TEXT,
+        -- The mapper's state, as JSON, for one that only T3 Code knew as a Subagent. The state of
+        -- the Thread's Harness session has any other.
+        mapping_state TEXT,
+        PRIMARY KEY (harness, native_id)
+    ) STRICT;
+    CREATE INDEX migrated_subagents_by_thread ON migrated_subagents (thread_id);
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

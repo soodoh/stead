@@ -13,13 +13,16 @@
 //!   such as a [`Request`](request::Request)'s `id`: the client picks it, and it is a
 //!   number below 2^53.
 //!
-//! [`handshake`] holds the messages that open a connection, [`request`] holds the request
+//! [`handshake`] holds the messages that open a connection, [`pairing`] holds what lets a new Device
+//! open one, [`request`] holds the request
 //! envelope the client uses once it is open, [`stream`] holds the subscriptions it streams
 //! through, [`environment_index`] holds the Environment index's records, [`settings`] holds the
 //! one about Steady's settings and what changes them, [`project`] holds a Project's metadata,
 //! [`git_status`] holds a Project's or Thread directory's live git status,
 //! [`forge`] holds the pull requests and issues a Thread is linked to,
 //! [`harness`] holds the Harnesses that Steady knows and their profiles,
+//! [`migration`] holds what a Migration found and did,
+//! [`diagnostics`] holds what `doctor` reports and the holders that `holders_list` lists,
 //! [`quota`] holds per-billing-account quota records,
 //! [`usage_report`] holds the Cost & tokens usage report request and response,
 //! [`notification`] holds the clicks on notifications,
@@ -45,6 +48,7 @@ mod base64_bytes;
 pub mod client;
 pub mod codec;
 mod control;
+pub mod diagnostics;
 pub mod environment_index;
 pub mod forge;
 pub mod git_status;
@@ -52,9 +56,11 @@ pub mod handshake;
 pub mod harness;
 pub mod keepalive;
 pub mod layout;
+pub mod migration;
 pub mod notification;
 pub mod notifier;
 pub mod open_items;
+pub mod pairing;
 pub mod project;
 pub mod quota;
 pub mod request;
@@ -68,7 +74,7 @@ pub mod thread_log;
 pub mod usage_report;
 mod wire;
 
-pub use control::ControlFrame;
+pub use control::{CloseReason, ControlFrame};
 pub use wire::{
     Ed25519PublicKey, Ed25519Signature, Nonce, ParseWireValueError, Timestamp, Ulid, UuidV7,
 };

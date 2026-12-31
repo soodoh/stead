@@ -51,6 +51,7 @@ pub(super) fn prepare_open(
         return Ok(Err(RequestError {
             code: ErrorCode::InvalidCommand,
             message: "a Terminal command cannot be blank".to_owned(),
+            details: None,
         }));
     }
     if let Some(file) = &wire.input_file
@@ -75,6 +76,7 @@ pub(super) fn prepare_open(
         return Ok(Err(RequestError {
             code: ErrorCode::InvalidCwd,
             message: "the cwd isn't an absolute path to a directory".to_owned(),
+            details: None,
         }));
     }
 
@@ -140,6 +142,7 @@ fn resolve_open_owner_and_cwd(
                 return Ok(Err(RequestError {
                     code: ErrorCode::UnknownProject,
                     message: "there is no such Project".to_owned(),
+                    details: None,
                 }));
             };
             Some(project)
@@ -156,6 +159,7 @@ fn resolve_open_owner_and_cwd(
                 return Ok(Err(RequestError {
                     code: ErrorCode::UnknownThread,
                     message: "there is no such Thread".to_owned(),
+                    details: None,
                 }));
             };
             let thread = meta.thread;
@@ -165,6 +169,7 @@ fn resolve_open_owner_and_cwd(
                 return Ok(Err(RequestError {
                     code: ErrorCode::UnknownThread,
                     message: "the Thread does not belong to this Project".to_owned(),
+                    details: None,
                 }));
             }
             if meta.archived_at.is_some() {
@@ -193,6 +198,7 @@ fn resolve_open_owner_and_cwd(
         return Ok(Err(RequestError {
             code: ErrorCode::UnknownProject,
             message: "a non-ephemeral Terminal must belong to a Project".to_owned(),
+            details: None,
         }));
     }
 
@@ -210,6 +216,7 @@ fn resolve_open_owner_and_cwd(
                 return Ok(Err(RequestError {
                     code: ErrorCode::InvalidCwd,
                     message: "no cwd was given and HOME is not set".to_owned(),
+                    details: None,
                 }));
             }
         }
@@ -355,6 +362,7 @@ pub(super) fn invalid_placement(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidPlacement,
         message: message.into(),
+        details: None,
     }
 }
 
@@ -362,6 +370,7 @@ fn invalid_input_file(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidInputFile,
         message: message.into(),
+        details: None,
     }
 }
 

@@ -46,24 +46,31 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
+use stead_protocol::CloseReason;
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::layout::{MoveDirection, SplitDirection, TabId};
+use stead_protocol::notification::NotificationClicked;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, ViewedObject,
+};
 use stead_protocol::settings::{SETTINGS_STATUS_KEY, SETTINGS_STATUS_KIND};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
     TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
 };
-use stead_protocol::thread::THREAD_RECORD_KIND;
+use stead_protocol::thread::{RunId, THREAD_RECORD_KIND};
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, StoredAttachment,
     ThreadId, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
+use crate::activity::{ActivityTracker, FocusTracker, ViewReport};
+use crate::click_routing::{ClickAction, ClickTarget, RoutingContext, route_click};
 use crate::composer::{Composer, KnownChips};
 use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey, Revision, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
@@ -86,7 +93,7 @@ use layout::Layouts;
 use lifecycle::Lifecycle;
 pub(crate) use lifecycle::{REWIND_MODES, Recalled, Rewinding};
 pub(crate) use open_thread::TAIL;
-use open_thread::{OpenThread, is_text};
+use open_thread::{OpenThread, Sought, is_text};
 use outline::{Group, Move};
 use pace::Pace;
 use pages::PageState;
@@ -187,10 +194,18 @@ pub enum Effect {
     },
     /// Open this web address in the user's browser.
     OpenUrl(String),
+    /// Raise the terminal app after routing a notification click.
+    RaiseTerminal {
+        /// The `XDG_ACTIVATION_TOKEN` passed by Steady with the click, if any.
+        activation_token: Option<String>,
+    },
     /// Put this on the user's clipboard.
     Copy(String),
     /// Put what a program in a Terminal copied on the user's clipboard.
     CopyForProgram(ClipboardWrite),
+    /// Start the local Steady, which stopped on request. If that fails, tell the app with
+    /// [`App::not_started`].
+    StartSteady,
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -238,6 +253,10 @@ pub enum Memory {
     SidebarHidden(bool),
     /// The one-time hint with this name was shown.
     HintShown(String),
+    /// The terminal reported that it gained or lost the focus.
+    FocusReportSeen,
+    /// An Alt chord arrived as one.
+    AltChordSeen,
     /// This Pane of a Thread's got the focus.
     PaneFocused {
         /// The Thread.
@@ -299,6 +318,8 @@ impl Memory {
             Self::HintShown(name) => {
                 state.hints_shown.insert(name.clone());
             }
+            Self::FocusReportSeen => state.focus_reports_seen = true,
+            Self::AltChordSeen => state.alt_chords_seen = true,
             Self::PaneFocused {
                 thread_id,
                 tab,
@@ -343,6 +364,9 @@ pub(crate) enum ConnectionState {
     Connecting,
     Connected,
     Reconnecting,
+    /// Steady said that it stopped on request. It is reconnected to if it comes back, and
+    /// started only when the user asks.
+    Stopped,
 }
 
 /// What the status line says the open Thread is doing. Unlike the protocol's `ThreadState`, it
@@ -449,6 +473,8 @@ pub struct ViewState<'a> {
     /// What the Usage page's Cost & tokens tab has.
     usage: &'a Usage,
     pub(crate) popup: Option<&'a Popup>,
+    /// The Environment that scopes the open Thread picker, if any.
+    pub(crate) picker_environment: Option<&'a EnvironmentName>,
     pub(crate) palette_commands: &'a [PaletteCommand],
     pub(crate) command_palette: &'a PaletteState,
     settings: &'a Settings,
@@ -688,7 +714,15 @@ pub struct App {
     tabs: Vec<TabId>,
     focus: Focus,
     /// Whether the terminal that `stead` runs in has the focus, as far as it tells.
-    has_outer_focus: bool,
+    focus_tracker: FocusTracker,
+    /// Debounces `view_activity` and `view_close` updates for the active connection.
+    activity: ActivityTracker,
+    /// When the app first learned the current time, used as `last_input` before any user input.
+    started_at: Option<Timestamp>,
+    /// A notification click that arrived before the Environment index was loaded at startup.
+    pending_click: Option<NotificationClicked>,
+    /// The Environment scoping the open Thread picker, if set by a remote summary click.
+    picker_environment: Option<EnvironmentName>,
     selection: Option<Entry>,
     /// The keys of a sequence that isn't complete.
     pending: Pending,
@@ -791,7 +825,11 @@ impl App {
             tab: OpenTab::default(),
             tabs: Vec::new(),
             focus: Focus::Composer,
-            has_outer_focus: true,
+            focus_tracker: FocusTracker::new(),
+            activity: ActivityTracker::new(),
+            started_at: None,
+            pending_click: None,
+            picker_environment: None,
             selection: None,
             pending: Pending::default(),
             popup: None,
@@ -885,6 +923,7 @@ impl App {
             lists: &self.lists,
             usage: &self.usage,
             popup: self.popup.as_ref(),
+            picker_environment: self.picker_environment.as_ref(),
             palette_commands: &self.palette_commands,
             command_palette: &self.command_palette,
             settings: &self.settings,
@@ -930,6 +969,11 @@ impl App {
         self.changed = false;
     }
 
+    /// Whether the outer terminal has sent a `CSI ?1004 h` focus report in this run.
+    pub fn seen_focus_report(&self) -> bool {
+        self.focus_tracker.seen_focus_report()
+    }
+
     /// How long after a tick the next one is due.
     pub fn tick_after(&self) -> Duration {
         let after = match (self.moving(), self.motion()) {
@@ -940,7 +984,12 @@ impl App {
         };
         let is_typing = self.context() == Context::Terminal;
         let held = self.pending.time_left().filter(|_| is_typing);
-        held.map_or(after, |left| after.min(left))
+        let after = held.map_or(after, |left| after.min(left));
+        let flush = (self.connection == ConnectionState::Connected)
+            .then_some(self.now)
+            .flatten()
+            .and_then(|now| self.activity.next_flush_delay(&self.open_views(), now));
+        flush.map_or(after, |left| after.min(left))
     }
 
     fn motion(&self) -> Motion {
@@ -982,6 +1031,7 @@ impl App {
                     self.last_input = self.now;
                 }
                 if is_deliberate(&event)
+                    && !self.is_covered()
                     && let Some(thread) = &mut self.thread
                 {
                     // Having gone on to something else, the user isn't taken back to it.
@@ -1037,6 +1087,12 @@ impl App {
         merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
         effects.extend(self.sync_usage());
+        if !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Exit(_)))
+        {
+            effects.extend(self.sync_activity());
+        }
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
@@ -1052,6 +1108,7 @@ impl App {
         self.changed = true;
         merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
+        effects.extend(self.sync_activity());
         effects
     }
 
@@ -1092,6 +1149,7 @@ impl App {
 
     /// Lets time pass until `now`.
     fn tick(&mut self, now: Timestamp) -> Vec<Effect> {
+        self.started_at.get_or_insert(now);
         let before = self.now.replace(now).unwrap_or(now);
         // A clock may have been set back.
         let passed = now.unix_millis() - before.unix_millis();
@@ -1211,6 +1269,25 @@ impl App {
         self.fail(format!("The browser can't be opened: {reason}"));
     }
 
+    /// Tells the app that an [`Effect::StartSteady`] couldn't be carried out, for this reason.
+    pub fn not_started(&mut self, reason: &str) {
+        // Steady may have come back by other means meanwhile.
+        if self.connection != ConnectionState::Connected {
+            self.connection = ConnectionState::Stopped;
+        }
+        self.fail(format!("Steady wasn't started: {reason}"));
+        self.changed = true;
+    }
+
+    /// Asks for the Steady that stopped on request to be started.
+    fn start_steady(&mut self) -> Vec<Effect> {
+        if self.connection != ConnectionState::Stopped {
+            return Vec::new();
+        }
+        self.connection = ConnectionState::Reconnecting;
+        vec![Effect::StartSteady]
+    }
+
     /// Ends `id` and drops any queued events for it until the ending event arrives.
     pub(super) fn unsubscribe(&mut self, id: SubscriptionId) -> Effect {
         self.pending_endings
@@ -1265,8 +1342,8 @@ impl App {
                 let first = self.connection == ConnectionState::Connecting;
                 self.connection = ConnectionState::Connected;
                 self.environment_id = Some(environment_id);
-                let mut effects: Vec<_> = self.view_activity().into_iter().collect();
-                effects.extend(self.send_palette());
+                self.activity.on_reconnect();
+                let mut effects: Vec<_> = self.send_palette().into_iter().collect();
                 self.forget_refusals();
                 self.forget_settings_failure();
                 // The Steady that answers now may be a newer one, which has an index.
@@ -1275,9 +1352,29 @@ impl App {
                 }
                 return effects;
             }
+            ClientEvent::Closed {
+                reason: CloseReason::StoppedOnRequest,
+            } => self.connection = ConnectionState::Stopped,
             ClientEvent::Disconnected => {
-                self.connection = ConnectionState::Reconnecting;
+                if self.connection != ConnectionState::Stopped {
+                    self.connection = ConnectionState::Reconnecting;
+                }
+                self.activity.on_disconnect();
+                self.unanswered.retain(|_, body| {
+                    !matches!(
+                        body,
+                        RequestBody::ViewActivity { .. } | RequestBody::ViewClose { .. }
+                    )
+                });
                 self.drafts_cut_off();
+            }
+            ClientEvent::NotificationClicked { click } => {
+                let Some(environment_id) = self.environment_id.filter(|_| self.project.is_some())
+                else {
+                    self.pending_click = Some(click);
+                    return Vec::new();
+                };
+                return self.handle_notification_click(click, environment_id, false);
             }
             ClientEvent::Rejected { reason } => return vec![Effect::Exit(Exit::Rejected(reason))],
             ClientEvent::Response {
@@ -1663,7 +1760,7 @@ impl App {
                 self.fail(error.message);
                 Vec::new()
             }
-            (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
+            (RequestBody::ThreadFreshSession { thread_id, .. }, Outcome::Error(error)) => {
                 self.restore_in(thread_id, "/clear");
                 self.fail(error.message);
                 Vec::new()
@@ -1804,18 +1901,30 @@ impl App {
         open.unwrap_or(ProjectKey::All)
     }
 
-    /// Opens what `stead` starts on.
+    /// Opens what `stead` starts on, prioritizing any pending notification click from Steady ahead
+    /// of normal startup rules.
     fn start(&mut self) -> Vec<Effect> {
         let Some(environment_id) = self.environment_id else {
             return Vec::new();
         };
-        let start = startup::choose(
+        if let Some(click) = self.pending_click.take() {
+            return self.handle_notification_click(click, environment_id, true);
+        }
+        self.start_default(environment_id)
+    }
+
+    fn choose_start(&self, environment_id: Ulid) -> startup::Start {
+        startup::choose(
             &self.index,
             environment_id,
             &self.cwd,
             &self.state,
             &self.loaded.config.sidebar,
-        );
+        )
+    }
+
+    fn start_default(&mut self, environment_id: Ulid) -> Vec<Effect> {
+        let start = self.choose_start(environment_id);
         self.project = Some(start.project);
         let effects = match start.open {
             startup::Open::View(view) => self.show(view),
@@ -1823,6 +1932,240 @@ impl App {
         };
         self.inform(start.announcement);
         effects
+    }
+
+    /// Routes an explicit [`ClickTarget`] and requests raising the terminal app. Never answers a
+    /// Needs you item.
+    pub fn handle_click_target(
+        &mut self,
+        target: ClickTarget,
+        activation_token: Option<String>,
+    ) -> Vec<Effect> {
+        let Some(environment_id) = self.environment_id else {
+            return Vec::new();
+        };
+        let effects =
+            self.apply_click_target(Some(target), activation_token, environment_id, false);
+        self.after_call(effects)
+    }
+
+    fn handle_notification_click(
+        &mut self,
+        click: NotificationClicked,
+        environment_id: Ulid,
+        is_startup: bool,
+    ) -> Vec<Effect> {
+        let target = ClickTarget::from_protocol(&click, environment_id);
+        self.apply_click_target(target, click.activation_token, environment_id, is_startup)
+    }
+
+    fn apply_click_target(
+        &mut self,
+        target: Option<ClickTarget>,
+        activation_token: Option<String>,
+        environment_id: Ulid,
+        is_startup: bool,
+    ) -> Vec<Effect> {
+        let context = RoutingContext {
+            open_view: self.view.clone(),
+            run_needs_you: self.run_needs_you_map(environment_id),
+        };
+        let action = route_click(target.as_ref(), &context);
+        if action == ClickAction::None {
+            return if is_startup {
+                self.start_default(environment_id)
+            } else {
+                Vec::new()
+            };
+        }
+        self.close_popup();
+        let is_covered = self.is_covered();
+        let mut effects = Vec::new();
+        let mut opened_label: Option<String> = None;
+        match action {
+            ClickAction::FocusThread {
+                thread_id,
+                request_id,
+                ..
+            }
+            | ClickAction::OpenThread {
+                thread_id,
+                request_id,
+                ..
+            } => {
+                if let Some(thread) = self.index.thread(&thread_id) {
+                    if is_startup {
+                        let project_id = self.index.project_id(thread).map(str::to_owned);
+                        self.project = Some(self.project_with(project_id));
+                    }
+                    let thread_name = thread.name().to_owned();
+                    effects.extend(self.open_thread_anywhere(&thread_id));
+                    if let Some(req_id) = request_id {
+                        if let Some(open) = self.thread.as_mut().filter(|open| open.id == thread_id)
+                        {
+                            open.sought = Some(Sought::Request(req_id));
+                            self.set_focus(Focus::Conversation);
+                        }
+                        effects.extend(self.go_to_sought());
+                    } else {
+                        // A Thread click always lands on the conversation Tab rather than
+                        // restoring a remembered terminal Tab or Terminal Pane focus.
+                        self.set_focus(self.main_region());
+                    }
+                    if is_covered {
+                        opened_label = Some(thread_name);
+                    } else if is_startup {
+                        self.inform(format!("Opened {thread_name} from notification"));
+                    }
+                } else {
+                    if is_startup {
+                        effects.extend(self.start_default(environment_id));
+                        self.inform("That Thread is no longer available".to_owned());
+                        return effects;
+                    }
+                    self.inform("That Thread is no longer available".to_owned());
+                }
+            }
+            ClickAction::FocusNeedsYou { item_id } | ClickAction::OpenNeedsYou { item_id } => {
+                if is_startup {
+                    self.project = Some(self.choose_start(environment_id).project);
+                }
+                effects.extend(self.show(View::NeedsYou));
+                self.select_needs_you_item(item_id.as_deref());
+                self.set_focus(Focus::Page);
+                match item_id.as_deref() {
+                    Some(id) if self.index.needs_you_record(id).is_none() => {
+                        self.inform("That Needs you item is already resolved".to_owned());
+                    }
+                    None => {
+                        self.inform("That Run has no Needs you entry".to_owned());
+                    }
+                    Some(_) if is_covered => {
+                        opened_label = Some("Needs you".to_owned());
+                    }
+                    Some(_) => {}
+                }
+            }
+            ClickAction::OpenThreadPicker { environment } => {
+                if is_startup {
+                    effects.extend(self.start_default(environment_id));
+                }
+                self.open_thread_picker(Some(environment));
+            }
+            ClickAction::None => {}
+        }
+        if let Some(label) = opened_label {
+            self.inform(format!("Opened {label} behind the Terminal"));
+        }
+        effects.push(Effect::RaiseTerminal { activation_token });
+        effects
+    }
+
+    fn run_needs_you_map(&self, environment_id: Ulid) -> BTreeMap<(Ulid, RunId), String> {
+        self.index
+            .needs_you()
+            .into_iter()
+            .filter_map(|(id, record)| {
+                let run_id = record.run_id.clone()?;
+                Some(((environment_id, run_id), id.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Collects the currently open Views and their focus state for `view_activity` reporting.
+    fn open_views(&self) -> Vec<ViewReport> {
+        let Some(last_input) = self.last_input.or(self.started_at) else {
+            return Vec::new();
+        };
+        let outer_focused = self.focus_tracker.is_focused();
+        let is_covered = self.is_covered();
+        let mut views = Vec::new();
+        if !self.index.is_by_directory()
+            && let Some(ProjectKey::One { project_id, .. }) = &self.project
+        {
+            views.push(ViewReport {
+                object: ViewedObject::Project {
+                    project_id: ProjectId::new(project_id.clone()),
+                },
+                focused: false,
+                last_input,
+            });
+        }
+        match self.view.as_ref() {
+            Some(View::Thread { thread_id, .. }) => {
+                let subagent = self.view().open_subagent().map(|it| it.id.clone());
+                let thread_pane_focused = !is_covered
+                    && self.tab_id().is_none()
+                    && self.view().focused_pane() == Pane::Conversation;
+                views.push(ViewReport {
+                    object: ViewedObject::Thread {
+                        thread_id: thread_id.clone(),
+                    },
+                    focused: outer_focused && thread_pane_focused && subagent.is_none(),
+                    last_input,
+                });
+                if let Some(subagent_id) = subagent {
+                    views.push(ViewReport {
+                        object: ViewedObject::Subagent {
+                            thread_id: thread_id.clone(),
+                            subagent_id,
+                        },
+                        focused: outer_focused && thread_pane_focused,
+                        last_input,
+                    });
+                }
+            }
+            Some(View::NeedsYou) => {
+                views.push(ViewReport {
+                    object: ViewedObject::NeedsYou,
+                    focused: outer_focused && !is_covered && self.focus == Focus::Page,
+                    last_input,
+                });
+            }
+            Some(View::Settings) => {
+                views.push(ViewReport {
+                    object: ViewedObject::Settings,
+                    focused: outer_focused && !is_covered && self.focus == Focus::Page,
+                    last_input,
+                });
+            }
+            Some(view) => {
+                if let Some(page) = view.page() {
+                    views.push(ViewReport {
+                        object: ViewedObject::Page { page },
+                        focused: outer_focused && !is_covered && self.focus == Focus::Page,
+                        last_input,
+                    });
+                }
+            }
+            None => {}
+        }
+        let focused_terminal = self.focused_terminal();
+        for terminal_id in self.terminals.shown_ids() {
+            views.push(ViewReport {
+                object: ViewedObject::Terminal {
+                    terminal_id: terminal_id.clone(),
+                },
+                focused: outer_focused && focused_terminal == Some(terminal_id),
+                last_input,
+            });
+        }
+        views
+    }
+
+    fn sync_activity(&mut self) -> Vec<Effect> {
+        if self.connection != ConnectionState::Connected {
+            return Vec::new();
+        }
+        let Some(now) = self.now else {
+            return Vec::new();
+        };
+        let views = self.open_views();
+        self.activity
+            .sync(&views, now)
+            .into_iter()
+            .map(|update| Effect::Request(update.into_request()))
+            .collect()
     }
 
     /// Opens a View that the user asked for, or that `stead` starts on, and remembers it.
@@ -1895,9 +2238,6 @@ impl App {
         } else {
             self.main_region()
         });
-        if is_new {
-            effects.extend(self.view_activity());
-        }
         effects
     }
 
@@ -1930,7 +2270,14 @@ impl App {
 
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let is_first_alt =
+                    key.modifiers.contains(KeyModifiers::ALT) && !self.state.alt_chords_seen;
+                let seen = is_first_alt.then(|| self.remember(Memory::AltChordSeen));
+                let mut effects = self.key(key);
+                effects.splice(..0, seen);
+                return effects;
+            }
             Event::Paste(text) => {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
@@ -1949,10 +2296,15 @@ impl App {
                     self.composer_mut().paste(&text);
                 }
             }
-            Event::FocusGained => self.has_outer_focus = true,
+            Event::FocusGained => {
+                self.focus_tracker.focus_gained();
+                return self.note_focus_report().into_iter().collect();
+            }
             Event::FocusLost => {
-                self.has_outer_focus = false;
-                return self.type_held_keys().into_iter().collect();
+                self.focus_tracker.focus_lost();
+                let mut effects: Vec<_> = self.note_focus_report().into_iter().collect();
+                effects.extend(self.type_held_keys());
+                return effects;
             }
             Event::Mouse(mouse) => {
                 // A click may take the focus elsewhere.
@@ -1966,6 +2318,12 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Remembers, the first time, that this Device's terminal reports the focus.
+    fn note_focus_report(&mut self) -> Option<Effect> {
+        let is_first = !self.state.focus_reports_seen;
+        is_first.then(|| self.remember(Memory::FocusReportSeen))
     }
 
     fn resize_screen(&mut self, size: Size) {
@@ -2170,6 +2528,8 @@ impl App {
             _ => self.quit_asked.take().map(|(action, _)| action),
         };
         match resolution {
+            // Whatever has the focus, and whatever lies over it.
+            Resolution::Action(Action::StartSteady) => self.start_steady(),
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
             Resolution::Action(action) if self.page_state.is_searching => {
                 self.search_action(action)
@@ -2771,6 +3131,7 @@ fn is_quiet(body: &RequestBody) -> bool {
     matches!(
         body,
         RequestBody::ViewActivity { .. }
+            | RequestBody::ViewClose { .. }
             | RequestBody::ThreadMarkRead { .. }
             | RequestBody::ThreadSetDraft { .. }
             | RequestBody::TerminalPalette { .. }

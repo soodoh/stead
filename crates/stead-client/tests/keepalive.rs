@@ -4,6 +4,8 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +14,7 @@ use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, Keepa
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind, PROTOCOL_MAJOR, ServerHello};
 use stead_protocol::request::{Outcome, Request, RequestBody, Response, ResponseBody};
-use stead_protocol::{ControlFrame, Nonce, Ulid};
+use stead_protocol::{CloseReason, ControlFrame, Nonce, Ulid};
 
 /// How long a test waits for something that must happen.
 const PATIENCE: Duration = Duration::from_secs(25);
@@ -100,7 +102,7 @@ impl ServerEnd {
         }));
         let hello = self.receive();
         assert!(matches!(hello, ControlFrame::Hello(_)), "{hello:?}");
-        self.send(ControlFrame::Welcome {});
+        self.send(ControlFrame::Welcome { device_id: None });
     }
 
     fn pong(&mut self, id: u64) {
@@ -341,4 +343,75 @@ fn set_read_timeout_rejects_zero_and_drains_a_closed_socket() {
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"buffered");
+}
+
+/// Writes to a socket until `is_broken`, and then fails as a write to a closed one does, after
+/// telling `failed`.
+struct BreakingWriter {
+    stream: UnixStream,
+    is_broken: Arc<AtomicBool>,
+    failed: mpsc::Sender<()>,
+}
+
+impl Write for BreakingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.is_broken.load(Ordering::SeqCst) {
+            let _ = self.failed.send(());
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[test]
+fn why_a_server_closed_is_heard_though_a_write_to_it_failed_first() {
+    let (accepted, connections) = mpsc::channel();
+    let is_broken = Arc::new(AtomicBool::new(false));
+    let (failed, has_failed) = mpsc::channel();
+    let breaking = Arc::clone(&is_broken);
+    let config = ClientConfig::local(build(), ClientKind::Stead);
+    let backoff = Backoff {
+        initial: NEVER,
+        max: NEVER,
+    };
+    let client = Client::with_dialer(config, backoff, move || {
+        let (ours, theirs) = UnixStream::pair()?;
+        accepted
+            .send(ServerEnd {
+                stream: theirs,
+                decoder: length_prefixed::Decoder::new(),
+            })
+            .map_err(|_| ErrorKind::ConnectionRefused)?;
+        let writer = BreakingWriter {
+            stream: ours.try_clone()?,
+            is_broken: Arc::clone(&breaking),
+            failed: failed.clone(),
+        };
+        Ok(Connection::new(ours, writer, || {}))
+    });
+    let mut server = accept(&connections);
+    server.shake_hands();
+    assert_connected(&client);
+
+    is_broken.store(true, Ordering::SeqCst);
+    client.request(RequestBody::Ping);
+    has_failed
+        .recv_timeout(PATIENCE)
+        .expect("the client writes");
+    server.send(ControlFrame::Close {
+        reason: CloseReason::StoppedOnRequest,
+    });
+    drop(server);
+
+    assert_eq!(
+        next_event(&client),
+        ClientEvent::Closed {
+            reason: CloseReason::StoppedOnRequest,
+        }
+    );
+    assert_eq!(next_event(&client), ClientEvent::Disconnected);
 }

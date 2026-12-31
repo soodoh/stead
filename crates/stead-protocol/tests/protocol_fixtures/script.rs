@@ -13,6 +13,11 @@
 //!   - `devices` (by default none) are the paired Devices Steady knows, each with its
 //!     `device_id`, its Ed25519 `public_key` (64 lowercase hex digits) and `revoked` (by default
 //!     `false`);
+//!   - `pairing_codes` (by default none) are the pairing codes Steady has minted, each with its
+//!     `id`, its `code`, when it `expires_at`, its `wrong_attempts` so far (by default 0),
+//!     whether it was `used` (by default `false`), and the Device it was `minted_by` (by default
+//!     none, for a local client);
+//!   - `next_device_ids` (by default none) are the ids of the next Devices that pair, in order;
 //!   - `now` is the time the script starts at, by default `2026-01-01T00:00:00.000Z`;
 //!   - `thread_logs` (by default none) are the Threads Steady has, each with its
 //!     `thread_id`, its log's `epoch` (a ULID), its `entries` in seq order, and
@@ -37,7 +42,9 @@
 //!     speaks (by default this build's), its `build` (by default the server's), its
 //!     `capabilities` (by default none), its `client_kind` (by default `stead`) and its `auth`
 //!     (by default `local`, or `device` with a `device_id` and raw 32-byte Ed25519 `private_key`
-//!     seed as 64 lowercase hex digits).
+//!     seed as 64 lowercase hex digits, or `pair` with a `code`, a `device_name` and such a
+//!     `private_key`). With a `pinned_environment_id`, such as a pairing link's, the client sends
+//!     nothing to a server of another Environment.
 //!   - `skip_client_run`, when set, says why the client run skips the script: its client
 //!     side sends something a conforming client of this build never sends, such as a frame
 //!     out of turn, or a request, stream or auth kind this build doesn't know. Only the
@@ -52,7 +59,8 @@
 //!   one for five more than its bytes, but each for at least 256.
 //!
 //!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its
-//!   request handler answers `test_increment` by adding one to a counter, and any other
+//!   request handler answers `test_increment` by adding one to a counter, `device_revoke` and
+//!   `pair_code_revoke` by revoking the Device (with the codes it minted) or the code, and any other
 //!   request with the next of `outcomes`. It records the response to a mutating request for
 //!   dedupe.
 //! - `server`: the server sends `frame`, a JSON control frame.
@@ -60,7 +68,8 @@
 //! - `server_stream`: the server sends a binary stream frame, with this `stream_id` and
 //!   `bytes`.
 //! - `client_stream`: the client sends a binary stream frame, likewise.
-//! - `server_closes`: the server closes the connection.
+//! - `server_closes`: the server closes the connection. If a `server` step follows, the client has
+//!   reconnected, as after `drop_transport`.
 //! - `client_stops_reading`: the client reads nothing until the next `server` or
 //!   `server_stream` step, so the frames the server has for it wait in its queue. The client may
 //!   still send frames meanwhile. Without this step, a script has the server send everything it
@@ -84,6 +93,8 @@
 //!   `size`, by having its latest input.
 //! - `notification_clicked`: the user clicks a notification, and Steady passes the `click` to the
 //!   session.
+//! - `other_client_revokes_device`: a client on another connection revokes the Device `device_id`,
+//!   and Steady tells the session.
 //! - `client_event`: the client state `event` the client emits at this point.
 //! - `client_thread_log`: the `items` that the client's subscription `subscription_id` holds at
 //!   this point, folded from the snapshot and the entries it has received. An event for a live
@@ -117,8 +128,8 @@
 //! and client state events are the expected outputs, and actions drive the client API.
 //! The server run skips `client_event` and `client_thread_log` steps and the actions that only
 //! drive the client; the client run skips `append`, `replace_thread_log`, the three
-//! `_environment_index` steps, `terminal_output`, `other_view_resizes` and `notification_clicked`,
-//! which only drive Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the
+//! `_environment_index` steps, `terminal_output`, `other_view_resizes`, `notification_clicked`
+//! and `other_client_revokes_device`, which only drive Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the
 //! client's clock only paces its reconnects.
 #![allow(
     dead_code,
@@ -131,11 +142,12 @@ use serde_json::Value;
 use stead_protocol::environment_index::IndexChange;
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::notification::NotificationClicked;
+use stead_protocol::pairing::{DeviceName, PairingCode};
 use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ThreadId};
-use stead_protocol::{Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
+use stead_protocol::{CloseReason, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
 
 /// One parsed script.
 #[derive(Debug)]
@@ -153,6 +165,10 @@ pub struct Setup {
     pub build_mismatch_policy: PolicyAnswer,
     #[serde(default)]
     pub devices: Vec<DeviceSetup>,
+    #[serde(default)]
+    pub pairing_codes: Vec<PairingCodeSetup>,
+    #[serde(default)]
+    pub next_device_ids: Vec<Ulid>,
     #[serde(default = "default_now")]
     pub now: Timestamp,
     #[serde(default)]
@@ -178,6 +194,20 @@ pub struct DeviceSetup {
     pub revoked: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingCodeSetup {
+    pub id: Ulid,
+    pub code: PairingCode,
+    pub expires_at: Timestamp,
+    #[serde(default)]
+    pub wrong_attempts: u32,
+    #[serde(default)]
+    pub used: bool,
+    #[serde(default)]
+    pub minted_by: Option<Ulid>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientSetup {
@@ -191,6 +221,8 @@ pub struct ClientSetup {
     pub client_kind: Option<ClientKind>,
     #[serde(default)]
     pub auth: ClientAuthSetup,
+    #[serde(default)]
+    pub pinned_environment_id: Option<Ulid>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -200,6 +232,11 @@ pub enum ClientAuthSetup {
     Local,
     Device {
         device_id: Ulid,
+        private_key: Hex,
+    },
+    Pair {
+        code: PairingCode,
+        device_name: DeviceName,
         private_key: Hex,
     },
 }
@@ -344,6 +381,12 @@ pub enum Step {
     },
     NotificationClicked {
         click: NotificationClicked,
+    },
+    OtherClientRevokesDevice {
+        device_id: Ulid,
+    },
+    ServerCloseWithReason {
+        reason: CloseReason,
     },
     ClientEvent {
         event: Value,

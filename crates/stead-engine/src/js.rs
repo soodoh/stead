@@ -3,10 +3,11 @@
 //! No other module in `stead-engine` imports `rquickjs`; swapping the JS engine requires changing
 //! only this module.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use rquickjs::convert::Coerced;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -31,6 +32,9 @@ mod run;
 pub(crate) use run::{
     CallSpec, Event, HostCall, HostCallError, JsRun, Request, RunObserver, Thrown,
 };
+
+/// How long evaluating one entry point may take. All it has to do is define its Workflows.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 const STEAD_INTERNAL_MODULE: &str = "stead:internal";
 const STEAD_INTERNAL_SOURCE: &str = include_str!("stead.js");
@@ -455,7 +459,25 @@ impl JsEngine for QuickJsEngine {
             .load(entry_path)
             .map_err(EngineError::Module)?;
         let realm = Realm::open(host).await?;
-        run_entry(&realm, entry_path, entry_source).await
+        // Code that never ends would keep whoever loads the folder waiting forever.
+        let is_late = Rc::new(Cell::new(false));
+        let (deadline, interrupted) = (Instant::now() + LOAD_TIMEOUT, Rc::clone(&is_late));
+        let interrupt = move || {
+            interrupted.set(Instant::now() >= deadline);
+            interrupted.get()
+        };
+        realm
+            .rt
+            .set_interrupt_handler(Some(Box::new(interrupt)))
+            .await;
+        let loaded = run_entry(&realm, entry_path, entry_source).await;
+        if is_late.get() {
+            return Err(EngineError::Runtime(format!(
+                "evaluating it took longer than {} s",
+                LOAD_TIMEOUT.as_secs()
+            )));
+        }
+        loaded
     }
 }
 

@@ -113,7 +113,7 @@ impl Saving {
 impl App {
     /// Whether the keys go to the open Thread's own composer.
     pub(super) fn is_writing_draft(&self) -> bool {
-        self.has_outer_focus
+        self.focus_tracker.is_focused()
             && self.focus == Focus::Composer
             && self.popup.is_none()
             && self.copying.is_none()

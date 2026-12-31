@@ -641,7 +641,7 @@ impl LengthPrefixedServer {
         let ControlFrame::Hello(hello) = self.receive() else {
             panic!("expected hello");
         };
-        self.send(ControlFrame::Welcome {});
+        self.send(ControlFrame::Welcome { device_id: None });
         hello.auth
     }
 
@@ -1133,7 +1133,7 @@ impl TcpServerEnd {
         let ControlFrame::Hello(hello) = self.receive() else {
             panic!("expected hello");
         };
-        self.send(ControlFrame::Welcome {});
+        self.send(ControlFrame::Welcome { device_id: None });
         hello.auth
     }
 
@@ -1280,7 +1280,7 @@ remote_command = "docker exec -i steady steady bridge"
         &device_auth_challenge(env_a(), &nonce1, device_a()),
         &signature
     ));
-    ws1.send(ControlFrame::Welcome {});
+    ws1.send(ControlFrame::Welcome { device_id: None });
     assert_eq!(
         next_event(&client),
         ClientEvent::Connected {

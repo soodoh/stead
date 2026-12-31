@@ -27,7 +27,30 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use stead_client::ClientEvent;
+use stead_protocol::request::{ErrorCode, Outcome, ResponseBody};
+
 pub use fake_steady::{ENVIRONMENT_ID, FakeSteady};
+
+/// Whether `event` is a response to a connection-scoped `view_activity` or `view_close` request,
+/// including `unknown_request` from a fake Steady that has no responder for them.
+pub fn is_view_response(event: &ClientEvent) -> bool {
+    match event {
+        ClientEvent::Response {
+            outcome: Outcome::Result(ResponseBody::ViewActivityNoted | ResponseBody::ViewClosed),
+            ..
+        } => true,
+        ClientEvent::Response {
+            outcome: Outcome::Error(error),
+            ..
+        } if error.code == ErrorCode::UnknownRequest
+            && (error.message.contains("ViewActivity") || error.message.contains("ViewClose")) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
 
 /// How long a test waits for something that should happen soon, before it fails.
 ///
@@ -38,8 +61,13 @@ pub const PATIENCE: Duration = Duration::from_secs(25);
 
 /// Looks every few milliseconds until `find` returns something, or `None` after
 /// [`PATIENCE`].
-pub fn wait_for<T>(mut find: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + PATIENCE;
+pub fn wait_for<T>(find: impl FnMut() -> Option<T>) -> Option<T> {
+    wait_for_within(PATIENCE, find)
+}
+
+/// [`wait_for`], but giving up after `patience`.
+pub fn wait_for_within<T>(patience: Duration, mut find: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + patience;
     loop {
         let found = find();
         if found.is_some() || Instant::now() >= deadline {

@@ -11,7 +11,7 @@ pub mod schema_form;
 pub(super) mod usage;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use stead_protocol::request::{Page, RequestBody, ViewedObject};
+use stead_protocol::request::Page;
 
 use super::filter_bar::{Filter, FilterBar, FilterOption};
 use super::outline::{Group, Held, Hint, Move, Outcome, Outline, Part, Sheet, TabLabel, Target};
@@ -35,7 +35,7 @@ pub(crate) struct PageState {
     held: Option<Held>,
     /// The row that a page route led to. Until the user folds or filters something, it shows
     /// whatever is folded or filtered.
-    shown_record: Option<String>,
+    pub(super) shown_record: Option<String>,
     /// Whether the user is writing in the search, which holds only while the page has the focus.
     pub(super) is_searching: bool,
     /// The sheet that was opened. It only shows on a narrow screen.
@@ -358,18 +358,19 @@ impl App {
             };
         }
         effects.extend(self.sync_usage());
+        effects.extend(self.sync_activity());
         effects
     }
 
-    /// Tells Steady that the open View shows a page, if it does.
-    // Other Views, and changes of the focus and the last input, are #244's.
-    pub(super) fn view_activity(&self) -> Option<Effect> {
-        let page = self.view.as_ref()?.page()?;
-        Some(Effect::Request(RequestBody::ViewActivity {
-            object: ViewedObject::Page { page },
-            focused: self.focus == Focus::Page,
-            last_input: self.last_input.or(self.now)?,
-        }))
+    /// Selects a specific Needs you item row (unfolding its group if needed) without answering it.
+    pub(super) fn select_needs_you_item(&mut self, item_id: Option<&str>) {
+        if let Some(id) = item_id {
+            let id = id.to_owned();
+            self.page_state.selection = Some(Target::Row(id.clone()));
+            self.page_state.shown_record = Some(id);
+            self.page_state.held = None;
+            self.page_state.is_searching = false;
+        }
     }
 
     /// Has the outline page that has the focus act on its selection.

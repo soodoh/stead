@@ -6,7 +6,7 @@
 //! ratatui's `TestBackend`. [`assert_app_snapshots`] then compares the screen with one
 //! committed snapshot per size in [`SIZES`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -19,6 +19,7 @@ use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::app::{App, AppInput, Effect, Exit, Launch, Mark, PaletteCommand, PopupPlace};
+use stead_cli::click_routing::ClickTarget;
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
@@ -63,10 +64,14 @@ pub struct SteadTui {
     _directory: Scratch,
     /// The web addresses it opened in the browser.
     pub opened: RefCell<Vec<String>>,
+    /// The activation tokens passed when raising the terminal app after clicks.
+    pub raised: RefCell<Vec<Option<String>>>,
     /// What it put on the clipboard.
     pub copied: RefCell<Vec<String>>,
     /// What it put on the clipboard for programs in Terminals.
     pub copied_for_programs: RefCell<Vec<(ClipboardTarget, Vec<u8>)>>,
+    /// How many times it asked for Steady to be started.
+    pub steady_starts: Cell<usize>,
     /// Why the browser can't be opened, if it can't.
     pub no_browser: Option<String>,
     pub exit: Option<Exit>,
@@ -89,8 +94,10 @@ impl SteadTui {
             config: RefCell::new(ConfigFile::open(directory.root.join("config.toml"))),
             _directory: directory,
             opened: RefCell::default(),
+            raised: RefCell::default(),
             copied: RefCell::default(),
             copied_for_programs: RefCell::default(),
+            steady_starts: Cell::new(0),
             no_browser: None,
             exit: None,
         }
@@ -120,6 +127,10 @@ impl SteadTui {
                     Ok(())
                 }
             },
+            raise_terminal: &|token| {
+                self.raised.borrow_mut().push(token.map(str::to_owned));
+                Ok(())
+            },
             copy: &|text| {
                 self.copied.borrow_mut().push(text.to_owned());
                 Ok(())
@@ -129,6 +140,7 @@ impl SteadTui {
                 copied.push((write.target, write.text.clone()));
                 Ok(())
             },
+            start_steady: &|| self.steady_starts.set(self.steady_starts.get() + 1),
         };
         self.exit = tui::carry_out(&mut self.app, effects, outside);
     }
@@ -136,6 +148,11 @@ impl SteadTui {
     /// What the Device remembers now.
     pub fn remembered(&self) -> ClientState {
         self.client_state.load().unwrap()
+    }
+
+    /// Says that the Steady it asked for couldn't be started, for this reason.
+    pub fn not_started(&mut self, reason: &str) {
+        self.app.not_started(reason);
     }
 }
 
@@ -203,6 +220,10 @@ impl<A: HeadlessApp> AppDriver<A> {
 
     pub fn app(&self) -> &A {
         &self.app
+    }
+
+    pub fn app_mut(&mut self) -> &mut A {
+        &mut self.app
     }
 
     fn handle(&mut self, input: AppInput) {
@@ -383,6 +404,22 @@ impl AppDriver<SteadTui> {
     /// The web addresses that were opened in the browser.
     pub fn opened(&self) -> Vec<String> {
         self.app.opened.borrow().clone()
+    }
+
+    /// The activation tokens passed when raising the terminal app.
+    pub fn raised(&self) -> Vec<Option<String>> {
+        self.app.raised.borrow().clone()
+    }
+
+    /// Whether the outer terminal has sent any focus report.
+    pub fn seen_focus_report(&self) -> bool {
+        self.app.app.seen_focus_report()
+    }
+
+    /// Routes an explicit click target (such as a remote summary click).
+    pub fn handle_click_target(&mut self, target: ClickTarget, activation_token: Option<String>) {
+        let effects = self.app.app.handle_click_target(target, activation_token);
+        self.app.carry_out(effects, self.connection.client());
     }
 
     /// What was put on the clipboard.

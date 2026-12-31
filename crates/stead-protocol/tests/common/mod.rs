@@ -3,19 +3,21 @@
 #![allow(dead_code, reason = "each test binary uses only part of it")]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use serde_json::json;
 use stead_protocol::codec::Frame;
 use stead_protocol::handshake::{Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR};
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::request::{Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
     DedupeStore, DeviceRegistry, EnvironmentIndexHead, EnvironmentIndexSnapshot,
-    EnvironmentIndexSource, Listener, Output, Principal, RecordedIndexChange, RecordedResponse,
-    RegisteredDevice, RequestHandler, ServerConfig, ServerSession, TerminalSnapshot,
-    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexSource, Listener, NewDevice, Output, PairingCodeStore, Principal,
+    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
+    ServerSession, StoredPairingCode, TerminalSnapshot, TerminalSource, TerminalViewId,
+    ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch, Stream};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -40,6 +42,12 @@ pub struct Steady {
     pub begun: Rc<RefCell<Vec<u64>>>,
     /// Paired Devices registered with this Steady.
     pub devices: Rc<RefCell<HashMap<Ulid, RegisteredDevice>>>,
+    /// The pairing codes it has minted.
+    pub pairing_codes: Rc<RefCell<HashMap<PairingCode, StoredPairingCode>>>,
+    /// The ids it gives the next Devices that pair. Without one, it finds each code used.
+    pub next_device_ids: Rc<RefCell<VecDeque<Ulid>>>,
+    /// The Devices that have paired with it.
+    pub paired: Rc<RefCell<Vec<NewDevice>>>,
     /// Dedupe lookups observed by this Steady, recording `(principal, client_request_id)`.
     pub dedupe_lookups: Rc<RefCell<Vec<(Principal, UuidV7)>>>,
 }
@@ -83,6 +91,30 @@ impl BuildMismatchPolicy for Steady {
 impl DeviceRegistry for Steady {
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
         self.devices.borrow().get(&device_id).copied()
+    }
+}
+
+impl PairingCodeStore for Steady {
+    fn pairing_code(&mut self, code: &PairingCode) -> Option<StoredPairingCode> {
+        self.pairing_codes.borrow().get(code).copied()
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, code: &PairingCode) {
+        if let Some(stored) = self.pairing_codes.borrow_mut().get_mut(code) {
+            stored.wrong_attempts += 1;
+        }
+    }
+
+    fn pair_device(&mut self, code: &PairingCode, device: NewDevice, _: Timestamp) -> Option<Ulid> {
+        let device_id = self.next_device_ids.borrow_mut().pop_front()?;
+        self.pairing_codes.borrow_mut().get_mut(code)?.used = true;
+        let registered = RegisteredDevice {
+            public_key: device.public_key,
+            revoked: false,
+        };
+        self.devices.borrow_mut().insert(device_id, registered);
+        self.paired.borrow_mut().push(device);
+        Some(device_id)
     }
 }
 

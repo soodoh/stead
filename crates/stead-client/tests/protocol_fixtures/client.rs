@@ -9,13 +9,23 @@ use stead_protocol::client::ClientAuth;
 use stead_protocol::handshake::{ClientKind, Ed25519SigningKey, PROTOCOL_MAJOR};
 use stead_protocol::request::RequestBody;
 
-use crate::script::{Action, ClientAuthSetup, Script, Step};
+use crate::script::{Action, ClientAuthSetup, Hex, Script, Step};
 use crate::transport::{self, Received, ServerEnd};
 
 /// How long the runner waits for a frame or an event the script expects.
 const EXPECTED_WITHIN: Duration = Duration::from_secs(25);
 /// How long the runner waits, after the last step, for anything the script doesn't expect.
 const QUIET_FOR: Duration = Duration::from_millis(50);
+
+/// The key whose raw seed is `private_key`.
+fn signer(private_key: &Hex) -> Result<Arc<Ed25519SigningKey>, String> {
+    let seed: [u8; Ed25519SigningKey::SEED_LEN] = private_key
+        .0
+        .as_slice()
+        .try_into()
+        .map_err(|_| "setup.client.auth.private_key must be 32 bytes".to_owned())?;
+    Ok(Arc::new(Ed25519SigningKey::from_seed(seed)))
+}
 
 /// Plays `script` against a fresh client, or says where it diverged.
 pub fn run(script: &Script) -> Result<(), String> {
@@ -25,17 +35,19 @@ pub fn run(script: &Script) -> Result<(), String> {
         ClientAuthSetup::Device {
             device_id,
             private_key,
-        } => {
-            let seed: [u8; Ed25519SigningKey::SEED_LEN] = private_key
-                .0
-                .as_slice()
-                .try_into()
-                .map_err(|_| "setup.client.auth.private_key must be 32 bytes".to_owned())?;
-            ClientAuth::Device {
-                device_id: *device_id,
-                signer: Arc::new(Ed25519SigningKey::from_seed(seed)),
-            }
-        }
+        } => ClientAuth::Device {
+            device_id: *device_id,
+            signer: signer(private_key)?,
+        },
+        ClientAuthSetup::Pair {
+            code,
+            device_name,
+            private_key,
+        } => ClientAuth::Pair {
+            code: code.clone(),
+            device_name: device_name.clone(),
+            signer: signer(private_key)?,
+        },
     };
     let config = ClientConfig {
         protocol_major: setup.protocol_major.unwrap_or(PROTOCOL_MAJOR),
@@ -46,7 +58,7 @@ pub fn run(script: &Script) -> Result<(), String> {
         capabilities: setup.capabilities.clone(),
         client_kind: setup.client_kind.unwrap_or(ClientKind::Stead),
         auth,
-        pinned_environment_id: None,
+        pinned_environment_id: setup.pinned_environment_id,
     };
     let (dial, connections) = transport::dialer();
     // The script's reconnects shouldn't wait.
@@ -192,6 +204,8 @@ pub fn run(script: &Script) -> Result<(), String> {
             | Step::TerminalOutput { .. }
             | Step::OtherViewResizes { .. }
             | Step::NotificationClicked { .. }
+            | Step::OtherClientRevokesDevice { .. }
+            | Step::ServerCloseWithReason { .. }
             | Step::Action {
                 action: Action::AdvanceClock { .. },
             } => {}

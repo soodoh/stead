@@ -935,6 +935,34 @@ export default workflow(name, {}, async () => {});
 }
 
 #[tokio::test]
+async fn a_file_with_a_parenthesis_in_its_name_is_named_in_the_stack() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "daily (copy).ts",
+        "\
+type A = 1;
+export const a: number = 1;
+throw new Error(\"boom\");
+",
+    );
+
+    let err = load_folder(dir.path()).await.unwrap_err();
+    let LoadError::Script { error, .. } = err else {
+        panic!("expected LoadError::Script, got: {err:?}");
+    };
+    let frame = &error.frames[0];
+    assert_eq!(frame.function.as_deref(), Some("<anonymous>"));
+    assert_eq!(frame.file, "daily (copy).ts");
+    assert_eq!(frame.line, Some(3), "in:\n{}", error.stack);
+    assert!(
+        error.stack.contains("(daily (copy).ts:3:"),
+        "{}",
+        error.stack
+    );
+}
+
+#[tokio::test]
 async fn handles_empty_folder_and_invalid_folder() {
     let dir = tempdir().unwrap();
     let loaded = load_folder(dir.path()).await.expect("empty folder loads");
@@ -1334,6 +1362,44 @@ export interface Config extends BaseConfig {
     );
     let second = load_folder(dir.path()).await.unwrap();
     assert_ne!(second.entry("uses_dts.ts").unwrap().version, v1);
+}
+
+/// Loads a folder whose one entry point runs `code` and then defines a Workflow, on a thread of its
+/// own. A load that never ends fails here.
+fn load_with(code: &str) -> impl FnOnce() -> LoadError + use<> {
+    let dir = tempdir().unwrap();
+    let source = format!(
+        "import {{ workflow }} from \"stead\";\n{code}\nexport default workflow(\"w\", {{}}, async () => {{}});\n"
+    );
+    write_file(dir.path(), "endless.ts", &source);
+    let (sender, loaded) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _ = sender.send(runtime.block_on(load_folder(dir.path())));
+    });
+    move || {
+        let patience = std::time::Duration::from_secs(40);
+        let loaded = loaded.recv_timeout(patience).expect("the load ends");
+        loaded.unwrap_err()
+    }
+}
+
+#[test]
+fn an_entry_point_that_never_finishes_evaluating_is_refused() {
+    let endless = [
+        "for (;;) { try { for (;;) {} } catch {} }",
+        "(async () => { for (;;) await Promise.resolve(); })();",
+        "for (;;) await Promise.resolve();",
+    ];
+    for error in endless.map(load_with) {
+        let expected = LoadError::Runtime {
+            entry: "endless.ts".to_owned(),
+            message: "evaluating it took longer than 5 s".to_owned(),
+        };
+        assert_eq!(error(), expected);
+    }
 }
 
 #[tokio::test]

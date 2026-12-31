@@ -67,6 +67,13 @@ pub use stead_protocol::client::{ClientAuth, ClientConfig, ClientEvent, RequestI
 pub use stead_protocol::handshake::{DeviceSigner, Ed25519SigningKey};
 pub use websocket::WebSocketRoute;
 
+/// A fresh `client_request_id`, for [`Client::request_with_client_request_id`]. A caller that
+/// sends one request again through another [`Client`] keeps it, so that Steady applies the
+/// request once.
+pub fn new_client_request_id() -> UuidV7 {
+    uuid::new_v7()
+}
+
 /// One open transport to Steady: a byte stream that carries frames, length-prefixed or in a
 /// WebSocket's messages.
 pub struct Connection {
@@ -243,6 +250,7 @@ pub struct RouteDialer {
     label: String,
     auth: Option<ClientAuth>,
     dial: Box<dyn FnMut() -> io::Result<Connection> + Send>,
+    observe: Box<dyn FnMut(&ClientEvent) + Send>,
 }
 
 impl RouteDialer {
@@ -257,7 +265,17 @@ impl RouteDialer {
             label: label.into(),
             auth: None,
             dial: Box::new(dial),
+            observe: Box::new(|_| {}),
         }
+    }
+
+    /// Calls `observe` with each event of this Route's connections, on the client's background
+    /// thread, before the event reaches [`Client::events`] and before the next dial. A dialer that
+    /// decides by what happened, such as why the last connection was closed, hears of it in time.
+    #[must_use]
+    pub fn with_observer(mut self, observe: impl FnMut(&ClientEvent) + Send + 'static) -> Self {
+        self.observe = Box::new(observe);
+        self
     }
 
     /// Overrides the [`ClientAuth`] sent in `hello` over this Route.
@@ -291,6 +309,8 @@ struct Shared {
 enum Input {
     /// The app changed the session, which may have something to send.
     Wake,
+    /// The app wants a connection tried now, not after the backoff.
+    DialNow,
     /// A frame arrived on the connection of this generation.
     Frame(u64, Frame),
     /// The framing has these bytes to send on the connection of this generation.
@@ -381,7 +401,9 @@ impl Client {
                 .ok_or(EnvironmentConnectError::MissingDeviceId)?;
             let signer = signer
                 .or_else(|| match &config.auth {
-                    ClientAuth::Device { signer, .. } => Some(Arc::clone(signer)),
+                    ClientAuth::Device { signer, .. } | ClientAuth::Pair { signer, .. } => {
+                        Some(Arc::clone(signer))
+                    }
                     ClientAuth::Local => None,
                 })
                 .ok_or(EnvironmentConnectError::MissingDeviceSigner)?;
@@ -492,9 +514,18 @@ impl Client {
         }
     }
 
+    /// Tries to connect at once, rather than when the backoff says, and starts the backoff over.
+    /// It does nothing while a connection is up.
+    pub fn dial_now(&self) {
+        // It fails only when the background thread is gone.
+        let _ = self.shared.inputs.send(Input::DialNow);
+    }
+
     /// Sends `body`, now or on the next connection, and re-sends it on each new connection
-    /// until it is answered with a [`ClientEvent::Response`]. A mutating request gets a
-    /// fresh `client_request_id`, which it keeps on every re-send.
+    /// until it is answered with a [`ClientEvent::Response`], except connection-scoped
+    /// `view_activity` and `view_close` requests, which are dropped while disconnected and
+    /// forgotten on disconnect (callers send them fresh after reconnect). A mutating request gets
+    /// a fresh `client_request_id`, which it keeps on every re-send.
     pub fn request(&self, body: RequestBody) -> RequestId {
         let client_request_id = body.mutates().then(uuid::new_v7);
         self.request_with_client_request_id(body, client_request_id)
@@ -669,9 +700,16 @@ struct Live {
     last_alive: LastAlive,
     ping_after: Duration,
     last_sent: Instant,
+    /// When a write failed, after which nothing more is written. What the server sent before it
+    /// went, such as why it closed, is still to be read.
+    unwritable_since: Option<Instant>,
     /// Ends the connection's [`close_when_dead`] when it is dropped.
     _watched: Sender<()>,
 }
+
+/// How long a connection that can't be written to may take to bring what the server sent and then
+/// end, before the client drops it all the same.
+const UNWRITABLE_GRACE: Duration = Duration::from_secs(1);
 
 /// How much of a frame the client writes at a time.
 const PIECE_LEN: usize = 64 * 1024;
@@ -752,7 +790,9 @@ impl Worker {
             // a frame that arrived right at `handshake_deadline` (such as `Welcome` or a
             // mismatched `ServerHello`) is always applied to the Route that received it.
             self.do_outputs();
-            if self.next_handshake_timeout() == Some(Duration::ZERO) {
+            if self.next_handshake_timeout() == Some(Duration::ZERO)
+                || self.next_unwritable_timeout() == Some(Duration::ZERO)
+            {
                 self.lose_connection();
             }
             if self.wants_connection() {
@@ -768,7 +808,8 @@ impl Worker {
                     .then(|| self.next_dial.saturating_duration_since(Instant::now()))
             };
             let wait = self
-                .next_ping()
+                .next_unwritable_timeout()
+                .or_else(|| self.next_ping())
                 .or_else(|| self.next_handshake_timeout())
                 .or_else(next_dial);
             let input = match wait {
@@ -781,14 +822,19 @@ impl Worker {
             };
             match input {
                 Input::Wake => {}
+                Input::DialNow => {
+                    self.next_dial = Instant::now();
+                    self.retry.reset();
+                }
                 Input::Frame(generation, frame) if generation == self.generation => {
                     lock(&self.shared.session).handle_frame(frame);
                 }
                 Input::Reply(generation, bytes) if generation == self.generation => {
                     if let Some(live) = &mut self.live
+                        && live.unwritable_since.is_none()
                         && live.reply(&bytes).is_err()
                     {
-                        self.lose_connection();
+                        live.unwritable_since = Some(Instant::now());
                     }
                 }
                 Input::Broken(generation, error) if generation == self.generation => {
@@ -839,9 +885,18 @@ impl Worker {
     /// How long until a ping is due, or `None` while the connection isn't open.
     fn next_ping(&self) -> Option<Duration> {
         let live = self.live.as_ref()?;
+        if live.unwritable_since.is_some() {
+            return None;
+        }
         lock(&self.shared.session)
             .is_open()
             .then(|| live.ping_after.saturating_sub(live.last_sent.elapsed()))
+    }
+
+    /// How long until a connection that can't be written to is dropped.
+    fn next_unwritable_timeout(&self) -> Option<Duration> {
+        let since = self.live.as_ref()?.unwritable_since?;
+        Some(UNWRITABLE_GRACE.saturating_sub(since.elapsed()))
     }
 
     /// How long until the current handshake attempt times out, or `None` when not handshaking or
@@ -900,6 +955,7 @@ impl Worker {
                     last_alive,
                     ping_after,
                     last_sent: Instant::now(),
+                    unwritable_since: None,
                     _watched: watched,
                 });
                 self.handshake_deadline = self
@@ -1015,12 +1071,15 @@ impl Worker {
             match output {
                 Output::Send(frame) => {
                     let Some(live) = &mut self.live else { continue };
+                    if live.unwritable_since.is_some() {
+                        continue;
+                    }
                     // A frame over the 16 MiB limit can't be sent; Steady would refuse it.
                     let Ok(bytes) = (live.encode)(&frame) else {
                         continue;
                     };
                     if live.write(&bytes).is_err() {
-                        self.lose_connection();
+                        live.unwritable_since = Some(Instant::now());
                     }
                 }
                 // The session closes when the server refused it, or when a pinned Environment id
@@ -1040,6 +1099,7 @@ impl Worker {
                     self.fail_current_route_permanently(reason);
                 }
                 Output::Event(event) => {
+                    (self.routes[self.current_route].dialer.observe)(&event);
                     if matches!(event, ClientEvent::Connected { .. }) {
                         self.retry.reset();
                         self.handshake_deadline = None;

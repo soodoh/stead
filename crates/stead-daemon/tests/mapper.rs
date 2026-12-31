@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::mapper::{
-    AskedOption, MappingState, ModeUpdate, ModelUpdate, Resent, StateUpdates, map_event,
-    map_external_events, process_ended,
+    AskedOption, MappedEntry, MappingState, ModeUpdate, ModelUpdate, Resent, StateUpdates,
+    map_event, map_external_events, process_ended,
 };
 use stead_harness::{
     AccessLevel, Anchor, Capabilities, Capability, Command, CommandBody, CommandId, ContentBlock,
@@ -3304,4 +3304,498 @@ fn late_suggested_reply_is_ignored_while_working_pending_or_in_scheduled_resume(
     let mapped = map_event(with_probe, &suggestion, &mut new_id);
     assert!(mapped.entries.is_empty());
     assert!(mapped.updates.is_empty());
+}
+
+/// A scheduled resume that has begun, on a Harness that doesn't say when the agent reads a steer.
+fn resuming(new_id: &mut impl FnMut() -> Ulid) -> MappingState {
+    let session = Event::new(EventKind::SessionStarted {
+        session_id: NativeSessionId::new("session"),
+        harness_version: None,
+        capabilities: Capabilities::empty(),
+    });
+    let mut state = map_event(MappingState::new(0), &session, new_id).state;
+    let item = Item {
+        id: ItemId::new("resume-item"),
+        turn_id: None,
+        scope: None,
+        session_index: 0,
+        anchor: None,
+        origin: Origin::Live,
+        rewound_by: None,
+        resolution: None,
+        kind: ItemKind::UserMessage {
+            text: "Resume".to_owned(),
+            attachments: Vec::new(),
+            withdrawn: false,
+            sender: None,
+        },
+    };
+    state.begin_scheduled_resume(
+        CommandId::new("cmd-probe"),
+        ItemId::new("resume-item"),
+        MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create { item },
+        },
+    );
+    state
+}
+
+fn resume_echo() -> Event {
+    let mut echo = echo("cmd-probe");
+    echo.anchor = Some(Anchor::claude_uuid("echo-uuid"));
+    echo
+}
+
+fn turn_finished(outcome: HarnessOutcome) -> Event {
+    Event::new(EventKind::TurnFinished { outcome })
+}
+
+/// Checks that `entries` give the scheduled resume's message the Turn they start, once and before
+/// that Turn ends.
+fn assert_resume_message_gets_its_turn(entries: &[MappedEntry], label: &str) {
+    let position = |wanted: &dyn Fn(&MappedEntry) -> bool| {
+        let found = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| wanted(entry));
+        let found: Vec<usize> = found.map(|(position, _)| position).collect();
+        assert_eq!(found.len(), 1, "{label}: {entries:#?}");
+        found[0]
+    };
+    let started = position(
+        &|entry| matches!(&entry.body, EntryBody::Create { item } if matches!(item.kind, ItemKind::TurnStarted { .. })),
+    );
+    let turn = entries[started].turn_id.clone().expect("a Turn id");
+    let given = position(&|entry| {
+        matches!(
+            &entry.body,
+            EntryBody::Patch { item_id, patch: Patch::SetTurn { turn_id } }
+                if item_id.as_str() == "resume-item" && *turn_id == turn
+        )
+    });
+    if let Some(finished) = entries.iter().position(|e| e.turn_outcome().is_some()) {
+        assert!(started < given && given < finished, "{label}: {entries:#?}");
+        assert_eq!(entries[finished].turn_id, Some(turn), "{label}");
+    }
+}
+
+#[test]
+fn a_scheduled_resume_message_gets_its_turn_when_the_turn_ends_before_its_echo() {
+    // `None` is the end of the process.
+    let ends = [
+        ("the process ends", None),
+        (
+            "the Turn fails",
+            Some(HarnessOutcome::Failed {
+                error: "boom".to_owned(),
+            }),
+        ),
+        ("the Turn completes", Some(HarnessOutcome::Completed)),
+    ];
+    for (label, end) in ends {
+        let mut new_id = sequential_ids();
+        let state = resuming(&mut new_id);
+        let started = map_event(state, &turn_started(), &mut new_id);
+        let ended = match end {
+            None => process_ended(
+                started.state,
+                TurnOutcome::Failed,
+                &BTreeSet::new(),
+                None,
+                &mut new_id,
+            ),
+            Some(outcome) => map_event(started.state, &turn_finished(outcome), &mut new_id),
+        };
+        assert_resume_message_gets_its_turn(&ended.entries, label);
+        assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+    }
+}
+
+#[test]
+fn a_scheduled_resume_lost_with_the_process_before_its_turn_is_not_the_users_activity() {
+    // A Harness may echo a message before its Turn starts.
+    for (label, echoed) in [("not echoed", false), ("echoed", true)] {
+        let mut new_id = sequential_ids();
+        let mut state = resuming(&mut new_id);
+        if echoed {
+            state = map_event(state, &resume_echo(), &mut new_id).state;
+        }
+        let kept = BTreeSet::new();
+        let ended = process_ended(state, TurnOutcome::Failed, &kept, None, &mut new_id);
+        assert_resume_message_gets_its_turn(&ended.entries, label);
+        assert!(!ended.updates.owner_activity, "{label}");
+        assert!(!ended.state.is_working(), "{label}");
+        // The Turn is one for a message from Stead, so it names no Thread.
+        let title = Event::new(EventKind::TitleChanged {
+            title: "Resume".to_owned(),
+        });
+        let titled = map_event(ended.state, &title, &mut new_id);
+        assert_eq!(titled.updates.title, None, "{label}");
+    }
+}
+
+#[test]
+fn a_scheduled_resume_message_gets_a_turn_when_the_harness_reports_only_its_end() {
+    let mut new_id = sequential_ids();
+    let state = resuming(&mut new_id);
+    assert!(!state.is_owner_turn());
+    let ended = map_event(
+        state,
+        &turn_finished(HarnessOutcome::Completed),
+        &mut new_id,
+    );
+    assert_resume_message_gets_its_turn(&ended.entries, "no TurnStarted");
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+}
+
+#[test]
+fn a_scheduled_resume_message_echoed_into_a_turn_of_the_harness_gets_it_when_that_ends() {
+    let mut new_id = sequential_ids();
+    let state = resuming(&mut new_id);
+    let started = Event::new(EventKind::TurnStarted {
+        cause: TurnCause::Harness,
+    });
+    let started = map_event(state, &started, &mut new_id);
+    let echoed = map_event(started.state, &resume_echo(), &mut new_id);
+    let ended = map_event(
+        echoed.state,
+        &turn_finished(HarnessOutcome::Completed),
+        &mut new_id,
+    );
+    assert_resume_message_gets_its_turn(&ended.entries, "unconfirmed echo");
+}
+
+#[test]
+fn a_scheduled_resume_message_echoed_late_is_neither_written_again_nor_the_users() {
+    // The echo is late once the agent has worked on the message, or its Turn has ended.
+    for (with_work, after_the_turn) in [(true, false), (true, true), (false, true)] {
+        let label = format!("with_work: {with_work}, after_the_turn: {after_the_turn}");
+        let mut new_id = sequential_ids();
+        let state = resuming(&mut new_id);
+        let mut state = map_event(state, &turn_started(), &mut new_id).state;
+        let mut entries = Vec::new();
+        if with_work {
+            let work = Event::new(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("m1"),
+            });
+            let worked = map_event(state, &work, &mut new_id);
+            // The agent has read what it works on.
+            assert_resume_message_gets_its_turn(&worked.entries, &label);
+            entries.extend(worked.entries);
+            state = worked.state;
+        }
+        let finish = turn_finished(HarnessOutcome::Completed);
+        if after_the_turn {
+            let ended = map_event(state, &finish, &mut new_id);
+            entries.extend(ended.entries);
+            state = ended.state;
+        }
+        let echoed = map_event(state, &resume_echo(), &mut new_id);
+        assert!(!echoed.updates.owner_activity, "{label}");
+        assert!(
+            matches!(
+                patches(&echoed.entries)[..],
+                [("resume-item", Patch::SetAnchor { .. })]
+            ),
+            "{label}: {:#?}",
+            echoed.entries
+        );
+        assert_eq!(echoed.entries.len(), 1, "{label}");
+        assert_eq!(echoed.entries[0].turn_id, None, "{label}");
+        entries.extend(echoed.entries);
+        state = echoed.state;
+        if !after_the_turn {
+            let ended = map_event(state, &finish, &mut new_id);
+            entries.extend(ended.entries);
+            state = ended.state;
+        }
+        assert_resume_message_gets_its_turn(&entries, &label);
+        assert_eq!(state.thread_state(), ThreadState::Idle, "{label}");
+        // The Turn stays one for a message from Stead, so it names no Thread.
+        let title = Event::new(EventKind::TitleChanged {
+            title: "Resume".to_owned(),
+        });
+        let titled = map_event(state, &title, &mut new_id);
+        assert_eq!(titled.updates.title, None, "{label}");
+    }
+}
+
+#[test]
+fn a_steer_after_the_work_on_an_unechoed_scheduled_resume_is_read_when_the_turn_ends() {
+    let mut new_id = sequential_ids();
+    let state = resuming(&mut new_id);
+    let state = map_event(state, &turn_started(), &mut new_id).state;
+    let work = Event::new(EventKind::AssistantMessageStarted {
+        message_id: MessageId::new("m1"),
+    });
+    let mut state = map_event(state, &work, &mut new_id).state;
+    state.user_message_accepted(CommandId::new("cmd-steer"), ItemId::new("steer"));
+    // The resume's message opened the Turn, so this one isn't taken for it.
+    let echoed = map_event(state, &echo("cmd-steer"), &mut new_id);
+    assert_eq!(patches(&echoed.entries), []);
+    let finish = turn_finished(HarnessOutcome::Completed);
+    let ended = map_event(echoed.state, &finish, &mut new_id);
+    assert!(
+        patches(&ended.entries)
+            .iter()
+            .any(|(id, patch)| *id == "steer" && matches!(patch, Patch::SetTurn { .. }))
+    );
+}
+
+#[test]
+fn a_message_the_user_sends_the_harness_while_a_scheduled_resume_is_armed_is_theirs() {
+    let mut new_id = sequential_ids();
+    let state = resuming(&mut new_id);
+    let typed = Event::new(EventKind::UserMessage {
+        command_id: None,
+        content: vec![ContentBlock::text("Hello")],
+    });
+    assert!(map_event(state, &typed, &mut new_id).updates.owner_activity);
+}
+
+/// Checks that a late echo of the scheduled resume only anchors it without marking owner activity.
+fn assert_late_resume_echo(
+    state: MappingState,
+    new_id: &mut impl FnMut() -> Ulid,
+    entries: &mut Vec<MappedEntry>,
+    label: &str,
+) -> MappingState {
+    let echoed = map_event(state, &resume_echo(), new_id);
+    assert!(!echoed.updates.owner_activity, "{label}");
+    assert!(
+        matches!(
+            patches(&echoed.entries)[..],
+            [("resume-item", Patch::SetAnchor { .. })]
+        ),
+        "{label}: {:#?}",
+        echoed.entries
+    );
+    assert_eq!(echoed.entries.len(), 1, "{label}");
+    assert_eq!(echoed.entries[0].turn_id, None, "{label}");
+    entries.extend(echoed.entries);
+    echoed.state
+}
+
+fn assert_stead_title_suppressed(
+    state: MappingState,
+    new_id: &mut impl FnMut() -> Ulid,
+    label: &str,
+) {
+    let title = Event::new(EventKind::TitleChanged {
+        title: "Resume".to_owned(),
+    });
+    assert_eq!(
+        map_event(state, &title, new_id).updates.title,
+        None,
+        "{label}"
+    );
+}
+
+#[test]
+fn a_scheduled_resume_promoted_in_turn_gets_its_turn_when_the_turn_fails_before_the_echo() {
+    for echo_after_finish in [false, true] {
+        let label = format!("echo_after_finish: {echo_after_finish}");
+        let mut new_id = sequential_ids();
+        let state = resuming(&mut new_id);
+        let mut state = map_event(state, &turn_started(), &mut new_id).state;
+        let mut entries = state.promote_scheduled_resume();
+        assert_eq!(state.thread_state(), ThreadState::Working, "{label}");
+
+        let finish = turn_finished(HarnessOutcome::Failed {
+            error: "boom".to_owned(),
+        });
+        if echo_after_finish {
+            let ended = map_event(state, &finish, &mut new_id);
+            assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+            entries.extend(ended.entries);
+            state = ended.state;
+        }
+
+        state = assert_late_resume_echo(state, &mut new_id, &mut entries, &label);
+
+        if !echo_after_finish {
+            let ended = map_event(state, &finish, &mut new_id);
+            assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+            entries.extend(ended.entries);
+            state = ended.state;
+        }
+
+        assert_resume_message_gets_its_turn(&entries, &label);
+        assert_eq!(state.thread_state(), ThreadState::Idle, "{label}");
+        assert_stead_title_suppressed(state, &mut new_id, &label);
+    }
+}
+
+#[test]
+fn a_scheduled_resume_promoted_before_its_turn_gets_that_turn_when_it_ends_without_echo() {
+    let label = "promoted before TurnStarted";
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let mut entries = state.promote_scheduled_resume();
+    assert_eq!(state.thread_state(), ThreadState::Working);
+
+    let started = map_event(state, &turn_started(), &mut new_id);
+    entries.extend(started.entries);
+    let ended = map_event(
+        started.state,
+        &turn_finished(HarnessOutcome::Failed {
+            error: "boom".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+    entries.extend(ended.entries);
+
+    let state = assert_late_resume_echo(ended.state, &mut new_id, &mut entries, label);
+    assert_resume_message_gets_its_turn(&entries, label);
+    assert_stead_title_suppressed(state, &mut new_id, label);
+}
+
+#[test]
+fn an_already_echoed_scheduled_resume_promoted_in_turn_keeps_its_single_turn_assignment() {
+    for cause in [TurnCause::Message, TurnCause::Harness] {
+        let label = format!("cause: {cause:?}");
+        let mut new_id = sequential_ids();
+        let state = resuming(&mut new_id);
+        let started = map_event(
+            state,
+            &Event::new(EventKind::TurnStarted { cause }),
+            &mut new_id,
+        );
+        let echoed = map_event(started.state, &resume_echo(), &mut new_id);
+        let mut state = echoed.state;
+        let mut entries = state.promote_scheduled_resume();
+        let ended = map_event(
+            state,
+            &turn_finished(HarnessOutcome::Completed),
+            &mut new_id,
+        );
+        assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+        entries.extend(ended.entries);
+        assert_resume_message_gets_its_turn(&entries, &label);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(
+                    &e.body,
+                    EntryBody::Patch {
+                        item_id,
+                        patch: Patch::SetAnchor { .. },
+                    } if item_id.as_str() == "resume-item"
+                ))
+                .count(),
+            1,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_promoted_scheduled_resume_reports_unread_when_the_process_ends_mid_turn_without_echo() {
+    for promote_in_turn in [true, false] {
+        let label = format!("promote_in_turn: {promote_in_turn}");
+        let mut new_id = sequential_ids();
+        let mut state = resuming(&mut new_id);
+        let mut entries = Vec::new();
+        if promote_in_turn {
+            let started = map_event(state, &turn_started(), &mut new_id);
+            state = started.state;
+            entries.extend(state.promote_scheduled_resume());
+        } else {
+            entries.extend(state.promote_scheduled_resume());
+            let started = map_event(state, &turn_started(), &mut new_id);
+            state = started.state;
+            entries.extend(started.entries);
+        }
+        let ended = process_ended(
+            state,
+            TurnOutcome::Failed,
+            &BTreeSet::new(),
+            None,
+            &mut new_id,
+        );
+        assert_eq!(
+            ended.updates.unread_from_stead,
+            [ItemId::new("resume-item")],
+            "{label}"
+        );
+        assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+        entries.extend(ended.entries);
+        assert_resume_message_gets_its_turn(&entries, &label);
+    }
+}
+
+#[test]
+fn a_pre_turn_promoted_resume_settled_on_turn_finished_clears_a_pending_withdrawal() {
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let mut entries = state.promote_scheduled_resume();
+    let started = map_event(state, &turn_started(), &mut new_id);
+    entries.extend(started.entries);
+    let mut state = started.state;
+    state.withdraw_to_queue(CommandId::new("cmd-probe"));
+    let ended = map_event(
+        state,
+        &turn_finished(HarnessOutcome::Failed {
+            error: "boom".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert!(ended.updates.withdrawal_settled);
+    assert_eq!(ended.state.withdrawing().count(), 0);
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+    entries.extend(ended.entries);
+    assert_resume_message_gets_its_turn(&entries, "settled with pending withdrawal");
+
+    // If the process ends while a withdrawal is still pending, it withdraws instead of settling.
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let _ = state.promote_scheduled_resume();
+    let mut state = map_event(state, &turn_started(), &mut new_id).state;
+    state.withdraw_to_queue(CommandId::new("cmd-probe"));
+    let ended = process_ended(
+        state,
+        TurnOutcome::Failed,
+        &BTreeSet::new(),
+        None,
+        &mut new_id,
+    );
+    assert_eq!(ended.updates.requeued, [ItemId::new("resume-item")]);
+    assert!(
+        patches(&ended.entries)
+            .iter()
+            .any(|(id, patch)| *id == "resume-item" && matches!(patch, Patch::Withdraw))
+    );
+    assert_eq!(ended.state.withdrawing().count(), 0);
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+
+    // A TooLate withdrawal cleared when settling on process end still reports withdrawal_settled.
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let _ = state.promote_scheduled_resume();
+    let mut state = map_event(state, &turn_started(), &mut new_id).state;
+    state.withdraw_to_queue(CommandId::new("cmd-probe"));
+    let state = map_event(
+        state,
+        &Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-probe"),
+            outcome: WithdrawalOutcome::AlreadyRead,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let ended = process_ended(
+        state,
+        TurnOutcome::Failed,
+        &BTreeSet::new(),
+        None,
+        &mut new_id,
+    );
+    assert!(ended.updates.withdrawal_settled);
+    assert_eq!(
+        ended.updates.unread_from_stead,
+        [ItemId::new("resume-item")]
+    );
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
 }

@@ -37,7 +37,9 @@ pub use journal::{
     StoreEntry, Timer, TimerTarget, VersionSource,
 };
 pub use js::{JsError, JsErrorKind};
-pub use load::{LoadError, LoadedEntry, LoadedFolder, RegisteredWorkflow, load_folder};
+pub use load::{
+    LoadError, LoadedEntry, LoadedFolder, RegisteredWorkflow, entry_points, load_folder,
+};
 pub use memory::{MemoryHost, MemoryJournalError, MemoryTx};
 pub use modules::ModuleError;
 pub use run::{

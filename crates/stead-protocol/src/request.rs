@@ -17,19 +17,22 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::diagnostics::{DoctorReport, HolderInfo, HolderSignal};
 use crate::harness::HarnessInfo;
 use crate::layout::ThreadLayout;
+use crate::migration::MigrationReport;
+use crate::pairing::{Device, OutstandingPairingCode, PairingCode, PairingCodeRef, PairingLink};
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
-use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
+use crate::thread::{BackgroundWork, BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
     ApprovalOptionId, ContentRef, HarnessRequestId, Item, ItemId, Origin, PromptAnswer, RewindId,
     StoredAttachment, SubagentId, ThreadId, TurnId,
 };
 use crate::usage_report::{UsageReport, UsageReportRequest};
-use crate::{Timestamp, UuidV7};
+use crate::{Timestamp, Ulid, UuidV7};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
 /// A repeat at least this long after the first was answered is applied again.
@@ -449,6 +452,23 @@ pub enum RequestBody {
         thread_id: ThreadId,
         /// What to change.
         options: ThreadOptions,
+        /// What to do when switching profile while Background work runs on the current process.
+        /// Without this, Steady refuses with [`ErrorCode::BackgroundWorkRunning`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_background_work: Option<ProfileSwitchTiming>,
+    },
+    /// Applies pending Harness profile settings changes to a Thread's running process now,
+    /// without waiting for its Background work to finish. Steady answers
+    /// [`ResponseBody::ThreadProfileSettingsApplied`].
+    ThreadApplyProfileSettings {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Cancels a profile switch that was waiting for a Thread's Background work to finish.
+    /// Steady answers [`ResponseBody::ThreadProfileSwitchCancelled`].
+    ThreadCancelProfileSwitch {
+        /// The Thread.
+        thread_id: ThreadId,
     },
     /// Starts a Fresh session: the Thread's next message goes to a new Harness session, which
     /// knows nothing of what came before. Steady answers
@@ -459,6 +479,10 @@ pub enum RequestBody {
     ThreadFreshSession {
         /// The Thread.
         thread_id: ThreadId,
+        /// What to do when Background work runs on the current process. Without this, Steady
+        /// refuses with [`ErrorCode::BackgroundWorkRunning`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_background_work: Option<FreshSessionBackgroundWork>,
     },
     /// Forks a Thread at an item of its Thread log into a new Thread, starting with its parent's
     /// profile, model, effort, model options, access level and plan mode. Steady answers
@@ -558,7 +582,8 @@ pub enum RequestBody {
         thread_id: ThreadId,
     },
     /// Archives a Thread by hand: marks it archived, unpins it, ends all of its Terminals, stops
-    /// its Background work and unfinished Delegated threads, and drops waiting messages from Stead.
+    /// its Background work and unfinished Delegated threads, and drops the messages from Stead
+    /// that wait to start a Turn.
     /// Steady answers [`ResponseBody::ThreadArchived`].
     ThreadArchive {
         /// The Thread.
@@ -622,6 +647,25 @@ pub enum RequestBody {
     WorktreePrune {
         /// Preview what would be removed and why each remaining Worktree is kept, without
         /// deleting anything.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        dry_run: bool,
+    },
+    /// Brings the Harness sessions on this machine that Steady doesn't know in as Threads, and adds
+    /// what is new in the ones it brought in before, until Steady has run a Turn in their Thread.
+    /// The sessions stay where they are. It can take minutes, and Steady answers
+    /// [`ResponseBody::MigrationRan`] when it is done.
+    MigrationRun {
+        /// The ids of the Harnesses whose sessions to bring in: `claude`, `pi`, `agy`, `codex`,
+        /// `gemini`, `opencode` or `copilot`. All of them without any. Another one is refused with
+        /// [`ErrorCode::UnknownHarness`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<String>>"))]
+        harnesses: Vec<String>,
+        /// Whether what T3 Code on this machine knows about the sessions decides their Threads'
+        /// titles, Projects and more.
+        t3_overlay: bool,
+        /// Whether to change nothing, and only report what a run would do.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
         dry_run: bool,
@@ -762,6 +806,24 @@ pub enum RequestBody {
     ///
     /// It can take some seconds, because Steady runs each binary it finds to ask for its version.
     HarnessList,
+    /// Asks what is wrong with Steady, and what it runs on. Steady answers
+    /// [`ResponseBody::Doctor`].
+    ///
+    /// It can take some seconds, because Steady runs each Harness to ask for its version.
+    Doctor,
+    /// Asks for every holder, orphans too. Steady answers [`ResponseBody::HoldersList`].
+    HoldersList,
+    /// Sends a signal to the process group of a holder's child. Steady answers
+    /// [`ResponseBody::HolderKilled`], or refuses with [`ErrorCode::UnknownHolder`].
+    ///
+    /// An orphan holder also ends once its child has. One that Steady knows ends as it does when
+    /// its child ends by itself.
+    HolderKill {
+        /// The holder, as a [`HolderInfo::id`] names it.
+        holder_id: String,
+        /// The signal to send.
+        signal: HolderSignal,
+    },
     /// Starts a sign-in Terminal: the TUI of a profile's Harness, with the profile's environment and
     /// home, where the user signs in. Steady answers [`ResponseBody::ProfileSignInStarted`], or
     /// refuses with [`ErrorCode::SignInUnsupported`] where the Harness has no TUI that Steady can
@@ -881,6 +943,41 @@ pub enum RequestBody {
         /// The `steady` to run: an absolute path on the Environment.
         path: String,
     },
+    /// Asks Steady to exit cleanly, closing all client connections with
+    /// [`CloseReason::StoppedOnRequest`](crate::CloseReason::StoppedOnRequest). Steady answers
+    /// [`ResponseBody::SteadyStopping`] before closing connections and exiting.
+    ///
+    /// When `all` is `false`, every running holder (Harnesses and Terminals) stays running. When
+    /// `all` is `true`, Steady stops every holder (`SIGHUP -> SIGTERM -> SIGKILL`) and marks
+    /// owned objects ended: stopped by user before exiting.
+    SteadyStop {
+        /// Whether to stop every running holder too. Defaults to `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        all: bool,
+    },
+    /// Mints a one-time [pairing code](crate::pairing), which lets one new Device pair. Steady
+    /// answers [`ResponseBody::PairMinted`].
+    ///
+    /// Only a client that Steady trusts can ask: a local one, one over SSH, or a paired Device.
+    PairMint,
+    /// Asks for the paired Devices and the outstanding pairing codes. Steady answers
+    /// [`ResponseBody::DevicesList`].
+    DevicesList,
+    /// Revokes a Device, for good. Steady closes its connections at once with
+    /// [`CloseReason::DeviceRevoked`](crate::CloseReason::DeviceRevoked), and revokes the
+    /// outstanding pairing codes that it minted, so that it can't pair again with one of them.
+    /// Steady answers [`ResponseBody::DeviceRevoked`], also to the Device itself. Revoking it again
+    /// changes nothing.
+    DeviceRevoke {
+        /// The Device.
+        device_id: Ulid,
+    },
+    /// Revokes an outstanding pairing code. Steady answers [`ResponseBody::PairCodeRevoked`].
+    PairCodeRevoke {
+        /// Which code.
+        pairing_code: PairingCodeRef,
+    },
     /// A request that adds one to a counter, answered with
     /// [`ResponseBody::TestIncremented`]. It exists only with the `test-support` feature,
     /// so that the conformance fixtures can show dedupe apart from any feature.
@@ -911,6 +1008,9 @@ impl RequestBody {
             | Self::SettingsText
             | Self::SecretList
             | Self::HarnessList
+            | Self::Doctor
+            | Self::HoldersList
+            | Self::DevicesList
             | Self::ProjectList
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
@@ -930,6 +1030,8 @@ impl RequestBody {
             | Self::ThreadQueueMove { .. }
             | Self::ThreadQueueSendNow { .. }
             | Self::ThreadSetOptions { .. }
+            | Self::ThreadApplyProfileSettings { .. }
+            | Self::ThreadCancelProfileSwitch { .. }
             | Self::ThreadFreshSession { .. }
             | Self::ThreadFork { .. }
             | Self::ThreadRewind { .. }
@@ -949,6 +1051,7 @@ impl RequestBody {
             | Self::ThreadRegenerateTitle { .. }
             | Self::ThreadLink { .. }
             | Self::WorktreePrune { .. }
+            | Self::MigrationRun { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
             | Self::SubagentSteer { .. }
@@ -960,6 +1063,7 @@ impl RequestBody {
             | Self::SettingsReplace { .. }
             | Self::SecretSet { .. }
             | Self::SecretRemove { .. }
+            | Self::HolderKill { .. }
             | Self::ProfileSignIn { .. }
             | Self::ProjectAdd { .. }
             | Self::ProjectClone { .. }
@@ -971,7 +1075,11 @@ impl RequestBody {
             | Self::TerminalClose { .. }
             | Self::TerminalRestart { .. }
             | Self::OpenItemsLayoutEdit { .. }
-            | Self::SteadyRestart { .. } => true,
+            | Self::PairMint
+            | Self::DeviceRevoke { .. }
+            | Self::PairCodeRevoke { .. }
+            | Self::SteadyRestart { .. }
+            | Self::SteadyStop { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
         }
@@ -1039,6 +1147,38 @@ pub struct FileSearchMatch {
     pub path: String,
     /// Fuzzy match score (higher is better). `0` for an empty query.
     pub score: i32,
+}
+
+/// When a profile switch takes effect while Background work runs on the Thread's process.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProfileSwitchTiming {
+    /// Replace the process once the running Turn ends (or now if idle), stopping any Background
+    /// work.
+    Now,
+    /// Wait until no Background work is left, then apply the switch.
+    WhenFinished,
+}
+
+/// What a [`RequestBody::ThreadFreshSession`] does with Background work running on the Thread's
+/// process.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FreshSessionBackgroundWork {
+    /// Replace the process, stopping its Background work. A client offers this first.
+    Stop,
+    /// Keep the running process and its Background work, clearing only the conversation with the
+    /// Harness's native Fresh session command. Commands are known to go on. Whether Claude's
+    /// Subagents do hasn't been tested.
+    Keep,
 }
 
 /// What a [`RequestBody::ThreadRewind`] or [`RequestBody::ThreadRewindBefore`] takes back.
@@ -1236,6 +1376,22 @@ pub enum ViewedObject {
         /// The Project.
         project_id: ProjectId,
     },
+    /// A Subagent's View within a Thread.
+    Subagent {
+        /// The parent Thread.
+        thread_id: ThreadId,
+        /// The Subagent.
+        subagent_id: SubagentId,
+    },
+    /// A Terminal's View.
+    Terminal {
+        /// The Terminal.
+        terminal_id: TerminalId,
+    },
+    /// The Needs you View.
+    NeedsYou,
+    /// The Settings View.
+    Settings,
     /// An object of a kind, or a page, that this build doesn't know. It still decodes, so that
     /// the request doesn't close the connection.
     Unsupported,
@@ -1256,6 +1412,15 @@ impl<'de> Deserialize<'de> for ViewedObject {
             Project {
                 project_id: ProjectId,
             },
+            Subagent {
+                thread_id: ThreadId,
+                subagent_id: SubagentId,
+            },
+            Terminal {
+                terminal_id: TerminalId,
+            },
+            NeedsYou,
+            Settings,
             #[serde(other)]
             Unsupported,
         }
@@ -1266,6 +1431,16 @@ impl<'de> Deserialize<'de> for ViewedObject {
             }
             Wire::Thread { thread_id } => Self::Thread { thread_id },
             Wire::Project { project_id } => Self::Project { project_id },
+            Wire::Subagent {
+                thread_id,
+                subagent_id,
+            } => Self::Subagent {
+                thread_id,
+                subagent_id,
+            },
+            Wire::Terminal { terminal_id } => Self::Terminal { terminal_id },
+            Wire::NeedsYou => Self::NeedsYou,
+            Wire::Settings => Self::Settings,
             Wire::Unsupported => Self::Unsupported,
         })
     }
@@ -1449,6 +1624,10 @@ pub enum ResponseBody {
         // Boxed, so that not every response is as large as a Thread.
         thread: Box<Thread>,
     },
+    /// The answer to [`RequestBody::ThreadApplyProfileSettings`].
+    ThreadProfileSettingsApplied,
+    /// The answer to [`RequestBody::ThreadCancelProfileSwitch`].
+    ThreadProfileSwitchCancelled,
     /// The answer to [`RequestBody::ThreadFreshSession`].
     ThreadFreshSessionStarted,
     /// The answer to [`RequestBody::ThreadFork`].
@@ -1526,6 +1705,15 @@ pub enum ResponseBody {
         /// a dry run).
         pruned_pull_refs: Vec<PrunedPullRef>,
     },
+    /// The answer to [`RequestBody::MigrationRun`].
+    MigrationRan {
+        /// Whether this was a dry run, which changed nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        dry_run: bool,
+        /// What it found and did.
+        report: MigrationReport,
+    },
     /// The answer to [`RequestBody::SubagentStop`].
     SubagentStopRequested,
     /// The answer to [`RequestBody::SubagentBackground`].
@@ -1579,6 +1767,19 @@ pub enum ResponseBody {
         /// ACP, and last the plain `acp` one.
         harnesses: Vec<HarnessInfo>,
     },
+    /// The answer to [`RequestBody::Doctor`].
+    Doctor {
+        /// What Steady found.
+        // Boxed, so that not every response is as large as a report.
+        report: Box<DoctorReport>,
+    },
+    /// The answer to [`RequestBody::HoldersList`].
+    HoldersList {
+        /// The holders that Steady knows, in the order of their ids, and then the orphans.
+        holders: Vec<HolderInfo>,
+    },
+    /// The answer to [`RequestBody::HolderKill`]: the signal was sent.
+    HolderKilled,
     /// The answer to [`RequestBody::ProfileSignIn`].
     ProfileSignInStarted {
         /// The sign-in Terminal's id.
@@ -1634,6 +1835,37 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
+    /// The answer to [`RequestBody::SteadyStop`], sent just before Steady closes connections
+    /// with [`CloseReason::StoppedOnRequest`](crate::CloseReason::StoppedOnRequest) and exits.
+    SteadyStopping,
+    /// The answer to [`RequestBody::PairMint`].
+    PairMinted {
+        /// The id that names the code from here on, as in [`ResponseBody::DevicesList`].
+        code_id: Ulid,
+        /// The code. It works once.
+        code: PairingCode,
+        /// When the code stops working,
+        /// [`PAIRING_CODE_LIFETIME`](crate::pairing::PAIRING_CODE_LIFETIME) after it was minted.
+        expires_at: Timestamp,
+        /// The Environment that the new Device pairs with.
+        environment_id: Ulid,
+        /// The link that carries all of it. There is none when Steady knows no address that others
+        /// can reach it at.
+        // Boxed, so that not every response is as large as this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Box<PairingLink>>,
+    },
+    /// The answer to [`RequestBody::DevicesList`].
+    DevicesList {
+        /// Every paired Device that hasn't been revoked.
+        devices: Vec<Device>,
+        /// Every pairing code that a new Device can still pair with.
+        pairing_codes: Vec<OutstandingPairingCode>,
+    },
+    /// The answer to [`RequestBody::DeviceRevoke`].
+    DeviceRevoked,
+    /// The answer to [`RequestBody::PairCodeRevoke`].
+    PairCodeRevoked,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
     /// the `test-support` feature.
     #[cfg(feature = "test-support")]
@@ -1651,6 +1883,58 @@ pub struct RequestError {
     pub code: ErrorCode,
     /// What went wrong, for people rather than programs.
     pub message: String,
+    /// Structured details for error codes that carry them, such as
+    /// [`ErrorCode::BackgroundWorkRunning`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ErrorDetails>,
+}
+
+impl RequestError {
+    /// A typed error with no structured details.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// A [`ErrorCode::BackgroundWorkRunning`] refusal listing the `background_work` that would
+    /// stop.
+    pub fn background_work_running(
+        message: impl Into<String>,
+        background_work: Vec<BackgroundWork>,
+    ) -> Self {
+        Self {
+            code: ErrorCode::BackgroundWorkRunning,
+            message: message.into(),
+            details: Some(ErrorDetails::BackgroundWorkRunning { background_work }),
+        }
+    }
+}
+
+/// Structured details attached to a [`RequestError`] for error codes that carry them.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorDetails {
+    /// Background work that would stop if the request replaced the process now. Carried with
+    /// [`ErrorCode::BackgroundWorkRunning`].
+    BackgroundWorkRunning {
+        /// The Thread's running Background work entries that would stop with the process.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(
+            feature = "ts",
+            ts(optional = nullable, as = "Option<Vec<BackgroundWork>>")
+        )]
+        background_work: Vec<BackgroundWork>,
+    },
+    /// Details of a kind this build doesn't know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What went wrong with a request.
@@ -1753,6 +2037,11 @@ pub enum ErrorCode {
     /// nothing was written. Or a `thread_create` or `thread_set_options` comes to one that Steady
     /// doesn't have, or a `profile_sign_in` names one.
     UnknownProfile,
+    /// A `migration_run` names a Harness whose sessions Steady can't read.
+    UnknownHarness,
+    /// A `migration_run` was cut short because Steady is stopping. What it had brought in stays,
+    /// and the next one goes on from there.
+    MigrationStopped,
     /// Steady couldn't read or write `steady.toml`. A credential that the request had can be in
     /// the secret store already.
     SettingsFileFailed,
@@ -1803,6 +2092,10 @@ pub enum ErrorCode {
     UnknownSubagent,
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
+    /// A `thread_set_options` (switching profile) or `thread_fresh_session` would stop running
+    /// Background work on the Thread's current process, and the request didn't say how to handle
+    /// it. [`RequestError::details`] carries [`ErrorDetails::BackgroundWorkRunning`].
+    BackgroundWorkRunning,
     /// A `thread_create` has a `workspace` that it can't have: its `cwd` is in no Project, or the
     /// existing Worktree it names isn't one of that Project's. Or a `file_search` gives both
     /// `project_id` and `cwd` for a directory outside that Project.
@@ -1874,4 +2167,13 @@ pub enum ErrorCode {
     /// A `usage_report` had `end < start`, timestamps outside the representable calendar range in
     /// its time zone, or a window spanning more buckets than Steady permits.
     InvalidTimeRange,
+    /// A `holder_kill` names a holder that isn't there, or whose child has ended.
+    UnknownHolder,
+    /// Steady couldn't send a `holder_kill`'s signal.
+    HolderKillFailed,
+    /// A `device_revoke` names a Device that isn't paired with this Environment.
+    UnknownDevice,
+    /// A `pair_code_revoke` names a pairing code that isn't outstanding: Steady didn't mint it, or
+    /// it can no longer be used anyway.
+    UnknownPairingCode,
 }

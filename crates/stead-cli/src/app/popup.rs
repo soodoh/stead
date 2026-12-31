@@ -603,21 +603,33 @@ impl ViewState<'_> {
         let choices = match kind {
             // The sidebar's order. Archived Threads show once something is typed.
             PickerKind::Threads => {
-                let sidebar = Sidebar::new(
-                    self.index,
-                    self.project,
-                    &self.loaded.config.sidebar,
-                    false,
-                    |_, _| false,
-                );
-                let rows = sidebar.rows.iter();
-                rows.filter(|row| !(query.is_empty() && row.is_archived()))
-                    .filter_map(|row| {
-                        let id = row.thread()?;
-                        let name = self.index.thread(id)?.name().to_owned();
-                        Some((Choice::Thread(id.clone()), name))
-                    })
-                    .collect()
+                if let Some(scope) = self.picker_environment
+                    && scope != self.environment
+                {
+                    Vec::new()
+                } else {
+                    let all_projects = ProjectKey::All;
+                    let project = if self.picker_environment.is_some() {
+                        Some(&all_projects)
+                    } else {
+                        self.project
+                    };
+                    let sidebar = Sidebar::new(
+                        self.index,
+                        project,
+                        &self.loaded.config.sidebar,
+                        false,
+                        |_, _| false,
+                    );
+                    let rows = sidebar.rows.iter();
+                    rows.filter(|row| !(query.is_empty() && row.is_archived()))
+                        .filter_map(|row| {
+                            let id = row.thread()?;
+                            let name = self.index.thread(id)?.name().to_owned();
+                            Some((Choice::Thread(id.clone()), name))
+                        })
+                        .collect()
+                }
             }
             PickerKind::Projects => self
                 .index
@@ -706,8 +718,18 @@ impl App {
         self.open_popup(Popup::Help { of, scroll: 0 });
     }
 
+    /// Opens the Thread picker optionally scoped to a specific Environment.
+    pub(super) fn open_thread_picker(
+        &mut self,
+        environment: Option<crate::connect::EnvironmentName>,
+    ) {
+        self.open_picker(PickerKind::Threads);
+        self.picker_environment = environment;
+    }
+
     pub(super) fn open_popup(&mut self, popup: Popup) {
         self.command_palette.reset();
+        self.picker_environment = None;
         self.popup = Some(popup);
         self.page_state.is_searching = false;
         self.pending = Default::default();
@@ -715,6 +737,7 @@ impl App {
 
     pub(super) fn close_popup(&mut self) {
         self.command_palette.reset();
+        self.picker_environment = None;
         self.popup = None;
         self.pending = Default::default();
     }

@@ -23,7 +23,14 @@
 //! - It answers `thread_log_page` itself, reading through the [`ThreadLogSource`].
 //! - It answers `terminal_resize` itself, and passes it and the client's input on to the
 //!   [`TerminalSource`].
-//! - It hands every other request to the [`RequestHandler`].
+//! - It hands every other request to the [`RequestHandler`]. Before it does with one that pairs,
+//!   lists or revokes, it asks the [`DeviceRegistry`] again about the Device that sent it, and
+//!   closes the connection if that has been revoked.
+//!
+//! A `hello` with [`pair`](Auth::Pair) auth registers a new Device, through the
+//! [`PairingCodeStore`]. When a Device is revoked, Steady core calls
+//! [`device_revoked`](ServerSession::device_revoked) on every session, and each connection of that
+//! Device closes.
 //!
 //! When a Thread's log changes, Steady core calls
 //! [`thread_log_changed`](ServerSession::thread_log_changed) on every session, and each
@@ -77,10 +84,11 @@ use std::time::Duration;
 use crate::codec::{Frame, MAX_STREAM_BYTES, ProtocolError, json_len};
 use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecords};
 use crate::handshake::{
-    Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
-    device_auth_challenge,
+    Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, PairAuth, RejectReason,
+    ServerHello, Upgrade, device_auth_challenge, pair_auth_challenge,
 };
 use crate::notification::{CLICKS_CAPABILITY, NotificationClicked};
+use crate::pairing::{DeviceName, DeviceRole, MAX_WRONG_PAIRING_ATTEMPTS, PairingCode};
 use crate::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
@@ -92,7 +100,7 @@ use crate::stream::{
 use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
 use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
-use crate::{ControlFrame, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
+use crate::{CloseReason, ControlFrame, Ed25519PublicKey, Nonce, Timestamp, Ulid, UuidV7};
 
 mod queue;
 
@@ -180,10 +188,72 @@ pub struct RegisteredDevice {
 }
 
 /// Steady core's registry of paired Devices, which the server session checks `device`
-/// authentication against.
+/// authentication against, and requests that pair, list or revoke.
 pub trait DeviceRegistry {
     /// Looks up the Device with `device_id`, if Steady knows it.
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice>;
+}
+
+/// A Device that has proven its key and is about to be registered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewDevice {
+    /// What the Device calls itself.
+    pub name: DeviceName,
+    /// What kind of client it is.
+    pub client_kind: ClientKind,
+    /// What it may do.
+    pub role: DeviceRole,
+    /// Its Ed25519 public key, which its later connections are checked against.
+    pub public_key: Ed25519PublicKey,
+}
+
+/// What the [`PairingCodeStore`] knows about a pairing code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredPairingCode {
+    /// When it stops working:
+    /// [`PAIRING_CODE_LIFETIME`](crate::pairing::PAIRING_CODE_LIFETIME) after it was minted.
+    pub expires_at: Timestamp,
+    /// How many wrong attempts were made against it.
+    pub wrong_attempts: u32,
+    /// Whether a Device has paired with it.
+    pub used: bool,
+}
+
+impl StoredPairingCode {
+    /// Whether a new Device can pair with the code at `now`.
+    pub fn is_outstanding(&self, now: Timestamp) -> bool {
+        !self.used && now < self.expires_at && self.wrong_attempts < MAX_WRONG_PAIRING_ATTEMPTS
+    }
+}
+
+/// Steady core's store of the pairing codes it has minted, which the server session checks
+/// [`pair`](Auth::Pair) authentication against.
+///
+/// Steady core mints codes in its [`RequestHandler`]. Revoking a Device must also revoke the codes
+/// that it minted. The Device can be revoked on another connection after the session has let its
+/// `pair_mint`, `device_revoke` or `pair_code_revoke` through. So the handler must check in the
+/// request's own transaction that the principal isn't a revoked Device, and refuse it if it is.
+/// Otherwise a code minted just after the revocation would let that Device pair again.
+pub trait PairingCodeStore {
+    /// Looks up `code`. `None` when Steady didn't mint it, or it was revoked. The store may forget
+    /// a code once it is no longer [outstanding](StoredPairingCode::is_outstanding).
+    fn pairing_code(&mut self, code: &PairingCode) -> Option<StoredPairingCode>;
+
+    /// Counts a wrong attempt against `code`: a client named it, but didn't prove that it holds the
+    /// key it wants to register.
+    fn record_wrong_pairing_attempt(&mut self, code: &PairingCode);
+
+    /// Uses up `code` and registers `device`, in one transaction, and returns the new Device's id.
+    ///
+    /// Another connection may have used the code since the session looked it up. So inside that
+    /// transaction the store must look it up again and, unless it is still
+    /// [outstanding](StoredPairingCode::is_outstanding) at `now`, change nothing and return `None`.
+    fn pair_device(
+        &mut self,
+        code: &PairingCode,
+        device: NewDevice,
+        now: Timestamp,
+    ) -> Option<Ulid>;
 }
 
 /// What a mutating request is deduped by: who sent it and the client's id for it.
@@ -522,6 +592,7 @@ impl<S> ServerSession<S>
 where
     S: BuildMismatchPolicy
         + DeviceRegistry
+        + PairingCodeStore
         + DedupeStore
         + RequestHandler
         + ThreadLogSource
@@ -562,7 +633,7 @@ where
         match (self.state, frame) {
             (State::Closed, _) => {}
             (State::AwaitingHello, Frame::Control(ControlFrame::Hello(hello))) => {
-                self.handle_hello(hello);
+                self.handle_hello(hello, now);
             }
             (State::AwaitingHello, _) => {
                 self.close_with_protocol_error("the client's first frame must be a hello");
@@ -592,6 +663,28 @@ where
         if self.state != State::Closed {
             self.send(error.closing_frame());
             self.close();
+        }
+    }
+
+    /// Closes the connection cleanly with `reason`, after every frame the client is still owed.
+    ///
+    /// Sends a [`ControlFrame::Close`] frame and then ends the session. Does nothing if the
+    /// session has already closed.
+    pub fn close_with_reason(&mut self, reason: CloseReason) {
+        if self.state != State::Closed {
+            self.send(ControlFrame::Close { reason });
+            self.close();
+        }
+    }
+
+    /// Tells the session that the Device `device_id` has been revoked. If the connection is that
+    /// Device's, it closes at once with [`CloseReason::DeviceRevoked`]: the client still gets the
+    /// answers in the queue, and its `welcome`, but nothing more of its streams. Steady core calls it on every session
+    /// after committing the change, and on the one that asked for it, after answering.
+    pub fn device_revoked(&mut self, device_id: Ulid) {
+        if self.state == State::Open(Principal::Device(device_id)) {
+            self.queue.drop_all_but_answers();
+            self.close_with_reason(CloseReason::DeviceRevoked);
         }
     }
 
@@ -697,7 +790,7 @@ where
         matches!(self.state, State::Open(_))
     }
 
-    fn handle_hello(&mut self, hello: Hello) {
+    fn handle_hello(&mut self, hello: Hello, now: Timestamp) {
         let nonce = self.nonce.take();
         self.takes_clicks = hello.capabilities.contains(CLICKS_CAPABILITY);
         if hello.protocol_major != PROTOCOL_MAJOR {
@@ -715,10 +808,11 @@ where
                 upgrade: Upgrade::between(&hello.build, &self.config.build),
             });
         }
+        let client_kind = hello.client_kind;
         match (hello.auth, self.config.listener) {
             (Auth::Local, Listener::Local) => {
                 self.state = State::Open(Principal::Local);
-                self.send(ControlFrame::Welcome {});
+                self.send(ControlFrame::Welcome { device_id: None });
             }
             (Auth::Local, Listener::WebSocket) => self.reject(RejectReason::LocalAuthNotAllowed),
             (
@@ -743,10 +837,53 @@ where
                     return self.reject(RejectReason::DeviceRevoked);
                 }
                 self.state = State::Open(Principal::Device(device_id));
-                self.send(ControlFrame::Welcome {});
+                self.send(ControlFrame::Welcome { device_id: None });
             }
+            (Auth::Pair(auth), _) => self.pair(nonce, *auth, client_kind, now),
             (Auth::Unsupported, _) => self.reject(RejectReason::AuthFailed),
         }
+    }
+
+    /// Answers a `hello` with [`Auth::Pair`], whose signature is over `nonce`.
+    fn pair(
+        &mut self,
+        nonce: Option<Nonce>,
+        auth: PairAuth,
+        client_kind: ClientKind,
+        now: Timestamp,
+    ) {
+        let PairAuth {
+            code,
+            public_key,
+            device_name: name,
+            signature,
+        } = auth;
+        let stored = self.steady.pairing_code(&code);
+        if !stored.is_some_and(|stored| stored.is_outstanding(now)) {
+            return self.reject(RejectReason::PairingCodeInvalid);
+        }
+        let environment_id = self.config.environment_id;
+        let proven = nonce.is_some_and(|nonce| {
+            let challenge = pair_auth_challenge(environment_id, &nonce, &code, &public_key, &name);
+            public_key.verify(&challenge, &signature)
+        });
+        if !proven {
+            self.steady.record_wrong_pairing_attempt(&code);
+            return self.reject(RejectReason::AuthFailed);
+        }
+        let device = NewDevice {
+            name,
+            client_kind,
+            role: DeviceRole::Full,
+            public_key,
+        };
+        let Some(device_id) = self.steady.pair_device(&code, device, now) else {
+            return self.reject(RejectReason::PairingCodeInvalid);
+        };
+        self.state = State::Open(Principal::Device(device_id));
+        self.send(ControlFrame::Welcome {
+            device_id: Some(device_id),
+        });
     }
 
     fn answer_request(&mut self, principal: Principal, request: Request, now: Timestamp) {
@@ -755,6 +892,16 @@ where
             client_request_id,
             body,
         } = request;
+        // What these do would outlive the revocation, so they don't wait to hear of it.
+        if let Principal::Device(device_id) = principal
+            && is_about_devices(&body)
+            && !self
+                .steady
+                .device(device_id)
+                .is_some_and(|device| !device.revoked)
+        {
+            return self.device_revoked(device_id);
+        }
         let outcome = match body {
             RequestBody::Ping => Outcome::Result(ResponseBody::Pong),
             RequestBody::Subscribe {
@@ -1304,11 +1451,20 @@ fn terminal(
     }
 }
 
+/// Whether `body` pairs or revokes, or lists who is paired, which only a client that Steady still
+/// trusts may do.
+fn is_about_devices(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::PairMint
+            | RequestBody::DevicesList
+            | RequestBody::DeviceRevoke { .. }
+            | RequestBody::PairCodeRevoke { .. }
+    )
+}
+
 fn request_error(code: ErrorCode, message: &str) -> Outcome {
-    Outcome::Error(RequestError {
-        code,
-        message: message.to_owned(),
-    })
+    Outcome::Error(RequestError::new(code, message))
 }
 
 /// Whether a stream at `head`, which still has its events from `retained_from_seq` on, can

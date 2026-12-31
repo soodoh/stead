@@ -134,6 +134,7 @@ impl Steady {
                     return Some(Outcome::Error(RequestError {
                         code: ErrorCode::SettingsFileFailed,
                         message: file.unreadable.clone().unwrap(),
+                        details: None,
                     }));
                 }
                 RequestBody::SettingsText => ResponseBody::SettingsText {
@@ -144,6 +145,7 @@ impl Steady {
                     return Some(Outcome::Error(RequestError {
                         code: ErrorCode::SettingsConflict,
                         message: "steady.toml has changed".to_owned(),
+                        details: None,
                     }));
                 }
                 RequestBody::SettingsEdit { .. } => {
@@ -201,7 +203,7 @@ fn is_index(event: &ClientEvent) -> bool {
 }
 
 fn is_answer(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. })
+    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
 }
 
 fn project() -> ProjectKey {
@@ -1010,6 +1012,7 @@ fn a_sign_in_that_steady_refuses_says_why() {
             Outcome::Error(RequestError {
                 code: ErrorCode::SignInUnsupported,
                 message: "business accounts sign in elsewhere".to_owned(),
+                details: None,
             })
         })
     });

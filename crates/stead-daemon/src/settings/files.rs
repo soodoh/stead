@@ -97,7 +97,7 @@ impl SettingsFiles {
 
     /// Loads `text` as this Steady's `steady.toml`, matching overrides against Steady's known
     /// Projects.
-    pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
+    pub(crate) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
         let projects = self.projects();
         self.load_with_projects(text, &projects)
     }
@@ -220,6 +220,7 @@ impl Changing<'_> {
             .map_err(|error| RequestError {
                 code: ErrorCode::InvalidSettings,
                 message: error.to_string(),
+                details: None,
             })?
             .to_owned();
         Ok((old, text))
@@ -235,6 +236,7 @@ impl Changing<'_> {
         let extracted = self.store_secrets_of(&new).map_err(|error| RequestError {
             code: ErrorCode::SecretStoreFailed,
             message: format!("a credential can't go into the secret store: {error}"),
+            details: None,
         })?;
         let (new, secrets) = match extracted {
             Some(extracted) => (extracted.text, extracted.secrets),
@@ -286,25 +288,22 @@ fn log_moved(secrets: &BTreeMap<String, String>) {
 
 impl From<SettingsError> for RequestError {
     fn from(error: SettingsError) -> Self {
-        Self {
-            code: ErrorCode::InvalidSettings,
-            message: error.to_string(),
-        }
+        Self::new(ErrorCode::InvalidSettings, error.to_string())
     }
 }
 
 fn conflict() -> RequestError {
-    RequestError {
-        code: ErrorCode::SettingsConflict,
-        message: "steady.toml has changed since that revision".to_owned(),
-    }
+    RequestError::new(
+        ErrorCode::SettingsConflict,
+        "steady.toml has changed since that revision",
+    )
 }
 
 fn file_failed(what: &str, reason: &str) -> RequestError {
-    RequestError {
-        code: ErrorCode::SettingsFileFailed,
-        message: format!("steady.toml can't be {what}: {reason}"),
-    }
+    RequestError::new(
+        ErrorCode::SettingsFileFailed,
+        format!("steady.toml can't be {what}: {reason}"),
+    )
 }
 
 fn revision_of(bytes: &[u8]) -> SettingsRevision {

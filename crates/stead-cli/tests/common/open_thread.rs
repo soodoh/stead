@@ -54,6 +54,7 @@ pub fn refuse(
     let error = RequestError {
         code,
         message: message.to_owned(),
+        details: None,
     };
     steady.respond_with(move |body, _| refused(body).then(|| Outcome::Error(error.clone())));
 }
@@ -193,7 +194,7 @@ pub fn is_snapshot(event: &ClientEvent) -> bool {
 }
 
 pub fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. })
+    matches!(event, ClientEvent::Response { .. }) && !super::is_view_response(event)
 }
 
 /// The TUI with the Thread open, whose log so far is what was appended before.
@@ -303,11 +304,18 @@ pub fn click_on(driver: &mut AppDriver<SteadTui>, text: &str) {
     });
 }
 
-/// The bodies of the requests received, without the subscription.
+/// The bodies of the requests received, without subscriptions and view activity reports.
 pub fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
     let requests = steady.requests().into_iter().map(|request| request.body);
     requests
-        .filter(|body| !matches!(body, RequestBody::Subscribe { .. }))
+        .filter(|body| {
+            !matches!(
+                body,
+                RequestBody::Subscribe { .. }
+                    | RequestBody::ViewActivity { .. }
+                    | RequestBody::ViewClose { .. }
+            )
+        })
         .collect()
 }
 

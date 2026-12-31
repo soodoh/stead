@@ -38,6 +38,7 @@ pub mod holders;
 mod identity;
 mod json;
 pub mod links;
+pub mod migration;
 mod migrations;
 pub mod needs_you;
 pub mod open_items;

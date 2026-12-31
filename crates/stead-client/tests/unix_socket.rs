@@ -13,14 +13,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use stead_client::{Client, ClientConfig, ClientEvent, RequestId};
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
     DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
-    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, NewDevice, Output,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, ServerConfig, ServerSession, StoredPairingCode, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -54,6 +55,18 @@ impl BuildMismatchPolicy for Steady {
 
 impl DeviceRegistry for Steady {
     fn device(&mut self, _: Ulid) -> Option<RegisteredDevice> {
+        None
+    }
+}
+
+impl PairingCodeStore for Steady {
+    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
+        None
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+
+    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
         None
     }
 }
@@ -108,6 +121,7 @@ impl TerminalSource for Steady {
         Err(RequestError {
             code: ErrorCode::UnknownTerminal,
             message: "this Steady has no Terminals".to_owned(),
+            details: None,
         })
     }
 

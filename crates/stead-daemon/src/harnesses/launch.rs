@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Map, Value};
-use stead_harness::agy::{self, AgyReader};
+use stead_harness::agy::AgyReader;
 use stead_harness::catalogue::Harness;
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, SignInLaunchRequest, StateFile,
@@ -33,7 +33,7 @@ use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, Se
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
-use crate::profile::{ContinuationKey, Profiles, Variables};
+use crate::profile::{ContinuationKey, Profiles, Variables, agy_data_dir};
 use crate::settings::atomic;
 use crate::{handoff, model_options, random};
 
@@ -208,6 +208,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                 adapter_state: opening.adapter_state,
                 runs_with: Some(runs_with),
                 stale: false,
+                replace_now: false,
             },
             launched_with,
             awaits_options,
@@ -426,7 +427,7 @@ fn prepare(
         // and each known child's cursor to at least the transcript's current last step on disk
         // keeps the resumed process from re-scanning historical `send_message` steps, suppressed
         // pre-kill `SubagentFinished` steps, or trailing unanchored `SubagentFinished` steps.
-        let reader = AgyReader::new(continuation_key.home_dir.join(agy::DATA_DIR));
+        let reader = AgyReader::new(agy_data_dir(&continuation_key.home_dir, Some(&profile)));
         let parent_cursor = max_agy_step_anchor([
             last_anchor,
             parent_from_log,
@@ -452,7 +453,7 @@ fn prepare(
         let (parent_from_log, _) = context.database.read(|connection| {
             thread_log::agy_step_cursors(connection, thread_id, session_index, &BTreeMap::new())
         })?;
-        let reader = AgyReader::new(continuation_key.home_dir.join(agy::DATA_DIR));
+        let reader = AgyReader::new(agy_data_dir(&continuation_key.home_dir, Some(&profile)));
         let parent_cursor = max_agy_step_anchor([
             parent_from_log,
             agy_disk_last_step(&reader, thread_id, parent_session_id, "fork"),
@@ -669,6 +670,7 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
         return Err(RequestError {
             code: ErrorCode::SignInUnsupported,
             message: format!("Stead can't start a TUI of {name} to sign in with"),
+            details: None,
         });
     }
     let request = SignInLaunchRequest {
@@ -678,12 +680,14 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
     HarnessAdapter::without_session(profile.harness)
         .sign_in_launch_spec(&request)
         .and_then(|launch| spawn_spec(launch, request.profile.home_dir.as_deref()))
-        .map_err(|error| RequestError {
-            code: match error {
-                LaunchError::Unsupported(_) => ErrorCode::SignInUnsupported,
-                _ => ErrorCode::ProfileUnavailable,
-            },
-            message: format!("Stead can't start {name} to sign in: {error}"),
+        .map_err(|error| {
+            RequestError::new(
+                match error {
+                    LaunchError::Unsupported(_) => ErrorCode::SignInUnsupported,
+                    _ => ErrorCode::ProfileUnavailable,
+                },
+                format!("Stead can't start {name} to sign in: {error}"),
+            )
         })
 }
 
@@ -2124,7 +2128,7 @@ mod tests {
 
         let parent_id = "00000000-0000-4000-8000-0000000000b0";
         let child_id = "00000000-0000-4000-8000-0000000000b1";
-        let agy_data = user_home.join(".gemini").join(agy::DATA_DIR);
+        let agy_data = user_home.join(".gemini").join(stead_harness::agy::DATA_DIR);
         let parent_transcript = agy_data
             .join("brain")
             .join(parent_id)
@@ -2472,7 +2476,7 @@ mod tests {
         let gc_completed = "00000000-0000-4000-8000-0000000000c4";
         let child_log_ahead = "00000000-0000-4000-8000-0000000000c5";
 
-        let agy_data = user_home.join(".gemini").join(agy::DATA_DIR);
+        let agy_data = user_home.join(".gemini").join(stead_harness::agy::DATA_DIR);
         let write_transcript = |conv: &str, lines: &[serde_json::Value]| {
             let path = agy_data
                 .join("brain")
@@ -3731,6 +3735,7 @@ mod tests {
                     adapter_state: opening.adapter_state,
                     runs_with: Some(runs_with),
                     stale: false,
+                    replace_now: false,
                 },
                 launched_with,
                 awaits_options,
