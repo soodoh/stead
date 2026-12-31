@@ -6,6 +6,7 @@
 // every binary is stress-run, as with $STRESS_ALL set. $STRESS_COUNT is the number of iterations.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path/posix";
+import { runWithSurvivorCheck } from "./with-macos-tmpdir.ts";
 
 const DEFAULT_ITERATIONS = 20;
 const TEST_SOURCES = ":(glob)crates/*/tests/**/*.rs";
@@ -1011,12 +1012,12 @@ const captureLines = (...command: string[]): string[] =>
 		.split("\n")
 		.filter((line) => line !== "");
 
-function run(...command: string[]): void {
+async function run(...command: string[]): Promise<void> {
 	// Quoted where a shell would need it, so that the line can be pasted into one.
 	const shown = command.map((arg) => (/[\s()&]/.test(arg) ? `'${arg}'` : arg));
 	console.log(`$ ${shown.join(" ")}`);
-	const { exitCode } = Bun.spawnSync(command, {
-		stdio: ["inherit", "inherit", "inherit"],
+	const exitCode = await runWithSurvivorCheck(command, {
+		errorPrefix: "check-stress",
 	});
 	if (exitCode !== 0) process.exit(exitCode || 1);
 }
@@ -1145,7 +1146,7 @@ function changedTestBinaries(): TestBinary[] {
 	return selectTestBinaries(testBinaries(), sources, changed);
 }
 
-function main(): void {
+async function main(): Promise<void> {
 	process.chdir(join(import.meta.dir, ".."));
 	const selected = changedTestBinaries();
 	if (selected.length === 0) {
@@ -1165,7 +1166,7 @@ function main(): void {
 	// slowest test. The whole workspace is built, as in check:test, so that no crate is compiled
 	// again for another feature set, and `steady` and `stead-fake-harness` are beside `stead` for
 	// the end-to-end tests.
-	run(
+	await run(
 		"cargo",
 		"nextest",
 		"run",
@@ -1182,4 +1183,4 @@ function main(): void {
 	);
 }
 
-if (import.meta.main) main();
+if (import.meta.main) await main();

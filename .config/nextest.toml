@@ -3,8 +3,12 @@
 #
 # A test still running after 4 periods (120 s) fails as a timeout. nextest sends SIGTERM to the
 # test's process group, then SIGKILL after a 10 s grace period. Processes that have left that group,
-# such as detached holders and Steady processes, may be left running. That is acceptable on a CI
-# runner; after a timeout on your own machine, check for them.
+# such as detached holders and Steady processes, may outlive nextest. On Linux,
+# scripts/with-macos-tmpdir.ts marks each nextest run in `mise run test`, `check:test`,
+# `check:stress` and `check:test-musl`, waits a short grace period after it exits (or is stopped by
+# a signal it handles), then prints, SIGKILLs and fails on any process still carrying that marker
+# and `NEXTEST_TEST_NAME`. On macOS, that scan is skipped (#993); after a timeout there, check for
+# survivors by hand.
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }
 # Keep running after a failure, so that one flaky test doesn't leave the rest of the suite unrun or
