@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs;
+use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use common::claude::{
 };
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for, write_script};
+use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::{Value, json};
 use stead_client::Client;
 use stead_daemon::serve::{Options, RunningSteady};
@@ -29,7 +31,7 @@ use stead_protocol::request::{
 use stead_protocol::thread::{THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND};
 use stead_protocol::thread_log::{
     ApprovalOptionId, Attachment, ContentRef, HarnessRequestId, ImageDimensions, Item, ItemId,
-    ItemKind, StoredAttachment, ThreadId,
+    ItemKind, NoticeLevel, StoredAttachment, ThreadId,
 };
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -52,6 +54,66 @@ fn png(mark: u8) -> Vec<u8> {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\x06\0\0\0".to_vec();
     png.push(mark);
     png
+}
+
+/// A valid 3×2 PNG whose red channel is `mark` to tell it from others.
+fn valid_png(mark: u8) -> Vec<u8> {
+    encode_rgba(
+        &RgbaImage::from_pixel(3, 2, Rgba([mark, 40, 80, 255])),
+        ImageFormat::Png,
+    )
+}
+
+fn encode_rgba(img: &RgbaImage, format: ImageFormat) -> Vec<u8> {
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), format).unwrap();
+    out
+}
+
+/// Inserts an APP1 EXIF segment carrying `orientation` after the JPEG SOI marker.
+fn jpeg_with_orientation(img: &RgbImage, orientation: u16) -> Vec<u8> {
+    let mut raw = Vec::new();
+    img.write_to(&mut Cursor::new(&mut raw), ImageFormat::Jpeg)
+        .unwrap();
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&0x002A_u16.to_le_bytes());
+    tiff.extend_from_slice(&8_u32.to_le_bytes());
+    tiff.extend_from_slice(&1_u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112_u16.to_le_bytes());
+    tiff.extend_from_slice(&3_u16.to_le_bytes());
+    tiff.extend_from_slice(&1_u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&0_u32.to_le_bytes());
+    let payload_len = 2 + 6 + tiff.len();
+    let mut out = Vec::with_capacity(raw.len() + payload_len + 2);
+    out.extend_from_slice(&raw[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&(u16::try_from(payload_len).unwrap()).to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&raw[2..]);
+    out
+}
+
+fn decode_claude_image(block: &Value) -> (String, Vec<u8>) {
+    assert_eq!(block["type"], "image");
+    let media_type = block["source"]["media_type"].as_str().unwrap().to_owned();
+    let bytes = BASE64_STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
+    (media_type, bytes)
+}
+
+fn notices_of(items: &[Item]) -> Vec<(NoticeLevel, String)> {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Notice { level, text } => Some((*level, text.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn ask(client: &Client, body: RequestBody) -> Result<ResponseBody, ErrorCode> {
@@ -299,7 +361,8 @@ fn the_agent_gets_the_text_as_typed_and_then_the_files_in_order() {
     FakeClaude::install(&home, &turns(&["Seen", "Seen again"]));
     let _steady = start(&home);
     let thread = Follower::of_a_new_thread(&home);
-    let shot = upload(&thread.client, "Image 1", &png(1));
+    let shot_bytes = valid_png(1);
+    let shot = upload(&thread.client, "Image 1", &shot_bytes);
     let report = upload(&thread.client, "report.pdf", b"%PDF-1.7");
     let log = upload(&thread.client, "build.log", b"it failed");
 
@@ -323,7 +386,7 @@ fn the_agent_gets_the_text_as_typed_and_then_the_files_in_order() {
             json!({ "type": "text", "text": text }),
             // Claude takes no such file, so it gets the path.
             json!({ "type": "text", "text": mention(&log_path) }),
-            native("image", "image/png", &png(1)),
+            native("image", "image/png", &shot_bytes),
             native("document", "application/pdf", b"%PDF-1.7"),
         ]
     );
@@ -389,7 +452,8 @@ fn a_model_that_takes_no_images_gets_the_path_and_one_that_does_gets_the_image()
         FakePi::install(&home, &scenario);
         let _steady = start(&home);
         let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
-        let shot = upload(&thread.client, "Image 1", &png(1));
+        let shot_bytes = valid_png(1);
+        let shot = upload(&thread.client, "Image 1", &shot_bytes);
         let report = upload(&thread.client, "report.pdf", b"%PDF-1.7");
         send(&thread, "[Image 1] [report.pdf]", &[&shot, &report]);
         thread.wait_for_turns(1);
@@ -403,7 +467,7 @@ fn a_model_that_takes_no_images_gets_the_path_and_one_that_does_gets_the_image()
                 prompt["message"],
                 format!("[Image 1] [report.pdf]\n{report}")
             );
-            let data = BASE64_STANDARD.encode(png(1));
+            let data = BASE64_STANDARD.encode(&shot_bytes);
             let image = json!({ "type": "image", "data": data, "mimeType": "image/png" });
             assert_eq!(prompt["images"], json!([image]));
         } else {
@@ -444,7 +508,8 @@ exec "{}" --scenario "{}" --stdin-log "{}" "$@""#,
         ));
         let _steady = start(&home);
         let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("agent")));
-        let shot = upload(&thread.client, "Image 1", &png(1));
+        let shot_bytes = valid_png(1);
+        let shot = upload(&thread.client, "Image 1", &shot_bytes);
         send(&thread, "[Image 1]", &[&shot]);
         thread.wait_for_turns(1);
 
@@ -455,7 +520,7 @@ exec "{}" --scenario "{}" --stdin-log "{}" "$@""#,
         let sent = &prompts.next().unwrap().raw["params"]["prompt"];
         assert_eq!(sent[0], json!({ "type": "text", "text": "[Image 1]" }));
         if takes_images {
-            let data = BASE64_STANDARD.encode(png(1));
+            let data = BASE64_STANDARD.encode(&shot_bytes);
             let image = json!({ "type": "image", "data": data, "mimeType": "image/png" });
             assert_eq!(sent[1], image);
         } else {
@@ -560,8 +625,8 @@ fn a_queued_message_keeps_its_files_until_it_goes_out() {
     FakeClaude::install(&home, &scenario.with_turn(says("Seen")));
     let _steady = start(&home);
     let thread = Follower::of_a_new_thread(&home);
-    let shot = upload(&thread.client, "Image 1", &png(1));
-    let other = upload(&thread.client, "Image 2", &png(2));
+    let shot = upload(&thread.client, "Image 1", &valid_png(1));
+    let other = upload(&thread.client, "Image 2", &valid_png(2));
     thread.send("Start");
     let option_id = wait_for_approval(&thread);
     let queued = try_send(&thread, "[Image 1]", Some(FollowUp::Queue), refs(&[&shot])).unwrap();
@@ -621,7 +686,7 @@ fn a_message_that_stop_takes_back_keeps_its_files() {
     FakeClaude::install(&home, &Scenario::claude().with_turn(held_turn()));
     let _steady = start(&home);
     let thread = Follower::of_a_new_thread(&home);
-    let shot = upload(&thread.client, "Image 1", &png(1));
+    let shot = upload(&thread.client, "Image 1", &valid_png(1));
     thread.send("Start");
     wait_for_approval(&thread);
     let steer = refs(&[&shot]);
@@ -646,7 +711,7 @@ fn a_steer_and_a_message_that_interrupts_carry_their_files() {
     FakeClaude::install(&home, &scenario);
     let _steady = start(&home);
     let thread = Follower::of_a_new_thread(&home);
-    let shot = upload(&thread.client, "Image 1", &png(1));
+    let shot = upload(&thread.client, "Image 1", &valid_png(1));
     thread.send("Start");
     wait_for_approval(&thread);
     let steer = refs(&[&shot]);
@@ -802,4 +867,200 @@ fn a_file_that_came_due_while_steady_was_away_goes_when_it_starts() {
     wait_for("the end of the new file", || {
         (!new_path.exists()).then_some(())
     });
+}
+
+#[test]
+fn large_images_and_tiff_or_bmp_are_shrunk_and_converted_without_changing_the_original() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+
+    let wide_bytes = encode_rgba(
+        &RgbaImage::from_pixel(2400, 1200, Rgba([20, 80, 160, 255])),
+        ImageFormat::Png,
+    );
+    let bmp_bytes = encode_rgba(
+        &RgbaImage::from_pixel(12, 8, Rgba([180, 40, 60, 255])),
+        ImageFormat::Bmp,
+    );
+    let tiff_bytes = encode_rgba(
+        &RgbaImage::from_pixel(10, 6, Rgba([40, 160, 90, 255])),
+        ImageFormat::Tiff,
+    );
+    let oriented_bytes = jpeg_with_orientation(&RgbImage::from_pixel(16, 8, Rgb([200, 0, 0])), 6);
+
+    let wide = upload(&thread.client, "wide.png", &wide_bytes);
+    let bmp = upload(&thread.client, "pic.bmp", &bmp_bytes);
+    let tiff = upload(&thread.client, "scan.tiff", &tiff_bytes);
+    let oriented = upload(&thread.client, "rotated.jpg", &oriented_bytes);
+    send(&thread, "Inspect", &[&wide, &bmp, &tiff, &oriented]);
+    let items = thread.wait_for_turns(1);
+    assert!(notices_of(&items).is_empty(), "{:?}", notices_of(&items));
+
+    let sent = claude_was_sent(&home);
+    assert_eq!(sent.len(), 5);
+
+    let (media_type, bytes) = decode_claude_image(&sent[1]);
+    assert_eq!(media_type, "image/png");
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (2048, 1024));
+
+    let (media_type, bytes) = decode_claude_image(&sent[2]);
+    assert_eq!(media_type, "image/png");
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (12, 8));
+
+    let (media_type, bytes) = decode_claude_image(&sent[3]);
+    assert_eq!(media_type, "image/png");
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (10, 6));
+
+    let (media_type, bytes) = decode_claude_image(&sent[4]);
+    assert_eq!(media_type, "image/jpeg");
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (8, 16));
+
+    // Originals remain intact and no second Attachment is stored.
+    assert_eq!(stored(&home).len(), 4);
+    assert_eq!(
+        fs::read(path_of(&thread.client, &wide).unwrap()).unwrap(),
+        wide_bytes
+    );
+    assert_eq!(
+        fs::read(path_of(&thread.client, &bmp).unwrap()).unwrap(),
+        bmp_bytes
+    );
+    assert_eq!(
+        fs::read(path_of(&thread.client, &tiff).unwrap()).unwrap(),
+        tiff_bytes
+    );
+    assert_eq!(
+        fs::read(path_of(&thread.client, &oriented).unwrap()).unwrap(),
+        oriented_bytes
+    );
+}
+
+#[test]
+fn a_large_bmp_that_exceeds_message_room_before_shrinking_is_still_sent_natively() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+
+    let mut pdf_bytes = b"%PDF-1.7".to_vec();
+    pdf_bytes.resize(7 * 1024 * 1024, 1);
+    // 1600×1400 24-bit BMP is ~6.72 MB raw (~8.96 MB base64), which with the 7 MiB PDF exceeds the
+    // 15.5 MiB frame budget before shrinking, but compresses to a few KB PNG after.
+    let bmp_bytes = {
+        let mut out = Vec::new();
+        RgbImage::from_pixel(1600, 1400, Rgb([10, 120, 220]))
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Bmp)
+            .unwrap();
+        out
+    };
+    assert!(bmp_bytes.len() > 6 * 1024 * 1024);
+
+    let pdf = upload(&thread.client, "a.pdf", &pdf_bytes);
+    let bmp = upload(&thread.client, "big.bmp", &bmp_bytes);
+    send(&thread, "[a.pdf] [big.bmp]", &[&pdf, &bmp]);
+    wait_for_turns_within(&thread, 1, LARGE_ATTACHMENT_PATIENCE);
+
+    let sent = claude_was_sent(&home);
+    assert_eq!(sent[1]["type"], "document");
+    let (media_type, bytes) = decode_claude_image(&sent[2]);
+    assert_eq!(media_type, "image/png");
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (1600, 1400));
+}
+
+#[test]
+fn tiff_and_bmp_follow_each_harness_image_support() {
+    let tiff_bytes = encode_rgba(
+        &RgbaImage::from_pixel(8, 6, Rgba([40, 120, 200, 255])),
+        ImageFormat::Tiff,
+    );
+    let bmp_bytes = encode_rgba(
+        &RgbaImage::from_pixel(8, 6, Rgba([200, 120, 40, 255])),
+        ImageFormat::Bmp,
+    );
+    for takes_images in [true, false] {
+        let home = Home::new();
+        let mut scenario = pi_scenario(&["Seen"]);
+        if !takes_images {
+            scenario.pi.input_modalities = vec!["text".to_owned()];
+        }
+        FakePi::install(&home, &scenario);
+        let _steady = start(&home);
+        let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+        let tiff = upload(&thread.client, "a.tiff", &tiff_bytes);
+        let bmp = upload(&thread.client, "b.bmp", &bmp_bytes);
+        send(&thread, "[a.tiff] [b.bmp]", &[&tiff, &bmp]);
+        let items = thread.wait_for_turns(1);
+        assert!(notices_of(&items).is_empty(), "{:?}", notices_of(&items));
+
+        let log = read_complete_stdin_log(&home.root().join("fake-pi/stdin.jsonl")).unwrap();
+        let mut prompts = log.iter().filter(|entry| entry.raw["type"] == "prompt");
+        let prompt = &prompts.next().unwrap().raw;
+        if takes_images {
+            assert_eq!(prompt["message"], "[a.tiff] [b.bmp]");
+            let images = prompt["images"].as_array().unwrap();
+            assert_eq!(images.len(), 2);
+            assert_eq!(images[0]["mimeType"], "image/png");
+            assert_eq!(images[1]["mimeType"], "image/png");
+        } else {
+            let tiff_path = mention(&path_of(&thread.client, &tiff).unwrap());
+            let bmp_path = mention(&path_of(&thread.client, &bmp).unwrap());
+            assert_eq!(
+                prompt["message"],
+                format!("[a.tiff] [b.bmp]\n{tiff_path}\n{bmp_path}")
+            );
+            assert_eq!(prompt.get("images"), None);
+        }
+    }
+}
+
+#[test]
+fn a_corrupt_image_is_sent_as_its_path_with_a_notice() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&["Seen"]));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    let broken = upload(&thread.client, "broken.png", &png(1));
+    send(&thread, "[broken.png]", &[&broken]);
+    let items = thread.wait_for_turns(1);
+
+    let path = path_of(&thread.client, &broken).unwrap();
+    assert_eq!(
+        claude_was_sent(&home),
+        [
+            json!({ "type": "text", "text": "[broken.png]" }),
+            json!({ "type": "text", "text": mention(&path) }),
+        ]
+    );
+    let notices = notices_of(&items);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].0, NoticeLevel::Warning);
+    assert!(notices[0].1.contains("decode"), "{notices:?}");
+
+    // A model that takes no images gets the original path with no decode notice.
+    let home = Home::new();
+    let mut scenario = pi_scenario(&["Seen"]);
+    scenario.pi.input_modalities = vec!["text".to_owned()];
+    FakePi::install(&home, &scenario);
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    let broken = upload(&thread.client, "broken.png", &png(1));
+    send(&thread, "[broken.png]", &[&broken]);
+    let items = thread.wait_for_turns(1);
+    assert!(notices_of(&items).is_empty(), "{:?}", notices_of(&items));
+    let path = mention(&path_of(&thread.client, &broken).unwrap());
+    let log = read_complete_stdin_log(&home.root().join("fake-pi/stdin.jsonl")).unwrap();
+    let prompt = &log
+        .iter()
+        .find(|entry| entry.raw["type"] == "prompt")
+        .unwrap()
+        .raw;
+    assert_eq!(prompt["message"], format!("[broken.png]\n{path}"));
+    assert_eq!(prompt.get("images"), None);
 }
