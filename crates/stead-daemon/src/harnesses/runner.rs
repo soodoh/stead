@@ -30,7 +30,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use stead_harness::agy::{self, AgyReader};
+use stead_harness::agy::AgyReader;
 use stead_harness::claude::ClaudeReader;
 use stead_harness::reader::ReaderError;
 use stead_harness::{
@@ -66,7 +66,7 @@ use crate::mcp::link::{ShimMessage, decode_shim_frame, encode_server_frame};
 use crate::mcp::policy::{self, CallerContext, ThreadOrigin};
 use crate::mcp::tools::ProfileSummary;
 use crate::mcp::{CallServices, IncomingCall, tool_error_response};
-use crate::profile::Profiles;
+use crate::profile::{Profiles, agy_data_dir};
 use crate::{handoff, random};
 
 /// How long a batch waits for more records after its first, so that streamed text doesn't
@@ -491,11 +491,14 @@ impl Runner {
             process.end(writer, false, ProcessEnd::Exited);
         }
         let agy_reader = if process.adapter.is_agy() {
+            let profiles = self.context.profiles.current();
             database.read(|connection| {
                 let session = harness_sessions::current_optional(connection, &self.thread_id)?;
+                let thread = threads::get(connection, &self.thread_id)?;
+                let profile = thread.and_then(|thread| profiles.find(&thread.profile).ok());
                 Ok(session
                     .and_then(|s| s.continuation_key)
-                    .map(|key| AgyReader::new(key.home_dir.join(agy::DATA_DIR))))
+                    .map(|key| AgyReader::new(agy_data_dir(&key.home_dir, profile.as_ref()))))
             })?
         } else {
             None

@@ -20,6 +20,7 @@
 //! [`git_status`] holds a Project's or Thread directory's live git status,
 //! [`forge`] holds the pull requests and issues a Thread is linked to,
 //! [`harness`] holds the Harnesses that Steady knows and their profiles,
+//! [`migration`] holds what a Migration found and did,
 //! [`quota`] holds per-billing-account quota records,
 //! [`usage_report`] holds the Cost & tokens usage report request and response,
 //! [`notification`] holds the clicks on notifications,
@@ -52,6 +53,7 @@ pub mod handshake;
 pub mod harness;
 pub mod keepalive;
 pub mod layout;
+pub mod migration;
 pub mod notification;
 pub mod notifier;
 pub mod open_items;

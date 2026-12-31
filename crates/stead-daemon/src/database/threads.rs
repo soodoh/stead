@@ -27,7 +27,7 @@ pub enum TitleSource {
 }
 
 impl TitleSource {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Generated => "generated",
@@ -1111,6 +1111,7 @@ pub fn delete_with_options(
         "outbox",
         "thread_queue",
         "stead_messages",
+        "migrated_subagents",
         "harness_sessions",
         "thread_log",
         "turn_ends",

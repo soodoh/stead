@@ -37,6 +37,7 @@ pub mod adapter;
 pub mod catch_up;
 pub(crate) mod incompatible;
 mod ingest;
+pub(crate) use ingest::Ids;
 pub use ingest::settle_stopped;
 #[cfg(test)]
 pub(crate) use ingest::{ProcessEnd, end_process, record_events};

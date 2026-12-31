@@ -154,6 +154,40 @@ pub fn create_first_fork(
     Ok(())
 }
 
+/// A Harness session that Migration read from the Harness's files.
+pub struct ReadSession {
+    /// How it started, unless it is the Thread's first.
+    pub start: Option<SessionStart>,
+    /// The Harness's own id for it.
+    pub native_id: NativeSessionId,
+    /// The Harness, and the home it was found in.
+    pub continuation_key: ContinuationKey,
+    /// The last of its records that is in the Thread log.
+    pub last_anchor: Option<Anchor>,
+    /// The mapper's state after that, which has the session's place among the Thread's.
+    pub mapping: MappingState,
+}
+
+/// Adds a Harness session that Migration read, which becomes the Thread's current one.
+pub fn add_read(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    session: &ReadSession,
+) -> rusqlite::Result<()> {
+    insert(tx, thread_id, session.start.clone(), &session.mapping)?;
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions
+         SET native_id = ?2, continuation_key = ?3, last_anchor = ?4, resumable = 1"
+    ))?
+    .execute(params![
+        thread_id.as_str(),
+        session.native_id.as_str(),
+        json::encode(&session.continuation_key)?,
+        json::encode_optional(session.last_anchor.as_ref())?,
+    ])?;
+    Ok(())
+}
+
 /// Adds a Thread's next Harness session, which becomes its current one, and takes over the
 /// messages that wait for a process. The process of the last one must have ended.
 pub fn begin(

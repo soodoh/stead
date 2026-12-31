@@ -33,6 +33,7 @@ use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
 use crate::harnesses::catch_up;
+use crate::migration::{self, MigrationRequest};
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
@@ -749,6 +750,21 @@ impl RequestHandler for SteadyCore {
                     });
                     database.write(move |tx| dedupe::once(tx, &key, now, |_| Ok(outcome)))
                 });
+                None
+            }
+            RequestBody::MigrationRun {
+                harnesses,
+                t3_overlay,
+                dry_run,
+            } => {
+                let request = MigrationRequest {
+                    harnesses,
+                    t3_overlay,
+                    dry_run,
+                };
+                let projects = self.projects.clone();
+                self.begun
+                    .begin(id, move || migration::run(&projects, key, &request, now));
                 None
             }
             RequestBody::ThreadCreate { .. } => {

@@ -520,6 +520,7 @@ describe("ClientSession (sans-IO core)", () => {
 			{ type: "thread_regenerate_title", thread_id },
 			{ type: "worktree_prune" },
 			{ type: "worktree_prune", dry_run: true },
+			{ type: "migration_run", t3_overlay: true },
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}

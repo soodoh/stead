@@ -7,10 +7,10 @@
 //! - it is a pull request from the branch that the Thread is on now;
 //! - the Thread owns it.
 //!
-//! A Thread owns a pull request that the owner linked, and one from the branch of its own Worktree.
-//! It goes on owning that one when the Worktree moves on to another branch. A pull request from the
-//! branch of a checkout that isn't the Thread's own is only context, like one that an agent or a
-//! workflow linked.
+//! A Thread owns a pull request that the owner linked, and one from the branch of its own Worktree,
+//! which can be one that T3 Code made for a migrated Thread. It goes on owning that one when the
+//! Worktree moves on to another branch. A pull request from the branch of a checkout that isn't the
+//! Thread's own is only context, like one that an agent, a workflow or T3 Code linked.
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
@@ -25,7 +25,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::thread_log::{from_sql, to_sql};
 use super::threads::get_optional_timestamp;
-use super::{WriteTx, environment_index, json, threads, worktrees};
+use super::{WriteTx, environment_index, json, migration, threads, worktrees};
 use crate::forge::{Item, LinkKind, PullRequest, Reference, Repository};
 use crate::git_status;
 
@@ -36,6 +36,8 @@ pub enum LinkedBy {
     Owner,
     /// An agent or a workflow, for context.
     Agent,
+    /// T3 Code had it, for context, whoever linked it there.
+    Migration,
 }
 
 /// One of a Thread's links.
@@ -201,13 +203,13 @@ fn set_on_branch(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     // One that had closed before the Thread came to the branch is no news to it.
-    let owned_since = match worktrees::of_thread(tx, thread_id)? {
-        Some(_) => Some(
-            threads::branch_since(tx, thread_id)?
-                .unwrap_or(now)
-                .unix_millis(),
-        ),
-        None => None,
+    let has_own_worktree = worktrees::of_thread(tx, thread_id)?.is_some()
+        || migration::has_t3_worktree(tx, thread_id)?;
+    let owned_since = if has_own_worktree {
+        let since = threads::branch_since(tx, thread_id)?.unwrap_or(now);
+        Some(since.unix_millis())
+    } else {
+        None
     };
     tx.prepare_cached("UPDATE thread_links SET is_on_branch = 0 WHERE thread_id = ?1")?
         .execute([thread_id.as_str()])?;

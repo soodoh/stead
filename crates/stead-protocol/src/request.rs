@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::harness::HarnessInfo;
 use crate::layout::ThreadLayout;
+use crate::migration::MigrationReport;
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
@@ -648,6 +649,25 @@ pub enum RequestBody {
         #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
         dry_run: bool,
     },
+    /// Brings the Harness sessions on this machine that Steady doesn't know in as Threads, and adds
+    /// what is new in the ones it brought in before, until Steady has run a Turn in their Thread.
+    /// The sessions stay where they are. It can take minutes, and Steady answers
+    /// [`ResponseBody::MigrationRan`] when it is done.
+    MigrationRun {
+        /// The ids of the Harnesses whose sessions to bring in: `claude`, `pi`, `agy`, `codex`,
+        /// `gemini`, `opencode` or `copilot`. All of them without any. Another one is refused with
+        /// [`ErrorCode::UnknownHarness`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<String>>"))]
+        harnesses: Vec<String>,
+        /// Whether what T3 Code on this machine knows about the sessions decides their Threads'
+        /// titles, Projects and more.
+        t3_overlay: bool,
+        /// Whether to change nothing, and only report what a run would do.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        dry_run: bool,
+    },
     /// Links a pull request or an issue to a Thread by hand. A pull request that is linked so is
     /// [owned](crate::forge::PullRequestCard::owned) by the Thread from then on, even if an agent
     /// or a workflow had linked it already. Steady answers [`ResponseBody::ThreadLinked`] before
@@ -973,6 +993,7 @@ impl RequestBody {
             | Self::ThreadRegenerateTitle { .. }
             | Self::ThreadLink { .. }
             | Self::WorktreePrune { .. }
+            | Self::MigrationRun { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
             | Self::SubagentSteer { .. }
@@ -1586,6 +1607,15 @@ pub enum ResponseBody {
         /// a dry run).
         pruned_pull_refs: Vec<PrunedPullRef>,
     },
+    /// The answer to [`RequestBody::MigrationRun`].
+    MigrationRan {
+        /// Whether this was a dry run, which changed nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        dry_run: bool,
+        /// What it found and did.
+        report: MigrationReport,
+    },
     /// The answer to [`RequestBody::SubagentStop`].
     SubagentStopRequested,
     /// The answer to [`RequestBody::SubagentBackground`].
@@ -1865,6 +1895,11 @@ pub enum ErrorCode {
     /// nothing was written. Or a `thread_create` or `thread_set_options` comes to one that Steady
     /// doesn't have, or a `profile_sign_in` names one.
     UnknownProfile,
+    /// A `migration_run` names a Harness whose sessions Steady can't read.
+    UnknownHarness,
+    /// A `migration_run` was cut short because Steady is stopping. What it had brought in stays,
+    /// and the next one goes on from there.
+    MigrationStopped,
     /// Steady couldn't read or write `steady.toml`. A credential that the request had can be in
     /// the secret store already.
     SettingsFileFailed,

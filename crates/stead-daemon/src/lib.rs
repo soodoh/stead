@@ -41,6 +41,7 @@
 //! - [`mapper`]: Harness events mapped into Thread log entries;
 //! - [`mcp`]: Steady's caller-bound MCP server, tool registry, call policy and link frames;
 //! - [`prices`]: the bundled model price table;
+//! - [`migration`]: bringing in the Harness sessions that Steady didn't start;
 //! - [`t3_store`]: T3 Code's store, read for Migration's metadata overlay;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
@@ -63,6 +64,7 @@ pub mod lock;
 pub mod logging;
 pub mod mapper;
 pub mod mcp;
+pub mod migration;
 pub mod model_options;
 pub mod needs_you;
 pub mod notifications;

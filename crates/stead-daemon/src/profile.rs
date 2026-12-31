@@ -236,9 +236,10 @@ impl Profiles {
             value.filter(|value| !value.is_empty()).map(PathBuf::from)
         };
         match key.harness.as_str() {
-            "agy" => Some(Box::new(AgyReader::new(
-                key.home_dir.join(stead_harness::agy::DATA_DIR),
-            ))),
+            "agy" => Some(Box::new(AgyReader::new(agy_data_dir(
+                &key.home_dir,
+                matching.as_ref(),
+            )))),
             "claude" => Some(Box::new(ClaudeReader::new(&key.home_dir))),
             "pi" => {
                 let mut reader = PiReader::new(&key.home_dir);
@@ -357,7 +358,7 @@ impl Profiles {
 
     /// A variable of the environment that a profile's Harness gets. One whose secret can't be
     /// found counts as Steady's own: nothing is launched without the secret.
-    fn variable(&self, profile: &HarnessProfile, name: &str) -> Option<OsString> {
+    pub(crate) fn variable(&self, profile: &HarnessProfile, name: &str) -> Option<OsString> {
         let own = profile.settings.env.get(name);
         own.and_then(|value| self.files.secrets().resolve(value).ok())
             .map(OsString::from)
@@ -387,6 +388,22 @@ impl Profiles {
     fn expand(&self, path: &str) -> PathBuf {
         expand_home(path, &self.variables)
     }
+}
+
+/// The argument of agy that names the directory in its home that it keeps everything in.
+pub(crate) const AGY_DATA_DIR_FLAG: &str = "--app-data-dir";
+
+/// The directory in the agy home `home` that `profile` has agy keep its conversations in, which is
+/// agy's own unless the profile's arguments name another. T3 Code names one.
+pub(crate) fn agy_data_dir(home: &Path, profile: Option<&HarnessProfile>) -> PathBuf {
+    let args = profile.map_or(&[][..], |profile| &profile.settings.args);
+    let named = args.iter().enumerate().find_map(|(at, arg)| {
+        match arg.strip_prefix(AGY_DATA_DIR_FLAG)? {
+            "" => args.get(at + 1).map(String::as_str),
+            rest => rest.strip_prefix('='),
+        }
+    });
+    home.join(named.unwrap_or(stead_harness::agy::DATA_DIR))
 }
 
 /// The program called `name` in the first directory of `path`, a PATH, that has it.

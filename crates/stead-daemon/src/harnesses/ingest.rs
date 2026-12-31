@@ -1547,24 +1547,24 @@ fn save(tx: &mut WriteTx<'_>, thread_id: &ThreadId, state: &MappingState) -> rus
 
 /// Fresh ids for the mapper, which can't take a failure to make one. The transaction checks
 /// for it afterwards, and rolls back.
-pub(super) struct Ids {
+pub(crate) struct Ids {
     now: Timestamp,
     failure: Option<io::Error>,
 }
 
 impl Ids {
-    pub(super) fn new(now: Timestamp) -> Self {
+    pub(crate) fn new(now: Timestamp) -> Self {
         Self { now, failure: None }
     }
 
-    pub(super) fn next(&mut self) -> Ulid {
+    pub(crate) fn next(&mut self) -> Ulid {
         random::ulid(self.now).unwrap_or_else(|error| {
             self.failure = Some(error);
             Ulid::from_u128(0)
         })
     }
 
-    pub(super) fn check(self) -> rusqlite::Result<()> {
+    pub(crate) fn check(self) -> rusqlite::Result<()> {
         match self.failure {
             Some(error) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
             None => Ok(()),
