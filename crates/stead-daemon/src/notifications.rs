@@ -6,7 +6,7 @@
 //! - The [`Monitor`] looks up what a fact is about, and has [`decision`] say what to show and what to
 //!   take away, given the settings and what the user [looks at](crate::view_activity).
 //! - Each [`Sink`] carries that out in its own way, such as [`freedesktop`] on a Linux
-//!   desktop.
+//!   desktop or [`macos`] through `Stead Notifier.app` on macOS.
 //! - A click goes through [`clicks`] to the client that the user used last.
 //!
 //! Which notifications show is only in memory. After a restart, one from before stays until the user
@@ -37,6 +37,7 @@ pub mod clicks;
 pub mod decision;
 #[cfg(target_os = "linux")]
 pub mod freedesktop;
+pub mod macos;
 pub mod sink;
 pub mod turns;
 
