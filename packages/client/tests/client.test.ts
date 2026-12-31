@@ -9,6 +9,7 @@ import {
 	PROTOCOL_MAJOR,
 	type RequestBody,
 } from "../src/index.ts";
+import { verifies } from "./ed25519.ts";
 import { ManualClock } from "./manual-clock.ts";
 import { createInMemoryTransport } from "./memory-transport.ts";
 
@@ -850,20 +851,11 @@ describe("Client with a Device key", () => {
 				public_key: signer.publicKey,
 			},
 		});
-		const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, "hex"));
-		const key = await crypto.subtle.importKey(
-			"raw",
-			bytes(hello.auth.public_key),
-			"Ed25519",
-			true,
-			["verify"],
-		);
 		const signed = `stead-pair-auth-v1\n${ENV_ID}\n${NONCE}\n7K3M9QXZ\n${signer.publicKey}\niPhone · Safari`;
 		expect(
-			await crypto.subtle.verify(
-				"Ed25519",
-				key,
-				bytes(hello.auth.signature),
+			await verifies(
+				hello.auth.public_key,
+				hello.auth.signature,
 				new TextEncoder().encode(signed),
 			),
 		).toBe(true);
@@ -913,6 +905,29 @@ describe("Client with a Device key", () => {
 		client.reconnectNow();
 		clock.advanceBy(60_000);
 		expect(transport.accept()).toBeUndefined();
+	});
+
+	test("ignores a failure to sign for a connection that has dropped", async () => {
+		const { signer, asked } = heldSigner();
+		const { client, clock, transport } = connectWith({
+			type: "device",
+			deviceId: DEVICE_ID,
+			signer,
+		});
+		const first = acceptOrFail(transport);
+		sendServerHello(first);
+		first.close();
+		clock.advanceBy(50);
+		const second = acceptOrFail(transport);
+		sendServerHello(second);
+
+		asked[0]?.reject(new Error("too late to matter"));
+		asked[1]?.resolve("02".repeat(64));
+		expect(JSON.parse((await second.nextMessage()) as string).type).toBe(
+			"hello",
+		);
+		expect(client.events.tryNext()).toBeUndefined();
+		client.close();
 	});
 
 	test("closes without a word to an Environment it isn't pinned to, and stops", async () => {

@@ -7,25 +7,9 @@ import {
 	InMemoryDeviceKeyStore,
 	webCryptoSigner,
 } from "../src/index.ts";
-import { importTestKey } from "./fixture-runner.ts";
+import { importTestKey, verifies } from "./ed25519.ts";
 
 const MESSAGE = new TextEncoder().encode("a challenge");
-
-async function verifies(
-	publicKey: string,
-	signature: string,
-	message: Uint8Array<ArrayBuffer>,
-): Promise<boolean> {
-	const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, "hex"));
-	const key = await crypto.subtle.importKey(
-		"raw",
-		bytes(publicKey),
-		"Ed25519",
-		true,
-		["verify"],
-	);
-	return crypto.subtle.verify("Ed25519", key, bytes(signature), message);
-}
 
 test("signs as RFC 8032's test 1 does", async () => {
 	const signer = await webCryptoSigner(

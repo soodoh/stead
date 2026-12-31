@@ -9,7 +9,7 @@ import type { Ulid } from "./generated/protocol.ts";
 /** An Environment that this browser has paired with. */
 export interface EnvironmentEntry {
 	readonly name: string;
-	/** The id that a server must have in its `server_hello` to be this Environment. */
+	/** The id that a `server_hello` must carry to come from this Environment. */
 	readonly environmentId: Ulid;
 	/** The id of the Device that this browser is in this Environment. */
 	readonly deviceId: Ulid;
@@ -111,7 +111,8 @@ export function findServingEnvironment(
 	return entries.find(({ routes }) =>
 		routes.some(
 			(route) =>
-				URL.canParse(route) && `https://${new URL(route).host}` === pageOrigin,
+				URL.canParse(route) &&
+				new URL(route.replace(/^wss:/, "https:")).origin === pageOrigin,
 		),
 	);
 }

@@ -19,6 +19,7 @@ import {
 	type UuidV7,
 	webCryptoSigner,
 } from "../src/index.ts";
+import { fromHex, importTestKey } from "./ed25519.ts";
 import { ManualClock } from "./manual-clock.ts";
 import {
 	createInMemoryTransport,
@@ -228,31 +229,6 @@ function decodeClientControlFrame(
 			error: `line ${line}: the client sent a frame that isn't JSON: ${detail}`,
 		};
 	}
-}
-
-/** The bytes a script spells as lowercase hex. */
-function fromHex(hex: string): Uint8Array<ArrayBuffer> {
-	return new Uint8Array(Buffer.from(hex, "hex"));
-}
-
-/** What comes before the 32 seed bytes in an Ed25519 private key's PKCS #8 form (RFC 8410). */
-const PKCS8_ED25519_PREFIX = "302e020100300506032b657004220420";
-
-/** The WebCrypto key pair of a script's fixed test key. */
-export async function importTestKey(seedHex: string): Promise<CryptoKeyPair> {
-	const pkcs8 = fromHex(PKCS8_ED25519_PREFIX + seedHex);
-	const importPrivate = (extractable: boolean) =>
-		crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", extractable, ["sign"]);
-	// WebCrypto derives the public key only as a part of an exported private one.
-	const { x } = await crypto.subtle.exportKey("jwk", await importPrivate(true));
-	const publicKey = await crypto.subtle.importKey(
-		"jwk",
-		{ kty: "OKP", crv: "Ed25519", x },
-		"Ed25519",
-		true,
-		["verify"],
-	);
-	return { privateKey: await importPrivate(false), publicKey };
 }
 
 /** A signer that lets the runner wait until the client has used every signature it asked for. */

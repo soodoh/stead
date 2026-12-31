@@ -101,8 +101,8 @@ export interface ClientConfig {
 	/** How the client authenticates. */
 	auth: ClientAuth;
 	/**
-	 * The only Environment to talk to, such as a pairing link's. The client sends nothing to a
-	 * server that says it is another, and stops with an `unreachable` event.
+	 * The only Environment to talk to, such as a pairing link's. When another one answers, the
+	 * client sends it nothing, not even the pairing code, and stops with an `unreachable` event.
 	 */
 	pinnedEnvironmentId?: Ulid;
 }
@@ -298,8 +298,8 @@ export type SessionOutput =
 	| { kind: "connect" }
 	| { kind: "send"; frame: Frame }
 	/**
-	 * Sign `challenge` with `signer`, then hand it back with the signature to `authSigned`, or
-	 * to `authSigningFailed`.
+	 * Sign `challenge` with `signer`, then hand the same array back with the signature to
+	 * `authSigned`, or to `authSigningFailed`. It also stands for the connection it came from.
 	 */
 	| {
 			kind: "sign";
@@ -317,11 +317,17 @@ interface Proof {
 	authWith(signature: Ed25519Signature): Auth;
 }
 
+interface AwaitingSignature {
+	kind: "awaiting_signature";
+	environmentId: Ulid;
+	proof: Proof;
+}
+
 type SessionState =
 	| { kind: "idle" }
 	| { kind: "connecting" }
 	| { kind: "awaiting_server_hello" }
-	| { kind: "awaiting_signature"; environmentId: Ulid; proof: Proof }
+	| AwaitingSignature
 	| { kind: "awaiting_welcome"; environmentId: Ulid }
 	| { kind: "open" }
 	| { kind: "waiting_to_reconnect"; atMs: number }
@@ -858,14 +864,9 @@ export class ClientSession {
 		challenge: Uint8Array<ArrayBuffer>,
 		signature: Ed25519Signature,
 	): void {
-		if (
-			this.state.kind === "awaiting_signature" &&
-			this.state.proof.challenge === challenge
-		) {
-			this.sendHello(
-				this.state.environmentId,
-				this.state.proof.authWith(signature),
-			);
+		const waiting = this.waitingFor(challenge);
+		if (waiting !== undefined) {
+			this.sendHello(waiting.environmentId, waiting.proof.authWith(signature));
 		}
 	}
 
@@ -874,10 +875,7 @@ export class ClientSession {
 	 * wouldn't change. Does nothing when `challenge` isn't the current connection's.
 	 */
 	authSigningFailed(challenge: Uint8Array<ArrayBuffer>, reason: string): void {
-		if (
-			this.state.kind === "awaiting_signature" &&
-			this.state.proof.challenge === challenge
-		) {
+		if (this.waitingFor(challenge) !== undefined) {
 			this.stopUnreachable(`the Device key can't sign: ${reason}`);
 		}
 	}
@@ -1223,6 +1221,16 @@ export class ClientSession {
 			signer: this.auth.signer,
 			challenge: proof.challenge,
 		});
+	}
+
+	/** The state of the current connection, if it is waiting for the signature of `challenge`. */
+	private waitingFor(
+		challenge: Uint8Array<ArrayBuffer>,
+	): AwaitingSignature | undefined {
+		return this.state.kind === "awaiting_signature" &&
+			this.state.proof.challenge === challenge
+			? this.state
+			: undefined;
 	}
 
 	private sendHello(environmentId: Ulid, auth: Auth): void {
