@@ -435,6 +435,50 @@ fn tsc_comes_from_the_settings_then_from_the_release_and_then_from_path() {
 }
 
 #[test]
+fn a_type_check_that_could_not_run_is_tried_again_by_itself() {
+    let home = Home::new();
+    write(&home, "first.ts", &returning("first", "1"));
+    let steady = home.start(home.options());
+    wait_for_load_error(&steady, "there is no `tsc`");
+
+    install_tsc(&home.root().join("tsc"));
+    wait_for_active(&steady, &["first"]);
+    wait_for_no_load_error(&steady);
+}
+
+#[test]
+fn what_other_programs_leave_in_the_folder_does_not_refuse_the_workflows() {
+    let home = home();
+    // An editor's lock is a link to nowhere. A directory is where a file for editors goes.
+    fs::create_dir_all(folder(&home).join("tsconfig.json")).unwrap();
+    let lock = folder(&home).join(".#first.ts");
+    std::os::unix::fs::symlink("somebody@somewhere.1", lock).unwrap();
+    write(&home, "first.ts", &returning("first", "1"));
+    let steady = home.start(home.options());
+    wait_for_active(&steady, &["first"]);
+    assert_eq!(load_error(&steady), None);
+}
+
+#[test]
+fn a_link_that_leads_to_another_directory_of_the_folder_is_a_change() {
+    let home = home();
+    let lib = folder(&home).join("lib");
+    write(&home, "_lib-a/name.ts", "export const name = \"a\";\n");
+    write(&home, "_lib-b/name.ts", "export const name = \"b\";\n");
+    std::os::unix::fs::symlink("_lib-a", &lib).unwrap();
+    let named = "import { workflow } from \"stead\";\n\
+                 import { name } from \"./lib/name.ts\";\n\
+                 export default workflow(name, {}, async () => {});\n";
+    write(&home, "named.ts", named);
+    let steady = home.start(home.options());
+    wait_for_active(&steady, &["a"]);
+
+    fs::remove_file(&lib).unwrap();
+    std::os::unix::fs::symlink("_lib-b", &lib).unwrap();
+    wait_for_active(&steady, &["b"]);
+}
+
+#[test]
 fn a_reload_is_done_although_nothing_changed() {
     let home = Home::new();
     write(&home, "first.ts", &returning("first", "1"));

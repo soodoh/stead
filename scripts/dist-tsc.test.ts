@@ -44,6 +44,7 @@ test("it checks Workflows against the types that are staged beside it", () => {
 		recursive: true,
 	});
 	writeFileSync(join(workflows, "wrong.ts"), "export const n: number = '';\n");
+	// Close to what Steady checks with: `compiler_options` in stead-daemon's workflows/editor.rs.
 	const config = {
 		compilerOptions: {
 			lib: ["esnext"],

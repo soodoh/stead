@@ -1,16 +1,16 @@
 //! Loading the user's Workflows from the workflows folder, `$XDG_CONFIG_HOME/stead/workflows/`.
 //!
-//! The [`Monitor`] follows the folder and loads it at start, whenever its TypeScript changes, and
-//! when a [`Reloader`] says so. A load is all or nothing: every entry point is
-//! type-checked and evaluated, and only then does the new set replace the active one,
-//! in one transaction. A set that is refused leaves the last good one active, and
+//! The [`Monitor`] follows the folder and loads it at start, whenever its TypeScript or a setting
+//! for the type check changes, and when a [`Reloader`] says so. A load is all or nothing: every
+//! entry point is type-checked and evaluated, and only then does the new set replace the active
+//! one, in one transaction. A set that is refused leaves the last good one active, and
 //! [Needs you](crate::needs_you) says why until a later load succeeds.
 //!
 //! The active set is what [`database::workflows`](crate::database::workflows) has. A Run keeps the
 //! sources of its version there, so it goes on when its Workflow changes or disappears.
 //!
-//! Steady also keeps the files in the folder that editors need. It doesn't make the
-//! folder: without one, there are no Workflows.
+//! Steady also keeps the files in the folder that editors need. It doesn't make the folder: without
+//! one, there are no Workflows.
 
 use std::fs;
 use std::future::Future;
@@ -40,7 +40,7 @@ mod typecheck;
 mod watch;
 
 use editor::EditorFiles;
-use status::LoadFailure;
+use status::{LoadFailure, Problem};
 use typecheck::TypeCheck;
 use watch::{Folder, FolderWatch};
 
@@ -52,6 +52,8 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// The longest that a folder which keeps changing waits.
 const MAX_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// How long after a failure that can pass by itself Steady tries again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// How long evaluating Workflows may wait for something. There is nothing outside them that they
 /// could wait for.
 const STUCK_AFTER: Duration = Duration::from_secs(2);
@@ -78,10 +80,10 @@ pub struct Context {
 enum Event {
     /// Something in the folder may have changed.
     Changed {
-        /// What did, if that is known.
-        paths: Vec<PathBuf>,
-        /// Changes may have been missed.
-        is_incomplete: bool,
+        /// What was removed or renamed, which ends a watch on it.
+        stale_paths: Vec<PathBuf>,
+        /// Whether other changes may have been missed.
+        were_missed: bool,
     },
     /// Load the folder even if it's the same.
     Reload,
@@ -121,6 +123,7 @@ impl Monitor {
             declarations,
             folder,
             seen: None,
+            retry: None,
             is_stopping: Arc::clone(&is_stopping),
             context,
         };
@@ -174,6 +177,9 @@ struct Loader {
     declarations: String,
     /// What was in the folder when it was loaded last, whether or not that was refused.
     seen: Option<Folder>,
+    /// The last load's failure, if it can pass without a change to the folder, and when to load
+    /// again.
+    retry: Option<(LoadFailure, Instant)>,
     is_stopping: Arc<AtomicBool>,
 }
 
@@ -201,10 +207,10 @@ impl Loader {
             });
             match inbox.recv_timeout(wait) {
                 Ok(Event::Changed {
-                    paths,
-                    is_incomplete,
+                    stale_paths,
+                    were_missed,
                 }) => {
-                    self.watch.changed(&paths, is_incomplete);
+                    self.watch.invalidate(&stale_paths, were_missed);
                     settled_by.get_or_insert_with(|| Instant::now() + MAX_DEBOUNCE);
                 }
                 Ok(Event::Reload) => return Some(true),
@@ -218,7 +224,8 @@ impl Loader {
     fn look(&mut self, must_load: bool) {
         self.editor_files.keep();
         let found = Folder::read(&self.folder);
-        if !must_load && self.seen.as_ref() == Some(&found) {
+        let is_retry_due = matches!(&self.retry, Some((_, at)) if Instant::now() >= *at);
+        if !must_load && !is_retry_due && self.seen.as_ref() == Some(&found) {
             return;
         }
         // Until this load counts.
@@ -229,9 +236,14 @@ impl Loader {
         if self.is_stopping() || Folder::read(&self.folder) != found {
             return;
         }
+        let last = self.retry.take().map(|(failure, _)| failure);
+        let failure = loaded.as_ref().err().filter(|failure| failure.can_pass);
+        let retry = failure.map(|failure| (failure.clone(), Instant::now() + RETRY_INTERVAL));
+        let is_known = failure.is_some() && failure == last.as_ref();
         let now = (self.context.clock)();
-        if status::publish(&self.context.database, &self.folder, loaded, now) {
+        if is_known || status::publish(&self.context.database, &self.folder, loaded, now) {
             self.seen = Some(found);
+            self.retry = retry;
         }
     }
 
@@ -263,8 +275,9 @@ impl Loader {
             check.run(files, &self.context.upgrader, &|| self.is_stopping())?;
         }
         let loaded = block_on(stead_engine::load_folder(&root)).ok_or_else(|| {
-            let message = "a top-level `await` in one of the Workflows never settles";
-            LoadFailure::without_file(message.to_owned())
+            LoadFailure::from(Problem::new(
+                "a top-level `await` in one of the Workflows never settles",
+            ))
         })?;
         Ok(loaded?)
     }

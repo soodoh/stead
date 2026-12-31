@@ -343,10 +343,11 @@ struct StartedHandles {
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
     // Fields drop in order, so the forge monitor (which cancels shared forge requests) drops
-    // before the workflows folder's monitor, the Worktree cleanup monitor, the automatic titles monitor, and then the quota
-    // monitor, the auto-archive monitor, the usage-limit monitor, the git status monitor,
-    // settings' watcher, the Projects monitor, the Worktrees supervisor, the Harnesses and the
-    // Terminals stop before the database closes, and that before the lock is released.
+    // before the workflows folder's monitor, the Worktree cleanup monitor, the automatic titles
+    // monitor, and then the quota monitor, the auto-archive monitor, the usage-limit monitor, the
+    // git status monitor, settings' watcher, the Projects monitor, the Worktrees supervisor, the
+    // Harnesses and the Terminals stop before the database closes, and that before the lock is
+    // released.
     forge: Option<forge::monitor::Monitor>,
     workflows: Option<workflows::Monitor>,
     worktrees_cleanup: Option<worktrees::cleanup::Monitor>,

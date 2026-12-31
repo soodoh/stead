@@ -68,31 +68,51 @@ impl fmt::Display for Problem {
     }
 }
 
-/// Why the Workflows are refused. It has a problem at least.
-#[derive(Debug)]
-pub(super) struct LoadFailure(Vec<Problem>);
+/// Why the Workflows are refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LoadFailure {
+    /// What is wrong, which is one thing at least.
+    problems: Vec<Problem>,
+    /// Whether it can go away without a change to the Workflows, such as a missing `tsc`.
+    pub(super) can_pass: bool,
+}
 
 impl LoadFailure {
     /// The failure with these problems, if there are any.
     pub(super) fn of(problems: Vec<Problem>) -> Option<Self> {
-        (!problems.is_empty()).then_some(Self(problems))
+        (!problems.is_empty()).then_some(Self {
+            problems,
+            can_pass: false,
+        })
     }
 
-    /// The failure with one problem, which no one file has.
-    pub(super) fn without_file(message: String) -> Self {
-        Self(vec![Problem::new(message)])
+    /// The failure to check the Workflows at all, for a reason that isn't in them.
+    pub(super) fn to_check(message: String) -> Self {
+        Self {
+            problems: vec![Problem::new(message)],
+            can_pass: true,
+        }
     }
 }
 
 impl fmt::Display for LoadFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, problem) in self.0.iter().enumerate() {
+        for (index, problem) in self.problems.iter().enumerate() {
             if index > 0 {
                 f.write_str("\n")?;
             }
             problem.fmt(f)?;
         }
         Ok(())
+    }
+}
+
+impl From<Problem> for LoadFailure {
+    fn from(problem: Problem) -> Self {
+        Self {
+            problems: vec![problem],
+            can_pass: false,
+        }
     }
 }
 
@@ -125,7 +145,7 @@ impl From<LoadError> for LoadFailure {
                 None => Problem::in_file(entry, error),
             },
         };
-        Self(vec![problem])
+        problem.into()
     }
 }
 
@@ -169,7 +189,7 @@ pub(super) fn publish(
 /// The Needs you item for `error`. Its `file` and `line` are where the first problem is.
 fn item(folder: &Path, error: LoadFailure) -> NewItem {
     let summary = error.to_string();
-    let LoadFailure(mut problems) = error;
+    let mut problems = error.problems;
     let first = problems.iter().find(|problem| problem.file.is_some());
     let mut details = Map::new();
     let file = first

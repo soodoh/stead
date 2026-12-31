@@ -132,7 +132,7 @@ impl std::error::Error for LoadError {
 }
 
 /// Returns the canonical relative path of every Workflow entry point in `root`, in order: its
-/// top-level `.ts` files, apart from `*.test.ts` and `*.d.ts`.
+/// top-level `.ts` files, apart from `*.test.ts`, `*.d.ts` and those whose name starts with a dot.
 pub fn entry_points(root: impl AsRef<Path>) -> Result<Vec<String>, LoadError> {
     FolderModules::open(root.as_ref())
         .and_then(|folder| folder.discover_entry_points())

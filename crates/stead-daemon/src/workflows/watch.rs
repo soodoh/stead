@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -29,7 +29,8 @@ pub(super) enum Folder {
     Files(BTreeMap<PathBuf, Contents>),
 }
 
-/// The contents of a file, or why it or a directory can't be read.
+/// The contents of a file, or where a further name for a directory leads, or why either can't be
+/// read.
 type Contents = Result<Vec<u8>, String>;
 
 impl Folder {
@@ -72,13 +73,17 @@ fn walk(
     let path = root.join(dir);
     let metadata = fs::metadata(&path)?;
     if !entered.insert((metadata.dev(), metadata.ino())) {
+        // Another name for a directory whose files are here already: only where it leads counts.
+        let target = fs::canonicalize(&path)?;
+        files.insert(dir.to_path_buf(), Ok(target.into_os_string().into_vec()));
         return Ok(());
     }
     let entries = fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
     let mut names: Vec<_> = entries.iter().map(fs::DirEntry::file_name).collect();
     names.sort();
     for name in names {
-        let is_typescript = has_suffix(&name, ".ts");
+        // Editors keep locks and unfinished files under names with a dot first.
+        let is_typescript = has_suffix(&name, ".ts") && !name.as_bytes().starts_with(b".");
         let path = dir.join(&name);
         let full_path = root.join(&path);
         let contents = match fs::metadata(&full_path) {
@@ -142,7 +147,7 @@ impl FolderWatch {
     /// Sends `events` an [`Event::Changed`] for every change.
     pub(super) fn new(events: Sender<Event>) -> Self {
         let watcher = notify::recommended_watcher(move |event| {
-            if let Some(event) = changed(event) {
+            if let Some(event) = event_for(event) {
                 let _ = events.send(event);
             }
         });
@@ -189,13 +194,13 @@ impl FolderWatch {
         }
     }
 
-    /// Has the next [`follow`](Self::follow) watch the folder anew if this change may have ended
-    /// the watch: the one to `paths`, or an unknown one if it `is_incomplete`.
-    pub(super) fn changed(&mut self, paths: &[PathBuf], is_incomplete: bool) {
+    /// Has the next [`follow`](Self::follow) watch the folder anew if the watch may have ended:
+    /// because the folder is one of the `stale_paths`, or because changes `were_missed`.
+    pub(super) fn invalidate(&mut self, stale_paths: &[PathBuf], were_missed: bool) {
         let Some(watched) = &self.watched else {
             return;
         };
-        if is_incomplete || paths.contains(&watched.path) {
+        if were_missed || stale_paths.contains(&watched.path) {
             if let Some(watcher) = &mut self.watcher {
                 let _ = watcher.unwatch(&watched.path);
             }
@@ -205,27 +210,26 @@ impl FolderWatch {
 }
 
 /// What to tell the monitor of `event`, if anything.
-fn changed(event: notify::Result<notify::Event>) -> Option<Event> {
-    let incomplete = Event::Changed {
-        paths: Vec::new(),
-        is_incomplete: true,
+fn event_for(event: notify::Result<notify::Event>) -> Option<Event> {
+    let missed = Event::Changed {
+        stale_paths: Vec::new(),
+        were_missed: true,
     };
     match event {
         // Whatever kind such an event has, others were lost.
-        Ok(event) if event.need_rescan() => Some(incomplete),
+        Ok(event) if event.need_rescan() => Some(missed),
         // Steady reads the folder itself.
         Ok(event) if matches!(event.kind, EventKind::Access(_)) => None,
         Ok(event) => Some(Event::Changed {
-            // The others can't have ended the watch.
-            paths: match event.kind {
+            stale_paths: match event.kind {
                 EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => event.paths,
                 _ => Vec::new(),
             },
-            is_incomplete: false,
+            were_missed: false,
         }),
         Err(error) => {
             tracing::warn!(%error, "watching the workflows folder failed");
-            Some(incomplete)
+            Some(missed)
         }
     }
 }

@@ -44,7 +44,7 @@ pub(super) fn find_tsc(
         if tsc.is_absolute() && tsc.is_file() {
             return Ok(tsc);
         }
-        return Err(LoadFailure::without_file(format!(
+        return Err(LoadFailure::to_check(format!(
             "there is no `tsc` at `{setting}`, which `workflows.tsc` names by its absolute path"
         )));
     }
@@ -58,7 +58,7 @@ pub(super) fn find_tsc(
         .find(|tsc| tsc.is_file())
         .or_else(on_path)
         .ok_or_else(|| {
-            LoadFailure::without_file(
+            LoadFailure::to_check(
                 "there is no `tsc` to type-check with; `workflows.tsc` can name one, or \
                  `workflows.typecheck = false` turns the check off"
                     .to_owned(),
@@ -110,9 +110,7 @@ impl TypeCheck<'_> {
             .and_then(|()| editor::write_if_stale(&config_path, &config.to_string()))
             .map_err(|error| {
                 let dir = self.work_dir.display();
-                LoadFailure::without_file(format!(
-                    "cannot write what `tsc` reads in {dir}: {error}"
-                ))
+                LoadFailure::to_check(format!("cannot write what `tsc` reads in {dir}: {error}"))
             })?;
         let mut command = Command::new(self.tsc);
         command
@@ -130,7 +128,7 @@ impl TypeCheck<'_> {
             Some(upgrader),
             is_stopping,
         )
-        .map_err(LoadFailure::without_file)?;
+        .map_err(LoadFailure::to_check)?;
         if output.status.success() {
             return Ok(());
         }
@@ -138,7 +136,7 @@ impl TypeCheck<'_> {
         Err(LoadFailure::of(problems(&printed)).unwrap_or_else(|| {
             let printed = format!("{printed}{}", String::from_utf8_lossy(&output.stderr));
             let (status, printed) = (output.status, printed.trim());
-            LoadFailure::without_file(format!("`tsc` failed with {status}: {printed}"))
+            LoadFailure::to_check(format!("`tsc` failed with {status}: {printed}"))
         }))
     }
 }

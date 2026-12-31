@@ -3,9 +3,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use super::RETRY_INTERVAL;
 use crate::settings::atomic::{self, Access};
 
 /// The directory in the workflows folder that is all Steady's. It is meant to be git-ignored.
@@ -39,6 +41,9 @@ pub(super) struct EditorFiles {
     files: [(PathBuf, String); 2],
     /// Why they couldn't be written last, which is logged once.
     failure: Option<String>,
+    /// When to try again after a failure. Trying changes the folder, so trying at every change
+    /// would go on forever.
+    retry_at: Option<Instant>,
 }
 
 impl EditorFiles {
@@ -63,13 +68,15 @@ impl EditorFiles {
             ],
             folder: folder.to_path_buf(),
             failure: None,
+            retry_at: None,
         }
     }
 
     /// Writes each file that is missing or stale, if there is a workflows folder. Loading doesn't
     /// need them, so a failure is only logged.
     pub(super) fn keep(&mut self) {
-        if !self.folder.is_dir() {
+        let is_waiting = self.retry_at.is_some_and(|at| Instant::now() < at);
+        if is_waiting || !self.folder.is_dir() {
             return;
         }
         let failure = self.files.iter().find_map(|(path, contents)| {
@@ -81,6 +88,7 @@ impl EditorFiles {
         {
             tracing::warn!(%reason, "cannot write a file that editors need in the workflows folder");
         }
+        self.retry_at = failure.is_some().then(|| Instant::now() + RETRY_INTERVAL);
         self.failure = failure;
     }
 }
