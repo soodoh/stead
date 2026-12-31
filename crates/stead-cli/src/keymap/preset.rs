@@ -202,6 +202,7 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Conversation], "Y", Action::CopyThreadId),
     (&[Context::Conversation], "f", Action::ForkThread),
     (&[Context::Conversation], "r", Action::RewindThread),
+    (&[Context::Conversation], "e", Action::EditFromHere),
     (COMPOSER, "Enter", Action::Send),
     (WRITING, "C-j", Action::Newline),
     (WRITING, "S-Enter", Action::Newline),

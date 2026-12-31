@@ -888,7 +888,9 @@ digest_tokens: number, } | { "type": "rewind",
  */
 rewind_id: RewindId, 
 /**
- * The last item the Thread keeps.
+ * The last item the Thread keeps. Where a
+ * [`ThreadRewindBefore`](crate::request::RequestBody::ThreadRewindBefore) keeps none,
+ * it is the message that was rewound to before.
  */
 target_item_id: ItemId, } | { "type": "fresh_session" } | { "type": "profile_changed", 
 /**
@@ -1922,6 +1924,18 @@ target_item_id: ItemId,
 /**
  * What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
  */
+mode: RewindMode, } | { "type": "thread_rewind_before", 
+/**
+ * The Thread to rewind.
+ */
+thread_id: ThreadId, 
+/**
+ * The message's `user_message` item.
+ */
+item_id: ItemId, 
+/**
+ * What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
+ */
 mode: RewindMode, } | { "type": "thread_diff", 
 /**
  * The Thread.
@@ -2460,7 +2474,7 @@ export type ReviewDecision = "approved" | "changes_requested" | "review_required
 export type RewindId = string;
 
 /**
- * What a [`RequestBody::ThreadRewind`] takes back.
+ * What a [`RequestBody::ThreadRewind`] or [`RequestBody::ThreadRewindBefore`] takes back.
  */
 export type RewindMode = "conversation_only" | "files_too";
 

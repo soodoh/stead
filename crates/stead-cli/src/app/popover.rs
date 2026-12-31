@@ -601,7 +601,7 @@ impl App {
     pub(super) fn send_stead_command(&mut self, text: &str) -> Option<Vec<Effect>> {
         match text.trim() {
             "/model" => Some(self.act(Action::ThreadOptions, None)),
-            "/fork" => Some(self.act(Action::ForkThread, None)),
+            "/fork" => Some(self.fork_last_reply(text)),
             "/clear" => {
                 let thread_id = self.thread.as_ref()?.id.clone();
                 Some(vec![Effect::Request(RequestBody::ThreadFreshSession {

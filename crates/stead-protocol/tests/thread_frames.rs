@@ -1004,6 +1004,32 @@ fn thread_fork_and_thread_rewind_match_the_wire() {
             "mode": "files_too",
         }),
     );
+    assert_golden(
+        RequestBody::ThreadRewindBefore {
+            thread_id: thread_id.clone(),
+            item_id: item_id.clone(),
+            mode: RewindMode::FilesToo,
+        },
+        json!({
+            "type": "thread_rewind_before",
+            "thread_id": THREAD_ID,
+            "item_id": ITEM_ID,
+            "mode": "files_too",
+        }),
+    );
+    assert_eq!(
+        serde_json::from_value::<RequestBody>(json!({
+            "type": "thread_rewind_before",
+            "thread_id": THREAD_ID,
+            "item_id": ITEM_ID,
+        }))
+        .unwrap(),
+        RequestBody::ThreadRewindBefore {
+            thread_id: thread_id.clone(),
+            item_id: item_id.clone(),
+            mode: RewindMode::ConversationOnly,
+        }
+    );
     // Omitting `mode` defaults to `conversation_only`.
     assert_eq!(
         serde_json::from_value::<RequestBody>(json!({

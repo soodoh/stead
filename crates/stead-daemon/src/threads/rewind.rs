@@ -1,15 +1,16 @@
 //! Thread Rewind: takes a Thread's conversation (and optionally its working-tree files) back to
-//! an earlier item without deleting history from its log.
+//! an earlier item, or to before a message, without deleting history from its log.
 //!
-//! Writes an [`ItemKind::Rewind`] marker and one [`Patch::MarkRewound`] for every kept item after
-//! the target (never overwriting earlier `rewound_by` ids and never marking the marker itself).
-//! Then rewinds the Harness natively via `rewind_to(anchor)` (or Claude's `pending_rewind`) when
+//! Writes an [`ItemKind::Rewind`] marker and one [`Patch::MarkRewound`] for every kept item that
+//! the [`RewindPoint`] leaves behind (never overwriting earlier `rewound_by` ids and never marking
+//! the marker itself). Then rewinds the Harness natively via `rewind_to(anchor)` (or Claude's `pending_rewind`) when
 //! supported, or falls back to a [`HandoffReason::Rewind`] Handoff of the kept log otherwise.
 //!
 //! When `mode` is [`RewindMode::FilesToo`], [`rewind_with_files`] enforces ADR 0008 safety before
 //! touching disk: refuses when another live Thread shares the workspace, writes a `pre-rewind`
 //! safety ref before modifying files, and restores from `pre-rewind` on any git or commit failure.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use stead_harness::catalogue::Protocol;
@@ -19,10 +20,10 @@ use stead_protocol::request::{ErrorCode, Outcome, ResponseBody, RewindMode};
 use stead_protocol::server::DedupeKey;
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{
-    EntryBody, HandoffReason, Item, ItemId, ItemKind, Patch, RewindId, ThreadId,
+    EntryBody, HandoffReason, Item, ItemId, ItemKind, Patch, RewindId, SubagentId, ThreadId, TurnId,
 };
 
-use super::fork::resolve_anchor;
+use super::fork::{is_conversation_item, resolve_anchor};
 use super::stead_messages::forget_interrupted_turn;
 use super::{add_item, fresh_command_id, fresh_id, index, leave_session, refuse, unknown_thread};
 use crate::checkpoints::{self, git as checkpoint_git};
@@ -36,6 +37,23 @@ use crate::mapper::MappingState;
 use crate::profile::{ProfileSource, Profiles};
 use crate::upgrade::Upgrader;
 
+/// Where a Rewind cuts the Thread log.
+#[derive(Clone, Debug)]
+pub enum RewindPoint {
+    /// `thread_rewind`: what comes after this item goes.
+    After(ItemId),
+    /// `thread_rewind_before`: this message goes, with all that followed from it.
+    Before(ItemId),
+}
+
+impl RewindPoint {
+    fn item_id(&self) -> &ItemId {
+        match self {
+            Self::After(id) | Self::Before(id) => id,
+        }
+    }
+}
+
 /// Answers a `thread_rewind` request inside a database transaction (`RewindMode::ConversationOnly`).
 /// File-inclusive Rewind (`RewindMode::FilesToo`) runs git outside SQLite through
 /// [`rewind_with_files`].
@@ -47,19 +65,45 @@ pub fn rewind(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    let point = RewindPoint::After(target_item_id.clone());
+    rewind_conversation(tx, thread_id, &point, mode, profiles, now)
+}
+
+/// Answers a `thread_rewind_before` request inside a database transaction, as [`rewind`] does a
+/// `thread_rewind`.
+pub fn rewind_before(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    message_id: &ItemId,
+    mode: RewindMode,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let point = RewindPoint::Before(message_id.clone());
+    rewind_conversation(tx, thread_id, &point, mode, profiles, now)
+}
+
+fn rewind_conversation(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    point: &RewindPoint,
+    mode: RewindMode,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
     if mode != RewindMode::ConversationOnly {
         return Ok(refuse(
             ErrorCode::UnsupportedOption,
             "file-inclusive rewind must run through Steady's workspace handler",
         ));
     }
-    apply_conversation_rewind(tx, thread_id, target_item_id, profiles, now)
+    apply_conversation_rewind(tx, thread_id, point, profiles, now)
 }
 
-/// Answers a `thread_rewind` request with [`RewindMode::FilesToo`] outside the SQLite write lock:
+/// Answers a `thread_rewind` or `thread_rewind_before` request with [`RewindMode::FilesToo`] outside the SQLite write lock:
 /// validates workspace exclusivity and checkpoint availability, writes a `pre-rewind` safety ref,
-/// restores the target checkpoint (`start` for a Turn's user message, `end` for any later item),
-/// and commits the conversation Rewind—rolling back from `pre-rewind` on any failure.
+/// restores the target checkpoint (after an item, `start` for a Turn's user message and `end` for
+/// any later one; before a message, the `start` of the Turn that it opened), and commits the conversation Rewind—rolling back from `pre-rewind` on any failure.
 #[expect(
     clippy::too_many_arguments,
     reason = "file rewind coordinates database, clock, profiles, dedupe, and upgrade hold-off"
@@ -67,7 +111,7 @@ pub fn rewind(
 pub fn rewind_with_files(
     database: &Database,
     thread_id: &ThreadId,
-    target_item_id: &ItemId,
+    point: &RewindPoint,
     key: DedupeKey,
     profiles: &ProfileSource,
     clock: &Clock,
@@ -87,18 +131,22 @@ pub fn rewind_with_files(
 
     // Read all SQLite preflight state in one short read transaction without spawning `git`.
     let db_preflight = database.read(|connection| {
-        let validated = match validate_rewind_target(connection, thread_id, target_item_id)? {
+        let validated = match validate_rewind_target(connection, thread_id, point)? {
             Ok(validated) => validated,
             Err(refusal) => return Ok(Err(refusal)),
         };
         let own_worktree_id = threads::worktree_id(connection, thread_id)?;
         let other_workspaces = threads::live_other_workspaces(connection, thread_id)?;
-        let target_ref = checkpoints::resolve_rewind_checkpoint(
-            connection,
-            thread_id,
-            validated.items.as_slice(),
-            validated.target_pos,
-        )?;
+        let items = validated.items.as_slice();
+        let named = validated.cut.named;
+        let target_ref = match point {
+            RewindPoint::After(_) => {
+                checkpoints::resolve_rewind_checkpoint(connection, thread_id, items, named)?
+            }
+            RewindPoint::Before(_) => {
+                checkpoints::resolve_checkpoint_before(connection, thread_id, items, named)?
+            }
+        };
         Ok(Ok((
             validated.thread.cwd,
             own_worktree_id,
@@ -205,7 +253,7 @@ pub fn rewind_with_files(
 
     let current_profiles = profiles.current();
     let thread_id_owned = thread_id.clone();
-    let target_item_owned = target_item_id.clone();
+    let point_owned = point.clone();
     let wt_for_tx = work_tree.clone();
     let committed = database.write(move |tx| {
         dedupe::once(tx, &key, now, |tx| {
@@ -220,13 +268,7 @@ pub fn rewind_with_files(
                     "cannot rewind files while another live Thread shares this workspace",
                 ));
             }
-            apply_conversation_rewind(
-                tx,
-                &thread_id_owned,
-                &target_item_owned,
-                &current_profiles,
-                now,
-            )
+            apply_conversation_rewind(tx, &thread_id_owned, &point_owned, &current_profiles, now)
         })
     });
 
@@ -258,13 +300,108 @@ fn record_dedupe(
 struct ValidatedRewindTarget {
     thread: Thread,
     items: stead_protocol::thread_log::Items,
-    target_pos: usize,
+    cut: Cut,
+}
+
+/// What a Rewind leaves behind of a Thread log, by the places of the items in it.
+struct Cut {
+    /// The item that the request names.
+    named: usize,
+    /// The items that are to be marked as rewound.
+    left: BTreeSet<usize>,
+    /// The last item that the Thread keeps, if it keeps any.
+    last_kept: Option<usize>,
+}
+
+impl Cut {
+    fn after(items: &[Item], named: usize) -> Self {
+        let after = (named + 1..items.len()).filter(|at| items[*at].rewound_by.is_none());
+        Self {
+            named,
+            left: after.collect(),
+            last_kept: Some(named),
+        }
+    }
+
+    fn before(items: &[Item], named: usize) -> Self {
+        let turn = items[named].turn_id.as_ref();
+        let is_start = |item: &Item| matches!(item.kind, ItemKind::TurnStarted { .. });
+        let start_of = |turn: &TurnId| {
+            let is_it = |item: &Item| item.turn_id.as_ref() == Some(turn) && is_start(item);
+            items.iter().position(is_it)
+        };
+        let opened = turn.and_then(start_of);
+        // Where the Harness says what it took only once its Turn has started, the start goes with
+        // the message that it took first.
+        let from = opened.filter(|start| {
+            *start < named
+                && !items[..named].iter().enumerate().any(|(at, item)| {
+                    let is_its = item.turn_id.as_ref() == turn;
+                    item.scope.is_none()
+                        && item.rewound_by.is_none()
+                        && matches!(item.kind, ItemKind::UserMessage { .. })
+                        && (is_its || at > *start)
+                        || is_its && checkpoints::is_agent_work(item)
+                })
+        });
+        let from = from.unwrap_or(named);
+        // A Turn that began before the message's goes on in the log after the message, which was
+        // sent to the Thread while that Turn ran or was about to.
+        let earlier = items[..named]
+            .iter()
+            .filter_map(|item| item.turn_id.as_ref());
+        let started = items[..opened.map_or(named, |start| start.max(named))].iter();
+        let started = started.filter(|item| is_start(item));
+        let running: HashSet<&TurnId> = earlier
+            .chain(started.filter_map(|item| item.turn_id.as_ref()))
+            .filter(|other| Some(*other) != turn)
+            .filter(|other| {
+                opened.is_none_or(|own| start_of(other).is_none_or(|start| start < own))
+            })
+            .collect();
+        // The work of a Subagent goes on with the item that started it.
+        let started_by = |item: &Item| match &item.kind {
+            ItemKind::SubagentStarted { subagent_id, .. } => Some(subagent_id.clone()),
+            _ => None,
+        };
+        let mut subagents: HashSet<SubagentId> =
+            items[..from].iter().filter_map(started_by).collect();
+        let mut left = BTreeSet::new();
+        for (at, item) in items.iter().enumerate().skip(from) {
+            let goes_on = at > named
+                && (item.turn_id.as_ref().is_some_and(|it| running.contains(it))
+                    || item.scope.as_ref().is_some_and(|it| subagents.contains(it)));
+            if goes_on {
+                subagents.extend(started_by(item));
+            } else if item.rewound_by.is_none() {
+                left.insert(at);
+            }
+        }
+        let last_kept = (0..items.len()).rev().find(|at| {
+            let item = &items[*at];
+            !left.contains(at) && item.rewound_by.is_none() && item.scope.is_none()
+        });
+        Self {
+            named,
+            left,
+            last_kept,
+        }
+    }
+
+    /// The items up to the last kept one, without the ones left behind.
+    fn kept(&self, items: &[Item]) -> Vec<Item> {
+        let end = self.last_kept.map_or(0, |last| last + 1);
+        let kept = items[..end].iter().enumerate();
+        kept.filter(|(at, _)| !self.left.contains(at))
+            .map(|(_, item)| item.clone())
+            .collect()
+    }
 }
 
 fn validate_rewind_target(
     connection: &rusqlite::Connection,
     thread_id: &ThreadId,
-    target_item_id: &ItemId,
+    point: &RewindPoint,
 ) -> rusqlite::Result<Result<ValidatedRewindTarget, Outcome>> {
     let Some(thread) = threads::get(connection, thread_id)? else {
         return Ok(Err(unknown_thread()));
@@ -280,13 +417,13 @@ fn validate_rewind_target(
         return Ok(Err(unknown_thread()));
     };
     let slice = items.as_slice();
-    let Some(target_pos) = slice.iter().position(|item| item.id == *target_item_id) else {
+    let Some(named) = slice.iter().position(|item| item.id == *point.item_id()) else {
         return Ok(Err(refuse(
             ErrorCode::UnknownItem,
             "there is no such item in the Thread log",
         )));
     };
-    let target = &slice[target_pos];
+    let target = &slice[named];
     if target.rewound_by.is_some() {
         return Ok(Err(refuse(
             ErrorCode::InvalidItem,
@@ -299,30 +436,44 @@ fn validate_rewind_target(
             "cannot rewind to a Subagent item",
         )));
     }
-    Ok(Ok(ValidatedRewindTarget {
-        thread,
-        items,
-        target_pos,
-    }))
+    let cut = match point {
+        RewindPoint::After(_) => Cut::after(slice, named),
+        RewindPoint::Before(_) => {
+            let is_message = matches!(
+                target.kind,
+                ItemKind::UserMessage {
+                    withdrawn: false,
+                    ..
+                }
+            );
+            if !is_message {
+                return Ok(Err(refuse(
+                    ErrorCode::InvalidItem,
+                    "only a message can be rewound to before",
+                )));
+            }
+            Cut::before(slice, named)
+        }
+    };
+    Ok(Ok(ValidatedRewindTarget { thread, items, cut }))
 }
 
 fn apply_conversation_rewind(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    target_item_id: &ItemId,
+    point: &RewindPoint,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let ValidatedRewindTarget {
-        thread,
-        items,
-        target_pos,
-    } = match validate_rewind_target(tx, thread_id, target_item_id)? {
-        Ok(validated) => validated,
-        Err(refusal) => return Ok(refusal),
-    };
+    let ValidatedRewindTarget { thread, items, cut } =
+        match validate_rewind_target(tx, thread_id, point)? {
+            Ok(validated) => validated,
+            Err(refusal) => return Ok(refusal),
+        };
     let slice = items.as_slice();
-    let target = &slice[target_pos];
+    let kept = cut.kept(slice);
+    // With nothing kept, the marker names the message, and it is in that one's session.
+    let target = &slice[cut.last_kept.unwrap_or(cut.named)];
 
     crate::usage_limits::cancel(tx, thread_id, true, now)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
@@ -337,13 +488,10 @@ fn apply_conversation_rewind(
     let rewind_id = RewindId::new(fresh_id(now)?.to_string());
     let marker_session = current_session.index.max(target.session_index);
     let crosses_session = target.session_index < current_session.index;
-    let to_mark_items: Vec<&Item> = slice[target_pos + 1..]
-        .iter()
-        .filter(|item| item.rewound_by.is_none())
-        .collect();
+    let to_mark_items: Vec<&Item> = cut.left.iter().map(|at| &slice[*at]).collect();
     let stays_in_pending_session = target.session_index > current_session.index
         && match next_session {
-            Some(SessionStart::Fresh) => slice[..=target_pos].iter().any(|item| {
+            Some(SessionStart::Fresh) => kept.iter().any(|item| {
                 item.rewound_by.is_none()
                     && item.scope.is_none()
                     && item.session_index > current_session.index
@@ -355,6 +503,7 @@ fn apply_conversation_rewind(
             _ => false,
         };
     let to_mark: Vec<ItemId> = to_mark_items.iter().map(|item| item.id.clone()).collect();
+    let target_item_id = &target.id;
 
     add_item(
         tx,
@@ -397,17 +546,16 @@ fn apply_conversation_rewind(
         // When a cancelled scheduled-resume probe is still unwinding on the live process, fall
         // back to a Rewind Handoff instead of racing `RewindTo` against the unwinding probe.
         let probe_unwinding = harness_sessions::mapping(tx, thread_id)?.has_scheduled_resume();
-        let native = if probe_unwinding {
-            None
-        } else {
-            plan_native_rewind(
+        let native = match kept.len().checked_sub(1) {
+            Some(last) if !probe_unwinding => plan_native_rewind(
                 &thread,
                 &current_session,
                 next_session.is_some(),
-                slice,
-                target_pos,
+                &kept,
+                last,
                 profiles,
-            )
+            ),
+            _ => None,
         };
         let archived = threads::is_archived(tx, thread_id)?;
         match native {
@@ -428,20 +576,31 @@ fn apply_conversation_rewind(
             }
             Some(NativeRewind::Command(_)) | None => {
                 harness_sessions::set_pending_rewind(tx, thread_id, None)?;
-                leave_session(
-                    tx,
-                    thread_id,
+                // A Rewind to before a message can leave nothing to hand off.
+                let has_context = matches!(point, RewindPoint::After(_)) || has_context(&kept);
+                let start = if has_context {
                     SessionStart::Handoff {
                         reason: HandoffReason::Rewind,
-                    },
-                    now,
-                )?;
+                    }
+                } else {
+                    SessionStart::Fresh
+                };
+                leave_session(tx, thread_id, start, now)?;
             }
         }
     }
 
     index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadRewound { rewind_id }))
+}
+
+/// Whether the agent has anything to be told of the `kept` items: something was said or done
+/// since the last Fresh session among them.
+fn has_context(kept: &[Item]) -> bool {
+    let kept = kept.iter().rev();
+    let own = kept.filter(|item| item.scope.is_none() && item.rewound_by.is_none());
+    let mut since = own.take_while(|item| !matches!(item.kind, ItemKind::FreshSession));
+    since.any(|item| is_conversation_item(&item.kind))
 }
 
 enum NativeRewind {
@@ -524,7 +683,9 @@ mod tests {
     use stead_harness::{ClaudeAdapter, NativeSessionId};
     use stead_holder::paths::{HolderId, HolderPaths};
     use stead_protocol::thread::ThreadOptions;
-    use stead_protocol::thread_log::{Origin, TurnCause, TurnId, TurnOutcome};
+    use stead_protocol::thread_log::{
+        ItemStatus, Origin, SubagentId, TurnCause, TurnId, TurnOutcome,
+    };
 
     use super::*;
     use crate::database::harness_sessions::SessionProcess;
@@ -1522,5 +1683,98 @@ mod tests {
                 .read(|c| outbox::wants_process(c, &thread_id))
                 .unwrap()
         );
+    }
+
+    /// Which items a `thread_rewind_before` of `message` leaves behind.
+    fn left_before(items: &[Item], message: &str) -> Vec<String> {
+        let named = items.iter().position(|item| item.id.as_str() == message);
+        let cut = Cut::before(items, named.unwrap());
+        cut.left
+            .iter()
+            .map(|at| items[*at].id.to_string())
+            .collect()
+    }
+
+    fn logged(id: &str, turn: Option<&str>, kind: ItemKind) -> Item {
+        let EntryBody::Create { mut item } = create_entry(at(0), None, id, 0, kind).body else {
+            unreachable!("an item is created");
+        };
+        item.turn_id = turn.map(TurnId::new);
+        item
+    }
+
+    #[test]
+    fn a_rewind_before_a_message_keeps_the_turns_that_ran_already() {
+        let message = |id, turn| {
+            let kind = ItemKind::UserMessage {
+                text: String::new(),
+                attachments: Vec::new(),
+                withdrawn: false,
+                sender: None,
+            };
+            logged(id, turn, kind)
+        };
+        let start = |id, turn| {
+            let kind = ItemKind::TurnStarted {
+                cause: TurnCause::Message,
+            };
+            logged(id, Some(turn), kind)
+        };
+        let reply = |id, turn| {
+            let kind = ItemKind::AssistantMessage {
+                text: String::new(),
+            };
+            logged(id, Some(turn), kind)
+        };
+
+        // `b` was sent before the Turn of `a` had started, and the next Turn took it.
+        let sent_early = [
+            message("a", Some("t1")),
+            message("b", Some("t2")),
+            start("ts1", "t1"),
+            reply("r1", "t1"),
+            start("ts2", "t2"),
+            reply("r2", "t2"),
+        ];
+        assert_eq!(left_before(&sent_early, "b"), ["b", "ts2", "r2"]);
+
+        // `b` steered the Turn that `a` opened before it had done anything.
+        let steered = [
+            message("a", Some("t1")),
+            start("ts1", "t1"),
+            message("b", Some("t1")),
+        ];
+        assert_eq!(left_before(&steered, "b"), ["b"]);
+
+        // The Harness started the Turn before it said what it took.
+        let echoed = [
+            start("ts1", "t1"),
+            message("a", Some("t1")),
+            message("b", Some("t1")),
+        ];
+        assert_eq!(left_before(&echoed, "a"), ["ts1", "a", "b"]);
+        assert_eq!(left_before(&echoed, "b"), ["b"]);
+
+        // A Subagent of a Turn that ran already goes on with it.
+        let subagent = ItemKind::SubagentStarted {
+            subagent_id: SubagentId::new("s"),
+            description: String::new(),
+            harness_ids: Vec::new(),
+            model: None,
+            prompt: None,
+            status: ItemStatus::InProgress,
+        };
+        let mut of_subagent = reply("sr", "t1");
+        of_subagent.turn_id = None;
+        of_subagent.scope = Some(SubagentId::new("s"));
+        let delegating = [
+            message("a", Some("t1")),
+            start("ts1", "t1"),
+            logged("sub", Some("t1"), subagent),
+            message("b", Some("t2")),
+            of_subagent,
+            start("ts2", "t2"),
+        ];
+        assert_eq!(left_before(&delegating, "b"), ["b", "ts2"]);
     }
 }

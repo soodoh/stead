@@ -16,7 +16,7 @@ use super::index::Index;
 use super::open_thread::Sought;
 use super::outline::Move;
 use super::pages::{self, route::PageRoute};
-use super::{App, Effect, Focus, Form, Sidebar, ViewState};
+use super::{App, Effect, Focus, Form, REWIND_MODES, Rewinding, Sidebar, ViewState};
 use crate::config::ProjectKey;
 use crate::keymap::{Action, Context, Pending, Resolution};
 use crate::render;
@@ -160,6 +160,8 @@ pub(crate) enum Popup {
     Form(Box<Form>),
     /// The settings of the conversation, over it.
     ConversationSettings,
+    /// What to rewind.
+    Rewind(Box<Rewinding>),
 }
 
 /// What a picker lists.
@@ -836,6 +838,12 @@ impl App {
                 }
                 _ => {}
             },
+            Some(Popup::Rewind(_)) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('j')) => self.move_in_popup(1),
+                (_, Some('k')) => self.move_in_popup(-1),
+                _ => {}
+            },
             Some(Popup::ClosePane(_) | Popup::CloseTab(_)) => match (key.code, typed) {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (_, Some('y' | 'Y')) => return self.confirm_close(),
@@ -974,6 +982,12 @@ impl App {
             Some(Popup::ConversationSettings) => {
                 self.move_over_conversation(if by < 0 { Move::Previous } else { Move::Next });
             }
+            Some(Popup::Rewind(_)) => {
+                if let Some(Popup::Rewind(rewinding)) = &mut self.popup {
+                    let last = REWIND_MODES.len() - 1;
+                    rewinding.at = moved(rewinding.at, last);
+                }
+            }
             Some(
                 Popup::ClosePane(_)
                 | Popup::RenameTab { .. }
@@ -995,6 +1009,9 @@ impl App {
         }
         if let Some(Popup::Form(_)) = self.popup {
             return self.save_form();
+        }
+        if let Some(Popup::Rewind(_)) = self.popup {
+            return self.confirm_rewind();
         }
         if let Some(Popup::ConversationSettings) = self.popup {
             return self.open_over_conversation();
@@ -1019,6 +1036,14 @@ impl App {
         }
         let choice = choices.swap_remove(at);
         self.choose(choice)
+    }
+
+    /// Rewinds as the row at this place of the popup says.
+    pub(super) fn choose_rewind(&mut self, at: usize) -> Vec<Effect> {
+        if let Some(Popup::Rewind(rewinding)) = &mut self.popup {
+            rewinding.at = at;
+        }
+        self.confirm_rewind()
     }
 
     /// Closes the picker and opens what was chosen in it.

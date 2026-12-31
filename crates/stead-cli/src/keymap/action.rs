@@ -113,6 +113,7 @@ actions! {
     CopyThreadId "copy_thread_id" "Copy the Thread id",
     ForkThread "fork_thread" "Fork from the item",
     RewindThread "rewind_thread" "Rewind to the item",
+    EditFromHere "edit_from_here" "Edit from here",
     ImplementPlan "implement_plan" "Implement the plan",
     OpenAll "open_all" "Open or fold every finished Turn",
     Peek "peek" "Peek at a Subagent",

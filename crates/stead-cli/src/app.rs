@@ -18,6 +18,7 @@ mod find;
 mod index;
 mod launch;
 mod layout;
+mod lifecycle;
 mod navigation;
 mod needs_you;
 mod open_thread;
@@ -46,6 +47,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
+use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::layout::{MoveDirection, SplitDirection, TabId};
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
@@ -57,7 +59,8 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread::THREAD_RECORD_KIND;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId, TurnId,
+    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, StoredAttachment,
+    ThreadId, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -77,9 +80,11 @@ pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
 use drafts::Saving;
 pub(crate) use find::Find;
-pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
+pub(crate) use index::{Activity, Index, PullRequestCard, PullRequestState, ThreadRecord};
 pub use launch::Launch;
 use layout::Layouts;
+use lifecycle::Lifecycle;
+pub(crate) use lifecycle::{REWIND_MODES, Recalled, Rewinding};
 pub(crate) use open_thread::TAIL;
 use open_thread::{OpenThread, is_text};
 use outline::{Group, Move};
@@ -533,7 +538,11 @@ impl ViewState<'_> {
         };
         match composer {
             // Its record says a little later what is in it.
-            Some(composer) => thread.empty || !composer.draft().trim().is_empty(),
+            Some(composer) => {
+                thread.empty
+                    || !composer.draft().trim().is_empty()
+                    || !composer.attachments().is_empty()
+            }
             None => thread.is_draft(),
         }
     }
@@ -730,6 +739,8 @@ pub struct App {
     new_composers: BTreeMap<RequestId, Composer>,
     /// The text written for a Thread that Steady didn't create. The next new Thread gets it.
     kept: Composer,
+    /// What waits for Steady's answer to a Fork or a Rewind, and the files of sent messages.
+    lifecycle: Lifecycle,
     notice: Option<Notice>,
     now: Option<Timestamp>,
     /// Whether what shows may have changed since it was last drawn.
@@ -811,6 +822,7 @@ impl App {
             since_typed: Duration::MAX,
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
+            lifecycle: Lifecycle::default(),
             notice: None,
             now: None,
             changed: true,
@@ -1319,6 +1331,9 @@ impl App {
                     && kind == THREAD_RECORD_KIND
                 {
                     self.change_thread(&ThreadId::new(&record.key), |index| index.apply(&change));
+                } else if kind == THREAD_LINKS_RECORD_KIND {
+                    // Its cards are in the conversation.
+                    self.in_place(|app| app.index.apply(&change));
                 } else {
                     self.index.apply(&change);
                 }
@@ -1371,6 +1386,7 @@ impl App {
                     effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
                     effects.extend(self.diff_thread_loaded());
+                    effects.extend(self.go_on_forking());
                     return effects;
                 }
             }
@@ -1386,6 +1402,7 @@ impl App {
                     effects.extend(self.load_missing_starts());
                     effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
+                    effects.extend(self.go_on_forking());
                     return effects;
                 }
             }
@@ -1397,6 +1414,7 @@ impl App {
                     thread.older.loading = false;
                     thread.recalling = false;
                     thread.stop_seeking();
+                    self.give_up_forking();
                     self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
@@ -1518,6 +1536,9 @@ impl App {
         let written = written
             .map(|(sent, ..)| sent)
             .position(|sent| *sent == body);
+        let Some(outcome) = self.lifecycle_answered(&body, outcome) else {
+            return self.lifecycle_effects();
+        };
         if let Some(at) = written {
             let (_, view, text) = self.subagent_messages.remove(at);
             if let Outcome::Error(error) = outcome {
@@ -1638,18 +1659,12 @@ impl App {
                 if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
                     thread.forget_sent(&text);
                 }
-                let known = self.compute_known_chips_for(&thread_id, false);
-                let composer = self.composer_of(thread_id);
-                composer.restore(&text);
-                composer.recognize_chips(&known, false);
+                self.restore_in(thread_id, &text);
                 self.fail(error.message);
                 Vec::new()
             }
             (RequestBody::ThreadFreshSession { thread_id, .. }, Outcome::Error(error)) => {
-                let known = self.compute_known_chips_for(&thread_id, false);
-                let composer = self.composer_of(thread_id);
-                composer.restore("/clear");
-                composer.recognize_chips(&known, false);
+                self.restore_in(thread_id, "/clear");
                 self.fail(error.message);
                 Vec::new()
             }
@@ -1888,6 +1903,7 @@ impl App {
 
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
+        self.give_up_forking();
         let thread = self.thread.take()?;
         self.awaited_pane = None;
         self.resizing = false;
@@ -2279,7 +2295,9 @@ impl App {
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
-            Action::Open if self.focus == Focus::Conversation => self.open_or_fold_block(),
+            Action::Open if self.focus == Focus::Conversation => {
+                return self.open_or_fold_block().into_iter().collect();
+            }
             Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
             Action::Open | Action::Fold if self.focus == Focus::Panel => self.toggle_diff_fold(),
             Action::Close if self.focus == Focus::Panel => self.close_diff_panel(),
@@ -2376,6 +2394,9 @@ impl App {
             Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
+            Action::ForkThread => return self.fork_at_cursor(),
+            Action::RewindThread => self.ask_rewind(),
+            Action::EditFromHere => self.edit_from_here(),
             action => self.not_yet(&action.description()),
         }
         Vec::new()
@@ -2555,6 +2576,9 @@ impl App {
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
         if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
+            if !self.shown_composer().attachments().is_empty() {
+                self.inform("Write a message to send the attachments with".to_owned());
+            }
             return Vec::new();
         }
         let text = self.composer_mut().take();
@@ -2570,21 +2594,25 @@ impl App {
         if let Some(thread) = &mut self.thread {
             thread.note_sent(&text);
         }
-        self.send_text(text)
+        let attachments = self.composer.take_attachments();
+        self.send_message(text, attachments)
     }
 
-    /// Sends the open Thread a message, and goes to the end of the conversation.
-    fn send_text(&mut self, text: String) -> Vec<Effect> {
+    /// Sends the open Thread a message with these files, and goes to the end of the conversation.
+    fn send_message(&mut self, text: String, attachments: Vec<StoredAttachment>) -> Vec<Effect> {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
         thread.main.scroll = 0;
-        vec![Effect::Request(RequestBody::ThreadSend {
+        let refs = attachments.iter().map(|it| it.content_ref.clone());
+        let body = RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
             text,
             follow_up: None,
-            attachments: Vec::new(),
-        })]
+            attachments: refs.collect(),
+        };
+        self.lifecycle.sending(&body, attachments);
+        vec![Effect::Request(body)]
     }
 
     /// Has the agent carry out the plan it proposed. What is in the composer stays there.
@@ -2593,7 +2621,7 @@ impl App {
             self.inform("There is no plan to implement".to_owned());
             return Vec::new();
         }
-        self.send_text(IMPLEMENT.to_owned())
+        self.send_message(IMPLEMENT.to_owned(), Vec::new())
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
@@ -2752,10 +2780,13 @@ fn is_quiet(body: &RequestBody) -> bool {
 }
 
 /// Puts the text of `earlier` before what `composer` has.
-fn add_before(composer: &mut Composer, earlier: Composer) {
-    if composer.text().is_empty() {
+fn add_before(composer: &mut Composer, mut earlier: Composer) {
+    if composer.text().is_empty() && composer.attachments().is_empty() {
         *composer = earlier;
-    } else if !earlier.text().is_empty() {
+        return;
+    }
+    if !earlier.text().is_empty() {
         composer.restore(earlier.text());
     }
+    composer.attach(earlier.take_attachments());
 }

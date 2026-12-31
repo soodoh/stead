@@ -34,8 +34,8 @@ use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
-    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, Outcome, RequestBody, ResponseBody,
-    RewindMode,
+    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, Outcome, RequestBody,
+    ResponseBody, RewindMode,
 };
 use stead_protocol::thread::{Thread, WorkspaceStrategy};
 use stead_protocol::thread_log::{
@@ -2389,4 +2389,129 @@ fn cleanup_serializes_concurrent_calls_skips_active_holders_and_defers_unsynced_
         None
     );
     assert_eq!(ref_commit(&temp_repo, p_end.as_str(), None).unwrap(), None);
+}
+
+/// Rewinds to before the message, restoring its files too.
+fn rewind_before(follower: &Follower, message: &Item, mode: RewindMode) {
+    let body = RequestBody::ThreadRewindBefore {
+        thread_id: follower.thread_id.clone(),
+        item_id: message.id.clone(),
+        mode,
+    };
+    let ResponseBody::ThreadRewound { .. } = result(&follower.client, body) else {
+        panic!("expected ThreadRewound");
+    };
+}
+
+#[test]
+fn file_rewind_before_a_message_restores_what_was_there_when_it_was_sent() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("rewind-before");
+    let file = repo.join("tracked.txt");
+    let read = || fs::read_to_string(&file).unwrap();
+
+    let home = Home::new();
+    let claude = FakeClaude::install(
+        &home,
+        &Scenario::claude()
+            .with_turn(paused_turn("req-1", "Turn 1 done"))
+            .with_turn(paused_turn("req-2", "Turn 2 done")),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let thread = create_thread_in(&client, &repo, None);
+    let follower = Follower::follow(client, thread.id);
+
+    run_turn_with_edits(&follower, "Do turn 1", "req-1", 1, || {
+        fs::write(&file, "turn 1\n").unwrap();
+    });
+    // The owner edits by hand between the Turns.
+    fs::write(&file, "by hand\n").unwrap();
+    let items = run_turn_with_edits(&follower, "Do turn 2", "req-2", 2, || {
+        fs::write(&file, "turn 2\n").unwrap();
+    });
+
+    rewind_before(
+        &follower,
+        &find_user(&items, "Do turn 2"),
+        RewindMode::FilesToo,
+    );
+    assert_eq!(read(), "by hand\n");
+
+    // What a Rewind of the conversation alone left in the files stays when the message that is
+    // sent after it is rewound with them.
+    claude.script(&Scenario::claude().with_turn(paused_turn("req-3", "Turn 3 done")));
+    let items = run_turn_with_edits(&follower, "Do turn 3", "req-3", 3, || {
+        fs::write(&file, "turn 3\n").unwrap();
+    });
+    rewind_before(
+        &follower,
+        &find_user(&items, "Do turn 3"),
+        RewindMode::ConversationOnly,
+    );
+    assert_eq!(read(), "turn 3\n");
+    claude.script(&Scenario::claude().with_turn(paused_turn("req-4", "Turn 4 done")));
+    let items = run_turn_with_edits(&follower, "Do turn 4", "req-4", 4, || {
+        fs::write(&file, "turn 4\n").unwrap();
+    });
+    rewind_before(
+        &follower,
+        &find_user(&items, "Do turn 4"),
+        RewindMode::FilesToo,
+    );
+    assert_eq!(read(), "turn 3\n");
+
+    // Before the first message there is nothing left but the files that it started with.
+    rewind_before(
+        &follower,
+        &find_user(&items, "Do turn 1"),
+        RewindMode::FilesToo,
+    );
+    assert_eq!(read(), "line 1\nline 2\n");
+}
+
+#[test]
+fn file_rewind_before_a_steering_message_is_refused() {
+    let tmp = TempGit::new();
+    let repo = tmp.init_repo("rewind-before-steer");
+    let file = repo.join("tracked.txt");
+
+    let home = Home::new();
+    let turn = paused_turn("req-1", "Turn 1 done").with_action(Action::ConsumeSteers);
+    FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let thread = create_thread_in(&client, &repo, None);
+    let follower = Follower::follow(client, thread.id.clone());
+
+    let items = run_turn_with_edits(&follower, "Do turn 1", "req-1", 1, || {
+        fs::write(&file, "turn 1\n").unwrap();
+        let body = RequestBody::ThreadSend {
+            thread_id: follower.thread_id.clone(),
+            text: "And this".to_owned(),
+            follow_up: Some(FollowUp::Steer),
+            attachments: Vec::new(),
+        };
+        result(&follower.client, body);
+    });
+    let steer = find_user(&items, "And this");
+    assert_eq!(
+        steer.turn_id,
+        find_user(&items, "Do turn 1").turn_id,
+        "the running Turn takes the steer: {:#?}",
+        shape(&items)
+    );
+
+    let (code, message) = refusal(
+        &follower.client,
+        RequestBody::ThreadRewindBefore {
+            thread_id: thread.id,
+            item_id: steer.id.clone(),
+            mode: RewindMode::FilesToo,
+        },
+    );
+    assert_eq!(code, ErrorCode::CheckpointUnavailable, "{message}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "turn 1\n");
+
+    rewind_before(&follower, &steer, RewindMode::ConversationOnly);
 }

@@ -39,7 +39,7 @@ use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
 use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
-use crate::threads::{self, NewThread, NewThreadDefaults, Withdrawal};
+use crate::threads::{self, NewThread, NewThreadDefaults, RewindPoint, Withdrawal};
 use crate::upgrade::{self, Upgrader};
 use crate::usage_limits;
 use crate::usage_report;
@@ -150,6 +150,11 @@ impl Requests for SteadyRequests {
                 target_item_id,
                 mode,
             } => threads::rewind(tx, &thread_id, &target_item_id, mode, profiles, now),
+            RequestBody::ThreadRewindBefore {
+                thread_id,
+                item_id,
+                mode,
+            } => threads::rewind_before(tx, &thread_id, &item_id, mode, profiles, now),
             RequestBody::ThreadSetupRetry { thread_id } => {
                 worktrees::retry_setup(tx, &thread_id, profiles, now)
             }
@@ -704,24 +709,17 @@ impl RequestHandler for SteadyCore {
                 target_item_id,
                 mode: RewindMode::FilesToo,
             } => {
-                let database = Arc::clone(&self.database);
-                let profiles = self.profiles.clone();
-                let clock = Arc::clone(&self.clock);
-                let upgrader = Arc::clone(&self.upgrader);
-                let clones = Arc::clone(&self.projects.clones);
-                self.begun.begin(id, move || {
-                    let _under_way = clones.begin(key);
-                    threads::rewind_with_files(
-                        &database,
-                        &thread_id,
-                        &target_item_id,
-                        key,
-                        &profiles,
-                        &clock,
-                        &upgrader,
-                        now,
-                    )
-                });
+                let point = RewindPoint::After(target_item_id);
+                self.begin_file_rewind(id, key, thread_id, point, now);
+                None
+            }
+            RequestBody::ThreadRewindBefore {
+                thread_id,
+                item_id,
+                mode: RewindMode::FilesToo,
+            } => {
+                let point = RewindPoint::Before(item_id);
+                self.begin_file_rewind(id, key, thread_id, point, now);
                 None
             }
             RequestBody::WorktreePrune { dry_run } => {
@@ -899,7 +897,8 @@ impl RequestHandler for SteadyCore {
             | RequestBody::ThreadInterruptAndSend { thread_id, .. }
             | RequestBody::ThreadQueueSendNow { thread_id, .. }
             | RequestBody::ThreadFork { thread_id, .. }
-            | RequestBody::ThreadRewind { thread_id, .. } = &body
+            | RequestBody::ThreadRewind { thread_id, .. }
+            | RequestBody::ThreadRewindBefore { thread_id, .. } = &body
             && self
                 .failure
                 .check(catch_up::check_thread(
@@ -923,6 +922,28 @@ impl RequestHandler for SteadyCore {
 }
 
 impl SteadyCore {
+    /// Begins a Rewind that restores files too, which runs git outside the transaction.
+    fn begin_file_rewind(
+        &mut self,
+        id: u64,
+        key: DedupeKey,
+        thread_id: ThreadId,
+        point: RewindPoint,
+        now: Timestamp,
+    ) {
+        let database = Arc::clone(&self.database);
+        let profiles = self.profiles.clone();
+        let clock = Arc::clone(&self.clock);
+        let upgrader = Arc::clone(&self.upgrader);
+        let clones = Arc::clone(&self.projects.clones);
+        self.begun.begin(id, move || {
+            let _under_way = clones.begin(key);
+            threads::rewind_with_files(
+                &database, &thread_id, &point, key, &profiles, &clock, &upgrader, now,
+            )
+        });
+    }
+
     /// Applies `body`, which changes the settings' files, and records its outcome for dedupe.
     ///
     /// The files aren't part of the transaction, so a crash can come between the two, and dedupe

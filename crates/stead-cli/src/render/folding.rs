@@ -24,6 +24,8 @@ pub(crate) enum Level {
     Calls,
     /// The item itself.
     Item,
+    /// The card of a pull request, under the items. Its "item" is the pull request's address.
+    PullRequest,
 }
 
 /// What a block is known by, which stays the same as the log grows.
@@ -114,6 +116,8 @@ impl Folds {
             (Level::Item, _) => {
                 opened.items.insert(block.item.clone(), open);
             }
+            // A card doesn't fold.
+            (Level::PullRequest, _) => {}
         }
     }
 

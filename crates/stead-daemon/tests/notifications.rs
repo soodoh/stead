@@ -65,8 +65,8 @@ impl Desktop {
         let desktop = self.clone();
         Options {
             requests: Arc::new(SteadyRequests),
-            notification_sinks: Arc::new(move |on_click| {
-                *desktop.on_click.lock().unwrap() = Some(on_click);
+            notification_sinks: Arc::new(move |context| {
+                *desktop.on_click.lock().unwrap() = Some(context.on_click);
                 vec![Box::new(desktop.clone())]
             }),
             ..home.options()

@@ -1,0 +1,803 @@
+//! Fork, Rewind, "Edit from here" and Fresh session of a Thread's View against a fake Steady, and
+//! the git status and pull request card that the View shows.
+
+mod common;
+
+use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
+use common::fake_steady::{ENVIRONMENT_ID, FakeSteady, a_thread};
+use common::open_thread::{
+    CWD, THREAD, asked, assert_hides, assert_shows, click_on, completed, control, create,
+    is_response, is_snapshot, notice, patch, set_turn, started, text, type_text, user,
+};
+use ratatui::crossterm::event::KeyCode;
+use serde_json::{Value, json};
+use stead_client::ClientEvent;
+use stead_protocol::environment_index::IndexRecord;
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
+};
+use stead_protocol::stream::{Cursor, Epoch};
+use stead_protocol::thread::ThreadState;
+use stead_protocol::thread_log::{ContentRef, Entry, ItemId, RewindId, ThreadId};
+
+type Driver = AppDriver<SteadTui>;
+
+const FORK: &str = "01KCRT00000000000000000002";
+const PULL_REQUEST: &str = "https://github.com/soodoh/stead/pull/42";
+const SHARED: &str = "cannot rewind files while another live Thread shares this workspace";
+
+/// A log being written, in which each entry says which Turn it is in.
+struct Log<'a> {
+    steady: &'a FakeSteady,
+    seq: u64,
+}
+
+impl Log<'_> {
+    fn append(&mut self, turn: Option<&str>, bodies: impl IntoIterator<Item = Value>) {
+        let entries: Vec<Entry> = bodies
+            .into_iter()
+            .map(|body| {
+                self.seq += 1;
+                serde_json::from_value(json!({
+                    "seq": self.seq,
+                    "timestamp": "2026-12-22T10:00:00.000Z",
+                    "turn_id": turn,
+                    "body": body,
+                }))
+                .unwrap()
+            })
+            .collect();
+        self.steady
+            .append_thread_log(&ThreadId::new(THREAD), entries);
+    }
+
+    /// A Turn that takes `message` and replies to it.
+    fn turn(&mut self, number: u8, message: Value, reply: &str) {
+        let turn = format!("01KCRT000000000000000TVRN{number}");
+        let id = message["item"]["id"].as_str().unwrap().to_owned();
+        self.append(None, [message]);
+        self.append(Some(&turn), [set_turn(&id)]);
+        let mut begun = started();
+        begun["item"]["id"] = format!("started{number}").into();
+        self.append(
+            Some(&turn),
+            [
+                begun,
+                text(&format!("a{number}"), "assistant_message", reply),
+                completed(&format!("done{number}")),
+            ],
+        );
+    }
+}
+
+/// A message with a stored file and one that Steady doesn't store.
+fn message_with_files(id: &str, message: &str) -> Value {
+    create(
+        id,
+        json!({
+            "type": "user_message",
+            "text": message,
+            "attachments": [
+                {
+                    "type": "content",
+                    "content_ref": "shot-ref",
+                    "name": "shot.png",
+                    "media_type": "image/png",
+                    "size": 10,
+                },
+                { "type": "path", "path": "/tmp/notes.txt" },
+            ],
+        }),
+    )
+}
+
+/// A Steady with the Thread, whose log has two finished Turns.
+fn a_steady() -> FakeSteady {
+    let steady = FakeSteady::new();
+    let project = json!({ "path": CWD, "title": "stead" });
+    steady.upsert_index_record("project", "stead", project);
+    let thread = json!({
+        "cwd": CWD,
+        "title": "Fix the build",
+        "profile": "claude",
+        "project_id": "stead",
+        "updated_at": "2026-12-24T11:00:00.000Z",
+    });
+    steady.upsert_index_record("thread", THREAD, thread);
+    let mut log = Log {
+        steady: &steady,
+        seq: 0,
+    };
+    log.append(None, []);
+    log.turn(1, user("u1", "Fix the build"), "The build is fixed.");
+    log.turn(
+        2,
+        message_with_files("u2", "Now add tests"),
+        "Tests are added.",
+    );
+    steady
+}
+
+fn accept_all(steady: &FakeSteady) {
+    let origin = create(
+        "origin",
+        json!({ "type": "fork_origin", "parent_thread_id": THREAD, "parent_item_id": "a1" }),
+    );
+    let origin = serde_json::from_value(json!({
+        "seq": 1,
+        "timestamp": "2026-12-22T10:00:00.000Z",
+        "turn_id": null,
+        "body": origin,
+    }));
+    steady.append_thread_log(&ThreadId::new(FORK), [origin.unwrap()]);
+    steady.respond_with(|body, _| {
+        Some(Outcome::Result(match body {
+            RequestBody::ThreadSetDraft { .. } => ResponseBody::ThreadDraftSet,
+            RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
+                item_id: ItemId::new("sent"),
+                queued: true,
+            },
+            RequestBody::ThreadFork { .. } => ResponseBody::ThreadForked {
+                thread: Box::new(a_thread(FORK, CWD, Some("The fork"), ThreadState::Idle)),
+            },
+            RequestBody::ThreadRewind { .. } | RequestBody::ThreadRewindBefore { .. } => {
+                ResponseBody::ThreadRewound {
+                    rewind_id: RewindId::new("rewind"),
+                }
+            }
+            RequestBody::ThreadFreshSession { .. } => ResponseBody::ThreadFreshSessionStarted,
+            _ => return None,
+        }))
+    });
+}
+
+fn refuse(steady: &FakeSteady, code: ErrorCode, message: &'static str) {
+    steady.respond_with(move |body, _| {
+        let refused = match body {
+            RequestBody::ThreadFork { .. } | RequestBody::ThreadFreshSession { .. } => true,
+            RequestBody::ThreadRewind { mode, .. } => *mode == RewindMode::FilesToo,
+            RequestBody::ThreadSetDraft { .. } => {
+                return Some(Outcome::Result(ResponseBody::ThreadDraftSet));
+            }
+            _ => false,
+        };
+        refused.then(|| {
+            Outcome::Error(RequestError {
+                code,
+                message: message.to_owned(),
+                details: None,
+            })
+        })
+    });
+}
+
+fn open(steady: &FakeSteady) -> Driver {
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    driver.tick_at(0);
+    driver
+}
+
+fn thread_id() -> ThreadId {
+    ThreadId::new(THREAD)
+}
+
+fn fork_at(item: &str) -> RequestBody {
+    RequestBody::ThreadFork {
+        thread_id: thread_id(),
+        item_id: ItemId::new(item),
+        title: None,
+    }
+}
+
+fn rewind_to(item: &str, mode: RewindMode) -> RequestBody {
+    RequestBody::ThreadRewind {
+        thread_id: thread_id(),
+        target_item_id: ItemId::new(item),
+        mode,
+    }
+}
+
+fn rewind_before(item: &str, mode: RewindMode) -> RequestBody {
+    RequestBody::ThreadRewindBefore {
+        thread_id: thread_id(),
+        item_id: ItemId::new(item),
+        mode,
+    }
+}
+
+fn fresh_session() -> RequestBody {
+    RequestBody::ThreadFreshSession {
+        thread_id: thread_id(),
+        on_background_work: None,
+    }
+}
+
+/// What Steady was asked to do to a Thread's log.
+fn lifecycle(steady: &FakeSteady) -> Vec<RequestBody> {
+    let mut asked = asked(steady);
+    asked.retain(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadFork { .. }
+                | RequestBody::ThreadRewind { .. }
+                | RequestBody::ThreadRewindBefore { .. }
+                | RequestBody::ThreadFreshSession { .. }
+        )
+    });
+    asked
+}
+
+/// Waits for Steady's answer to a request that asks something of the Thread's log.
+fn answered(driver: &mut Driver) {
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_)
+                    | Outcome::Result(
+                        ResponseBody::ThreadForked { .. }
+                            | ResponseBody::ThreadRewound { .. }
+                            | ResponseBody::ThreadFreshSessionStarted
+                    ),
+                ..
+            }
+        )
+    });
+}
+
+#[test]
+fn f_forks_from_the_item_under_the_cursor_and_opens_the_fork() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "The build is fixed.");
+    driver.key(KeyCode::Char('f'));
+    answered(&mut driver);
+    assert_eq!(lifecycle(&steady), [fork_at("a1")]);
+    driver.wait_for(is_snapshot);
+    assert_shows(&driver, "Forked from Fix the build");
+    assert_app_snapshots!(driver, "forked");
+}
+
+#[test]
+fn slash_fork_forks_from_the_last_completed_reply() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    // Wherever the cursor is.
+    click_on(&mut driver, "The build is fixed.");
+    driver.key(KeyCode::Char('i'));
+    type_text(&mut driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(lifecycle(&steady), [fork_at("a2")]);
+}
+
+#[test]
+fn slash_fork_stays_in_the_composer_when_it_is_refused() {
+    let steady = a_steady();
+    refuse(&steady, ErrorCode::WorktreeFailed, "the Worktree is gone");
+    let mut driver = open(&steady);
+    type_text(&mut driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_shows(&driver, "the Worktree is gone");
+    assert_shows(&driver, "fork");
+}
+
+#[test]
+fn r_asks_what_to_rewind_and_keeps_the_item_under_the_cursor() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "The build is fixed.");
+    driver.key(KeyCode::Char('r'));
+    assert_shows(&driver, "Conversation only");
+    assert_shows(&driver, "Files too");
+    assert_eq!(lifecycle(&steady), []);
+    assert_app_snapshots!(driver, "rewind");
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(
+        lifecycle(&steady),
+        [rewind_to("a1", RewindMode::ConversationOnly)]
+    );
+    assert_hides(&driver, "Files too");
+}
+
+#[test]
+fn a_shared_worktree_refusal_is_shown_and_the_conversation_can_still_be_rewound() {
+    let steady = a_steady();
+    refuse(&steady, ErrorCode::WorkspaceShared, SHARED);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "The build is fixed.");
+    driver.key(KeyCode::Char('r'));
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(lifecycle(&steady), [rewind_to("a1", RewindMode::FilesToo)]);
+    assert_shows(&driver, "another live Thread shares");
+    assert_shows(&driver, "Conversation only");
+    assert_app_snapshots!(driver, "rewind_refused");
+    driver.key(KeyCode::Esc);
+    assert_hides(&driver, "Conversation only");
+}
+
+#[test]
+fn the_command_palette_rewinds_to_an_item_that_is_picked_first() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    let rewind = |driver: &mut Driver| {
+        click_on(driver, "Command Palette");
+        type_text(driver, ">rewind");
+        driver.key(KeyCode::Enter);
+    };
+    // From the composer, no item is picked yet.
+    rewind(&mut driver);
+    assert_hides(&driver, "Files too");
+    assert_shows(&driver, "press r");
+    click_on(&mut driver, "The build is fixed.");
+    rewind(&mut driver);
+    assert_shows(&driver, "Files too");
+}
+
+#[test]
+fn slash_clear_requests_a_fresh_session() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "/clear");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(lifecycle(&steady), [fresh_session()]);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    log.append(None, [create("fresh", json!({ "type": "fresh_session" }))]);
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogEntry { .. }));
+    assert_shows(&driver, "Fresh session");
+    assert_app_snapshots!(driver, "fresh_session");
+}
+
+#[test]
+fn edit_from_here_rewinds_to_before_the_message_and_puts_it_back() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Now add tests");
+    driver.key(KeyCode::Char('e'));
+    assert_shows(&driver, "Conversation only");
+    assert_shows(&driver, "Files too");
+    assert_hides(&driver, "Replaces");
+    assert_app_snapshots!(driver, "edit_from_here_asks");
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(
+        lifecycle(&steady),
+        [rewind_before("u2", RewindMode::ConversationOnly)]
+    );
+    assert_shows(&driver, "attached: shot.png ━");
+    assert_shows(&driver, "1 attachment not put back");
+    assert_app_snapshots!(driver, "edit_from_here");
+    // The Draft keeps the files.
+    let saved = RequestBody::ThreadSetDraft {
+        thread_id: thread_id(),
+        text: Some("Now add tests".to_owned()),
+        attachments: Some(vec![ContentRef::new("shot-ref")]),
+    };
+    driver.tick_at(1_000);
+    steady.wait_for_request(|body| *body == saved);
+    driver.key(KeyCode::Enter);
+    let sent = RequestBody::ThreadSend {
+        thread_id: thread_id(),
+        text: "Now add tests".to_owned(),
+        follow_up: None,
+        attachments: vec![ContentRef::new("shot-ref")],
+    };
+    steady.wait_for_request(|body| *body == sent);
+    driver.wait_for(is_response);
+    assert_hides(&driver, "shot.png ━");
+}
+
+#[test]
+fn edit_from_here_can_rewind_the_files_too() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Now add tests");
+    driver.key(KeyCode::Char('e'));
+    click_on(&mut driver, "Files too");
+    answered(&mut driver);
+    assert_eq!(
+        lifecycle(&steady),
+        [rewind_before("u2", RewindMode::FilesToo)]
+    );
+}
+
+#[test]
+fn edit_from_here_asks_before_it_replaces_what_is_in_the_composer() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "half a thought");
+    click_on(&mut driver, "Now add tests");
+    driver.key(KeyCode::Char('e'));
+    assert_shows(&driver, "Replaces what is in the composer");
+    driver.key(KeyCode::Esc);
+    assert_shows(&driver, "half a thought");
+    assert_eq!(lifecycle(&steady), []);
+    driver.key(KeyCode::Char('e'));
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_hides(&driver, "half a thought");
+}
+
+#[test]
+fn what_is_written_while_the_rewind_is_on_its_way_stays() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Now add tests");
+    driver.key(KeyCode::Char('e'));
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Char('i'));
+    type_text(&mut driver, "meanwhile");
+    answered(&mut driver);
+    assert_shows(&driver, "› Now add tests");
+    assert_shows(&driver, "meanwhile");
+}
+
+/// The record of the Thread with this Draft.
+fn drafted(text: Option<&str>, files: &[&str]) -> Value {
+    let files: Vec<_> = files
+        .iter()
+        .map(|name| {
+            json!({
+                "content_ref": format!("{name}-ref"),
+                "name": name,
+                "media_type": "image/png",
+                "size": 10,
+            })
+        })
+        .collect();
+    json!({
+        "cwd": CWD,
+        "title": "Fix the build",
+        "profile": "claude",
+        "project_id": "stead",
+        "draft": text,
+        "draft_attachments": files,
+        "updated_at": "2026-12-24T11:00:00.000Z",
+    })
+}
+
+fn set_draft(text: Option<&str>, files: Option<&[&str]>) -> RequestBody {
+    RequestBody::ThreadSetDraft {
+        thread_id: thread_id(),
+        text: text.map(str::to_owned),
+        attachments: files.map(|files| files.iter().copied().map(ContentRef::new).collect()),
+    }
+}
+
+#[test]
+fn the_files_of_a_draft_show_and_are_dropped_after_its_text() {
+    let steady = a_steady();
+    accept_all(&steady);
+    steady.upsert_index_record("thread", THREAD, drafted(Some("look"), &["a.png"]));
+    let mut driver = open(&steady);
+    assert_shows(&driver, "a.png ━");
+    // Another Device adds one.
+    let both = drafted(Some("look"), &["a.png", "b.png"]);
+    steady.upsert_index_record("thread", THREAD, both);
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    assert_shows(&driver, "a.png, b.png ━");
+    // The first press leaves INSERT, the next clears the text, and the one after that the files.
+    driver.key(control('c'));
+    driver.key(control('c'));
+    assert_shows(&driver, "a.png, b.png ━");
+    driver.tick_at(1_000);
+    let kept = set_draft(None, Some(&["a.png-ref", "b.png-ref"]));
+    steady.wait_for_request(|body| *body == kept);
+    driver.key(control('c'));
+    assert_hides(&driver, "a.png");
+    driver.tick_at(2_000);
+    let dropped = set_draft(None, Some(&[]));
+    steady.wait_for_request(|body| *body == dropped);
+}
+
+#[test]
+fn the_files_of_a_refused_message_go_back_into_the_composer() {
+    let steady = a_steady();
+    steady.upsert_index_record("thread", THREAD, drafted(Some("look"), &["a.png"]));
+    steady.respond_with(|body, _| {
+        let refused = matches!(body, RequestBody::ThreadSend { .. });
+        refused.then(|| {
+            Outcome::Error(RequestError {
+                code: ErrorCode::UnknownAttachment,
+                message: "that file is gone".to_owned(),
+                details: None,
+            })
+        })
+    });
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "that file is gone");
+    assert_shows(&driver, "a.png ━");
+    assert_shows(&driver, "› look");
+}
+
+#[test]
+fn slash_fork_counts_a_reply_that_a_rewind_kept_without_the_end_of_its_turn() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    let rewound = json!({ "type": "mark_rewound", "rewind_id": "r" });
+    log.append(None, [patch("done2", rewound)]);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(lifecycle(&steady), [fork_at("a2")]);
+}
+
+#[test]
+fn what_another_device_did_to_the_files_holds_after_connecting_again() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Now add tests");
+    driver.key(KeyCode::Char('e'));
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_shows(&driver, "shot.png ━");
+    // Steady saves it, and the connection is lost before the record of that comes.
+    driver.tick_at(1_000);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadDraftSet),
+                ..
+            }
+        )
+    });
+    driver.client_event(ClientEvent::Disconnected);
+    let environment_id = ENVIRONMENT_ID.parse().unwrap();
+    driver.client_event(ClientEvent::Connected { environment_id });
+    // Meanwhile another Device has taken the file out.
+    let record = |kind: &str, key: &str, value| IndexRecord {
+        kind: kind.to_owned(),
+        key: key.to_owned(),
+        value,
+    };
+    let records = [
+        record("project", "stead", json!({ "path": CWD })),
+        record("thread", THREAD, drafted(Some("Now add tests"), &[])),
+    ];
+    driver.client_event(ClientEvent::EnvironmentIndexSnapshot {
+        subscription_id: 1,
+        cursor: Cursor {
+            epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+            seq: 100,
+        },
+        records: records.into_iter().collect(),
+    });
+    assert_hides(&driver, "shot.png ━");
+}
+
+#[test]
+fn edit_from_here_is_for_the_owners_messages() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "The build is fixed.");
+    driver.key(KeyCode::Char('e'));
+    assert_shows(&driver, "your own messages");
+    assert_hides(&driver, "Files too");
+}
+
+#[test]
+fn edit_from_here_works_on_the_first_message() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Fix the build │");
+    driver.key(KeyCode::Char('e'));
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(
+        lifecycle(&steady),
+        [rewind_before("u1", RewindMode::ConversationOnly)]
+    );
+    assert_shows(&driver, "› Fix the build");
+}
+
+/// Loads pages of older items until Steady has answered a Fork.
+fn fork_through_older_items(driver: &mut Driver) {
+    type_text(driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(driver);
+}
+
+#[test]
+fn slash_fork_looks_for_a_completed_reply_in_older_items() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    // A Turn that runs still, and fills all that a Thread opens with.
+    let turn = "01KCRT000000000000000TVRN3";
+    log.append(None, [user("u3", "Keep going")]);
+    let mut begun = started();
+    begun["item"]["id"] = "started3".into();
+    log.append(Some(turn), [set_turn("u3"), begun]);
+    let notices = (0..250).map(|at| notice(&format!("n{at}"), "info", "step"));
+    log.append(Some(turn), notices);
+    let mut driver = open(&steady);
+    assert_hides(&driver, "Tests are added.");
+    fork_through_older_items(&mut driver);
+    assert_eq!(lifecycle(&steady), [fork_at("a2")]);
+}
+
+#[test]
+fn slash_fork_says_there_is_no_reply_once_all_items_are_loaded() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    let rewound = |id| patch(id, json!({ "type": "mark_rewound", "rewind_id": "r" }));
+    log.append(None, [rewound("a1"), rewound("a2")]);
+    let notices = (0..250).map(|at| notice(&format!("n{at}"), "info", "step"));
+    log.append(None, notices);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Loading earlier replies");
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogPage { .. }));
+    assert_shows(&driver, "no completed reply");
+    assert_shows(&driver, "fork");
+    assert_eq!(lifecycle(&steady), []);
+}
+
+/// Puts the Thread's git status and its pull request in the index.
+fn with_pull_request(steady: &FakeSteady) {
+    let status = json!({
+        "branch": "t3/issue-238",
+        "dirty_count": 3,
+        "ahead": 2,
+        "behind": 1,
+        "pull_request": { "number": 42, "state": "open" },
+    });
+    steady.upsert_index_record("git_status", THREAD, status);
+    let links = json!({
+        "pull_requests": [{
+            "url": PULL_REQUEST,
+            "repository": "soodoh/stead",
+            "number": 42,
+            "owned": true,
+            "title": "Fork and Rewind",
+            "state": "open",
+            "failing_checks": ["lint", "test"],
+            "review_decision": "changes_requested",
+            "mergeability": "conflicting",
+        }],
+    });
+    steady.upsert_index_record("thread_links", THREAD, links);
+}
+
+#[test]
+fn the_header_and_the_card_show_the_git_status_and_the_pull_request() {
+    let steady = a_steady();
+    with_pull_request(&steady);
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    assert_shows(&driver, "t3/issue-238 ●3 ↑2 ↓1 #42");
+    assert_shows(&driver, "Pull request #42");
+    assert_shows(&driver, "Fork and Rewind");
+    assert_shows(&driver, "2 checks fail: lint, test");
+    assert_shows(&driver, "Changes requested");
+    assert_shows(&driver, "Conflicts");
+    let links = driver.links();
+    for shown in ["#42", "Fork and Rewind", PULL_REQUEST] {
+        assert!(
+            links.contains(&(shown.to_owned(), PULL_REQUEST.to_owned())),
+            "{shown} in {links:?}"
+        );
+    }
+    assert_app_snapshots!(driver, "pull_request");
+}
+
+#[test]
+fn enter_on_the_pull_request_card_opens_its_address() {
+    let steady = a_steady();
+    with_pull_request(&steady);
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "2 checks fail");
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.opened(), [PULL_REQUEST]);
+    // And from the last reply, it is one step down.
+    driver.key(KeyCode::Char('G'));
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.opened(), [PULL_REQUEST, PULL_REQUEST]);
+}
+
+#[test]
+fn further_pull_requests_take_a_line_each_and_the_badge_names_the_owned_one() {
+    let steady = a_steady();
+    with_pull_request(&steady);
+    let other = "https://github.com/soodoh/lib/pull/42";
+    let links = json!({
+        "pull_requests": [
+            {
+                "url": other,
+                "repository": "soodoh/lib",
+                "number": 42,
+                "owned": false,
+                "title": "The library's",
+                "state": "merged",
+            },
+            {
+                "url": PULL_REQUEST,
+                "repository": "soodoh/stead",
+                "number": 42,
+                "owned": true,
+                "title": "Fork and Rewind",
+                "state": "open",
+            },
+        ],
+    });
+    steady.upsert_index_record("thread_links", THREAD, links);
+    accept_all(&steady);
+    let mut driver = open(&steady);
+    assert_shows(&driver, "#42 The library's · merged");
+    assert_shows(&driver, "Pull request #42");
+    assert_hides(&driver, "soodoh/lib ");
+    let badge = driver.links().into_iter().find(|(shown, _)| shown == "#42");
+    assert_eq!(badge, Some(("#42".to_owned(), PULL_REQUEST.to_owned())));
+    click_on(&mut driver, "The library's");
+    driver.key(KeyCode::Char('f'));
+    assert_shows(&driver, "a pull request's card");
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.opened(), [other]);
+}
+
+#[test]
+fn a_detached_head_without_an_upstream_shows_as_such() {
+    let steady = a_steady();
+    steady.upsert_index_record("git_status", THREAD, json!({ "dirty_count": 0 }));
+    accept_all(&steady);
+    let driver = open(&steady);
+    assert_shows(&driver, "detached");
+    assert_hides(&driver, "↑");
+    assert_hides(&driver, "●3");
+    assert_hides(&driver, "Pull request #");
+}

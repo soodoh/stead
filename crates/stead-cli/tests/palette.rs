@@ -234,7 +234,8 @@ fn empty_palette_and_gt_prefix_list_commands_and_registered_entries() {
     click_on(&mut driver, "Command Palette");
     press(&mut driver, ">rewind");
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "Rewind to the item: not built yet");
+    // No item is picked yet, so it says how to.
+    assert_shows(&driver, "Move to an item, then press r");
 }
 
 fn wait_until_settled(driver: &mut Driver, matches: impl Fn(&ClientEvent) -> bool) {

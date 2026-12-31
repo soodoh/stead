@@ -522,6 +522,27 @@ pub enum RequestBody {
         #[serde(default)]
         mode: RewindMode,
     },
+    /// Rewinds a Thread to before one of its messages, as a [`ThreadRewind`](Self::ThreadRewind)
+    /// does to after an item: the message goes too, with all that followed from it. The rest of a
+    /// Turn that ran already when the message was sent stays. Where none of the conversation is
+    /// kept, the Thread's next message starts a new Harness session. Steady answers
+    /// [`ResponseBody::ThreadRewound`].
+    ///
+    /// When `mode` is [`RewindMode::FilesToo`], the working tree is restored from the `start`
+    /// checkpoint of the Turn that the message opened. There is none for a message that steered a
+    /// Turn which had done some work, or that no Turn took, so those are refused with
+    /// [`ErrorCode::CheckpointUnavailable`]. Other refusals are those of a
+    /// [`ThreadRewind`](Self::ThreadRewind), and an item that is no message is refused with
+    /// [`ErrorCode::InvalidItem`].
+    ThreadRewindBefore {
+        /// The Thread to rewind.
+        thread_id: ThreadId,
+        /// The message's `user_message` item.
+        item_id: ItemId,
+        /// What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
+        #[serde(default)]
+        mode: RewindMode,
+    },
     /// Asks for a unified diff patch for one of a Thread's four diff ranges: a single Turn, the
     /// whole Thread, uncommitted workspace changes, or the branch against its base ref. Steady
     /// answers [`ResponseBody::ThreadDiff`], labelling any Turns in the range that pulled or
@@ -935,6 +956,7 @@ impl RequestBody {
             | Self::ThreadFreshSession { .. }
             | Self::ThreadFork { .. }
             | Self::ThreadRewind { .. }
+            | Self::ThreadRewindBefore { .. }
             | Self::ThreadSetupRetry { .. }
             | Self::ThreadSetupContinue { .. }
             | Self::ThreadResumeNow { .. }
@@ -1073,7 +1095,7 @@ pub enum FreshSessionBackgroundWork {
     Keep,
 }
 
-/// What a [`RequestBody::ThreadRewind`] takes back.
+/// What a [`RequestBody::ThreadRewind`] or [`RequestBody::ThreadRewindBefore`] takes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -1493,7 +1515,7 @@ pub enum ResponseBody {
         // Boxed, so that not every response is as large as a Thread.
         thread: Box<Thread>,
     },
-    /// The answer to [`RequestBody::ThreadRewind`].
+    /// The answer to [`RequestBody::ThreadRewind`] and [`RequestBody::ThreadRewindBefore`].
     ThreadRewound {
         /// The id of the Rewind marker written to the Thread log.
         rewind_id: RewindId,
@@ -1767,12 +1789,13 @@ pub enum ErrorCode {
     /// `terminal_resize` one that isn't a Terminal's, or a `thread_log_page` one that isn't a
     /// Thread log's.
     UnknownSubscription,
-    /// A `thread_log_page`, `thread_fork` or `thread_rewind` names an item that isn't in the
-    /// Thread log (or, for `thread_log_page`, as far as the subscription has been sent it).
+    /// A `thread_log_page`, `thread_fork`, `thread_rewind` or `thread_rewind_before` names an
+    /// item that isn't in the Thread log (or, for `thread_log_page`, as far as the subscription has been sent it).
     UnknownItem,
-    /// A `thread_fork` or `thread_rewind` names an item that exists in the Thread log but cannot
-    /// be used as a fork point or rewind target, such as one that was already rewound or belongs
-    /// to a Subagent scope.
+    /// A `thread_fork`, `thread_rewind` or `thread_rewind_before` names an item that exists in
+    /// the Thread log but cannot be used as a fork point or rewind target, such as one that was
+    /// already rewound or belongs to a Subagent scope, or for `thread_rewind_before` one that is
+    /// no message.
     InvalidItem,
     /// A `thread_create`, `terminal_open` or `file_search` has a `cwd` that isn't an absolute path
     /// to a directory (or `file_search` omitted both `project_id` and `cwd`, or failed to list
@@ -1949,7 +1972,7 @@ pub enum ErrorCode {
     /// A file-inclusive `thread_rewind` was refused because another live Thread shares the same
     /// working tree.
     WorkspaceShared,
-    /// A file-inclusive `thread_rewind` or Turn diff has no git checkpoint for the target (for
+    /// A file-inclusive Rewind or a Turn diff has no git checkpoint for the target (for
     /// example outside a git repository or when the checkpoint ref is missing).
     CheckpointUnavailable,
     /// A file-inclusive `thread_rewind` failed while restoring working tree files (Steady restored

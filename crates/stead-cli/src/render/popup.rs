@@ -15,8 +15,8 @@ use unicode_width::UnicodeWidthStr;
 use super::sidebar::status;
 use super::{ACCENT, gutter, settings, spread};
 use crate::app::{
-    Choice, Hit, Mode, PaletteFilter, PickerKind, Popup, ViewState, item_kind_label, origin_label,
-    parse_file_query,
+    Choice, Hit, Mode, PaletteFilter, PickerKind, Popup, REWIND_MODES, Recalled, Rewinding,
+    ViewState, item_kind_label, origin_label, parse_file_query,
 };
 use crate::config::ProjectKey;
 use crate::copy_mode;
@@ -178,7 +178,51 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         Popup::RenameThread { title, .. } => {
             draw_rename(frame, view, area, "Rename the Thread", "renames it", title);
         }
+        Popup::Rewind(rewinding) => {
+            let outer = frame_of(area, rewind_lines(rewinding, area).len());
+            let title = if rewinding.edit.is_some() {
+                "Edit from here"
+            } else {
+                "Rewind to here"
+            };
+            let footer = footer(view, "rewinds", "keeps it");
+            draw_frame(frame, outer, title, &footer);
+            let lines = rewind_lines(rewinding, area);
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
     }
+}
+
+/// What the popup before a Rewind says over `area`, whose last lines are its choices.
+fn rewind_lines(rewinding: &Rewinding, area: Rect) -> Vec<Line<'static>> {
+    let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
+    let mut lines = Vec::new();
+    let said = |text: &str, style: Style| {
+        let rows = wrap(&one_line(text), room).into_iter();
+        rows.map(move |row| Line::from(vec![" ".into(), Span::styled(row, style)]))
+    };
+    if let Some(refusal) = &rewinding.refusal {
+        lines.extend(said(refusal, Style::new().red()));
+    }
+    if rewinding
+        .edit
+        .as_ref()
+        .is_some_and(Recalled::replaces_something)
+    {
+        lines.extend(said(
+            "Replaces what is in the composer.",
+            Style::new().yellow(),
+        ));
+    }
+    let choices = REWIND_MODES.iter().enumerate().map(|(at, (_, name))| {
+        if at == rewinding.at {
+            Line::from(vec![gutter("›").fg(ACCENT), name.bold()])
+        } else {
+            Line::from(vec![gutter(""), (*name).into()])
+        }
+    });
+    lines.extend(choices);
+    lines
 }
 
 /// Draws a single-line rename prompt with the cursor at the end of `value`.
@@ -328,6 +372,17 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
         Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
         Popup::CloseTab(tab) => frame_of(area, close_tab_question(view, tab).len()),
         Popup::RenameTab { .. } | Popup::RenameThread { .. } => frame_of(area, 1),
+        Popup::Rewind(rewinding) => {
+            let lines = rewind_lines(rewinding, area).len();
+            let outer = frame_of(area, lines);
+            let choices = inside(outer);
+            let first = lines.saturating_sub(REWIND_MODES.len());
+            let row = usize::from(at.y.saturating_sub(choices.y));
+            if choices.contains(at) && row >= first && row < lines {
+                return Hit::Rewind(row - first);
+            }
+            outer
+        }
     };
     if outer.contains(at) {
         Hit::Popup

@@ -59,7 +59,7 @@ pub use options::{
     NewThreadDefaults, apply_pending_switch, apply_profile_settings, cancel_profile_switch,
     rename_profile, set as set_options, settle_pending_switch,
 };
-pub use rewind::{rewind, rewind_with_files};
+pub use rewind::{RewindPoint, rewind, rewind_before, rewind_with_files};
 pub use stop::stop;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
