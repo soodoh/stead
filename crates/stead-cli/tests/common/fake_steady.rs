@@ -121,6 +121,10 @@ struct Storage {
     terminal_resizes: Vec<RecordedTerminalResize>,
     pending_click: Option<NotificationClicked>,
     hello_capabilities: Vec<Capabilities>,
+    /// The build in every `hello`, in order.
+    hello_builds: Vec<Build>,
+    /// Whether the next `doctor` request finds it stopping on request instead.
+    stops_at_doctor: bool,
     /// Connection ids whose `hello` advertised `CLICKS_CAPABILITY`.
     click_clients: Vec<u64>,
     /// The build that the next `steady_restart` restarts into.
@@ -134,8 +138,16 @@ struct ConnCore {
     id: u64,
     storage: Arc<Mutex<Storage>>,
     terminal_recorded: Arc<Condvar>,
-    /// Set when this connection is to drop rather than say anything more.
+    ending: Ending,
+}
+
+/// How a connection is to end rather than say anything more, once it is to.
+#[derive(Clone, Default)]
+struct Ending {
+    /// It drops, as it would when Steady replaces itself.
     dropped: Arc<AtomicBool>,
+    /// It says that Steady stopped on request first.
+    stopped: Arc<AtomicBool>,
 }
 
 impl ConnCore {
@@ -209,8 +221,12 @@ impl RequestHandler for ConnCore {
             };
             storage.recorded_responses.insert(key, recorded);
             storage.restarted_into = Some(build);
-            self.dropped.store(true, Ordering::Release);
+            self.ending.dropped.store(true, Ordering::Release);
             return outcome;
+        }
+        if body == RequestBody::Doctor && std::mem::take(&mut storage.stops_at_doctor) {
+            self.ending.stopped.store(true, Ordering::Release);
+            self.ending.dropped.store(true, Ordering::Release);
         }
         let refused = match &body {
             RequestBody::TerminalRestart { terminal_id } => {
@@ -467,7 +483,7 @@ struct Served {
     id: u64,
     stream: UnixStream,
     session: Mutex<ServerSession<ConnCore>>,
-    dropped: Arc<AtomicBool>,
+    ending: Ending,
 }
 
 impl Served {
@@ -475,7 +491,10 @@ impl Served {
     fn drive(&self, input: impl FnOnce(&mut ServerSession<ConnCore>)) {
         let mut session = lock(&self.session);
         input(&mut session);
-        if self.dropped.load(Ordering::Acquire) {
+        if self.ending.dropped.load(Ordering::Acquire) {
+            if self.ending.stopped.load(Ordering::Acquire) {
+                let _ = (&self.stream).write_all(&stopped_on_request());
+            }
             let _ = self.stream.shutdown(Shutdown::Both);
             return;
         }
@@ -586,10 +605,10 @@ impl Shared {
         };
         let id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         let nonce = Nonce::from_bytes([7; Nonce::LEN]);
-        let dropped = Arc::new(AtomicBool::new(false));
+        let ending = Ending::default();
         let core = ConnCore {
             id,
-            dropped: Arc::clone(&dropped),
+            ending: ending.clone(),
             storage: Arc::clone(&self.storage),
             terminal_recorded: Arc::clone(&self.terminal_recorded),
         };
@@ -597,7 +616,7 @@ impl Shared {
             id,
             stream,
             session: Mutex::new(ServerSession::new(config, nonce, core)),
-            dropped,
+            ending,
         });
         let reader = {
             let (shared, served) = (Arc::clone(self), Arc::clone(&served));
@@ -618,6 +637,9 @@ impl Shared {
             raw_reader.push(&buf[..read]);
             while let Some(frame) = decoder.next_frame().expect("the client's frames decode") {
                 let raw_request = raw_reader.next_request();
+                if let Frame::Control(ControlFrame::Hello(hello)) = &frame {
+                    self.lock().hello_builds.push(hello.build.clone());
+                }
                 let hello_caps = match &frame {
                     Frame::Control(ControlFrame::Hello(hello)) => Some(hello.capabilities.clone()),
                     _ => None,
@@ -1128,6 +1150,16 @@ impl FakeSteady {
 }
 
 impl FakeSteady {
+    /// Has the next `doctor` request find it stopping on request instead of answering.
+    pub fn stop_at_next_doctor(&self) {
+        self.shared.lock().stops_at_doctor = true;
+    }
+
+    /// The build in every `hello` so far.
+    pub fn hello_builds(&self) -> Vec<Build> {
+        self.shared.lock().hello_builds.clone()
+    }
+
     /// Has the next `steady_restart` restart it into `build`.
     pub fn restart_into(&self, build: Build) {
         self.shared.lock().restart_into = Some(build);
@@ -1136,16 +1168,21 @@ impl FakeSteady {
     /// Stops as a real Steady does when asked to: it says so on every connection, and then is
     /// gone, with its socket. Dropping it instead is a crash, which says nothing.
     pub fn stop_on_request(self) {
-        let close = Frame::Control(ControlFrame::Close {
-            reason: CloseReason::StoppedOnRequest,
-        });
-        let close = length_prefixed::encode(&close).unwrap();
+        let close = stopped_on_request();
         for (served, _) in lock(&self.shared.connections).iter().flatten() {
             let _writing = lock(&served.session);
             // It fails only when the client has gone.
             let _ = (&served.stream).write_all(&close);
         }
     }
+}
+
+/// The frame by which Steady says that it stopped on request.
+pub fn stopped_on_request() -> Vec<u8> {
+    let close = Frame::Control(ControlFrame::Close {
+        reason: CloseReason::StoppedOnRequest,
+    });
+    length_prefixed::encode(&close).unwrap()
 }
 
 impl Drop for FakeSteady {

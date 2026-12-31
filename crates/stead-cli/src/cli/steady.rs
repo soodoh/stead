@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{self, Path};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::Subcommand;
@@ -21,9 +22,10 @@ use crate::connect::{format_build, steady_beside_stead};
 /// How long Steady has to restart and answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How many builds Steady may turn out to be while one restart goes on: the one it has, the one
-/// it moves to, and one more, since a newer client's connection upgrades it too.
-const BUILDS: usize = 4;
+/// How many builds the request may have to go as while one restart goes on: this `stead`'s, the
+/// one Steady has, the one it moves to, and again should a connection drop before Steady has the
+/// request.
+const BUILDS: usize = 6;
 
 /// Subcommands of `stead steady`.
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
@@ -66,12 +68,14 @@ pub(super) fn run(
         .into_string()
         .map_err(|steady| Failure::request(format!("{} is not valid UTF-8", steady.display())))?;
     if let Err(error) = UnixStream::connect(socket) {
-        return Err(unreachable(format!(
+        return Err(Failure::unreachable(format!(
             "Steady isn't running: cannot connect to {}: {error}",
             socket.display()
         )));
     }
-    let build = restart(socket, steady)?;
+    // On this machine, so it can say what it is.
+    let target = build_of(&steady);
+    let build = restart(socket, steady, target.as_ref())?;
     report_outcome(
         cli,
         stdout,
@@ -81,16 +85,19 @@ pub(super) fn run(
     Ok(ExitStatus::Ok)
 }
 
-fn unreachable(message: String) -> Failure {
-    Failure {
-        status: ExitStatus::SteadyUnreachable,
-        message: Some(format!("stead: {message}")),
-    }
+/// The build of the `steady` at `path`, if it runs and says.
+fn build_of(path: &str) -> Option<Build> {
+    let output = Command::new(path)
+        .arg("--build")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    serde_json::from_slice(&output.stdout).ok()
 }
 
-/// Asks the Steady on `socket` to restart into the `steady` at `path`, and returns the build of
-/// the one that answers afterwards.
-fn restart(socket: &Path, path: String) -> Result<Build, Failure> {
+/// Asks the Steady on `socket` to restart into the `steady` at `path`, of build `target` if it
+/// is known, and returns the build of the one that answers afterwards.
+fn restart(socket: &Path, path: String, target: Option<&Build>) -> Result<Build, Failure> {
     // One id for every connection, so that Steady restarts once.
     let id = stead_client::new_client_request_id();
     let deadline = Instant::now() + TIMEOUT;
@@ -108,7 +115,7 @@ fn restart(socket: &Path, path: String) -> Result<Build, Failure> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let Ok(event) = client.events().recv_timeout(left) else {
-                return Err(unreachable(format!(
+                return Err(Failure::unreachable(format!(
                     "Steady didn't answer within {} s",
                     TIMEOUT.as_secs()
                 )));
@@ -134,9 +141,17 @@ fn restart(socket: &Path, path: String) -> Result<Build, Failure> {
                 ClientEvent::Closed {
                     reason: CloseReason::StoppedOnRequest,
                 } => {
-                    return Err(unreachable(
-                        "Steady stopped on request instead of restarting".to_owned(),
+                    return Err(Failure::unreachable(
+                        "Steady stopped on request instead of restarting",
                     ));
+                }
+                // It is restarting. A client newer than the Steady it moves to would upgrade it
+                // again, and undo that, so this one comes back as that build.
+                ClientEvent::Disconnected => {
+                    if let Some(target) = target.filter(|target| **target != build) {
+                        build = target.clone();
+                        continue 'builds;
+                    }
                 }
                 _ => {}
             }

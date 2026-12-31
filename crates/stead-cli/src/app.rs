@@ -969,7 +969,7 @@ impl App {
         self.changed = false;
     }
 
-    /// Whether the outer terminal has ever sent a `CSI ?1004 h` focus report (for `stead doctor`).
+    /// Whether the outer terminal has sent a `CSI ?1004 h` focus report in this run.
     pub fn seen_focus_report(&self) -> bool {
         self.focus_tracker.seen_focus_report()
     }

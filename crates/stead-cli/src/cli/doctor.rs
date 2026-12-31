@@ -13,6 +13,7 @@ use stead_client::{
     ClientEvent, DeviceKeyStore, Environments, FileDeviceKeyStore, device_key_path,
     environments_path,
 };
+use stead_protocol::CloseReason;
 use stead_protocol::diagnostics::DoctorReport;
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
@@ -224,8 +225,7 @@ fn check_environments(path: &Path) -> Result<String, String> {
     }
 }
 
-fn check_steady(mut local_config: LocalConnectConfig) -> SteadyChecks {
-    local_config.auto_start = super::AutoStartPolicy::NoAutoStart;
+fn check_steady(local_config: LocalConnectConfig) -> SteadyChecks {
     match report(local_config) {
         Ok(report) => SteadyChecks {
             report: Some(report),
@@ -276,12 +276,18 @@ fn report(local_config: LocalConnectConfig) -> Result<Box<DoctorReport>, Failure
                 };
             }
             Ok(ClientEvent::Rejected { reason }) => return Err(Failure::rejected(reason)),
+            Ok(ClientEvent::Closed {
+                reason: CloseReason::StoppedOnRequest,
+            }) => {
+                return Err(Failure::unreachable(
+                    "Steady stopped on request before it sent its report",
+                ));
+            }
             Ok(_) => {}
             Err(_) => {
-                return Err(Failure {
-                    status: ExitStatus::SteadyUnreachable,
-                    message: Some("stead: Steady didn't send its report in time".to_owned()),
-                });
+                return Err(Failure::unreachable(
+                    "Steady didn't send its report in time",
+                ));
             }
         }
     }

@@ -251,8 +251,7 @@ pub fn run_parsed(
             return finish(service::run(command, cli), stderr);
         }
         Some(Command::Stop(args)) => {
-            let done = stop::run(args, cli, stderr);
-            return finish(done, stderr);
+            return finish(stop::run(args, cli), stderr);
         }
         Some(Command::Steady(command)) => {
             let done = steady::run(command, cli, &local_config.socket_path, stdout);

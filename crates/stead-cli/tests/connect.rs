@@ -4,13 +4,16 @@
 
 mod common;
 
-use std::os::unix::net::UnixListener;
+use std::fs;
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::fake_steady::stopped_on_request;
 use common::{ENVIRONMENT_ID, FakeSteady, Scratch, wait_for, write_script};
 use stead_cli::cli::{AutoStartPolicy, ExitStatus};
 use stead_cli::connect::{
@@ -718,6 +721,95 @@ fn a_stopped_steady_is_started_when_the_user_asks() {
     assert_eq!(stoppable.starts(), 2);
     assert_eq!(stoppable.connections.take_start_failure(), None);
 
+    drop(stoppable.connections);
+    drop(stoppable.started.lock().unwrap().take());
+}
+
+/// The socket of a Steady that is still shutting down: it takes a connection, and only then says
+/// that it stopped on request and is gone.
+struct Stopping {
+    listener: UnixListener,
+    socket: PathBuf,
+}
+
+impl Stopping {
+    fn listen(socket: PathBuf) -> Self {
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&socket);
+        Self {
+            listener: UnixListener::bind(&socket).unwrap(),
+            socket,
+        }
+    }
+
+    fn accept(&self) -> UnixStream {
+        self.listener.accept().unwrap().0
+    }
+
+    fn finish(self, mut connection: UnixStream) {
+        drop(self.listener);
+        fs::remove_file(&self.socket).unwrap();
+        connection.write_all(&stopped_on_request()).unwrap();
+    }
+}
+
+#[test]
+fn a_new_command_starts_a_steady_that_it_found_on_its_way_out() {
+    let scratch = Scratch::new("stop-new-command");
+    let socket = scratch.socket();
+    let stopping = Stopping::listen(socket.clone());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let started: Arc<Mutex<Option<FakeSteady>>> = Arc::default();
+    let launcher = {
+        let (socket, started) = (socket.clone(), Arc::clone(&started));
+        CallbackLauncher::new(Arc::clone(&starts), move |_| {
+            *started.lock().unwrap() = Some(FakeSteady::listen(socket.clone(), matching_build()));
+            Ok(StartOutput {
+                path: PathBuf::from("/fake/steady"),
+                status_code: Some(0),
+                stderr: String::new(),
+            })
+        })
+    };
+    let config = LocalConnectConfig::from_env()
+        .with_client_config(ClientConfig::local(matching_build(), ClientKind::Stead))
+        .with_socket_path(socket)
+        .with_reconnect_backoff(Backoff {
+            initial: Duration::from_millis(5),
+            max: Duration::from_millis(20),
+        })
+        .with_launcher(launcher);
+    let connections = Connections::connect_local(config).expect("the socket accepts");
+    let connection = stopping.accept();
+    stopping.finish(connection);
+
+    connections
+        .wait_connected(&EnvironmentName::Local, Duration::from_secs(5))
+        .expect("a new command starts Steady");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    drop(connections);
+    drop(started.lock().unwrap().take());
+}
+
+#[test]
+fn asking_to_start_a_steady_that_is_still_shutting_down_starts_it_once_it_is_gone() {
+    let (stoppable, first) = Stoppable::connect("stop-early-start");
+    first.stop_on_request();
+    stoppable.expect_stopped_on_request();
+
+    let stopping = Stopping::listen(stoppable.scratch.socket());
+    let connection = stopping.accept();
+    stoppable.connections.start_steady();
+    stopping.finish(connection);
+
+    assert_eq!(
+        next_event(&stoppable.connections).event,
+        ClientEvent::Closed {
+            reason: CloseReason::StoppedOnRequest,
+        }
+    );
+    stoppable.expect_connected();
+    assert_eq!(stoppable.starts(), 1);
     drop(stoppable.connections);
     drop(stoppable.started.lock().unwrap().take());
 }

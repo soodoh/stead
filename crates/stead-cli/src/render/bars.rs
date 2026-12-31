@@ -441,8 +441,19 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
     }
 }
 
+/// What a header says while Steady can't be reached, where the bottom bar is covered.
+pub(super) fn unreached(view: &ViewState<'_>) -> Option<String> {
+    match view.connection {
+        ConnectionState::Connected => None,
+        ConnectionState::Stopped => Some(stopped(view)),
+        ConnectionState::Connecting | ConnectionState::Reconnecting => {
+            Some("reconnecting".to_owned())
+        }
+    }
+}
+
 /// That Steady stopped on request, and the key that starts it.
-pub(super) fn stopped(view: &ViewState<'_>) -> String {
+fn stopped(view: &ViewState<'_>) -> String {
     let key = view
         .loaded
         .keymap

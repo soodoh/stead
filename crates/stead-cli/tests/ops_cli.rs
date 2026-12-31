@@ -376,7 +376,8 @@ fn restart_names_the_steady_beside_stead_and_prints_the_new_build() {
         restarts(&steady),
         [world.bin().join("steady").to_str().unwrap()]
     );
-    assert_eq!(world.runs(), Vec::<String>::new());
+    // It is only asked what it is.
+    assert_eq!(world.runs(), ["--build"]);
     drop(steady);
 }
 
@@ -452,5 +453,40 @@ fn restart_needs_a_steady_beside_stead_or_a_path() {
     assert_exit(&output, 2);
     assert_contains(&text(&output.stderr), "--path");
     assert_eq!(steady.requests(), []);
+    drop(steady);
+}
+
+#[test]
+fn restart_into_an_older_steady_does_not_come_back_as_a_newer_client() {
+    let world = World::new("restart-older");
+    let steady = world.listen(build::current());
+    // A newer client that connects upgrades Steady, which would undo the restart.
+    let older = Build {
+        version: "0.0.0-older".to_owned(),
+        ..other_build()
+    };
+    steady.restart_into(older.clone());
+    let next = world.scratch.root.join("older/steady");
+    let json = serde_json::to_string(&older).unwrap();
+    write_script(&next, &format!("#!/bin/sh\necho '{json}'\n"));
+
+    let output = world.stead(&["steady", "restart", "--path", next.to_str().unwrap()]);
+    assert_exit(&output, 0);
+    assert_contains(&text(&output.stdout), "0.0.0-older");
+    assert_eq!(steady.hello_builds(), [build::current(), older]);
+    drop(steady);
+}
+
+#[test]
+fn doctor_does_not_wait_for_a_steady_that_stopped_on_request() {
+    let world = World::new("doctor-stopped");
+    let steady = world.healthy(Vec::new());
+    steady.stop_at_next_doctor();
+    let output = world.stead(&["doctor"]);
+    assert_exit(&output, 4);
+    assert_contains(
+        &text(&output.stdout),
+        "Steady stopped on request before it sent its report",
+    );
     drop(steady);
 }

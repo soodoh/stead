@@ -171,22 +171,22 @@ impl LocalConnectConfig {
     }
 }
 
-/// Whether the local Steady is to be started when nothing answers.
+/// What the dialer does when the local Steady doesn't answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Restart {
-    /// It is, since it can only have died.
+enum WhenUnanswered {
+    /// Start it once that has happened a few times, since it can only have died.
     #[default]
-    WhenDead,
-    /// It isn't, since it said that it stopped on request.
-    Stopped,
-    /// The user asked for it, so it is started at the next attempt to connect.
-    Asked,
+    StartIfDead,
+    /// Only wait, since it said that it stopped on request.
+    Wait,
+    /// Start it at once, since the user asked for it.
+    StartNow,
 }
 
 /// What the app and the dialer, which runs on the client's thread, share about the local Steady.
 #[derive(Debug, Default)]
 struct LocalSteady {
-    restart: Restart,
+    when_unanswered: WhenUnanswered,
     /// Why starting it failed, when the user asked for it, until the app takes it.
     failure: Option<String>,
 }
@@ -304,13 +304,25 @@ impl Connections {
         };
 
         let observed = Arc::clone(&steady);
+        let mut was_connected = false;
         let route = RouteDialer::new("", move || dialer.dial()).with_observer(move |event| {
             match event {
+                // Only of a Steady that this client has been connected to. A new command that finds
+                // one on its way out starts it, as every new command does.
                 ClientEvent::Closed {
                     reason: CloseReason::StoppedOnRequest,
-                } => lock(&observed).restart = Restart::Stopped,
+                } if was_connected => {
+                    let mut steady = lock(&observed);
+                    // Asked for while it was still on its way out, it is started once it is gone.
+                    if steady.when_unanswered != WhenUnanswered::StartNow {
+                        steady.when_unanswered = WhenUnanswered::Wait;
+                    }
+                }
                 // Not once the socket accepts, which that of a Steady on its way out may.
-                ClientEvent::Connected { .. } => *lock(&observed) = LocalSteady::default(),
+                ClientEvent::Connected { .. } => {
+                    was_connected = true;
+                    *lock(&observed) = LocalSteady::default();
+                }
                 _ => {}
             }
         });
@@ -351,9 +363,9 @@ impl Connections {
             return;
         };
         let mut steady = lock(&managed.steady);
-        if steady.restart == Restart::Stopped {
+        if steady.when_unanswered == WhenUnanswered::Wait {
             *steady = LocalSteady {
-                restart: Restart::Asked,
+                when_unanswered: WhenUnanswered::StartNow,
                 failure: None,
             };
             drop(steady);
@@ -440,9 +452,9 @@ impl LocalDialer {
             }
             Err(error) => {
                 if self.auto_start.allows_auto_start() && is_auto_start_trigger(&error) {
-                    let restart = lock(&self.steady).restart;
-                    match restart {
-                        Restart::WhenDead => {
+                    let when_unanswered = lock(&self.steady).when_unanswered;
+                    match when_unanswered {
+                        WhenUnanswered::StartIfDead => {
                             self.consecutive_failures += 1;
                             if self.consecutive_failures >= self.restart_after_failures {
                                 self.consecutive_failures = 0;
@@ -453,8 +465,8 @@ impl LocalDialer {
                                 }
                             }
                         }
-                        Restart::Stopped => self.consecutive_failures = 0,
-                        Restart::Asked => {
+                        WhenUnanswered::Wait => self.consecutive_failures = 0,
+                        WhenUnanswered::StartNow => {
                             if let Some(connection) = self.start_as_asked() {
                                 return connection;
                             }
@@ -488,12 +500,12 @@ impl LocalDialer {
         let mut steady = lock(&self.steady);
         if let Some((path, why)) = failure {
             *steady = LocalSteady {
-                restart: Restart::Stopped,
+                when_unanswered: WhenUnanswered::Wait,
                 failure: Some(format!("`{} start` failed: {why}", path.display())),
             };
             return None;
         }
-        steady.restart = Restart::WhenDead;
+        steady.when_unanswered = WhenUnanswered::StartIfDead;
         drop(steady);
         self.connect_to_started(&start.ok()?)
     }

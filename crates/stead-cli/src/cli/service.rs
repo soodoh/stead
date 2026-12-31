@@ -10,7 +10,8 @@ use clap::Subcommand;
 use super::{Cli, ExitStatus, Failure};
 use crate::connect::{ProcessSteadyLauncher, steady_beside_stead};
 
-/// Subcommands of `stead service`. None of them starts Steady itself.
+/// Subcommands of `stead service`. `stead` starts no Steady for them: what they start or stop is
+/// up to `steady service`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Subcommand)]
 pub enum ServiceCommand {
     /// Write, enable and start the service that runs Steady, or bring it up to date.
