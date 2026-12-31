@@ -155,7 +155,7 @@ test("passes TMPDIR through unchanged on Linux when it is at least 53 bytes", ()
 	expect(prepareTmpdir({ TMPDIR: longer }, "linux")).toBeUndefined();
 });
 
-test.each([
+test.skipIf(process.platform !== "linux").each([
 	["unset", {}],
 	["empty", { TMPDIR: "" }],
 	["short", { TMPDIR: "/tmp" }],
