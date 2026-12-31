@@ -4015,6 +4015,82 @@ fn a_pending_exit_retry_does_not_block_close_holder_loss_or_shutdown() {
     }
 }
 
+#[test]
+fn leaving_an_unreachable_holder_stores_the_cursor_of_an_unstored_exit() {
+    let (home, project_id) = home_with_project();
+    let terminal_id = TerminalId::new("01TERM00000000000SCRIPTED0");
+    let holder = ScriptedHolder::register(&home, &project_id, &terminal_id);
+    let holder_id = HolderId::new("01HOLD00000000000SCRIPTED0").unwrap();
+    let (exit_now, may_exit) = mpsc::channel();
+    let (drop_now, may_drop) = mpsc::channel();
+    let played = thread::spawn(move || {
+        let mut first = holder.accept();
+        first.welcome();
+        may_exit.recv().unwrap();
+        first.send(&HolderMessage::Record(SpooledRecord {
+            seq: 1,
+            record: Record::Exit {
+                status: ExitStatus::Code(0),
+            },
+        }));
+        may_drop.recv().unwrap();
+        drop(first);
+        // Steady can't speak to what answers its reconnect.
+        holder.accept().send(&HolderMessage::Rejected {
+            protocol_version: PROTOCOL_VERSION + 1,
+            reason: "another version".to_owned(),
+        });
+
+        // The next Steady reaches it again. A close before the exit is replayed acknowledges it.
+        let mut recovered = holder.accept();
+        recovered.welcome();
+        loop {
+            match recovered.next() {
+                Some(ClientMessage::Acknowledge { seq }) => return seq,
+                Some(_) => {}
+                None => panic!("Steady closed the connection without acknowledging"),
+            }
+        }
+    });
+
+    let steady = home.start(steady_options(&home));
+    // Fails the write of the exit, but not the one that leaves the holder.
+    steady
+        .database()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fails BEFORE UPDATE OF state ON holders \
+                 WHEN NEW.state = '\"exited\"' \
+                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
+            )
+        })
+        .unwrap();
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    exit_now.send(()).unwrap();
+    wait_for_exit_store_failure(log_mark, &terminal_id);
+    drop_now.send(()).unwrap();
+
+    let exited = TerminalState::Ended {
+        reason: TerminalEndReason::Exited { code: 0 },
+    };
+    let (stored, holder) = wait_for("the holder to be left", || {
+        let (stored, holder) = terminal_and_holder_rows(&steady, &terminal_id, &holder_id);
+        let holder = holder.unwrap();
+        (holder.state == HolderState::Incompatible).then_some((stored.unwrap(), holder))
+    });
+    assert_eq!(stored.state, exited);
+    assert_eq!(holder.cursor, 1);
+    allow_updates(&steady);
+    drop(steady);
+
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    close(&client, &terminal_id);
+    assert_eq!(played.join().unwrap(), 1);
+    drop(client);
+    drop(steady);
+}
+
 /// Makes every delete from `table` fail until [`allow_updates`].
 fn fail_deletes(steady: &RunningSteady, table: &str) {
     let trigger = format!(
