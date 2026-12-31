@@ -5,8 +5,11 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use stead_client::{Client, ClientEvent};
+use stead_protocol::environment_index::IndexRecords;
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::thread_log::{Items, ThreadId};
 
 use super::ExitStatus;
 use crate::build;
@@ -76,6 +79,20 @@ pub(super) fn write_line(stdout: &mut impl Write, line: &str) -> Result<(), Fail
         .and_then(|()| stdout.write_all(b"\n"))
         .and_then(|()| stdout.flush())
         .map_err(|error| Failure::output(&error))
+}
+
+/// Encodes `value` as compact JSON.
+pub(super) fn to_json(value: &impl serde::Serialize) -> Result<String, Failure> {
+    serde_json::to_string(value)
+        .map_err(|error| Failure::request(format!("can't encode the output: {error}")))
+}
+
+/// Encodes `value` as JSON and writes it as one line to `stdout`.
+pub(super) fn write_json(
+    stdout: &mut impl Write,
+    value: &impl serde::Serialize,
+) -> Result<(), Failure> {
+    write_line(stdout, &to_json(value)?)
 }
 
 /// Prints a command outcome as JSON with `--json`, nothing with `--quiet`, or `plain` otherwise.
@@ -182,6 +199,50 @@ impl<'a> Link<'a> {
                     outcome,
                 } if request_id == sent => return Ok(outcome),
                 event => meanwhile(event),
+            }
+        }
+    }
+
+    /// Subscribes to the log of `thread_id` (optionally limited to its last `tail` items), and
+    /// returns the subscription with the items of its snapshot.
+    pub fn subscribe_thread_log(
+        &mut self,
+        thread_id: &ThreadId,
+        tail: Option<u32>,
+    ) -> Result<(SubscriptionId, Items), Failure> {
+        let subscription = match tail {
+            Some(tail) => self
+                .client
+                .subscribe_thread_log_tail(thread_id.clone(), tail),
+            None => self.client.subscribe_thread_log(thread_id.clone(), None),
+        };
+        loop {
+            if let ClientEvent::ThreadLogSnapshot {
+                subscription_id,
+                items,
+                ..
+            } = self.next_event()?
+                && subscription_id == subscription
+            {
+                return Ok((subscription, items));
+            }
+        }
+    }
+
+    /// Subscribes to the Environment index, and returns the subscription with its snapshot.
+    pub fn subscribe_environment_index(
+        &mut self,
+    ) -> Result<(SubscriptionId, IndexRecords), Failure> {
+        let subscription = self.client.subscribe_environment_index();
+        loop {
+            if let ClientEvent::EnvironmentIndexSnapshot {
+                subscription_id,
+                records,
+                ..
+            } = self.next_event()?
+                && subscription_id == subscription
+            {
+                return Ok((subscription, records));
             }
         }
     }
