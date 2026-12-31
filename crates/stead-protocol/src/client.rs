@@ -79,6 +79,10 @@ pub enum ClientAuth {
     },
     /// A new Device that [pairs](crate::pairing) with a one-time code. Once it has, the session
     /// authenticates as that Device on every later connection, as [`ClientAuth::Device`] does.
+    ///
+    /// If the connection drops after Steady has used up the code but before its `welcome` arrives,
+    /// the next one is refused with [`RejectReason::PairingCodeInvalid`]. The user then needs a new
+    /// code, and can revoke the Device that Steady registered.
     Pair {
         /// The code, such as from a [`PairingLink`](crate::pairing::PairingLink).
         code: PairingCode,

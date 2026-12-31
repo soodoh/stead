@@ -186,6 +186,9 @@ fn text_that_is_no_pairing_link_is_refused() {
         format!("https://steady.example.com/pair#code={CODE}"),
         format!("https://steady.example.com/pair#env={ENVIRONMENT_ID}"),
         format!("https://steady.example.com/pair#{fragment}&more=1"),
+        // Not as Steady writes them.
+        format!("https://steady.example.com:443/pair#{fragment}"),
+        format!("https://steady.example.com:08443/pair#{fragment}"),
     ] {
         assert!(bad.parse::<PairingLink>().is_err(), "{bad:?}");
     }
@@ -385,20 +388,20 @@ fn devices_and_pairing_codes_can_be_revoked() {
     );
 
     let by_code = RequestBody::PairCodeRevoke {
-        code: PairingCodeRef::Code { code: code() },
+        pairing_code: PairingCodeRef::Code { code: code() },
     };
     assert!(by_code.mutates());
     assert_golden_request(
         by_code,
-        json!({ "type": "pair_code_revoke", "code": { "type": "code", "code": CODE } }),
+        json!({ "type": "pair_code_revoke", "pairing_code": { "type": "code", "code": CODE } }),
     );
     assert_golden_request(
         RequestBody::PairCodeRevoke {
-            code: PairingCodeRef::Id {
+            pairing_code: PairingCodeRef::Id {
                 id: CODE_ID.parse().unwrap(),
             },
         },
-        json!({ "type": "pair_code_revoke", "code": { "type": "id", "id": CODE_ID } }),
+        json!({ "type": "pair_code_revoke", "pairing_code": { "type": "id", "id": CODE_ID } }),
     );
     assert_golden_result(
         ResponseBody::PairCodeRevoked,

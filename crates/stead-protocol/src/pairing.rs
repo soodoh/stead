@@ -256,7 +256,9 @@ impl FromStr for PairingLink {
         let parts = || {
             let (route_host, fragment) = text.strip_prefix("https://")?.split_once("/pair#")?;
             let (environment_id, code) = fragment.strip_prefix("env=")?.split_once("&code=")?;
-            Self::new(route_host, environment_id.parse().ok()?, code.parse().ok()?).ok()
+            let link = Self::new(route_host, environment_id.parse().ok()?, code.parse().ok()?);
+            // Each link has one form, so a port, say, that `new` would write otherwise is refused.
+            link.ok().filter(|link| link.to_string() == text)
         };
         parts().ok_or(ParseWireValueError::expected(
             "a pairing link: https://<host>/pair#env=<environment id>&code=<code>",
@@ -301,8 +303,8 @@ pub struct Device {
     pub last_route: Option<String>,
 }
 
-/// A pairing code that a new Device can still pair with. The code itself isn't told again: Steady
-/// keeps only a hash of it.
+/// A pairing code that a new Device can still pair with. The code itself isn't in it: Steady tells
+/// it only to the client that mints it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct OutstandingPairingCode {

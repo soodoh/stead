@@ -15,24 +15,24 @@
 {"step":"client","frame":{"type":"request","id":3,"body":{"type":"devices_list"}}}
 {"step":"server","frame":{"type":"response","id":3,"result":{"type":"devices_list","devices":[{"id":"01KCRT0000DEVC000000000001","name":"work-mac","client_kind":"stead","role":"full","paired_at":"2025-12-01T08:00:00.000Z","last_seen_at":"2025-12-31T23:59:00.000Z","last_route":"steady.example.com:8443"},{"id":"01KCRT0000DEVC000000000002","name":"iPhone · Safari","client_kind":"web","role":"full","paired_at":"2025-12-02T08:00:00.000Z"}],"pairing_codes":[{"id":"01KCRT0000C0DE000000000001","minted_at":"2026-01-01T00:00:00.000Z","expires_at":"2026-01-01T00:05:00.000Z"},{"id":"01KCRT0000C0DE000000000002","minted_at":"2026-01-01T00:00:00.000Z","expires_at":"2026-01-01T00:05:00.000Z"}]}}}
 {"step":"client_event","event":{"type":"response","request_id":3,"result":{"type":"devices_list","devices":[{"id":"01KCRT0000DEVC000000000001","name":"work-mac","client_kind":"stead","role":"full","paired_at":"2025-12-01T08:00:00.000Z","last_seen_at":"2025-12-31T23:59:00.000Z","last_route":"steady.example.com:8443"},{"id":"01KCRT0000DEVC000000000002","name":"iPhone · Safari","client_kind":"web","role":"full","paired_at":"2025-12-02T08:00:00.000Z"}],"pairing_codes":[{"id":"01KCRT0000C0DE000000000001","minted_at":"2026-01-01T00:00:00.000Z","expires_at":"2026-01-01T00:05:00.000Z"},{"id":"01KCRT0000C0DE000000000002","minted_at":"2026-01-01T00:00:00.000Z","expires_at":"2026-01-01T00:05:00.000Z"}]}}}
-{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","code":{"type":"id","id":"01KCRT0000C0DE000000000001"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073984"}}
-{"step":"client","frame":{"type":"request","id":4,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073984","body":{"type":"pair_code_revoke","code":{"type":"id","id":"01KCRT0000C0DE000000000001"}}}}
+{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","pairing_code":{"type":"id","id":"01KCRT0000C0DE000000000001"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073984"}}
+{"step":"client","frame":{"type":"request","id":4,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073984","body":{"type":"pair_code_revoke","pairing_code":{"type":"id","id":"01KCRT0000C0DE000000000001"}}}}
 {"step":"server","frame":{"type":"response","id":4,"result":{"type":"pair_code_revoked"}}}
 {"step":"client_event","event":{"type":"response","request_id":4,"result":{"type":"pair_code_revoked"}}}
-{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","code":{"type":"code","code":"0F4WTB2H"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073985"}}
-{"step":"client","frame":{"type":"request","id":5,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073985","body":{"type":"pair_code_revoke","code":{"type":"code","code":"0F4WTB2H"}}}}
+{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","pairing_code":{"type":"code","code":"0F4WTB2H"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073985"}}
+{"step":"client","frame":{"type":"request","id":5,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073985","body":{"type":"pair_code_revoke","pairing_code":{"type":"code","code":"0F4WTB2H"}}}}
 {"step":"server","frame":{"type":"response","id":5,"result":{"type":"pair_code_revoked"}}}
 {"step":"client_event","event":{"type":"response","request_id":5,"result":{"type":"pair_code_revoked"}}}
-{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","code":{"type":"code","code":"0F4WTB2H"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073986"}}
-{"step":"client","frame":{"type":"request","id":6,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073986","body":{"type":"pair_code_revoke","code":{"type":"code","code":"0F4WTB2H"}}}}
+{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","pairing_code":{"type":"code","code":"0F4WTB2H"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073986"}}
+{"step":"client","frame":{"type":"request","id":6,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073986","body":{"type":"pair_code_revoke","pairing_code":{"type":"code","code":"0F4WTB2H"}}}}
 {"step":"server","frame":{"type":"response","id":6,"error":{"code":"unknown_pairing_code","message":"no such pairing code is outstanding"}}}
 {"step":"client_event","event":{"type":"response","request_id":6,"error":{"code":"unknown_pairing_code","message":"no such pairing code is outstanding"}}}
 {"step":"action","action":{"type":"request","body":{"type":"device_revoke","device_id":"01KCRT0000DEVC000000000002"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073987"}}
 {"step":"client","frame":{"type":"request","id":7,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073987","body":{"type":"device_revoke","device_id":"01KCRT0000DEVC000000000002"}}}
 {"step":"server","frame":{"type":"response","id":7,"result":{"type":"device_revoked"}}}
 {"step":"client_event","event":{"type":"response","request_id":7,"result":{"type":"device_revoked"}}}
-{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","code":{"type":"id","id":"01KCRT0000C0DE000000000003"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073988"}}
-{"step":"client","frame":{"type":"request","id":8,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073988","body":{"type":"pair_code_revoke","code":{"type":"id","id":"01KCRT0000C0DE000000000003"}}}}
+{"step":"action","action":{"type":"request","body":{"type":"pair_code_revoke","pairing_code":{"type":"id","id":"01KCRT0000C0DE000000000003"}},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073988"}}
+{"step":"client","frame":{"type":"request","id":8,"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073988","body":{"type":"pair_code_revoke","pairing_code":{"type":"id","id":"01KCRT0000C0DE000000000003"}}}}
 {"step":"server","frame":{"type":"response","id":8,"error":{"code":"unknown_pairing_code","message":"no such pairing code is outstanding"}}}
 {"step":"client_event","event":{"type":"response","request_id":8,"error":{"code":"unknown_pairing_code","message":"no such pairing code is outstanding"}}}
 {"step":"action","action":{"type":"request","body":{"type":"device_revoke","device_id":"01KCRT0000DEVC000000000009"},"client_request_id":"017f22e2-79b0-7cc3-98c4-dc0c0c073989"}}

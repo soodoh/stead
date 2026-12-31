@@ -23,7 +23,9 @@
 //! - It answers `thread_log_page` itself, reading through the [`ThreadLogSource`].
 //! - It answers `terminal_resize` itself, and passes it and the client's input on to the
 //!   [`TerminalSource`].
-//! - It hands every other request to the [`RequestHandler`].
+//! - It hands every other request to the [`RequestHandler`]. Before it does with one that pairs,
+//!   lists or revokes, it asks the [`DeviceRegistry`] again about the Device that sent it, and
+//!   closes the connection if that has been revoked.
 //!
 //! A `hello` with [`pair`](Auth::Pair) auth registers a new Device, through the
 //! [`PairingCodeStore`]. When a Device is revoked, Steady core calls
@@ -186,7 +188,7 @@ pub struct RegisteredDevice {
 }
 
 /// Steady core's registry of paired Devices, which the server session checks `device`
-/// authentication against.
+/// authentication against, and requests that pair, list or revoke.
 pub trait DeviceRegistry {
     /// Looks up the Device with `device_id`, if Steady knows it.
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice>;
@@ -228,7 +230,10 @@ impl StoredPairingCode {
 /// [`pair`](Auth::Pair) authentication against.
 ///
 /// Steady core mints codes in its [`RequestHandler`]. Revoking a Device must also revoke the codes
-/// that it minted.
+/// that it minted. The Device can be revoked on another connection after the session has let its
+/// `pair_mint`, `device_revoke` or `pair_code_revoke` through. So the handler must check in the
+/// request's own transaction that the principal isn't a revoked Device, and refuse it if it is.
+/// Otherwise a code minted just after the revocation would let that Device pair again.
 pub trait PairingCodeStore {
     /// Looks up `code`. `None` when Steady didn't mint it, or it was revoked. The store may forget
     /// a code once it is no longer [outstanding](StoredPairingCode::is_outstanding).
@@ -674,7 +679,7 @@ where
 
     /// Tells the session that the Device `device_id` has been revoked. If the connection is that
     /// Device's, it closes at once with [`CloseReason::DeviceRevoked`]: the client still gets the
-    /// answers in the queue, but nothing more of its streams. Steady core calls it on every session
+    /// answers in the queue, and its `welcome`, but nothing more of its streams. Steady core calls it on every session
     /// after committing the change, and on the one that asked for it, after answering.
     pub fn device_revoked(&mut self, device_id: Ulid) {
         if self.state == State::Open(Principal::Device(device_id)) {

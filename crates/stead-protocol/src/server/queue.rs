@@ -134,10 +134,16 @@ impl OutboundQueue {
         });
     }
 
-    /// Drops everything but the answers to requests.
+    /// Drops everything but the answers to requests and to the client's `hello`.
     pub(super) fn drop_all_but_answers(&mut self) {
-        self.outputs.retain(|queued| is_answer(&queued.output));
-        self.bytes = self.answer_bytes;
+        self.outputs.retain(|queued| {
+            is_answer(&queued.output)
+                || matches!(
+                    queued.output,
+                    Output::Send(Frame::Control(ControlFrame::Welcome { .. }))
+                )
+        });
+        self.bytes = self.outputs.iter().map(|queued| queued.len).sum();
     }
 
     fn push_counted(&mut self, frame: Frame, len: usize, protected_snapshot: bool) {

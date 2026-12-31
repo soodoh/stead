@@ -358,7 +358,7 @@ fn requests_about_devices() -> [RequestBody; 4] {
             device_id: OTHER_DEVICE_ID.parse().unwrap(),
         },
         RequestBody::PairCodeRevoke {
-            code: PairingCodeRef::Code {
+            pairing_code: PairingCodeRef::Code {
                 code: CODE.parse().unwrap(),
             },
         },
@@ -439,6 +439,20 @@ fn revoking_a_device_closes_its_connections_and_no_others() {
     // Hearing of it again changes nothing.
     revoked.device_revoked(DEVICE_ID.parse().unwrap());
     assert_eq!(drain(&mut revoked), []);
+}
+
+#[test]
+fn a_device_revoked_right_after_it_pairs_still_learns_its_id() {
+    // Without it the client would try the used code again, and never hear that it was revoked.
+    let steady = steady_with_a_code();
+    let mut session = connect(&steady);
+    let hello = hello(valid_pair_auth());
+    session.handle_frame(Frame::Control(ControlFrame::Hello(hello)), at(0));
+    session.device_revoked(DEVICE_ID.parse().unwrap());
+    assert_eq!(
+        drain(&mut session),
+        [welcomed(DEVICE_ID), closed_as_revoked()].concat()
+    );
 }
 
 #[test]

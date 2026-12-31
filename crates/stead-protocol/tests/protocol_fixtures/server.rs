@@ -476,7 +476,9 @@ impl RequestHandler for InMemorySteady {
                 })
             }
             RequestBody::DeviceRevoke { device_id } => storage.revoke_device(device_id),
-            RequestBody::PairCodeRevoke { code } => storage.revoke_pairing_code(&code, now),
+            RequestBody::PairCodeRevoke { pairing_code } => {
+                storage.revoke_pairing_code(&pairing_code, now)
+            }
             other => storage
                 .outcomes
                 .pop_front()

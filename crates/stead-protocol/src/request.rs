@@ -975,8 +975,8 @@ pub enum RequestBody {
     },
     /// Revokes an outstanding pairing code. Steady answers [`ResponseBody::PairCodeRevoked`].
     PairCodeRevoke {
-        /// The code.
-        code: PairingCodeRef,
+        /// Which code.
+        pairing_code: PairingCodeRef,
     },
     /// A request that adds one to a counter, answered with
     /// [`ResponseBody::TestIncremented`]. It exists only with the `test-support` feature,

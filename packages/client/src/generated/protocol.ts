@@ -1540,8 +1540,8 @@ layouts: { [key in ThreadId]: ThreadLayout }, };
 export type Origin = "live" | "external" | "migrated";
 
 /**
- * A pairing code that a new Device can still pair with. The code itself isn't told again: Steady
- * keeps only a hash of it.
+ * A pairing code that a new Device can still pair with. The code itself isn't in it: Steady tells
+ * it only to the client that mints it.
  */
 export type OutstandingPairingCode = { 
 /**
@@ -2701,9 +2701,9 @@ all?: boolean | null, } | { "type": "pair_mint" } | { "type": "devices_list" } |
  */
 device_id: Ulid, } | { "type": "pair_code_revoke", 
 /**
- * The code.
+ * Which code.
  */
-code: PairingCodeRef, } | { "type": "unsupported" };
+pairing_code: PairingCodeRef, } | { "type": "unsupported" };
 
 /**
  * Why a request failed: a code for programs and a message for people.
