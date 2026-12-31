@@ -3486,7 +3486,8 @@ impl ChildPollState {
                 let already_stopped_in_transcript = self
                     .is_stopped_or_under(conversation, &self.stopped_subagents)
                     || self.is_stopped_or_under(conversation, stopped_by_child)
-                    || self.is_stopped_or_under(conversation, &self.cut_off_nested);
+                    || self.is_stopped_or_under(conversation, &self.cut_off_nested)
+                    || self.is_stopped_or_under(conversation, &self.stopped_while_idle);
                 self.record_cut_off(id.clone(), already_stopped_in_transcript);
             }
         } else {
@@ -6378,12 +6379,10 @@ impl AgyAdapter {
                                         };
                                         let was_awaited_run =
                                             was_running_nested || was_transcript_running;
-                                        let is_pre_stop_pending = next.has_pending_live_stop(&id)
-                                            && next.is_pre_stop(
-                                                &conversation,
-                                                &id,
-                                                &stopped_in_poll,
-                                            );
+                                        let is_pre_stop =
+                                            next.is_pre_stop(&conversation, &id, &stopped_in_poll);
+                                        let is_pre_stop_pending =
+                                            next.has_pending_live_stop(&id) && is_pre_stop;
                                         if is_pre_stop_pending
                                             || next.stopped_while_idle.contains(&id)
                                             || next.popped_interrupts.iter().any(|popped| {
@@ -6405,6 +6404,17 @@ impl AgyAdapter {
                                                 },
                                                 false,
                                             );
+                                        } else if is_pre_stop
+                                            && next.cut_off_nested.contains(&id)
+                                            && !next.is_cleared_later(&id)
+                                            && !next.is_protected_by_clear_watermark(&id)
+                                        {
+                                            stopped_in_poll.insert(id.clone());
+                                            next.stopped_while_idle.insert(id.clone());
+                                            if !was_awaited_run {
+                                                next.note_unawaited_nested_answer(&id);
+                                                next.fold_unawaited_nested_into_stop(&id, false);
+                                            }
                                         } else if !was_awaited_run {
                                             next.note_unawaited_nested_answer(&id);
                                         } else if !was_running_nested {
@@ -6479,7 +6489,24 @@ impl AgyAdapter {
                         if next.stopped_by_starter.contains(&id) {
                             run.stop_by_starter();
                         }
+                        if !has_pending_live_stop
+                            && !told_steady
+                            && run.balance <= 0
+                            && !next.is_cleared_later(&id)
+                            && !next.is_protected_by_clear_watermark(&id)
+                        {
+                            next.stopped_while_idle.insert(id.clone());
+                        }
                         next.record_stopped_nested(id, run, told_steady);
+                    } else if next.cut_off_nested.contains(&id)
+                        && !next.is_cleared_later(&id)
+                        && !next.is_protected_by_clear_watermark(&id)
+                    {
+                        next.stopped_while_idle.insert(id.clone());
+                        let run = StoppedNestedRun::from_run_count(&count);
+                        if run.balance < 0 {
+                            next.record_stopped_nested(id, run, false);
+                        }
                     }
                 } else if !next.stopped_by_starter.contains(&id) {
                     let mut run = StoppedNestedRun::from_run_count(&count);
