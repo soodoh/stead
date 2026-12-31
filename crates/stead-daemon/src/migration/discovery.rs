@@ -246,10 +246,11 @@ impl Discovery {
                     || attached.contains_key(key)
                     || subagents.contains_key(key)
             };
-            let is_wanted = |(key, _): &&(SessionKey, &str)| {
-                sources.iter().any(|source| source.harness == key.0)
-            };
-            if let Some((first, instance)) = of_thread.iter().find(is_wanted)
+            // Nobody knows about the sessions of a Harness that this run doesn't read.
+            let is_looked_for =
+                |(key, _): &(SessionKey, &str)| sources.iter().any(|it| it.harness == key.0);
+            if let Some((first, instance)) = of_thread.first()
+                && of_thread.iter().all(is_looked_for)
                 && !of_thread.iter().any(|(key, _)| is_there(key))
             {
                 report_missing(sources, first, instance, &thread.id, &thread.title);

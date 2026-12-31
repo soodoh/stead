@@ -169,10 +169,13 @@ impl<'a> Migrator<'a> {
         self.postponed.insert(key.clone());
     }
 
-    /// Reports a session that couldn't be read. One whose conversation can never be read is nothing
-    /// to wait for.
+    /// Reports a session that couldn't be read. There is nothing to wait for when its conversation
+    /// never can be, or when it was written anew, so that nobody can tell what is new in it.
     fn unreadable(&mut self, key: &SessionKey, error: &ReaderError) {
-        if matches!(error, ReaderError::Flagged(_)) {
+        if matches!(
+            error,
+            ReaderError::Flagged(_) | ReaderError::AnchorNotFound(_)
+        ) {
             self.skip(key, error.to_string());
         } else {
             self.postpone(key, error.to_string());

@@ -82,7 +82,8 @@ pub struct MigrationSource {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<LeftOutSession>>"))]
     pub skipped: Vec<LeftOutSession>,
-    /// The T3 threads none of whose sessions are in the homes that were read.
+    /// The T3 threads none of whose sessions were found, where the homes of all their Harnesses were
+    /// read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<Vec<MissingContent>>"))]
     pub missing_content: Vec<MissingContent>,

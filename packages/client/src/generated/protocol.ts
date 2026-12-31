@@ -1081,7 +1081,8 @@ flagged?: Array<LeftOutSession> | null,
  */
 skipped?: Array<LeftOutSession> | null, 
 /**
- * The T3 threads none of whose sessions are in the homes that were read.
+ * The T3 threads none of whose sessions were found, where the homes of all their Harnesses were
+ * read.
  */
 missing_content?: Array<MissingContent> | null, 
 /**

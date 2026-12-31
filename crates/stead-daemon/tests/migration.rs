@@ -2318,3 +2318,96 @@ fn a_subagent_whose_root_is_gone_since_is_reported() {
     let ids: Vec<&str> = skipped.iter().map(|it| it.session_id.as_str()).collect();
     assert_eq!(ids, [AGY_SUBAGENT]);
 }
+
+#[test]
+fn a_session_that_was_written_anew_holds_nothing_else_up() {
+    let world = World::new();
+    let repo = world.repo("web");
+    let first = turn("one", 0, "Hi", "Hello.");
+    let transcript = world.claude(FIRST, &repo, &first);
+    let t3 = world.t3();
+    t3.project("acme", "Acme", &repo)
+        .thread("a", "One", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .session("a", "claudeAgent", SECOND);
+    let steady = world.start();
+    steady.migrate();
+    // Nothing that the Thread has is left, so nobody can tell what is new.
+    let anew = turn("anew", 30, "Start over", "Fine.");
+    write_lines(&transcript, &chained(FIRST, &repo, &anew));
+    world.claude(SECOND, &repo, &turn("two", 60, "Later", "Later."));
+    let own = turn("three", 120, "Aside", "Yes.");
+    world.claude(THIRD, &repo, &branched(FIRST, &first, &own));
+    let report = steady.migrate();
+    let skipped: Vec<_> = report.skipped.iter().map(|it| &it.session_id).collect();
+    assert_eq!(skipped, [FIRST]);
+    assert_eq!(report.new_threads, 1);
+    assert_eq!(
+        steady.outline(&steady.titled("One"))[2..],
+        ["fresh session", "user: Later", "agent: Later."]
+    );
+    let threads = steady.threads();
+    let fork = threads.iter().find(|it| it.parent.is_some()).unwrap();
+    assert_eq!(steady.outline(fork), ["fork", "user: Aside", "agent: Yes."]);
+}
+
+/// Takes the records from the step `from` on out of an agy conversation.
+fn cut_agy(home: &Path, conversation: &str, from: u64) {
+    let path = agy_transcript(home, conversation);
+    let mut records = read_lines(&path);
+    records.retain(|record| record["step_index"].as_u64().unwrap() < from);
+    write_lines(&path, &records);
+}
+
+#[test]
+fn an_agy_fork_that_has_said_nothing_of_its_own_is_empty() {
+    let world = World::new();
+    let agy = world.user(".gemini/antigravity-cli");
+    install_agy(&agy);
+    // It was made at step 9, which neither has a record of.
+    cut_agy(&agy, AGY_MAIN, 9);
+    cut_agy(&agy, AGY_FORK, 9);
+    let steady = world.start();
+    let report = steady.run(&["agy"], false, false);
+    let agy = source(&report, "agy");
+    assert_eq!((agy.new_threads, agy.empty, &agy.skipped), (1, 1, &vec![]));
+}
+
+#[test]
+fn an_agy_fork_of_what_its_parent_has_lost_keeps_all_of_it() {
+    let world = World::new();
+    let agy = world.user(".gemini/antigravity-cli");
+    install_agy(&agy);
+    cut_agy(&agy, AGY_MAIN, 5);
+    let steady = world.start();
+    steady.run(&["agy"], false, false);
+    let threads = steady.threads();
+    assert!(threads.iter().all(|thread| thread.parent.is_none()));
+    let title = "Test and Review Change (fork)";
+    let outline = steady.outline(&steady.titled(title));
+    let answer = "agent: The tests pass and the review found no problems.".to_owned();
+    assert!(outline.contains(&answer), "{outline:?}");
+}
+
+#[test]
+fn a_t3_thread_is_missing_only_once_all_its_harnesses_were_read() {
+    let world = World::new();
+    let repo = world.repo("web");
+    world.claude(FIRST, &repo, &turn("one", 0, "Hi", "Hello."));
+    world
+        .t3()
+        .project("acme", "Acme", &repo)
+        .thread("a", "Here", json!({}))
+        .session("a", "claudeAgent", FIRST)
+        .session("a", "codex", "gone")
+        .thread("b", "Gone", json!({}))
+        .session("b", "claudeAgent", SECOND)
+        .session("b", "codex", "gone too");
+    let steady = world.start();
+    let report = steady.run(&["codex"], true, false);
+    assert_eq!(source(&report, "codex").missing_content, []);
+    let report = steady.run(&["claude", "codex"], true, false);
+    let missing = report.sources.iter().flat_map(|it| &it.missing_content);
+    let missing: Vec<_> = missing.map(|it| it.title.as_str()).collect();
+    assert_eq!(missing, ["Gone"]);
+}

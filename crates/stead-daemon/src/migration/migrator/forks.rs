@@ -104,7 +104,12 @@ impl Migrator<'_> {
         let found = &self.discovery.found[key];
         let recorded = found.session.fork.as_ref().map(|fork| fork.at.clone());
         let Reader::Claude(reader) = &self.sources[found.source].reader else {
-            let at = recorded??;
+            let mut at = recorded??;
+            if at.kind == AnchorKind::AgyStepIndex {
+                // Agy numbers steps that its transcript has no record of, and a Fork can be at one.
+                let events = reader_events(&self.sources[found.source], &key.1);
+                at = last_step_by(&events.unwrap_or_default(), &at).unwrap_or(at);
+            }
             return Some((at.clone(), at));
         };
         // Without the parent's file, only what the fork recorded itself says which id is which.
@@ -181,25 +186,17 @@ impl Migrator<'_> {
             let found = self.discovery.found.get(&key);
             let events = found.and_then(|it| reader_events(&self.sources[it.source], &key.1));
             let events = events.unwrap_or_default();
-            let is_at = |event: &SessionEvent| event.event.anchor.as_ref() == Some(&at);
-            let mut last = events.iter().rposition(is_at);
-            if last.is_none() {
-                // The parent's file can be gone, or have lost the record since.
-                if let Some(item) = item_of(&at) {
-                    return Ok(Some(item));
-                }
-                last = last_step_by(&events, &at);
-            }
-            let Some(last) = last else {
-                return Ok(None);
+            let place_of = |at: &Anchor| {
+                let is_at = |event: &SessionEvent| event.event.anchor.as_ref() == Some(at);
+                events.iter().rposition(is_at)
+            };
+            // The parent's file can be gone, or have lost the record since. Another session's record
+            // with the same id need not be the same one.
+            let Some(last) = place_of(&at) else {
+                return Ok(item_of(&at));
             };
             let origin = self.origin(&key);
-            let inherited = origin.as_ref().and_then(|origin| {
-                let is_origin =
-                    |event: &SessionEvent| event.event.anchor.as_ref() == Some(&origin.at);
-                let last = events.iter().rposition(is_origin);
-                last.or_else(|| last_step_by(&events, &origin.at))
-            });
+            let inherited = origin.as_ref().and_then(|origin| place_of(&origin.at));
             let is_inherited = |place| inherited.is_some_and(|inherited| place <= inherited);
             for (place, event) in events[..=last].iter().enumerate().rev() {
                 let (None, Some(anchor)) = (&event.event.scope, &event.event.anchor) else {
@@ -229,18 +226,16 @@ impl Migrator<'_> {
     }
 }
 
-/// The last event at or before the agy step that `at` names. Agy numbers steps that its transcript
-/// has no record of.
-fn last_step_by(events: &[SessionEvent], at: &Anchor) -> Option<usize> {
-    let step = |anchor: &Anchor| match anchor.kind {
-        AnchorKind::AgyStepIndex => anchor.value.parse::<u64>().ok(),
-        _ => None,
-    };
+/// The last record at or before the agy step that `at` names.
+fn last_step_by(events: &[SessionEvent], at: &Anchor) -> Option<Anchor> {
+    let step = |anchor: &Anchor| anchor.value.parse::<u64>().ok();
     let at = step(at)?;
-    events.iter().rposition(|event| {
-        let anchor = event.event.anchor.as_ref();
-        anchor.and_then(step).is_some_and(|step| step <= at)
-    })
+    let mut anchors = events
+        .iter()
+        .rev()
+        .filter_map(|it| it.event.anchor.as_ref());
+    let last = anchors.find(|anchor| step(anchor).is_some_and(|step| step <= at));
+    last.cloned()
 }
 
 /// Whether an event adds something to the conversation, which always gets an item of its own.
