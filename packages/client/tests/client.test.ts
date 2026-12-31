@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
 	Client,
+	type ClientAuth,
 	DEAD_AFTER_MS,
+	type DeviceSigner,
+	InMemoryDeviceKeyStore,
 	localClientConfig,
 	PROTOCOL_MAJOR,
 	type RequestBody,
 } from "../src/index.ts";
+import { verifies } from "./ed25519.ts";
 import { ManualClock } from "./manual-clock.ts";
 import { createInMemoryTransport } from "./memory-transport.ts";
 
@@ -795,5 +799,170 @@ describe("Client", () => {
 		expect(transport.accept()).toBeUndefined();
 
 		client.close();
+	});
+});
+
+describe("Client with a Device key", () => {
+	const DEVICE_ID = "01KCRT0000DEVC000000000001";
+
+	/** A signer whose signatures the test hands out itself, in place of a slow key store. */
+	function heldSigner() {
+		const asked: Array<PromiseWithResolvers<string>> = [];
+		const signer: DeviceSigner = {
+			publicKey: "ab".repeat(32),
+			sign() {
+				const answer = Promise.withResolvers<string>();
+				asked.push(answer);
+				return answer.promise;
+			},
+		};
+		return { signer, asked };
+	}
+
+	function connectWith(auth: ClientAuth, pinnedEnvironmentId?: string) {
+		const transport = createInMemoryTransport();
+		const clock = new ManualClock();
+		const client = Client.connect({
+			config: { build: BUILD, clientKind: "web", auth, pinnedEnvironmentId },
+			dial: transport.dial,
+			clock,
+			backoff: { initialMs: 50, maxMs: 50, jitter: 0 },
+		});
+		return { client, clock, transport };
+	}
+
+	test("pairs as a web client with a key from its store, and the server can check the proof", async () => {
+		const signer = await new InMemoryDeviceKeyStore().loadOrGenerate();
+		const { client, transport } = connectWith(
+			{ type: "pair", code: "7K3M9QXZ", deviceName: "iPhone · Safari", signer },
+			ENV_ID,
+		);
+		const steady = acceptOrFail(transport);
+		sendServerHello(steady);
+
+		const hello = JSON.parse((await steady.nextMessage()) as string);
+		expect(hello).toMatchObject({
+			type: "hello",
+			client_kind: "web",
+			auth: {
+				type: "pair",
+				code: "7K3M9QXZ",
+				device_name: "iPhone · Safari",
+				public_key: signer.publicKey,
+			},
+		});
+		const signed = `stead-pair-auth-v1\n${ENV_ID}\n${NONCE}\n7K3M9QXZ\n${signer.publicKey}\niPhone · Safari`;
+		expect(
+			await verifies(
+				hello.auth.public_key,
+				hello.auth.signature,
+				new TextEncoder().encode(signed),
+			),
+		).toBe(true);
+		client.close();
+	});
+
+	test("ignores a signature that arrives after its connection dropped", async () => {
+		const { signer, asked } = heldSigner();
+		const { client, clock, transport } = connectWith({
+			type: "device",
+			deviceId: DEVICE_ID,
+			signer,
+		});
+		const first = acceptOrFail(transport);
+		sendServerHello(first);
+		first.close();
+		clock.advanceBy(50);
+		const second = acceptOrFail(transport);
+		sendServerHello(second);
+
+		asked[0]?.resolve("01".repeat(64));
+		asked[1]?.resolve("02".repeat(64));
+		expect(JSON.parse((await second.nextMessage()) as string).auth).toEqual({
+			type: "device",
+			device_id: DEVICE_ID,
+			signature: "02".repeat(64),
+		});
+		client.close();
+	});
+
+	test("stops and says why when the key can't sign", async () => {
+		const { signer, asked } = heldSigner();
+		const { client, clock, transport } = connectWith({
+			type: "device",
+			deviceId: DEVICE_ID,
+			signer,
+		});
+		const steady = acceptOrFail(transport);
+		sendServerHello(steady);
+		asked[0]?.reject(new Error("the key is gone"));
+
+		expect((await client.events.next()).value).toEqual({
+			type: "unreachable",
+			reason: "the Device key can't sign: the key is gone",
+		});
+		expect(steady.isClosed()).toBe(true);
+		client.reconnectNow();
+		clock.advanceBy(60_000);
+		expect(transport.accept()).toBeUndefined();
+	});
+
+	test("ignores a failure to sign for a connection that has dropped", async () => {
+		const { signer, asked } = heldSigner();
+		const { client, clock, transport } = connectWith({
+			type: "device",
+			deviceId: DEVICE_ID,
+			signer,
+		});
+		const first = acceptOrFail(transport);
+		sendServerHello(first);
+		first.close();
+		clock.advanceBy(50);
+		const second = acceptOrFail(transport);
+		sendServerHello(second);
+
+		asked[0]?.reject(new Error("too late to matter"));
+		asked[1]?.resolve("02".repeat(64));
+		expect(JSON.parse((await second.nextMessage()) as string).type).toBe(
+			"hello",
+		);
+		expect(client.events.tryNext()).toBeUndefined();
+		client.close();
+	});
+
+	test("closes without a word to an Environment it isn't pinned to, and stops", async () => {
+		const { signer, asked } = heldSigner();
+		const { client, clock, transport } = connectWith(
+			{ type: "pair", code: "7K3M9QXZ", deviceName: "work-mac", signer },
+			"01KCRT0000ENVB000000000002",
+		);
+		const steady = acceptOrFail(transport);
+		sendServerHello(steady);
+
+		expect((await client.events.next()).value).toEqual({
+			type: "unreachable",
+			reason: `reached Environment ${ENV_ID}, expected 01KCRT0000ENVB000000000002`,
+		});
+		expect(asked).toEqual([]);
+		expect(steady.receive()).toBeUndefined();
+		expect(steady.isClosed()).toBe(true);
+		client.reconnectNow();
+		clock.advanceBy(60_000);
+		expect(transport.accept()).toBeUndefined();
+	});
+
+	test("closes while it waits for a signature", async () => {
+		const { signer, asked } = heldSigner();
+		const { client, transport } = connectWith({
+			type: "device",
+			deviceId: DEVICE_ID,
+			signer,
+		});
+		const steady = acceptOrFail(transport);
+		sendServerHello(steady);
+		client.close();
+		expect(steady.isClosed()).toBe(true);
+		asked[0]?.resolve("01".repeat(64));
+		expect((await client.events.next()).done).toBe(true);
 	});
 });
