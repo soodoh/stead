@@ -372,6 +372,11 @@ impl Profiles {
         }
     }
 
+    /// Steady's environment variables.
+    pub(crate) fn variables(&self) -> &Variables {
+        &self.variables
+    }
+
     /// A variable of the environment that a profile's Harness gets. One whose secret can't be
     /// found counts as Steady's own: nothing is launched without the secret.
     pub(crate) fn variable(&self, profile: &HarnessProfile, name: &str) -> Option<OsString> {
