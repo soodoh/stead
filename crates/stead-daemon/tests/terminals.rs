@@ -4015,6 +4015,271 @@ fn a_pending_exit_retry_does_not_block_close_holder_loss_or_shutdown() {
     }
 }
 
+/// Makes every delete from `table` fail until [`allow_updates`].
+fn fail_deletes(steady: &RunningSteady, table: &str) {
+    let trigger = format!(
+        "CREATE TRIGGER fails BEFORE DELETE ON {table} \
+         BEGIN SELECT RAISE(ABORT, 'a test fails this'); END"
+    );
+    steady
+        .database()
+        .write(move |tx| tx.execute_batch(&trigger))
+        .unwrap();
+}
+
+fn wait_for_remove_failure(log_mark: u64, terminal: &TerminalId) {
+    wait_for("the failed Terminal removal", || {
+        let (_, lines) = captured_runner_logs_since(log_mark);
+        lines
+            .iter()
+            .any(|line| {
+                line.contains("WARN")
+                    && line.contains("cannot remove a Terminal")
+                    && line.contains(terminal.as_str())
+            })
+            .then_some(())
+    });
+}
+
+fn open_with_failed_removal(log_mark: u64) -> (Home, Opened, TerminalId, Holder) {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let marker = at.repo.join("exit-now");
+    let terminal = open(
+        &at.client,
+        TerminalOpen {
+            on_exit: TerminalOnExit::Close,
+            ..at.in_new_tab(exit_once_created(&marker))
+        },
+    );
+    let holder = registered(&home, &terminal).pop().unwrap();
+    fail_deletes(&at.steady, "terminals");
+    fs::write(&marker, "").unwrap();
+    wait_for_remove_failure(log_mark, &terminal);
+    (home, at, terminal, holder)
+}
+
+fn wait_for_removed(
+    home: &Home,
+    steady: &RunningSteady,
+    terminal: &TerminalId,
+    holder_id: &HolderId,
+) {
+    wait_for(
+        "the Terminal, index record, holder row, and socket to be removed",
+        || {
+            let (db_terminal, db_holder) = terminal_and_holder_rows(steady, terminal, holder_id);
+            let index = steady
+                .database()
+                .read(|conn| environment_index::get(conn, TERMINAL_RECORD_KIND, terminal.as_str()))
+                .unwrap();
+            (db_terminal.is_none()
+                && index.is_none()
+                && db_holder.is_none()
+                && home.holder_sockets().is_empty())
+            .then_some(())
+        },
+    );
+}
+
+#[test]
+fn a_terminal_with_on_exit_close_is_removed_once_storage_works_again() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    let (home, at, terminal, holder) = open_with_failed_removal(log_mark);
+
+    // While deletion fails, the Terminal, index record and holder remain Running.
+    let (db_terminal, db_holder) = terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
+    assert_eq!(db_terminal.unwrap().state, TerminalState::Running);
+    assert_eq!(db_holder.unwrap().state, HolderState::Running);
+    let record = terminal_record_from_index(&at.client, at.index, &terminal).unwrap();
+    assert_eq!(record.state, TerminalState::Running);
+    let restart = at.client.request(RequestBody::TerminalRestart {
+        terminal_id: terminal.clone(),
+    });
+    match outcome(&at.client, restart) {
+        Outcome::Error(error) => assert_eq!(error.code, ErrorCode::TerminalRunning),
+        other => panic!("expected TerminalRunning while storage fails, got {other:?}"),
+    }
+
+    allow_updates(&at.steady);
+    wait_for_index_record_absent(&at.client, at.index, &terminal, "removal after recovery");
+    wait_for_removed(&home, &at.steady, &terminal, &holder.id);
+}
+
+#[test]
+fn a_pending_removal_retry_does_not_block_close_restart_or_shutdown() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+
+    // 1. TerminalClose fails cleanly while removal is pending, then finishes without orphans.
+    {
+        let (home, at, terminal, holder) = open_with_failed_removal(log_mark);
+
+        let closing = at.client.request(RequestBody::TerminalClose {
+            terminal_id: terminal.clone(),
+        });
+        while !matches!(next_event(&at.client), ClientEvent::Disconnected) {}
+        let (db_terminal, db_holder) = terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
+        assert_eq!(db_terminal.unwrap().state, TerminalState::Running);
+        assert_eq!(db_holder.unwrap().state, HolderState::Running);
+        assert!(!home.holder_sockets().is_empty());
+
+        allow_updates(&at.steady);
+        match outcome(&at.client, closing) {
+            Outcome::Result(ResponseBody::TerminalClosed) => {}
+            Outcome::Error(error) if error.code == ErrorCode::UnknownTerminal => {}
+            other => panic!("expected TerminalClosed or UnknownTerminal, got {other:?}"),
+        }
+        wait_for_removed(&home, &at.steady, &terminal, &holder.id);
+    }
+
+    // 2. TerminalRestart answers TerminalRunning while pending, then UnknownTerminal once removed.
+    {
+        let (home, at, terminal, holder) = open_with_failed_removal(log_mark);
+
+        let restart = at.client.request(RequestBody::TerminalRestart {
+            terminal_id: terminal.clone(),
+        });
+        match outcome(&at.client, restart) {
+            Outcome::Error(error) => assert_eq!(error.code, ErrorCode::TerminalRunning),
+            other => panic!("expected TerminalRunning while storage fails, got {other:?}"),
+        }
+        let (db_terminal, db_holder) = terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
+        assert_eq!(db_terminal.unwrap().state, TerminalState::Running);
+        assert_eq!(db_holder.unwrap().state, HolderState::Running);
+        assert!(!home.holder_sockets().is_empty());
+
+        allow_updates(&at.steady);
+        wait_for_index_record_absent(&at.client, at.index, &terminal, "removal after recovery");
+        wait_for_removed(&home, &at.steady, &terminal, &holder.id);
+        let restart = at.client.request(RequestBody::TerminalRestart {
+            terminal_id: terminal.clone(),
+        });
+        match outcome(&at.client, restart) {
+            Outcome::Error(error) => assert_eq!(error.code, ErrorCode::UnknownTerminal),
+            other => panic!("expected UnknownTerminal after removal, got {other:?}"),
+        }
+    }
+
+    // 3. Shutdown does not block while removal is pending, and the next start cleans up.
+    {
+        let (home, at, terminal, holder) = open_with_failed_removal(log_mark);
+
+        let started = Instant::now();
+        drop(at);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "shutdown waited {elapsed:?} for a pending removal retry"
+        );
+
+        let db = open_database(&home);
+        db.write(|tx| tx.execute_batch("DROP TRIGGER fails"))
+            .unwrap();
+        drop(db);
+
+        let steady = home.start(steady_options(&home));
+        let (client, _) = home.connect();
+        let index = client.subscribe_environment_index();
+        wait_for_index_record_absent(&client, index, &terminal, "removal on next start");
+        wait_for_removed(&home, &steady, &terminal, &holder.id);
+    }
+}
+
+#[test]
+fn an_ephemeral_sign_in_terminal_retries_removal_and_fires_on_ended_once() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let marker = at.repo.join("signin-done");
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let signin = at
+        .steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: at.repo.clone(),
+            kind: TerminalKind::SignIn,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), exit_once_created(&marker)],
+                env: BTreeMap::new(),
+            },
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            placement: None,
+            on_ended: Some(Box::new(move |reason| {
+                let _ = ended_tx.send(reason);
+            })),
+        })
+        .unwrap();
+    wait_for_index_record(&at.client, at.index, &signin.id, "sign_in running", |r| {
+        r.kind == TerminalKind::SignIn && r.ephemeral
+    });
+    let holder = registered(&home, &signin.id).pop().unwrap();
+
+    fail_deletes(&at.steady, "index_records");
+    fs::write(&marker, "").unwrap();
+    wait_for_remove_failure(log_mark, &signin.id);
+
+    assert_eq!(
+        ended_rx.recv_timeout(PATIENCE).expect("sign_in on_ended"),
+        TerminalEndReason::Exited { code: 0 }
+    );
+    let record = terminal_record_from_index(&at.client, at.index, &signin.id).unwrap();
+    assert_eq!(record.state, TerminalState::Running);
+    let (_, db_holder) = terminal_and_holder_rows(&at.steady, &signin.id, &holder.id);
+    assert_eq!(db_holder.unwrap().state, HolderState::Running);
+
+    allow_updates(&at.steady);
+    wait_for_index_record_absent(&at.client, at.index, &signin.id, "sign_in removed");
+    wait_for("the sign_in holder row and socket to be removed", || {
+        let (_, db_holder) = terminal_and_holder_rows(&at.steady, &signin.id, &holder.id);
+        (db_holder.is_none() && home.holder_sockets().is_empty()).then_some(())
+    });
+    assert!(
+        ended_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "on_ended must not fire twice when removal is retried"
+    );
+}
+
+#[test]
+fn a_disconnected_ephemeral_terminal_is_removed_once_storage_works_again() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let popup = open(
+        &at.client,
+        TerminalOpen {
+            cwd: Some(at.repo.to_string_lossy().into_owned()),
+            command: Some("sleep 60".to_owned()),
+            ephemeral: true,
+            ..TerminalOpen::default()
+        },
+    );
+    wait_for_index_record(&at.client, at.index, &popup, "popup running", |r| {
+        r.ephemeral
+    });
+    let holder = registered(&home, &popup).pop().unwrap();
+
+    fail_deletes(&at.steady, "index_records");
+    kill_holder(&holder);
+    wait_for_remove_failure(log_mark, &popup);
+
+    let record = terminal_record_from_index(&at.client, at.index, &popup).unwrap();
+    assert_eq!(record.state, TerminalState::Running);
+    let (_, db_holder) = terminal_and_holder_rows(&at.steady, &popup, &holder.id);
+    assert_eq!(db_holder.unwrap().state, HolderState::Running);
+
+    allow_updates(&at.steady);
+    wait_for_index_record_absent(&at.client, at.index, &popup, "disconnected popup removed");
+    wait_for("the popup holder row and socket to be removed", || {
+        let (_, db_holder) = terminal_and_holder_rows(&at.steady, &popup, &holder.id);
+        (db_holder.is_none() && home.holder_sockets().is_empty()).then_some(())
+    });
+}
+
 #[test]
 fn an_ephemeral_terminal_is_removed_and_its_close_answered_in_one_transaction() {
     let home = Home::new();
