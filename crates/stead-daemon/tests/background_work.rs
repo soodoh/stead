@@ -223,8 +223,9 @@ bg_watcher_started=0
 start_watcher() {{
     if [ "$bg_watcher_started" -eq 0 ]; then
         bg_watcher_started=1
+        # It ends with the process that it belongs to.
         (
-            while true; do
+            while kill -0 $$ 2>/dev/null; do
                 if [ -f "{finish_bg}" ]; then
                     cat "{finish_bg}"
                     rm -f "{finish_bg}"
