@@ -1,10 +1,101 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { prepareTmpdir } from "./with-macos-tmpdir.ts";
+import {
+	MARKER_ENV_VAR,
+	prepareTmpdir,
+	runWithSurvivorCheck,
+} from "./with-macos-tmpdir.ts";
 
 const SCRIPT = join(import.meta.dir, "with-macos-tmpdir.ts");
+
+const isAlive = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+};
+
+const waitForExit = async (
+	pid: number,
+	timeoutMs = 1_000,
+): Promise<boolean> => {
+	const deadline = performance.now() + timeoutMs;
+	while (isAlive(pid) && performance.now() < deadline) {
+		await Bun.sleep(10);
+	}
+	return !isAlive(pid);
+};
+
+const killQuietly = (pid: number): void => {
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch {
+		// Already exited.
+	}
+};
+
+const writeDetachedLeaker = (dir: string, filename = "leak.sh"): string => {
+	const childScript = join(dir, `${filename}.child.sh`);
+	writeFileSync(
+		childScript,
+		`#!/bin/sh
+printf "%s" "$$" > "$1"
+exec sleep 30
+`,
+		{ mode: 0o755 },
+	);
+	const midScript = join(dir, `${filename}.mid.sh`);
+	writeFileSync(
+		midScript,
+		`#!/bin/sh
+printf "%s" "$$" > "$1"
+setsid "$2" "$3" </dev/null >/dev/null 2>&1 &
+`,
+		{ mode: 0o755 },
+	);
+	const script = join(dir, filename);
+	// Start the detached sleep from an intermediate shell that exits immediately, so the sleep is
+	// reparented to PID 1 or the nearest PR_SET_CHILD_SUBREAPER ancestor before the test exits.
+	writeFileSync(
+		script,
+		`#!/bin/sh
+pid_file="$1"
+info_file="$2"
+mid_pid_file="$pid_file.mid"
+"${midScript}" "$mid_pid_file" "${childScript}" "$pid_file"
+i=0
+while { [ ! -s "$mid_pid_file" ] || [ ! -s "$pid_file" ]; } && [ "$i" -lt 200 ]; do
+	sleep 0.01
+	i=$((i + 1))
+done
+mid_pid=$(cat "$mid_pid_file")
+pid=$(cat "$pid_file")
+i=0
+while [ "$i" -lt 200 ]; do
+	ppid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)
+	sid=$(awk '{ sub(/.*\\) /, ""); print $4 }' "/proc/$pid/stat" 2>/dev/null)
+	if [ -n "$ppid" ] && [ "$ppid" != "$$" ] && [ "$ppid" != "$mid_pid" ] && [ "$sid" = "$pid" ]; then
+		printf "leaker_pid=%s\\nmid_pid=%s\\npid=%s\\nppid=%s\\nsid=%s\\n" "$$" "$mid_pid" "$pid" "$ppid" "$sid" > "$info_file"
+		break
+	fi
+	sleep 0.01
+	i=$((i + 1))
+done
+`,
+		{ mode: 0o755 },
+	);
+	return script;
+};
 
 const envWithoutTmpdir = (
 	overrides: Record<string, string | undefined> = {},
@@ -199,6 +290,300 @@ fn main() {
 			expect(existsSync(createdDir)).toBe(false);
 		} finally {
 			rmSync(buildDir, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"CLI fails, prints test details, and kills a detached setsid survivor",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "stead-survivor-test-"));
+		const pidFile = join(dir, "pid");
+		const infoFile = join(dir, "info");
+		const leaker = writeDetachedLeaker(dir);
+		let leakedPid: number | undefined;
+		try {
+			const result = Bun.spawnSync(
+				[process.execPath, SCRIPT, leaker, pidFile, infoFile],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_BINARY_ID: "stead-daemon::worktrees",
+						NEXTEST_TEST_NAME: "leaves_detached_sleep",
+					}),
+				},
+			);
+			leakedPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(leakedPid).toBeGreaterThan(0);
+			const info = Object.fromEntries(
+				readFileSync(infoFile, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => line.split("=") as [string, string]),
+			);
+			expect(Number(info.ppid)).toBeGreaterThan(0);
+			expect(info.ppid).not.toBe(info.leaker_pid);
+			expect(info.ppid).not.toBe(info.mid_pid);
+			expect(info.sid).toBe(String(leakedPid));
+			expect(result.exitCode).not.toBe(0);
+			const stderr = result.stderr.toString();
+			expect(stderr).toContain(String(leakedPid));
+			expect(stderr).toContain("sleep 30");
+			expect(stderr).toContain("stead-daemon::worktrees");
+			expect(stderr).toContain("leaves_detached_sleep");
+			expect(await waitForExit(leakedPid)).toBe(true);
+		} finally {
+			if (leakedPid !== undefined && leakedPid > 0) {
+				killQuietly(leakedPid);
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"CLI keeps exit code and ignores processes without the marker, from another run, or without NEXTEST_TEST_NAME",
+	() => {
+		const dir = mkdtempSync(join(tmpdir(), "stead-survivor-ignore-"));
+		const daemonPidFile = join(dir, "daemon-pid");
+		const daemonPpidFile = join(dir, "daemon-ppid");
+		const leaker = writeDetachedLeaker(dir);
+		const noMarker = Bun.spawn(["sleep", "30"], {
+			env: envWithoutTmpdir({
+				NEXTEST_TEST_NAME: "unrelated_no_marker",
+			}),
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		const otherRun = Bun.spawn(["sleep", "30"], {
+			env: envWithoutTmpdir({
+				[MARKER_ENV_VAR]: "other-run-marker",
+				NEXTEST_TEST_NAME: "unrelated_other_run",
+			}),
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		let daemonPid: number | undefined;
+		try {
+			const cleanResult = Bun.spawnSync(
+				[
+					process.execPath,
+					SCRIPT,
+					"env",
+					"-u",
+					"NEXTEST_TEST_NAME",
+					leaker,
+					daemonPidFile,
+					daemonPpidFile,
+				],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_BINARY_ID: "stead-daemon::worktrees",
+						NEXTEST_TEST_NAME: "should_be_unset_for_daemon",
+					}),
+				},
+			);
+			daemonPid = Number(readFileSync(daemonPidFile, "utf8").trim());
+			expect(daemonPid).toBeGreaterThan(0);
+			expect(cleanResult.exitCode).toBe(0);
+			expect(cleanResult.stderr.toString()).toBe("");
+			expect(isAlive(noMarker.pid)).toBe(true);
+			expect(isAlive(otherRun.pid)).toBe(true);
+			expect(isAlive(daemonPid)).toBe(true);
+
+			const emptyResult = Bun.spawnSync(
+				[process.execPath, SCRIPT, "sh", "-c", "exit 0"],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_TEST_NAME: "clean_zero",
+					}),
+				},
+			);
+			expect(emptyResult.exitCode).toBe(0);
+			expect(emptyResult.stderr.toString()).toBe("");
+
+			const failingResult = Bun.spawnSync(
+				[process.execPath, SCRIPT, "sh", "-c", "exit 37"],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_TEST_NAME: "clean_nonzero",
+					}),
+				},
+			);
+			expect(failingResult.exitCode).toBe(37);
+			expect(failingResult.stderr.toString()).toBe("");
+			expect(isAlive(noMarker.pid)).toBe(true);
+			expect(isAlive(otherRun.pid)).toBe(true);
+			expect(isAlive(daemonPid)).toBe(true);
+		} finally {
+			killQuietly(noMarker.pid);
+			killQuietly(otherRun.pid);
+			if (daemonPid !== undefined && daemonPid > 0) {
+				killQuietly(daemonPid);
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"CLI allows a detached process that exits within the grace period",
+	() => {
+		const result = Bun.spawnSync(
+			[
+				process.execPath,
+				SCRIPT,
+				"sh",
+				"-c",
+				"setsid sleep 0.1 </dev/null >/dev/null 2>&1 &",
+			],
+			{
+				env: envWithoutTmpdir({
+					NEXTEST_BINARY_ID: "stead-daemon::worktrees",
+					NEXTEST_TEST_NAME: "exits_during_grace",
+				}),
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.stderr.toString()).toBe("");
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"CLI preserves a non-zero exit code while still printing and killing survivors",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "stead-survivor-nonzero-"));
+		const pidFile = join(dir, "pid");
+		const infoFile = join(dir, "info");
+		const leaker = writeDetachedLeaker(dir);
+		let leakedPid: number | undefined;
+		try {
+			const result = Bun.spawnSync(
+				[
+					process.execPath,
+					SCRIPT,
+					"sh",
+					"-c",
+					'"$1" "$2" "$3" && exit 42',
+					"_",
+					leaker,
+					pidFile,
+					infoFile,
+				],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_BINARY_ID: "stead-daemon::worktrees",
+						NEXTEST_TEST_NAME: "fails_and_leaks",
+					}),
+				},
+			);
+			leakedPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(result.exitCode).toBe(42);
+			const stderr = result.stderr.toString();
+			expect(stderr).toContain(String(leakedPid));
+			expect(stderr).toContain("fails_and_leaks");
+			expect(await waitForExit(leakedPid)).toBe(true);
+		} finally {
+			if (leakedPid !== undefined && leakedPid > 0) {
+				killQuietly(leakedPid);
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux").each([
+	["SIGINT", 130],
+	["SIGTERM", 143],
+	["SIGHUP", 129],
+] as const)(
+	"CLI cleans up a detached survivor when stopped by %s",
+	async (signal, expectedExitCode) => {
+		const dir = mkdtempSync(join(tmpdir(), `stead-survivor-${signal}-`));
+		const pidFile = join(dir, "pid");
+		const infoFile = join(dir, "info");
+		const leaker = writeDetachedLeaker(dir);
+		let leakedPid: number | undefined;
+		let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+		try {
+			proc = Bun.spawn(
+				[
+					process.execPath,
+					SCRIPT,
+					"sh",
+					"-c",
+					'"$1" "$2" "$3" && printf "ready\\n" && exec sleep 30',
+					"_",
+					leaker,
+					pidFile,
+					infoFile,
+				],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_BINARY_ID: "stead-daemon::worktrees",
+						NEXTEST_TEST_NAME: `killed_by_${signal}`,
+					}),
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			const reader = proc.stdout.getReader();
+			const decoder = new TextDecoder();
+			let output = "";
+			while (!output.includes("\n")) {
+				const chunk = await reader.read();
+				if (chunk.done) break;
+				output += decoder.decode(chunk.value, { stream: true });
+			}
+			reader.releaseLock();
+			expect(output.trim()).toBe("ready");
+			leakedPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(isAlive(leakedPid)).toBe(true);
+
+			proc.kill(signal);
+			const exitCode = await proc.exited;
+			const stderr = await new Response(proc.stderr).text();
+			expect(exitCode).toBe(expectedExitCode);
+			expect(stderr).toContain(String(leakedPid));
+			expect(stderr).toContain(`killed_by_${signal}`);
+			expect(await waitForExit(leakedPid)).toBe(true);
+		} finally {
+			if (proc !== undefined && proc.exitCode === null) {
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			}
+			if (leakedPid !== undefined && leakedPid > 0) {
+				killQuietly(leakedPid);
+			}
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"runWithSurvivorCheck skips the /proc scan and keeps exit code on non-Linux platforms",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "stead-survivor-darwin-"));
+		const pidFile = join(dir, "pid");
+		const ppidFile = join(dir, "ppid");
+		const leaker = writeDetachedLeaker(dir);
+		let leakedPid: number | undefined;
+		try {
+			const exitCode = await runWithSurvivorCheck([leaker, pidFile, ppidFile], {
+				platform: "darwin",
+				env: envWithoutTmpdir({
+					NEXTEST_BINARY_ID: "stead-daemon::worktrees",
+					NEXTEST_TEST_NAME: "ignored_on_darwin",
+				}),
+			});
+			leakedPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(exitCode).toBe(0);
+			expect(isAlive(leakedPid)).toBe(true);
+		} finally {
+			if (leakedPid !== undefined && leakedPid > 0) {
+				killQuietly(leakedPid);
+			}
+			rmSync(dir, { recursive: true, force: true });
 		}
 	},
 );
