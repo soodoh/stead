@@ -65,6 +65,7 @@ jobs:
             crates/stead-cli/tests/common/mod.rs
             crates/stead-cli/tests/common/pty.rs
             crates/stead-cli/tests/cli.rs
+            crates/stead-cli/tests/clicks.rs
             crates/stead-cli/tests/config.rs
             crates/stead-cli/tests/config_cli.rs
             crates/stead-cli/tests/config_e2e.rs

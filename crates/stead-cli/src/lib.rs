@@ -1,10 +1,12 @@
 //! `stead`, the terminal client for Steady. It talks to Steady only over the protocol
 //! (ADR 0014).
 //!
+//! - [`activity`]: outer terminal focus tracking and debounced `view_activity` reporting;
+//! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
 //! - [`cli`]: the clap command tree, global flags, the `thread`, `project`, `needs`, `config`
 //!   and `secret` commands, output formats and the frozen exit-code contract;
-//! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
+//! - [`click_routing`]: pure routing of notification clicks to Views;
 //! - [`composer`]: the text editor that messages are written in, with vim's or emacs's keys;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
 //! - [`quick_select`]: labelling what is on the screen, to copy or paste it with a key or two;
@@ -23,9 +25,11 @@
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
 #![deny(missing_docs)]
 
+pub mod activity;
 pub mod app;
 pub mod build;
 pub mod cli;
+pub mod click_routing;
 pub mod composer;
 pub mod config;
 pub mod connect;

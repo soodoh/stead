@@ -1,5 +1,6 @@
 ---
 source: crates/stead-cli/tests/settings.rs
+assertion_line: 372
 ---
 " stead ▾                 ● local │ ≡ stead / Settings                                                                   "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
@@ -25,19 +26,19 @@ source: crates/stead-cli/tests/settings.rs
 "                                 │┃   ▾ usage                                                                        1  "
 "                                 │┃       show                                                          left · default  "
 "                                 │┃                                                                                     "
-"                                 │┃   ▾ terminal                                                                     3  "
+"                                 │┃   ▾ terminal                                                                     4  "
 "                                 │┃       panel                                                       bottom · default  "
 "                                 │┃       edge                                                           tab · default  "
 "                                 │┃       osc52                                                        write · default  "
+"                                 │┃       raise_command                                                 none · default  "
 "                                 │┃                                                                                     "
 "                                 │┃   ▾ chips                                                                        9  "
 "                                 │┃       plain                                                          off · default  "
 "                                 │┃       commands.icon                                                     · default  "
-"                                 │┃       commands.color                                                blue · default  "
-"─────────────────────────────────│┃       skills.icon                                                       · default  "
-" ▶ Workflows                     │┃       skills.color                                               magenta · default  "
-" ⇅ Pull requests                 │┃       files.icon                                                        · default  "
-" ◎ Issues                        │┃       files.color                                                   cyan · default  "
-" ▤ Usage                         │┃       images.icon                                                       · default  "
+"─────────────────────────────────│┃       commands.color                                                blue · default  "
+" ▶ Workflows                     │┃       skills.icon                                                       · default  "
+" ⇅ Pull requests                 │┃       skills.color                                               magenta · default  "
+" ◎ Issues                        │┃       files.icon                                                        · default  "
+" ▤ Usage                         │┃       files.color                                                   cyan · default  "
 "▌⚙ Settings                      │┃   Enter turn on or off · x clear · Tab next tab                                     "
 " stead  ● local                                                                                                 F1 keys "

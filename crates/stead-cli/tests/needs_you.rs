@@ -204,6 +204,7 @@ fn answered_nothing(steady: &FakeSteady) -> bool {
         matches!(
             request,
             RequestBody::ViewActivity { .. }
+                | RequestBody::ViewClose { .. }
                 | RequestBody::ThreadMarkRead { .. }
                 | RequestBody::Unsubscribe { .. }
                 | RequestBody::SettingsSchema

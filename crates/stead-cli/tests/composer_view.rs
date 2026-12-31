@@ -361,7 +361,7 @@ fn a_message_that_steady_refuses_comes_back_and_is_no_sent_one() {
         let ClientEvent::Response { outcome, .. } = event else {
             return false;
         };
-        matches!(outcome, Outcome::Error(_))
+        matches!(outcome, Outcome::Error(error) if error.code == ErrorCode::UnknownThread)
     };
     driver.wait_for(is_refusal);
     // It is a Draft again, and saved as one.
@@ -2063,7 +2063,7 @@ fn refused_thread_send_and_subagent_send_restore_chips() {
                 outcome: Outcome::Error(_),
                 ..
             }
-        )
+        ) && !common::is_view_response(event)
     };
     let is_files = |event: &ClientEvent| {
         matches!(
@@ -2145,7 +2145,7 @@ fn cross_subagent_view_refusals_and_remote_draft_restore_chips() {
                 outcome: Outcome::Error(_),
                 ..
             }
-        )
+        ) && !common::is_view_response(event)
     };
     let is_files = |event: &ClientEvent| {
         matches!(

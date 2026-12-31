@@ -177,7 +177,7 @@ struct Token {
 impl App {
     /// Whether the open Thread's composer currently owns keyboard input.
     fn composer_ready(&self) -> bool {
-        self.has_outer_focus
+        self.focus_tracker.is_focused()
             && self.thread.is_some()
             && matches!(self.context(), Context::Composer(_))
     }
@@ -872,7 +872,7 @@ mod tests {
         });
         app.thread = Some(OpenThread::new(thread_id));
         app.focus = Focus::Composer;
-        app.has_outer_focus = true;
+        app.focus_tracker.focus_gained();
 
         // Open popover with `/`, then enter resize mode: Esc and Enter leave resize mode without
         // accepting the popover item.

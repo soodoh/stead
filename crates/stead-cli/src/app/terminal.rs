@@ -135,6 +135,11 @@ impl Terminals {
         self.views.retain(|it, view| it != id || !view.can_retry());
     }
 
+    /// The ids of every Terminal View currently shown and tracked on this connection.
+    pub(super) fn shown_ids(&self) -> impl Iterator<Item = &TerminalId> {
+        self.views.keys()
+    }
+
     fn by_subscription(&mut self, id: SubscriptionId) -> Option<(&TerminalId, &mut AttachedView)> {
         self.views
             .iter_mut()
@@ -637,7 +642,9 @@ impl App {
             let view = self.terminals.views.get(*id);
             view.is_some_and(|view| view.mirror.is_some() && !view.is_of_ended)
         };
-        let focused = self.focused_terminal().filter(|_| self.has_outer_focus);
+        let focused = self
+            .focused_terminal()
+            .filter(|_| self.focus_tracker.is_focused());
         let focused = focused.filter(can_be_told).cloned();
         if focused == self.terminals.told_focus {
             return Vec::new();

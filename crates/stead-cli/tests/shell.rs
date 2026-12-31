@@ -142,7 +142,7 @@ fn is_log(event: &ClientEvent) -> bool {
 }
 
 fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. })
+    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
 }
 
 /// `stead` started in `cwd` on a Device that remembers `state`, once it has chosen what to open.
@@ -295,6 +295,8 @@ fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
             body,
             RequestBody::Subscribe { .. }
                 | RequestBody::Unsubscribe { .. }
+                | RequestBody::ViewActivity { .. }
+                | RequestBody::ViewClose { .. }
                 | RequestBody::SettingsSchema
                 | RequestBody::SettingsText
         )

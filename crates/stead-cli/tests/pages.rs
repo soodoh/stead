@@ -143,6 +143,30 @@ fn viewed(page: Page) -> RequestBody {
     }
 }
 
+fn viewed_project(id: &str) -> RequestBody {
+    RequestBody::ViewActivity {
+        object: ViewedObject::Project {
+            project_id: stead_protocol::project::ProjectId::new(id),
+        },
+        focused: false,
+        last_input: common::app_driver::NOW.parse().unwrap(),
+    }
+}
+
+fn viewed_thread(id: &str) -> RequestBody {
+    RequestBody::ViewActivity {
+        object: ViewedObject::Thread {
+            thread_id: ThreadId::new(id),
+        },
+        focused: true,
+        last_input: common::app_driver::NOW.parse().unwrap(),
+    }
+}
+
+fn closed(object: ViewedObject) -> RequestBody {
+    RequestBody::ViewClose { object }
+}
+
 fn pull_request(number: u32) -> String {
     format!("https://github.com/soodoh/stead/pull/{number}")
 }
@@ -217,7 +241,27 @@ fn a_page_opens_from_the_sidebar_with_its_tabs_and_tells_steady() {
         steady.wait_for_request(|body| *body == viewed(page));
         assert_app_snapshots!(driver, name);
     }
-    assert_eq!(asked(&steady), Page::ALL.map(viewed));
+    assert_eq!(
+        asked(&steady),
+        [
+            viewed_thread("fix"),
+            viewed_project("stead"),
+            closed(ViewedObject::Thread {
+                thread_id: ThreadId::new("fix"),
+            }),
+            viewed(Page::Workflows),
+            closed(ViewedObject::Page {
+                page: Page::Workflows,
+            }),
+            viewed(Page::PullRequests),
+            closed(ViewedObject::Page {
+                page: Page::PullRequests,
+            }),
+            viewed(Page::Issues),
+            closed(ViewedObject::Page { page: Page::Issues }),
+            viewed(Page::Usage),
+        ]
+    );
 }
 
 #[test]
@@ -243,11 +287,38 @@ fn the_command_palette_opens_pages_and_tabs() {
 fn steady_hears_of_the_page_again_after_a_reconnect() {
     let steady = a_steady();
     let mut driver = open(&steady, PageRoute::page(Page::Issues));
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    steady.wait_for_request(|body| *body == viewed_project("stead"));
+    steady.wait_for_request(|body| *body == viewed(Page::Issues));
     steady.disconnect_clients();
     driver.wait_for(|event| matches!(event, ClientEvent::Connected { .. }));
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
-    assert_eq!(asked(&steady), [viewed(Page::Issues), viewed(Page::Issues)]);
+    common::wait_for(|| {
+        let requests = asked(&steady);
+        (requests
+            .iter()
+            .filter(|body| **body == viewed(Page::Issues))
+            .count()
+            == 2
+            && requests
+                .iter()
+                .filter(|body| **body == viewed_project("stead"))
+                .count()
+                == 2)
+            .then_some(())
+    })
+    .unwrap();
+    assert_eq!(
+        asked(&steady),
+        [
+            viewed_thread("fix"),
+            viewed_project("stead"),
+            closed(ViewedObject::Thread {
+                thread_id: ThreadId::new("fix"),
+            }),
+            viewed(Page::Issues),
+            viewed(Page::Issues),
+            viewed_project("stead"),
+        ]
+    );
 }
 
 #[test]

@@ -23,6 +23,7 @@ use stead_client::{Backoff, Client, ClientConfig, Connection, Keepalive};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
+use stead_protocol::notification::{CLICKS_CAPABILITY, NotificationClicked};
 use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
@@ -115,6 +116,10 @@ struct Storage {
     terminals: HashMap<TerminalId, ScriptedTerminal>,
     terminal_inputs: Vec<RecordedTerminalInput>,
     terminal_resizes: Vec<RecordedTerminalResize>,
+    pending_click: Option<NotificationClicked>,
+    hello_capabilities: Vec<Capabilities>,
+    /// Connection ids whose `hello` advertised `CLICKS_CAPABILITY`.
+    click_clients: Vec<u64>,
 }
 
 /// One connection's handle to the shared storage as a server session's Steady core.
@@ -567,6 +572,10 @@ impl Shared {
             raw_reader.push(&buf[..read]);
             while let Some(frame) = decoder.next_frame().expect("the client's frames decode") {
                 let raw_request = raw_reader.next_request();
+                let hello_caps = match &frame {
+                    Frame::Control(ControlFrame::Hello(hello)) => Some(hello.capabilities.clone()),
+                    _ => None,
+                };
                 let request = match &frame {
                     Frame::Control(ControlFrame::Request(request)) => Some(request.clone()),
                     _ => None,
@@ -581,6 +590,22 @@ impl Shared {
                     self.request_recorded.notify_all();
                 }
                 served.drive(|session| session.handle_frame(frame, now()));
+                if let Some(caps) = hello_caps {
+                    let pending = {
+                        let mut storage = self.lock();
+                        let takes_clicks = caps.contains(CLICKS_CAPABILITY);
+                        storage.hello_capabilities.push(caps);
+                        if takes_clicks {
+                            storage.click_clients.push(served.id);
+                            storage.pending_click.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(click) = pending {
+                        served.drive(|session| session.notification_clicked(click));
+                    }
+                }
                 if let Some(request) = request {
                     self.lock().handled_requests.push(request);
                     self.request_handled.notify_all();
@@ -657,8 +682,21 @@ impl FakeSteady {
     /// A `stead-client` connected in memory, which reconnects at once when it is dropped. It
     /// never pings by itself, so that [`requests`](Self::requests) holds only what the app asked.
     pub fn client(&self) -> Client {
+        self.client_with_capabilities(Capabilities::new())
+    }
+
+    /// Like [`client`](Self::client), advertising [`CLICKS_CAPABILITY`] as the interactive TUI
+    /// does.
+    pub fn tui_client(&self) -> Client {
+        let mut caps = Capabilities::new();
+        caps.insert(CLICKS_CAPABILITY.to_owned());
+        self.client_with_capabilities(caps)
+    }
+
+    fn client_with_capabilities(&self, capabilities: Capabilities) -> Client {
         let shared = Arc::clone(&self.shared);
-        let config = ClientConfig::local(self.shared.build.clone(), ClientKind::Stead);
+        let mut config = ClientConfig::local(self.shared.build.clone(), ClientKind::Stead);
+        config.capabilities = capabilities;
         let backoff = Backoff {
             initial: Duration::from_millis(5),
             max: Duration::from_millis(50),
@@ -671,6 +709,40 @@ impl FakeSteady {
                 dead_after: Duration::MAX,
             }))
         })
+    }
+
+    /// Buffers a pending notification click to flush right after `welcome` on the next connection
+    /// that advertises [`CLICKS_CAPABILITY`].
+    pub fn set_pending_click(&self, click: NotificationClicked) {
+        self.shared.lock().pending_click = Some(click);
+    }
+
+    /// Sends a live `notification_clicked` frame to the last connected client that advertised
+    /// [`CLICKS_CAPABILITY`], or buffers it if none is connected.
+    pub fn send_notification_clicked(&self, click: NotificationClicked) {
+        let target = {
+            let mut storage = self.shared.lock();
+            match storage.click_clients.last().copied() {
+                Some(id) => Some(id),
+                None => {
+                    storage.pending_click = Some(click);
+                    return;
+                }
+            }
+        };
+        if let Some(target_id) = target {
+            for (served, _) in lock(&self.shared.connections).iter().flatten() {
+                if served.id == target_id {
+                    served.drive(|session| session.notification_clicked(click.clone()));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The capability sets advertised by every `hello` frame received so far.
+    pub fn hello_capabilities(&self) -> Vec<Capabilities> {
+        self.shared.lock().hello_capabilities.clone()
     }
 
     /// Appends `entries` to the log of `thread_id`, creating the Thread if it is new, and

@@ -209,6 +209,7 @@ pub fn view_of(object: &NotificationObject) -> Option<ViewedObject> {
         NotificationObject::Thread { thread_id } => Some(ViewedObject::Thread {
             thread_id: thread_id.clone(),
         }),
+        NotificationObject::NeedsYou { .. } => Some(ViewedObject::NeedsYou),
         _ => None,
     }
 }
@@ -582,5 +583,26 @@ mod tests {
         );
         finished.last_message = Some(" \n ".to_owned());
         assert_eq!(text(&finished).1, "Turn finished");
+    }
+
+    #[test]
+    fn viewing_needs_you_withdraws_environment_items_without_suppressing_new_ones() {
+        let mut decider = Decider::new();
+        let settings_error = NotificationObject::NeedsYou {
+            item_id: "settings_error".to_owned(),
+        };
+        assert_eq!(view_of(&settings_error), Some(ViewedObject::NeedsYou));
+        decider.happened(&asks(settings_error.clone(), "settings_error"));
+        assert_eq!(
+            golden(&decider.decisions.looked_at(&ViewedObject::NeedsYou)),
+            ["withdraw 0/local settings_error"]
+        );
+
+        // Even while actively looking at Needs you, Needs you notifications are still delivered.
+        decider.views = vec![view(true, NOW)];
+        assert_eq!(
+            decider.happened(&asks(settings_error, "settings_error")),
+            ["deliver 0/local settings_error NeedsYou"]
+        );
     }
 }
