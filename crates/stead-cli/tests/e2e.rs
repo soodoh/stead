@@ -168,9 +168,18 @@ fn teardown_ends_a_detached_holder_and_its_claude() {
 
 /// A process on `e2e`'s `STEAD_HOME` that stays until it is killed.
 fn sleeper(e2e: &E2e) -> Process {
-    let mut sleep = e2e.command("sleep");
-    sleep.arg("60");
-    e2e.spawn(sleep)
+    // A binary built here: with System Integrity Protection, macOS's `ps` shows no environment
+    // for a system one such as `sleep`, so teardown would not find it.
+    let mut sign_in = e2e.command(e2e.fake_harness());
+    // It prints its banner, then waits for a line on its stdin, which stays open.
+    sign_in.arg("--sign-in");
+    let mut sleeper = e2e.spawn(sign_in);
+    // Right after `spawn` its environment may not be readable yet, and the banner says that it is.
+    let mut banner = String::new();
+    BufReader::new(sleeper.stdout.as_mut().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    sleeper
 }
 
 #[test]
@@ -186,7 +195,7 @@ fn a_process_that_outlives_teardown_is_named_with_its_state_and_what_kill_said()
     for part in [
         &format!("pid {}: state ", survivor.id()),
         &format!("ppid {}", std::process::id()),
-        "sleep 60",
+        "stead-fake-harness --sign-in",
         "Operation not permitted",
     ] {
         assert!(error.contains(part), "no {part:?} in: {error}");
@@ -199,12 +208,43 @@ fn teardown_looks_once_more_after_its_last_kill() {
     let mut survivor = sleeper(&e2e);
 
     // With no time to wait, the only kill is the last one.
+    let mut was_killed = false;
     let ended = e2e.end_processes_within(Duration::ZERO, |_| {
+        was_killed = true;
         survivor.kill()?;
         survivor.wait().map(drop)
     });
 
+    assert!(was_killed, "teardown never found the process");
     assert_eq!(ended, Ok(()));
+}
+
+#[test]
+fn a_process_that_appears_after_the_last_kill_is_named_with_what_kill_said() {
+    let e2e = E2e::new("e2e-late");
+    let mut first = sleeper(&e2e);
+    let mut late = None;
+
+    // The first kill starts another process, and every later one is refused.
+    let error = e2e
+        .end_processes_within(Duration::ZERO, |_| {
+            if late.is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            first.kill()?;
+            first.wait()?;
+            late = Some(sleeper(&e2e));
+            Ok(())
+        })
+        .unwrap_err();
+
+    let late = late.expect("teardown found the first process");
+    for part in [
+        &format!("pid {}: state ", late.id()),
+        "SIGKILL failed: Operation not permitted",
+    ] {
+        assert!(error.contains(part), "no {part:?} in: {error}");
+    }
 }
 
 /// The pid a process writes to the file at `path`.

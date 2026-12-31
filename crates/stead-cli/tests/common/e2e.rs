@@ -421,19 +421,13 @@ impl E2e {
         }
         let mut error = format!("processes {left:?} outlived the end-to-end test:");
         for &pid in &left {
-            let killed = match kills.get(&pid) {
-                Some(Ok(())) => "sent".to_owned(),
-                Some(Err(error)) => format!("failed: {error}"),
-                // It appeared after the last pass, and is killed below.
-                None => "sent after this look".to_owned(),
-            };
             let process = describe(pid);
+            // One that appeared after the last pass is killed only now.
+            let killed = match kills.remove(&pid).unwrap_or_else(|| kill(pid)) {
+                Ok(()) => "sent".to_owned(),
+                Err(error) => format!("failed: {error}"),
+            };
             error.push_str(&format!("\n  pid {pid}: {process}; SIGKILL {killed}"));
-        }
-        // Those that appeared since the last pass.
-        for &pid in left.iter().filter(|pid| !kills.contains_key(pid)) {
-            // The error above already fails the test.
-            let _ = kill(pid);
         }
         Err(error)
     }
