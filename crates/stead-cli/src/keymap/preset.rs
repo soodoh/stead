@@ -59,6 +59,7 @@ const GLOBAL: &[(&str, Action)] = &[
     ("prefix ?", Action::Help),
     ("prefix prefix", Action::SendPrefix),
     ("prefix d", Action::Quit),
+    ("prefix S", Action::StartSteady),
     ("prefix Left", Action::FocusPaneLeft),
     ("prefix Down", Action::FocusPaneDown),
     ("prefix Up", Action::FocusPaneUp),

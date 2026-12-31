@@ -1,11 +1,15 @@
 //! The `stead` command-line interface: global flags, command tree and frozen exit codes.
 
 mod config;
+mod doctor;
 mod link;
 mod needs;
 mod output;
 mod project;
 mod secret;
+mod service;
+mod steady;
+mod stop;
 mod terminal;
 mod thread;
 mod turn;
@@ -26,7 +30,10 @@ use link::{Failure, Link};
 pub use needs::NeedsCommand;
 pub use project::{ProjectCommand, ProjectTarget};
 pub use secret::SecretCommand;
+pub use service::ServiceCommand;
 use stead_protocol::Ulid;
+pub use steady::SteadyCommand;
+pub use stop::StopArgs;
 pub use terminal::TerminalCommand;
 pub use thread::{AccessLevelArg, OriginArg, PlanModeArg, SearchKindArg, Target, ThreadCommand};
 
@@ -165,6 +172,16 @@ pub enum Command {
     /// Manage secrets in Steady's secret store.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// Check this Device's setup, and what Steady says is wrong with its own.
+    Doctor,
+    /// Run Steady as a systemd or launchd service of this machine, with `steady service`.
+    #[command(subcommand)]
+    Service(ServiceCommand),
+    /// Stop this machine's Steady, with `steady stop`.
+    Stop(StopArgs),
+    /// Manage the running Steady.
+    #[command(subcommand)]
+    Steady(SteadyCommand),
 }
 
 impl Cli {
@@ -175,7 +192,12 @@ impl Cli {
 
     /// Whether this invocation may auto-start the local Steady.
     pub fn auto_start_policy(&self) -> AutoStartPolicy {
-        AutoStartPolicy::AutoStart
+        match self.command {
+            Some(Command::Doctor | Command::Service(_) | Command::Stop(_) | Command::Steady(_)) => {
+                AutoStartPolicy::NoAutoStart
+            }
+            _ => AutoStartPolicy::AutoStart,
+        }
     }
 }
 
@@ -223,13 +245,24 @@ pub fn run_parsed(
         return finish(config::run_device(args, cli, stdout), stderr);
     }
 
+    // What runs `steady`, or talks to it in its own way, never connects as other commands do.
+    match &cli.command {
+        Some(Command::Service(command)) => {
+            return finish(service::run(command, cli), stderr);
+        }
+        Some(Command::Stop(args)) => {
+            return finish(stop::run(args, cli), stderr);
+        }
+        Some(Command::Steady(command)) => {
+            let done = steady::run(command, cli, &local_config.socket_path, stdout);
+            return finish(done, stderr);
+        }
+        _ => {}
+    }
+
     let target = cli.target_environment();
     if !target.is_local() {
-        let _ = writeln!(
-            stderr,
-            "stead: unknown environment '{target}' (remote environments are not configured)"
-        );
-        return ExitStatus::UsageOrRequestError;
+        return finish(Err(unknown_environment(&target)), stderr);
     }
 
     // Checked first, so that a script's mistake doesn't start Steady.
@@ -244,10 +277,20 @@ pub fn run_parsed(
     if !cli.auto_start_policy().allows_auto_start() {
         local_config.auto_start = AutoStartPolicy::NoAutoStart;
     }
+    if let Some(Command::Doctor) = cli.command {
+        return finish(doctor::run(cli, local_config, stdout), stderr);
+    }
     if cli.command.is_none() {
         local_config = local_config.with_notification_clicks();
     }
     finish(connect_and_run(cli, local_config, stdout), stderr)
+}
+
+/// Why nothing can be done with the Environment that `--env` names.
+fn unknown_environment(target: &EnvironmentName) -> Failure {
+    Failure::request(format!(
+        "unknown environment '{target}' (remote environments are not configured)"
+    ))
 }
 
 fn finish(result: Result<ExitStatus, Failure>, stderr: &mut impl Write) -> ExitStatus {
@@ -289,6 +332,9 @@ fn connect_and_run(
         Command::Needs(command) => needs::run(command, cli, &mut link, stdout),
         Command::Config(args) => config::run_env(args, cli, &mut link, stdout),
         Command::Secret(command) => secret::run(command, cli, &mut link, stdout),
+        Command::Doctor | Command::Service(_) | Command::Stop(_) | Command::Steady(_) => {
+            unreachable!("run_parsed handles these without this connection")
+        }
     }
 }
 

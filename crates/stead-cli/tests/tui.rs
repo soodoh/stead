@@ -496,3 +496,41 @@ fn the_smallest_screens_draw() {
         }
     }
 }
+
+#[test]
+fn a_requested_stop_says_so_and_offers_to_start_steady() {
+    let steady = FakeSteady::new();
+    Log::new(&steady).append([user("m1", "Go"), started(), set_turn("m1"), completed("f1")]);
+    let mut driver = open(&steady);
+    steady.stop_on_request();
+    driver.wait_for(|event| matches!(event, ClientEvent::Disconnected));
+    assert_app_snapshots!(driver, "stopped_on_request");
+    assert_eq!(driver.app().steady_starts.get(), 0);
+
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('S'));
+    assert_eq!(driver.app().steady_starts.get(), 1);
+    assert_hides(&driver, "stopped on request");
+    assert_shows(&driver, "reconnecting");
+
+    driver.app_mut().not_started("no disk space");
+    assert_shows(&driver, "Steady stopped on request · C-Space S starts it");
+    assert_shows(&driver, "Steady wasn't started: no disk space");
+}
+
+#[test]
+fn a_focus_report_and_an_alt_chord_are_remembered_for_stead_doctor() {
+    let steady = FakeSteady::new();
+    Log::new(&steady).append([user("m1", "Go")]);
+    let mut driver = open(&steady);
+    let remembered = |driver: &AppDriver<SteadTui>| {
+        let state = driver.app().remembered();
+        (state.focus_reports_seen, state.alt_chords_seen)
+    };
+    assert_eq!(remembered(&driver), (false, false));
+
+    driver.focus(false);
+    assert_eq!(remembered(&driver), (true, false));
+    driver.key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT));
+    assert_eq!(remembered(&driver), (true, true));
+}
