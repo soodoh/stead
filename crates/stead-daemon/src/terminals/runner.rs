@@ -1088,10 +1088,16 @@ impl PtyRunner {
         let now = (self.context.clock)();
         self.record.attachable = false;
         let holder_id = self.holder_id.clone();
+        let exit_seq = self.exit_seq;
         let outcome = self.update_stored(move |tx, stored| {
             let exists = db_terminals::update_live(tx, stored, now)?;
             if exists {
                 holders::incompatible(tx, &holder_id, None)?;
+                // The write of the exit may have failed, and recovery takes the cursor of a
+                // Terminal stored as exited for its exit's.
+                if let Some(exit_seq) = exit_seq {
+                    holders::set_cursor(tx, &holder_id, exit_seq)?;
+                }
             }
             Ok(exists)
         });
