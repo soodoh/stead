@@ -97,7 +97,7 @@ impl SettingsFiles {
 
     /// Loads `text` as this Steady's `steady.toml`, matching overrides against Steady's known
     /// Projects.
-    pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
+    pub(crate) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
         let projects = self.projects();
         self.load_with_projects(text, &projects)
     }

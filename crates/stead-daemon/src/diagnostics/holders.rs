@@ -24,6 +24,7 @@ use super::Diagnostics;
 use super::processes::{self, Process};
 use crate::database::holders::{self, Holder};
 use crate::listener::peer_pid;
+use crate::paths::Paths;
 
 impl Diagnostics {
     /// The holders that Steady knows, in the order of their ids, and then the orphans. One that
@@ -106,22 +107,26 @@ impl Diagnostics {
 
     /// The holder sockets in the runtime directory, by the ids of their holders.
     fn sockets(&self) -> BTreeMap<String, PathBuf> {
-        // Where holders put their sockets.
-        let Ok(entries) = fs::read_dir(self.paths.runtime.join("h")) else {
-            return BTreeMap::new();
-        };
-        entries
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                let name = path.file_name()?.to_str()?.strip_suffix(".sock")?;
-                let id = HolderId::new(name).ok()?.as_str().to_owned();
-                is_socket(&path).then_some((id, path))
-            })
-            .collect()
+        holder_sockets(&self.paths)
     }
 }
 
-fn is_socket(path: &Path) -> bool {
+/// The holder sockets in `paths.runtime/h`, keyed by the ids of their holders.
+pub(crate) fn holder_sockets(paths: &Paths) -> BTreeMap<String, PathBuf> {
+    let Ok(entries) = fs::read_dir(paths.runtime.join("h")) else {
+        return BTreeMap::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?.strip_suffix(".sock")?;
+            let id = HolderId::new(name).ok()?.as_str().to_owned();
+            is_socket(&path).then_some((id, path))
+        })
+        .collect()
+}
+
+pub(crate) fn is_socket(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 

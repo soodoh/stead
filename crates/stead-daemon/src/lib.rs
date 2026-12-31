@@ -3,8 +3,10 @@
 //!
 //! - [`paths`]: where Steady keeps its files, by XDG or under `STEAD_HOME`;
 //! - [`serve`]: `steady serve`, the foreground daemon;
+//! - [`service`]: `steady service install|uninstall|status`, systemd/launchd user units;
 //! - [`lock`]: the single-instance lock;
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
+//! - [`stop`]: `steady stop [--all]`, clean shutdown with `stopped_on_request` and holder teardown;
 //! - [`hold`]: `steady hold`, which detaches a holder for one child;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`web`]: the network listener, with `/ws` and `/pair`;
@@ -79,10 +81,12 @@ pub mod projects;
 pub mod quota;
 pub mod random;
 pub mod serve;
+pub mod service;
 pub mod session;
 pub mod settings;
 pub mod start;
 pub mod startup;
+pub mod stop;
 pub mod t3_store;
 pub mod terminals;
 pub mod text_generation;

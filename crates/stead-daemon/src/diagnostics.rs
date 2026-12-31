@@ -21,9 +21,9 @@ use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
 
 pub mod cli;
-mod holders;
+pub(crate) mod holders;
 mod processes;
-mod systemd;
+pub(crate) mod systemd;
 
 /// What the diagnostics look at.
 pub struct Diagnostics {
@@ -111,6 +111,12 @@ impl Diagnostics {
     }
 }
 
+/// Loud warning shown by `steady doctor` and `steady service install` when systemd lingering is
+/// off on Linux.
+pub(crate) const LINGERING_OFF_WARNING: &str = "LINGERING IS OFF. Logging out removes $XDG_RUNTIME_DIR, and with it the sockets of \
+     the holders, so Steady can no longer reach your running agents and Terminals. Turn \
+     it on with: loginctl enable-linger $USER";
+
 /// What the user should fix, the gravest first.
 fn warnings(
     lingering: Option<bool>,
@@ -122,10 +128,7 @@ fn warnings(
     if lingering == Some(false) {
         warnings.push(warning(
             DoctorWarningKind::LingeringOff,
-            "LINGERING IS OFF. Logging out removes $XDG_RUNTIME_DIR, and with it the sockets of \
-             the holders, so Steady can no longer reach your running agents and Terminals. Turn \
-             it on with: loginctl enable-linger $USER"
-                .to_owned(),
+            LINGERING_OFF_WARNING.to_owned(),
         ));
     }
     if let Some(error) = settings_error {

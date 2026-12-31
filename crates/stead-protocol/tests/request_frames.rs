@@ -2,7 +2,6 @@
 //! error. Also of the record that says what is wrong with Steady's settings.
 
 use serde_json::{Value, json};
-use stead_protocol::ControlFrame;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
     ErrorCode, Outcome, Page, Request, RequestBody, RequestError, Response, ResponseBody,
@@ -12,6 +11,7 @@ use stead_protocol::settings::{
     SecretText, SettingsEdit, SettingsRevision, SettingsScope, SettingsStatus,
 };
 use stead_protocol::thread_log::ThreadId;
+use stead_protocol::{CloseReason, ControlFrame};
 
 /// Asserts that `frame` is exactly `golden` on the wire, both ways.
 fn assert_golden(frame: ControlFrame, golden: Value) {
@@ -453,4 +453,37 @@ fn a_response_carries_the_request_id_and_a_typed_error() {
             }),
         );
     }
+}
+
+#[test]
+fn steady_stop_and_close_frame_wire_shapes() {
+    assert_request(
+        RequestBody::SteadyStop { all: false },
+        true,
+        json!({ "type": "steady_stop" }),
+    );
+    assert_request(
+        RequestBody::SteadyStop { all: true },
+        true,
+        json!({ "type": "steady_stop", "all": true }),
+    );
+    assert_result(
+        ResponseBody::SteadyStopping,
+        json!({ "type": "steady_stopping" }),
+    );
+    assert_golden(
+        ControlFrame::Close {
+            reason: CloseReason::StoppedOnRequest,
+        },
+        json!({ "type": "close", "reason": "stopped_on_request" }),
+    );
+    // An unknown close reason from a newer Steady decodes as Unsupported.
+    let unknown: ControlFrame =
+        serde_json::from_value(json!({ "type": "close", "reason": "maintenance" })).unwrap();
+    assert_eq!(
+        unknown,
+        ControlFrame::Close {
+            reason: CloseReason::Unsupported,
+        }
+    );
 }

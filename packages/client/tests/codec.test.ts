@@ -177,6 +177,26 @@ describe("wire codec", () => {
 		});
 	});
 
+	test("decodes close frames and maps unknown reasons to unsupported", () => {
+		const stopped: ControlFrame = {
+			type: "close",
+			reason: "stopped_on_request",
+		};
+		expect(decodeFrame(JSON.stringify(stopped))).toEqual({
+			kind: "control",
+			frame: stopped,
+		});
+		expect(
+			decodeFrame(JSON.stringify({ type: "close", reason: "maintenance" })),
+		).toEqual({
+			kind: "control",
+			frame: { type: "close", reason: "unsupported" },
+		});
+		for (const broken of [{ type: "close" }, { type: "close", reason: 42 }]) {
+			expect(() => decodeFrame(JSON.stringify(broken))).toThrow(CodecError);
+		}
+	});
+
 	test("rejects a terminal_attached response without a size and a snapshot length", () => {
 		for (const result of [
 			{ type: "terminal_attached", snapshot_len: 1 },
