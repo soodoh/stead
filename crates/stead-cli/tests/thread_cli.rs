@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use stead_cli::build;
 use stead_protocol::project::{Project, ProjectId};
 use stead_protocol::request::{
-    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode, SearchItemKind,
-    ThreadSearchHit,
+    ErrorCode, MAX_MESSAGE_LEN, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
+    SearchItemKind, ThreadSearchHit,
 };
 use stead_protocol::stream::Stream;
 use stead_protocol::thread::{
@@ -969,6 +969,166 @@ fn list_filters_by_project_env_archived_and_pinned() {
     let out = world.stead(&["thread", "list", "--project", "p1", "--archived", "--json"]);
     assert_exit(&out, 0);
     assert_eq!(ids_of(&out), ["t3"]);
+}
+
+fn rewind_marker(seq: u64, id: &str, target: &str) -> Entry {
+    create(
+        seq,
+        None,
+        id,
+        json!({
+            "type": "rewind",
+            "rewind_id": id,
+            "target_item_id": target,
+        }),
+    )
+}
+
+fn mark_rewound(seq: u64, item_id: &str, rewind_id: &str) -> Entry {
+    patch(
+        seq,
+        None,
+        item_id,
+        json!({ "type": "mark_rewound", "rewind_id": rewind_id }),
+    )
+}
+
+#[test]
+fn wait_does_not_hang_after_mid_turn_rewind() {
+    // 1. Mid-Turn rewind leaves `TurnStarted(t1)` kept and marks `TurnFinished(t1)` rewound.
+    let world = World::new("thread-wait-rewind-idle");
+    world.append([
+        message(1, "m1", "Go"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+        assistant(4, "t1", "a1", "Partial"),
+        finished(5, "t1", completed()),
+        rewind_marker(6, "rw1", "a1"),
+        mark_rewound(7, "t1-finished", "rw1"),
+    ]);
+    let out = world.stead(&["thread", "wait", "--thread", THREAD, "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "thread_id": THREAD, "idle": true }));
+
+    // 2. Unattributed pre-rewind message before a Rewind marker (even without TurnFinished) must
+    //    not block `wait`.
+    let world = World::new("thread-wait-rewind-msg");
+    world.append([message(1, "m1", "Old"), rewind_marker(2, "rw1", "m1")]);
+    let out = world.stead(&["thread", "wait", "--thread", THREAD, "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "thread_id": THREAD, "idle": true }));
+
+    // 3. Rewind into `t1` followed by completed `t2` reports `t2`.
+    let world = World::new("thread-wait-rewind-later-turn");
+    world.append([
+        message(1, "m1", "Go"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+        assistant(4, "t1", "a1", "Partial"),
+        finished(5, "t1", completed()),
+        rewind_marker(6, "rw1", "a1"),
+        mark_rewound(7, "t1-finished", "rw1"),
+        message(8, "m2", "Again"),
+        started(9, "t2"),
+        set_turn(10, "t2", "m2"),
+        finished(11, "t2", completed()),
+    ]);
+    let out = world.stead(&["thread", "wait", "--thread", THREAD, "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "thread_id": THREAD,
+            "turn_id": "t2",
+            "outcome": { "type": "completed" },
+        })
+    );
+
+    // 4. Waiting message added after a Rewind marker is still tracked until its Turn finishes.
+    let world = World::new("thread-wait-rewind-waiting-msg");
+    world.append([
+        message(1, "m1", "Go"),
+        started(2, "t1"),
+        assistant(3, "t1", "a1", "Partial"),
+        finished(4, "t1", completed()),
+        rewind_marker(5, "rw1", "a1"),
+        mark_rewound(6, "t1-finished", "rw1"),
+        message(7, "m2", "Retry"),
+    ]);
+    let child = world
+        .command(&["thread", "wait", "--json"])
+        .env("STEAD_THREAD", THREAD)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    world
+        .steady
+        .wait_for_request(|body| matches!(body, RequestBody::Subscribe { .. }));
+    world.append([
+        started(8, "t2"),
+        set_turn(9, "t2", "m2"),
+        finished(10, "t2", completed()),
+    ]);
+    let out = child.wait_with_output().unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "thread_id": THREAD,
+            "turn_id": "t2",
+            "outcome": { "type": "completed" },
+        })
+    );
+}
+
+#[test]
+fn send_stdin_rejects_oversized_and_invalid_utf8_input_without_sending() {
+    let world = World::new("thread-send-stdin-limit");
+
+    // Place a 2-byte UTF-8 char across the MAX_MESSAGE_LEN boundary so the size check must run
+    // before UTF-8 decoding.
+    let mut oversized = vec![b'a'; MAX_MESSAGE_LEN - 1];
+    oversized.extend_from_slice("é".as_bytes());
+    assert_eq!(oversized.len(), MAX_MESSAGE_LEN + 1);
+
+    let mut child = world
+        .command(&["thread", "send", "-", "--thread", THREAD])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = thread::spawn(move || {
+        // The CLI stops reading after MAX_MESSAGE_LEN + 1 bytes, so broken pipe is expected.
+        let _ = stdin.write_all(&oversized);
+    });
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert_exit(&output, 2);
+    let err = stderr(&output);
+    assert!(err.contains("2 MiB"), "{err}");
+    assert!(!err.contains("UTF-8"), "{err}");
+    assert_eq!(world.bodies(), []);
+
+    let mut child = world
+        .command(&["thread", "send", "-", "--thread", THREAD])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&[0xff, 0xfe])
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_exit(&output, 2);
+    assert!(stderr(&output).contains("UTF-8"), "{}", stderr(&output));
+    assert_eq!(world.bodies(), []);
 }
 
 #[test]

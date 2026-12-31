@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::project::ProjectId;
-use stead_protocol::request::{MAX_ATTACHMENT_LEN, RequestBody, ResponseBody, SearchItemKind};
+use stead_protocol::request::{
+    MAX_ATTACHMENT_LEN, MAX_MESSAGE_LEN, RequestBody, ResponseBody, SearchItemKind,
+};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{
     AccessLevel, ModelOption, ModelOptionValue, THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND,
@@ -1327,9 +1329,11 @@ enum CurrentTurn {
 
 fn current_turn_state(items: &Items) -> CurrentTurn {
     let slice = items.as_slice();
+    // Any unscoped `TurnFinished` (even one later marked rewound by a mid-Turn Rewind) closes its
+    // `TurnId` permanently so the kept `TurnStarted` is never mistaken for an open Turn.
     let finished_turns: HashSet<&TurnId> = slice
         .iter()
-        .filter(|item| item.scope.is_none() && item.rewound_by.is_none())
+        .filter(|item| item.scope.is_none())
         .filter_map(|item| match item.kind {
             ItemKind::TurnFinished { .. } => item.turn_id.as_ref(),
             _ => None,
@@ -1350,13 +1354,15 @@ fn current_turn_state(items: &Items) -> CurrentTurn {
     }) {
         return CurrentTurn::Open(turn_id);
     }
-    let last_finished_pos = slice.iter().rposition(|item| {
+    let last_boundary_pos = slice.iter().rposition(|item| {
         item.scope.is_none()
-            && item.rewound_by.is_none()
-            && matches!(item.kind, ItemKind::TurnFinished { .. })
+            && matches!(
+                item.kind,
+                ItemKind::TurnFinished { .. } | ItemKind::Rewind { .. }
+            )
     });
-    let after_finished = last_finished_pos.map_or(0, |pos| pos + 1);
-    if let Some(item_id) = slice[after_finished..]
+    let after_boundary = last_boundary_pos.map_or(0, |pos| pos + 1);
+    if let Some(item_id) = slice[after_boundary..]
         .iter()
         .rev()
         .find(|item| item.rewound_by.is_none() && is_waiting_user_message(item))
@@ -1534,11 +1540,20 @@ fn format_thread_options(thread: &Thread, offered: &[ModelOption]) -> String {
 }
 
 fn read_stdin() -> Result<String, Failure> {
-    let mut text = String::new();
+    let limit = MAX_MESSAGE_LEN as u64 + 1;
+    let mut bytes = Vec::new();
     io::stdin()
-        .read_to_string(&mut text)
+        .lock()
+        .take(limit)
+        .read_to_end(&mut bytes)
         .map_err(|error| Failure::request(format!("can't read message from stdin: {error}")))?;
-    Ok(text)
+    if bytes.len() > MAX_MESSAGE_LEN {
+        return Err(Failure::request(format!(
+            "the message is larger than {MAX_MESSAGE_LEN} bytes (2 MiB)"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| Failure::request("the message from stdin is not valid UTF-8"))
 }
 
 fn confirm_delete(thread_id: &ThreadId) -> Result<bool, Failure> {
