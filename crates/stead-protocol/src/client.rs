@@ -552,9 +552,10 @@ impl ClientSession {
     }
 
     /// The transport dropped, or its owner closed it. Every request in flight on it stays
-    /// tracked and is re-sent on the next connection, every Thread log and Environment
-    /// index subscription resumes from its committed cursor, and every View of a Terminal is
-    /// attached again.
+    /// tracked and is re-sent on the next connection (except connection-scoped `view_activity` and
+    /// `view_close` requests, which clients send fresh after reconnect), every Thread log and
+    /// Environment index subscription resumes from its committed cursor, and every View of a
+    /// Terminal is attached again.
     pub fn disconnected(&mut self) {
         match self.state {
             State::Stopped => return,
@@ -571,9 +572,12 @@ impl ClientSession {
         self.next_wire_id = 1;
         self.in_flight.clear();
         // Frames not yet sent belonged to the old connection; what they asked for is
-        // re-sent on the next one. Events still stand.
+        // re-sent on the next one, except connection-scoped view reports that the app sends
+        // fresh after each reconnect. Events still stand.
         self.outputs
             .retain(|output| matches!(output, Output::Event(_)));
+        self.requests
+            .retain(|_, request| !is_connection_scoped_view_request(&request.body));
         // Subscriptions don't outlive the connection on the server, so neither does an
         // unsubscribe's wait.
         for subscription_id in std::mem::take(&mut self.closing).into_keys() {
@@ -684,6 +688,8 @@ impl ClientSession {
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
     /// An `attachment_upload` that fits in no frame is answered here, as the server would.
+    /// Connection-scoped `view_activity` and `view_close` requests are dropped instead of queued
+    /// while disconnected.
     /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log),
     /// [`subscribe_thread_log_tail`](Self::subscribe_thread_log_tail),
     /// [`subscribe_environment_index`](Self::subscribe_environment_index) and
@@ -701,6 +707,9 @@ impl ClientSession {
                     format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
                 )),
             });
+            return request_id;
+        }
+        if is_connection_scoped_view_request(&body) && self.state != State::Open {
             return request_id;
         }
         let request = TrackedRequest {
@@ -1317,6 +1326,15 @@ impl ClientSession {
     fn event(&mut self, event: ClientEvent) {
         self.outputs.push_back(Output::Event(event));
     }
+}
+
+/// Whether `body` holds for the current connection only and is sent anew by the client after
+/// reconnect rather than queued or replayed.
+fn is_connection_scoped_view_request(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::ViewActivity { .. } | RequestBody::ViewClose { .. }
+    )
 }
 
 /// Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself.

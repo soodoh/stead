@@ -19,6 +19,7 @@ use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::app::{App, AppInput, Effect, Exit, Launch, Mark, PaletteCommand, PopupPlace};
+use stead_cli::click_routing::ClickTarget;
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
@@ -63,6 +64,8 @@ pub struct SteadTui {
     _directory: Scratch,
     /// The web addresses it opened in the browser.
     pub opened: RefCell<Vec<String>>,
+    /// The activation tokens passed when raising the terminal app after clicks.
+    pub raised: RefCell<Vec<Option<String>>>,
     /// What it put on the clipboard.
     pub copied: RefCell<Vec<String>>,
     /// What it put on the clipboard for programs in Terminals.
@@ -89,6 +92,7 @@ impl SteadTui {
             config: RefCell::new(ConfigFile::open(directory.root.join("config.toml"))),
             _directory: directory,
             opened: RefCell::default(),
+            raised: RefCell::default(),
             copied: RefCell::default(),
             copied_for_programs: RefCell::default(),
             no_browser: None,
@@ -119,6 +123,10 @@ impl SteadTui {
                     self.opened.borrow_mut().push(url.to_owned());
                     Ok(())
                 }
+            },
+            raise_terminal: &|token| {
+                self.raised.borrow_mut().push(token.map(str::to_owned));
+                Ok(())
             },
             copy: &|text| {
                 self.copied.borrow_mut().push(text.to_owned());
@@ -383,6 +391,22 @@ impl AppDriver<SteadTui> {
     /// The web addresses that were opened in the browser.
     pub fn opened(&self) -> Vec<String> {
         self.app.opened.borrow().clone()
+    }
+
+    /// The activation tokens passed when raising the terminal app.
+    pub fn raised(&self) -> Vec<Option<String>> {
+        self.app.raised.borrow().clone()
+    }
+
+    /// Whether the outer terminal has sent any focus report.
+    pub fn seen_focus_report(&self) -> bool {
+        self.app.app.seen_focus_report()
+    }
+
+    /// Routes an explicit click target (such as a remote summary click).
+    pub fn handle_click_target(&mut self, target: ClickTarget, activation_token: Option<String>) {
+        let effects = self.app.app.handle_click_target(target, activation_token);
+        self.app.carry_out(effects, self.connection.client());
     }
 
     /// What was put on the clipboard.

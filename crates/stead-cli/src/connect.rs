@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection};
 use stead_protocol::Ulid;
 use stead_protocol::handshake::{Build, ClientKind};
+use stead_protocol::notification::CLICKS_CAPABILITY;
 
 pub use error::{ConnectError, format_build, format_rejection, rejection_exit_status};
 pub use launcher::{
@@ -131,6 +132,16 @@ impl LocalConnectConfig {
     /// Sets the protocol client configuration.
     pub fn with_client_config(mut self, client_config: ClientConfig) -> Self {
         self.client_config = client_config;
+        self
+    }
+
+    /// Advertises [`CLICKS_CAPABILITY`] in `hello.capabilities` so Steady delivers live and
+    /// buffered notification clicks to this client. Only the interactive TUI should call this;
+    /// one-off CLI commands omit it so they never consume a buffered click.
+    pub fn with_notification_clicks(mut self) -> Self {
+        self.client_config
+            .capabilities
+            .insert(CLICKS_CAPABILITY.to_owned());
         self
     }
 

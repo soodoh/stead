@@ -620,7 +620,8 @@ fn steady_learns_the_outer_terminals_colours_on_each_connection() {
     assert_eq!(sent(&light), 1);
 
     steady.disconnect_clients();
-    driver.wait_for(is_response);
+    driver.wait_for(|event| matches!(event, ClientEvent::Connected { .. }));
+    common::wait_for(|| (sent(&light) == 2).then_some(())).unwrap();
     assert_eq!((sent(&dark), sent(&light)), (1, 2));
 }
 

@@ -239,6 +239,9 @@ pub fn run_parsed(
     if !cli.auto_start_policy().allows_auto_start() {
         local_config.auto_start = AutoStartPolicy::NoAutoStart;
     }
+    if cli.command.is_none() {
+        local_config = local_config.with_notification_clicks();
+    }
     finish(connect_and_run(cli, local_config, stdout), stderr)
 }
 

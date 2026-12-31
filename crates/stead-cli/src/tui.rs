@@ -47,6 +47,8 @@ pub struct Outside<'a> {
     pub config: &'a RefCell<ConfigFile>,
     /// Opens a web address in the user's browser.
     pub open_url: &'a dyn Fn(&str) -> io::Result<()>,
+    /// Raises the terminal app after routing a notification click.
+    pub raise_terminal: &'a dyn Fn(Option<&str>) -> io::Result<()>,
     /// Puts text on the user's clipboard.
     pub copy: &'a dyn Fn(&str) -> io::Result<()>,
     /// Puts what a program in a Terminal copied on this clipboard of the user's.
@@ -66,6 +68,7 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         client_state,
         config,
         open_url,
+        raise_terminal,
         copy,
         copy_for_program,
     } = outside;
@@ -122,6 +125,9 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                 if let Err(error) = open_url(&url) {
                     app.not_opened(&error.to_string());
                 }
+            }
+            Effect::RaiseTerminal { activation_token } => {
+                let _ = raise_terminal(activation_token.as_deref());
             }
             Effect::Exit(exit) => return Some(exit),
         }
@@ -212,6 +218,7 @@ pub(crate) fn run(
         client_state: &client_state,
         config: &config,
         open_url: &|url| opener.open(url),
+        raise_terminal: &|token| opener.raise(token),
         // With OSC 52, which reaches the clipboard of the terminal's machine, also over SSH.
         copy: &|text| execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text)),
         copy_for_program: &|write| execute!(io::stdout(), copy_for_program(write)),

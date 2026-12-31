@@ -4104,7 +4104,19 @@ thread_id: ThreadId, } | { "type": "project",
 /**
  * The Project.
  */
-project_id: ProjectId, } | { "type": "unsupported" };
+project_id: ProjectId, } | { "type": "subagent", 
+/**
+ * The parent Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Subagent.
+ */
+subagent_id: SubagentId, } | { "type": "terminal", 
+/**
+ * The Terminal.
+ */
+terminal_id: TerminalId, } | { "type": "needs_you" } | { "type": "settings" } | { "type": "unsupported" };
 
 /**
  * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is

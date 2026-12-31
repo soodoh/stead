@@ -133,6 +133,8 @@ pub(crate) struct NeedsYouRecord {
     pub(crate) summary: Option<String>,
     /// The Thread it belongs to, if it belongs to one.
     pub(crate) thread_id: Option<ThreadId>,
+    /// The Run it belongs to, if it belongs to one.
+    pub(crate) run_id: Option<String>,
     pub(crate) created_at: Option<Timestamp>,
     /// The file that a settings error is in, on the Environment.
     pub(crate) file: Option<String>,

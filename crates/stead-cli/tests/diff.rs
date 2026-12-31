@@ -270,7 +270,7 @@ fn is_diff_response(event: &ClientEvent) -> bool {
             outcome: Outcome::Result(ResponseBody::ThreadDiff { .. }) | Outcome::Error(_),
             ..
         }
-    )
+    ) && !common::is_view_response(event)
 }
 
 #[track_caller]

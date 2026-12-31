@@ -1349,6 +1349,22 @@ pub enum ViewedObject {
         /// The Project.
         project_id: ProjectId,
     },
+    /// A Subagent's View within a Thread.
+    Subagent {
+        /// The parent Thread.
+        thread_id: ThreadId,
+        /// The Subagent.
+        subagent_id: SubagentId,
+    },
+    /// A Terminal's View.
+    Terminal {
+        /// The Terminal.
+        terminal_id: TerminalId,
+    },
+    /// The Needs you View.
+    NeedsYou,
+    /// The Settings View.
+    Settings,
     /// An object of a kind, or a page, that this build doesn't know. It still decodes, so that
     /// the request doesn't close the connection.
     Unsupported,
@@ -1369,6 +1385,15 @@ impl<'de> Deserialize<'de> for ViewedObject {
             Project {
                 project_id: ProjectId,
             },
+            Subagent {
+                thread_id: ThreadId,
+                subagent_id: SubagentId,
+            },
+            Terminal {
+                terminal_id: TerminalId,
+            },
+            NeedsYou,
+            Settings,
             #[serde(other)]
             Unsupported,
         }
@@ -1379,6 +1404,16 @@ impl<'de> Deserialize<'de> for ViewedObject {
             }
             Wire::Thread { thread_id } => Self::Thread { thread_id },
             Wire::Project { project_id } => Self::Project { project_id },
+            Wire::Subagent {
+                thread_id,
+                subagent_id,
+            } => Self::Subagent {
+                thread_id,
+                subagent_id,
+            },
+            Wire::Terminal { terminal_id } => Self::Terminal { terminal_id },
+            Wire::NeedsYou => Self::NeedsYou,
+            Wire::Settings => Self::Settings,
             Wire::Unsupported => Self::Unsupported,
         })
     }

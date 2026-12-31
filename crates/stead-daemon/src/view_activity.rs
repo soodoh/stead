@@ -465,4 +465,47 @@ mod tests {
         tracker.connection_closed(conn);
         assert_eq!(tracker.last_active(conn), None);
     }
+
+    #[test]
+    fn tracks_subagent_terminal_needs_you_and_settings_without_fetch_change_notifications() {
+        use stead_protocol::terminal::TerminalId;
+        use stead_protocol::thread_log::SubagentId;
+
+        let tracker = Arc::new(ViewActivityTracker::new());
+        let changes = Arc::new(AtomicUsize::new(0));
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        tracker.on_change({
+            let changes = Arc::clone(&changes);
+            move || {
+                changes.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tracker.on_look({
+            let looks = Arc::clone(&looks);
+            move |object| looks.lock().unwrap().push(object.clone())
+        });
+
+        let conn = ConnectionId::for_test(1);
+        for object in [
+            ViewedObject::Subagent {
+                thread_id: ThreadId::new("t-1"),
+                subagent_id: SubagentId::new("sub-1"),
+            },
+            ViewedObject::Terminal {
+                terminal_id: TerminalId::new("trm-1"),
+            },
+            ViewedObject::NeedsYou,
+            ViewedObject::Settings,
+        ] {
+            tracker.report(conn, object.clone(), false, ts(10), ts(10));
+            assert!(tracker.is_viewed(&object));
+            assert!(!tracker.is_focused(&object));
+            tracker.report(conn, object.clone(), true, ts(11), ts(11));
+            assert!(tracker.is_focused(&object));
+            tracker.close(conn, &object);
+            assert!(!tracker.is_viewed(&object));
+        }
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+        assert_eq!(looks.lock().unwrap().len(), 4);
+    }
 }

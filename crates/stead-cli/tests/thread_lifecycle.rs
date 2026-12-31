@@ -242,7 +242,7 @@ fn answered(driver: &mut Driver) {
                     ),
                 ..
             }
-        )
+        ) && !common::is_view_response(event)
     });
 }
 
@@ -535,7 +535,7 @@ fn the_files_of_a_refused_message_go_back_into_the_composer() {
                 outcome: Outcome::Error(_),
                 ..
             }
-        )
+        ) && !common::is_view_response(event)
     });
     assert_shows(&driver, "that file is gone");
     assert_shows(&driver, "a.png ━");

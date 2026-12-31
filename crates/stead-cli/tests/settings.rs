@@ -203,7 +203,7 @@ fn is_index(event: &ClientEvent) -> bool {
 }
 
 fn is_answer(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. })
+    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
 }
 
 fn project() -> ProjectKey {
