@@ -50,6 +50,8 @@ pub struct Steady {
     pub paired: Rc<RefCell<Vec<NewDevice>>>,
     /// Dedupe lookups observed by this Steady, recording `(principal, client_request_id)`.
     pub dedupe_lookups: Rc<RefCell<Vec<(Principal, UuidV7)>>>,
+    /// `(device_id, now)` observations from [`DeviceRegistry::device_seen`].
+    pub devices_seen: Rc<RefCell<Vec<(Ulid, Timestamp)>>>,
 }
 
 impl TerminalSource for Steady {
@@ -91,6 +93,10 @@ impl BuildMismatchPolicy for Steady {
 impl DeviceRegistry for Steady {
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
         self.devices.borrow().get(&device_id).copied()
+    }
+
+    fn device_seen(&mut self, device_id: Ulid, now: Timestamp) {
+        self.devices_seen.borrow_mut().push((device_id, now));
     }
 }
 

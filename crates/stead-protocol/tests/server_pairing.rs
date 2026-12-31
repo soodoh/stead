@@ -488,3 +488,87 @@ fn a_revoked_device_gets_its_answers_but_nothing_more_of_its_streams() {
     );
     assert_eq!(closed, closed_as_revoked());
 }
+
+#[test]
+fn device_seen_fires_on_authenticated_device_handshake_and_activity_only() {
+    let steady = Steady::default();
+    let device_id: Ulid = DEVICE_ID.parse().unwrap();
+    steady.devices.borrow_mut().insert(
+        device_id,
+        RegisteredDevice {
+            public_key: key().public_key(),
+            revoked: false,
+        },
+    );
+
+    // Failed signature does not record activity.
+    let mut bad = connect(&steady);
+    let bad_auth = Auth::Device {
+        device_id,
+        signature: key().sign_device_auth(
+            ENVIRONMENT_ID.parse().unwrap(),
+            &Nonce::from_bytes([0; Nonce::LEN]),
+            device_id,
+        ),
+    };
+    bad.handle_frame(Frame::Control(ControlFrame::Hello(hello(bad_auth))), at(10));
+    assert_eq!(drain(&mut bad), rejected(RejectReason::AuthFailed));
+    assert!(steady.devices_seen.borrow().is_empty());
+
+    // Valid device auth records activity at handshake time, and on later requests and stream input.
+    let mut session = connect(&steady);
+    let auth = Auth::Device {
+        device_id,
+        signature: key().sign_device_auth(ENVIRONMENT_ID.parse().unwrap(), &nonce(), device_id),
+    };
+    session.handle_frame(Frame::Control(ControlFrame::Hello(hello(auth))), at(100));
+    assert!(session.is_open());
+    session.handle_frame(
+        Frame::Control(ControlFrame::Request(Request {
+            id: 1,
+            client_request_id: None,
+            body: RequestBody::Ping,
+        })),
+        at(200),
+    );
+    session.handle_frame(
+        Frame::Stream {
+            stream_id: 1,
+            bytes: b"hi".to_vec(),
+        },
+        at(300),
+    );
+    assert_eq!(
+        *steady.devices_seen.borrow(),
+        [
+            (device_id, at(100)),
+            (device_id, at(200)),
+            (device_id, at(300))
+        ]
+    );
+
+    // A revoked Device sending a device request is closed without recording activity.
+    steady
+        .devices
+        .borrow_mut()
+        .get_mut(&device_id)
+        .unwrap()
+        .revoked = true;
+    session.handle_frame(
+        Frame::Control(ControlFrame::Request(Request {
+            id: 2,
+            client_request_id: None,
+            body: RequestBody::DevicesList,
+        })),
+        at(400),
+    );
+    assert!(!session.is_open());
+    assert_eq!(
+        *steady.devices_seen.borrow(),
+        [
+            (device_id, at(100)),
+            (device_id, at(200)),
+            (device_id, at(300))
+        ]
+    );
+}

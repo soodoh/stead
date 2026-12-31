@@ -2,6 +2,7 @@
 
 use std::io;
 
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::{Nonce, Timestamp, Ulid, UuidV7};
 use uuid::Uuid;
 
@@ -47,4 +48,11 @@ pub fn nonce() -> io::Result<Nonce> {
     let mut bytes = [0; Nonce::LEN];
     getrandom::fill(&mut bytes)?;
     Ok(Nonce::from_bytes(bytes))
+}
+
+/// A fresh pairing code: 40 random bits as 8 uppercase Crockford base32 characters.
+pub fn pairing_code() -> io::Result<PairingCode> {
+    let mut bytes = [0; PairingCode::ENTROPY_LEN];
+    getrandom::fill(&mut bytes)?;
+    Ok(PairingCode::from_bytes(bytes))
 }
