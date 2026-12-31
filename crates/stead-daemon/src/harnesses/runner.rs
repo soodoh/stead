@@ -1528,7 +1528,9 @@ fn apply_batch_with_auto_titles(
             return Ok(IngestTx::Aborted(current_process.adapter_state));
         }
     }
-    if !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping() {
+    let cleared_for_stop =
+        !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping();
+    if cleared_for_stop {
         // The adapter can still hold a message that the Stop ended, and the Harness mustn't get it
         // before its process is gone.
         batch.inputs.clear();
@@ -1542,14 +1544,16 @@ fn apply_batch_with_auto_titles(
         now,
         auto_titles,
     )?;
-    for text in attachment_notices {
-        crate::threads::add_notice(
-            tx,
-            thread_id,
-            stead_protocol::thread_log::NoticeLevel::Warning,
-            text,
-            now,
-        )?;
+    if !cleared_for_stop {
+        for text in attachment_notices {
+            crate::threads::add_notice(
+                tx,
+                thread_id,
+                stead_protocol::thread_log::NoticeLevel::Warning,
+                text,
+                now,
+            )?;
+        }
     }
     Ok(IngestTx::Committed(Box::new(batch), ref_syncs))
 }

@@ -400,7 +400,7 @@ fn embed_file(
     room: usize,
 ) -> io::Result<EmbedOutcome> {
     if shrink::is_supported(media_type) {
-        if !adapter_takes_image(adapter, media_type) {
+        if room <= AROUND_A_FILE || !adapter_takes_image(adapter, media_type) {
             return Ok(EmbedOutcome::LeaveAsPath);
         }
         let Some(contents) = read_bounded(path, MAX_ATTACHMENT_LEN)? else {

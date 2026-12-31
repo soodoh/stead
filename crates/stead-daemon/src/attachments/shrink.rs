@@ -84,9 +84,11 @@ fn format_for(media_type: &str) -> Option<(ImageFormat, &'static str)> {
     })
 }
 
-/// Decodes `bytes` as `media_type` on a worker thread with bounded memory, applies EXIF
-/// orientation, shrinks to fit within [`MAX_SIDE`] and [`MAX_IMAGE_BYTES`], and converts TIFF/BMP
-/// (or oversized PNG) to a format Harnesses accept.
+/// Decodes `bytes` as `media_type` on a dedicated `steady-image` worker thread (outside any DB
+/// lock; `Runner` itself runs on a per-Thread OS thread rather than a shared async runtime) with
+/// bounded memory, applies EXIF orientation, shrinks to fit within [`MAX_SIDE`] and
+/// [`MAX_IMAGE_BYTES`], and converts TIFF/BMP (or oversized PNG/WebP/GIF) to a format Harnesses
+/// accept. AVIF and HEIC are excluded because decoding them requires native C codecs.
 pub(crate) fn shrink(media_type: &str, bytes: Vec<u8>) -> Result<ShrunkImage, ShrinkError> {
     let Some((format, canonical)) = format_for(media_type) else {
         return Err(ShrinkError::new(format!(
@@ -150,33 +152,25 @@ fn shrink_sync(
     if image.width() > MAX_SIDE || image.height() > MAX_SIDE {
         image = image.resize(MAX_SIDE, MAX_SIDE, RESIZE_FILTER);
     }
-    match format {
-        ImageFormat::Jpeg => encode_as_jpeg(&image),
-        ImageFormat::WebP => {
-            let webp = encode_webp(&image)?;
-            if webp.len() <= MAX_IMAGE_BYTES {
-                Ok(ShrunkImage {
-                    media_type: "image/webp",
-                    bytes: webp,
-                })
-            } else {
-                encode_as_jpeg(&image)
-            }
-        }
+    let (encoded_type, encoded) = match format {
+        ImageFormat::Jpeg => return encode_as_jpeg(&image),
+        ImageFormat::WebP => ("image/webp", encode_webp(&image)?),
         ImageFormat::Png | ImageFormat::Gif | ImageFormat::Tiff | ImageFormat::Bmp => {
-            let png = encode_png(&image)?;
-            if png.len() <= MAX_IMAGE_BYTES {
-                Ok(ShrunkImage {
-                    media_type: "image/png",
-                    bytes: png,
-                })
-            } else {
-                encode_as_jpeg(&image)
-            }
+            ("image/png", encode_png(&image)?)
         }
-        other => Err(ShrinkError::new(format!(
-            "unsupported image format: {other:?}"
-        ))),
+        other => {
+            return Err(ShrinkError::new(format!(
+                "unsupported image format: {other:?}"
+            )));
+        }
+    };
+    if encoded.len() <= MAX_IMAGE_BYTES {
+        Ok(ShrunkImage {
+            media_type: encoded_type,
+            bytes: encoded,
+        })
+    } else {
+        encode_as_jpeg(&image)
     }
 }
 
@@ -331,6 +325,19 @@ mod tests {
         out
     }
 
+    /// IEEE 802.3 CRC-32 for PNG chunks.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = !0;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
     /// Builds a valid minimal PNG with an `eXIf` chunk carrying `orientation`.
     fn png_with_orientation(img: &RgbaImage, orientation: u16) -> Vec<u8> {
         let mut raw = Vec::new();
@@ -346,16 +353,7 @@ mod tests {
         let mut chunk = Vec::with_capacity(4 + tiff.len());
         chunk.extend_from_slice(b"eXIf");
         chunk.extend_from_slice(&tiff);
-        // IEEE 802.3 CRC-32 for the PNG chunk.
-        let mut crc: u32 = !0;
-        for &byte in &chunk {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        let crc = !crc;
+        let crc = crc32(&chunk);
         // Insert right after signature (8) + IHDR chunk (25).
         let at = 33;
         let mut out = Vec::with_capacity(raw.len() + 12 + tiff.len());
@@ -375,17 +373,10 @@ mod tests {
         ihdr.extend_from_slice(&width.to_be_bytes());
         ihdr.extend_from_slice(&height.to_be_bytes());
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-        let mut crc: u32 = !0;
-        for &byte in &ihdr {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
+        let crc = crc32(&ihdr);
         out.extend_from_slice(&13_u32.to_be_bytes());
         out.extend_from_slice(&ihdr);
-        out.extend_from_slice(&(!crc).to_be_bytes());
+        out.extend_from_slice(&crc.to_be_bytes());
         out.extend_from_slice(&0_u32.to_be_bytes());
         out.extend_from_slice(b"IEND\xae\x42\x60\x82");
         out
@@ -481,8 +472,9 @@ mod tests {
     }
 
     #[test]
-    fn tiff_and_bmp_are_converted_to_png() {
+    fn tiff_and_bmp_are_converted_and_fit_both_limits() {
         let img = RgbaImage::from_pixel(20, 10, Rgba([30, 140, 220, 255]));
+        let wide = RgbaImage::from_pixel(2400, 1200, Rgba([30, 140, 220, 255]));
         for (media_type, format) in [
             ("image/tiff", ImageFormat::Tiff),
             ("image/bmp", ImageFormat::Bmp),
@@ -492,7 +484,19 @@ mod tests {
             let decoded =
                 image::load_from_memory_with_format(&out.bytes, ImageFormat::Png).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (20, 10));
+
+            let out = shrink(media_type, encode_rgba(&wide, format)).unwrap();
+            assert_eq!(out.media_type, "image/png", "{media_type}");
+            let decoded =
+                image::load_from_memory_with_format(&out.bytes, ImageFormat::Png).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
         }
+
+        // High-entropy BMP whose PNG conversion exceeds 3.5 MB falls back to JPEG.
+        let noisy = noise_rgba(1200, 1200);
+        let out = shrink("image/bmp", encode_rgba(&noisy, ImageFormat::Bmp)).unwrap();
+        assert_eq!(out.media_type, "image/jpeg");
+        assert!(out.bytes.len() <= MAX_IMAGE_BYTES);
     }
 
     #[test]
@@ -518,6 +522,13 @@ mod tests {
         assert_eq!(out.media_type, "image/webp");
         let decoded = image::load_from_memory(&out.bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (2048, 1024));
+
+        // High-entropy WebP exceeding 3.5 MB falls back to JPEG.
+        let noisy_webp = encode_rgba(&noise_rgba(1200, 1200), ImageFormat::WebP);
+        assert!(noisy_webp.len() > MAX_IMAGE_BYTES);
+        let out = shrink("image/webp", noisy_webp).unwrap();
+        assert_eq!(out.media_type, "image/jpeg");
+        assert!(out.bytes.len() <= MAX_IMAGE_BYTES);
     }
 
     #[test]
