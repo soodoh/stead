@@ -104,6 +104,12 @@ const expectRemoved = (path: string): void => {
 	expect(() => lstatSync(path)).toThrow();
 };
 
+const expectDistinctPaths = (link: string, real: string): void => {
+	expect(link.length).toBeGreaterThan(0);
+	expect(real.length).toBeGreaterThan(0);
+	expect(real).not.toBe(link);
+};
+
 const envWithoutTmpdir = (
 	overrides: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> => {
@@ -182,7 +188,7 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				rmSync(prepared.cleanupDir, { recursive: true, force: true });
 			}
-			expect(() => lstatSync(prepared.tmpdir)).toThrow();
+			expectRemoved(prepared.tmpdir);
 			expect(existsSync(prepared.cleanupDir)).toBe(false);
 		} finally {
 			rmSync(longBase, { recursive: true, force: true });
@@ -219,9 +225,7 @@ test.skipIf(process.platform !== "linux")(
 		const [link = "", real = "", ...envLines] = result.stdout
 			.toString()
 			.split("\n");
-		expect(link.length).toBeGreaterThan(0);
-		expect(real.length).toBeGreaterThan(0);
-		expect(real).not.toBe(link);
+		expectDistinctPaths(link, real);
 		expect(envLines.some((line) => line.startsWith(`${MARKER_ENV_VAR}=`))).toBe(
 			false,
 		);
@@ -247,9 +251,7 @@ test.skipIf(process.platform !== "linux")(
 		);
 		expect(result.exitCode).toBe(42);
 		const [link = "", real = ""] = result.stdout.toString().split("\n");
-		expect(link.length).toBeGreaterThan(0);
-		expect(real.length).toBeGreaterThan(0);
-		expect(real).not.toBe(link);
+		expectDistinctPaths(link, real);
 		expectRemoved(link);
 		expectRemoved(real);
 	},
@@ -290,11 +292,9 @@ test.skipIf(process.platform !== "linux").each([
 			}
 			reader.releaseLock();
 			[link = "", real = ""] = output.trim().split("\t");
-			expect(link.length).toBeGreaterThan(0);
-			expect(real.length).toBeGreaterThan(0);
+			expectDistinctPaths(link, real);
 			expect(lstatSync(link).isSymbolicLink()).toBe(true);
 			expect(realpathSync(link)).toBe(real);
-			expect(real).not.toBe(link);
 			expect(existsSync(real)).toBe(true);
 
 			proc.kill(signal);

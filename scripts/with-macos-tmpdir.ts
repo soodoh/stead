@@ -31,6 +31,7 @@ const TARGET_TMPDIR_BYTES = 53;
 const DIR_PREFIX = "/tmp/stead-macos-tmpdir-sun-path-budget-check-";
 const SYMLINK_DIR_PREFIX = "stead-symlink-tmpdir-";
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const DEFAULT_ERROR_PREFIX = "with-macos-tmpdir";
 export const MARKER_ENV_VAR = "STEAD_NEXTEST_RUN_ID";
 const GRACE_PERIOD_MS = 500;
 const GRACE_POLL_MS = 25;
@@ -240,7 +241,7 @@ const spawnForwarded = async (
 	options: {
 		env: Record<string, string | undefined>;
 		errorPrefix: string;
-		afterExit?: () => Promise<boolean>;
+		afterExitShouldFail?: () => Promise<boolean>;
 	},
 ): Promise<number> => {
 	let receivedSignal: NodeJS.Signals | undefined;
@@ -266,7 +267,7 @@ const spawnForwarded = async (
 			stdio: ["inherit", "inherit", "inherit"],
 		});
 		const exitCode = await child.exited;
-		const failedCleanup = (await options.afterExit?.()) ?? false;
+		const failedCleanup = (await options.afterExitShouldFail?.()) ?? false;
 		if (receivedSignal !== undefined) {
 			return signalExitCode(receivedSignal);
 		}
@@ -296,7 +297,7 @@ export const runWithSurvivorCheck = async (
 	options: RunOptions = {},
 ): Promise<number> => {
 	const platform = options.platform ?? process.platform;
-	const errorPrefix = options.errorPrefix ?? "with-macos-tmpdir";
+	const errorPrefix = options.errorPrefix ?? DEFAULT_ERROR_PREFIX;
 	const marker = randomUUID();
 	const env = {
 		...(options.env ?? process.env),
@@ -305,7 +306,7 @@ export const runWithSurvivorCheck = async (
 	return spawnForwarded(command, {
 		env,
 		errorPrefix,
-		afterExit: () => cleanupSurvivors(marker, platform),
+		afterExitShouldFail: () => cleanupSurvivors(marker, platform),
 	});
 };
 
@@ -327,34 +328,28 @@ if (import.meta.main) {
 		);
 		process.exit(2);
 	}
-	if (symlink) {
-		const prepared = prepareSymlinkTmpdir(process.env);
-		const env =
-			prepared === undefined
-				? process.env
-				: { ...process.env, TMPDIR: prepared.tmpdir };
-		try {
-			process.exitCode = await spawnForwarded(command, {
-				env,
-				errorPrefix: "with-macos-tmpdir",
-			});
-		} finally {
-			if (prepared !== undefined) {
-				rmSync(prepared.cleanupDir, { recursive: true, force: true });
-			}
-		}
-	} else {
-		const createdDir = prepareTmpdir(process.env);
-		const env =
-			createdDir === undefined
-				? process.env
-				: { ...process.env, TMPDIR: createdDir };
-		try {
-			process.exitCode = await runWithSurvivorCheck(command, { env });
-		} finally {
-			if (createdDir !== undefined) {
-				rmSync(createdDir, { recursive: true, force: true });
-			}
+	const tmpdirSetup = symlink
+		? prepareSymlinkTmpdir(process.env)
+		: (() => {
+				const createdDir = prepareTmpdir(process.env);
+				return createdDir === undefined
+					? undefined
+					: { tmpdir: createdDir, cleanupDir: createdDir };
+			})();
+	const env =
+		tmpdirSetup === undefined
+			? process.env
+			: { ...process.env, TMPDIR: tmpdirSetup.tmpdir };
+	try {
+		process.exitCode = symlink
+			? await spawnForwarded(command, {
+					env,
+					errorPrefix: DEFAULT_ERROR_PREFIX,
+				})
+			: await runWithSurvivorCheck(command, { env });
+	} finally {
+		if (tmpdirSetup !== undefined) {
+			rmSync(tmpdirSetup.cleanupDir, { recursive: true, force: true });
 		}
 	}
 }
