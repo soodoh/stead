@@ -1354,17 +1354,11 @@ fn current_turn_state(items: &Items) -> CurrentTurn {
     }) {
         return CurrentTurn::Open(turn_id);
     }
-    let last_boundary_pos = slice.iter().rposition(|item| {
-        item.scope.is_none()
-            && matches!(
-                item.kind,
-                ItemKind::TurnFinished { .. } | ItemKind::Rewind { .. }
-            )
-    });
-    let after_boundary = last_boundary_pos.map_or(0, |pos| pos + 1);
-    if let Some(item_id) = slice[after_boundary..]
+    // A message without a Turn waits for one wherever it is in the log: a steer that the agent
+    // didn't read in time comes before the `TurnFinished` of the Turn it was sent to. The oldest
+    // one gets the next Turn.
+    if let Some(item_id) = slice
         .iter()
-        .rev()
         .find(|item| item.rewound_by.is_none() && is_waiting_user_message(item))
         .map(|item| item.id.clone())
     {

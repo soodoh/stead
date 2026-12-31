@@ -434,7 +434,7 @@ fn send_wait_follows_a_queued_message_until_its_turn_ends_or_it_is_cancelled() {
             .spawn()
             .unwrap();
         // It asks where the message is once it knows that it was queued.
-        world.steady.wait_for_request(|body| {
+        world.steady.wait_for_handled_request(|body| {
             let index = Stream::EnvironmentIndex { cursor: None };
             matches!(body, RequestBody::Subscribe { stream, .. } if *stream == index)
         });
@@ -1010,10 +1010,20 @@ fn wait_does_not_hang_after_mid_turn_rewind() {
     assert_exit(&out, 0);
     assert_eq!(json_of(&out), json!({ "thread_id": THREAD, "idle": true }));
 
-    // 2. Unattributed pre-rewind message before a Rewind marker (even without TurnFinished) must
-    //    not block `wait`.
+    // 2. Rewinding back to a completed Turn's user message keeps `m1` (with `turn_id` set) and
+    //    marks the rest of `t1` rewound; `wait` must report idle.
     let world = World::new("thread-wait-rewind-msg");
-    world.append([message(1, "m1", "Old"), rewind_marker(2, "rw1", "m1")]);
+    world.append([
+        message(1, "m1", "Old"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+        assistant(4, "t1", "a1", "Reply"),
+        finished(5, "t1", completed()),
+        rewind_marker(6, "rw1", "m1"),
+        mark_rewound(7, "t1-started", "rw1"),
+        mark_rewound(8, "a1", "rw1"),
+        mark_rewound(9, "t1-finished", "rw1"),
+    ]);
     let out = world.stead(&["thread", "wait", "--thread", THREAD, "--json"]);
     assert_exit(&out, 0);
     assert_eq!(json_of(&out), json!({ "thread_id": THREAD, "idle": true }));
@@ -1049,11 +1059,12 @@ fn wait_does_not_hang_after_mid_turn_rewind() {
     world.append([
         message(1, "m1", "Go"),
         started(2, "t1"),
-        assistant(3, "t1", "a1", "Partial"),
-        finished(4, "t1", completed()),
-        rewind_marker(5, "rw1", "a1"),
-        mark_rewound(6, "t1-finished", "rw1"),
-        message(7, "m2", "Retry"),
+        set_turn(3, "t1", "m1"),
+        assistant(4, "t1", "a1", "Partial"),
+        finished(5, "t1", completed()),
+        rewind_marker(6, "rw1", "a1"),
+        mark_rewound(7, "t1-finished", "rw1"),
+        message(8, "m2", "Retry"),
     ]);
     let child = world
         .command(&["thread", "wait", "--json"])
@@ -1064,11 +1075,11 @@ fn wait_does_not_hang_after_mid_turn_rewind() {
         .unwrap();
     world
         .steady
-        .wait_for_request(|body| matches!(body, RequestBody::Subscribe { .. }));
+        .wait_for_handled_request(|body| matches!(body, RequestBody::Subscribe { .. }));
     world.append([
-        started(8, "t2"),
-        set_turn(9, "t2", "m2"),
-        finished(10, "t2", completed()),
+        started(9, "t2"),
+        set_turn(10, "t2", "m2"),
+        finished(11, "t2", completed()),
     ]);
     let out = child.wait_with_output().unwrap();
     assert_exit(&out, 0);
@@ -1239,7 +1250,7 @@ fn wait_tracks_open_turn_and_reports_last_finished_or_idle() {
         .unwrap();
     world
         .steady
-        .wait_for_request(|body| matches!(body, RequestBody::Subscribe { .. }));
+        .wait_for_handled_request(|body| matches!(body, RequestBody::Subscribe { .. }));
     world.append([finished(4, "t1", failed())]);
     let out = child.wait_with_output().unwrap();
     assert_exit(&out, 1);
@@ -1257,7 +1268,8 @@ fn wait_tracks_open_turn_and_reports_last_finished_or_idle() {
     world.append([
         message(1, "m1", "Go"),
         started(2, "t1"),
-        finished(3, "t1", completed()),
+        set_turn(3, "t1", "m1"),
+        finished(4, "t1", completed()),
     ]);
     let out = world.stead(&["thread", "wait", "--thread", THREAD]);
     assert_exit(&out, 0);
@@ -1269,6 +1281,83 @@ fn wait_tracks_open_turn_and_reports_last_finished_or_idle() {
     let out = world.stead(&["thread", "wait", "--thread", THREAD, "--json"]);
     assert_exit(&out, 0);
     assert_eq!(json_of(&out), json!({ "thread_id": THREAD, "idle": true }));
+}
+
+#[test]
+fn wait_tracks_unread_steers_written_before_turn_finished() {
+    // 1. An unread steer written during `t1` stays waiting after `TurnFinished(t1)` until `t2`.
+    let world = World::new("thread-wait-unread-steer");
+    world.append([
+        message(1, "m1", "First"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+        message(4, "m2", "Follow-up steer"),
+        finished(5, "t1", completed()),
+    ]);
+    let child = world
+        .command(&["thread", "wait", "--json"])
+        .env("STEAD_THREAD", THREAD)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    world
+        .steady
+        .wait_for_handled_request(|body| matches!(body, RequestBody::Subscribe { .. }));
+    world.append([
+        started(6, "t2"),
+        set_turn(7, "t2", "m2"),
+        finished(8, "t2", failed()),
+    ]);
+    let out = child.wait_with_output().unwrap();
+    assert_exit(&out, 1);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "thread_id": THREAD,
+            "turn_id": "t2",
+            "outcome": { "type": "failed" },
+        })
+    );
+
+    // 2. When multiple unread steers wait, `wait` tracks the oldest FIFO message (`m2`), not `m3`.
+    let world = World::new("thread-wait-unread-steers-fifo");
+    world.append([
+        message(1, "m1", "First"),
+        started(2, "t1"),
+        set_turn(3, "t1", "m1"),
+        message(4, "m2", "First steer"),
+        message(5, "m3", "Second steer"),
+        finished(6, "t1", completed()),
+    ]);
+    let child = world
+        .command(&["thread", "wait", "--json"])
+        .env("STEAD_THREAD", THREAD)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    world
+        .steady
+        .wait_for_handled_request(|body| matches!(body, RequestBody::Subscribe { .. }));
+    world.append([
+        started(7, "t2"),
+        set_turn(8, "t2", "m2"),
+        finished(9, "t2", completed()),
+        started(10, "t3"),
+        set_turn(11, "t3", "m3"),
+        finished(12, "t3", failed()),
+    ]);
+    let out = child.wait_with_output().unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "thread_id": THREAD,
+            "turn_id": "t2",
+            "outcome": { "type": "completed" },
+        })
+    );
 }
 
 #[test]
