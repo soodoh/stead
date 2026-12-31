@@ -180,7 +180,12 @@ fn wait_for_index_record_absent(
 ) {
     let deadline = Instant::now() + PATIENCE;
     loop {
-        if terminal_record_from_index(client, index_sub, terminal_id).is_none() {
+        // Without a cursor, the snapshot hasn't arrived and a missing record says nothing.
+        if let Some((Some(_), records)) = client.environment_index(index_sub)
+            && records
+                .get(TERMINAL_RECORD_KIND, terminal_id.as_str())
+                .is_none()
+        {
             return;
         }
         let left = deadline.saturating_duration_since(Instant::now());
