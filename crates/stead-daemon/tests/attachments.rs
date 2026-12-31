@@ -8,11 +8,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use common::claude::{FakeClaude, Follower, on_profile, read_complete_stdin_log, says, turns};
+use common::claude::{
+    FakeClaude, Follower, on_profile, outcomes, read_complete_stdin_log, says, shape, turns,
+};
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for, write_script};
 use serde_json::{Value, json};
@@ -332,6 +334,27 @@ fn the_agent_gets_the_text_as_typed_and_then_the_files_in_order() {
     assert_eq!(claude_was_sent(&home).len(), 3);
 }
 
+/// How long [`files_that_do_not_fit_in_one_message_are_sent_as_paths`] waits for its Turn.
+/// Sending two 7 MiB files through the fake harness can exceed [`common::PATIENCE`] (25 s) under
+/// load; staying below nextest's 120 s limit lets a stuck wait fail with its own message.
+const LARGE_ATTACHMENT_PATIENCE: Duration = Duration::from_secs(90);
+
+/// Like [`Follower::wait_for_turns`], but waits up to `patience` instead of [`common::PATIENCE`].
+/// Kept local to this binary so unrelated integration tests are not pulled into `check:stress`.
+fn wait_for_turns_within(thread: &Follower, count: usize, patience: Duration) {
+    let deadline = Instant::now() + patience;
+    loop {
+        let items = thread.items();
+        if outcomes(&items).len() == count {
+            return;
+        }
+        let left = deadline.checked_duration_since(Instant::now());
+        if left.is_none_or(|left| thread.client.events().recv_timeout(left).is_err()) {
+            panic!("the end of the Turn never came: {:#?}", shape(&items));
+        }
+    }
+}
+
 #[test]
 fn files_that_do_not_fit_in_one_message_are_sent_as_paths() {
     let home = Home::new();
@@ -348,7 +371,7 @@ fn files_that_do_not_fit_in_one_message_are_sent_as_paths() {
         upload(&thread.client, "b.pdf", &pdf(2)),
     );
     send(&thread, "[a.pdf] [b.pdf]", &[&first, &second]);
-    thread.wait_for_turns(1);
+    wait_for_turns_within(&thread, 1, LARGE_ATTACHMENT_PATIENCE);
     let sent = claude_was_sent(&home);
     assert_eq!(sent[1]["type"], "document");
     let path = path_of(&thread.client, &second).unwrap();
