@@ -5,7 +5,7 @@
 
 use ratatui::layout::Size;
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{ItemKind, Items};
+use stead_protocol::thread_log::{ItemId, ItemKind, Items};
 
 use super::open_thread::Sought;
 use super::pointer::WHEEL_LINES;
@@ -15,6 +15,16 @@ use crate::render;
 use crate::render::conversation::{self, Placed};
 use crate::render::folding::{BlockId, Level};
 use crate::text::{counted, printable};
+
+/// The items of the block under the cursor.
+pub(super) enum BlockItems {
+    /// The block is one item's.
+    One(ItemId),
+    /// The block folds these.
+    Many(Vec<ItemId>),
+    /// The block is a pull request's card, which is no item.
+    Card,
+}
 
 /// The most lines of output that a key sets. `config.toml` can have more.
 const MOST_OUTPUT_LINES: u16 = 50;
@@ -83,6 +93,20 @@ impl App {
         let mut screen = self.screen();
         let at = self.cursor_on(&screen)?;
         Some(screen.blocks.swap_remove(at))
+    }
+
+    /// The items of the block that has the cursor.
+    pub(super) fn block_items(&self) -> Option<BlockItems> {
+        let block = self.block_at_cursor()?.id;
+        match block.level {
+            Level::Item => Some(BlockItems::One(block.item)),
+            Level::Turn | Level::Calls => {
+                let mut items = conversation::inside(&self.view(), &block);
+                items.push(block.item);
+                Some(BlockItems::Many(items))
+            }
+            Level::PullRequest => Some(BlockItems::Card),
+        }
     }
 
     pub(super) fn put_cursor_on(&mut self, block: BlockId) {
@@ -256,6 +280,10 @@ impl App {
             return self.scroll_down(WHEEL_LINES);
         }
         let Some(next) = at.checked_sub(1).map(|at| &screen.blocks[at]) else {
+            // The last card is as far down as it goes.
+            if screen.blocks[at].id.level == Level::PullRequest {
+                return;
+            }
             return self.last_block();
         };
         self.set_cursor(Some(next.id.clone()));
@@ -295,16 +323,18 @@ impl App {
     }
 
     /// Opens the block that has the cursor by one level, or folds it. A Subagent opens in its own
-    /// View.
-    pub(super) fn open_or_fold_block(&mut self) {
-        let Some(block) = self.block_at_cursor() else {
-            return;
-        };
+    /// View, and a pull request's card in the browser.
+    pub(super) fn open_or_fold_block(&mut self) -> Option<Effect> {
+        let block = self.block_at_cursor()?;
+        if block.id.level == Level::PullRequest {
+            return Some(Effect::OpenUrl(block.id.item.as_str().to_owned()));
+        }
         if self.is_subagent(&block.id) {
             self.open_subagent(block.id);
         } else if let Some(open) = block.open {
             self.set_open(block.id, !open);
         }
+        None
     }
 
     /// Scrolls so that the row with this many rows from it on is on the screen, about halfway

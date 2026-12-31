@@ -47,6 +47,23 @@ pub(crate) fn is_pre_work_turn_item(kind: &ItemKind) -> bool {
     )
 }
 
+/// Whether the item is something that the agent did in a Turn, after which the files may not be
+/// as they were when it started.
+pub(crate) fn is_agent_work(item: &Item) -> bool {
+    item.scope.is_none()
+        && matches!(
+            item.kind,
+            ItemKind::AssistantMessage { .. }
+                | ItemKind::Reasoning { .. }
+                | ItemKind::ToolCall { .. }
+                | ItemKind::ApprovalRequest { .. }
+                | ItemKind::Question { .. }
+                | ItemKind::Plan { .. }
+                | ItemKind::TodoList { .. }
+                | ItemKind::SubagentStarted { .. }
+        )
+}
+
 /// Summary returned by [`cleanup_thread_refs`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -388,6 +405,25 @@ pub fn resolve_rewind_checkpoint(
         }
     }
     Ok(None)
+}
+
+/// The checkpoint of the files as they were when the message at `items[message_pos]` was sent:
+/// the `start` checkpoint of the Turn that it opened. There is none for a message that steered a
+/// Turn which had done some work, or that no Turn took.
+pub fn resolve_checkpoint_before(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    items: &[Item],
+    message_pos: usize,
+) -> rusqlite::Result<Option<CheckpointRef>> {
+    let Some(turn_id) = &items[message_pos].turn_id else {
+        return Ok(None);
+    };
+    let mut before = items[..message_pos].iter();
+    if before.any(|item| item.turn_id.as_ref() == Some(turn_id) && is_agent_work(item)) {
+        return Ok(None);
+    }
+    turn_start_ref(connection, thread_id, items, turn_id)
 }
 
 fn turn_start_ref(

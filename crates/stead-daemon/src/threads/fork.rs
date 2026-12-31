@@ -452,7 +452,7 @@ fn requires_own_anchor(kind: &ItemKind) -> bool {
 }
 
 /// Whether `kind` represents conversation or Turn content recorded in the Harness session.
-fn is_conversation_item(kind: &ItemKind) -> bool {
+pub(super) fn is_conversation_item(kind: &ItemKind) -> bool {
     matches!(
         kind,
         ItemKind::TurnStarted { .. }

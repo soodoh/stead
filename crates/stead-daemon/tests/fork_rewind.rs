@@ -15,7 +15,7 @@ use common::{Home, outcome, wait_for};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, HoldSpec, ModelOptionSpec, Scenario, TurnSpec};
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RewindMode};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::thread::{
     AccessLevel, ModelOptionValue, ThreadOptions, ThreadParent, ThreadState,
 };
@@ -906,4 +906,88 @@ fn rewind_followed_by_fresh_session_does_not_leak_rewind_command() {
         pi.prompts().last().map(String::as_str),
         Some("P3 after fresh")
     );
+}
+
+#[test]
+fn rewind_before_the_first_message_keeps_nothing_and_starts_a_new_session() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["Reply 1", "Reply 2"]));
+    let _steady = home.start(options(&home));
+
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    thread.send("Second");
+    let items = thread.wait_for_turns(2);
+    let first = find_user(&items, "First");
+    let rewind_before = |item_id: &ItemId| {
+        let request = thread.client.request(RequestBody::ThreadRewindBefore {
+            thread_id: thread.thread_id.clone(),
+            item_id: item_id.clone(),
+            mode: RewindMode::ConversationOnly,
+        });
+        outcome(&thread.client, request)
+    };
+
+    // Only a message of the Thread can be rewound to before.
+    assert!(matches!(
+        rewind_before(&find_assistant(&items, "Reply 1").id),
+        Outcome::Error(err) if err.code == ErrorCode::InvalidItem
+    ));
+    assert!(matches!(
+        rewind_before(&ItemId::new("no-such-item")),
+        Outcome::Error(err) if err.code == ErrorCode::UnknownItem
+    ));
+
+    let Outcome::Result(ResponseBody::ThreadRewound { rewind_id }) = rewind_before(&first.id)
+    else {
+        panic!("the Thread wasn't rewound");
+    };
+    // Every item goes, and each gets its patch after the marker.
+    thread.wait_until("rewind patches applied", |items| {
+        let is_marker = |item: &Item| matches!(item.kind, ItemKind::Rewind { .. });
+        items.iter().any(is_marker)
+            && items
+                .iter()
+                .all(|item| is_marker(item) || item.rewound_by.as_ref() == Some(&rewind_id))
+    });
+    assert!(matches!(
+        rewind_before(&first.id),
+        Outcome::Error(err) if err.code == ErrorCode::InvalidItem
+    ));
+
+    home.wait_for_no_process();
+    claude.script(&turns(&["Reply 3"]));
+    thread.send("First, again");
+    let items = thread.wait_for_turns(3);
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 2, "{launches:#?}");
+    assert_eq!(
+        session_after(&launches[1].1, "--resume"),
+        None,
+        "{launches:#?}"
+    );
+    assert!(handoffs(&items).is_empty(), "{:#?}", shape(&items));
+    assert_eq!(find_user(&items, "First, again").session_index, 1);
+    assert_eq!(
+        claude.received().last().map(String::as_str),
+        Some("First, again")
+    );
+
+    // All that is kept now is the marker of the Rewind, so there is still nothing to hand off.
+    let again = find_user(&items, "First, again");
+    let request = thread.client.request(RequestBody::ThreadRewindBefore {
+        thread_id: thread.thread_id.clone(),
+        item_id: again.id,
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(
+        outcome(&thread.client, request),
+        Outcome::Result(ResponseBody::ThreadRewound { .. })
+    ));
+    home.wait_for_no_process();
+    claude.script(&turns(&["Reply 4"]));
+    thread.send("First, once more");
+    let items = thread.wait_for_turns(4);
+    assert!(handoffs(&items).is_empty(), "{:#?}", shape(&items));
 }

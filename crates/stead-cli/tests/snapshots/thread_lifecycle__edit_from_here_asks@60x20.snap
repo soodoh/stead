@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/thread_lifecycle.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"╭ Edit from here ──────────────────────────────────────────╮"
+"│› Conversation only                                       │"
+"│  Files too                                               │"
+"╰ Enter rewinds · Esc keeps it ────────────────────────────╯"
+"┃                                                           "
+"┃  The build is fixed.                                      "
+"┃                                                           "
+"█                               ╭──────────────────────────╮"
+"█                               │ Now add tests            │"
+"█                               │ attached: shot.png       │"
+"█                               │ attached: /tmp/notes.txt │"
+"█                               ╰──────────────────────────╯"
+"┃                                                           "
+"┃  Tests are added.                                         "
+"┃                                                           "
+"────────────────────────────────────────────────────────────"
+" ›                                                          "
+" connected · idle                                           "
+" stead  ● local  1/1   1 󰍪                          F1 keys "
