@@ -118,10 +118,27 @@ const envWithoutTmpdir = (
 	return { ...env, ...overrides };
 };
 
-const expectCreatedTmpdir = (dir: string): void => {
-	expect(dir.startsWith("/tmp/")).toBe(true);
-	expect(dir.endsWith("/")).toBe(true);
-	expect(Buffer.byteLength(dir, "utf8")).toBe(53);
+const expectTmpdirShape = (link: string, real: string): void => {
+	expect(link.startsWith("/tmp/")).toBe(true);
+	expect(link.endsWith("/")).toBe(true);
+	expect(Buffer.byteLength(link, "utf8")).toBe(53);
+	expect(real.startsWith("/tmp/")).toBe(true);
+	expect(real.endsWith("/")).toBe(true);
+	expect(Buffer.byteLength(real, "utf8")).toBe(61);
+	expect(real).not.toBe(link);
+};
+
+const expectCreatedTmpdir = (link: string): string => {
+	const linkPath = link.slice(0, -1);
+	expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+	const real = `${realpathSync(link)}/`;
+	expectTmpdirShape(link, real);
+	return real;
+};
+
+const expectTmpdirRemoved = (link: string, real: string): void => {
+	expectRemoved(link.slice(0, -1));
+	expectRemoved(real.slice(0, -1));
 };
 
 test("passes TMPDIR through unchanged on non-Linux platforms", () => {
@@ -138,25 +155,26 @@ test("passes TMPDIR through unchanged on Linux when it is at least 53 bytes", ()
 	expect(prepareTmpdir({ TMPDIR: longer }, "linux")).toBeUndefined();
 });
 
-test.each([
+test.skipIf(process.platform !== "linux").each([
 	["unset", {}],
 	["empty", { TMPDIR: "" }],
 	["short", { TMPDIR: "/tmp" }],
 	["52 bytes", { TMPDIR: `/${"a".repeat(51)}` }],
 ])(
-	"creates a fresh 53-byte /tmp directory on Linux when TMPDIR is %s",
+	"creates a fresh 53-byte /tmp symlink to a 61-byte directory on Linux when TMPDIR is %s",
 	(_, env) => {
-		const createdDir = prepareTmpdir(env, "linux");
+		const prepared = prepareTmpdir(env, "linux");
+		expect(prepared).toBeDefined();
+		if (prepared === undefined) return;
+		let real = "";
 		try {
-			expect(createdDir).toBeDefined();
-			const dir = createdDir ?? "";
-			expectCreatedTmpdir(dir);
-			expect(existsSync(dir)).toBe(true);
+			real = expectCreatedTmpdir(prepared.tmpdir);
+			expect(existsSync(prepared.tmpdir)).toBe(true);
+			expect(existsSync(real)).toBe(true);
 		} finally {
-			if (createdDir !== undefined) {
-				rmSync(createdDir, { recursive: true, force: true });
-			}
+			rmSync(prepared.cleanupDir, { recursive: true, force: true });
 		}
+		expectTmpdirRemoved(prepared.tmpdir, real);
 	},
 );
 
@@ -315,27 +333,30 @@ test.skipIf(process.platform !== "linux").each([
 );
 
 test.skipIf(process.platform !== "linux")(
-	"CLI creates a 53-byte TMPDIR for the child and removes it on exit 0",
+	"CLI creates a 53-byte symlink TMPDIR resolving to a 61-byte target with the nextest marker and removes both on exit 0",
 	() => {
+		const env = envWithoutTmpdir();
+		delete env[MARKER_ENV_VAR];
 		const result = Bun.spawnSync(
 			[
 				process.execPath,
 				SCRIPT,
 				"sh",
 				"-c",
-				'printf "%s" "$TMPDIR" && test -d "$TMPDIR" && touch "$TMPDIR/marker"',
+				`test -L "\${TMPDIR%/}" && test -d "$TMPDIR" && printenv ${MARKER_ENV_VAR} >/dev/null && touch "$TMPDIR/marker" && printf "%s\\n%s/" "$TMPDIR" "$(readlink -f "$TMPDIR")"`,
 			],
-			{ env: envWithoutTmpdir() },
+			{ env },
 		);
+		expect(result.stderr.toString()).toBe("");
 		expect(result.exitCode).toBe(0);
-		const createdDir = result.stdout.toString();
-		expectCreatedTmpdir(createdDir);
-		expect(existsSync(createdDir)).toBe(false);
+		const [link = "", real = ""] = result.stdout.toString().split("\n");
+		expectTmpdirShape(link, real);
+		expectTmpdirRemoved(link, real);
 	},
 );
 
 test.skipIf(process.platform !== "linux")(
-	"CLI preserves non-zero exit code and removes TMPDIR on failure",
+	"CLI preserves non-zero exit code and removes link and target on failure",
 	() => {
 		const result = Bun.spawnSync(
 			[
@@ -343,27 +364,31 @@ test.skipIf(process.platform !== "linux")(
 				SCRIPT,
 				"sh",
 				"-c",
-				'printf "%s" "$TMPDIR" && touch "$TMPDIR/marker" && exit 42',
+				`test -L "\${TMPDIR%/}" && touch "$TMPDIR/marker" && printf "%s\\n%s/" "$TMPDIR" "$(readlink -f "$TMPDIR")" && exit 42`,
 			],
 			{ env: envWithoutTmpdir() },
 		);
 		expect(result.exitCode).toBe(42);
-		const createdDir = result.stdout.toString();
-		expectCreatedTmpdir(createdDir);
-		expect(existsSync(createdDir)).toBe(false);
+		const [link = "", real = ""] = result.stdout.toString().split("\n");
+		expectTmpdirShape(link, real);
+		expectTmpdirRemoved(link, real);
 	},
 );
 
-test.skipIf(process.platform !== "linux")(
-	"CLI forwards SIGTERM and removes TMPDIR before exiting",
-	async () => {
+test.skipIf(process.platform !== "linux").each([
+	["SIGINT", 130],
+	["SIGTERM", 143],
+	["SIGHUP", 129],
+] as const)(
+	"CLI forwards %s and removes link and target before exiting",
+	async (signal, expectedExitCode) => {
 		const proc = Bun.spawn(
 			[
 				process.execPath,
 				SCRIPT,
 				"sh",
 				"-c",
-				'printf "%s\\n" "$TMPDIR"; exec sleep 30',
+				'printf "%s\\t%s/\\n" "$TMPDIR" "$(readlink -f "$TMPDIR")"; exec sleep 30',
 			],
 			{
 				env: envWithoutTmpdir(),
@@ -371,23 +396,33 @@ test.skipIf(process.platform !== "linux")(
 				stderr: "inherit",
 			},
 		);
-		const reader = proc.stdout.getReader();
-		const decoder = new TextDecoder();
-		let output = "";
-		while (!output.includes("\n")) {
-			const chunk = await reader.read();
-			if (chunk.done) break;
-			output += decoder.decode(chunk.value, { stream: true });
-		}
-		reader.releaseLock();
-		const createdDir = output.trim();
-		expectCreatedTmpdir(createdDir);
-		expect(existsSync(createdDir)).toBe(true);
+		try {
+			const reader = proc.stdout.getReader();
+			const decoder = new TextDecoder();
+			let output = "";
+			while (!output.includes("\n")) {
+				const chunk = await reader.read();
+				if (chunk.done) break;
+				output += decoder.decode(chunk.value, { stream: true });
+			}
+			reader.releaseLock();
+			const [link = "", real = ""] = output.trim().split("\t");
+			expect(expectCreatedTmpdir(link)).toBe(real);
+			expect(existsSync(real)).toBe(true);
 
-		proc.kill("SIGTERM");
-		const exitCode = await proc.exited;
-		expect(exitCode).toBe(143);
-		expect(existsSync(createdDir)).toBe(false);
+			proc.kill(signal);
+			const exitCode = await proc.exited;
+			expect(exitCode).toBe(expectedExitCode);
+			expectTmpdirRemoved(link, real);
+		} finally {
+			if (proc.exitCode === null) {
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
 	},
 );
 
@@ -411,7 +446,7 @@ test("CLI passes an already-long TMPDIR through unchanged without removing it", 
 });
 
 test.skipIf(process.platform !== "linux")(
-	"CLI limits Rust std::env::temp_dir() Unix socket paths to 54 relative bytes on Linux",
+	"CLI limits Rust std::env::temp_dir() Unix socket paths to 54 relative bytes (46 canonical) on Linux",
 	() => {
 		const buildDir = mkdtempSync(join(tmpdir(), "stead-sun-path-probe-"));
 		try {
@@ -431,7 +466,24 @@ fn main() {
     let too_long = base.join("a".repeat(55));
     let err = UnixListener::bind(&too_long).expect_err("55-byte relative path should fail");
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "unexpected error: {err:?}");
+
+    let canonical = base.canonicalize().expect("canonicalize temp_dir");
+    let ok_canonical = canonical.join("a".repeat(46));
+    let _canonical_listener =
+        UnixListener::bind(&ok_canonical).expect("46-byte canonical relative path should bind");
+    std::fs::remove_file(&ok_canonical).expect("remove 46-byte canonical socket");
+
+    let too_long_canonical = canonical.join("a".repeat(47));
+    let err_canonical = UnixListener::bind(&too_long_canonical)
+        .expect_err("47-byte canonical relative path should fail");
+    assert_eq!(
+        err_canonical.kind(),
+        ErrorKind::InvalidInput,
+        "unexpected error: {err_canonical:?}"
+    );
+
     println!("{}", base.display());
+    println!("{}/", canonical.display());
 }
 `,
 			);
@@ -446,9 +498,9 @@ fn main() {
 			});
 			expect(run.stderr.toString()).toBe("");
 			expect(run.exitCode).toBe(0);
-			const createdDir = run.stdout.toString().trim();
-			expect(Buffer.byteLength(createdDir, "utf8")).toBe(53);
-			expect(existsSync(createdDir)).toBe(false);
+			const [link = "", real = ""] = run.stdout.toString().trim().split("\n");
+			expectTmpdirShape(link, real);
+			expectTmpdirRemoved(link, real);
 		} finally {
 			rmSync(buildDir, { recursive: true, force: true });
 		}
