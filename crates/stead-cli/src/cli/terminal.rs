@@ -21,7 +21,7 @@ use stead_protocol::thread_log::ThreadId;
 use super::link::{Failure, Link, report_outcome, unexpected_response, write_json, write_line};
 use super::thread::{THREAD_VARIABLE, Target, absolute, confirm};
 use super::{Cli, ExitStatus};
-use crate::text::one_line;
+use crate::text::{one_line, shell_quoted};
 
 /// The verbs on Terminals.
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
@@ -238,29 +238,16 @@ fn command_line(words: &[String]) -> String {
     quoted.join(" ")
 }
 
-/// `word` as one word that POSIX shells and fish read alike.
+/// `word` for a command line, in quotes unless a shell would read it as written without them.
 fn shell_word(word: &str, is_program: bool) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-./:,@+=".contains(c);
     // A shell takes `A=b` for an assignment where the program goes, and zsh expands a leading `=`.
     let is_special = word.starts_with('=') || (is_program && word.contains('='));
     if !word.is_empty() && !is_special && word.chars().all(is_plain) {
-        return word.to_owned();
+        word.to_owned()
+    } else {
+        shell_quoted(word)
     }
-    let mut quoted = String::from("'");
-    for c in word.chars() {
-        match c {
-            // Both leave the quotes for these. Between them, fish would take a backslash to
-            // escape what follows it.
-            '\'' | '\\' => {
-                quoted.push_str("'\\");
-                quoted.push(c);
-                quoted.push('\'');
-            }
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 fn list(
