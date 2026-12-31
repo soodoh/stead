@@ -1,7 +1,12 @@
 #!/usr/bin/env bun
-// Runs a command on Linux with a 53-byte TMPDIR (ending in `/`) when TMPDIR is unset or shorter,
-// matching macOS's 54-byte remaining sockaddr_un.sun_path budget (Linux 107 - 53 = 54 vs macOS
-// 103 - 49 = 54). Leaves TMPDIR unchanged on non-Linux platforms or when it is already >= 53 bytes.
+// Runs a command on Linux with TMPDIR set to a 53-byte symlink (ending in `/`) pointing to a
+// 61-byte directory (ending in `/`) when TMPDIR is unset or shorter. That matches macOS's
+// sockaddr_un.sun_path budgets both as set and after symlink resolution (`/var -> /private/var`,
+// which adds 8 bytes):
+//   - As set:   Linux 107 - 53 = 54 vs macOS 103 - 49 = 54
+//   - Resolved: Linux 107 - 61 = 46 vs macOS 103 - 57 = 46
+// Leaves TMPDIR unchanged on non-Linux platforms or when it is already >= 53 bytes. Removes both
+// the link and its target afterwards.
 //
 // Also marks the child environment with a unique `STEAD_NEXTEST_RUN_ID` in default mode. On Linux,
 // after the command exits (or is stopped by a handled signal), scans `/proc/*/environ` for
@@ -27,8 +32,14 @@ import { constants as osConstants } from "node:os";
 import { join, resolve } from "node:path";
 
 const TARGET_TMPDIR_BYTES = 53;
-// "/tmp/" (5) + 41 bytes + mkdtempSync suffix (6) + trailing "/" (1) = 53 bytes.
-const DIR_PREFIX = "/tmp/stead-macos-tmpdir-sun-path-budget-check-";
+const TARGET_REAL_TMPDIR_BYTES = 61;
+// "/tmp/stead-macos-tmpdir-" (24) + mkdtempSync suffix (6) = 30 bytes.
+const CONTAINER_PREFIX = "/tmp/stead-macos-tmpdir-";
+// "/tmp/stead-macos-tmpdir-XXXXXX/" (31) + 21 + trailing "/" (1) = 53 bytes.
+const LINK_NAME = "sun-path-budget-check";
+// "/tmp/stead-macos-tmpdir-XXXXXX/" (31) + 29 + trailing "/" (1) = 61 bytes.
+// Matches macOS's `/private` prefix adding 8 bytes (57 - 49 = 61 - 53 = 8).
+const TARGET_NAME = "sun-path-budget-check-private";
 const SYMLINK_DIR_PREFIX = "stead-symlink-tmpdir-";
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const DEFAULT_ERROR_PREFIX = "with-macos-tmpdir";
@@ -51,14 +62,21 @@ export interface RunOptions {
 	errorPrefix?: string;
 }
 
+export interface PreparedTmpdir {
+	/** Value for `TMPDIR` (includes a trailing `/` in default mode, omits it in `--symlink` mode). */
+	tmpdir: string;
+	cleanupDir: string;
+}
+
 /**
- * Returns a fresh 53-byte `/tmp/.../` directory on Linux when `TMPDIR` is unset
- * or shorter than 53 bytes, or `undefined` to leave `TMPDIR` unchanged.
+ * Returns a fresh 53-byte `/tmp/.../` symlink pointing to a 61-byte directory (both counted with
+ * a trailing `/`) on Linux when `TMPDIR` is unset or shorter than 53 bytes, or `undefined` to
+ * leave `TMPDIR` unchanged.
  */
 export const prepareTmpdir = (
 	env: Record<string, string | undefined>,
 	platform: NodeJS.Platform = process.platform,
-): string | undefined => {
+): PreparedTmpdir | undefined => {
 	if (platform !== "linux") {
 		return undefined;
 	}
@@ -69,21 +87,32 @@ export const prepareTmpdir = (
 	) {
 		return undefined;
 	}
-	const createdDir = `${mkdtempSync(DIR_PREFIX)}/`;
-	const byteLength = Buffer.byteLength(createdDir, "utf8");
-	if (byteLength !== TARGET_TMPDIR_BYTES) {
-		rmSync(createdDir, { recursive: true, force: true });
-		throw new Error(
-			`expected ${TARGET_TMPDIR_BYTES}-byte TMPDIR, created ${byteLength}-byte path: ${createdDir}`,
-		);
+	const cleanupDir = mkdtempSync(CONTAINER_PREFIX);
+	try {
+		const targetDir = join(cleanupDir, TARGET_NAME);
+		mkdirSync(targetDir, { mode: 0o700 });
+		const realTarget = realpathSync(targetDir);
+		const realByteLength = Buffer.byteLength(`${realTarget}/`, "utf8");
+		if (realByteLength !== TARGET_REAL_TMPDIR_BYTES) {
+			throw new Error(
+				`expected ${TARGET_REAL_TMPDIR_BYTES}-byte resolved TMPDIR, created ${realByteLength}-byte path: ${realTarget}/`,
+			);
+		}
+		const linkPath = join(cleanupDir, LINK_NAME);
+		symlinkSync(realTarget, linkPath);
+		const tmpdir = `${linkPath}/`;
+		const byteLength = Buffer.byteLength(tmpdir, "utf8");
+		if (byteLength !== TARGET_TMPDIR_BYTES) {
+			throw new Error(
+				`expected ${TARGET_TMPDIR_BYTES}-byte TMPDIR, created ${byteLength}-byte path: ${tmpdir}`,
+			);
+		}
+		return { tmpdir, cleanupDir };
+	} catch (error) {
+		rmSync(cleanupDir, { recursive: true, force: true });
+		throw error;
 	}
-	return createdDir;
 };
-
-export interface PreparedSymlinkTmpdir {
-	tmpdir: string;
-	cleanupDir: string;
-}
 
 /**
  * Returns a fresh directory and a symlink to it on Linux (matching macOS's `/var -> /private/var`
@@ -92,7 +121,7 @@ export interface PreparedSymlinkTmpdir {
 export const prepareSymlinkTmpdir = (
 	env: Record<string, string | undefined>,
 	platform: NodeJS.Platform = process.platform,
-): PreparedSymlinkTmpdir | undefined => {
+): PreparedTmpdir | undefined => {
 	if (platform !== "linux") {
 		return undefined;
 	}
@@ -330,12 +359,7 @@ if (import.meta.main) {
 	}
 	const tmpdirSetup = symlink
 		? prepareSymlinkTmpdir(process.env)
-		: (() => {
-				const createdDir = prepareTmpdir(process.env);
-				return createdDir === undefined
-					? undefined
-					: { tmpdir: createdDir, cleanupDir: createdDir };
-			})();
+		: prepareTmpdir(process.env);
 	const env =
 		tmpdirSetup === undefined
 			? process.env
