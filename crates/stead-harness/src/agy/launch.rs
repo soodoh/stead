@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::{DATA_DIR, data_dir};
 use crate::adapter::LaunchSettings;
 use crate::capabilities::Capabilities;
 use crate::event::{Anchor, NativeSessionId};
@@ -24,8 +25,8 @@ const ACP_FLAGS: &[&str] = &["acp", "--process-per-session"];
 /// `--gemini-dir` of `agy acp`.
 const HOME_FLAG: &str = "--gemini_dir";
 
-/// Settings file path relative to the agy profile's home directory.
-const SETTINGS_PATH: &str = "antigravity-cli/settings.json";
+/// The name of agy's settings file, in its data directory.
+const SETTINGS_FILE: &str = "settings.json";
 
 /// Owner-only permissions for profile settings files.
 const SETTINGS_MODE: u32 = 0o600;
@@ -71,7 +72,12 @@ pub(super) fn headless(
     let mut spec = base_spec(profile, &request.cwd);
     spec.args.extend(ACP_FLAGS.iter().map(ToString::to_string));
     spec.args.extend(profile.extra_args.iter().cloned());
-    add_home_and_settings(&mut spec, profile, "--gemini-dir")?;
+    add_home_and_settings(
+        &mut spec,
+        profile,
+        "--gemini-dir",
+        data_dir(&profile.extra_args),
+    )?;
     Ok(spec)
 }
 
@@ -80,16 +86,17 @@ pub(super) fn headless(
 pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
-    add_home_and_settings(&mut spec, profile, HOME_FLAG)?;
+    add_home_and_settings(&mut spec, profile, HOME_FLAG, DATA_DIR)?;
     Ok(spec)
 }
 
 /// Points `spec` at the profile's home with `flag`, when the profile has one, and has the
-/// profile's settings written there.
+/// profile's settings written to `data_dir` in there.
 fn add_home_and_settings(
     spec: &mut LaunchSpec,
     profile: &LaunchProfile,
     flag: &str,
+    data_dir: &str,
 ) -> Result<(), LaunchError> {
     if let Some(home) = &profile.home_dir {
         spec.args.extend([flag.to_owned(), utf8(home)?.to_owned()]);
@@ -102,8 +109,10 @@ fn add_home_and_settings(
         }
         let text = serde_json::to_string_pretty(&Value::Object(settings))
             .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
-        spec.home_files
-            .push(HomeFile::utf8(SETTINGS_PATH, format!("{text}\n")).with_mode(SETTINGS_MODE));
+        spec.home_files.push(
+            HomeFile::utf8(format!("{data_dir}/{SETTINGS_FILE}"), format!("{text}\n"))
+                .with_mode(SETTINGS_MODE),
+        );
     }
     Ok(())
 }
@@ -114,7 +123,7 @@ fn add_home_and_settings(
 pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
-    add_home_and_settings(&mut spec, profile, HOME_FLAG)?;
+    add_home_and_settings(&mut spec, profile, HOME_FLAG, DATA_DIR)?;
     spec.args.extend([
         format!("-p={}", request.prompt),
         "--output-format".to_owned(),
@@ -135,7 +144,7 @@ pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchEr
         ProbeKind::Version => spec.args.push("--version".to_owned()),
         ProbeKind::Usage => {
             if request.profile.home_dir.is_some() {
-                add_home_and_settings(&mut spec, &request.profile, HOME_FLAG)?;
+                add_home_and_settings(&mut spec, &request.profile, HOME_FLAG, DATA_DIR)?;
             }
             spec.args.extend([
                 "usage".to_owned(),
@@ -157,7 +166,7 @@ fn base_spec(profile: &LaunchProfile, cwd: &Path) -> LaunchSpec {
     spec
 }
 
-/// Builds the `antigravity-cli/settings.json` keys for `profile`, or `None` when the profile sets
+/// Builds the `settings.json` keys for `profile`, or `None` when the profile sets
 /// no agy auth or GCP field.
 ///
 /// Verified against `agy` 1.6.4:

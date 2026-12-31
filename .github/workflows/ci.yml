@@ -111,6 +111,8 @@ jobs:
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
             crates/stead-daemon/src/logging.rs
+            crates/stead-daemon/src/migration
+            crates/stead-daemon/src/migration.rs
             crates/stead-daemon/src/notifications.rs
             crates/stead-daemon/src/notifications/freedesktop.rs
             crates/stead-daemon/src/notifications/macos.rs
@@ -160,6 +162,7 @@ jobs:
             crates/stead-daemon/tests/lifecycle.rs
             crates/stead-daemon/tests/mcp.rs
             crates/stead-daemon/tests/messages.rs
+            crates/stead-daemon/tests/migration.rs
             crates/stead-daemon/tests/model_options.rs
             crates/stead-daemon/tests/needs_you.rs
             crates/stead-daemon/tests/notifications.rs

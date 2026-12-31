@@ -713,11 +713,11 @@ pub struct Mapped {
     pub updates: StateUpdates,
 }
 
-/// A Thread log entry from external catch-up, with the timestamp the Harness recorded or the
-/// catch-up time when none was recorded.
+/// A Thread log entry from external catch-up or Migration, with the timestamp the Harness recorded
+/// or the one that the caller gave for an event without.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalEntry {
-    /// When the Harness recorded the event, or the catch-up time.
+    /// When the Harness recorded the event, or the time that the caller gave for one without.
     pub timestamp: Timestamp,
     /// The Turn the entry belongs to, if any.
     pub turn_id: Option<TurnId>,
@@ -725,7 +725,7 @@ pub struct ExternalEntry {
     pub body: EntryBody,
 }
 
-/// What a batch of external [`SessionEvent`]s maps to.
+/// What a batch of stored [`SessionEvent`]s maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalMapped {
     /// The mapping state after the batch.
@@ -782,6 +782,11 @@ impl MappingState {
     /// cursors when resuming a Harness session.
     pub fn subagent_scopes(&self) -> impl Iterator<Item = (&SubagentId, &SubagentScope)> {
         self.scopes.iter().map(|(scope, id)| (id, scope))
+    }
+
+    /// Whether a Subagent with this scope has started in this session.
+    pub fn has_subagent(&self, scope: &SubagentScope) -> bool {
+        self.subagents.contains_key(scope)
     }
 
     /// Known `(child, parent)` Harness scope pairs for nested Subagents in this session.
@@ -1420,12 +1425,57 @@ pub fn notice(
 /// activity without `TurnStarted` opens a Turn, `SessionSwitched` is ignored, and any Turn or
 /// item left open at the end of the batch is settled so the Thread never stays working.
 pub fn map_external_events(
-    mut state: MappingState,
+    state: MappingState,
     events: &[SessionEvent],
     fallback_time: Timestamp,
     mut new_id: impl FnMut() -> Ulid,
 ) -> ExternalMapped {
     let marker_id = ItemId::new(new_id().to_string());
+    let session_index = state.session_index;
+    let mut mapped = map_stored_events(state, events, Origin::External, fallback_time, new_id);
+    if !mapped.entries.is_empty() {
+        let marker = Item {
+            id: marker_id,
+            turn_id: None,
+            scope: None,
+            session_index,
+            anchor: None,
+            origin: Origin::Live,
+            rewound_by: None,
+            resolution: None,
+            kind: ItemKind::ExternalCatchUp,
+        };
+        mapped.entries.insert(
+            0,
+            ExternalEntry {
+                timestamp: fallback_time,
+                turn_id: None,
+                body: EntryBody::Create { item: marker },
+            },
+        );
+    }
+    mapped
+}
+
+/// Maps a batch of Harness events that Migration read from storage. It is like
+/// [`map_external_events`], but every created item gets [`Origin::Migrated`], and there is no
+/// divider before them. A Subagent that starts between Turns opens none.
+pub fn map_migrated_events(
+    state: MappingState,
+    events: &[SessionEvent],
+    fallback_time: Timestamp,
+    new_id: impl FnMut() -> Ulid,
+) -> ExternalMapped {
+    map_stored_events(state, events, Origin::Migrated, fallback_time, new_id)
+}
+
+fn map_stored_events(
+    mut state: MappingState,
+    events: &[SessionEvent],
+    origin: Origin,
+    fallback_time: Timestamp,
+    mut new_id: impl FnMut() -> Ulid,
+) -> ExternalMapped {
     // The Subagents that run belong to the Thread's own process, and end with it at the latest.
     let (running, ended) = std::mem::take(&mut state.subagents)
         .into_iter()
@@ -1454,7 +1504,7 @@ pub fn map_external_events(
         let mut mapper = Mapper {
             state: ext_state,
             event,
-            origin: Origin::External,
+            origin,
             new_id: &mut new_id,
             entries: Vec::new(),
             session: None,
@@ -1485,7 +1535,7 @@ pub fn map_external_events(
         let mut mapper = Mapper {
             state: ext_state,
             event: &dummy,
-            origin: Origin::External,
+            origin,
             new_id: &mut new_id,
             entries: Vec::new(),
             session: None,
@@ -1501,28 +1551,6 @@ pub fn map_external_events(
             turn_id: entry.turn_id,
             body: entry.body,
         }));
-    }
-
-    if !entries.is_empty() {
-        let marker = Item {
-            id: marker_id,
-            turn_id: None,
-            scope: None,
-            session_index: state.session_index,
-            anchor: None,
-            origin: Origin::Live,
-            rewound_by: None,
-            resolution: None,
-            kind: ItemKind::ExternalCatchUp,
-        };
-        entries.insert(
-            0,
-            ExternalEntry {
-                timestamp: fallback_time,
-                turn_id: None,
-                body: EntryBody::Create { item: marker },
-            },
-        );
     }
 
     state.scopes = ext_state.scopes;
@@ -2120,7 +2148,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             | EventKind::SubagentStarted { .. }
             | EventKind::PlanUpdated { .. }
             | EventKind::TodoUpdated { .. } => {
-                if self.event.scope.is_none() && self.state.turn_id.is_none() {
+                let starts_no_turn = self.origin == Origin::Migrated
+                    && matches!(self.event.kind, EventKind::SubagentStarted { .. });
+                if self.event.scope.is_none() && self.state.turn_id.is_none() && !starts_no_turn {
                     self.start_turn(TurnCause::Message);
                 }
                 self.map();

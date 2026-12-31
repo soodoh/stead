@@ -55,6 +55,7 @@ pub mod withdrawals;
 pub use fork::fork;
 pub(crate) use fork::{can_fork, is_at_session_tip};
 pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
+pub(crate) use options::for_new_thread;
 pub use options::{
     NewThreadDefaults, apply_pending_switch, apply_profile_settings, cancel_profile_switch,
     rename_profile, set as set_options, settle_pending_switch,

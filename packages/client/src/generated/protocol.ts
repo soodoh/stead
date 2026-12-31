@@ -336,7 +336,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range";
 
 /**
  * Structured details attached to a [`RequestError`] for error codes that carry them.
@@ -991,6 +991,19 @@ export type LayoutNode = PaneNode | SplitNode;
 export type LayoutVersion = 1;
 
 /**
+ * A Harness session that a Migration left out.
+ */
+export type LeftOutSession = { 
+/**
+ * The Harness's own id for it.
+ */
+session_id: string, 
+/**
+ * Why, for the user.
+ */
+reason: string, };
+
+/**
  * Whether a pull request can be merged into its base.
  *
  * Later work may add more, so matches outside this crate need a wildcard arm.
@@ -1006,6 +1019,90 @@ export type MessageSender = { "type": "stead",
  * message's order. Empty when Steady only recognized the message in a Harness session.
  */
 reasons: Array<SteadReason>, };
+
+/**
+ * What a Migration found and did. A dry run's says what a real one would do.
+ */
+export type MigrationReport = { 
+/**
+ * What came of T3 Code's metadata.
+ */
+overlay: T3OverlayReport, 
+/**
+ * Each Harness home that was read.
+ */
+sources: Array<MigrationSource>, };
+
+/**
+ * What a Migration found and did in one Harness home.
+ */
+export type MigrationSource = { 
+/**
+ * The Harness's id.
+ */
+harness: string, 
+/**
+ * The directory that was read.
+ */
+home: string, 
+/**
+ * The slug of the Harness profile that its new Threads run under.
+ */
+profile: string, 
+/**
+ * The Threads made for its sessions.
+ */
+new_threads: number, 
+/**
+ * The Thread log items that its sessions' new records came to, in Threads there were already.
+ */
+records_appended: number, 
+/**
+ * How often a session turned up once more: in this home after another, or in T3's store as
+ * well as in this home. Each session still counts once.
+ */
+duplicates_collapsed: number, 
+/**
+ * The sessions left for a later run, because a program is writing to them.
+ */
+being_written: number, 
+/**
+ * The sessions left out because nothing was said in them, or nothing yet since they were
+ * forked.
+ */
+empty: number, 
+/**
+ * The sessions whose conversation can't be read, such as agy's without a transcript.
+ */
+flagged?: Array<LeftOutSession> | null, 
+/**
+ * The sessions that weren't brought in, or not to their end, for another reason. A later run
+ * tries again.
+ */
+skipped?: Array<LeftOutSession> | null, 
+/**
+ * The T3 threads none of whose sessions were found, where the homes of all their Harnesses were
+ * read.
+ */
+missing_content?: Array<MissingContent> | null, 
+/**
+ * Why nothing of this home was brought in, if it couldn't be read, or if its Harness profile
+ * couldn't be made.
+ */
+failed?: string | null, };
+
+/**
+ * A T3 thread whose Harness sessions weren't found. T3's own copy of them is never read.
+ */
+export type MissingContent = { 
+/**
+ * T3's id for the thread.
+ */
+thread_id: string, 
+/**
+ * Its title in T3.
+ */
+title: string, };
 
 /**
  * A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
@@ -2010,6 +2107,21 @@ thread_id: ThreadId, } | { "type": "worktree_prune",
  * Preview what would be removed and why each remaining Worktree is kept, without
  * deleting anything.
  */
+dry_run?: boolean | null, } | { "type": "migration_run", 
+/**
+ * The ids of the Harnesses whose sessions to bring in: `claude`, `pi`, `agy`, `codex`,
+ * `gemini`, `opencode` or `copilot`. All of them without any. Another one is refused with
+ * [`ErrorCode::UnknownHarness`].
+ */
+harnesses?: Array<string> | null, 
+/**
+ * Whether what T3 Code on this machine knows about the sessions decides their Threads'
+ * titles, Projects and more.
+ */
+t3_overlay: boolean, 
+/**
+ * Whether to change nothing, and only report what a run would do.
+ */
 dry_run?: boolean | null, } | { "type": "thread_link", 
 /**
  * The Thread.
@@ -2391,7 +2503,15 @@ kept: Array<KeptWorktree>,
  * Hidden `refs/stead/pulls/<n>` refs deleted by this sweep (or that would be deleted in
  * a dry run).
  */
-pruned_pull_refs: Array<PrunedPullRef>, } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
+pruned_pull_refs: Array<PrunedPullRef>, } | { "type": "migration_ran", 
+/**
+ * Whether this was a dry run, which changed nothing.
+ */
+dry_run?: boolean | null, 
+/**
+ * What it found and did.
+ */
+report: MigrationReport, } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "approval_answered" } | { "type": "question_answered" } | { "type": "question_dismissed" } | { "type": "background_work_stop_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *
@@ -2716,6 +2836,32 @@ size: TerminalSize, } | { "type": "unsupported" };
  * A Steady-assigned Subagent id (a ULID).
  */
 export type SubagentId = string;
+
+/**
+ * What came of T3 Code's metadata in a Migration.
+ */
+export type T3OverlayReport = { "type": "used", 
+/**
+ * What in it couldn't be made sense of. Each text is fixed and quotes nothing.
+ */
+problems?: Array<T3Problem> | null, } | { "type": "skipped", 
+/**
+ * Why, for the user.
+ */
+reason: string, } | { "type": "not_found" };
+
+/**
+ * Something in T3's store that couldn't be made sense of.
+ */
+export type T3Problem = { 
+/**
+ * What is wrong.
+ */
+problem: string, 
+/**
+ * How many times.
+ */
+count: number, };
 
 /**
  * A Tab other than the conversation Tab.

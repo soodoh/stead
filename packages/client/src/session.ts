@@ -432,6 +432,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_regenerate_title":
 		case "thread_link":
 		case "worktree_prune":
+		case "migration_run":
 		case "subagent_stop":
 		case "subagent_background":
 		case "subagent_steer":

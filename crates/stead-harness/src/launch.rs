@@ -51,7 +51,9 @@ pub struct LaunchProfile {
     /// (Antigravity sets `GEMINI_API_KEY` and `modelProvider: "gemini"`). Other adapters ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Antigravity authentication method, written to `antigravity-cli/settings.json`.
+    /// Antigravity authentication method, written to `<data-dir>/settings.json`
+    /// (`antigravity-cli/settings.json` by default, or the `--app-data-dir` directory for
+    /// `agy acp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<AgyAuth>,
     /// Google Cloud project id for Antigravity Agent Platform auth (`gcp.project`).
