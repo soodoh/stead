@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use stead_cli::connect::{Connections, EnvironmentName};
 use stead_client::{Client, ClientEvent, RequestId};
 use stead_fake_harness::{Scenario, SignInSpec, WireProtocol};
+use stead_protocol::harness::HarnessBinary;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
@@ -117,6 +118,33 @@ fn claude_on_the_path_is_the_scripted_fake_harness() {
 }
 
 #[test]
+fn steady_finds_no_harness_that_is_installed_on_this_machine() {
+    let e2e = E2e::new("e2e-harnesses");
+    let connections = connected(&e2e);
+    let client = connections.local().unwrap();
+
+    let request = client.request(RequestBody::HarnessList);
+    let harnesses = match response(client, request) {
+        Outcome::Result(ResponseBody::HarnessList { harnesses }) => harnesses,
+        other => panic!("harness_list failed: {other:?}"),
+    };
+
+    let bin = e2e.home().with_file_name("bin");
+    // The ACP Harness has no binary of its own.
+    for harness in harnesses.iter().filter(|harness| harness.id != "acp") {
+        assert!(
+            matches!(
+                &harness.binary,
+                HarnessBinary::Found { path, .. } if Path::new(path).starts_with(&bin)
+            ),
+            "{} is not one of the test's own binaries: {:?}",
+            harness.id,
+            harness.binary,
+        );
+    }
+}
+
+#[test]
 fn teardown_ends_a_detached_holder_and_its_claude() {
     let e2e = E2e::new("e2e-hold");
     e2e.script_claude(&Scenario::claude());
@@ -136,6 +164,44 @@ fn teardown_ends_a_detached_holder_and_its_claude() {
     drop(e2e);
     assert_ends(holder);
     assert_ends(claude);
+}
+
+#[test]
+fn a_process_that_outlives_teardown_is_named_with_its_state_and_what_kill_said() {
+    let e2e = E2e::new("e2e-survivor");
+    let mut sleep = e2e.command("sleep");
+    sleep.arg("60");
+    let survivor = e2e.spawn(sleep);
+
+    let refused = |_| Err(io::Error::from_raw_os_error(libc::EPERM));
+    let error = e2e
+        .end_processes_within(Duration::ZERO, refused)
+        .unwrap_err();
+
+    for part in [
+        &format!("pid {}: state ", survivor.id()),
+        &format!("ppid {}", std::process::id()),
+        "sleep 60",
+        "Operation not permitted",
+    ] {
+        assert!(error.contains(part), "no {part:?} in: {error}");
+    }
+}
+
+#[test]
+fn teardown_looks_once_more_after_its_last_kill() {
+    let e2e = E2e::new("e2e-last-look");
+    let mut sleep = e2e.command("sleep");
+    sleep.arg("60");
+    let mut survivor = e2e.spawn(sleep);
+
+    // With no time to wait, the only kill is the last one.
+    let ended = e2e.end_processes_within(Duration::ZERO, |_| {
+        survivor.kill()?;
+        survivor.wait().map(drop)
+    });
+
+    assert_eq!(ended, Ok(()));
 }
 
 /// The pid a process writes to the file at `path`.
