@@ -67,6 +67,7 @@ actions! {
     Help "help" "Show the keys",
     SendPrefix "send_prefix" "Send the prefix key itself",
     Quit "quit" "Quit; Steady keeps running",
+    StartSteady "start_steady" "Start Steady after it stopped on request",
     NextRegion "next_region" "Focus the next region",
     NextPageTab "next_page_tab" "Next tab of the page",
     PreviousPageTab "previous_page_tab" "Previous tab of the page",

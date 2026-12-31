@@ -6,7 +6,7 @@
 //! ratatui's `TestBackend`. [`assert_app_snapshots`] then compares the screen with one
 //! committed snapshot per size in [`SIZES`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -70,6 +70,8 @@ pub struct SteadTui {
     pub copied: RefCell<Vec<String>>,
     /// What it put on the clipboard for programs in Terminals.
     pub copied_for_programs: RefCell<Vec<(ClipboardTarget, Vec<u8>)>>,
+    /// How many times it asked for Steady to be started.
+    pub steady_starts: Cell<usize>,
     /// Why the browser can't be opened, if it can't.
     pub no_browser: Option<String>,
     pub exit: Option<Exit>,
@@ -95,6 +97,7 @@ impl SteadTui {
             raised: RefCell::default(),
             copied: RefCell::default(),
             copied_for_programs: RefCell::default(),
+            steady_starts: Cell::new(0),
             no_browser: None,
             exit: None,
         }
@@ -137,6 +140,7 @@ impl SteadTui {
                 copied.push((write.target, write.text.clone()));
                 Ok(())
             },
+            start_steady: &|| self.steady_starts.set(self.steady_starts.get() + 1),
         };
         self.exit = tui::carry_out(&mut self.app, effects, outside);
     }
@@ -144,6 +148,11 @@ impl SteadTui {
     /// What the Device remembers now.
     pub fn remembered(&self) -> ClientState {
         self.client_state.load().unwrap()
+    }
+
+    /// Says that the Steady it asked for couldn't be started, for this reason.
+    pub fn not_started(&mut self, reason: &str) {
+        self.app.not_started(reason);
     }
 }
 
@@ -211,6 +220,10 @@ impl<A: HeadlessApp> AppDriver<A> {
 
     pub fn app(&self) -> &A {
         &self.app
+    }
+
+    pub fn app_mut(&mut self) -> &mut A {
+        &mut self.app
     }
 
     fn handle(&mut self, input: AppInput) {

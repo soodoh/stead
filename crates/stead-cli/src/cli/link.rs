@@ -32,6 +32,14 @@ impl Failure {
         }
     }
 
+    /// Steady couldn't be reached.
+    pub fn unreachable(message: impl Into<String>) -> Self {
+        Self {
+            status: ExitStatus::SteadyUnreachable,
+            message: Some(format!("stead: {}", message.into())),
+        }
+    }
+
     /// Why connecting failed. A refusal from Steady is printed as it stands, since it says
     /// what to do.
     pub fn connect(error: &ConnectError) -> Self {
