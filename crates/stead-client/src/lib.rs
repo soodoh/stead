@@ -493,8 +493,10 @@ impl Client {
     }
 
     /// Sends `body`, now or on the next connection, and re-sends it on each new connection
-    /// until it is answered with a [`ClientEvent::Response`]. A mutating request gets a
-    /// fresh `client_request_id`, which it keeps on every re-send.
+    /// until it is answered with a [`ClientEvent::Response`], except connection-scoped
+    /// `view_activity` and `view_close` requests, which are dropped while disconnected and
+    /// forgotten on disconnect (callers send them fresh after reconnect). A mutating request gets
+    /// a fresh `client_request_id`, which it keeps on every re-send.
     pub fn request(&self, body: RequestBody) -> RequestId {
         let client_request_id = body.mutates().then(uuid::new_v7);
         self.request_with_client_request_id(body, client_request_id)

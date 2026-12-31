@@ -1018,6 +1018,7 @@ impl App {
                     self.last_input = self.now;
                 }
                 if is_deliberate(&event)
+                    && !self.is_covered()
                     && let Some(thread) = &mut self.thread
                 {
                     // Having gone on to something else, the user isn't taken back to it.
@@ -1941,7 +1942,9 @@ impl App {
             };
         }
         self.close_popup();
+        let is_covered = self.is_covered();
         let mut effects = Vec::new();
+        let mut opened_label: Option<String> = None;
         match action {
             ClickAction::FocusThread {
                 thread_id,
@@ -1967,8 +1970,14 @@ impl App {
                             self.set_focus(Focus::Conversation);
                         }
                         effects.extend(self.go_to_sought());
+                    } else {
+                        // A Thread click always lands on the conversation Tab rather than
+                        // restoring a remembered terminal Tab or Terminal Pane focus.
+                        self.set_focus(self.main_region());
                     }
-                    if is_startup {
+                    if is_covered {
+                        opened_label = Some(thread_name);
+                    } else if is_startup {
                         self.inform(format!("Opened {thread_name} from notification"));
                     }
                 } else {
@@ -1994,6 +2003,9 @@ impl App {
                     None => {
                         self.inform("That Run has no Needs you entry".to_owned());
                     }
+                    Some(_) if is_covered => {
+                        opened_label = Some("Needs you".to_owned());
+                    }
                     Some(_) => {}
                 }
             }
@@ -2004,6 +2016,9 @@ impl App {
                 self.open_thread_picker(Some(environment));
             }
             ClickAction::None => {}
+        }
+        if let Some(label) = opened_label {
+            self.inform(format!("Opened {label} behind the Terminal"));
         }
         effects.push(Effect::RaiseTerminal { activation_token });
         effects
@@ -2044,7 +2059,7 @@ impl App {
                 let subagent = self.view().open_subagent().map(|it| it.id.clone());
                 let thread_pane_focused = !is_covered
                     && self.tab_id().is_none()
-                    && matches!(self.focus, Focus::Conversation | Focus::Composer);
+                    && self.view().focused_pane() == Pane::Conversation;
                 views.push(ViewReport {
                     object: ViewedObject::Thread {
                         thread_id: thread_id.clone(),

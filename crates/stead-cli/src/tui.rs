@@ -218,7 +218,12 @@ pub(crate) fn run(
         client_state: &client_state,
         config: &config,
         open_url: &|url| opener.open(url),
-        raise_terminal: &|token| opener.raise(token),
+        raise_terminal: &|token| {
+            opener.raise_with(
+                &config.borrow().current().config.terminal.raise_command,
+                token,
+            )
+        },
         // With OSC 52, which reaches the clipboard of the terminal's machine, also over SSH.
         copy: &|text| execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text)),
         copy_for_program: &|write| execute!(io::stdout(), copy_for_program(write)),

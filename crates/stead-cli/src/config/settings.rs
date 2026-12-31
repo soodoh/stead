@@ -315,6 +315,11 @@ pub struct Terminal {
     /// Whether a program can write to your clipboard with OSC 52. It can never read it, and what
     /// you copy in Stead itself always gets there.
     pub osc52: Osc52,
+    /// Command run on Linux to raise the terminal app after a notification click, with
+    /// `XDG_ACTIVATION_TOKEN` set in its environment (for example
+    /// `["gapplication", "launch", "org.gnome.Terminal"]`). Unused on macOS, which runs
+    /// `open -b $__CFBundleIdentifier`.
+    pub raise_command: Vec<String>,
 }
 
 /// `[tabs]`: what the bottom bar calls the Tabs.

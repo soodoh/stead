@@ -18,7 +18,8 @@ const PLATFORM_COMMAND: &str = if cfg!(target_os = "macos") {
 };
 
 /// The default command that raises the terminal app. On Linux there is no universal standalone CLI
-/// binary that consumes `XDG_ACTIVATION_TOKEN`, so raising is a no-op unless configured.
+/// binary that consumes `XDG_ACTIVATION_TOKEN`, so raising runs `terminal.raise_command` from
+/// `config.toml` when set and no-ops otherwise.
 const PLATFORM_RAISE_COMMAND: Option<&str> = if cfg!(target_os = "macos") {
     Some("open")
 } else {
@@ -64,7 +65,7 @@ pub fn plan_raise(
 #[derive(Debug)]
 pub struct Opener {
     command: OsString,
-    raise_command: Option<OsString>,
+    raise_command: Option<Vec<OsString>>,
     failed: Sender<String>,
     failures: Receiver<String>,
 }
@@ -74,7 +75,7 @@ impl Default for Opener {
     /// macOS).
     fn default() -> Self {
         let mut opener = Self::new(PLATFORM_COMMAND);
-        opener.raise_command = PLATFORM_RAISE_COMMAND.map(OsString::from);
+        opener.raise_command = PLATFORM_RAISE_COMMAND.map(|command| vec![OsString::from(command)]);
         opener
     }
 }
@@ -93,7 +94,7 @@ impl Opener {
 
     /// Configures the command used to raise the terminal app.
     pub fn with_raise_command(mut self, command: impl Into<OsString>) -> Self {
-        self.raise_command = Some(command.into());
+        self.raise_command = Some(vec![command.into()]);
         self
     }
 
@@ -132,15 +133,27 @@ impl Opener {
     /// Raises the terminal app using `$__CFBundleIdentifier` on macOS or `activation_token` on
     /// Linux, and no-ops otherwise.
     pub fn raise(&self, activation_token: Option<&str>) -> io::Result<()> {
+        self.raise_with(&[], activation_token)
+    }
+
+    /// Raises the terminal app using `$__CFBundleIdentifier` on macOS, or `configured` (falling
+    /// back to this opener's default raise command) with `XDG_ACTIVATION_TOKEN` set on Linux, and
+    /// no-ops otherwise.
+    pub fn raise_with(
+        &self,
+        configured: &[String],
+        activation_token: Option<&str>,
+    ) -> io::Result<()> {
         let bundle_id = if cfg!(target_os = "macos") {
             std::env::var("__CFBundleIdentifier").ok()
         } else {
             None
         };
-        self.raise_with_env(
+        self.raise_with_env_and_args(
             cfg!(target_os = "macos"),
             bundle_id.as_deref(),
             activation_token,
+            configured,
         )
     }
 
@@ -152,13 +165,36 @@ impl Opener {
         bundle_id: Option<&str>,
         activation_token: Option<&str>,
     ) -> io::Result<()> {
+        self.raise_with_env_and_args(is_macos, bundle_id, activation_token, &[])
+    }
+
+    /// Like [`raise_with_env`](Self::raise_with_env), overriding the Linux command and arguments
+    /// when `configured` is non-empty.
+    pub fn raise_with_env_and_args(
+        &self,
+        is_macos: bool,
+        bundle_id: Option<&str>,
+        activation_token: Option<&str>,
+        configured: &[String],
+    ) -> io::Result<()> {
         let Some(plan) = plan_raise(is_macos, bundle_id, activation_token) else {
             return Ok(());
         };
-        let Some(command) = &self.raise_command else {
-            return Ok(());
+        let owned_command: Option<Vec<OsString>> = if !is_macos && !configured.is_empty() {
+            configured
+                .first()
+                .is_some_and(|program| !program.trim().is_empty())
+                .then(|| configured.iter().map(OsString::from).collect())
+        } else {
+            None
         };
-        let mut cmd = Command::new(command);
+        let command = match owned_command.as_deref().or(self.raise_command.as_deref()) {
+            Some(command) if !command.is_empty() => command,
+            _ => return Ok(()),
+        };
+        let (program, args) = (&command[0], &command[1..]);
+        let mut cmd = Command::new(program);
+        cmd.args(args);
         match plan {
             RaiseCommand::MacOsBundle(bundle_id) => {
                 cmd.args(["-b", &bundle_id]);
@@ -167,7 +203,7 @@ impl Opener {
                 cmd.env("XDG_ACTIVATION_TOKEN", token);
             }
         }
-        let name = command.to_string_lossy().into_owned();
+        let name = program.to_string_lossy().into_owned();
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())

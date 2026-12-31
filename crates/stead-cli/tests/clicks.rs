@@ -8,16 +8,24 @@ use std::collections::BTreeMap;
 use common::app_driver::{AppDriver, SteadTui};
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady};
 use common::open_thread::{create, started, text, user};
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
+use stead_cli::app::{Launch, PopupPlace};
 use stead_cli::cli::{Cli, run_parsed};
 use stead_cli::click_routing::{ClickAction, ClickTarget, RoutingContext, route_click};
 use stead_cli::config::{ClientState, View};
 use stead_cli::connect::{EnvironmentName, LocalConnectConfig};
+use stead_cli::geometry::Pane;
 use stead_client::ClientEvent;
 use stead_protocol::Ulid;
+use stead_protocol::layout::TabId;
 use stead_protocol::notification::{CLICKS_CAPABILITY, NotificationClicked, NotificationObject};
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::open_items::OpenItemsRecord;
+use stead_protocol::project::ProjectId;
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody, ViewedObject};
+use stead_protocol::terminal::{
+    TerminalId, TerminalKind, TerminalOnExit, TerminalRecord, TerminalSize, TerminalState,
+};
 use stead_protocol::thread::RunId;
 use stead_protocol::thread_log::{Entry, ItemId, ThreadId};
 
@@ -389,4 +397,244 @@ fn cli_commands_omit_clicks_capability_so_they_never_consume_pending_clicks() {
     let caps = steady.hello_capabilities();
     assert_eq!(caps.len(), 1);
     assert!(!caps[0].contains(CLICKS_CAPABILITY));
+}
+
+fn seed_target_terminals(steady: &FakeSteady) {
+    for id in ["trm-pane", "trm-tab"] {
+        let term = TerminalRecord {
+            id: TerminalId::new(id),
+            project_id: Some(ProjectId::new("stead")),
+            thread_id: Some(ThreadId::new("target")),
+            kind: TerminalKind::Shell,
+            ephemeral: false,
+            on_exit: TerminalOnExit::Keep,
+            title: None,
+            cwd: "/work/stead".to_owned(),
+            foreground_program: None,
+            size: TerminalSize::new(80, 24).unwrap(),
+            state: TerminalState::Running,
+            attachable: true,
+            bell_count: 0,
+            output_count: 0,
+        };
+        steady.upsert_index_record("terminal", id, serde_json::to_value(term).unwrap());
+        steady.seed_terminal(
+            &TerminalId::new(id),
+            TerminalSize::new(80, 24).unwrap(),
+            b"$ shell",
+        );
+    }
+    let mut open_items = OpenItemsRecord::empty(ProjectId::new("stead"));
+    open_items.layouts.insert(
+        ThreadId::new("target"),
+        serde_json::from_value(json!({
+            "version": 1,
+            "revision": 1,
+            "conversation_pane": { "terminal": "trm-pane", "visible": true },
+            "tabs": [
+                { "id": "tab-1", "kind": "terminal", "name": null, "root": { "pane": "trm-tab" } }
+            ]
+        }))
+        .unwrap(),
+    );
+    steady.upsert_index_record(
+        "open_items",
+        "stead",
+        serde_json::to_value(open_items).unwrap(),
+    );
+}
+
+fn state_remembering_target(tab: Option<&str>, pane: Pane) -> ClientState {
+    let mut state = ClientState::default();
+    let panes = state
+        .thread_panes
+        .entry(ThreadId::new("target"))
+        .or_default();
+    panes.focus(tab.map(TabId::new), pane);
+    state
+}
+
+fn assert_target_conversation_focused(steady: &FakeSteady, driver: &mut Driver) {
+    let screen = driver.screen();
+    assert!(screen.contains("Target thread"), "{screen}");
+    assert!(screen.contains("Deploy"), "{screen}");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ViewActivity {
+                object: ViewedObject::Thread { thread_id },
+                focused: true,
+                ..
+            } if *thread_id == ThreadId::new("target")
+        )
+    });
+    let inputs_before = steady.terminal_inputs().len();
+    driver.key(KeyCode::Char('i'));
+    assert_eq!(steady.terminal_inputs().len(), inputs_before);
+}
+
+#[test]
+fn thread_click_without_request_lands_in_conversation_tab_and_focus() {
+    let cases = [
+        (
+            "terminal-tab",
+            Some("tab-1"),
+            Pane::Terminal(TerminalId::new("trm-tab")),
+        ),
+        (
+            "conversation-terminal-pane",
+            None,
+            Pane::Terminal(TerminalId::new("trm-pane")),
+        ),
+    ];
+
+    for (name, tab, pane) in cases {
+        // Live click when Target thread is not open yet.
+        let steady = a_steady();
+        seed_target_terminals(&steady);
+        let mut driver = AppDriver::new(
+            SteadTui::on_device("/work/stead", state_remembering_target(tab, pane.clone())),
+            steady.tui_client(),
+        );
+        driver.tick();
+        driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexSnapshot { .. }));
+        assert!(driver.screen().contains("Default thread"), "{name}");
+
+        steady.send_notification_clicked(NotificationClicked {
+            object: NotificationObject::Thread {
+                thread_id: ThreadId::new("target"),
+            },
+            needs_you_id: None,
+            activation_token: Some(format!("tok-live-{name}")),
+        });
+        driver.wait_for(|event| matches!(event, ClientEvent::NotificationClicked { .. }));
+        driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
+        driver.wait_for(|event| matches!(event, ClientEvent::TerminalAttached { .. }));
+        assert!(
+            driver.screen().contains("$ shell"),
+            "{name}: {}",
+            driver.screen()
+        );
+        assert_target_conversation_focused(&steady, &mut driver);
+        assert_eq!(driver.raised(), vec![Some(format!("tok-live-{name}"))]);
+
+        // Startup pending click ahead of normal startup rules.
+        let steady = a_steady();
+        seed_target_terminals(&steady);
+        steady.set_pending_click(NotificationClicked {
+            object: NotificationObject::Thread {
+                thread_id: ThreadId::new("target"),
+            },
+            needs_you_id: None,
+            activation_token: Some(format!("tok-startup-{name}")),
+        });
+        let mut driver = AppDriver::new(
+            SteadTui::on_device("/work/stead", state_remembering_target(tab, pane)),
+            steady.tui_client(),
+        );
+        driver.tick();
+        driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexSnapshot { .. }));
+        driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
+        driver.wait_for(|event| matches!(event, ClientEvent::TerminalAttached { .. }));
+        assert!(
+            driver.screen().contains("$ shell"),
+            "{name}: {}",
+            driver.screen()
+        );
+        assert_target_conversation_focused(&steady, &mut driver);
+        assert_eq!(driver.raised(), vec![Some(format!("tok-startup-{name}"))]);
+    }
+}
+
+#[test]
+fn live_click_behind_popup_terminal_keeps_popup_informs_and_preserves_sought() {
+    let steady = a_steady();
+    let popup_id = TerminalId::new("trm-popup");
+    steady.seed_terminal(
+        &popup_id,
+        TerminalSize::new(94, 30).unwrap(),
+        b"popup shell",
+    );
+    steady.respond_with(|body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ViewClose { .. } => Some(Outcome::Result(ResponseBody::ViewClosed)),
+        RequestBody::TerminalOpen(_) => Some(Outcome::Result(ResponseBody::TerminalOpened {
+            terminal_id: TerminalId::new("trm-popup"),
+        })),
+        RequestBody::TerminalClose { .. } => Some(Outcome::Result(ResponseBody::TerminalClosed)),
+        _ => None,
+    });
+    let mut driver = start(&steady);
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
+
+    driver.open_terminal_popup(Launch::command("editor"), PopupPlace::Here);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::TerminalOpened { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| matches!(event, ClientEvent::TerminalAttached { .. }));
+    steady.upsert_index_record(
+        "terminal",
+        "trm-popup",
+        json!({
+            "kind": "command",
+            "ephemeral": true,
+            "state": "running",
+            "cwd": "/work/stead",
+            "attachable": true,
+            "bell_count": 0,
+            "output_count": 0
+        }),
+    );
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+
+    // Deliver the click directly so ThreadLogSnapshot has not been pumped into App yet.
+    driver.client_event(ClientEvent::NotificationClicked {
+        click: NotificationClicked {
+            object: NotificationObject::Thread {
+                thread_id: ThreadId::new("target"),
+            },
+            needs_you_id: Some("req-42".to_owned()),
+            activation_token: Some("tok-popup".to_owned()),
+        },
+    });
+    let screen = driver.screen();
+    assert!(screen.contains("popup shell"), "{screen}");
+    assert!(
+        screen.contains("Opened Target thread behind the Terminal"),
+        "{screen}"
+    );
+    assert_eq!(driver.raised(), vec![Some("tok-popup".to_owned())]);
+
+    // Typing into the popup before the snapshot arrives must not clear `sought`.
+    driver.key(KeyCode::Char('q'));
+    let typed = common::wait_for(|| steady.terminal_inputs().first().cloned()).unwrap();
+    assert_eq!(typed.terminal_id, popup_id);
+    assert_eq!(typed.bytes, b"q");
+
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
+    assert!(driver.screen().contains("popup shell"));
+
+    // Closing the popup reveals Target thread with the request still focused.
+    driver.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+    driver.key(KeyCode::Char('x'));
+    assert!(driver.screen().contains("Target thread"));
+    assert!(at_cursor(&mut driver).contains("git push --tags"));
+    assert!(steady.requests().iter().all(|req| {
+        matches!(
+            req.body,
+            RequestBody::Subscribe { .. }
+                | RequestBody::Unsubscribe { .. }
+                | RequestBody::ViewActivity { .. }
+                | RequestBody::ViewClose { .. }
+                | RequestBody::ThreadMarkRead { .. }
+                | RequestBody::TerminalOpen(_)
+                | RequestBody::TerminalClose { .. }
+        )
+    }));
 }

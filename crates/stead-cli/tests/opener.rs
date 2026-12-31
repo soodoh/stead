@@ -6,6 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 
 use common::{Scratch, wait_for, write_script};
+use stead_cli::config::LoadedConfig;
 use stead_cli::opener::{Opener, RaiseCommand, plan_raise};
 
 const URL: &str = "https://github.com/soodoh/stead/pull/57?a=1&b=$(date)";
@@ -65,6 +66,77 @@ fn raise_passes_bundle_id_on_macos_and_activation_token_on_linux() {
         .raise_with_env(false, None, Some("tok"))
         .unwrap();
     assert!(!scratch.root.join("raise.got").exists());
+}
+
+#[test]
+fn configured_linux_raise_command_runs_from_config_with_activation_token() {
+    let scratch = Scratch::new("raise-config");
+    let script = scratch.root.join("raise");
+    write_script(
+        &script,
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$2\" \"${XDG_ACTIVATION_TOKEN:-}\" > \"$0.tmp\"\nmv \"$0.tmp\" \"$0.got\"\n",
+    );
+    let toml = format!(
+        "[terminal]\nraise_command = [{:?}, \"launch\", \"org.example.Terminal\"]\n",
+        script.to_str().unwrap()
+    );
+    let loaded: LoadedConfig = toml.parse().unwrap();
+    assert_eq!(loaded.warnings, []);
+    let opener = Opener::default();
+
+    opener
+        .raise_with_env_and_args(
+            false,
+            Some("ignored"),
+            Some("tok-cfg"),
+            &loaded.config.terminal.raise_command,
+        )
+        .unwrap();
+    let got = wait_for(|| fs::read_to_string(scratch.root.join("raise.got")).ok());
+    assert_eq!(
+        got,
+        Some("launch|org.example.Terminal|tok-cfg\n".to_owned())
+    );
+    fs::remove_file(scratch.root.join("raise.got")).unwrap();
+
+    // On Linux, `Opener::default().raise_with(...)` is the exact production call in `tui.rs`.
+    #[cfg(not(target_os = "macos"))]
+    {
+        opener
+            .raise_with(&loaded.config.terminal.raise_command, Some("tok-prod"))
+            .unwrap();
+        let got = wait_for(|| fs::read_to_string(scratch.root.join("raise.got")).ok());
+        assert_eq!(
+            got,
+            Some("launch|org.example.Terminal|tok-prod\n".to_owned())
+        );
+        fs::remove_file(scratch.root.join("raise.got")).unwrap();
+    }
+
+    // Empty or blank config, or missing token, safely no-ops.
+    opener
+        .raise_with_env_and_args(false, None, Some("tok"), &[])
+        .unwrap();
+    opener
+        .raise_with_env_and_args(false, None, Some("tok"), &["   ".to_owned()])
+        .unwrap();
+    opener
+        .raise_with_env_and_args(false, None, None, &loaded.config.terminal.raise_command)
+        .unwrap();
+    assert!(!scratch.root.join("raise.got").exists());
+
+    // macOS ignores Linux `terminal.raise_command` and runs its bundle opener command.
+    Opener::new(&script)
+        .with_raise_command(&script)
+        .raise_with_env_and_args(
+            true,
+            Some("com.mitchellh.ghostty"),
+            Some("ignored"),
+            &["/no/such/linux/cmd".to_owned()],
+        )
+        .unwrap();
+    let got = wait_for(|| fs::read_to_string(scratch.root.join("raise.got")).ok());
+    assert_eq!(got, Some("-b|com.mitchellh.ghostty|\n".to_owned()));
 }
 
 #[test]
