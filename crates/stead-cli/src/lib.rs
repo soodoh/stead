@@ -4,8 +4,8 @@
 //! - [`activity`]: outer terminal focus tracking and debounced `view_activity` reporting;
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
-//! - [`cli`]: the clap command tree, global flags, the `thread`, `project`, `needs`, `config`
-//!   and `secret` commands, output formats and the frozen exit-code contract;
+//! - [`cli`]: the clap command tree, global flags, the `thread`, `terminal`, `project`, `needs`,
+//!   `config` and `secret` commands, output formats and the frozen exit-code contract;
 //! - [`click_routing`]: pure routing of notification clicks to Views;
 //! - [`composer`]: the text editor that messages are written in, with vim's or emacs's keys;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;

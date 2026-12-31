@@ -38,7 +38,7 @@ use super::{Cli, ExitStatus, PROJECT_VARIABLE};
 use crate::text::{one_line, outcome_name, wire_name};
 
 /// The variable Steady sets in every Terminal and Harness it launches, to their Thread.
-const THREAD_VARIABLE: &str = "STEAD_THREAD";
+pub(super) const THREAD_VARIABLE: &str = "STEAD_THREAD";
 
 /// How many waiting events `show --follow` takes before it prints what they changed.
 const FOLLOW_BATCH: usize = 1000;
@@ -996,7 +996,7 @@ impl<W: Write> Invocation<'_, '_, W> {
                     "refusing to permanently delete Thread `{thread_id}` without --yes"
                 )));
             }
-            if !confirm_delete(&thread_id)? {
+            if !confirm(&format!("Delete Thread {thread_id} permanently?"))? {
                 self.report(
                     &json!({ "thread_id": thread_id, "deleted": false }),
                     "aborted",
@@ -1551,9 +1551,10 @@ fn read_stdin() -> Result<String, Failure> {
         .map_err(|_| Failure::request("the message from stdin is not valid UTF-8"))
 }
 
-fn confirm_delete(thread_id: &ThreadId) -> Result<bool, Failure> {
+/// Asks `question` on the terminal, and whether the user said yes. Nothing else is a yes.
+pub(super) fn confirm(question: &str) -> Result<bool, Failure> {
     let mut stderr = io::stderr();
-    let _ = write!(stderr, "Delete Thread {thread_id} permanently? [y/N] ");
+    let _ = write!(stderr, "{question} [y/N] ");
     let _ = stderr.flush();
     let mut line = String::new();
     io::stdin()
