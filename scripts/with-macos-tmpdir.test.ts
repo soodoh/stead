@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import {
 	existsSync,
+	lstatSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -10,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	MARKER_ENV_VAR,
+	prepareSymlinkTmpdir,
 	prepareTmpdir,
 	runWithSurvivorCheck,
 } from "./with-macos-tmpdir.ts";
@@ -97,6 +100,10 @@ done
 	return script;
 };
 
+const expectRemoved = (path: string): void => {
+	expect(() => lstatSync(path)).toThrow();
+};
+
 const envWithoutTmpdir = (
 	overrides: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> => {
@@ -147,11 +154,165 @@ test.each([
 	},
 );
 
-test("CLI exits 2 with usage when no command is given", () => {
-	const result = Bun.spawnSync([process.execPath, SCRIPT]);
-	expect(result.exitCode).toBe(2);
-	expect(result.stderr.toString()).toContain("usage:");
+test("prepareSymlinkTmpdir returns undefined on non-Linux platforms", () => {
+	expect(prepareSymlinkTmpdir({ TMPDIR: "/tmp" }, "darwin")).toBeUndefined();
+	expect(prepareSymlinkTmpdir({}, "darwin")).toBeUndefined();
+	expect(prepareSymlinkTmpdir({ TMPDIR: "/tmp" }, "win32")).toBeUndefined();
 });
+
+test.skipIf(process.platform !== "linux")(
+	"prepareSymlinkTmpdir creates a symlink whose realpath differs from it even when TMPDIR is already long",
+	() => {
+		const longBase = mkdtempSync(
+			join(tmpdir(), "stead-with-macos-tmpdir-symlink-existing-long-dir-"),
+		);
+		try {
+			expect(Buffer.byteLength(`${longBase}/`, "utf8")).toBeGreaterThanOrEqual(
+				53,
+			);
+			const prepared = prepareSymlinkTmpdir({ TMPDIR: longBase }, "linux");
+			expect(prepared).toBeDefined();
+			if (prepared === undefined) return;
+			try {
+				expect(lstatSync(prepared.tmpdir).isSymbolicLink()).toBe(true);
+				const real = realpathSync(prepared.tmpdir);
+				expect(real).not.toBe(prepared.tmpdir);
+				expect(existsSync(real)).toBe(true);
+				expect(prepared.cleanupDir.startsWith(longBase)).toBe(true);
+			} finally {
+				rmSync(prepared.cleanupDir, { recursive: true, force: true });
+			}
+			expect(() => lstatSync(prepared.tmpdir)).toThrow();
+			expect(existsSync(prepared.cleanupDir)).toBe(false);
+		} finally {
+			rmSync(longBase, { recursive: true, force: true });
+		}
+	},
+);
+
+test("CLI exits 2 with usage when no command is given", () => {
+	for (const args of [[], ["--"], ["--symlink"], ["--symlink", "--"]]) {
+		const result = Bun.spawnSync([process.execPath, SCRIPT, ...args]);
+		expect(result.exitCode).toBe(2);
+		expect(result.stderr.toString()).toContain("usage:");
+	}
+});
+
+test.skipIf(process.platform !== "linux")(
+	"CLI --symlink creates a symlink TMPDIR without the nextest marker and removes link and target on exit 0",
+	() => {
+		const env = envWithoutTmpdir();
+		delete env[MARKER_ENV_VAR];
+		const result = Bun.spawnSync(
+			[
+				process.execPath,
+				SCRIPT,
+				"--symlink",
+				"sh",
+				"-c",
+				'test -L "$TMPDIR" && test -d "$TMPDIR" && touch "$TMPDIR/marker" && printf "%s\\n%s\\n" "$TMPDIR" "$(readlink -f "$TMPDIR")" && env',
+			],
+			{ env },
+		);
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+		const [link = "", real = "", ...envLines] = result.stdout
+			.toString()
+			.split("\n");
+		expect(link.length).toBeGreaterThan(0);
+		expect(real.length).toBeGreaterThan(0);
+		expect(real).not.toBe(link);
+		expect(envLines.some((line) => line.startsWith(`${MARKER_ENV_VAR}=`))).toBe(
+			false,
+		);
+		expectRemoved(link);
+		expectRemoved(real);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"CLI --symlink preserves non-zero exit code and removes link and target on failure",
+	() => {
+		const result = Bun.spawnSync(
+			[
+				process.execPath,
+				SCRIPT,
+				"--symlink",
+				"--",
+				"sh",
+				"-c",
+				'touch "$TMPDIR/marker" && printf "%s\\n%s" "$TMPDIR" "$(readlink -f "$TMPDIR")" && exit 42',
+			],
+			{ env: envWithoutTmpdir() },
+		);
+		expect(result.exitCode).toBe(42);
+		const [link = "", real = ""] = result.stdout.toString().split("\n");
+		expect(link.length).toBeGreaterThan(0);
+		expect(real.length).toBeGreaterThan(0);
+		expect(real).not.toBe(link);
+		expectRemoved(link);
+		expectRemoved(real);
+	},
+);
+
+test.skipIf(process.platform !== "linux").each([
+	["SIGINT", 130],
+	["SIGTERM", 143],
+	["SIGHUP", 129],
+] as const)(
+	"CLI --symlink forwards %s and removes link and target before exiting",
+	async (signal, expectedExitCode) => {
+		const proc = Bun.spawn(
+			[
+				process.execPath,
+				SCRIPT,
+				"--symlink",
+				"sh",
+				"-c",
+				'printf "%s\\t%s\\n" "$TMPDIR" "$(readlink -f "$TMPDIR")"; exec sleep 30',
+			],
+			{
+				env: envWithoutTmpdir(),
+				stdout: "pipe",
+				stderr: "inherit",
+			},
+		);
+		let link = "";
+		let real = "";
+		try {
+			const reader = proc.stdout.getReader();
+			const decoder = new TextDecoder();
+			let output = "";
+			while (!output.includes("\n")) {
+				const chunk = await reader.read();
+				if (chunk.done) break;
+				output += decoder.decode(chunk.value, { stream: true });
+			}
+			reader.releaseLock();
+			[link = "", real = ""] = output.trim().split("\t");
+			expect(link.length).toBeGreaterThan(0);
+			expect(real.length).toBeGreaterThan(0);
+			expect(lstatSync(link).isSymbolicLink()).toBe(true);
+			expect(realpathSync(link)).toBe(real);
+			expect(real).not.toBe(link);
+			expect(existsSync(real)).toBe(true);
+
+			proc.kill(signal);
+			const exitCode = await proc.exited;
+			expect(exitCode).toBe(expectedExitCode);
+			expectRemoved(link);
+			expectRemoved(real);
+		} finally {
+			if (proc.exitCode === null) {
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
+	},
+);
 
 test.skipIf(process.platform !== "linux")(
 	"CLI creates a 53-byte TMPDIR for the child and removes it on exit 0",

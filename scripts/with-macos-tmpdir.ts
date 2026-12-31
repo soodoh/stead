@@ -3,18 +3,33 @@
 // matching macOS's 54-byte remaining sockaddr_un.sun_path budget (Linux 107 - 53 = 54 vs macOS
 // 103 - 49 = 54). Leaves TMPDIR unchanged on non-Linux platforms or when it is already >= 53 bytes.
 //
-// Also marks the child environment with a unique `STEAD_NEXTEST_RUN_ID`. On Linux, after the
-// command exits (or is stopped by a handled signal), scans `/proc/*/environ` for processes that
-// still carry both that marker and `NEXTEST_TEST_NAME`, waits a short grace period, prints and
-// SIGKILLs any survivors, and exits non-zero.
-// Usage: bun scripts/with-macos-tmpdir.ts <command> [args...]
+// Also marks the child environment with a unique `STEAD_NEXTEST_RUN_ID` in default mode. On Linux,
+// after the command exits (or is stopped by a handled signal), scans `/proc/*/environ` for
+// processes that still carry both that marker and `NEXTEST_TEST_NAME`, waits a short grace period,
+// prints and SIGKILLs any survivors, and exits non-zero.
+//
+// With `--symlink`, instead creates a fresh directory and a symlink to it on Linux (matching
+// macOS's `/var -> /private/var` indirection), skips the nextest marker and `/proc` survivor scan,
+// removes both the link and its target afterwards, and leaves TMPDIR unchanged on non-Linux
+// platforms.
+// Usage: bun scripts/with-macos-tmpdir.ts [--symlink] [--] <command> [args...]
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+} from "node:fs";
 import { constants as osConstants } from "node:os";
+import { join, resolve } from "node:path";
 
 const TARGET_TMPDIR_BYTES = 53;
 // "/tmp/" (5) + 41 bytes + mkdtempSync suffix (6) + trailing "/" (1) = 53 bytes.
 const DIR_PREFIX = "/tmp/stead-macos-tmpdir-sun-path-budget-check-";
+const SYMLINK_DIR_PREFIX = "stead-symlink-tmpdir-";
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export const MARKER_ENV_VAR = "STEAD_NEXTEST_RUN_ID";
 const GRACE_PERIOD_MS = 500;
@@ -62,6 +77,38 @@ export const prepareTmpdir = (
 		);
 	}
 	return createdDir;
+};
+
+export interface PreparedSymlinkTmpdir {
+	tmpdir: string;
+	cleanupDir: string;
+}
+
+/**
+ * Returns a fresh directory and a symlink to it on Linux (matching macOS's `/var -> /private/var`
+ * indirection), or `undefined` on non-Linux platforms to leave `TMPDIR` unchanged.
+ */
+export const prepareSymlinkTmpdir = (
+	env: Record<string, string | undefined>,
+	platform: NodeJS.Platform = process.platform,
+): PreparedSymlinkTmpdir | undefined => {
+	if (platform !== "linux") {
+		return undefined;
+	}
+	const base = resolve(
+		env.TMPDIR !== undefined && env.TMPDIR.length > 0 ? env.TMPDIR : "/tmp",
+	);
+	const cleanupDir = mkdtempSync(join(base, SYMLINK_DIR_PREFIX));
+	try {
+		const targetDir = join(cleanupDir, "target");
+		mkdirSync(targetDir, { mode: 0o700 });
+		const linkPath = join(cleanupDir, "link");
+		symlinkSync(realpathSync(targetDir), linkPath);
+		return { tmpdir: linkPath, cleanupDir };
+	} catch (error) {
+		rmSync(cleanupDir, { recursive: true, force: true });
+		throw error;
+	}
 };
 
 const signalExitCode = (signal: NodeJS.Signals | number): number => {
@@ -188,22 +235,14 @@ const cleanupSurvivors = async (
 	return foundAny;
 };
 
-/**
- * Spawns `command` with a unique `STEAD_NEXTEST_RUN_ID` marker, forwards SIGINT/SIGTERM/SIGHUP,
- * and on Linux cleans up and fails on any process carrying both that marker and
- * `NEXTEST_TEST_NAME` that outlives the command and a short grace period.
- */
-export const runWithSurvivorCheck = async (
+const spawnForwarded = async (
 	command: string[],
-	options: RunOptions = {},
+	options: {
+		env: Record<string, string | undefined>;
+		errorPrefix: string;
+		afterExit?: () => Promise<boolean>;
+	},
 ): Promise<number> => {
-	const platform = options.platform ?? process.platform;
-	const errorPrefix = options.errorPrefix ?? "with-macos-tmpdir";
-	const marker = randomUUID();
-	const env = {
-		...(options.env ?? process.env),
-		[MARKER_ENV_VAR]: marker,
-	};
 	let receivedSignal: NodeJS.Signals | undefined;
 	let child: Bun.Subprocess | undefined;
 	const handlers = FORWARDED_SIGNALS.map((signal) => {
@@ -223,21 +262,21 @@ export const runWithSurvivorCheck = async (
 			return signalExitCode(receivedSignal);
 		}
 		child = Bun.spawn(command, {
-			env,
+			env: options.env,
 			stdio: ["inherit", "inherit", "inherit"],
 		});
 		const exitCode = await child.exited;
-		const hadSurvivors = await cleanupSurvivors(marker, platform);
+		const failedCleanup = (await options.afterExit?.()) ?? false;
 		if (receivedSignal !== undefined) {
 			return signalExitCode(receivedSignal);
 		}
 		if (child.signalCode !== null) {
 			return signalExitCode(child.signalCode);
 		}
-		return exitCode === 0 && hadSurvivors ? 1 : exitCode;
+		return exitCode === 0 && failedCleanup ? 1 : exitCode;
 	} catch (error) {
 		console.error(
-			`${errorPrefix}: ${error instanceof Error ? error.message : error}`,
+			`${options.errorPrefix}: ${error instanceof Error ? error.message : error}`,
 		);
 		return 1;
 	} finally {
@@ -247,25 +286,75 @@ export const runWithSurvivorCheck = async (
 	}
 };
 
+/**
+ * Spawns `command` with a unique `STEAD_NEXTEST_RUN_ID` marker, forwards SIGINT/SIGTERM/SIGHUP,
+ * and on Linux cleans up and fails on any process carrying both that marker and
+ * `NEXTEST_TEST_NAME` that outlives the command and a short grace period.
+ */
+export const runWithSurvivorCheck = async (
+	command: string[],
+	options: RunOptions = {},
+): Promise<number> => {
+	const platform = options.platform ?? process.platform;
+	const errorPrefix = options.errorPrefix ?? "with-macos-tmpdir";
+	const marker = randomUUID();
+	const env = {
+		...(options.env ?? process.env),
+		[MARKER_ENV_VAR]: marker,
+	};
+	return spawnForwarded(command, {
+		env,
+		errorPrefix,
+		afterExit: () => cleanupSurvivors(marker, platform),
+	});
+};
+
 if (import.meta.main) {
 	const rawArgs = process.argv.slice(2);
-	const command = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+	let symlink = false;
+	let commandStart = 0;
+	if (rawArgs[commandStart] === "--symlink") {
+		symlink = true;
+		commandStart++;
+	}
+	if (rawArgs[commandStart] === "--") {
+		commandStart++;
+	}
+	const command = rawArgs.slice(commandStart);
 	if (command.length === 0) {
 		console.error(
-			"usage: bun scripts/with-macos-tmpdir.ts <command> [args...]",
+			"usage: bun scripts/with-macos-tmpdir.ts [--symlink] [--] <command> [args...]",
 		);
 		process.exit(2);
 	}
-	const createdDir = prepareTmpdir(process.env);
-	const env =
-		createdDir === undefined
-			? process.env
-			: { ...process.env, TMPDIR: createdDir };
-	try {
-		process.exitCode = await runWithSurvivorCheck(command, { env });
-	} finally {
-		if (createdDir !== undefined) {
-			rmSync(createdDir, { recursive: true, force: true });
+	if (symlink) {
+		const prepared = prepareSymlinkTmpdir(process.env);
+		const env =
+			prepared === undefined
+				? process.env
+				: { ...process.env, TMPDIR: prepared.tmpdir };
+		try {
+			process.exitCode = await spawnForwarded(command, {
+				env,
+				errorPrefix: "with-macos-tmpdir",
+			});
+		} finally {
+			if (prepared !== undefined) {
+				rmSync(prepared.cleanupDir, { recursive: true, force: true });
+			}
+		}
+	} else {
+		const createdDir = prepareTmpdir(process.env);
+		const env =
+			createdDir === undefined
+				? process.env
+				: { ...process.env, TMPDIR: createdDir };
+		try {
+			process.exitCode = await runWithSurvivorCheck(command, { env });
+		} finally {
+			if (createdDir !== undefined) {
+				rmSync(createdDir, { recursive: true, force: true });
+			}
 		}
 	}
 }
