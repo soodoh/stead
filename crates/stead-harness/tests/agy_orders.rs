@@ -2665,13 +2665,31 @@ fn a_plain_interrupt_is_read_with_its_prompts_stop_notice() {
 
 #[test]
 fn world_materializes_expected_records_for_every_action() {
+    let next_record =
+        |world: &mut World, of: Actor| world.step(Write(of)).1.unwrap().1.record.to_json();
+    let assert_live_call =
+        |world: &mut World, expected_name: &str, expected_result: usize, expected_args: Value| {
+            match world.step(Live).0.unwrap() {
+                LiveItem::Call {
+                    kind,
+                    index,
+                    result,
+                } => {
+                    assert_eq!(kind.name(), expected_name);
+                    assert_eq!(result, expected_result);
+                    assert_eq!(kind.args(index), expected_args);
+                }
+                other => panic!("expected LiveItem::Call, got {other:?}"),
+            }
+        };
+
     let mut world = World::default();
 
     // Prompt 1 (no stop notice)
     assert!(matches!(world.step(Do(Prompt)), (None, None)));
     assert_eq!(world.step(Live).0, Some(LiveItem::Prompt(1)));
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "USER_INPUT",
             "status": "DONE",
@@ -2681,23 +2699,14 @@ fn world_materializes_expected_records_for_every_action() {
 
     // Start(Child) (act index 1)
     world.step(Do(Start(Child)));
-    match world.step(Live).0.unwrap() {
-        LiveItem::Call {
-            kind,
-            index,
-            result,
-        } => {
-            assert_eq!(kind.name(), "invoke_subagent");
-            assert_eq!(result, 2);
-            assert_eq!(
-                kind.args(index),
-                json!({ "Role": "child", "Prompt": "Go", "toolSummary": "Call 1" })
-            );
-        }
-        other => panic!("expected LiveItem::Call, got {other:?}"),
-    }
+    assert_live_call(
+        &mut world,
+        "invoke_subagent",
+        2,
+        json!({ "Role": "child", "Prompt": "Go", "toolSummary": "Call 1" }),
+    );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2708,7 +2717,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "GENERIC",
             "status": "DONE",
@@ -2716,7 +2725,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Child),
         json!({
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -2727,7 +2736,7 @@ fn world_materializes_expected_records_for_every_action() {
     // Start(Nested) (act index 2, no live item)
     world.step(Do(Start(Nested)));
     assert_eq!(
-        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Child),
         json!({
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2738,7 +2747,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Child),
         json!({
             "type": "GENERIC",
             "status": "DONE",
@@ -2746,7 +2755,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Nested)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Nested),
         json!({
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -2757,23 +2766,14 @@ fn world_materializes_expected_records_for_every_action() {
     // Message(Parent, Child) delivered (act index 3)
     world.step(Do(Message(Parent, Child)));
     assert_eq!(world.acts[3].delivery_end, 4);
-    match world.step(Live).0.unwrap() {
-        LiveItem::Call {
-            kind,
-            index,
-            result,
-        } => {
-            assert_eq!(kind.name(), "send_message");
-            assert_eq!(result, 4);
-            assert_eq!(
-                kind.args(index),
-                json!({ "Recipient": "child", "Message": "More", "toolSummary": "Call 3" })
-            );
-        }
-        other => panic!("expected LiveItem::Call, got {other:?}"),
-    }
+    assert_live_call(
+        &mut world,
+        "send_message",
+        4,
+        json!({ "Recipient": "child", "Message": "More", "toolSummary": "Call 3" }),
+    );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2784,11 +2784,11 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({ "type": "GENERIC", "status": "DONE", "content": "Sent." })
     );
     assert_eq!(
-        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Child),
         json!({
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -2799,7 +2799,7 @@ fn world_materializes_expected_records_for_every_action() {
     // Answer(Nested) normal (act index 4) and DoIdleAnswer(Child) (act index 5)
     world.step(Do(Answer(Nested)));
     assert_eq!(
-        world.step(Write(Child)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Child),
         json!({
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -2808,7 +2808,7 @@ fn world_materializes_expected_records_for_every_action() {
     );
     world.step(DoIdleAnswer(Child));
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -2820,7 +2820,7 @@ fn world_materializes_expected_records_for_every_action() {
     world.step(DoCanceled);
     assert_eq!(world.step(Live).0, Some(LiveItem::Interrupt));
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "PLANNER_RESPONSE",
             "status": "CANCELED",
@@ -2831,7 +2831,7 @@ fn world_materializes_expected_records_for_every_action() {
     world.step(Do(Prompt));
     assert_eq!(world.step(Live).0, Some(LiveItem::Prompt(2)));
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "USER_INPUT",
             "status": "DONE",
@@ -2839,7 +2839,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "SYSTEM_MESSAGE",
             "status": "DONE",
@@ -2857,23 +2857,14 @@ fn world_materializes_expected_records_for_every_action() {
 
     // Kill(Parent, Child) (act index 9)
     world.step(Do(Kill(Parent, Child)));
-    match world.step(Live).0.unwrap() {
-        LiveItem::Call {
-            kind,
-            index,
-            result,
-        } => {
-            assert_eq!(kind.name(), "manage_subagents");
-            assert_eq!(result, 12);
-            assert_eq!(
-                kind.args(index),
-                json!({ "Action": "kill", "ConversationIds": ["child"], "toolSummary": "Call 9" })
-            );
-        }
-        other => panic!("expected LiveItem::Call, got {other:?}"),
-    }
+    assert_live_call(
+        &mut world,
+        "manage_subagents",
+        12,
+        json!({ "Action": "kill", "ConversationIds": ["child"], "toolSummary": "Call 9" }),
+    );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2884,7 +2875,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({ "type": "GENERIC", "status": "DONE", "content": "Killed." })
     );
 
@@ -2899,23 +2890,14 @@ fn world_materializes_expected_records_for_every_action() {
     world.step(Write(Parent));
     world.step(Write(Child));
     world.step(Do(KillAll(Parent)));
-    match world.step(Live).0.unwrap() {
-        LiveItem::Call {
-            kind,
-            index,
-            result,
-        } => {
-            assert_eq!(kind.name(), "manage_subagents");
-            assert_eq!(result, 4);
-            assert_eq!(
-                kind.args(index),
-                json!({ "Action": "kill_all", "toolSummary": "Call 2" })
-            );
-        }
-        other => panic!("expected LiveItem::Call, got {other:?}"),
-    }
+    assert_live_call(
+        &mut world,
+        "manage_subagents",
+        4,
+        json!({ "Action": "kill_all", "toolSummary": "Call 2" }),
+    );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
@@ -2926,7 +2908,7 @@ fn world_materializes_expected_records_for_every_action() {
         })
     );
     assert_eq!(
-        world.step(Write(Parent)).1.unwrap().1.record.to_json(),
+        next_record(&mut world, Parent),
         json!({ "type": "GENERIC", "status": "DONE", "content": "Killed." })
     );
     world.step(Do(Interrupt));
@@ -2940,7 +2922,7 @@ struct Samples {
     failed: usize,
 }
 
-fn sample_rule<'a>(
+fn sample_histories<'a>(
     histories: impl IntoIterator<Item = &'a [Step]>,
     min_samples: usize,
     max_samples: usize,
@@ -2961,11 +2943,11 @@ fn sample_rule<'a>(
 }
 
 #[test]
-fn sample_rule_stops_on_first_failure_by_default_and_respects_bounds() {
+fn sample_histories_stops_on_first_failure_by_default_and_respects_bounds() {
     let histories: [&[Step]; 5] = [&[Poll], &[Poll], &[Poll], &[Poll], &[Poll]];
 
     let mut calls = 0;
-    let first_fail = sample_rule(histories, 1, 10, |_| {
+    let first_fail = sample_histories(histories, 1, 10, |_| {
         calls += 1;
         false
     });
@@ -2979,7 +2961,7 @@ fn sample_rule_stops_on_first_failure_by_default_and_respects_bounds() {
     assert_eq!(calls, 1);
 
     let mut calls = 0;
-    let pass_then_fail = sample_rule(histories, 1, 10, |_| {
+    let pass_then_fail = sample_histories(histories, 1, 10, |_| {
         calls += 1;
         calls < 3
     });
@@ -2993,7 +2975,7 @@ fn sample_rule_stops_on_first_failure_by_default_and_respects_bounds() {
     assert_eq!(calls, 3);
 
     let mut calls = 0;
-    let with_min_samples = sample_rule(histories, 4, 10, |_| {
+    let with_min_samples = sample_histories(histories, 4, 10, |_| {
         calls += 1;
         !matches!(calls, 3 | 4)
     });
@@ -3007,7 +2989,7 @@ fn sample_rule_stops_on_first_failure_by_default_and_respects_bounds() {
     assert_eq!(calls, 4);
 
     let mut calls = 0;
-    let all_pass = sample_rule(histories, 1, 3, |_| {
+    let all_pass = sample_histories(histories, 1, 3, |_| {
         calls += 1;
         true
     });
@@ -3020,7 +3002,7 @@ fn sample_rule_stops_on_first_failure_by_default_and_respects_bounds() {
     );
     assert_eq!(calls, 3);
 
-    let empty = sample_rule([], 1, 10, |_| panic!("should not be called"));
+    let empty = sample_histories([], 1, 10, |_| panic!("should not be called"));
     assert_eq!(
         empty,
         Samples {
@@ -3082,7 +3064,7 @@ fn every_defect_reproduces_a_failure() {
             .iter()
             .filter(|(of, _)| *of == rule)
             .map(|(_, history)| history.as_slice());
-        sample_rule(of_rule, min_samples, MAX_SAMPLES, |history| {
+        sample_histories(of_rule, min_samples, MAX_SAMPLES, |history| {
             try_play(history).is_ok()
         })
     };
