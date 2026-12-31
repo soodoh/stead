@@ -63,6 +63,7 @@ fn refuse(steady: &FakeSteady, code: ErrorCode, message: &str) {
     let error = RequestError {
         code,
         message: message.to_owned(),
+        details: None,
     };
     steady.respond_with(move |body, _| {
         let is_refused = matches!(

@@ -9,7 +9,7 @@ use stead_protocol::thread_log::{
     StoredAttachment, ThreadId,
 };
 
-use super::stead_messages::forget_interrupted_turn;
+use super::stead_messages::{AttachedNote, add_notes, forget_interrupted_turn};
 use super::{
     add_item_as, fresh_command_id, fresh_id, index, lifecycle, next_message_session, queue, refuse,
     unknown_thread,
@@ -17,7 +17,7 @@ use super::{
 use crate::attachments;
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, outbox, stead_messages, threads};
-use crate::harnesses::replacement::{self, Replacement};
+use crate::harnesses::replacement;
 use crate::mapper::{MappingState, Unread};
 use crate::profile::Profiles;
 use crate::settings::sections;
@@ -74,12 +74,14 @@ fn visible_path(
     mapping: &MappingState,
     follow_up: FollowUp,
     profiles: &Profiles,
+    now: Timestamp,
 ) -> rusqlite::Result<Path> {
     let path = if mapping.is_working_visible() {
         let can_steer = follow_up == FollowUp::Steer
             && harness_sessions::current(connection, thread_id)?.supports(Capability::Steer)
-            && replacement::agenda(connection, thread_id, profiles)?.replacement
-                == Replacement::NotNeeded;
+            && replacement::agenda(connection, thread_id, profiles, now)?
+                .replacement
+                .allows_messages();
         if can_steer {
             Path::Harness(Delivery::Steer)
         } else {
@@ -118,8 +120,9 @@ pub(super) fn resolve_path(
     mapping: &MappingState,
     follow_up: FollowUp,
     profiles: &Profiles,
+    now: Timestamp,
 ) -> rusqlite::Result<(Path, bool)> {
-    let intended_path = visible_path(connection, thread_id, mapping, follow_up, profiles)?;
+    let intended_path = visible_path(connection, thread_id, mapping, follow_up, profiles, now)?;
     let will_be_suppressed = probe_will_be_suppressed(connection, mapping)?;
     Ok((intended_path, will_be_suppressed))
 }
@@ -149,7 +152,7 @@ pub fn send(
         sections::FollowUp::Queue => FollowUp::Queue,
     });
     let (intended_path, will_be_suppressed) =
-        resolve_path(tx, thread_id, &mapping, follow_up, profiles)?;
+        resolve_path(tx, thread_id, &mapping, follow_up, profiles, now)?;
     if intended_path != Path::Queue && mapping.has_blocking_question() {
         return Ok(question_pending());
     }
@@ -259,26 +262,36 @@ pub(crate) fn write_and_send(
     thread_id: &ThreadId,
     Message {
         id,
-        text,
+        mut text,
         attachments: files,
-        sender,
+        mut sender,
     }: Message,
     delivery: Delivery,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let content = attachments::content(tx, &text, &files)?;
-    let (body, session_index) = match delivery {
-        Delivery::Prompt => (
-            CommandBody::Prompt { content },
-            next_message_session(tx, thread_id)?,
-        ),
-        // The running Turn belongs to the current session, even if the next message won't.
-        Delivery::Steer => (
-            CommandBody::Steer { content },
-            harness_sessions::current(tx, thread_id)?.index,
-        ),
-    };
     let is_from_stead = matches!(sender, Some(MessageSender::Stead { .. }));
+    if let Some(MessageSender::Stead { reasons }) = &mut sender {
+        add_notes(tx, thread_id, &id, &mut text, reasons)?;
+    }
+    let mut content = attachments::content(tx, &text, &files)?;
+    let session_index = match delivery {
+        Delivery::Prompt => next_message_session(tx, thread_id)?,
+        // The running Turn belongs to the current session, even if the next message won't.
+        Delivery::Steer => harness_sessions::current(tx, thread_id)?.index,
+    };
+    let attached_note = if is_from_stead || is_command(&text) {
+        None
+    } else {
+        super::stead_messages::take_notes(tx, thread_id, now)?
+    };
+    if let Some(note) = &attached_note {
+        add_note_item(tx, thread_id, note, session_index, now)?;
+        content.insert(0, note.block());
+    }
+    let body = match delivery {
+        Delivery::Prompt => CommandBody::Prompt { content },
+        Delivery::Steer => CommandBody::Steer { content },
+    };
     let kind = ItemKind::UserMessage {
         text,
         attachments: files.into_iter().map(Attachment::Content).collect(),
@@ -291,6 +304,8 @@ pub(crate) fn write_and_send(
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
     if is_from_stead {
         mapping.stead_message_accepted(command.id, id);
+    } else if let Some(note) = attached_note {
+        mapping.user_message_accepted_with_note(command.id, id, note.item_id);
     } else {
         mapping.user_message_accepted(command.id, id);
     }
@@ -298,6 +313,81 @@ pub(crate) fn write_and_send(
     harness_sessions::set_suggested_reply(tx, thread_id, None)?;
     threads::set_state(tx, thread_id, mapping.thread_state())?;
     threads::set_resets_at(tx, thread_id, None)
+}
+
+/// Whether a Harness may run this message as a command of its own, which a path isn't. Anything put
+/// in front of it would keep the Harness from that.
+fn is_command(text: &str) -> bool {
+    text.strip_prefix('/').is_some_and(|rest| {
+        let name = rest.split_whitespace().next().unwrap_or_default();
+        rest.starts_with(name) && !name.is_empty() && !name.contains('/')
+    })
+}
+
+/// Writes the notes from Stead that go along with a message to the Thread log.
+fn add_note_item(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    note: &AttachedNote,
+    session_index: u32,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let kind = ItemKind::UserMessage {
+        text: note.text.clone(),
+        attachments: Vec::new(),
+        withdrawn: false,
+        sender: Some(MessageSender::Stead {
+            reasons: note.reasons.clone(),
+        }),
+    };
+    add_item_as(
+        tx,
+        thread_id,
+        note.item_id.clone(),
+        session_index,
+        kind,
+        now,
+    )
+}
+
+/// Has the notes from Stead that wait go along with the user's first message that waits for a
+/// process, if there is one. It was sent before there was anything to tell, so it is the next
+/// message that the agent gets.
+pub(crate) fn attach_notes(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    for mut command in outbox::accepted(tx, thread_id)? {
+        let (CommandBody::Prompt { content } | CommandBody::Steer { content }) = &mut command.body
+        else {
+            continue;
+        };
+        let Some(item_id) = mapping.accepted_item(&command.id).cloned() else {
+            continue;
+        };
+        let item = thread_log::item(tx, thread_id, &item_id)?;
+        let Some(ItemKind::UserMessage {
+            text, sender: None, ..
+        }) = item.map(|item| item.kind)
+        else {
+            continue;
+        };
+        if is_command(&text) || mapping.has_attached_note(&command.id) {
+            continue;
+        }
+        let Some(note) = super::stead_messages::take_notes(tx, thread_id, now)? else {
+            return Ok(());
+        };
+        let session_index = next_message_session(tx, thread_id)?;
+        add_note_item(tx, thread_id, &note, session_index, now)?;
+        content.insert(0, note.block());
+        outbox::set_body(tx, &command)?;
+        mapping.attach_note(command.id, note.item_id);
+        return harness_sessions::set_mapping(tx, thread_id, &mapping);
+    }
+    Ok(())
 }
 
 /// How far a withdrawal has got.
@@ -401,15 +491,34 @@ fn end_unsent(
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     mapping.message_withdrawn(command_id);
-    let entry = NewEntry {
-        timestamp: now,
-        turn_id: mapping.visible_turn_id().cloned(),
-        body: EntryBody::Patch {
-            item_id: item_id.clone(),
-            patch: Patch::Withdraw,
+    let turn_id = mapping.visible_turn_id().cloned();
+    thread_log::append(
+        tx,
+        thread_id,
+        NewEntry {
+            timestamp: now,
+            turn_id: turn_id.clone(),
+            body: EntryBody::Patch {
+                item_id: item_id.clone(),
+                patch: Patch::Withdraw,
+            },
         },
-    };
-    thread_log::append(tx, thread_id, entry)?;
+    )?;
+    if let Some(note_id) = mapping.take_attached_note(command_id) {
+        thread_log::append(
+            tx,
+            thread_id,
+            NewEntry {
+                timestamp: now,
+                turn_id,
+                body: EntryBody::Patch {
+                    item_id: note_id.clone(),
+                    patch: Patch::Withdraw,
+                },
+            },
+        )?;
+        stead_messages::put_back(tx, thread_id, &note_id)?;
+    }
     Ok(())
 }
 

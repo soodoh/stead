@@ -444,10 +444,7 @@ fn a_response_carries_the_request_id_and_a_typed_error() {
         assert_golden(
             ControlFrame::Response(Response {
                 id: 9,
-                outcome: Outcome::Error(RequestError {
-                    code,
-                    message: "why".to_owned(),
-                }),
+                outcome: Outcome::Error(RequestError::new(code, "why")),
             }),
             json!({
                 "type": "response",

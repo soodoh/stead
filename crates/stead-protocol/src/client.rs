@@ -681,10 +681,10 @@ impl ClientSession {
         if fits_in_no_frame(&body) {
             self.event(ClientEvent::Response {
                 request_id,
-                outcome: Outcome::Error(RequestError {
-                    code: ErrorCode::AttachmentTooLarge,
-                    message: format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
-                }),
+                outcome: Outcome::Error(RequestError::new(
+                    ErrorCode::AttachmentTooLarge,
+                    format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
+                )),
             });
             return request_id;
         }

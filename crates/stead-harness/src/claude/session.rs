@@ -36,6 +36,9 @@ pub(super) struct Identity {
     title: Option<String>,
     /// The uuids of `/clear` prompts that pending Fresh session commands sent.
     fresh_prompts: BTreeSet<String>,
+    /// The uuid of such a prompt whose reset has come. Its echo and its empty `result` are still to
+    /// come, and are no Turn of the user's.
+    clearing: Option<String>,
     /// Why the next `init` names another session, once the conversation was discarded.
     switching: Option<SwitchCause>,
     /// The parent session this process forks from, cleared once `SessionSwitched` is emitted.
@@ -123,6 +126,7 @@ impl ClaudeAdapter {
     /// Claude discarded the conversation, for the user message `prompt` if one asked for it.
     pub(super) fn reset_conversation(&mut self, prompt: Option<&str>) {
         let ours = prompt.is_some_and(|uuid| self.identity.fresh_prompts.remove(uuid));
+        self.identity.clearing = prompt.filter(|_| ours).map(str::to_owned);
         self.identity.switching = Some(if ours {
             SwitchCause::FreshSession
         } else {
@@ -132,6 +136,21 @@ impl ClaudeAdapter {
         self.identity.title = None;
         self.restart_usage();
         self.clear_todos();
+    }
+
+    /// Whether the echo of the message `uuid` is of the prompt that started a Fresh session. That of
+    /// any other message says that Claude is done with it.
+    pub(super) fn is_clearing_echo(&mut self, uuid: Option<&str>) -> bool {
+        let is_clearing = uuid.is_some() && self.identity.clearing.as_deref() == uuid;
+        if !is_clearing {
+            self.identity.clearing = None;
+        }
+        is_clearing
+    }
+
+    /// Whether the `result` that has come ends the prompt that started a Fresh session.
+    pub(super) fn ends_clearing(&mut self) -> bool {
+        self.identity.clearing.take().is_some() && !self.turn_active
     }
 
     /// Follows Claude to the session an `init` names, after a reset.

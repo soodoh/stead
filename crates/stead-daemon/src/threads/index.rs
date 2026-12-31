@@ -16,6 +16,7 @@ use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::database::{WriteTx, environment_index, harness_sessions, thread_log, threads};
+use crate::harnesses::replacement;
 use crate::model_options::{Chosen, ModelOptions};
 use crate::profile::Profiles;
 
@@ -36,6 +37,13 @@ pub struct ThreadIndexRecord {
     pub state: ThreadState,
     /// The Thread's live Background work, beside its state.
     pub background_work: BackgroundWorkReport,
+    /// Whether changed profile settings are waiting for Background work to finish before replacing
+    /// the Thread's running process.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending_profile_settings: bool,
+    /// Target profile slug of a profile switch waiting for Background work to finish, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_profile_switch: Option<String>,
     /// The Project this Thread belongs to, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
@@ -135,6 +143,24 @@ pub fn publish(
         .as_ref()
         .map(|s| s.background_work.clone())
         .unwrap_or_default();
+    let is_leaving_session = threads::next_session(tx, thread_id)?.is_some();
+    let pending_profile_settings = match &session {
+        Some(session) if session.process.is_some() => {
+            let mapping = harness_sessions::mapping(tx, thread_id)?;
+            replacement::has_pending_profile_settings(
+                &thread,
+                session,
+                &mapping,
+                is_leaving_session,
+                profiles,
+                now,
+            )
+        }
+        _ => false,
+    };
+    let pending_profile_switch = meta
+        .pending_profile_switch
+        .and_then(|options| options.profile);
     let commands = session
         .as_ref()
         .filter(|s| s.process.is_some())
@@ -164,6 +190,8 @@ pub fn publish(
         harness,
         state: thread.state,
         background_work,
+        pending_profile_settings,
+        pending_profile_switch,
         project_id: thread.project_id,
         parent_id,
         pinned: meta.pinned,

@@ -1230,6 +1230,7 @@ fn regenerate_overrides_user_title_refuses_empty_and_pending_resumes_on_restart(
         Outcome::Error(RequestError {
             code: ErrorCode::NoMessages,
             message: "the Thread has no user messages to generate a title from".to_owned(),
+            details: None,
         })
     );
 

@@ -38,7 +38,7 @@ use crate::mapper::{MappedEntry, MappingState};
 use crate::notifications::NotificationFact;
 use crate::profile::{ProfileSource, Profiles};
 use crate::threads::messages::{self, Delivery, Message};
-use crate::threads::stead_messages::{self, OPENING, SteadMessage};
+use crate::threads::stead_messages::{self, OPENING, SteadMessage, add_notes};
 use crate::threads::{self as thread_requests, index, lifecycle, queue};
 
 /// Fixed retry delays (2, 5, then 15 minutes) when a scheduled resume hits the usage limit again
@@ -196,7 +196,9 @@ pub fn resume_now(
     if let Some(cmd_id) = mapping.scheduled_resume_command().cloned() {
         let taken_back = outbox::take_back(tx, &cmd_id)?;
         if taken_back {
-            mapping.discard_scheduled_resume();
+            if let Some(item_id) = mapping.discard_scheduled_resume() {
+                db_stead_messages::put_back(tx, thread_id, &item_id)?;
+            }
             harness_sessions::set_mapping(tx, thread_id, &mapping)?;
         } else if mapping.is_scheduled_resume_suppressed() {
             // The probe was already refused/cancelled and its TurnFinished is still in flight;
@@ -357,7 +359,9 @@ pub fn cancel(
             // without sending a redundant Interrupt so TurnFinished does not re-arm retries.
             mapping.cancel_scheduled_resume();
         } else if outbox::take_back(tx, &cmd_id)? {
-            mapping.discard_scheduled_resume();
+            if let Some(item_id) = mapping.discard_scheduled_resume() {
+                db_stead_messages::put_back(tx, thread_id, &item_id)?;
+            }
         } else if mapping.is_working_visible() {
             // A visible non-probe Turn (e.g. `BackgroundWork`) is running right now; never
             // interrupt it. Ask the adapter to withdraw the held probe if possible, and defer
@@ -510,7 +514,12 @@ fn fire_one(
 
     let item_id = ItemId::new(thread_requests::fresh_id(now)?.to_string());
     let command_id = CommandId::new(thread_requests::fresh_id(now)?.to_string());
-    let text = format!("{OPENING}\n\n{RESUME_AT_RESET_TEXT}");
+    let mut text = format!("{OPENING}\n\n{RESUME_AT_RESET_TEXT}");
+    let mut reasons = vec![SteadReason {
+        kind: SteadReasonKind::UsageLimitReset,
+        threads: Vec::new(),
+    }];
+    add_notes(tx, thread_id, &item_id, &mut text, &mut reasons)?;
     let session_index = thread_requests::next_message_session(tx, thread_id)?;
     let user_entry = MappedEntry {
         turn_id: None,
@@ -528,12 +537,7 @@ fn fire_one(
                     text: text.clone(),
                     attachments: Vec::new(),
                     withdrawn: false,
-                    sender: Some(MessageSender::Stead {
-                        reasons: vec![SteadReason {
-                            kind: SteadReasonKind::UsageLimitReset,
-                            threads: Vec::new(),
-                        }],
-                    }),
+                    sender: Some(MessageSender::Stead { reasons }),
                 },
             },
         },

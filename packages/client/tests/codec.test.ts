@@ -250,6 +250,8 @@ describe("wire codec", () => {
 			'{"type":"response","id":1}',
 			'{"type":"response","id":1,"result":{"type":"pong"},"error":{"code":"unknown_request","message":"both"}}',
 			'{"type":"response","id":1,"error":{"code":"unknown_request"}}',
+			'{"type":"response","id":1,"error":{"code":"background_work_running","message":"busy","details":"not_an_object"}}',
+			'{"type":"response","id":1,"error":{"code":"background_work_running","message":"busy","details":{}}}',
 			'{"type":"protocol_error"}',
 			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":80,"rows":24}}',
 			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":0,"rows":24},"snapshot_len":0}',

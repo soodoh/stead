@@ -435,7 +435,20 @@ describe("ClientSession (sans-IO core)", () => {
 		const subagent_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 		for (const body of [
 			{ type: "thread_set_options", thread_id, options: { model: "opus" } },
+			{
+				type: "thread_set_options",
+				thread_id,
+				options: { profile: "work" },
+				on_background_work: "when_finished",
+			},
+			{ type: "thread_apply_profile_settings", thread_id },
+			{ type: "thread_cancel_profile_switch", thread_id },
 			{ type: "thread_fresh_session", thread_id },
+			{
+				type: "thread_fresh_session",
+				thread_id,
+				on_background_work: "keep",
+			},
 			{
 				type: "thread_fork",
 				thread_id,

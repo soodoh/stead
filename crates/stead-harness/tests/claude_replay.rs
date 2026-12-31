@@ -247,13 +247,19 @@ fn total_cost(transcript: &Transcript) -> u64 {
 #[test]
 fn each_turns_cause_is_the_one_that_claude_names_when_it_ends() {
     for transcript in transcripts() {
+        // The first `result` after a reset ends Stead's own `/clear`, which is no Turn.
+        let mut is_clearing = false;
         let results = transcript.records.iter().filter_map(|record| {
             let Record::Stdout(line) = record else {
                 return None;
             };
             let line: serde_json::Value = serde_json::from_slice(line).unwrap();
             let is_task = line["origin"]["kind"] == "task-notification";
-            let is_turn = line["type"] == "result" && !(is_task && line["num_turns"] == 0);
+            is_clearing |= line["type"] == "conversation_reset";
+            let is_result = line["type"] == "result";
+            let is_empty = line["num_turns"] == 0
+                && (is_task || is_result && std::mem::take(&mut is_clearing));
+            let is_turn = is_result && !is_empty;
             is_turn.then_some(is_task)
         });
         let events = replay::replayed_events(&transcript, launch, Writes::MayBeSilent);
@@ -774,6 +780,8 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 });
                 assert_eq!(resumed.map(|l| &l.session_id), Some(*to), "{name}");
                 assert_eq!(costs(&events).len(), 3, "{name}");
+                // Its `/clear` is no Turn, and no message of the user's.
+                assert_eq!(causes(&events), [["message"]; 3], "{name}");
             }
             "background_command" => {
                 assert_eq!(
@@ -886,7 +894,8 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     [vec!["slow wait"], vec![]],
                     "{name}"
                 );
-                assert_eq!(causes(&events), [["message"]; 3], "{name}");
+                // The `/clear` itself is no Turn.
+                assert_eq!(causes(&events), [["message"]; 2], "{name}");
             }
             "background_approval" => {
                 let position = |matches: fn(&EventKind) -> bool| {

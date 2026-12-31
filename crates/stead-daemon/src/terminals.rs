@@ -1789,6 +1789,7 @@ impl Terminals {
                 Outcome::Error(RequestError {
                     code: ErrorCode::TerminalRunning,
                     message: "the Terminal is still running".to_owned(),
+                    details: None,
                 }),
             );
         }
@@ -2188,6 +2189,7 @@ impl Terminals {
                     "terminal_palette accepts at most 256 ANSI colours, got {}",
                     palette.ansi.len()
                 ),
+                details: None,
             });
         }
         let holder_palette = to_holder_palette(&palette);
@@ -2324,6 +2326,7 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
         return Err(RequestError {
             code: ErrorCode::InvalidCwd,
             message: "the cwd isn't an absolute path to a directory".to_owned(),
+            details: None,
         });
     }
     if request.kind == TerminalKind::SignIn && !request.ephemeral {
@@ -2345,6 +2348,7 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
         return Err(RequestError {
             code: ErrorCode::UnknownProject,
             message: "a non-ephemeral Terminal must belong to a Project".to_owned(),
+            details: None,
         });
     }
     if let Some(project_id) = &request.project_id {
@@ -2356,6 +2360,7 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
             return Err(RequestError {
                 code: ErrorCode::UnknownProject,
                 message: "there is no such Project".to_owned(),
+                details: None,
             });
         }
     }
@@ -2367,6 +2372,7 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
             return Err(RequestError {
                 code: ErrorCode::UnknownThread,
                 message: "there is no such Thread".to_owned(),
+                details: None,
             });
         };
         if (!request.ephemeral && thread.project_id.as_ref() != request.project_id.as_ref())
@@ -2378,6 +2384,7 @@ fn validate_spawn(database: &Database, request: &SpawnTerminal) -> Result<(), Re
             return Err(RequestError {
                 code: ErrorCode::UnknownThread,
                 message: "the Thread does not belong to this Project".to_owned(),
+                details: None,
             });
         }
     }
@@ -2493,6 +2500,7 @@ fn unknown_terminal() -> RequestError {
     RequestError {
         code: ErrorCode::UnknownTerminal,
         message: "there is no such Terminal".to_owned(),
+        details: None,
     }
 }
 
@@ -2500,6 +2508,7 @@ fn not_attachable() -> RequestError {
     RequestError {
         code: ErrorCode::TerminalNotAttachable,
         message: "this Terminal's holder speaks an incompatible protocol version".to_owned(),
+        details: None,
     }
 }
 
@@ -2514,6 +2523,7 @@ fn check_thread_not_archived(
         None => Ok(Err(RequestError {
             code: ErrorCode::UnknownThread,
             message: "there is no such Thread".to_owned(),
+            details: None,
         })),
         Some(meta) if meta.archived_at.is_some() => {
             Ok(Err(spawn_failed(ARCHIVED_THREAD_REFUSAL.to_owned())))
@@ -2526,6 +2536,7 @@ fn spawn_failed(message: String) -> RequestError {
     RequestError {
         code: ErrorCode::TerminalSpawnFailed,
         message,
+        details: None,
     }
 }
 

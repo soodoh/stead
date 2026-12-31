@@ -1663,7 +1663,7 @@ impl App {
                 self.fail(error.message);
                 Vec::new()
             }
-            (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
+            (RequestBody::ThreadFreshSession { thread_id, .. }, Outcome::Error(error)) => {
                 self.restore_in(thread_id, "/clear");
                 self.fail(error.message);
                 Vec::new()

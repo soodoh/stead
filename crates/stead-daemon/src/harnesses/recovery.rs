@@ -1,6 +1,6 @@
 //! Continue after interruption: the agent goes on by itself with a Turn that was cut off, because the
-//! holder was lost or Steady had to stop it. It is told to in a
-//! [message from Stead](crate::threads::stead_messages), which starts the next process.
+//! holder was lost or Steady had to stop it, or after its process ended with Subagents in the
+//! background. It is told to in a [message from Stead](crate::threads::stead_messages), which starts the next process.
 
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
@@ -12,10 +12,11 @@ use crate::database::stead_messages as db_stead_messages;
 use crate::database::{WriteTx, harness_sessions, projects, thread_log, thread_queue, threads};
 use crate::handoff;
 use crate::profile::Profiles;
-use crate::threads::stead_messages::{self, SteadMessage};
+use crate::threads::stead_messages::SteadMessage;
 
 /// How often in a row an agent goes on by itself, so that one whose holder is lost every time
-/// doesn't start over forever. A completed Turn starts the count over.
+/// doesn't start over forever. A completed Turn starts the count over, unless it is one that the agent
+/// went on with and leaves work running that would have it go on again.
 const MAX_IN_A_ROW: u32 = 3;
 
 /// What the agent is told.
@@ -23,24 +24,27 @@ const CONTINUE: &str = "Continue where you left off";
 /// Comes before a message that the last process was given and never took.
 const UNREAD: &str = "You may not have read this message from the user:";
 
-/// Has a Thread's agent go on with the Turn that was just cut off, unless the settings say not to,
-/// the Thread is archived, or it has gone on too often. What the user queued goes first.
+/// Has a Thread's agent go on with the Turn that was just cut off (or with lost Background work
+/// that counts as an interrupted Turn), unless the settings say not to, the Thread is archived,
+/// the queue is held, or it has gone on too often. Returns whether recovery will resume the
+/// Thread. What the user queued goes first.
 ///
-/// A queue that is held stays so, and the agent doesn't go on: the user stopped the Thread, or it ran
-/// into a usage limit.
+/// A queue that is held stays so, and the agent doesn't go on: the user stopped the Thread, or it
+/// ran into a usage limit.
 ///
-/// The agent is also given the messages that [ended](crate::mapper::MappingState::given_up) with the
-/// process, unless a digest has them.
+/// The agent is also given the messages that [ended](crate::mapper::MappingState::given_up) with
+/// the process, unless a digest has them.
 ///
-/// The end of the process must be settled, with the mapper's state saved. The caller sends what waits
-/// then.
+/// The end of the process must be settled, with the mapper's state saved. This queues the Stead
+/// message without advancing the queue, so the caller can attach any `LostBackgroundWork` note
+/// before advancing once.
 pub(super) fn go_on(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     given_up: &[ItemId],
     profiles: &Profiles,
     now: Timestamp,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let recoveries = threads::recoveries(tx, thread_id)?;
     if !is_wanted(tx, thread_id, profiles)?
         || threads::is_archived(tx, thread_id)?
@@ -48,7 +52,7 @@ pub(super) fn go_on(
         || recoveries >= MAX_IN_A_ROW
     {
         tracing::info!(%thread_id, recoveries, "leaving an interrupted Turn alone");
-        return Ok(());
+        return Ok(false);
     }
     threads::set_recoveries(tx, thread_id, recoveries + 1)?;
     let session = harness_sessions::current(tx, thread_id)?;
@@ -82,7 +86,7 @@ pub(super) fn go_on(
         }
     }
     if parts.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let message = SteadMessage {
         reasons: vec![SteadReason {
@@ -91,8 +95,8 @@ pub(super) fn go_on(
         }],
         text: parts.join("\n\n"),
     };
-    stead_messages::queue(tx, thread_id, message, profiles, now)?;
-    Ok(())
+    db_stead_messages::add(tx, thread_id, &message)?;
+    Ok(true)
 }
 
 /// What `threads.continue_after_interruption` says for a Thread, whose Project can override it.

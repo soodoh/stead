@@ -96,6 +96,7 @@ fn remove_secret(files: &Changing<'_>, name: &str) -> Result<ResponseBody, Reque
     Err(RequestError {
         code: ErrorCode::UnknownSecret,
         message: "there is no such secret".to_owned(),
+        details: None,
     })
 }
 
@@ -103,6 +104,7 @@ fn invalid_secret(message: String) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidSecret,
         message,
+        details: None,
     }
 }
 
@@ -110,5 +112,6 @@ fn store_failed(error: io::Error) -> RequestError {
     RequestError {
         code: ErrorCode::SecretStoreFailed,
         message: format!("the secret store can't be read or written: {error}"),
+        details: None,
     }
 }

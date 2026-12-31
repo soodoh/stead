@@ -20,9 +20,6 @@
 {"type":"todo_updated","items":[]}
 {"type":"session_switched","from":"00000000-0000-4000-8000-000000000001","to":"00000000-0000-4000-8000-000000000043","cause":"fresh_session"}
 {"type":"turn_started"}
-{"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"/clear"}]}
-{"type":"turn_finished","outcome":{"type":"completed"}}
-{"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
 {"type":"assistant_message_started","message_id":"msg_0003"}
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":"ok"}

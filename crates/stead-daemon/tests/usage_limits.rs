@@ -1051,6 +1051,7 @@ fn in_flight_probe_refuses_interrupt_allows_fresh_session_and_double_stop_is_ide
     // `thread_fresh_session` succeeds even while the cancelled probe unwinds.
     let fresh = thread.client.request(RequestBody::ThreadFreshSession {
         thread_id: thread.thread_id.clone(),
+        on_background_work: None,
     });
     assert_eq!(
         outcome(&thread.client, fresh),

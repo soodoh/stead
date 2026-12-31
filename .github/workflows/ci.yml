@@ -139,6 +139,7 @@ jobs:
             crates/stead-daemon/src/worktrees.rs
             crates/stead-daemon/tests/approvals_and_subagents.rs
             crates/stead-daemon/tests/attachments.rs
+            crates/stead-daemon/tests/background_work.rs
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/checkpoints.rs
             crates/stead-daemon/tests/client_api.rs

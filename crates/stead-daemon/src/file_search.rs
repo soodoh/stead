@@ -91,12 +91,14 @@ fn resolve_root(
         (None, None) => Ok(Err(RequestError {
             code: ErrorCode::InvalidCwd,
             message: "file_search requires either project_id or cwd".to_owned(),
+            details: None,
         })),
         (Some(project_id), None) => {
             let Some(project) = database.read(|conn| db_projects::get(conn, project_id))? else {
                 return Ok(Err(RequestError {
                     code: ErrorCode::UnknownProject,
                     message: format!("no Project with id `{project_id}`"),
+                    details: None,
                 }));
             };
             let path = PathBuf::from(&project.path);
@@ -104,6 +106,7 @@ fn resolve_root(
                 return Ok(Err(RequestError {
                     code: ErrorCode::InvalidProjectPath,
                     message: format!("Project directory `{}` does not exist", project.path),
+                    details: None,
                 }));
             }
             Ok(Ok(path))
@@ -114,6 +117,7 @@ fn resolve_root(
                 return Ok(Err(RequestError {
                     code: ErrorCode::InvalidCwd,
                     message: format!("`{cwd}` is not an absolute path to a directory"),
+                    details: None,
                 }));
             }
             Ok(Ok(path))
@@ -123,6 +127,7 @@ fn resolve_root(
                 return Ok(Err(RequestError {
                     code: ErrorCode::UnknownProject,
                     message: format!("no Project with id `{project_id}`"),
+                    details: None,
                 }));
             };
             let path = PathBuf::from(cwd);
@@ -130,6 +135,7 @@ fn resolve_root(
                 return Ok(Err(RequestError {
                     code: ErrorCode::InvalidCwd,
                     message: format!("`{cwd}` is not an absolute path to a directory"),
+                    details: None,
                 }));
             }
             match project_git::resolve_repo_with_upgrader(&path, upgrader) {
@@ -137,14 +143,17 @@ fn resolve_root(
                 Ok(_) => Ok(Err(RequestError {
                     code: ErrorCode::InvalidWorkspace,
                     message: format!("`{cwd}` does not belong to Project `{project_id}`"),
+                    details: None,
                 })),
                 Err(ResolveError::NotAGitRepository) => Ok(Err(RequestError {
                     code: ErrorCode::NotAGitRepository,
                     message: ResolveError::NotAGitRepository.to_string(),
+                    details: None,
                 })),
                 Err(error) => Ok(Err(RequestError {
                     code: ErrorCode::InvalidCwd,
                     message: error.to_string(),
+                    details: None,
                 })),
             }
         }
@@ -173,6 +182,7 @@ pub fn list_files(
         project_git::output_guarded(&mut ls_cmd, upgrader).map_err(|error| RequestError {
             code: ErrorCode::InvalidCwd,
             message: format!("cannot run `git ls-files`: {error}"),
+            details: None,
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -181,12 +191,14 @@ pub fn list_files(
             return Err(RequestError {
                 code: ErrorCode::NotAGitRepository,
                 message: ResolveError::NotAGitRepository.to_string(),
+                details: None,
             });
         }
         let reason = stderr.lines().next().unwrap_or("git ls-files failed");
         return Err(RequestError {
             code: ErrorCode::InvalidCwd,
             message: reason.to_owned(),
+            details: None,
         });
     }
 
@@ -200,6 +212,7 @@ pub fn list_files(
         project_git::output_guarded(&mut deleted_cmd, upgrader).map_err(|error| RequestError {
             code: ErrorCode::InvalidCwd,
             message: format!("cannot run `git ls-files --deleted`: {error}"),
+            details: None,
         })?;
     if !deleted_output.status.success() {
         let stderr = String::from_utf8_lossy(&deleted_output.stderr);
@@ -210,6 +223,7 @@ pub fn list_files(
         return Err(RequestError {
             code: ErrorCode::InvalidCwd,
             message: reason.to_owned(),
+            details: None,
         });
     }
     let deleted: HashSet<&[u8]> = deleted_output
