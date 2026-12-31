@@ -2685,12 +2685,12 @@ fn answer_wake_read_with_unread_task_matches_later_known_ancestor_stop() {
         world.defects
     };
 
-    // Issue #949 History 1: `Nested` answers, `Deep` answers (waking `Nested`), `Child` runs
-    // `KillAll(Child)` (stopping `Nested`, unread until Poll C), and `Parent` runs
-    // `KillAll(Parent)` (read at Poll A while `Start(Deep)` is still unread). Poll B then reads
-    // `Start(Deep)` and `Answer(Deep)` together under the already-known `KillAll(Parent)`, which
-    // is indistinguishable from `Deep` answering before `Nested`.
-    let history_1 = [
+    // `Nested` answers, `Deep` answers (waking `Nested`), `Child` runs `KillAll(Child)` (stopping
+    // `Nested`, unread until the final poll), and `Parent` runs `KillAll(Parent)` (read in an
+    // earlier poll while `Start(Deep)` is still unread). The wake poll then reads `Start(Deep)`
+    // and `Answer(Deep)` together under the already-known `KillAll(Parent)`, which is
+    // indistinguishable from `Deep` answering before `Nested`.
+    let later_known_ancestor_stop = [
         Do(Start(Child)),
         Write(Parent),
         Write(Parent),
@@ -2723,7 +2723,7 @@ fn answer_wake_read_with_unread_task_matches_later_known_ancestor_stop() {
         Poll,
     ];
     assert_eq!(
-        defects_of(&history_1),
+        defects_of(&later_known_ancestor_stop),
         BTreeSet::from([Rule::AnswerWakeReadWithUnreadTask])
     );
 
@@ -2764,10 +2764,11 @@ fn answer_wake_read_with_unread_task_matches_later_known_ancestor_stop() {
     ];
     assert!(try_play(&deep_answered_first).is_ok());
 
-    // Negative control: when neither `KillAll(Child)` nor `KillAll(Parent)` is known at Poll B
-    // (both are flushed only for Poll C), `Nested` is not yet idle-stopped at Poll B, so
-    // `Answer(Deep)` wakes `Nested` into `running_nested` and Poll C reports `Nested Stopped`.
-    let stop_known_only_at_poll_c = [
+    // Negative control: when neither `KillAll(Child)` nor `KillAll(Parent)` is known at the wake
+    // poll (both are flushed only for the final poll), `Nested` is not yet idle-stopped when
+    // `Answer(Deep)` is read, so `Answer(Deep)` wakes `Nested` into `running_nested` and the final
+    // poll reports `Nested Stopped`.
+    let stop_known_only_after_wake_poll = [
         Do(Start(Child)),
         Write(Parent),
         Write(Parent),
@@ -2798,8 +2799,8 @@ fn answer_wake_read_with_unread_task_matches_later_known_ancestor_stop() {
         Write(Child),
         Poll,
     ];
-    assert!(defects_of(&stop_known_only_at_poll_c).is_empty());
-    play(&stop_known_only_at_poll_c);
+    assert!(defects_of(&stop_known_only_after_wake_poll).is_empty());
+    play(&stop_known_only_after_wake_poll);
 
     // Narrowing check: a later known stop *after* an intervening starter resume of `who` does not
     // make an unread earlier `first_stop` count as known for `AnswerWakeReadWithUnreadTask`.
