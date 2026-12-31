@@ -652,6 +652,11 @@ impl Backend {
                 needs_you_id,
                 ..
             } => {
+                if !self.connections.contains_key(&conn_id) {
+                    // This connection was replaced or dropped, so the click cannot be acknowledged
+                    // and the Notifier sends it again. Routing it here would route it twice.
+                    return;
+                }
                 let resolved = object.or_else(|| parse_notification_id(&id));
                 if let Some(object) = resolved {
                     (self.on_click)(NotificationClicked {
@@ -812,6 +817,78 @@ mod tests {
         let exe = bundle.join(APP_EXECUTABLE_REL);
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(exe, b"binary").unwrap();
+    }
+
+    #[test]
+    fn click_from_a_replaced_connection_is_left_for_the_notifier_to_retry() {
+        let routed = Arc::new(Mutex::new(Vec::new()));
+        let on_click: OnClick = {
+            let routed = Arc::clone(&routed);
+            Arc::new(move |click: NotificationClicked| routed.lock().unwrap().push(click))
+        };
+        let (events_tx, _events_rx) = mpsc::channel();
+        let (old, mut old_peer) = UnixStream::pair().unwrap();
+        let (new, mut new_peer) = UnixStream::pair().unwrap();
+        let mut backend = Backend {
+            config: MacosSinkConfig {
+                socket_path: PathBuf::from("/nonexistent/notifier.sock"),
+                app_path: Err("unused".to_owned()),
+                check_aqua: Box::new(|| Ok(())),
+                launch: Box::new(|_, _| Ok(())),
+                connect_timeout: CONNECT_TIMEOUT,
+            },
+            on_click,
+            state: Arc::new(Mutex::new(BackendState::Connecting)),
+            events_tx,
+            accept_loop: None,
+            next_conn_id: 3,
+            connections: HashMap::from([(1, old), (2, new)]),
+            reader_threads: HashMap::new(),
+            active_conn: None,
+            server_name: None,
+            pending: Vec::new(),
+            launch_deadline: None,
+        };
+        let hello = NotifierMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            server: "Stead Notifier test".to_owned(),
+            status: NotifierStatus::Ready,
+        };
+        let clicked = NotifierMessage::Clicked {
+            id: "thread:t-1".to_owned(),
+            object: None,
+            needs_you_id: None,
+        };
+
+        // The old Notifier's click is handled only after a newer Notifier replaced it.
+        backend.handle_message(1, hello.clone());
+        backend.handle_message(2, hello);
+        backend.handle_message(1, clicked.clone());
+        assert!(routed.lock().unwrap().is_empty());
+        let welcome = Some(DaemonMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+        });
+        assert_eq!(read_message(&mut old_peer).unwrap(), welcome);
+        assert_eq!(
+            read_message(&mut old_peer).unwrap(),
+            Some(DaemonMessage::Shutdown)
+        );
+        assert_eq!(
+            read_message::<_, DaemonMessage>(&mut old_peer).unwrap(),
+            None,
+            "the unrouted click must not be acknowledged"
+        );
+
+        // Its retry on a live connection is routed once and acknowledged.
+        backend.handle_message(2, clicked);
+        assert_eq!(routed.lock().unwrap().len(), 1);
+        assert_eq!(read_message(&mut new_peer).unwrap(), welcome);
+        assert_eq!(
+            read_message(&mut new_peer).unwrap(),
+            Some(DaemonMessage::ClickAck {
+                id: "thread:t-1".to_owned()
+            })
+        );
     }
 
     #[test]

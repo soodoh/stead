@@ -390,7 +390,39 @@ enum RuntimeEvent {
         conn_id: u64,
     },
     Click(PendingClick),
+    /// An [`AltClicks`] retry ended, acknowledged or not.
+    AltClickFinished,
     Authorization(AuthorizationOutcome),
+}
+
+/// Clicks being retried in the background against sockets other than the connected one.
+struct AltClicks {
+    events: Sender<RuntimeEvent>,
+    retrying: usize,
+}
+
+impl AltClicks {
+    /// Retries `click` on its own thread until its deadline, then reports
+    /// [`RuntimeEvent::AltClickFinished`].
+    fn spawn(&mut self, click: QueuedClick, config: &RuntimeConfig) {
+        let config = config.clone();
+        let events = self.events.clone();
+        let spawned = thread::Builder::new()
+            .name("stead-notifier-click-alt".to_owned())
+            .spawn(move || {
+                let acked =
+                    send_one_shot_click_until(&click.target, &click.event, click.deadline, &config);
+                let _ = click.ack.send(acked);
+                let _ = events.send(RuntimeEvent::AltClickFinished);
+            });
+        if spawned.is_ok() {
+            self.retrying += 1;
+        }
+    }
+
+    fn finished(&mut self) {
+        self.retrying = self.retrying.saturating_sub(1);
+    }
 }
 
 #[derive(Default)]
@@ -411,8 +443,12 @@ impl AuthState {
     }
 }
 
-/// Runs the Notifier's IPC session loop until Steady sends [`DaemonMessage::Shutdown`], every
-/// target socket's retry window expires, or an idle launch times out.
+/// Runs the Notifier's IPC session loop until nothing is left to do: Steady sent
+/// [`DaemonMessage::Shutdown`] or its reconnect window expired, and every click was acknowledged or
+/// reached its deadline. An idle launch that times out also ends it.
+///
+/// Notifications waiting for the user to answer the permission prompt do not keep the runtime
+/// alive, so they are lost if Steady stops, or stays away past the reconnect window, meanwhile.
 ///
 /// Always calls [`NotificationBackend::quit`] before returning.
 pub fn run_runtime(
@@ -449,7 +485,6 @@ fn run_runtime_with_connector<F>(
         }
         InitialTarget::FromClicks => {}
         InitialTarget::IdleTimeout => {
-            fail_clicks(&mut queued_clicks);
             backend.quit();
             return;
         }
@@ -457,9 +492,11 @@ fn run_runtime_with_connector<F>(
 
     let mut next_conn_id: u64 = 1;
     let mut next_attempt: HashMap<PathBuf, Instant> = HashMap::new();
-    let mut alt_threads: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut alt_clicks = AltClicks {
+        events: inbox.sender.clone(),
+        retrying: 0,
+    };
     loop {
-        alt_threads.retain(|handle| !handle.is_finished());
         let Some((connected_socket, stream)) = connect_next_target(
             &mut base_target,
             &mut base_deadline,
@@ -467,15 +504,11 @@ fn run_runtime_with_connector<F>(
             &config,
             &inbox.receiver,
             &mut queued_clicks,
+            &mut alt_clicks,
             &mut auth_state,
             &backend,
             &mut connect,
         ) else {
-            fail_clicks(&mut queued_clicks);
-            // Wait for any in-flight alternate-socket click retries before terminating the app.
-            for handle in alt_threads {
-                let _ = handle.join();
-            }
             backend.quit();
             return;
         };
@@ -491,12 +524,14 @@ fn run_runtime_with_connector<F>(
             &inbox,
             &mut queued_clicks,
             &mut auth_state,
-            &mut alt_threads,
+            &mut alt_clicks,
         ) {
             ConnectionEnd::Shutdown => {
-                fail_clicks(&mut queued_clicks);
-                backend.quit();
-                return;
+                // Steady stopped cleanly, so only a click brings the Notifier back to this socket.
+                // `connect_next_target` ends the runtime once no click is left.
+                base_target = Some(connected_socket.clone());
+                base_deadline = None;
+                next_attempt.insert(connected_socket, Instant::now() + config.reconnect_interval);
             }
             ConnectionEnd::Disconnected { handshook } => {
                 if handshook {
@@ -596,7 +631,11 @@ fn resolve_initial_connection(
             Ok(RuntimeEvent::Authorization(outcome)) => {
                 apply_authorization_offline(outcome, auth_state, backend);
             }
-            Ok(RuntimeEvent::Daemon { .. } | RuntimeEvent::Disconnected { .. }) => {}
+            Ok(
+                RuntimeEvent::Daemon { .. }
+                | RuntimeEvent::Disconnected { .. }
+                | RuntimeEvent::AltClickFinished,
+            ) => {}
             Err(RecvTimeoutError::Timeout) => {
                 if !probed_default && Instant::now() >= default_probe_at {
                     probed_default = true;
@@ -617,6 +656,11 @@ fn resolve_initial_connection(
     }
 }
 
+/// Connects to the first reachable target: the base socket within its reconnect window, or the
+/// socket of a queued click.
+///
+/// Returns `None`, which ends the runtime, only when there is no target left and no alternate-socket
+/// click is still retrying. Until then it keeps handling events, so a new click is never ignored.
 #[expect(
     clippy::too_many_arguments,
     reason = "coordinates per-target retry deadlines, click queue and offline auth events without hidden global state"
@@ -628,6 +672,7 @@ fn connect_next_target<F>(
     config: &RuntimeConfig,
     events: &Receiver<RuntimeEvent>,
     queued_clicks: &mut VecDeque<QueuedClick>,
+    alt_clicks: &mut AltClicks,
     auth_state: &mut AuthState,
     backend: &Arc<dyn NotificationBackend>,
     connect: &mut F,
@@ -647,6 +692,7 @@ where
                         Some(next_attempt),
                     );
                 }
+                RuntimeEvent::AltClickFinished => alt_clicks.finished(),
                 RuntimeEvent::Authorization(outcome) => {
                     apply_authorization_offline(outcome, auth_state, backend);
                 }
@@ -672,7 +718,7 @@ where
                 targets.push(click.target.clone());
             }
         }
-        if targets.is_empty() {
+        if targets.is_empty() && alt_clicks.retrying == 0 {
             return None;
         }
         next_attempt.retain(|path, _| targets.contains(path));
@@ -694,7 +740,7 @@ where
         }
 
         // Sleep until the earliest backoff expires or the earliest target deadline passes, waking
-        // immediately if a new click or authorization outcome arrives.
+        // immediately if any event arrives. With no target, only an event can change anything.
         let mut wake_at: Option<Instant> = None;
         let mut consider = |at: Instant| {
             wake_at = Some(match wake_at {
@@ -713,13 +759,17 @@ where
                 consider(at);
             }
         }
-        let wait = wake_at
-            .map(|at| at.saturating_duration_since(Instant::now()))
-            .unwrap_or(config.reconnect_interval);
-        if wait.is_zero() {
-            continue;
-        }
-        match events.recv_timeout(wait) {
+        let received = match wake_at {
+            Some(at) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    continue;
+                }
+                events.recv_timeout(wait)
+            }
+            None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match received {
             Ok(RuntimeEvent::Click(pending)) => {
                 enqueue_click(
                     pending,
@@ -729,6 +779,7 @@ where
                     Some(next_attempt),
                 );
             }
+            Ok(RuntimeEvent::AltClickFinished) => alt_clicks.finished(),
             Ok(RuntimeEvent::Authorization(outcome)) => {
                 apply_authorization_offline(outcome, auth_state, backend);
             }
@@ -750,12 +801,6 @@ fn expire_clicks(queued_clicks: &mut VecDeque<QueuedClick>, now: Instant) {
     *queued_clicks = kept;
 }
 
-fn fail_clicks(queued_clicks: &mut VecDeque<QueuedClick>) {
-    while let Some(click) = queued_clicks.pop_front() {
-        let _ = click.ack.send(false);
-    }
-}
-
 fn apply_authorization_offline(
     outcome: AuthorizationOutcome,
     auth_state: &mut AuthState,
@@ -772,7 +817,7 @@ fn apply_authorization_offline(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "holds the active connection state alongside shared retry queues, alt-click handles and auth state"
+    reason = "holds the active connection state alongside shared retry queues, alternate clicks and auth state"
 )]
 fn serve_connection(
     conn_id: u64,
@@ -783,7 +828,7 @@ fn serve_connection(
     inbox: &ClickInbox,
     queued_clicks: &mut VecDeque<QueuedClick>,
     auth_state: &mut AuthState,
-    alt_threads: &mut Vec<thread::JoinHandle<()>>,
+    alt_clicks: &mut AltClicks,
 ) -> ConnectionEnd {
     let mut last_status = backend.status();
     let hello = NotifierMessage::Hello {
@@ -839,7 +884,7 @@ fn serve_connection(
         active_socket,
         config,
         &mut awaiting_ack,
-        alt_threads,
+        alt_clicks,
     ) {
         requeue_inflight(&mut awaiting_ack, queued_clicks);
         let _ = writer.shutdown(Shutdown::Both);
@@ -851,6 +896,28 @@ fn serve_connection(
         let Ok(event) = inbox.receiver.recv() else {
             break ConnectionEnd::Disconnected { handshook };
         };
+
+        if !handshook
+            && let RuntimeEvent::Daemon {
+                conn_id: id,
+                message,
+            } = &event
+            && *id == conn_id
+            && accepts_connection(message)
+        {
+            handshook = true;
+            if !flush_queued_clicks(
+                queued_clicks,
+                false,
+                &mut writer,
+                active_socket,
+                config,
+                &mut awaiting_ack,
+                alt_clicks,
+            ) {
+                break ConnectionEnd::Disconnected { handshook };
+            }
+        }
 
         match event {
             RuntimeEvent::Click(pending) => {
@@ -875,11 +942,12 @@ fn serve_connection(
                     active_socket,
                     config,
                     &mut awaiting_ack,
-                    alt_threads,
+                    alt_clicks,
                 ) {
                     break ConnectionEnd::Disconnected { handshook };
                 }
             }
+            RuntimeEvent::AltClickFinished => alt_clicks.finished(),
             RuntimeEvent::Authorization(outcome) => {
                 auth_state.in_flight = false;
                 let pending = std::mem::take(&mut auth_state.pending_posts);
@@ -939,20 +1007,6 @@ fn serve_connection(
                 if protocol_version != PROTOCOL_VERSION {
                     break ConnectionEnd::Disconnected { handshook: false };
                 }
-                if !handshook {
-                    handshook = true;
-                    if !flush_queued_clicks(
-                        queued_clicks,
-                        false,
-                        &mut writer,
-                        active_socket,
-                        config,
-                        &mut awaiting_ack,
-                        alt_threads,
-                    ) {
-                        break ConnectionEnd::Disconnected { handshook };
-                    }
-                }
             }
             RuntimeEvent::Daemon {
                 message:
@@ -967,20 +1021,6 @@ fn serve_connection(
                     },
                 ..
             } => {
-                if !handshook {
-                    handshook = true;
-                    if !flush_queued_clicks(
-                        queued_clicks,
-                        false,
-                        &mut writer,
-                        active_socket,
-                        config,
-                        &mut awaiting_ack,
-                        alt_threads,
-                    ) {
-                        break ConnectionEnd::Disconnected { handshook };
-                    }
-                }
                 let effective_socket = if socket_path.is_empty() {
                     active_socket.to_string_lossy().into_owned()
                 } else {
@@ -1023,20 +1063,6 @@ fn serve_connection(
                 message: DaemonMessage::Withdraw { id, .. },
                 ..
             } => {
-                if !handshook {
-                    handshook = true;
-                    if !flush_queued_clicks(
-                        queued_clicks,
-                        false,
-                        &mut writer,
-                        active_socket,
-                        config,
-                        &mut awaiting_ack,
-                        alt_threads,
-                    ) {
-                        break ConnectionEnd::Disconnected { handshook };
-                    }
-                }
                 auth_state.withdraw(&id);
                 backend.withdraw(&id);
             }
@@ -1044,20 +1070,6 @@ fn serve_connection(
                 message: DaemonMessage::ClickAck { id, .. },
                 ..
             } => {
-                if !handshook {
-                    handshook = true;
-                    if !flush_queued_clicks(
-                        queued_clicks,
-                        false,
-                        &mut writer,
-                        active_socket,
-                        config,
-                        &mut awaiting_ack,
-                        alt_threads,
-                    ) {
-                        break ConnectionEnd::Disconnected { handshook };
-                    }
-                }
                 if let Some(waiters) = awaiting_ack.remove(&id) {
                     for pending in waiters {
                         let _ = pending.ack.send(true);
@@ -1077,18 +1089,23 @@ fn serve_connection(
         }
     };
 
-    if matches!(end, ConnectionEnd::Disconnected { .. }) {
-        requeue_inflight(&mut awaiting_ack, queued_clicks);
-    } else {
-        for (_, waiters) in awaiting_ack {
-            for pending in waiters {
-                let _ = pending.ack.send(false);
-            }
-        }
-    }
+    requeue_inflight(&mut awaiting_ack, queued_clicks);
     let _ = writer.shutdown(Shutdown::Both);
     let _ = reader_thread.join();
     end
+}
+
+/// Whether `message` shows that Steady accepted this connection.
+fn accepts_connection(message: &DaemonMessage) -> bool {
+    match message {
+        DaemonMessage::Welcome {
+            protocol_version, ..
+        } => *protocol_version == PROTOCOL_VERSION,
+        DaemonMessage::Post { .. }
+        | DaemonMessage::Withdraw { .. }
+        | DaemonMessage::ClickAck { .. } => true,
+        _ => false,
+    }
 }
 
 fn flush_queued_clicks(
@@ -1098,7 +1115,7 @@ fn flush_queued_clicks(
     active_socket: &Path,
     config: &RuntimeConfig,
     awaiting_ack: &mut HashMap<String, Vec<QueuedClick>>,
-    alt_threads: &mut Vec<thread::JoinHandle<()>>,
+    alt_clicks: &mut AltClicks,
 ) -> bool {
     expire_clicks(queued_clicks, Instant::now());
     let mut deferred = VecDeque::new();
@@ -1113,7 +1130,7 @@ fn flush_queued_clicks(
             active_socket,
             config,
             awaiting_ack,
-            alt_threads,
+            alt_clicks,
         ) {
             while let Some(rest) = deferred.pop_back() {
                 queued_clicks.push_front(rest);
@@ -1146,21 +1163,10 @@ fn dispatch_click(
     active_socket: &Path,
     config: &RuntimeConfig,
     awaiting_ack: &mut HashMap<String, Vec<QueuedClick>>,
-    alt_threads: &mut Vec<thread::JoinHandle<()>>,
+    alt_clicks: &mut AltClicks,
 ) -> bool {
     if click.target != active_socket {
-        alt_threads.retain(|handle| !handle.is_finished());
-        let config = config.clone();
-        if let Ok(handle) = thread::Builder::new()
-            .name("stead-notifier-click-alt".to_owned())
-            .spawn(move || {
-                let acked =
-                    send_one_shot_click_until(&click.target, &click.event, click.deadline, &config);
-                let _ = click.ack.send(acked);
-            })
-        {
-            alt_threads.push(handle);
-        }
+        alt_clicks.spawn(click, config);
         return true;
     }
 
@@ -1177,16 +1183,8 @@ fn dispatch_click(
     ok
 }
 
-/// Delivers a single click to an alternate Steady socket and waits for [`DaemonMessage::ClickAck`].
-pub fn send_one_shot_click(socket_path: &Path, click: &ClickEvent, config: &RuntimeConfig) -> bool {
-    send_one_shot_click_until(
-        socket_path,
-        click,
-        Instant::now() + config.click_retry_window,
-        config,
-    )
-}
-
+/// Delivers a single click to an alternate Steady socket and waits for [`DaemonMessage::ClickAck`],
+/// retrying until `deadline`.
 fn send_one_shot_click_until(
     socket_path: &Path,
     click: &ClickEvent,
@@ -1978,6 +1976,250 @@ mod tests {
         .unwrap();
 
         assert!(click_b.join().unwrap());
+        worker.join().unwrap();
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    /// How long the exit-rule tests wait for the runtime before failing instead of hanging.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    fn accept(listener: &UnixListener) -> UnixStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the runtime never connected");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("cannot accept: {error}"),
+            }
+        }
+    }
+
+    fn accept_session(listener: &UnixListener) -> UnixStream {
+        let mut stream = accept(listener);
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut stream).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        write_message(
+            &mut stream,
+            &DaemonMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        stream
+    }
+
+    fn click_thread(
+        clicks: &ClickHandle,
+        id: &'static str,
+        socket: &Path,
+    ) -> thread::JoinHandle<bool> {
+        let clicks = clicks.clone();
+        let socket_path = Some(socket.to_path_buf());
+        thread::spawn(move || {
+            clicks.send_click(ClickEvent {
+                id: id.to_owned(),
+                object: None,
+                needs_you_id: None,
+                socket_path,
+            })
+        })
+    }
+
+    fn expect_click(stream: &mut UnixStream, expected: &str) {
+        let message = read_message::<_, NotifierMessage>(stream).unwrap();
+        assert!(
+            matches!(&message, Some(NotifierMessage::Clicked { id, .. }) if id == expected),
+            "expected a click on {expected}, got {message:?}"
+        );
+    }
+
+    fn ack_click(stream: &mut UnixStream, id: &str) {
+        write_message(stream, &DaemonMessage::ClickAck { id: id.to_owned() }).unwrap();
+    }
+
+    /// Runs the runtime against Steady A with a click for Steady B already retrying: B took the
+    /// first attempt and stopped without acknowledging it.
+    struct RetryingAltClick {
+        _dir: TempDir,
+        sock_a: PathBuf,
+        sock_b: PathBuf,
+        listener_a: UnixListener,
+        session_a: UnixStream,
+        backend: Arc<FakeBackend>,
+        clicks: ClickHandle,
+        click_b: thread::JoinHandle<bool>,
+        worker: thread::JoinHandle<()>,
+    }
+
+    impl RetryingAltClick {
+        fn start() -> Self {
+            let dir = TempDir::new().unwrap();
+            let sock_a = dir.path().join("a.sock");
+            let sock_b = dir.path().join("b.sock");
+            let listener_a = UnixListener::bind(&sock_a).unwrap();
+            let listener_b = UnixListener::bind(&sock_b).unwrap();
+
+            let backend = FakeBackend::ready();
+            let (clicks, inbox) = click_channel(PATIENCE);
+            let mut config = fast_config(Some(sock_a.clone()));
+            config.reconnect_window = Duration::from_millis(80);
+            config.click_retry_window = PATIENCE;
+            let runtime_backend = Arc::clone(&backend);
+            let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+            let session_a = accept_session(&listener_a);
+
+            let click_b = click_thread(&clicks, "thread:b", &sock_b);
+            expect_click(&mut accept(&listener_b), "thread:b");
+            drop(listener_b);
+            std::fs::remove_file(&sock_b).unwrap();
+
+            Self {
+                _dir: dir,
+                sock_a,
+                sock_b,
+                listener_a,
+                session_a,
+                backend,
+                clicks,
+                click_b,
+                worker,
+            }
+        }
+    }
+
+    #[test]
+    fn alt_socket_click_survives_clean_primary_shutdown() {
+        let mut run = RetryingAltClick::start();
+
+        write_message(&mut run.session_a, &DaemonMessage::Shutdown).unwrap();
+        assert_eq!(
+            read_message::<_, NotifierMessage>(&mut run.session_a).unwrap(),
+            None,
+            "the runtime must close Steady A's session"
+        );
+
+        // Steady B comes back only after A's session has ended.
+        thread::sleep(Duration::from_millis(100));
+        let listener_b = UnixListener::bind(&run.sock_b).unwrap();
+        let mut stream_b = accept(&listener_b);
+        expect_click(&mut stream_b, "thread:b");
+        assert!(
+            !run.backend.quit_called.load(Ordering::SeqCst),
+            "must not quit while Steady B's click is still retrying"
+        );
+        ack_click(&mut stream_b, "thread:b");
+        assert!(run.click_b.join().unwrap());
+        run.worker.join().unwrap();
+        assert!(run.backend.quit_called.load(Ordering::SeqCst));
+
+        // A stopped cleanly and no click was for it, so nothing reconnected to it.
+        run.listener_a.set_nonblocking(true).unwrap();
+        assert_eq!(
+            run.listener_a.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn click_is_served_while_only_an_alt_socket_click_is_retrying() {
+        let run = RetryingAltClick::start();
+
+        // Steady A crashes and stays away past its 80ms `reconnect_window`, so that only B's click
+        // keeps the runtime alive.
+        drop(run.session_a);
+        drop(run.listener_a);
+        std::fs::remove_file(&run.sock_a).unwrap();
+        thread::sleep(Duration::from_millis(250));
+
+        let click_a = click_thread(&run.clicks, "thread:a", &run.sock_a);
+        thread::sleep(Duration::from_millis(50));
+        let listener_a = UnixListener::bind(&run.sock_a).unwrap();
+        let mut session_a = accept_session(&listener_a);
+        expect_click(&mut session_a, "thread:a");
+        ack_click(&mut session_a, "thread:a");
+        assert!(click_a.join().unwrap());
+
+        let listener_b = UnixListener::bind(&run.sock_b).unwrap();
+        let mut stream_b = accept(&listener_b);
+        expect_click(&mut stream_b, "thread:b");
+        ack_click(&mut stream_b, "thread:b");
+        assert!(run.click_b.join().unwrap());
+
+        write_message(&mut session_a, &DaemonMessage::Shutdown).unwrap();
+        run.worker.join().unwrap();
+        assert!(run.backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn click_queued_before_welcome_survives_primary_shutdown() {
+        let dir = TempDir::new().unwrap();
+        let sock_a = dir.path().join("a.sock");
+        let sock_b = dir.path().join("b.sock");
+        let listener_a = UnixListener::bind(&sock_a).unwrap();
+        let backend = FakeBackend::ready();
+        let (clicks, inbox) = click_channel(PATIENCE);
+        let mut config = fast_config(Some(sock_a));
+        config.click_retry_window = PATIENCE;
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        // Steady A accepts but stops before `Welcome`, so B's click is still queued.
+        let mut session_a = accept(&listener_a);
+        assert!(matches!(
+            read_message::<_, NotifierMessage>(&mut session_a).unwrap(),
+            Some(NotifierMessage::Hello { .. })
+        ));
+        let click_b = click_thread(&clicks, "thread:b", &sock_b);
+        thread::sleep(Duration::from_millis(50));
+        write_message(&mut session_a, &DaemonMessage::Shutdown).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let listener_b = UnixListener::bind(&sock_b).unwrap();
+        let mut session_b = accept_session(&listener_b);
+        expect_click(&mut session_b, "thread:b");
+        ack_click(&mut session_b, "thread:b");
+        assert!(click_b.join().unwrap());
+        write_message(&mut session_b, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn unacknowledged_click_survives_clean_steady_restart() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("notifier.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let backend = FakeBackend::ready();
+        let (clicks, inbox) = click_channel(PATIENCE);
+        let mut config = fast_config(Some(socket_path.clone()));
+        config.click_retry_window = PATIENCE;
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
+
+        let mut session = accept_session(&listener);
+        let click = click_thread(&clicks, "thread:a", &socket_path);
+        expect_click(&mut session, "thread:a");
+        // Steady stops cleanly before it handles the click.
+        drop(listener);
+        std::fs::remove_file(&socket_path).unwrap();
+        write_message(&mut session, &DaemonMessage::Shutdown).unwrap();
+        drop(session);
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let mut session = accept_session(&listener);
+        expect_click(&mut session, "thread:a");
+        ack_click(&mut session, "thread:a");
+        assert!(click.join().unwrap());
+        write_message(&mut session, &DaemonMessage::Shutdown).unwrap();
         worker.join().unwrap();
         assert!(backend.quit_called.load(Ordering::SeqCst));
     }
