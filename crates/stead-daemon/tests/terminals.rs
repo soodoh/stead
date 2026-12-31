@@ -3612,8 +3612,14 @@ fn fail_terminal_updates(steady: &RunningSteady) {
 
 /// Makes every update of `table` fail until [`allow_updates`].
 fn fail_updates(steady: &RunningSteady, table: &str) {
+    fail_before(steady, &format!("UPDATE ON {table}"));
+}
+
+/// Makes every write that `event`, a trigger's event and condition, matches fail until
+/// [`allow_updates`].
+fn fail_before(steady: &RunningSteady, event: &str) {
     let trigger = format!(
-        "CREATE TRIGGER fails BEFORE UPDATE ON {table} \
+        "CREATE TRIGGER fails BEFORE {event} \
          BEGIN SELECT RAISE(ABORT, 'a test fails this'); END"
     );
     steady
@@ -4055,16 +4061,10 @@ fn leaving_an_unreachable_holder_stores_the_cursor_of_an_unstored_exit() {
 
     let steady = home.start(steady_options(&home));
     // Fails the write of the exit, but not the one that leaves the holder.
-    steady
-        .database()
-        .write(|tx| {
-            tx.execute_batch(
-                "CREATE TRIGGER fails BEFORE UPDATE OF state ON holders \
-                 WHEN NEW.state = '\"exited\"' \
-                 BEGIN SELECT RAISE(ABORT, 'a test fails this'); END",
-            )
-        })
-        .unwrap();
+    fail_before(
+        &steady,
+        "UPDATE OF state ON holders WHEN NEW.state = '\"exited\"'",
+    );
     let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
     exit_now.send(()).unwrap();
     wait_for_exit_store_failure(log_mark, &terminal_id);
