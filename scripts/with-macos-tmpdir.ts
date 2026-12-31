@@ -63,6 +63,7 @@ export interface RunOptions {
 }
 
 export interface PreparedTmpdir {
+	/** Value for `TMPDIR` (includes a trailing `/` in default mode, omits it in `--symlink` mode). */
 	tmpdir: string;
 	cleanupDir: string;
 }

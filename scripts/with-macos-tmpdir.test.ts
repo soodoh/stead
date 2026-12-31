@@ -118,21 +118,27 @@ const envWithoutTmpdir = (
 	return { ...env, ...overrides };
 };
 
-const expectTmpdirShape = (dir: string, real: string): void => {
-	expect(dir.startsWith("/tmp/")).toBe(true);
-	expect(dir.endsWith("/")).toBe(true);
-	expect(Buffer.byteLength(dir, "utf8")).toBe(53);
+const expectTmpdirShape = (link: string, real: string): void => {
+	expect(link.startsWith("/tmp/")).toBe(true);
+	expect(link.endsWith("/")).toBe(true);
+	expect(Buffer.byteLength(link, "utf8")).toBe(53);
 	expect(real.startsWith("/tmp/")).toBe(true);
 	expect(real.endsWith("/")).toBe(true);
 	expect(Buffer.byteLength(real, "utf8")).toBe(61);
-	expect(real).not.toBe(dir);
+	expect(real).not.toBe(link);
 };
 
-const expectCreatedTmpdir = (dir: string): void => {
-	const linkPath = dir.slice(0, -1);
+const expectCreatedTmpdir = (link: string): string => {
+	const linkPath = link.slice(0, -1);
 	expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
-	const real = `${realpathSync(dir)}/`;
-	expectTmpdirShape(dir, real);
+	const real = `${realpathSync(link)}/`;
+	expectTmpdirShape(link, real);
+	return real;
+};
+
+const expectTmpdirRemoved = (link: string, real: string): void => {
+	expectRemoved(link.slice(0, -1));
+	expectRemoved(real.slice(0, -1));
 };
 
 test("passes TMPDIR through unchanged on non-Linux platforms", () => {
@@ -160,16 +166,15 @@ test.each([
 		const prepared = prepareTmpdir(env, "linux");
 		expect(prepared).toBeDefined();
 		if (prepared === undefined) return;
-		const real = `${realpathSync(prepared.tmpdir)}/`;
+		let real = "";
 		try {
-			expectCreatedTmpdir(prepared.tmpdir);
+			real = expectCreatedTmpdir(prepared.tmpdir);
 			expect(existsSync(prepared.tmpdir)).toBe(true);
 			expect(existsSync(real)).toBe(true);
 		} finally {
 			rmSync(prepared.cleanupDir, { recursive: true, force: true });
 		}
-		expectRemoved(prepared.tmpdir.slice(0, -1));
-		expectRemoved(real.slice(0, -1));
+		expectTmpdirRemoved(prepared.tmpdir, real);
 	},
 );
 
@@ -346,8 +351,7 @@ test.skipIf(process.platform !== "linux")(
 		expect(result.exitCode).toBe(0);
 		const [link = "", real = ""] = result.stdout.toString().split("\n");
 		expectTmpdirShape(link, real);
-		expectRemoved(link.slice(0, -1));
-		expectRemoved(real.slice(0, -1));
+		expectTmpdirRemoved(link, real);
 	},
 );
 
@@ -367,8 +371,7 @@ test.skipIf(process.platform !== "linux")(
 		expect(result.exitCode).toBe(42);
 		const [link = "", real = ""] = result.stdout.toString().split("\n");
 		expectTmpdirShape(link, real);
-		expectRemoved(link.slice(0, -1));
-		expectRemoved(real.slice(0, -1));
+		expectTmpdirRemoved(link, real);
 	},
 );
 
@@ -404,15 +407,13 @@ test.skipIf(process.platform !== "linux").each([
 			}
 			reader.releaseLock();
 			const [link = "", real = ""] = output.trim().split("\t");
-			expectCreatedTmpdir(link);
-			expect(`${realpathSync(link)}/`).toBe(real);
+			expect(expectCreatedTmpdir(link)).toBe(real);
 			expect(existsSync(real)).toBe(true);
 
 			proc.kill(signal);
 			const exitCode = await proc.exited;
 			expect(exitCode).toBe(expectedExitCode);
-			expectRemoved(link.slice(0, -1));
-			expectRemoved(real.slice(0, -1));
+			expectTmpdirRemoved(link, real);
 		} finally {
 			if (proc.exitCode === null) {
 				try {
@@ -499,8 +500,7 @@ fn main() {
 			expect(run.exitCode).toBe(0);
 			const [link = "", real = ""] = run.stdout.toString().trim().split("\n");
 			expectTmpdirShape(link, real);
-			expectRemoved(link.slice(0, -1));
-			expectRemoved(real.slice(0, -1));
+			expectTmpdirRemoved(link, real);
 		} finally {
 			rmSync(buildDir, { recursive: true, force: true });
 		}
