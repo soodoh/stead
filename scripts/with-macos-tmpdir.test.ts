@@ -25,6 +25,17 @@ const isAlive = (pid: number): boolean => {
 	}
 };
 
+const waitForExit = async (
+	pid: number,
+	timeoutMs = 1_000,
+): Promise<boolean> => {
+	const deadline = performance.now() + timeoutMs;
+	while (isAlive(pid) && performance.now() < deadline) {
+		await Bun.sleep(10);
+	}
+	return !isAlive(pid);
+};
+
 const killQuietly = (pid: number): void => {
 	try {
 		process.kill(pid, "SIGKILL");
@@ -34,26 +45,47 @@ const killQuietly = (pid: number): void => {
 };
 
 const writeDetachedLeaker = (dir: string, filename = "leak.sh"): string => {
+	const childScript = join(dir, `${filename}.child.sh`);
+	writeFileSync(
+		childScript,
+		`#!/bin/sh
+printf "%s" "$$" > "$1"
+exec sleep 30
+`,
+		{ mode: 0o755 },
+	);
+	const midScript = join(dir, `${filename}.mid.sh`);
+	writeFileSync(
+		midScript,
+		`#!/bin/sh
+printf "%s" "$$" > "$1"
+setsid "$2" "$3" </dev/null >/dev/null 2>&1 &
+`,
+		{ mode: 0o755 },
+	);
 	const script = join(dir, filename);
-	// Start the detached sleep from an inner background subshell so the outer shell can wait
-	// until the sleep is adopted by pid 1 before exiting.
+	// Start the detached sleep from an intermediate shell that exits immediately, so the sleep is
+	// reparented to PID 1 or the nearest PR_SET_CHILD_SUBREAPER ancestor before the test exits.
 	writeFileSync(
 		script,
 		`#!/bin/sh
 pid_file="$1"
-ppid_file="$2"
-(setsid sh -c 'printf "%s" "$$" > "$1"; exec sleep 30' _ "$pid_file" </dev/null >/dev/null 2>&1 &)
+info_file="$2"
+mid_pid_file="$pid_file.mid"
+"${midScript}" "$mid_pid_file" "${childScript}" "$pid_file"
 i=0
-while [ ! -s "$pid_file" ] && [ "$i" -lt 200 ]; do
+while { [ ! -s "$mid_pid_file" ] || [ ! -s "$pid_file" ]; } && [ "$i" -lt 200 ]; do
 	sleep 0.01
 	i=$((i + 1))
 done
+mid_pid=$(cat "$mid_pid_file")
 pid=$(cat "$pid_file")
 i=0
 while [ "$i" -lt 200 ]; do
 	ppid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)
-	if [ "$ppid" = "1" ]; then
-		printf "%s" "$ppid" > "$ppid_file"
+	sid=$(awk '{ sub(/.*\\) /, ""); print $4 }' "/proc/$pid/stat" 2>/dev/null)
+	if [ -n "$ppid" ] && [ "$ppid" != "$$" ] && [ "$ppid" != "$mid_pid" ] && [ "$sid" = "$pid" ]; then
+		printf "leaker_pid=%s\\nmid_pid=%s\\npid=%s\\nppid=%s\\nsid=%s\\n" "$$" "$mid_pid" "$pid" "$ppid" "$sid" > "$info_file"
 		break
 	fi
 	sleep 0.01
@@ -264,15 +296,15 @@ fn main() {
 
 test.skipIf(process.platform !== "linux")(
 	"CLI fails, prints test details, and kills a detached setsid survivor",
-	() => {
+	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "stead-survivor-test-"));
 		const pidFile = join(dir, "pid");
-		const ppidFile = join(dir, "ppid");
+		const infoFile = join(dir, "info");
 		const leaker = writeDetachedLeaker(dir);
 		let leakedPid: number | undefined;
 		try {
 			const result = Bun.spawnSync(
-				[process.execPath, SCRIPT, leaker, pidFile, ppidFile],
+				[process.execPath, SCRIPT, leaker, pidFile, infoFile],
 				{
 					env: envWithoutTmpdir({
 						NEXTEST_BINARY_ID: "stead-daemon::worktrees",
@@ -282,14 +314,23 @@ test.skipIf(process.platform !== "linux")(
 			);
 			leakedPid = Number(readFileSync(pidFile, "utf8").trim());
 			expect(leakedPid).toBeGreaterThan(0);
-			expect(readFileSync(ppidFile, "utf8").trim()).toBe("1");
+			const info = Object.fromEntries(
+				readFileSync(infoFile, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => line.split("=") as [string, string]),
+			);
+			expect(Number(info.ppid)).toBeGreaterThan(0);
+			expect(info.ppid).not.toBe(info.leaker_pid);
+			expect(info.ppid).not.toBe(info.mid_pid);
+			expect(info.sid).toBe(String(leakedPid));
 			expect(result.exitCode).not.toBe(0);
 			const stderr = result.stderr.toString();
 			expect(stderr).toContain(String(leakedPid));
 			expect(stderr).toContain("sleep 30");
 			expect(stderr).toContain("stead-daemon::worktrees");
 			expect(stderr).toContain("leaves_detached_sleep");
-			expect(isAlive(leakedPid)).toBe(false);
+			expect(await waitForExit(leakedPid)).toBe(true);
 		} finally {
 			if (leakedPid !== undefined && leakedPid > 0) {
 				killQuietly(leakedPid);
@@ -407,10 +448,10 @@ test.skipIf(process.platform !== "linux")(
 
 test.skipIf(process.platform !== "linux")(
 	"CLI preserves a non-zero exit code while still printing and killing survivors",
-	() => {
+	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "stead-survivor-nonzero-"));
 		const pidFile = join(dir, "pid");
-		const ppidFile = join(dir, "ppid");
+		const infoFile = join(dir, "info");
 		const leaker = writeDetachedLeaker(dir);
 		let leakedPid: number | undefined;
 		try {
@@ -424,7 +465,7 @@ test.skipIf(process.platform !== "linux")(
 					"_",
 					leaker,
 					pidFile,
-					ppidFile,
+					infoFile,
 				],
 				{
 					env: envWithoutTmpdir({
@@ -438,7 +479,7 @@ test.skipIf(process.platform !== "linux")(
 			const stderr = result.stderr.toString();
 			expect(stderr).toContain(String(leakedPid));
 			expect(stderr).toContain("fails_and_leaks");
-			expect(isAlive(leakedPid)).toBe(false);
+			expect(await waitForExit(leakedPid)).toBe(true);
 		} finally {
 			if (leakedPid !== undefined && leakedPid > 0) {
 				killQuietly(leakedPid);
@@ -457,11 +498,12 @@ test.skipIf(process.platform !== "linux").each([
 	async (signal, expectedExitCode) => {
 		const dir = mkdtempSync(join(tmpdir(), `stead-survivor-${signal}-`));
 		const pidFile = join(dir, "pid");
-		const ppidFile = join(dir, "ppid");
+		const infoFile = join(dir, "info");
 		const leaker = writeDetachedLeaker(dir);
 		let leakedPid: number | undefined;
+		let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
 		try {
-			const proc = Bun.spawn(
+			proc = Bun.spawn(
 				[
 					process.execPath,
 					SCRIPT,
@@ -471,7 +513,7 @@ test.skipIf(process.platform !== "linux").each([
 					"_",
 					leaker,
 					pidFile,
-					ppidFile,
+					infoFile,
 				],
 				{
 					env: envWithoutTmpdir({
@@ -501,8 +543,15 @@ test.skipIf(process.platform !== "linux").each([
 			expect(exitCode).toBe(expectedExitCode);
 			expect(stderr).toContain(String(leakedPid));
 			expect(stderr).toContain(`killed_by_${signal}`);
-			expect(isAlive(leakedPid)).toBe(false);
+			expect(await waitForExit(leakedPid)).toBe(true);
 		} finally {
+			if (proc !== undefined && proc.exitCode === null) {
+				try {
+					proc.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			}
 			if (leakedPid !== undefined && leakedPid > 0) {
 				killQuietly(leakedPid);
 			}

@@ -19,8 +19,8 @@ const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export const MARKER_ENV_VAR = "STEAD_NEXTEST_RUN_ID";
 const GRACE_PERIOD_MS = 500;
 const GRACE_POLL_MS = 25;
-const KILL_RETRY_PASSES = 10;
-const KILL_RETRY_POLL_MS = 10;
+const KILL_WAIT_MS = 2_000;
+const KILL_POLL_MS = 10;
 
 interface Survivor {
 	pid: number;
@@ -158,12 +158,11 @@ const cleanupSurvivors = async (
 
 	const reported = new Set<number>();
 	let foundAny = false;
-	for (let pass = 0; pass < KILL_RETRY_PASSES && survivors.length > 0; pass++) {
-		let killedNew = false;
+	const killDeadline = performance.now() + KILL_WAIT_MS;
+	while (survivors.length > 0) {
 		for (const survivor of survivors) {
 			if (reported.has(survivor.pid)) continue;
 			reported.add(survivor.pid);
-			killedNew = true;
 			const killResult = killProcess(survivor.pid);
 			if (!foundAny) {
 				console.error(
@@ -175,9 +174,15 @@ const cleanupSurvivors = async (
 				`  pid ${survivor.pid}: binary=${survivor.binaryId} test=${survivor.testName} command=${JSON.stringify(survivor.command)}; SIGKILL ${killResult}`,
 			);
 		}
-		if (!killedNew) break;
-		// Check again briefly for children forked just before SIGKILL landed.
-		await Bun.sleep(KILL_RETRY_POLL_MS);
+		const remaining = killDeadline - performance.now();
+		if (remaining <= 0) {
+			console.error(
+				`test processes still present after ${KILL_WAIT_MS} ms (${MARKER_ENV_VAR}=${marker}): ${survivors.map((s) => s.pid).join(", ")}`,
+			);
+			break;
+		}
+		// Keep polling until every signaled survivor exits and catch children forked before SIGKILL.
+		await Bun.sleep(Math.min(KILL_POLL_MS, remaining));
 		survivors = findSurvivors(marker, platform);
 	}
 	return foundAny;

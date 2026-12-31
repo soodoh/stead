@@ -302,7 +302,7 @@ test("CLI --dry-run prints the planned commands without running cargo", () => {
 
 test.skipIf(process.platform !== "linux")(
 	"CLI fails, prints test details, and kills a detached survivor left by nextest",
-	() => {
+	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "stead-test-script-survivor-"));
 		const pidFile = join(dir, "pid");
 		const fakeCargo = join(dir, "cargo");
@@ -342,13 +342,19 @@ exit 0
 			expect(stderr).toContain(String(leakedPid));
 			expect(stderr).toContain("stead-harness::fake");
 			expect(stderr).toContain("fake_nextest_leak");
-			let alive = true;
-			try {
-				process.kill(leakedPid, 0);
-			} catch (error) {
-				alive = (error as NodeJS.ErrnoException).code !== "ESRCH";
+			const isAlive = (pid: number): boolean => {
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch (error) {
+					return (error as NodeJS.ErrnoException).code !== "ESRCH";
+				}
+			};
+			const deadline = performance.now() + 1_000;
+			while (isAlive(leakedPid) && performance.now() < deadline) {
+				await Bun.sleep(10);
 			}
-			expect(alive).toBe(false);
+			expect(isAlive(leakedPid)).toBe(false);
 		} finally {
 			if (leakedPid !== undefined && leakedPid > 0) {
 				try {
