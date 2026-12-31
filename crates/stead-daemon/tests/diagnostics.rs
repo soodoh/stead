@@ -613,10 +613,16 @@ fn waiting_claude(home: &Home) -> FakeClaude {
     )
 }
 
+/// Waits until the Harness has `prompt`. The machine is kept awake from when the message is
+/// accepted, which can be before there is a holder to interrupt or to clean up after.
+fn wait_for_prompt(claude: &FakeClaude, prompt: &str) {
+    wait_for("the prompt", || claude.was_sent(prompt).then_some(()));
+}
+
 #[test]
 fn the_machine_is_kept_awake_while_a_turn_runs() {
     let home = Home::new();
-    let _claude = waiting_claude(&home);
+    let claude = waiting_claude(&home);
     let inhibitor = FakeInhibitor::install(home.root());
     home.configure("keep_awake = true\n[titles]\nauto = false\n");
     let _steady = home.start(options(&home));
@@ -633,6 +639,7 @@ fn the_machine_is_kept_awake_while_a_turn_runs() {
     };
     assert_eq!(inhibitor.runs()[0].1, expected);
 
+    wait_for_prompt(&claude, "Go");
     thread.interrupt();
     inhibitor.wait_until_released(pid);
 
@@ -646,12 +653,13 @@ fn the_machine_is_kept_awake_while_a_turn_runs() {
 #[test]
 fn keep_awake_follows_the_setting_while_a_turn_runs() {
     let home = Home::new();
-    let _claude = waiting_claude(&home);
+    let claude = waiting_claude(&home);
     let inhibitor = FakeInhibitor::install(home.root());
     home.configure("keep_awake = false\n");
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
+    wait_for_prompt(&claude, "Go");
     thread::sleep(A_WHILE);
     assert_eq!(inhibitor.runs(), []);
 
@@ -669,7 +677,7 @@ fn keep_awake_is_on_by_default_only_on_macos() {
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
-    wait_for("the prompt", || claude.was_sent("Go").then_some(()));
+    wait_for_prompt(&claude, "Go");
     thread::sleep(A_WHILE);
 
     assert_eq!(
@@ -681,12 +689,13 @@ fn keep_awake_is_on_by_default_only_on_macos() {
 #[test]
 fn stopping_steady_lets_the_machine_sleep() {
     let home = Home::new();
-    let _claude = waiting_claude(&home);
+    let claude = waiting_claude(&home);
     let inhibitor = FakeInhibitor::install(home.root());
     home.configure("keep_awake = true\n");
     let steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
+    wait_for_prompt(&claude, "Go");
     let pid = inhibitor.wait_until_held(1);
 
     drop(steady);
@@ -703,7 +712,7 @@ fn kept_awake() -> (Scratch, Follower, FakeInhibitor, u32) {
     let waits = TurnSpec::new().with_action(Action::WaitForInterrupt {
         timeout_ms: Some(60_000),
     });
-    FakeClaude::install_at(
+    let claude = FakeClaude::install_at(
         &scratch.bin().join("claude"),
         &Scenario::claude().with_turn(waits),
     );
@@ -715,6 +724,7 @@ fn kept_awake() -> (Scratch, Follower, FakeInhibitor, u32) {
     scratch.serve();
     let thread = Follower::of_a_new_thread_on(scratch.connect());
     thread.send("Go");
+    wait_for_prompt(&claude, "Go");
     let pid = inhibitor.wait_until_held(1);
     (scratch, thread, inhibitor, pid)
 }
