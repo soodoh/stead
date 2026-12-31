@@ -935,6 +935,34 @@ export default workflow(name, {}, async () => {});
 }
 
 #[tokio::test]
+async fn a_file_with_a_parenthesis_in_its_name_is_named_in_the_stack() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "daily (copy).ts",
+        "\
+type A = 1;
+export const a: number = 1;
+throw new Error(\"boom\");
+",
+    );
+
+    let err = load_folder(dir.path()).await.unwrap_err();
+    let LoadError::Script { error, .. } = err else {
+        panic!("expected LoadError::Script, got: {err:?}");
+    };
+    let frame = &error.frames[0];
+    assert_eq!(frame.function.as_deref(), Some("<anonymous>"));
+    assert_eq!(frame.file, "daily (copy).ts");
+    assert_eq!(frame.line, Some(3), "in:\n{}", error.stack);
+    assert!(
+        error.stack.contains("(daily (copy).ts:3:"),
+        "{}",
+        error.stack
+    );
+}
+
+#[tokio::test]
 async fn handles_empty_folder_and_invalid_folder() {
     let dir = tempdir().unwrap();
     let loaded = load_folder(dir.path()).await.expect("empty folder loads");
