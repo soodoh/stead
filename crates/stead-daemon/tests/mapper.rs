@@ -3531,6 +3531,44 @@ fn a_message_the_user_sends_the_harness_while_a_scheduled_resume_is_armed_is_the
     assert!(map_event(state, &typed, &mut new_id).updates.owner_activity);
 }
 
+/// Checks that a late echo of the scheduled resume only anchors it without marking owner activity.
+fn assert_late_resume_echo(
+    state: MappingState,
+    new_id: &mut impl FnMut() -> Ulid,
+    entries: &mut Vec<MappedEntry>,
+    label: &str,
+) -> MappingState {
+    let echoed = map_event(state, &resume_echo(), new_id);
+    assert!(!echoed.updates.owner_activity, "{label}");
+    assert!(
+        matches!(
+            patches(&echoed.entries)[..],
+            [("resume-item", Patch::SetAnchor { .. })]
+        ),
+        "{label}: {:#?}",
+        echoed.entries
+    );
+    assert_eq!(echoed.entries.len(), 1, "{label}");
+    assert_eq!(echoed.entries[0].turn_id, None, "{label}");
+    entries.extend(echoed.entries);
+    echoed.state
+}
+
+fn assert_stead_title_suppressed(
+    state: MappingState,
+    new_id: &mut impl FnMut() -> Ulid,
+    label: &str,
+) {
+    let title = Event::new(EventKind::TitleChanged {
+        title: "Resume".to_owned(),
+    });
+    assert_eq!(
+        map_event(state, &title, new_id).updates.title,
+        None,
+        "{label}"
+    );
+}
+
 #[test]
 fn a_scheduled_resume_promoted_in_turn_gets_its_turn_when_the_turn_fails_before_the_echo() {
     for echo_after_finish in [false, true] {
@@ -3551,20 +3589,7 @@ fn a_scheduled_resume_promoted_in_turn_gets_its_turn_when_the_turn_fails_before_
             state = ended.state;
         }
 
-        let echoed = map_event(state, &resume_echo(), &mut new_id);
-        assert!(!echoed.updates.owner_activity, "{label}");
-        assert!(
-            matches!(
-                patches(&echoed.entries)[..],
-                [("resume-item", Patch::SetAnchor { .. })]
-            ),
-            "{label}: {:#?}",
-            echoed.entries
-        );
-        assert_eq!(echoed.entries.len(), 1, "{label}");
-        assert_eq!(echoed.entries[0].turn_id, None, "{label}");
-        entries.extend(echoed.entries);
-        state = echoed.state;
+        state = assert_late_resume_echo(state, &mut new_id, &mut entries, &label);
 
         if !echo_after_finish {
             let ended = map_event(state, &finish, &mut new_id);
@@ -3575,15 +3600,13 @@ fn a_scheduled_resume_promoted_in_turn_gets_its_turn_when_the_turn_fails_before_
 
         assert_resume_message_gets_its_turn(&entries, &label);
         assert_eq!(state.thread_state(), ThreadState::Idle, "{label}");
-        let title = Event::new(EventKind::TitleChanged {
-            title: "Resume".to_owned(),
-        });
-        assert_eq!(map_event(state, &title, &mut new_id).updates.title, None);
+        assert_stead_title_suppressed(state, &mut new_id, &label);
     }
 }
 
 #[test]
 fn a_scheduled_resume_promoted_before_its_turn_gets_that_turn_when_it_ends_without_echo() {
+    let label = "promoted before TurnStarted";
     let mut new_id = sequential_ids();
     let mut state = resuming(&mut new_id);
     let mut entries = state.promote_scheduled_resume();
@@ -3601,28 +3624,9 @@ fn a_scheduled_resume_promoted_before_its_turn_gets_that_turn_when_it_ends_witho
     assert_eq!(ended.state.thread_state(), ThreadState::Idle);
     entries.extend(ended.entries);
 
-    let echoed = map_event(ended.state, &resume_echo(), &mut new_id);
-    assert!(!echoed.updates.owner_activity);
-    assert!(
-        matches!(
-            patches(&echoed.entries)[..],
-            [("resume-item", Patch::SetAnchor { .. })]
-        ),
-        "{:#?}",
-        echoed.entries
-    );
-    assert_eq!(echoed.entries.len(), 1);
-    assert_eq!(echoed.entries[0].turn_id, None);
-    entries.extend(echoed.entries);
-
-    assert_resume_message_gets_its_turn(&entries, "promoted before TurnStarted");
-    let title = Event::new(EventKind::TitleChanged {
-        title: "Resume".to_owned(),
-    });
-    assert_eq!(
-        map_event(echoed.state, &title, &mut new_id).updates.title,
-        None
-    );
+    let state = assert_late_resume_echo(ended.state, &mut new_id, &mut entries, label);
+    assert_resume_message_gets_its_turn(&entries, label);
+    assert_stead_title_suppressed(state, &mut new_id, label);
 }
 
 #[test]
