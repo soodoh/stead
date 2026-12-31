@@ -3,20 +3,21 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use common::app_driver::AppDriver;
-use common::e2e::{E2e, HolderEvent, HolderExit, PtyHolder, kill};
+use common::e2e::{E2e, HolderEvent, HolderExit, Process, PtyHolder, kill};
 use common::probe_app::ProbeApp;
 use common::{PATIENCE, Scratch, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_cli::connect::{Connections, EnvironmentName};
 use stead_client::{Client, ClientEvent, RequestId};
 use stead_fake_harness::{Scenario, SignInSpec, WireProtocol};
+use stead_protocol::harness::HarnessBinary;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
@@ -117,6 +118,33 @@ fn claude_on_the_path_is_the_scripted_fake_harness() {
 }
 
 #[test]
+fn steady_finds_no_harness_that_is_installed_on_this_machine() {
+    let e2e = E2e::new("e2e-harnesses");
+    let connections = connected(&e2e);
+    let client = connections.local().unwrap();
+
+    let request = client.request(RequestBody::HarnessList);
+    let harnesses = match response(client, request) {
+        Outcome::Result(ResponseBody::HarnessList { harnesses }) => harnesses,
+        other => panic!("harness_list failed: {other:?}"),
+    };
+
+    let bin = e2e.home().with_file_name("bin");
+    // The ACP Harness has no binary of its own.
+    for harness in harnesses.iter().filter(|harness| harness.id != "acp") {
+        assert!(
+            matches!(
+                &harness.binary,
+                HarnessBinary::Found { path, .. } if Path::new(path).starts_with(&bin)
+            ),
+            "{} is not one of the test's own binaries: {:?}",
+            harness.id,
+            harness.binary,
+        );
+    }
+}
+
+#[test]
 fn teardown_ends_a_detached_holder_and_its_claude() {
     let e2e = E2e::new("e2e-hold");
     e2e.script_claude(&Scenario::claude());
@@ -136,6 +164,87 @@ fn teardown_ends_a_detached_holder_and_its_claude() {
     drop(e2e);
     assert_ends(holder);
     assert_ends(claude);
+}
+
+/// A process on `e2e`'s `STEAD_HOME` that stays until it is killed.
+fn sleeper(e2e: &E2e) -> Process {
+    // A binary built here: with System Integrity Protection, macOS's `ps` shows no environment
+    // for a system one such as `sleep`, so teardown would not find it.
+    let mut sign_in = e2e.command(e2e.fake_harness());
+    // It prints its banner, then waits for a line on its stdin, which stays open.
+    sign_in.arg("--sign-in");
+    let mut sleeper = e2e.spawn(sign_in);
+    // Right after `spawn` its environment may not be readable yet, and the banner says that it is.
+    let mut banner = String::new();
+    BufReader::new(sleeper.stdout.as_mut().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    sleeper
+}
+
+#[test]
+fn a_process_that_outlives_teardown_is_named_with_its_state_and_what_kill_said() {
+    let e2e = E2e::new("e2e-survivor");
+    let survivor = sleeper(&e2e);
+
+    let refused = |_| Err(io::Error::from_raw_os_error(libc::EPERM));
+    let error = e2e
+        .end_processes_within(Duration::ZERO, refused)
+        .unwrap_err();
+
+    for part in [
+        &format!("pid {}: state ", survivor.id()),
+        &format!("ppid {}", std::process::id()),
+        "stead-fake-harness --sign-in",
+        "Operation not permitted",
+    ] {
+        assert!(error.contains(part), "no {part:?} in: {error}");
+    }
+}
+
+#[test]
+fn teardown_looks_once_more_after_its_last_kill() {
+    let e2e = E2e::new("e2e-last-look");
+    let mut survivor = sleeper(&e2e);
+
+    // With no time to wait, the only kill is the last one.
+    let mut was_killed = false;
+    let ended = e2e.end_processes_within(Duration::ZERO, |_| {
+        was_killed = true;
+        survivor.kill()?;
+        survivor.wait().map(drop)
+    });
+
+    assert!(was_killed, "teardown never found the process");
+    assert_eq!(ended, Ok(()));
+}
+
+#[test]
+fn a_process_that_appears_after_the_last_kill_is_named_with_what_kill_said() {
+    let e2e = E2e::new("e2e-late");
+    let mut first = sleeper(&e2e);
+    let mut late = None;
+
+    // The first kill starts another process, and every later one is refused.
+    let error = e2e
+        .end_processes_within(Duration::ZERO, |_| {
+            if late.is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            first.kill()?;
+            first.wait()?;
+            late = Some(sleeper(&e2e));
+            Ok(())
+        })
+        .unwrap_err();
+
+    let late = late.expect("teardown found the first process");
+    for part in [
+        &format!("pid {}: state ", late.id()),
+        "SIGKILL failed: Operation not permitted",
+    ] {
+        assert!(error.contains(part), "no {part:?} in: {error}");
+    }
 }
 
 /// The pid a process writes to the file at `path`.
