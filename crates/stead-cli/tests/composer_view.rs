@@ -1561,7 +1561,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     assert_shows(&pi_driver, "Thread options: not built yet");
     type_text(&mut pi_driver, "/fork ");
     pi_driver.key(KeyCode::Enter);
-    assert_shows(&pi_driver, "Fork from the item: not built yet");
+    assert_shows(&pi_driver, "There is no completed reply to fork from yet");
     assert_eq!(
         asked(&steady_pi),
         [

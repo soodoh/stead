@@ -42,6 +42,8 @@ pub(crate) enum Hit {
     Help,
     /// The note about the Option key.
     Tip,
+    /// A choice of what to rewind, by its place in the popup.
+    Rewind(usize),
     Conversation,
     /// A block of the conversation, which doesn't open or fold there.
     Block(BlockId),
@@ -574,6 +576,7 @@ impl App {
             Hit::NeedsYou => return self.show(View::NeedsYou),
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,
+            Hit::Rewind(at) => return self.choose_rewind(at),
             Hit::Conversation => self.set_focus(Focus::Conversation),
             Hit::Block(block) => self.put_cursor_on(block),
             Hit::OpenOrFold(block) => {

@@ -2,11 +2,14 @@
 //! desktop's.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use stead_protocol::notification::{NotificationClicked, NotificationObject};
 
 use super::decision::Notification;
+use crate::paths::Paths;
+use crate::profile::Variables;
 use crate::settings::sections::NotificationKind;
 
 /// One that a [`Sink`] shows notifications to, such as one browser.
@@ -78,18 +81,38 @@ pub enum BackendState {
 /// Takes the user's clicks on notifications, from any sink. It never blocks.
 pub type OnClick = Arc<dyn Fn(NotificationClicked) + Send + Sync>;
 
-/// Makes the sinks of a Steady, which report clicks to the one it is given.
-pub type MakeSinks = Arc<dyn Fn(OnClick) -> Vec<Box<dyn Sink>> + Send + Sync>;
+/// What Steady hands to [`MakeSinks`] when starting notification sinks.
+pub struct SinkContext {
+    /// Reports clicks on notifications to Steady's click router.
+    pub on_click: OnClick,
+    /// Steady's resolved directories (including [`Paths::notifier_socket`] on macOS).
+    pub paths: Paths,
+    /// The `steady` binary, used to locate companion helpers under `libexec/stead/`.
+    pub steady_binary: PathBuf,
+    /// Process environment variables for overrides such as `STEAD_NOTIFIER_APP`.
+    pub variables: Variables,
+}
+
+/// Makes the sinks of a Steady, which report clicks through [`SinkContext::on_click`].
+pub type MakeSinks = Arc<dyn Fn(SinkContext) -> Vec<Box<dyn Sink>> + Send + Sync>;
 
 /// The sinks that this platform has.
 pub fn native() -> MakeSinks {
-    Arc::new(|on_click| {
+    Arc::new(|context| {
         #[cfg(target_os = "linux")]
-        let sinks: Vec<Box<dyn Sink>> =
-            vec![Box::new(super::freedesktop::DesktopSink::start(on_click))];
-        #[cfg(not(target_os = "linux"))]
+        let sinks: Vec<Box<dyn Sink>> = vec![Box::new(super::freedesktop::DesktopSink::start(
+            context.on_click,
+        ))];
+        #[cfg(target_os = "macos")]
+        let sinks: Vec<Box<dyn Sink>> = vec![Box::new(super::macos::MacosSink::start(
+            context.paths.notifier_socket(),
+            &context.steady_binary,
+            &context.variables,
+            context.on_click,
+        ))];
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let sinks = {
-            drop(on_click);
+            drop(context);
             Vec::new()
         };
         sinks

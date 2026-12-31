@@ -355,12 +355,7 @@ impl Painter<'_> {
     fn badges(&self, id: &ThreadId) -> Vec<Span<'static>> {
         let mut badges = Vec::new();
         if let Some(pull_request) = self.view.index.pull_request(id) {
-            let color = match pull_request.state {
-                PullRequestState::Open => Color::Green,
-                PullRequestState::Merged => Color::Magenta,
-                PullRequestState::Closed => Color::Red,
-                PullRequestState::Draft | PullRequestState::Unknown => Color::DarkGray,
-            };
+            let color = pull_request_color(pull_request.state);
             badges.push(format!(" #{}", pull_request.number).fg(color));
         }
         match self.view.index.needs_you_in(id) {
@@ -418,4 +413,14 @@ fn window(blocks: &[Block], anchor: usize, height: usize) -> std::ops::Range<usi
         .rev()
         .find(|last| lines(first..*last) <= height);
     first..last.unwrap_or(anchor + 1)
+}
+
+/// The color of a pull request's badge.
+pub(super) fn pull_request_color(state: PullRequestState) -> Color {
+    match state {
+        PullRequestState::Open => Color::Green,
+        PullRequestState::Merged => Color::Magenta,
+        PullRequestState::Closed => Color::Red,
+        PullRequestState::Draft | PullRequestState::Unknown => Color::DarkGray,
+    }
 }

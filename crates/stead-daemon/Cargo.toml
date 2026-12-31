@@ -74,6 +74,10 @@ futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 zbus = { version = "6.11.1", default-features = false, features = ["default-rt", "proxy"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Queries `SessionGetInfo` (`sessionHasGraphicAccess`) to detect an Aqua GUI session.
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "AuthSession"] }
+
 [dev-dependencies]
 # Checks the hashes by which the web listener's policy allows its built-in pages' style and script.
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }

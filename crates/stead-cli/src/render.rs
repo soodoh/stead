@@ -52,7 +52,7 @@ use crate::app::{
 use crate::config::View;
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
 use crate::keymap::{Action, Context};
-use crate::text::{truncate, truncate_start};
+use crate::text::{one_line, truncate, truncate_start};
 
 /// The column that marks what a block of text is, and the space after it.
 const GUTTER: u16 = 2;
@@ -628,8 +628,8 @@ fn draw_shell(frame: &mut Frame<'_>, view: &ViewState<'_>) {
         sidebar::draw(frame, view, area);
     }
     if let Some(main) = &shell.main {
-        bars::draw_header(frame, view, &shell, main.header);
         frame.render_widget(horizontal(main.rule, false), main.rule);
+        bars::draw_header(frame, view, &shell, main.header, main.rule);
         bars::draw_details(frame, view, main.details);
         if let Some(body) = main.body {
             match view.view {
@@ -662,20 +662,14 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     draw_conversation(frame, view, &areas);
     output_box::draw(frame, view, areas.output);
     let has_focus = view.focus == Focus::Composer;
+    let label = composer_label(view);
     let widget = composer::ComposerWidget {
         composer: view.composer,
         chips: &view.loaded.config.chips,
         has_focus,
         // Under a popup, the cursor is the popup's.
         has_cursor: has_focus && !view.is_overlaid(),
-        // Says where what is written in a Subagent View goes.
-        label: view.open_subagent().map(|subagent| {
-            if subagent.controls.steer {
-                " steer "
-            } else {
-                " via parent "
-            }
-        }),
+        label: label.as_deref(),
         suggestion: view.suggestion,
     };
     composer::draw_under(frame, areas.border, areas.composer, &widget);
@@ -689,6 +683,22 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         );
     }
     draw_status(frame, view, areas.status);
+}
+
+/// What the line above the composer says: where what is written in a Subagent View goes, or
+/// which files go out with the message.
+fn composer_label(view: &ViewState<'_>) -> Option<String> {
+    if let Some(subagent) = view.open_subagent() {
+        let label = if subagent.controls.steer {
+            " steer "
+        } else {
+            " via parent "
+        };
+        return Some(label.to_owned());
+    }
+    let files = view.composer.attachments().iter();
+    let names: Vec<_> = files.map(|file| one_line(&file.name)).collect();
+    (!names.is_empty()).then(|| format!(" attached: {} ", names.join(", ")))
 }
 
 /// Draws the conversation, and the cursor as a thicker part of the line at its left.
