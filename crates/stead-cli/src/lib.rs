@@ -7,7 +7,6 @@
 //! - [`cli`]: the clap command tree, global flags, the `thread`, `project`, `needs`, `config`
 //!   and `secret` commands, output formats and the frozen exit-code contract;
 //! - [`click_routing`]: pure routing of notification clicks to Views;
-//! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`composer`]: the text editor that messages are written in, with vim's or emacs's keys;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
 //! - [`quick_select`]: labelling what is on the screen, to copy or paste it with a key or two;

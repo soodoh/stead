@@ -24,7 +24,7 @@ use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
-use stead_protocol::thread::{HarnessCommand, Thread, ThreadState};
+use stead_protocol::thread::{HarnessCommand, RunId, Thread, ThreadState};
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
 use crate::config::ProjectKey;
@@ -134,7 +134,7 @@ pub(crate) struct NeedsYouRecord {
     /// The Thread it belongs to, if it belongs to one.
     pub(crate) thread_id: Option<ThreadId>,
     /// The Run it belongs to, if it belongs to one.
-    pub(crate) run_id: Option<String>,
+    pub(crate) run_id: Option<RunId>,
     pub(crate) created_at: Option<Timestamp>,
     /// The file that a settings error is in, on the Environment.
     pub(crate) file: Option<String>,

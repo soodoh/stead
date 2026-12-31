@@ -1875,14 +1875,18 @@ impl App {
         self.start_default(environment_id)
     }
 
-    fn start_default(&mut self, environment_id: Ulid) -> Vec<Effect> {
-        let start = startup::choose(
+    fn choose_start(&self, environment_id: Ulid) -> startup::Start {
+        startup::choose(
             &self.index,
             environment_id,
             &self.cwd,
             &self.state,
             &self.loaded.config.sidebar,
-        );
+        )
+    }
+
+    fn start_default(&mut self, environment_id: Ulid) -> Vec<Effect> {
+        let start = self.choose_start(environment_id);
         self.project = Some(start.project);
         let effects = match start.open {
             startup::Open::View(view) => self.show(view),
@@ -1970,29 +1974,27 @@ impl App {
                 } else {
                     if is_startup {
                         effects.extend(self.start_default(environment_id));
+                        self.inform("That Thread is no longer available".to_owned());
+                        return effects;
                     }
                     self.inform("That Thread is no longer available".to_owned());
                 }
             }
             ClickAction::FocusNeedsYou { item_id } | ClickAction::OpenNeedsYou { item_id } => {
                 if is_startup {
-                    let project = startup::choose(
-                        &self.index,
-                        environment_id,
-                        &self.cwd,
-                        &self.state,
-                        &self.loaded.config.sidebar,
-                    )
-                    .project;
-                    self.project = Some(project);
+                    self.project = Some(self.choose_start(environment_id).project);
                 }
                 effects.extend(self.show(View::NeedsYou));
                 self.select_needs_you_item(item_id.as_deref());
                 self.set_focus(Focus::Page);
-                if let Some(id) = item_id.as_deref()
-                    && self.index.needs_you_record(id).is_none()
-                {
-                    self.inform("That Needs you item is already resolved".to_owned());
+                match item_id.as_deref() {
+                    Some(id) if self.index.needs_you_record(id).is_none() => {
+                        self.inform("That Needs you item is already resolved".to_owned());
+                    }
+                    None => {
+                        self.inform("That Run has no Needs you entry".to_owned());
+                    }
+                    Some(_) => {}
                 }
             }
             ClickAction::OpenThreadPicker { environment } => {
@@ -2012,8 +2014,8 @@ impl App {
             .needs_you()
             .into_iter()
             .filter_map(|(id, record)| {
-                let run_id = record.run_id.as_deref()?;
-                Some(((environment_id, RunId::new(run_id)), id.to_owned()))
+                let run_id = record.run_id.clone()?;
+                Some(((environment_id, run_id), id.to_owned()))
             })
             .collect()
     }

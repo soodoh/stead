@@ -150,7 +150,7 @@ impl ActivityTracker {
             let should_send = match self.sent.get(&object) {
                 None => true,
                 Some(prev) if prev.focused == focused && prev.last_input == last_input => false,
-                Some(prev) => debounce_elapsed(prev.sent_at, now),
+                Some(prev) => remaining_debounce(prev.sent_at, now).is_none(),
             };
             if should_send {
                 self.sent.insert(
@@ -182,15 +182,7 @@ impl ActivityTracker {
                 if prev.focused == focused && prev.last_input == last_input {
                     return None;
                 }
-                let elapsed_ms = now.unix_millis() - prev.sent_at.unix_millis();
-                if elapsed_ms < 0 {
-                    return Some(Duration::ZERO);
-                }
-                let debounce_ms = i64::try_from(DEBOUNCE.as_millis()).unwrap_or(i64::MAX);
-                let remaining_ms = debounce_ms.saturating_sub(elapsed_ms);
-                Some(Duration::from_millis(
-                    u64::try_from(remaining_ms).unwrap_or(0),
-                ))
+                remaining_debounce(prev.sent_at, now).or(Some(Duration::ZERO))
             })
             .min()
     }
@@ -214,11 +206,14 @@ fn aggregate(views: &[ViewReport]) -> BTreeMap<ViewedObject, (bool, Timestamp)> 
     desired
 }
 
-fn debounce_elapsed(sent_at: Timestamp, now: Timestamp) -> bool {
+/// Returns how long remains in the debounce window, or `None` if it elapsed or the wall clock
+/// moved backwards (so updates never stall waiting for the clock to catch up).
+fn remaining_debounce(sent_at: Timestamp, now: Timestamp) -> Option<Duration> {
     let elapsed_ms = now.unix_millis() - sent_at.unix_millis();
-    // If the wall clock moved backwards, send now rather than stalling updates until it catches up.
     if elapsed_ms < 0 {
-        return true;
+        return None;
     }
-    u128::try_from(elapsed_ms).unwrap_or(0) >= DEBOUNCE.as_millis()
+    let debounce_ms = i64::try_from(DEBOUNCE.as_millis()).unwrap_or(i64::MAX);
+    let remaining_ms = debounce_ms.checked_sub(elapsed_ms)?;
+    (remaining_ms > 0).then(|| Duration::from_millis(u64::try_from(remaining_ms).unwrap_or(0)))
 }
