@@ -287,7 +287,8 @@ fn the_command_palette_opens_pages_and_tabs() {
 fn steady_hears_of_the_page_again_after_a_reconnect() {
     let steady = a_steady();
     let mut driver = open(&steady, PageRoute::page(Page::Issues));
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    steady.wait_for_request(|body| *body == viewed_project("stead"));
+    steady.wait_for_request(|body| *body == viewed(Page::Issues));
     steady.disconnect_clients();
     driver.wait_for(|event| matches!(event, ClientEvent::Connected { .. }));
     common::wait_for(|| {

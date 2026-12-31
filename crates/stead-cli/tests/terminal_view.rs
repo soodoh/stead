@@ -352,10 +352,13 @@ fn an_ended_terminal_keeps_its_screen_and_can_be_restarted() {
     driver.key(KeyCode::Char('R'));
     // Steady hasn't answered, so it isn't asked twice.
     driver.key(KeyCode::Enter);
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    let is_non_view_response = |event: &ClientEvent| {
+        matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
+    };
+    driver.wait_for(is_non_view_response);
     assert_eq!(restarts(), 1);
     driver.key(KeyCode::Enter);
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    driver.wait_for(is_non_view_response);
     assert_eq!(restarts(), 2);
 
     change(&steady, &mut driver, &record(PANE));
@@ -607,16 +610,24 @@ fn steady_learns_the_outer_terminals_colours_on_each_connection() {
         };
         asked(&steady, |body| *body == palette).len()
     };
-    let is_response = |event: &ClientEvent| matches!(event, ClientEvent::Response { .. });
+    let is_palette_set = |event: &ClientEvent| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::TerminalPaletteSet),
+                ..
+            }
+        )
+    };
     let mut driver = open(&steady);
     let dark = a_palette(TerminalColourScheme::Dark);
     driver.palette(dark.clone());
-    driver.wait_for(is_response);
+    driver.wait_for(is_palette_set);
     assert_eq!(sent(&dark), 1);
 
     let light = a_palette(TerminalColourScheme::Light);
     driver.palette(light.clone());
-    driver.wait_for(is_response);
+    driver.wait_for(is_palette_set);
     assert_eq!(sent(&light), 1);
 
     steady.disconnect_clients();
@@ -631,7 +642,9 @@ fn a_steady_that_does_not_know_palettes_is_no_error() {
     let mut driver = open(&steady);
     let before = driver.screen();
     driver.palette(a_palette(TerminalColourScheme::Dark));
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    driver.wait_for(|event| {
+        matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
+    });
     assert_eq!(driver.screen(), before);
 }
 
@@ -1217,7 +1230,9 @@ fn stopping_a_terminal_that_is_gone_already_says_nothing() {
     let mut driver = signing_in(&steady);
     driver.key(control(' '));
     driver.key(KeyCode::Char('x'));
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+    driver.wait_for(|event| {
+        matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
+    });
     assert_hides(&driver, "no such Terminal");
 }
 
