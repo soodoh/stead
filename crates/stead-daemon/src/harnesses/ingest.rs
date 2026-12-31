@@ -3857,6 +3857,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notes_attached_to_a_resume_promoted_in_turn_wait_again_if_the_process_ends_before_echo() {
+        use stead_harness::TurnCause as HarnessTurnCause;
+
+        let fixture = Fixture::new();
+        let cmd_id = CommandId::new("cmd-probe");
+        let item_id = ItemId::new("item-probe");
+        let probe_entry = MappedEntry {
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: item_id.clone(),
+                    turn_id: None,
+                    scope: None,
+                    session_index: 0,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind: ItemKind::UserMessage {
+                        text: "Resume".to_owned(),
+                        attachments: Vec::new(),
+                        withdrawn: false,
+                        sender: Some(stead_protocol::thread_log::MessageSender::Stead {
+                            reasons: vec![SteadReason {
+                                kind: SteadReasonKind::UsageLimitReset,
+                                threads: Vec::new(),
+                            }],
+                        }),
+                    },
+                },
+            },
+        };
+        fixture.write(move |tx, thread_id, profiles| {
+            outbox::push(
+                tx,
+                thread_id,
+                &Command::prompt_text(cmd_id.clone(), "Resume"),
+            )?;
+            outbox::give(tx, std::slice::from_ref(&cmd_id))?;
+            db_stead_messages::add_note(
+                tx,
+                thread_id,
+                &SteadMessage {
+                    reasons: vec![SteadReason {
+                        kind: SteadReasonKind::LostBackgroundWork,
+                        threads: Vec::new(),
+                    }],
+                    text: "The watcher stopped.".to_owned(),
+                },
+            )?;
+            db_stead_messages::sent_notes(tx, thread_id, &item_id)?;
+            let mut state = harness_sessions::mapping(tx, thread_id)?;
+            state.begin_scheduled_resume(cmd_id, item_id, probe_entry);
+            harness_sessions::set_mapping(tx, thread_id, &state)?;
+            threads::set_state(tx, thread_id, ThreadState::WaitingForReset)?;
+            index::publish(tx, thread_id, profiles, at(2_000))?;
+            Ok(())
+        });
+        fixture.record(vec![EventKind::TurnStarted {
+            cause: HarnessTurnCause::Message,
+        }]);
+        fixture.write(|tx, thread_id, profiles| {
+            let outcome = usage_limits::resume_now(tx, thread_id, profiles, at(3_000))?;
+            assert_eq!(outcome, Outcome::Result(ResponseBody::ThreadResumed));
+            Ok(())
+        });
+        fixture.write(|tx, thread_id, profiles| {
+            end_process(tx, thread_id, ProcessEnd::Exited, profiles, at(4_000))
+        });
+        let waiting = fixture
+            .database
+            .read(|conn| db_stead_messages::waiting(conn, &fixture.thread_id))
+            .unwrap();
+        let texts: Vec<&str> = waiting.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["The watcher stopped."]);
+    }
+
     fn start_test_claude_process(fixture: &Fixture, session_name: &str) -> (HolderId, StateBlob) {
         let holder_id = HolderId::new(random::ulid(at(1_200)).unwrap().to_string()).unwrap();
         let session_id = NativeSessionId::new(session_name);
