@@ -1122,41 +1122,44 @@ mod tests {
 
     #[test]
     fn a_resume_at_reset_that_ends_at_once_is_not_the_owners_turn() {
-        let mut world = World::new();
-        world.thread("parent", None);
-        world.thread("child", Some("parent"));
-        world.does("child", 0, vec![started(), finished()]);
-        world.told_from(0);
-        assert!(world.is_done("child"));
-        world.write("child", |tx, id, _| {
-            let mut mapping = harness_sessions::mapping(tx, id)?;
-            let command = CommandId::new("probe");
-            let item = ItemId::new("probe-item");
-            let entry = MappedEntry {
-                turn_id: None,
-                body: EntryBody::Create {
-                    item: Item {
-                        id: item.clone(),
-                        turn_id: None,
-                        scope: None,
-                        session_index: 0,
-                        anchor: None,
-                        origin: Origin::Live,
-                        rewound_by: None,
-                        resolution: None,
-                        kind: ItemKind::UserMessage {
-                            text: "Continue".to_owned(),
-                            attachments: Vec::new(),
-                            withdrawn: false,
-                            sender: None,
+        // The Harness reports the start of the resume's Turn and its end, or only its end.
+        for events in [vec![started(), finished()], vec![finished()]] {
+            let mut world = World::new();
+            world.thread("parent", None);
+            world.thread("child", Some("parent"));
+            world.does("child", 0, vec![started(), finished()]);
+            world.told_from(0);
+            assert!(world.is_done("child"));
+            world.write("child", |tx, id, _| {
+                let mut mapping = harness_sessions::mapping(tx, id)?;
+                let command = CommandId::new("probe");
+                let item = ItemId::new("probe-item");
+                let entry = MappedEntry {
+                    turn_id: None,
+                    body: EntryBody::Create {
+                        item: Item {
+                            id: item.clone(),
+                            turn_id: None,
+                            scope: None,
+                            session_index: 0,
+                            anchor: None,
+                            origin: Origin::Live,
+                            rewound_by: None,
+                            resolution: None,
+                            kind: ItemKind::UserMessage {
+                                text: "Continue".to_owned(),
+                                attachments: Vec::new(),
+                                withdrawn: false,
+                                sender: None,
+                            },
                         },
                     },
-                },
-            };
-            mapping.begin_scheduled_resume(command, item, entry);
-            harness_sessions::set_mapping(tx, id, &mapping)
-        });
-        world.does("child", 100, vec![started(), finished()]);
-        assert_eq!(world.told_from(100), [""; 0]);
+                };
+                mapping.begin_scheduled_resume(command, item, entry);
+                harness_sessions::set_mapping(tx, id, &mapping)
+            });
+            world.does("child", 100, events);
+            assert_eq!(world.told_from(100), [""; 0]);
+        }
     }
 }
