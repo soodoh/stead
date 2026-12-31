@@ -347,6 +347,17 @@ test.skipIf(process.platform !== "linux")(
 			expect(isAlive(otherRun.pid)).toBe(true);
 			expect(isAlive(daemonPid)).toBe(true);
 
+			const emptyResult = Bun.spawnSync(
+				[process.execPath, SCRIPT, "sh", "-c", "exit 0"],
+				{
+					env: envWithoutTmpdir({
+						NEXTEST_TEST_NAME: "clean_zero",
+					}),
+				},
+			);
+			expect(emptyResult.exitCode).toBe(0);
+			expect(emptyResult.stderr.toString()).toBe("");
+
 			const failingResult = Bun.spawnSync(
 				[process.execPath, SCRIPT, "sh", "-c", "exit 37"],
 				{

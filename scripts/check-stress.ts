@@ -1017,7 +1017,7 @@ async function run(...command: string[]): Promise<void> {
 	const shown = command.map((arg) => (/[\s()&]/.test(arg) ? `'${arg}'` : arg));
 	console.log(`$ ${shown.join(" ")}`);
 	const exitCode = await runWithSurvivorCheck(command, {
-		prefix: "check-stress",
+		errorPrefix: "check-stress",
 	});
 	if (exitCode !== 0) process.exit(exitCode || 1);
 }

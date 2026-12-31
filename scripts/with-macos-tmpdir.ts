@@ -32,7 +32,7 @@ interface Survivor {
 export interface RunOptions {
 	env?: Record<string, string | undefined>;
 	platform?: NodeJS.Platform;
-	prefix?: string;
+	errorPrefix?: string;
 }
 
 /**
@@ -157,7 +157,7 @@ const cleanupSurvivors = async (
 	if (survivors.length === 0) return false;
 
 	const reported = new Set<number>();
-	let printedHeader = false;
+	let foundAny = false;
 	for (let pass = 0; pass < KILL_RETRY_PASSES && survivors.length > 0; pass++) {
 		let killedNew = false;
 		for (const survivor of survivors) {
@@ -165,11 +165,11 @@ const cleanupSurvivors = async (
 			reported.add(survivor.pid);
 			killedNew = true;
 			const killResult = killProcess(survivor.pid);
-			if (!printedHeader) {
+			if (!foundAny) {
 				console.error(
 					`test processes outlived the run (${MARKER_ENV_VAR}=${marker}):`,
 				);
-				printedHeader = true;
+				foundAny = true;
 			}
 			console.error(
 				`  pid ${survivor.pid}: binary=${survivor.binaryId} test=${survivor.testName} command=${JSON.stringify(survivor.command)}; SIGKILL ${killResult}`,
@@ -180,7 +180,7 @@ const cleanupSurvivors = async (
 		await Bun.sleep(KILL_RETRY_POLL_MS);
 		survivors = findSurvivors(marker, platform);
 	}
-	return printedHeader;
+	return foundAny;
 };
 
 /**
@@ -193,7 +193,7 @@ export const runWithSurvivorCheck = async (
 	options: RunOptions = {},
 ): Promise<number> => {
 	const platform = options.platform ?? process.platform;
-	const prefix = options.prefix ?? "with-macos-tmpdir";
+	const errorPrefix = options.errorPrefix ?? "with-macos-tmpdir";
 	const marker = randomUUID();
 	const env = {
 		...(options.env ?? process.env),
@@ -232,7 +232,7 @@ export const runWithSurvivorCheck = async (
 		return exitCode === 0 && hadSurvivors ? 1 : exitCode;
 	} catch (error) {
 		console.error(
-			`${prefix}: ${error instanceof Error ? error.message : error}`,
+			`${errorPrefix}: ${error instanceof Error ? error.message : error}`,
 		);
 		return 1;
 	} finally {

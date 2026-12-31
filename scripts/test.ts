@@ -97,20 +97,19 @@ if (import.meta.main) {
 		}
 	} else {
 		for (const command of commands) {
+			let exitCode: number;
 			if (command[0] === "cargo" && command[1] === "nextest") {
-				const exitCode = await runWithSurvivorCheck(command, {
-					prefix: "test",
+				exitCode = await runWithSurvivorCheck(command, {
+					errorPrefix: "test",
 				});
-				if (exitCode !== 0) {
-					process.exit(exitCode);
-				}
 			} else {
 				const result = Bun.spawnSync(command, {
 					stdio: ["inherit", "inherit", "inherit"],
 				});
-				if (!result.success) {
-					process.exit(result.exitCode ?? 1);
-				}
+				exitCode = result.success ? 0 : (result.exitCode ?? 1);
+			}
+			if (exitCode !== 0) {
+				process.exit(exitCode);
 			}
 		}
 	}
