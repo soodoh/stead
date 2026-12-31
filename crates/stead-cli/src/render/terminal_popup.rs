@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 
 use super::{ACCENT, bars, copy_mode, full_screen, is_narrow, pane, whole, width_of};
-use crate::app::{ConnectionState, CopySource, PaneState, TerminalPopup, ViewState};
+use crate::app::{CopySource, PaneState, TerminalPopup, ViewState};
 use crate::text::{one_line, truncate};
 
 /// How much of the screen's width and of its height it covers, in percent.
@@ -74,8 +74,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Terminal
     // A narrow screen's bottom bar, which would say this, is covered.
     let notice = view.notice.filter(|_| is_narrow(size));
     let notice = notice.map(bars::notice_in_header);
-    if view.connection != ConnectionState::Connected {
-        said.push("  reconnecting".yellow());
+    if let Some(unreached) = bars::unreached(view) {
+        said.push(format!("  {unreached}").yellow());
     }
     if let Some(copying) = copying {
         said.push("  ".into());

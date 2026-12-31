@@ -55,7 +55,7 @@ impl FocusTracker {
         !self.seen_report || self.focused
     }
 
-    /// Whether any focus-in or focus-out report has ever been received (for `stead doctor`).
+    /// Whether any focus-in or focus-out report has been received in this run.
     pub const fn seen_focus_report(&self) -> bool {
         self.seen_report
     }
