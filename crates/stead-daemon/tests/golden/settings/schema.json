@@ -445,7 +445,7 @@
 				},
 				"tsc": {
 					"type": ["string", "null"],
-					"description": "Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.",
+					"description": "Path to the `tsc` binary to use for type-checking, instead of the bundled one.",
 					"default": null
 				},
 				"resume_after": {

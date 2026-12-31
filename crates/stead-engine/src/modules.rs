@@ -345,7 +345,11 @@ fn is_entry_point_name(name: &str) -> bool {
 }
 
 fn is_entry_point_bytes(bytes: &[u8]) -> bool {
-    bytes.ends_with(b".ts") && !bytes.ends_with(b".test.ts") && !bytes.ends_with(b".d.ts")
+    // A name with a dot first is a lock or an unfinished file of an editor.
+    !bytes.starts_with(b".")
+        && bytes.ends_with(b".ts")
+        && !bytes.ends_with(b".test.ts")
+        && !bytes.ends_with(b".d.ts")
 }
 
 fn is_relative_specifier(specifier: &str) -> bool {

@@ -34,7 +34,7 @@ use stead_protocol::notifier::{
 use super::decision::Notification;
 use super::sink::{BackendState, BackendStatus, OnClick, Sink};
 use crate::listener;
-use crate::paths::effective_uid;
+use crate::paths::{self, effective_uid};
 use crate::profile::Variables;
 
 /// Backend identifier reported to `doctor` diagnostics.
@@ -131,23 +131,13 @@ pub fn find_notifier_app(
         }
     };
 
-    let mut binary_paths = vec![steady_binary.to_path_buf()];
-    if let Ok(canonical) = fs::canonicalize(steady_binary)
-        && canonical != steady_binary
-    {
-        binary_paths.push(canonical);
-    }
-
-    for binary in binary_paths {
+    for binary in paths::binary_paths(steady_binary) {
         let Some(bin_dir) = binary.parent() else {
             continue;
         };
-        // Standard prefix install: `<prefix>/bin/steady` + `<prefix>/libexec/stead/Stead Notifier.app`.
-        if let Some(prefix) = bin_dir.parent() {
-            push_unique(prefix.join("libexec").join("stead").join(APP_BUNDLE_NAME));
+        for libexec in paths::libexec_dirs(bin_dir) {
+            push_unique(libexec.join(APP_BUNDLE_NAME));
         }
-        // Flat unpacked archive or cargo target dir: `<dir>/steady` + `<dir>/libexec/stead/Stead Notifier.app`.
-        push_unique(bin_dir.join("libexec").join("stead").join(APP_BUNDLE_NAME));
         // Direct sibling fallback.
         push_unique(bin_dir.join(APP_BUNDLE_NAME));
     }

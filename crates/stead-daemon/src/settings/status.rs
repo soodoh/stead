@@ -9,9 +9,8 @@ use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::settings::{SETTINGS_STATUS_KEY, SETTINGS_STATUS_KIND, SettingsStatus};
 
 use super::SettingsError;
-use crate::database::environment_index::{self, RecordTooLarge};
-use crate::database::{Database, WriteTx};
-use crate::needs_you::{self, Content, Kind, NewItem, Owner, State};
+use crate::database::{Database, environment_index};
+use crate::needs_you::{self, Content, Kind, NewItem, Owner};
 
 /// The id of the Needs you item, of which there is one at most.
 const NEEDS_YOU_ID: &str = "settings_error";
@@ -40,17 +39,22 @@ pub(crate) fn publish(
             key: SETTINGS_STATUS_KEY.to_owned(),
             value,
         };
-        let content = Content {
-            title: "steady.toml was refused".to_owned(),
-            summary: Some(error.to_string()),
-            details,
+        let item = NewItem {
+            id: NEEDS_YOU_ID.to_owned(),
+            kind: Kind::SETTINGS_ERROR,
+            owner: Owner::Environment,
+            content: Content {
+                title: "steady.toml was refused".to_owned(),
+                summary: Some(error.to_string()),
+                details,
+            },
         };
-        (record, content)
+        (record, item)
     });
     let written = database.write(move |tx| match refused {
-        Some((record, content)) => {
+        Some((record, item)) => {
             let status = environment_index::upsert(tx, &record, now)?;
-            let item = put_item(tx, content, now)?;
+            let item = needs_you::put(tx, item, now)?;
             Ok((status, item))
         }
         None => {
@@ -70,23 +74,4 @@ pub(crate) fn publish(
         }
         Err(error) => tracing::error!(%error, "cannot publish the settings status"),
     }
-}
-
-/// Creates the Needs you item, or has the one there is say `content`.
-fn put_item(
-    tx: &mut WriteTx<'_>,
-    content: Content,
-    now: Timestamp,
-) -> rusqlite::Result<Result<(), RecordTooLarge>> {
-    match needs_you::update(tx, NEEDS_YOU_ID, content.clone(), State::OPEN, now)? {
-        Ok(false) => {}
-        updated => return Ok(updated.map(|_| ())),
-    }
-    let item = NewItem {
-        id: NEEDS_YOU_ID.to_owned(),
-        kind: Kind::SETTINGS_ERROR,
-        owner: Owner::Environment,
-        content,
-    };
-    needs_you::create(tx, item, now)
 }

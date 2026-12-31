@@ -18,6 +18,7 @@
 //! - [`text_generation`]: one-shot text generation over a short-lived pipe holder;
 //! - [`titles`]: automatic Thread titles, single refinement, fallback and regeneration;
 //! - [`view_activity`]: in-memory tracking of open Views across connected clients;
+//! - [`workflows`]: loading the user's Workflows from their folder, and following it;
 //! - [`worktrees`]: where new Threads work, and making, setting up and naming Worktrees;
 //! - [`checkpoints`]: hidden git-ref checkpoints, safe file Rewind, cleanup and unified diffs;
 //! - [`file_search`]: fuzzy path matching over a Project or Worktree honouring `.gitignore`;
@@ -86,6 +87,7 @@ pub mod usage_limits;
 pub mod usage_report;
 pub mod view_activity;
 pub mod web;
+pub mod workflows;
 pub mod worktrees;
 
 /// Multiplexer environment variables stripped from processes Steady launches (ADR 0004), so a

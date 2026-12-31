@@ -653,7 +653,7 @@ pub struct Workflows {
     pub enabled: bool,
     /// Type-check Workflows with `tsc --noEmit` before activating a new version.
     pub typecheck: bool,
-    /// Path to the `tsc` binary to use for type-checking, instead of the bundled or PATH one.
+    /// Path to the `tsc` binary to use for type-checking, instead of the bundled one.
     pub tsc: Option<String>,
     /// How long to wait before each retry of a paused Run whose Workflow sets no `resumeAfter`.
     pub resume_after: Vec<Span>,
