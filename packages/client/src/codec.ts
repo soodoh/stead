@@ -119,7 +119,13 @@ function decodeCloseReason(value: unknown): CloseReason | undefined {
 	if (typeof value !== "string") {
 		return undefined;
 	}
-	return value === "stopped_on_request" ? "stopped_on_request" : "unsupported";
+	switch (value) {
+		case "stopped_on_request":
+		case "device_revoked":
+			return value;
+		default:
+			return "unsupported";
+	}
 }
 
 function isStringArray(value: unknown): boolean {
@@ -157,6 +163,7 @@ function isRejectReason(value: unknown): boolean {
 		case "major_mismatch":
 		case "auth_failed":
 		case "device_revoked":
+		case "pairing_code_invalid":
 		case "local_auth_not_allowed":
 			return true;
 		case "build_mismatch":
@@ -222,7 +229,8 @@ const CONTROL_FRAME_DECODERS: Record<
 		isTaggedObject(frame.auth)
 			? (frame as ControlFrame)
 			: undefined,
-	welcome: (frame) => frame as ControlFrame,
+	welcome: (frame) =>
+		isOptionalString(frame.device_id) ? (frame as ControlFrame) : undefined,
 	rejected: (frame) =>
 		isRejectReason(frame.reason) ? (frame as ControlFrame) : undefined,
 	request: (frame) =>

@@ -1605,7 +1605,7 @@ fn slow_terminal_client_resyncs_through_real_steady() {
     ));
     assert!(matches!(
         next_frame(&mut stream, &mut decoder).unwrap(),
-        Frame::Control(ControlFrame::Welcome {})
+        Frame::Control(ControlFrame::Welcome { device_id: None })
     ));
     send(
         &mut stream,

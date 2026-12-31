@@ -45,10 +45,11 @@ use serde::{Serialize, Serializer};
 use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
 use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
-    Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, RejectReason,
-    ServerHello, device_auth_challenge,
+    Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, PairAuth,
+    RejectReason, ServerHello, device_auth_challenge, pair_auth_challenge,
 };
 use crate::notification::NotificationClicked;
+use crate::pairing::{DeviceName, PairingCode};
 use crate::request::{
     ErrorCode, MAX_ATTACHMENT_LEN, Outcome, Request, RequestBody, RequestError, Response,
     ResponseBody,
@@ -74,6 +75,17 @@ pub enum ClientAuth {
         /// The Device's id, assigned when it paired with this Environment.
         device_id: Ulid,
         /// Signs each connection's challenge with this Device's Ed25519 key.
+        signer: Arc<dyn DeviceSigner>,
+    },
+    /// A new Device that [pairs](crate::pairing) with a one-time code. Once it has, the session
+    /// authenticates as that Device on every later connection, as [`ClientAuth::Device`] does.
+    Pair {
+        /// The code, such as from a [`PairingLink`](crate::pairing::PairingLink).
+        code: PairingCode,
+        /// What to call the new Device.
+        device_name: DeviceName,
+        /// Signs each connection's challenge with the new Device's Ed25519 key, whose public key
+        /// it registers.
         signer: Arc<dyn DeviceSigner>,
     },
 }
@@ -132,6 +144,34 @@ impl ClientConfig {
         }
     }
 
+    /// A client of this build and kind, speaking [`PROTOCOL_MAJOR`] with no capability flags, that
+    /// [pairs](crate::pairing) as a new Device with `code`, and then goes on as that Device.
+    /// [`ClientEvent::Paired`] tells the Device's id, for the app to keep.
+    ///
+    /// When the code came in a [`PairingLink`](crate::pairing::PairingLink), also
+    /// [pin](Self::with_pinned_environment_id) the link's Environment id, so that no other server
+    /// gets the code.
+    pub fn pair(
+        build: Build,
+        client_kind: ClientKind,
+        code: PairingCode,
+        device_name: DeviceName,
+        signer: impl DeviceSigner + 'static,
+    ) -> Self {
+        Self {
+            protocol_major: PROTOCOL_MAJOR,
+            build,
+            capabilities: Capabilities::new(),
+            client_kind,
+            auth: ClientAuth::Pair {
+                code,
+                device_name,
+                signer: Arc::new(signer),
+            },
+            pinned_environment_id: None,
+        }
+    }
+
     /// Pins the Environment id this client expects in every `server_hello`.
     #[must_use]
     pub fn with_pinned_environment_id(mut self, environment_id: Ulid) -> Self {
@@ -139,20 +179,43 @@ impl ClientConfig {
         self
     }
 
-    fn hello(&self, server_hello: &ServerHello, auth: &ClientAuth) -> Hello {
+    /// The answer to `server_hello`. `paired_as` is the Device that the session has paired as.
+    fn hello(
+        &self,
+        server_hello: &ServerHello,
+        auth: &ClientAuth,
+        paired_as: Option<Ulid>,
+    ) -> Hello {
+        let ServerHello {
+            environment_id,
+            nonce,
+            ..
+        } = server_hello;
+        let as_device = |device_id, signer: &Arc<dyn DeviceSigner>| Auth::Device {
+            device_id,
+            signature: signer.sign(&device_auth_challenge(*environment_id, nonce, device_id)),
+        };
         let auth = match auth {
             ClientAuth::Local => Auth::Local,
-            ClientAuth::Device { device_id, signer } => {
-                let challenge = device_auth_challenge(
-                    server_hello.environment_id,
-                    &server_hello.nonce,
-                    *device_id,
-                );
-                Auth::Device {
-                    device_id: *device_id,
-                    signature: signer.sign(&challenge),
+            ClientAuth::Device { device_id, signer } => as_device(*device_id, signer),
+            ClientAuth::Pair {
+                code,
+                device_name,
+                signer,
+            } => match paired_as {
+                Some(device_id) => as_device(device_id, signer),
+                None => {
+                    let public_key = signer.public_key();
+                    let challenge =
+                        pair_auth_challenge(*environment_id, nonce, code, &public_key, device_name);
+                    Auth::Pair(Box::new(PairAuth {
+                        code: code.clone(),
+                        public_key,
+                        device_name: device_name.clone(),
+                        signature: signer.sign(&challenge),
+                    }))
                 }
-            }
+            },
         };
         Hello {
             protocol_major: self.protocol_major,
@@ -179,6 +242,13 @@ pub struct RequestId(pub u64);
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClientEvent {
+    /// Steady registered the client as a new Device, because it asked to pair. The app keeps the
+    /// id: with it and the same key, a later session authenticates as [`ClientAuth::Device`].
+    /// [`ClientEvent::Connected`] follows.
+    Paired {
+        /// The new Device's id.
+        device_id: Ulid,
+    },
     /// The server welcomed the client, and the connection is open. Subscriptions resume and
     /// unanswered requests are re-sent from here.
     Connected {
@@ -498,6 +568,8 @@ pub struct ClientSession {
     config: ClientConfig,
     /// Per-connection auth override set by [`connected_with_auth`](Self::connected_with_auth).
     connection_auth: Option<ClientAuth>,
+    /// The Device that the session has [paired](ClientAuth::Pair) as.
+    paired_as: Option<Ulid>,
     state: State,
     outputs: VecDeque<Output>,
     next_request_id: u64,
@@ -517,6 +589,7 @@ impl ClientSession {
         Self {
             config,
             connection_auth: None,
+            paired_as: None,
             state: State::Disconnected,
             outputs: VecDeque::new(),
             next_request_id: 1,
@@ -636,10 +709,15 @@ impl ClientSession {
                 }
                 let auth = self.connection_auth.take();
                 let auth = auth.as_ref().unwrap_or(&self.config.auth);
-                self.send(ControlFrame::Hello(self.config.hello(&server_hello, auth)));
+                let hello = self.config.hello(&server_hello, auth, self.paired_as);
+                self.send(ControlFrame::Hello(hello));
                 self.state = State::AwaitingWelcome(server_hello.environment_id);
             }
-            (State::AwaitingWelcome(environment_id), ControlFrame::Welcome {}) => {
+            (State::AwaitingWelcome(environment_id), ControlFrame::Welcome { device_id }) => {
+                if let Some(device_id) = device_id {
+                    self.paired_as = Some(device_id);
+                    self.event(ClientEvent::Paired { device_id });
+                }
                 self.open(environment_id);
             }
             (State::AwaitingWelcome(_), ControlFrame::Rejected { reason }) => {

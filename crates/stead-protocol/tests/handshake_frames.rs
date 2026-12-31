@@ -142,7 +142,10 @@ fn a_client_kind_this_build_does_not_know_decodes_as_other() {
 
 #[test]
 fn welcome_is_just_its_type() {
-    assert_golden(ControlFrame::Welcome {}, json!({ "type": "welcome" }));
+    assert_golden(
+        ControlFrame::Welcome { device_id: None },
+        json!({ "type": "welcome" }),
+    );
 }
 
 #[test]

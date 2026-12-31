@@ -21,14 +21,15 @@ use stead_protocol::codec::{Frame, websocket};
 use stead_protocol::handshake::{
     Build, Capabilities, ClientKind, RejectReason, device_auth_challenge,
 };
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
     DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
-    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, NewDevice, Output,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, ServerConfig, ServerSession, StoredPairingCode, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -219,6 +220,18 @@ impl BuildMismatchPolicy for WsSteady {
 impl DeviceRegistry for WsSteady {
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
         (device_id == self.device_id).then(|| *self.device.lock().unwrap())
+    }
+}
+
+impl PairingCodeStore for WsSteady {
+    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
+        None
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+
+    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
+        None
     }
 }
 

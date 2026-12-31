@@ -497,7 +497,7 @@ fn view_activity_and_view_close_are_dropped_while_disconnected() {
     ));
     let _ = std::iter::from_fn(|| session.poll_output()).count();
     session.handle_frame(stead_protocol::codec::Frame::Control(
-        ControlFrame::Welcome {},
+        ControlFrame::Welcome { device_id: None },
     ));
     let sent: Vec<_> = std::iter::from_fn(|| session.poll_output())
         .filter_map(|out| match out {

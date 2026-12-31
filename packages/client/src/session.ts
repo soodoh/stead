@@ -395,6 +395,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "harness_list":
 		case "doctor":
 		case "holders_list":
+		case "devices_list":
 		case "project_list":
 		case "project_resolve":
 		case "view_activity":
@@ -460,6 +461,9 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "terminal_close":
 		case "terminal_restart":
 		case "open_items_layout_edit":
+		case "pair_mint":
+		case "device_revoke":
+		case "pair_code_revoke":
 		case "steady_restart":
 		case "steady_stop":
 			return true;

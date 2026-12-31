@@ -9,14 +9,16 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
 use stead_protocol::handshake::Build;
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::request::{
     ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
 };
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, DeviceRegistry,
-    EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, TerminalSnapshot,
-    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, NewDevice,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, StoredPairingCode, TerminalSnapshot, TerminalSource, TerminalViewId,
+    ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::settings::SettingsEdit;
 use stead_protocol::stream::Cursor;
@@ -596,6 +598,19 @@ impl BuildMismatchPolicy for SteadyCore {
 impl DeviceRegistry for SteadyCore {
     fn device(&mut self, _device_id: Ulid) -> Option<RegisteredDevice> {
         // Persistent paired Devices land in #211.
+        None
+    }
+}
+
+impl PairingCodeStore for SteadyCore {
+    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
+        // Minting, storing and using pairing codes land in #211.
+        None
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+
+    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
         None
     }
 }

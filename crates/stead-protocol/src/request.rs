@@ -21,6 +21,7 @@ use crate::diagnostics::{DoctorReport, HolderInfo, HolderSignal};
 use crate::harness::HarnessInfo;
 use crate::layout::ThreadLayout;
 use crate::migration::MigrationReport;
+use crate::pairing::{Device, OutstandingPairingCode, PairingCode, PairingCodeRef, PairingLink};
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
@@ -31,7 +32,7 @@ use crate::thread_log::{
     StoredAttachment, SubagentId, ThreadId, TurnId,
 };
 use crate::usage_report::{UsageReport, UsageReportRequest};
-use crate::{Timestamp, UuidV7};
+use crate::{Timestamp, Ulid, UuidV7};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
 /// A repeat at least this long after the first was answered is applied again.
@@ -955,6 +956,28 @@ pub enum RequestBody {
         #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
         all: bool,
     },
+    /// Mints a one-time [pairing code](crate::pairing), which lets one new Device pair. Steady
+    /// answers [`ResponseBody::PairMinted`].
+    ///
+    /// Only a client that Steady trusts can ask: a local one, one over SSH, or a paired Device.
+    PairMint,
+    /// Asks for the paired Devices and the outstanding pairing codes. Steady answers
+    /// [`ResponseBody::DevicesList`].
+    DevicesList,
+    /// Revokes a Device, for good. Steady closes its connections at once with
+    /// [`CloseReason::DeviceRevoked`](crate::CloseReason::DeviceRevoked), and revokes the
+    /// outstanding pairing codes that it minted, so that it can't pair again with one of them.
+    /// Steady answers [`ResponseBody::DeviceRevoked`], also to the Device itself. Revoking it again
+    /// changes nothing.
+    DeviceRevoke {
+        /// The Device.
+        device_id: Ulid,
+    },
+    /// Revokes an outstanding pairing code. Steady answers [`ResponseBody::PairCodeRevoked`].
+    PairCodeRevoke {
+        /// The code.
+        code: PairingCodeRef,
+    },
     /// A request that adds one to a counter, answered with
     /// [`ResponseBody::TestIncremented`]. It exists only with the `test-support` feature,
     /// so that the conformance fixtures can show dedupe apart from any feature.
@@ -987,6 +1010,7 @@ impl RequestBody {
             | Self::HarnessList
             | Self::Doctor
             | Self::HoldersList
+            | Self::DevicesList
             | Self::ProjectList
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
@@ -1051,6 +1075,9 @@ impl RequestBody {
             | Self::TerminalClose { .. }
             | Self::TerminalRestart { .. }
             | Self::OpenItemsLayoutEdit { .. }
+            | Self::PairMint
+            | Self::DeviceRevoke { .. }
+            | Self::PairCodeRevoke { .. }
             | Self::SteadyRestart { .. }
             | Self::SteadyStop { .. } => true,
             #[cfg(feature = "test-support")]
@@ -1811,6 +1838,34 @@ pub enum ResponseBody {
     /// The answer to [`RequestBody::SteadyStop`], sent just before Steady closes connections
     /// with [`CloseReason::StoppedOnRequest`](crate::CloseReason::StoppedOnRequest) and exits.
     SteadyStopping,
+    /// The answer to [`RequestBody::PairMint`].
+    PairMinted {
+        /// The id that names the code from here on, as in [`ResponseBody::DevicesList`].
+        code_id: Ulid,
+        /// The code. It works once.
+        code: PairingCode,
+        /// When the code stops working,
+        /// [`PAIRING_CODE_LIFETIME`](crate::pairing::PAIRING_CODE_LIFETIME) after it was minted.
+        expires_at: Timestamp,
+        /// The Environment that the new Device pairs with.
+        environment_id: Ulid,
+        /// The link that carries all of it. There is none when Steady knows no address that others
+        /// can reach it at.
+        // Boxed, so that not every response is as large as this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Box<PairingLink>>,
+    },
+    /// The answer to [`RequestBody::DevicesList`].
+    DevicesList {
+        /// Every paired Device that hasn't been revoked.
+        devices: Vec<Device>,
+        /// Every pairing code that a new Device can still pair with.
+        pairing_codes: Vec<OutstandingPairingCode>,
+    },
+    /// The answer to [`RequestBody::DeviceRevoke`].
+    DeviceRevoked,
+    /// The answer to [`RequestBody::PairCodeRevoke`].
+    PairCodeRevoked,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
     /// the `test-support` feature.
     #[cfg(feature = "test-support")]
@@ -2116,4 +2171,9 @@ pub enum ErrorCode {
     UnknownHolder,
     /// Steady couldn't send a `holder_kill`'s signal.
     HolderKillFailed,
+    /// A `device_revoke` names a Device that isn't paired with this Environment.
+    UnknownDevice,
+    /// A `pair_code_revoke` names a pairing code that isn't outstanding: Steady didn't mint it, or
+    /// it can no longer be used anyway.
+    UnknownPairingCode,
 }

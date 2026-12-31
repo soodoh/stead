@@ -13,6 +13,12 @@ pub struct ParseWireValueError {
     expected: &'static str,
 }
 
+impl ParseWireValueError {
+    pub(crate) fn expected(expected: &'static str) -> Self {
+        Self { expected }
+    }
+}
+
 impl fmt::Display for ParseWireValueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "expected {}", self.expected)
@@ -192,7 +198,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
 pub struct Ulid(u128);
 
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ULID_LEN: usize = 26;
 
 impl Ulid {

@@ -134,6 +134,12 @@ impl OutboundQueue {
         });
     }
 
+    /// Drops everything but the answers to requests.
+    pub(super) fn drop_all_but_answers(&mut self) {
+        self.outputs.retain(|queued| is_answer(&queued.output));
+        self.bytes = self.answer_bytes;
+    }
+
     fn push_counted(&mut self, frame: Frame, len: usize, protected_snapshot: bool) {
         let output = Output::Send(frame);
         self.bytes += len;

@@ -12,8 +12,9 @@ use stead_protocol::client::{ClientAuth, ClientConfig, ClientEvent, ClientSessio
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{
     Auth, Build, Capabilities, ClientKind, DeviceSigner, Ed25519SigningKey, Hello, PROTOCOL_MAJOR,
-    RejectReason, ServerHello, device_auth_challenge,
+    PairAuth, RejectReason, ServerHello, device_auth_challenge, pair_auth_challenge,
 };
+use stead_protocol::pairing::{DeviceName, PairingCode};
 use stead_protocol::request::{
     ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
@@ -50,7 +51,7 @@ fn a_file_that_fits_in_no_frame_is_refused_without_sending_it() {
     let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
     session.connected();
     session.handle_frame(server_hello());
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     drain(&mut session);
     let body = RequestBody::AttachmentUpload {
         name: "big.bin".to_owned(),
@@ -72,7 +73,7 @@ fn a_request_queued_when_the_connection_drops_waits_for_the_next_handshake() {
     let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
     session.connected();
     session.handle_frame(server_hello());
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     drain(&mut session);
 
     // The request's frame is queued, but the owner reconnects before sending it.
@@ -140,7 +141,7 @@ fn a_keepalive_ping_is_answered_unseen_and_never_sent_again() {
     session.ping();
     session.connected();
     session.handle_frame(server_hello());
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     let outputs = drain(&mut session);
     assert!(
         matches!(
@@ -166,7 +167,7 @@ fn open_session() -> ClientSession {
 fn connect(session: &mut ClientSession) {
     session.connected();
     session.handle_frame(server_hello());
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     drain(session);
 }
 
@@ -425,7 +426,7 @@ fn there_is_nothing_to_load_before_the_first_snapshot() {
     session.connected();
     session.handle_frame(server_hello());
     drain(&mut session);
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     let sent = drain(&mut session)
         .into_iter()
         .filter(|output| matches!(output, Output::Send(_)))
@@ -563,7 +564,7 @@ fn device_auth_signs_each_connections_fresh_nonce_and_binds_the_environment_id()
     );
 
     // Reconnect with a fresh nonce: the client signs the new nonce, not the old one.
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     drain(&mut session);
     session.disconnected();
     drain(&mut session);
@@ -661,6 +662,107 @@ fn device_revoked_stops_the_client_session() {
     );
 }
 
+/// The auth block of the one `hello` that the session sends in answer to a `server_hello`.
+fn auth_after_server_hello(
+    session: &mut ClientSession,
+    environment_id: Ulid,
+    nonce: Nonce,
+) -> Auth {
+    session.handle_frame(server_hello_for(environment_id, nonce));
+    match drain(session).as_slice() {
+        [Output::Send(Frame::Control(ControlFrame::Hello(hello)))] => hello.auth.clone(),
+        outputs => panic!("expected a hello frame, got {outputs:?}"),
+    }
+}
+
+#[test]
+fn a_client_pairs_once_and_then_connects_as_the_new_device() {
+    let key = Ed25519SigningKey::from_seed([0x66; Ed25519SigningKey::SEED_LEN]);
+    let environment_id: Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+    let device_id: Ulid = "01KCRT0000DEVC000000000001".parse().unwrap();
+    let code: PairingCode = "7K3M9QXZ".parse().unwrap();
+    let name: DeviceName = "work-mac".parse().unwrap();
+    let config = ClientConfig::pair(
+        build(),
+        ClientKind::Stead,
+        code.clone(),
+        name.clone(),
+        key.clone(),
+    );
+    let auth = config.auth.clone();
+    // A Route can have the session pair just as its configuration can.
+    let local = ClientConfig::local(build(), ClientKind::Stead);
+    for (config, route_auth) in [(config, None), (local, Some(auth))] {
+        let mut session = ClientSession::new(config);
+        let connect = |session: &mut ClientSession| match &route_auth {
+            Some(auth) => session.connected_with_auth(auth.clone()),
+            None => session.connected(),
+        };
+        connect(&mut session);
+        let nonce = Nonce::from_bytes([0x10; Nonce::LEN]);
+        let auth = auth_after_server_hello(&mut session, environment_id, nonce);
+        let public_key = key.public_key();
+        let challenge = pair_auth_challenge(environment_id, &nonce, &code, &public_key, &name);
+        assert_eq!(
+            auth,
+            Auth::Pair(Box::new(PairAuth {
+                code: code.clone(),
+                public_key,
+                device_name: name.clone(),
+                signature: key.sign(&challenge),
+            }))
+        );
+
+        session.handle_frame(Frame::Control(ControlFrame::Welcome {
+            device_id: Some(device_id),
+        }));
+        assert_eq!(
+            drain(&mut session),
+            [
+                Output::Event(ClientEvent::Paired { device_id }),
+                Output::Event(ClientEvent::Connected { environment_id }),
+            ]
+        );
+
+        // The code is used up, so the next connection proves the key instead.
+        session.disconnected();
+        drain(&mut session);
+        connect(&mut session);
+        let nonce = Nonce::from_bytes([0x20; Nonce::LEN]);
+        let auth = auth_after_server_hello(&mut session, environment_id, nonce);
+        assert_eq!(
+            auth,
+            Auth::Device {
+                device_id,
+                signature: key.sign_device_auth(environment_id, &nonce, device_id),
+            }
+        );
+        session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
+        assert_eq!(
+            drain(&mut session),
+            [Output::Event(ClientEvent::Connected { environment_id })]
+        );
+    }
+}
+
+#[test]
+fn a_refused_pairing_code_stops_the_client_session() {
+    let mut session = ClientSession::new(ClientConfig::pair(
+        build(),
+        ClientKind::Stead,
+        "7K3M9QXZ".parse().unwrap(),
+        "work-mac".parse().unwrap(),
+        Ed25519SigningKey::from_seed([0x66; Ed25519SigningKey::SEED_LEN]),
+    ));
+    session.connected();
+    session.handle_frame(server_hello());
+    drain(&mut session);
+    session.handle_frame(Frame::Control(ControlFrame::Rejected {
+        reason: RejectReason::PairingCodeInvalid,
+    }));
+    assert!(session.is_stopped());
+}
+
 #[derive(Debug)]
 struct CountingSigner {
     inner: Ed25519SigningKey,
@@ -725,7 +827,7 @@ fn pinned_environment_id_rejects_a_mismatched_server_before_sending_hello_and_al
     assert!(!session.is_stopped());
 
     // Any further frame from the rejected server is ignored until a new transport connects.
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     assert_eq!(drain(&mut session), []);
     assert!(!session.is_open());
 
@@ -749,7 +851,7 @@ fn pinned_environment_id_rejects_a_mismatched_server_before_sending_hello_and_al
     );
     assert_eq!(signs.load(Ordering::Relaxed), 1);
 
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     let outputs = drain(&mut session);
     assert!(
         matches!(

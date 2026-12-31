@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Ulid;
 use crate::handshake::{Hello, RejectReason, ServerHello};
 use crate::notification::NotificationClicked;
 use crate::request::{Request, Response};
@@ -22,6 +23,11 @@ pub enum CloseReason {
     /// `steady service uninstall`, `SIGTERM`, or `SIGINT`). Clients should not auto-start
     /// Steady on reconnect after receiving this reason.
     StoppedOnRequest,
+    /// The Device that this connection authenticated as has been revoked. A client that connects
+    /// again as that Device is refused with
+    /// [`RejectReason::DeviceRevoked`], but one with another Route, such as SSH, can go on
+    /// through that.
+    DeviceRevoked,
     /// A close reason this build doesn't know. It still decodes, so a newer Steady can tell
     /// an older client why it closed without causing a protocol error.
     #[serde(other)]
@@ -41,7 +47,13 @@ pub enum ControlFrame {
     /// The client's first frame, its answer to `server_hello`.
     Hello(Hello),
     /// The server accepted the client's `hello`, and the connection is open.
-    Welcome {},
+    Welcome {
+        /// The new Device's id, after [`Auth::Pair`](crate::handshake::Auth::Pair) only. The
+        /// client keeps it, and uses [`Auth::Device`](crate::handshake::Auth::Device) from its next
+        /// connection on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<Ulid>,
+    },
     /// The server refused the client's `hello`, and closes the connection.
     Rejected {
         /// Why the server refused it.

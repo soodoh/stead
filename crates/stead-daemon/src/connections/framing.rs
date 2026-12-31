@@ -203,7 +203,10 @@ mod tests {
             stream_id: 7,
             bytes: b"ls\r\n".to_vec(),
         };
-        for frame in [Frame::Control(ControlFrame::Welcome {}), stream] {
+        for frame in [
+            Frame::Control(ControlFrame::Welcome { device_id: None }),
+            stream,
+        ] {
             let bytes = encoder.encode(&frame).unwrap();
             client.get_mut().incoming.extend(bytes);
         }

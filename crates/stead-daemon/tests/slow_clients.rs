@@ -68,7 +68,10 @@ impl ByHand {
             client.receive(),
             Some(ControlFrame::ServerHello(_))
         ));
-        assert!(matches!(client.receive(), Some(ControlFrame::Welcome {})));
+        assert!(matches!(
+            client.receive(),
+            Some(ControlFrame::Welcome { .. })
+        ));
         client
     }
 
@@ -240,7 +243,7 @@ fn a_connection_that_breaks_during_a_project_clone_closes_at_once() {
     ));
 
     // Only requests may follow the handshake.
-    client.send(ControlFrame::Welcome {});
+    client.send(ControlFrame::Welcome { device_id: None });
     assert!(matches!(
         client.receive(),
         Some(ControlFrame::ProtocolError { .. })

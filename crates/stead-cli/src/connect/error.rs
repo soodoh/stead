@@ -224,6 +224,7 @@ pub const fn rejection_exit_status(reason: &RejectReason) -> ExitStatus {
         }
         RejectReason::AuthFailed
         | RejectReason::DeviceRevoked
+        | RejectReason::PairingCodeInvalid
         | RejectReason::LocalAuthNotAllowed => ExitStatus::UsageOrRequestError,
     }
 }
@@ -263,6 +264,11 @@ pub fn format_rejection(
         RejectReason::AuthFailed => "authentication failed when connecting to Steady".to_owned(),
         RejectReason::DeviceRevoked => {
             "this Device has been revoked by Steady; pair it again to reconnect".to_owned()
+        }
+        RejectReason::PairingCodeInvalid => {
+            "this pairing code can't be used: it has expired, was used or revoked, or isn't one of \
+             this Environment's; mint a new one"
+                .to_owned()
         }
         RejectReason::LocalAuthNotAllowed => {
             "local authentication is not allowed on this Route".to_owned()
@@ -344,6 +350,16 @@ mod tests {
             &EnvironmentName::Named("vps".to_owned()),
         );
         assert!(revoked_msg.contains("revoked"), "{revoked_msg}");
+        assert_eq!(
+            rejection_exit_status(&RejectReason::PairingCodeInvalid),
+            ExitStatus::UsageOrRequestError
+        );
+        let code_msg = format_rejection(
+            &RejectReason::PairingCodeInvalid,
+            &client,
+            &EnvironmentName::Named("vps".to_owned()),
+        );
+        assert!(code_msg.contains("mint a new one"), "{code_msg}");
         assert_eq!(
             rejection_exit_status(&RejectReason::LocalAuthNotAllowed),
             ExitStatus::UsageOrRequestError

@@ -13,7 +13,14 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
 const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
 	"auth/device_bad_signature.jsonl": "Device auth is #340",
 	"auth/device_revoked.jsonl": "Device auth is #340",
+	"auth/device_revokes_itself.jsonl": "Device auth is #340",
 	"auth/device_valid_signature.jsonl": "Device auth is #340",
+	"auth/pair_expired_code.jsonl": "Pairing is #340",
+	"auth/pair_revocation.jsonl": "Pairing is #340",
+	"auth/pair_unknown_code.jsonl": "Pairing is #340",
+	"auth/pair_used_code.jsonl": "Pairing is #340",
+	"auth/pair_valid_code.jsonl": "Pairing is #340",
+	"auth/pair_wrong_environment.jsonl": "Pairing is #340",
 };
 
 function scriptsUnder(dir: string): string[] {
@@ -60,6 +67,7 @@ describe("protocol fixtures (client mode)", () => {
 
 	test("skips no required fixture", () => {
 		const required = [
+			"auth/devices_and_codes.jsonl",
 			"auth/local_auth_not_allowed.jsonl",
 			"backpressure/lagging_environment_index.jsonl",
 			"backpressure/lagging_past_pruned_changes.jsonl",

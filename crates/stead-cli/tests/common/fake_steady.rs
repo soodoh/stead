@@ -24,14 +24,15 @@ use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::notification::{CLICKS_CAPABILITY, NotificationClicked};
+use stead_protocol::pairing::PairingCode;
 use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
     DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
-    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
-    RecordedIndexChange, RecordedResponse, RegisteredDevice, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, NewDevice, Output,
+    PairingCodeStore, Principal, RecordedIndexChange, RecordedResponse, RegisteredDevice,
+    RequestHandler, ServerConfig, ServerSession, StoredPairingCode, TerminalSnapshot,
+    TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{
@@ -152,6 +153,18 @@ impl BuildMismatchPolicy for ConnCore {
 
 impl DeviceRegistry for ConnCore {
     fn device(&mut self, _: Ulid) -> Option<RegisteredDevice> {
+        None
+    }
+}
+
+impl PairingCodeStore for ConnCore {
+    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
+        None
+    }
+
+    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+
+    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
         None
     }
 }

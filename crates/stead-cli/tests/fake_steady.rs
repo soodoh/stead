@@ -608,7 +608,7 @@ fn terminal_and_layout_requests_are_recorded_with_their_full_json_payloads() {
         .unwrap();
     assert!(matches!(
         next_frame(&mut stream, &mut decoder),
-        Frame::Control(ControlFrame::Welcome {})
+        Frame::Control(ControlFrame::Welcome { device_id: None })
     ));
 
     let expected_bodies = vec![

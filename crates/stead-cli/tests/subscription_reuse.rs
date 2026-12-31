@@ -824,7 +824,7 @@ fn open_session() -> ClientSession {
         capabilities: Capabilities::new(),
         nonce: Nonce::from_bytes([0; Nonce::LEN]),
     })));
-    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
     drain_outputs(&mut session);
     session
 }
