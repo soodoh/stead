@@ -610,6 +610,116 @@ exit 0"#,
         );
         server.join().unwrap();
     }
+
+    fn find_systemd_analyze() -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path_var = std::env::var_os("PATH")?;
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join("systemd-analyze"))
+            .find(|candidate| {
+                candidate.is_absolute()
+                    && fs::metadata(candidate).is_ok_and(|meta| {
+                        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+                    })
+            })
+    }
+
+    #[test]
+    fn generated_systemd_units_pass_systemd_analyze_verify() {
+        let Some(systemd_analyze) = find_systemd_analyze() else {
+            let ci_set = std::env::var_os("CI").is_some_and(|value| !value.is_empty());
+            assert!(
+                !ci_set,
+                "systemd-analyze is required when CI is set so unit verification cannot be skipped"
+            );
+            eprintln!(
+                "skipping generated_systemd_units_pass_systemd_analyze_verify: \
+                 systemd-analyze is not installed on PATH"
+            );
+            return;
+        };
+
+        for (label, dir_name) in [
+            ("plain", "plain"),
+            ("space", "with space"),
+            ("percent", "pct%u"),
+            ("dollar", "dir$USER"),
+        ] {
+            let scratch = Scratch::new();
+            let runtime_dir = scratch.root.join("xdg-runtime");
+            let runtime_systemd = runtime_dir.join("systemd");
+            fs::create_dir_all(&runtime_systemd).unwrap();
+            fs::write(runtime_systemd.join("private"), "").unwrap();
+
+            let fake_bin = scratch.root.join("fake-systemd");
+            fs::create_dir_all(&fake_bin).unwrap();
+            write_script(&fake_bin.join("loginctl"), "echo yes");
+            write_script(
+                &fake_bin.join("systemctl"),
+                "case \"${2:-}\" in\n  is-active) exit 3 ;;\n  *) exit 0 ;;\nesac",
+            );
+
+            let user_home = scratch.root.join("user");
+            fs::create_dir_all(&user_home).unwrap();
+            let xdg_config = scratch.root.join("xdg-config");
+            let bin_dir = scratch.root.join(dir_name);
+            fs::create_dir_all(&bin_dir).unwrap();
+            let binary = bin_dir.join("steady");
+            symlink(env!("CARGO_BIN_EXE_steady"), &binary).unwrap();
+
+            let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+            let install = Command::new(&binary)
+                .args(["service", "install"])
+                .env("STEAD_HOME", scratch.home())
+                .env("PATH", &path)
+                .env("HOME", &user_home)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("XDG_DATA_HOME", scratch.root.join("xdg-data"))
+                .env("XDG_STATE_HOME", scratch.root.join("xdg-state"))
+                .env("XDG_CONFIG_HOME", &xdg_config)
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+                .output()
+                .unwrap();
+            assert!(
+                install.status.success(),
+                "{label}: steady service install failed: {install:?}"
+            );
+
+            let unit_dir = xdg_config.join("systemd/user");
+            let unit_path = unit_dir.join("steady.service");
+            let unit = fs::read_to_string(&unit_path).expect("unit file written");
+
+            let mut verify_cmd = Command::new(&systemd_analyze);
+            verify_cmd
+                .args(["--user", "--man=no", "verify"])
+                .arg(&unit_path)
+                .env("HOME", &user_home)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("XDG_CONFIG_HOME", &xdg_config)
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+            if let Some(existing) = std::env::var_os("SYSTEMD_UNIT_PATH") {
+                let mut paths = vec![unit_dir];
+                paths.extend(std::env::split_paths(&existing));
+                let joined = std::env::join_paths(paths).expect("join SYSTEMD_UNIT_PATH");
+                verify_cmd.env("SYSTEMD_UNIT_PATH", joined);
+            }
+            let verify = verify_cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&verify.stdout);
+            let stderr = String::from_utf8_lossy(&verify.stderr);
+            assert!(
+                verify.status.success() && stdout.is_empty() && stderr.is_empty(),
+                "{label}: systemd-analyze verify failed (status={})\nstdout:\n{stdout}\nstderr:\n{stderr}\nunit:\n{unit}",
+                verify.status,
+            );
+
+            let expected_exec_fragment = format!("{}/steady", dir_name.replace('%', "%%"));
+            assert!(
+                unit.contains(&expected_exec_fragment),
+                "{label}: unit did not preserve invoked path ({expected_exec_fragment}):\n{unit}"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
