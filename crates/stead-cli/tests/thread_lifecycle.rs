@@ -7,7 +7,7 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady, a_thread};
 use common::open_thread::{
     CWD, THREAD, asked, assert_hides, assert_shows, click_on, completed, control, create,
-    is_response, is_snapshot, patch, set_turn, started, text, type_text, user,
+    is_response, is_snapshot, notice, patch, set_turn, started, text, type_text, user,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
@@ -140,9 +140,11 @@ fn accept_all(steady: &FakeSteady) {
             RequestBody::ThreadFork { .. } => ResponseBody::ThreadForked {
                 thread: Box::new(a_thread(FORK, CWD, Some("The fork"), ThreadState::Idle)),
             },
-            RequestBody::ThreadRewind { .. } => ResponseBody::ThreadRewound {
-                rewind_id: RewindId::new("rewind"),
-            },
+            RequestBody::ThreadRewind { .. } | RequestBody::ThreadRewindBefore { .. } => {
+                ResponseBody::ThreadRewound {
+                    rewind_id: RewindId::new("rewind"),
+                }
+            }
             RequestBody::ThreadFreshSession { .. } => ResponseBody::ThreadFreshSessionStarted,
             _ => return None,
         }))
@@ -195,6 +197,14 @@ fn rewind_to(item: &str, mode: RewindMode) -> RequestBody {
     }
 }
 
+fn rewind_before(item: &str, mode: RewindMode) -> RequestBody {
+    RequestBody::ThreadRewindBefore {
+        thread_id: thread_id(),
+        item_id: ItemId::new(item),
+        mode,
+    }
+}
+
 fn fresh_session() -> RequestBody {
     RequestBody::ThreadFreshSession {
         thread_id: thread_id(),
@@ -209,6 +219,7 @@ fn lifecycle(steady: &FakeSteady) -> Vec<RequestBody> {
             body,
             RequestBody::ThreadFork { .. }
                 | RequestBody::ThreadRewind { .. }
+                | RequestBody::ThreadRewindBefore { .. }
                 | RequestBody::ThreadFreshSession { .. }
         )
     });
@@ -367,10 +378,10 @@ fn edit_from_here_rewinds_to_before_the_message_and_puts_it_back() {
     answered(&mut driver);
     assert_eq!(
         lifecycle(&steady),
-        [rewind_to("done1", RewindMode::ConversationOnly)]
+        [rewind_before("u2", RewindMode::ConversationOnly)]
     );
     assert_shows(&driver, "attached: shot.png ━");
-    assert_shows(&driver, "1 file not put back");
+    assert_shows(&driver, "1 attachment not put back");
     assert_app_snapshots!(driver, "edit_from_here");
     // The Draft keeps the files.
     let saved = RequestBody::ThreadSetDraft {
@@ -403,7 +414,7 @@ fn edit_from_here_can_rewind_the_files_too() {
     answered(&mut driver);
     assert_eq!(
         lifecycle(&steady),
-        [rewind_to("done1", RewindMode::FilesToo)]
+        [rewind_before("u2", RewindMode::FilesToo)]
     );
 }
 
@@ -592,17 +603,83 @@ fn what_another_device_did_to_the_files_holds_after_connecting_again() {
 }
 
 #[test]
-fn edit_from_here_is_for_the_owners_messages_that_have_something_before_them() {
+fn edit_from_here_is_for_the_owners_messages() {
     let steady = a_steady();
     accept_all(&steady);
     let mut driver = open(&steady);
     click_on(&mut driver, "The build is fixed.");
     driver.key(KeyCode::Char('e'));
     assert_shows(&driver, "your own messages");
+    assert_hides(&driver, "Files too");
+}
+
+#[test]
+fn edit_from_here_works_on_the_first_message() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut driver = open(&steady);
     click_on(&mut driver, "Fix the build │");
     driver.key(KeyCode::Char('e'));
-    assert_shows(&driver, "Nothing comes before the first message");
-    assert_hides(&driver, "Files too");
+    driver.key(KeyCode::Enter);
+    answered(&mut driver);
+    assert_eq!(
+        lifecycle(&steady),
+        [rewind_before("u1", RewindMode::ConversationOnly)]
+    );
+    assert_shows(&driver, "› Fix the build");
+}
+
+/// Loads pages of older items until Steady has answered a Fork.
+fn fork_through_older_items(driver: &mut Driver) {
+    type_text(driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    answered(driver);
+}
+
+#[test]
+fn slash_fork_looks_for_a_completed_reply_in_older_items() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    // A Turn that runs still, and fills all that a Thread opens with.
+    let turn = "01KCRT000000000000000TVRN3";
+    log.append(None, [user("u3", "Keep going")]);
+    let mut begun = started();
+    begun["item"]["id"] = "started3".into();
+    log.append(Some(turn), [set_turn("u3"), begun]);
+    let notices = (0..250).map(|at| notice(&format!("n{at}"), "info", "step"));
+    log.append(Some(turn), notices);
+    let mut driver = open(&steady);
+    assert_hides(&driver, "Tests are added.");
+    fork_through_older_items(&mut driver);
+    assert_eq!(lifecycle(&steady), [fork_at("a2")]);
+}
+
+#[test]
+fn slash_fork_says_there_is_no_reply_once_all_items_are_loaded() {
+    let steady = a_steady();
+    accept_all(&steady);
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    let rewound = |id| patch(id, json!({ "type": "mark_rewound", "rewind_id": "r" }));
+    log.append(None, [rewound("a1"), rewound("a2")]);
+    let notices = (0..250).map(|at| notice(&format!("n{at}"), "info", "step"));
+    log.append(None, notices);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "/fork");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Loading earlier replies");
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogPage { .. }));
+    assert_shows(&driver, "no completed reply");
+    assert_shows(&driver, "fork");
+    assert_eq!(lifecycle(&steady), []);
 }
 
 /// Puts the Thread's git status and its pull request in the index.

@@ -453,6 +453,12 @@ describe("ClientSession (sans-IO core)", () => {
 				target_item_id: "01KCRT0000ITEM000000000003",
 				mode: "files_too",
 			},
+			{
+				type: "thread_rewind_before",
+				thread_id,
+				item_id: "01KCRT0000ITEM000000000003",
+				mode: "conversation_only",
+			},
 			{ type: "thread_setup_retry", thread_id },
 			{ type: "thread_setup_continue", thread_id },
 			{ type: "thread_resume_now", thread_id },

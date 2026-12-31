@@ -82,19 +82,19 @@ impl ThreadRecord {
         }
     }
 
-    /// Whether it has unsent text, or no message yet.
+    /// Whether it has unsent text or Attachments, or no message yet.
     pub(crate) fn is_draft(&self) -> bool {
         self.empty || self.has_unsent_text()
     }
 
-    /// Whether there is nothing in it at all: no message, and no unsent text.
+    /// Whether there is nothing in it at all: no message, and no unsent text or Attachments.
     pub(crate) fn is_blank(&self) -> bool {
         self.empty && !self.has_unsent_text()
     }
 
     fn has_unsent_text(&self) -> bool {
         let text = self.draft.as_deref().unwrap_or_default();
-        !text.trim().is_empty()
+        !text.trim().is_empty() || !self.draft_attachments.is_empty()
     }
 }
 

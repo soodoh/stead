@@ -538,7 +538,11 @@ impl ViewState<'_> {
         };
         match composer {
             // Its record says a little later what is in it.
-            Some(composer) => thread.empty || !composer.draft().trim().is_empty(),
+            Some(composer) => {
+                thread.empty
+                    || !composer.draft().trim().is_empty()
+                    || !composer.attachments().is_empty()
+            }
             None => thread.is_draft(),
         }
     }
@@ -1382,6 +1386,7 @@ impl App {
                     effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
                     effects.extend(self.diff_thread_loaded());
+                    effects.extend(self.go_on_forking());
                     return effects;
                 }
             }
@@ -1397,6 +1402,7 @@ impl App {
                     effects.extend(self.load_missing_starts());
                     effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
+                    effects.extend(self.go_on_forking());
                     return effects;
                 }
             }
@@ -1408,6 +1414,7 @@ impl App {
                     thread.older.loading = false;
                     thread.recalling = false;
                     thread.stop_seeking();
+                    self.give_up_forking();
                     self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
@@ -1896,6 +1903,7 @@ impl App {
 
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
+        self.give_up_forking();
         let thread = self.thread.take()?;
         self.awaited_pane = None;
         self.resizing = false;
@@ -2388,7 +2396,7 @@ impl App {
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             Action::ForkThread => return self.fork_at_cursor(),
             Action::RewindThread => self.ask_rewind(),
-            Action::EditFromHere => return self.edit_from_here(),
+            Action::EditFromHere => self.edit_from_here(),
             action => self.not_yet(&action.description()),
         }
         Vec::new()
@@ -2569,7 +2577,7 @@ impl App {
     fn send(&mut self) -> Vec<Effect> {
         if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
             if !self.shown_composer().attachments().is_empty() {
-                self.inform("Write a message to send the files with".to_owned());
+                self.inform("Write a message to send the attachments with".to_owned());
             }
             return Vec::new();
         }

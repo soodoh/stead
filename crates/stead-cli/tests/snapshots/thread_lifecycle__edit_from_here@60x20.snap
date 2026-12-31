@@ -20,4 +20,4 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 "━━ attached: shot.png ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " › Now add tests                                            "
 " connected · idle                             C-Space d quit"
-" stead  ● local  1/1   1 󰍪   1 file not put back: … F1 keys "
+" stead  ● local  1/1   1 󰍪   1 attachment not put … F1 keys "

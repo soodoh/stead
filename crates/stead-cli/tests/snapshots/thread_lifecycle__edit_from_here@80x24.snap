@@ -24,4 +24,4 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 " ◎ Issues                        │━━ attached: shot.png ━━━━━━━━━━━━━━━━━━━━━━━━"
 " ▤ Usage                         │ › Now add tests                              "
 " ⚙ Settings                      │ connected · idle               C-Space d quit"
-" stead  ● local  1/1   1 󰍪   1 file not put back: Steady doesn't store… F1 keys "
+" stead  ● local  1/1   1 󰍪   1 attachment not put back: Steady doesn't… F1 keys "
