@@ -7,5 +7,8 @@
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc -p ."
+	},
+	"devDependencies": {
+		"fake-indexeddb": "^6.2.9"
 	}
 }
