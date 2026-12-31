@@ -3667,3 +3667,112 @@ fn an_already_echoed_scheduled_resume_promoted_in_turn_keeps_its_single_turn_ass
         );
     }
 }
+
+#[test]
+fn a_promoted_scheduled_resume_reports_unread_when_the_process_ends_mid_turn_without_echo() {
+    for promote_in_turn in [true, false] {
+        let label = format!("promote_in_turn: {promote_in_turn}");
+        let mut new_id = sequential_ids();
+        let mut state = resuming(&mut new_id);
+        let mut entries = Vec::new();
+        if promote_in_turn {
+            let started = map_event(state, &turn_started(), &mut new_id);
+            state = started.state;
+            entries.extend(state.promote_scheduled_resume());
+        } else {
+            entries.extend(state.promote_scheduled_resume());
+            let started = map_event(state, &turn_started(), &mut new_id);
+            state = started.state;
+            entries.extend(started.entries);
+        }
+        let ended = process_ended(
+            state,
+            TurnOutcome::Failed,
+            &BTreeSet::new(),
+            None,
+            &mut new_id,
+        );
+        assert_eq!(
+            ended.updates.unread_from_stead,
+            [ItemId::new("resume-item")],
+            "{label}"
+        );
+        assert_eq!(ended.state.thread_state(), ThreadState::Idle, "{label}");
+        entries.extend(ended.entries);
+        assert_resume_message_gets_its_turn(&entries, &label);
+    }
+}
+
+#[test]
+fn a_pre_turn_promoted_resume_settled_on_turn_finished_clears_a_pending_withdrawal() {
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let mut entries = state.promote_scheduled_resume();
+    let started = map_event(state, &turn_started(), &mut new_id);
+    entries.extend(started.entries);
+    let mut state = started.state;
+    state.withdraw_to_queue(CommandId::new("cmd-probe"));
+    let ended = map_event(
+        state,
+        &turn_finished(HarnessOutcome::Failed {
+            error: "boom".to_owned(),
+        }),
+        &mut new_id,
+    );
+    assert!(ended.updates.withdrawal_settled);
+    assert_eq!(ended.state.withdrawing().count(), 0);
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+    entries.extend(ended.entries);
+    assert_resume_message_gets_its_turn(&entries, "settled with pending withdrawal");
+
+    // If the process ends while a withdrawal is still pending, it withdraws instead of settling.
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let _ = state.promote_scheduled_resume();
+    let mut state = map_event(state, &turn_started(), &mut new_id).state;
+    state.withdraw_to_queue(CommandId::new("cmd-probe"));
+    let ended = process_ended(
+        state,
+        TurnOutcome::Failed,
+        &BTreeSet::new(),
+        None,
+        &mut new_id,
+    );
+    assert_eq!(ended.updates.requeued, [ItemId::new("resume-item")]);
+    assert!(
+        patches(&ended.entries)
+            .iter()
+            .any(|(id, patch)| *id == "resume-item" && matches!(patch, Patch::Withdraw))
+    );
+    assert_eq!(ended.state.withdrawing().count(), 0);
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+
+    // A TooLate withdrawal cleared when settling on process end still reports withdrawal_settled.
+    let mut new_id = sequential_ids();
+    let mut state = resuming(&mut new_id);
+    let _ = state.promote_scheduled_resume();
+    let mut state = map_event(state, &turn_started(), &mut new_id).state;
+    state.withdraw_to_queue(CommandId::new("cmd-probe"));
+    let state = map_event(
+        state,
+        &Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-probe"),
+            outcome: WithdrawalOutcome::AlreadyRead,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let ended = process_ended(
+        state,
+        TurnOutcome::Failed,
+        &BTreeSet::new(),
+        None,
+        &mut new_id,
+    );
+    assert!(ended.updates.withdrawal_settled);
+    assert_eq!(
+        ended.updates.unread_from_stead,
+        [ItemId::new("resume-item")]
+    );
+    assert_eq!(ended.state.thread_state(), ThreadState::Idle);
+}

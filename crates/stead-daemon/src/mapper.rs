@@ -1126,7 +1126,9 @@ impl MappingState {
     }
 
     /// Promotes an active non-refused scheduled-resume probe into an ordinary non-retried
-    /// `Resume now` Turn, returning any buffered entries to append to the Thread log.
+    /// `Resume now` Turn. An un-echoed message gets the running Turn at once (including its
+    /// `SetTurn` in the returned entries and leaving `accepted` empty), or waits in `accepted`
+    /// until its Turn when none runs. Returns the buffered entries plus any `SetTurn` it added.
     pub fn promote_scheduled_resume(&mut self) -> Vec<MappedEntry> {
         let Some(mut probe) = self.scheduled_resume.take() else {
             return Vec::new();
@@ -2747,6 +2749,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             && let Some(cmd_id) = self.state.promoted_before_turn.take()
             && let Some(item_id) = self.state.accepted.remove(&cmd_id)
         {
+            self.updates.withdrawal_settled |= self.state.withdrawals.remove(&cmd_id).is_some();
             if let Some(entry) = self.state.take_turn_for_unechoed_resume(cmd_id, item_id) {
                 self.entries.push(entry);
             }
@@ -2837,6 +2840,22 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             None
         };
         self.close_open_items();
+        let settle_promoted = self.state.turn_id.is_some()
+            && self
+                .state
+                .promoted_before_turn
+                .as_ref()
+                .is_some_and(|sent| {
+                    !kept.contains(sent) && !self.state.withdrawing().any(|id| id == sent)
+                });
+        if settle_promoted {
+            self.settle_promoted_resume();
+        }
+        if self.state.turn_id.is_some()
+            && let Some((_, item_id)) = &self.state.unechoed_resume
+        {
+            self.updates.unread_from_stead.push(item_id.clone());
+        }
         if self.state.turn_id.is_some() {
             self.finish_turn(outcome);
         }
@@ -2844,7 +2863,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         for command_id in &withdrawing {
             self.end_withdrawn(command_id);
         }
-        self.updates.withdrawal_settled =
+        self.updates.withdrawal_settled |=
             !self.state.withdrawals.is_empty() || !withdrawing.is_empty();
         self.state.withdrawals.clear();
         let (waiting, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
