@@ -3413,6 +3413,29 @@ fn a_scheduled_resume_message_gets_its_turn_when_the_turn_ends_before_its_echo()
 }
 
 #[test]
+fn a_scheduled_resume_lost_with_the_process_before_its_turn_is_not_the_users_activity() {
+    // A Harness may echo a message before its Turn starts.
+    for (label, echoed) in [("not echoed", false), ("echoed", true)] {
+        let mut new_id = sequential_ids();
+        let mut state = resuming(&mut new_id);
+        if echoed {
+            state = map_event(state, &resume_echo(), &mut new_id).state;
+        }
+        let kept = BTreeSet::new();
+        let ended = process_ended(state, TurnOutcome::Failed, &kept, None, &mut new_id);
+        assert_resume_message_gets_its_turn(&ended.entries, label);
+        assert!(!ended.updates.owner_activity, "{label}");
+        assert!(!ended.state.is_working(), "{label}");
+        // The Turn is one for a message from Stead, so it names no Thread.
+        let title = Event::new(EventKind::TitleChanged {
+            title: "Resume".to_owned(),
+        });
+        let titled = map_event(ended.state, &title, &mut new_id);
+        assert_eq!(titled.updates.title, None, "{label}");
+    }
+}
+
+#[test]
 fn a_scheduled_resume_message_gets_a_turn_when_the_harness_reports_only_its_end() {
     let mut new_id = sequential_ids();
     let state = resuming(&mut new_id);

@@ -942,6 +942,19 @@ pub enum RequestBody {
         /// The `steady` to run: an absolute path on the Environment.
         path: String,
     },
+    /// Asks Steady to exit cleanly, closing all client connections with
+    /// [`CloseReason::StoppedOnRequest`](crate::CloseReason::StoppedOnRequest). Steady answers
+    /// [`ResponseBody::SteadyStopping`] before closing connections and exiting.
+    ///
+    /// When `all` is `false`, every running holder (Harnesses and Terminals) stays running. When
+    /// `all` is `true`, Steady stops every holder (`SIGHUP -> SIGTERM -> SIGKILL`) and marks
+    /// owned objects ended: stopped by user before exiting.
+    SteadyStop {
+        /// Whether to stop every running holder too. Defaults to `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
+        all: bool,
+    },
     /// A request that adds one to a counter, answered with
     /// [`ResponseBody::TestIncremented`]. It exists only with the `test-support` feature,
     /// so that the conformance fixtures can show dedupe apart from any feature.
@@ -1038,7 +1051,8 @@ impl RequestBody {
             | Self::TerminalClose { .. }
             | Self::TerminalRestart { .. }
             | Self::OpenItemsLayoutEdit { .. }
-            | Self::SteadyRestart { .. } => true,
+            | Self::SteadyRestart { .. }
+            | Self::SteadyStop { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
         }
@@ -1759,6 +1773,9 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
+    /// The answer to [`RequestBody::SteadyStop`], sent just before Steady closes connections
+    /// with [`CloseReason::StoppedOnRequest`](crate::CloseReason::StoppedOnRequest) and exits.
+    SteadyStopping,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
     /// the `test-support` feature.
     #[cfg(feature = "test-support")]

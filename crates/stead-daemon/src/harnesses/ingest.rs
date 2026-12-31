@@ -540,6 +540,31 @@ pub fn settle_stopped(
     )
 }
 
+/// Settles a Thread whose Harness holder was stopped by the user (for example via
+/// `steady stop --all`). Holds its queue, clears pending outbox and auto-resume notes, and ends
+/// any running Turn as interrupted by the user so Steady does not auto-resume it on restart.
+pub fn settle_stopped_by_user(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: Option<&HolderId>,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    crate::threads::prepare_end_all(tx, thread_id, now)?;
+    let mut ref_syncs = Vec::new();
+    settle(
+        tx,
+        thread_id,
+        holder_id,
+        ProcessEnd::Replaced,
+        None,
+        &CheckpointSnapshots::default(),
+        &mut ref_syncs,
+        profiles,
+        now,
+    )
+}
+
 /// Settles the end of a Thread's process, for tests that have none.
 #[cfg(test)]
 pub(crate) fn end_process(

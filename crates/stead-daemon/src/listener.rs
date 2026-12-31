@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
+use crate::stop::Shutdown;
 use crate::upgrade::Upgrader;
 
 /// Binds the listener at `path`, removing a stale socket file first.
@@ -37,28 +38,41 @@ pub trait ConnectionHandler {
     fn handle(&mut self, stream: UnixStream) -> ControlFlow<()>;
 }
 
-/// Accepts connections until `handler` breaks, passes it those whose peer's effective uid
-/// is `own_uid`, and closes the rest at once. It fails only if accepting fails for good.
+/// Accepts connections until `handler` breaks or `shutdown` is requested, passes it those whose
+/// peer's effective uid is `own_uid`, and closes the rest at once. It fails only if accepting
+/// fails for good.
 ///
 /// While `upgrader` has an upgrade under way it accepts nothing, so that connections wait for
 /// the next Steady.
 pub fn serve(
     listener: &UnixListener,
     upgrader: &Upgrader,
+    shutdown: &Shutdown,
     own_uid: u32,
     handler: &mut impl ConnectionHandler,
 ) -> io::Result<()> {
     // Accepting must not block, because it holds off upgrades.
     listener.set_nonblocking(true)?;
     loop {
-        wait_for_connection(listener)?;
+        if shutdown.is_stopping() {
+            return Ok(());
+        }
+        if !wait_for_connection(listener, shutdown)? {
+            return Ok(());
+        }
         let accepted = {
             let _accepting = upgrader.hold_off();
+            if shutdown.is_stopping() {
+                return Ok(());
+            }
             listener.accept()
         };
         let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) if is_transient(&error) => {
+                if shutdown.is_stopping() {
+                    return Ok(());
+                }
                 tracing::warn!(%error, "accept failed");
                 // Out of descriptors or memory would otherwise spin.
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -79,17 +93,34 @@ pub fn serve(
     }
 }
 
-/// Waits until `listener` has a connection to accept, or an error to give.
-fn wait_for_connection(listener: &UnixListener) -> io::Result<()> {
-    let mut poll = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
+/// Waits until `listener` has a connection to accept (`Ok(true)`), or `shutdown` wakes it
+/// (`Ok(false)`), or an error occurs.
+fn wait_for_connection(listener: &UnixListener, shutdown: &Shutdown) -> io::Result<bool> {
+    let mut polls = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: shutdown.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
     loop {
-        // SAFETY: `poll` is one valid pollfd.
-        if unsafe { libc::poll(&mut poll, 1, -1) } != -1 {
-            return Ok(());
+        if shutdown.is_stopping() {
+            return Ok(false);
+        }
+        // SAFETY: `polls` is an array of two valid pollfds.
+        if unsafe { libc::poll(polls.as_mut_ptr(), 2, -1) } != -1 {
+            if shutdown.is_stopping() {
+                return Ok(false);
+            }
+            if polls[0].revents != 0 {
+                return Ok(true);
+            }
+            continue;
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

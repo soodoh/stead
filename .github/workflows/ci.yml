@@ -127,11 +127,13 @@ jobs:
             crates/stead-daemon/src/projects/roots.rs
             crates/stead-daemon/src/quota.rs
             crates/stead-daemon/src/serve.rs
+            crates/stead-daemon/src/service.rs
             crates/stead-daemon/src/session.rs
             crates/stead-daemon/src/settings/atomic.rs
             crates/stead-daemon/src/settings/secrets.rs
             crates/stead-daemon/src/settings/watch.rs
             crates/stead-daemon/src/start.rs
+            crates/stead-daemon/src/stop.rs
             crates/stead-daemon/src/terminals
             crates/stead-daemon/src/terminals.rs
             crates/stead-daemon/src/text_generation.rs
@@ -180,10 +182,12 @@ jobs:
             crates/stead-daemon/tests/recovery.rs
             crates/stead-daemon/tests/search.rs
             crates/stead-daemon/tests/serve.rs
+            crates/stead-daemon/tests/service.rs
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/stead_messages.rs
+            crates/stead-daemon/tests/stop.rs
             crates/stead-daemon/tests/terminals.rs
             crates/stead-daemon/tests/titles.rs
             crates/stead-daemon/tests/threads.rs

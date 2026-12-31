@@ -39,6 +39,7 @@ use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
+use crate::stop::Shutdown;
 use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
 use crate::threads::{self, NewThread, NewThreadDefaults, RewindPoint, Withdrawal};
@@ -568,6 +569,8 @@ pub struct SteadyCore {
     pub build: Build,
     /// Replaces this Steady when the client asks for it, or is newer.
     pub upgrader: Arc<Upgrader>,
+    /// Coordinates requested clean shutdown (`steady stop [--all]`).
+    pub shutdown: Arc<Shutdown>,
     /// The connection, which says what program a local client is.
     pub socket: Arc<Socket>,
 }
@@ -942,6 +945,25 @@ impl RequestHandler for SteadyCore {
             let target = PathBuf::from(path);
             let outcome = self.upgrader.restart(&self.database, target, key, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        if let (None, RequestBody::SteadyStop { all }) = (&refusal, &body) {
+            let all = *all;
+            let _stopping = self.upgrader.hold_off();
+            let outcome = self.database.write(move |tx| {
+                let mut fresh = false;
+                let outcome = dedupe::once(tx, &key, now, |_| {
+                    fresh = true;
+                    Ok(Outcome::Result(ResponseBody::SteadyStopping))
+                })?;
+                Ok((fresh, outcome))
+            });
+            let Some((fresh, outcome)) = self.failure.check(outcome) else {
+                return unsent_outcome();
+            };
+            if fresh {
+                self.shutdown.request(all);
+            }
+            return outcome;
         }
         // Check for external writes before accepting a Turn, Fork, or Rewind so imported external
         // Turns precede the operation in the Thread log and any stale headless process is replaced.

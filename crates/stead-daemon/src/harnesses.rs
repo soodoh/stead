@@ -38,9 +38,9 @@ pub mod catch_up;
 pub(crate) mod incompatible;
 mod ingest;
 pub(crate) use ingest::Ids;
-pub use ingest::settle_stopped;
 #[cfg(test)]
 pub(crate) use ingest::{ProcessEnd, end_process, record_events};
+pub use ingest::{settle_stopped, settle_stopped_by_user};
 mod launch;
 pub use launch::{can_resume, sign_in};
 pub(crate) use launch::{direct_command, stage as stage_state_file, write_home_files};

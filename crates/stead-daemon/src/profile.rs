@@ -73,6 +73,22 @@ pub struct Profiles {
     variables: Variables,
 }
 
+impl Profiles {
+    /// Builds [`Profiles`] directly from loaded settings, files, and environment variables (used
+    /// for offline operations such as `steady stop --all` when Steady is not running).
+    pub(crate) fn from_settings(
+        settings: Arc<Settings>,
+        files: Arc<SettingsFiles>,
+        variables: Variables,
+    ) -> Self {
+        Self {
+            settings,
+            files,
+            variables,
+        }
+    }
+}
+
 /// A Harness profile, with the Harness it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessProfile {

@@ -15,7 +15,7 @@ use stead_protocol::server::{
     DEFAULT_OUTBOUND_QUEUE_BYTES, DEFAULT_SNAPSHOT_CHUNK_BYTES, Listener, Output, Principal,
     RegisteredDevice, ServerConfig, ServerSession,
 };
-use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
+use stead_protocol::{CloseReason, ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
 const ENV_A: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const ENV_B: &str = "01KCRT0000ENVB000000000002";
@@ -333,4 +333,40 @@ fn device_auth_also_works_over_a_local_listener() {
         *steady.dedupe_lookups.borrow(),
         [(Principal::Device(device), client_request_id)]
     );
+}
+
+#[test]
+fn close_with_reason_queues_close_frame_and_ends_the_session() {
+    let env: Ulid = ENV_A.parse().unwrap();
+    let device: Ulid = DEVICE_A.parse().unwrap();
+    let nonce = Nonce::from_bytes([0x07; Nonce::LEN]);
+    let key = key_a();
+
+    let steady = Steady::default();
+    steady.devices.borrow_mut().insert(
+        device,
+        RegisteredDevice {
+            public_key: key.public_key(),
+            revoked: false,
+        },
+    );
+
+    let mut session = session_for(steady, env, Listener::Local, nonce);
+    send(&mut session, device_hello(device, &key, env, &nonce));
+    drain(&mut session);
+
+    session.close_with_reason(CloseReason::StoppedOnRequest);
+    assert!(!session.is_open());
+    assert_eq!(
+        drain(&mut session),
+        [
+            Output::Send(Frame::Control(ControlFrame::Close {
+                reason: CloseReason::StoppedOnRequest,
+            })),
+            Output::Close,
+        ]
+    );
+    // Calling it a second time does nothing.
+    session.close_with_reason(CloseReason::StoppedOnRequest);
+    assert_eq!(drain(&mut session), []);
 }

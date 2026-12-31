@@ -150,6 +150,13 @@ export type ChoiceId = string;
 export type ClientKind = "stead" | "web" | "other";
 
 /**
+ * Why Steady is closing a connection cleanly, sent in [`ControlFrame::Close`].
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type CloseReason = "stopped_on_request" | "unsupported";
+
+/**
  * A reference to content Steady stores, such as a pasted image.
  */
 export type ContentRef = string;
@@ -164,7 +171,11 @@ export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": 
 /**
  * Why the server refused it.
  */
-reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "notification_clicked" } & NotificationClicked | { "type": "protocol_error", 
+reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "notification_clicked" } & NotificationClicked | { "type": "close", 
+/**
+ * Why Steady is closing the connection.
+ */
+reason: CloseReason, } | { "type": "protocol_error", 
 /**
  * Why the connection is closing, for people rather than programs.
  */
@@ -2547,7 +2558,11 @@ object: ViewedObject, } | { "type": "usage_report" } & UsageReportRequest | { "t
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
-path: string, } | { "type": "unsupported" };
+path: string, } | { "type": "steady_stop", 
+/**
+ * Whether to stop every running holder too. Defaults to `false`.
+ */
+all?: boolean | null, } | { "type": "unsupported" };
 
 /**
  * Why a request failed: a code for programs and a message for people.
@@ -2815,7 +2830,7 @@ deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view
 /**
  * The aggregated Cost & tokens report for this Environment.
  */
-report: UsageReport, } | { "type": "steady_restarted" };
+report: UsageReport, } | { "type": "steady_restarted" } | { "type": "steady_stopping" };
 
 /**
  * What a pull request's reviews come to.
@@ -3152,7 +3167,7 @@ signal: number, } | { "type": "spawn_failed",
 /**
  * Why it failed, for people rather than programs.
  */
-message: string, } | { "type": "holder_lost" } | { "type": "idle_timeout" } | { "type": "closed" };
+message: string, } | { "type": "holder_lost" } | { "type": "idle_timeout" } | { "type": "closed" } | { "type": "stopped_by_user" };
 
 /**
  * A Steady-assigned Terminal id.
