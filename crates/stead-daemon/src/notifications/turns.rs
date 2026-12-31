@@ -424,6 +424,10 @@ mod tests {
 
     impl World {
         fn new() -> Self {
+            Self::with_settings("")
+        }
+
+        fn with_settings(settings_toml: &str) -> Self {
             let dir = TempDir::new().unwrap();
             let facts: Arc<Mutex<Vec<NotificationFact>>> = Arc::default();
             let heard = Arc::clone(&facts);
@@ -438,7 +442,7 @@ mod tests {
                 },
             )
             .unwrap();
-            fs::write(dir.path().join("steady.toml"), "").unwrap();
+            fs::write(dir.path().join("steady.toml"), settings_toml).unwrap();
             let files = Arc::new(SettingsFiles::new(
                 dir.path().join("steady.toml"),
                 dir.path().join("secrets.json"),
@@ -479,7 +483,7 @@ mod tests {
                         let parent = ThreadParent::Delegated { thread_id };
                         let parent = serde_json::to_string(&parent).unwrap();
                         tx.execute(
-                            "UPDATE threads SET parent = ?2 WHERE id = ?1",
+                            "UPDATE threads SET parent = ?2, resume_any_lost_work = 1 WHERE id = ?1",
                             [thread.id.as_str(), &parent],
                         )?;
                     }
@@ -835,6 +839,7 @@ mod tests {
                 end_process(tx, id, end, profiles, at(5))
             });
         };
+        // With automatic continue off, losing background Subagents emits ThreadFailed.
         for end in [
             ProcessEnd::Exited,
             ProcessEnd::HolderLost,
@@ -842,11 +847,27 @@ mod tests {
             ProcessEnd::Replaced,
             ProcessEnd::Incompatible,
         ] {
-            let mut world = World::new();
+            let mut world = World::with_settings("[threads]\ncontinue_after_interruption = false");
             world.thread("t", None);
             world.does("t", 0, vec![started(), runs(&[Subagent]), finished()]);
             lose(&world, end);
             assert_eq!(world.told_from(5), ["t failed"], "{end:?}");
+        }
+
+        // With automatic continue on, Steady resumes the Thread and suppresses a premature
+        // ThreadFailed while forgetting the superseded Turn.
+        for end in [
+            ProcessEnd::Exited,
+            ProcessEnd::HolderLost,
+            ProcessEnd::Replaced,
+            ProcessEnd::Incompatible,
+        ] {
+            let mut world = World::new();
+            world.thread("t", None);
+            world.does("t", 0, vec![started(), runs(&[Subagent]), finished()]);
+            lose(&world, end);
+            assert_eq!(world.told_from(5), [""; 0], "{end:?}");
+            assert_eq!(world.turn_end("t"), TurnEnd::default(), "{end:?}");
         }
 
         // The agents had ended, so this Turn did finish.
@@ -867,8 +888,8 @@ mod tests {
             });
         };
 
-        // Background commands and monitors hold a Delegated thread's task, so losing them with
-        // the process fails the child instead of marking the task done.
+        // With automatic continue off, background commands and monitors hold a Delegated thread's
+        // task, so losing them with the process fails the child instead of marking the task done.
         for (kind, end) in [
             (Command, ProcessEnd::HolderLost),
             (Command, ProcessEnd::Exited),
@@ -877,7 +898,7 @@ mod tests {
             (Monitor, ProcessEnd::HolderLost),
             (Monitor, ProcessEnd::Exited),
         ] {
-            let mut world = World::new();
+            let mut world = World::with_settings("[threads]\ncontinue_after_interruption = false");
             world.thread("parent", None);
             world.thread("child", Some("parent"));
             world.does("child", 0, vec![started(), runs(&[kind]), finished()]);
@@ -908,6 +929,51 @@ mod tests {
             world.does("child", 20, vec![started(), finished()]);
             assert_eq!(world.told(30), [""; 0], "{kind:?} / {end:?}");
             assert!(world.is_done("child"), "{kind:?} / {end:?}");
+        }
+
+        // With automatic continue on, a Delegated child whose command or monitor is lost resumes
+        // automatically, suppressing premature ThreadFailed and keeping the parent waiting until
+        // the resumed child finishes.
+        for (kind, end) in [
+            (Command, ProcessEnd::HolderLost),
+            (Monitor, ProcessEnd::Exited),
+        ] {
+            let mut world = World::new();
+            world.thread("parent", None);
+            world.thread("child", Some("parent"));
+            world.does("child", 0, vec![started(), runs(&[kind]), finished()]);
+            world.does("parent", 0, vec![started(), finished()]);
+            lose(&world, "child", end);
+            assert!(world.take_facts().is_empty(), "{kind:?} / {end:?}");
+            assert!(!world.is_done("child"), "{kind:?} / {end:?}");
+            assert_eq!(
+                world.turn_end("child"),
+                TurnEnd::default(),
+                "{kind:?} / {end:?}"
+            );
+            // The resumed child is working again, so the parent keeps waiting.
+            assert_eq!(world.told(15), [""; 0], "{kind:?} / {end:?}");
+            // Once the resumed Turn echoes the recovery message and finishes, the child settles
+            // after grace and releases parent.
+            let accepted = world.write("child", |tx, id, _| {
+                crate::database::outbox::accepted(tx, id)
+            });
+            assert_eq!(accepted.len(), 1, "{kind:?} / {end:?}");
+            world.does(
+                "child",
+                20,
+                vec![
+                    started(),
+                    EventKind::UserMessage {
+                        command_id: Some(accepted[0].id.clone()),
+                        content: Vec::new(),
+                    },
+                    finished(),
+                ],
+            );
+            assert_eq!(world.told(30), [""; 0], "{kind:?} / {end:?}");
+            assert!(world.is_done("child"), "{kind:?} / {end:?}");
+            assert_eq!(world.told(40), ["parent finished"], "{kind:?} / {end:?}");
         }
 
         // An open non-blocking Harness request that held a task is also lost with the process.
@@ -1025,7 +1091,7 @@ mod tests {
             lifecycle::archive(tx, id, profiles, at(2))
         };
         let fresh = |tx: &mut WriteTx<'_>, id: &ThreadId, profiles: &Profiles| {
-            requests::start_fresh_session(tx, id, profiles, at(2))
+            requests::start_fresh_session(tx, id, None, profiles, at(2))
         };
         let rewind = |tx: &mut WriteTx<'_>, id: &ThreadId, profiles: &Profiles| {
             let (_, items) = thread_log::snapshot(tx, id)?.unwrap();

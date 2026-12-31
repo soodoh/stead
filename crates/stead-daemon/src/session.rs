@@ -119,17 +119,27 @@ impl Requests for SteadyRequests {
                     title,
                     options: options.map(|it| *it).unwrap_or_default(),
                     defaults: NewThreadDefaults::All,
+                    resume_any_lost_work: false,
                 },
                 repo,
                 profiles,
                 now,
             ),
-            RequestBody::ThreadSetOptions { thread_id, options } => {
-                threads::set_options(tx, &thread_id, options, profiles, now)
+            RequestBody::ThreadSetOptions {
+                thread_id,
+                options,
+                on_background_work,
+            } => threads::set_options(tx, &thread_id, options, on_background_work, profiles, now),
+            RequestBody::ThreadApplyProfileSettings { thread_id } => {
+                threads::apply_profile_settings(tx, &thread_id, profiles, now)
             }
-            RequestBody::ThreadFreshSession { thread_id } => {
-                threads::start_fresh_session(tx, &thread_id, profiles, now)
+            RequestBody::ThreadCancelProfileSwitch { thread_id } => {
+                threads::cancel_profile_switch(tx, &thread_id, profiles, now)
             }
+            RequestBody::ThreadFreshSession {
+                thread_id,
+                on_background_work,
+            } => threads::start_fresh_session(tx, &thread_id, on_background_work, profiles, now),
             RequestBody::ThreadFork {
                 thread_id,
                 item_id,
@@ -311,6 +321,7 @@ fn unknown_request() -> Outcome {
     Outcome::Error(RequestError {
         code: ErrorCode::UnknownRequest,
         message: "this Steady doesn't answer the request type".to_owned(),
+        details: None,
     })
 }
 
@@ -319,6 +330,7 @@ fn unsent_outcome() -> Outcome {
     Outcome::Error(RequestError {
         code: ErrorCode::UnknownRequest,
         message: "the database failed".to_owned(),
+        details: None,
     })
 }
 
@@ -726,6 +738,7 @@ impl RequestHandler for SteadyCore {
                         return Ok(Outcome::Error(RequestError {
                             code: ErrorCode::WorktreeFailed,
                             message: "Steady is stopping".to_owned(),
+                            details: None,
                         }));
                     }
                     let outcome = Outcome::Result(ResponseBody::WorktreePruned {

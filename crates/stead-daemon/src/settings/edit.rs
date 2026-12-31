@@ -178,6 +178,7 @@ fn cannot(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidSettingsEdit,
         message: message.into(),
+        details: None,
     }
 }
 
@@ -269,6 +270,7 @@ fn check_slug(text: &str, slug: &str) -> Result<(), RequestError> {
     Err(RequestError {
         code: ErrorCode::UnknownProfile,
         message: format!("the file has no Harness profile `{slug}`"),
+        details: None,
     })
 }
 
@@ -281,6 +283,7 @@ fn check_new_slug(text: &str, slug: &str) -> Result<(), RequestError> {
     Err(RequestError {
         code: ErrorCode::ProfileExists,
         message: format!("the file already has a Harness profile `{slug}`"),
+        details: None,
     })
 }
 

@@ -273,6 +273,17 @@ impl Supervisor {
                     None => self.start_runner(thread_id, None),
                 },
                 Event::SettingsChanged => {
+                    let profiles = self.context.profiles.current();
+                    let now = (self.context.clock)();
+                    if let Err(error) = self.context.database.write(move |tx| {
+                        crate::harnesses::replacement::clear_obsolete_replace_now(tx, &profiles)?;
+                        crate::threads::index::publish_all(tx, &profiles, now)
+                    }) {
+                        tracing::error!(
+                            %error,
+                            "cannot republish Threads after settings changed"
+                        );
+                    }
                     for runner in self.runners.values() {
                         runner.control.settings_changed();
                     }

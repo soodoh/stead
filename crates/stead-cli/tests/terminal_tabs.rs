@@ -289,6 +289,7 @@ fn opening(
             Some(code) => Outcome::Error(RequestError {
                 code,
                 message: "in Steady's own words".to_owned(),
+                details: None,
             }),
         })
     });

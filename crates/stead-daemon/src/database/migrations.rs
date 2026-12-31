@@ -975,6 +975,20 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE threads ADD COLUMN draft_attachments TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE thread_queue ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
 ",
+    "
+    -- Safe process replacement and passive messages from Stead (#468).
+    -- `process_replace_now` bypasses waiting for Background work when the owner asks to apply new
+    -- profile settings now.
+    ALTER TABLE harness_sessions ADD COLUMN process_replace_now INTEGER NOT NULL DEFAULT 0;
+    -- Durable waiting profile switch (`ThreadOptions` as JSON) waiting for Background work to end.
+    ALTER TABLE threads ADD COLUMN pending_profile_switch TEXT;
+    -- Internal option (for Delegated threads and workflow steps) to resume on any lost Background
+    -- work, not only Subagents.
+    ALTER TABLE threads ADD COLUMN resume_any_lost_work INTEGER NOT NULL DEFAULT 0;
+    -- Whether a waiting message from Stead starts a Turn of its own (1), or rides along with the
+    -- next message without starting a Turn (0).
+    ALTER TABLE stead_messages ADD COLUMN starts_turn INTEGER NOT NULL DEFAULT 1;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

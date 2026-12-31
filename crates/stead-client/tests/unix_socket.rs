@@ -108,6 +108,7 @@ impl TerminalSource for Steady {
         Err(RequestError {
             code: ErrorCode::UnknownTerminal,
             message: "this Steady has no Terminals".to_owned(),
+            details: None,
         })
     }
 

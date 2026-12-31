@@ -89,6 +89,9 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// The least the runner waits for the adapter's clock, so that an adapter that always wants the
 /// time can't keep it busy.
 const SHORTEST_TICK: Duration = Duration::from_millis(10);
+/// How often the runner re-reads Steady's clock while a replacement waits for the Harness to start
+/// a Turn for Background work that has just ended.
+const SETTLE_TICK: Duration = Duration::from_millis(50);
 /// How often an active Antigravity process polls `AgyReader` for new child-work records while
 /// it has tracked Subagents.
 const AGY_CHILD_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -570,7 +573,7 @@ impl Runner {
                 };
             }
             if process.ending.is_none()
-                && agenda.replacement == Replacement::NotNeeded
+                && agenda.replacement.allows_messages()
                 && agenda.commands.iter().any(needs_eligible_process)
             {
                 self.replace_without_directory()?;
@@ -588,6 +591,8 @@ impl Runner {
             let Agenda {
                 replacement,
                 mut commands,
+                awaits_background_work,
+                ..
             } = agenda;
             let waits_for_adapter = hold_back_files(&process.adapter, &mut commands);
             let is_due = process.is_due((self.context.clock)());
@@ -657,6 +662,15 @@ impl Runner {
             if let Some(poll_wait) = agy_poll.wait_duration(agy_interval, Instant::now()) {
                 wait = Some(wait.map_or(poll_wait, |current| current.min(poll_wait)));
             }
+            if awaits_background_work && process.ending.is_none() {
+                let settles_at = database.read(|connection| {
+                    let mapping = harness_sessions::mapping(connection, &self.thread_id)?;
+                    Ok(mapping.work_settles_at())
+                })?;
+                if settles_at.is_some() {
+                    wait = Some(wait.map_or(SETTLE_TICK, |current| current.min(SETTLE_TICK)));
+                }
+            }
             if waits_for_adapter && process.adapter.knows_native_attachments() {
                 wait = Some(Duration::ZERO);
             }
@@ -699,8 +713,21 @@ impl Runner {
     fn agenda(&self) -> Result<Agenda, Error> {
         let profiles = self.context.profiles.current();
         let database = &self.context.database;
-        Ok(database
-            .read(|connection| replacement::agenda(connection, &self.thread_id, &profiles))?)
+        let now = (self.context.clock)();
+        let read = || {
+            database
+                .read(|connection| replacement::agenda(connection, &self.thread_id, &profiles, now))
+        };
+        let agenda = read()?;
+        if !agenda.is_switch_due {
+            return Ok(agenda);
+        }
+        // Only time has passed since the last of the Background work ended.
+        let (thread_id, profiles) = (self.thread_id.clone(), self.context.profiles.current());
+        database.write(move |tx| {
+            crate::threads::settle_pending_switch(tx, &thread_id, &profiles, now)
+        })?;
+        Ok(read()?)
     }
 
     /// Feeds records and commands to the adapter, commits what came of them, and only then
@@ -1481,7 +1508,9 @@ fn apply_batch_with_auto_titles(
             return Ok(IngestTx::ProcessGone);
         }
         if current_process.stale
-            || replacement::agenda(tx, thread_id, profiles)?.replacement != Replacement::NotNeeded
+            || !replacement::agenda(tx, thread_id, profiles, now)?
+                .replacement
+                .allows_messages()
         {
             return Ok(IngestTx::Aborted(current_process.adapter_state));
         }
@@ -2146,6 +2175,7 @@ mod tests {
                         adapter_state: saved_adapter,
                         runs_with: Some(runs_with),
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 outbox::push(tx, &thread_id, &prompt)?;
@@ -2487,6 +2517,7 @@ mod tests {
                         adapter_state: saved,
                         runs_with: None,
                         stale: false,
+                        replace_now: false,
                     },
                 )
             }
@@ -2900,6 +2931,7 @@ mod tests {
                         adapter_state: saved_adapter,
                         runs_with: Some(h1_runs_with),
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 // Mid-Turn widening on the Thread row while H1 still runs under Supervised + plan.
@@ -3007,6 +3039,7 @@ mod tests {
                         adapter_state: saved_adapter,
                         runs_with: Some(h2_runs_with),
                         stale: false,
+                        replace_now: false,
                     },
                 )
             }
@@ -3046,6 +3079,7 @@ mod tests {
                         adapter_state: saved_adapter,
                         runs_with: None,
                         stale: false,
+                        replace_now: false,
                     },
                 )
             }
@@ -3212,6 +3246,7 @@ mod tests {
                         adapter_state: saved_adapter,
                         runs_with: Some(runs_with),
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 harness_sessions::set_pending_rewind(tx, &thread_id, Some(&a2))?;
@@ -3651,6 +3686,7 @@ mod tests {
                         adapter_state: saved_adapter,
                         runs_with: Some(runs_with),
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 harness_sessions::set_resumable(tx, &thread_id)?;
@@ -3687,6 +3723,7 @@ mod tests {
                             profile: Some("work".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         &profiles,
                         now,
                     )
@@ -3734,6 +3771,7 @@ mod tests {
                             profile: Some("claude".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         &profiles,
                         now,
                     )
@@ -3747,7 +3785,7 @@ mod tests {
             None
         );
         let agenda = db
-            .read(|conn| replacement::agenda(conn, &thread_id, &profiles))
+            .read(|conn| replacement::agenda(conn, &thread_id, &profiles, now))
             .unwrap();
         assert_eq!(agenda.replacement, Replacement::NotNeeded);
         assert_eq!(
@@ -4039,6 +4077,7 @@ mod tests {
                             adapter_state: state_blob,
                             runs_with: Some(runs_with),
                             stale: false,
+                            replace_now: false,
                         },
                     )?;
                     if !is_fork {
@@ -4399,6 +4438,7 @@ mod tests {
                         adapter_state,
                         runs_with: None,
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 Ok(())
@@ -4621,6 +4661,7 @@ mod tests {
                             adapter_state,
                             runs_with: None,
                             stale: false,
+                            replace_now: false,
                         },
                     )?;
                     let user_item_id = ItemId::new("01KCP00000USERMSG000000001");

@@ -252,6 +252,7 @@ impl Follower {
         let request = self.client.request(RequestBody::ThreadSetOptions {
             thread_id: self.thread_id.clone(),
             options,
+            on_background_work: None,
         });
         outcome(&self.client, request)
     }
@@ -267,6 +268,7 @@ impl Follower {
     pub fn try_fresh_session(&self) -> Outcome {
         let request = self.client.request(RequestBody::ThreadFreshSession {
             thread_id: self.thread_id.clone(),
+            on_background_work: None,
         });
         outcome(&self.client, request)
     }

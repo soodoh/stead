@@ -273,10 +273,10 @@ impl TerminalSource for InMemorySteady {
     ) -> Result<TerminalSnapshot, RequestError> {
         let mut storage = self.storage.borrow_mut();
         if !storage.terminals.contains_key(terminal_id) {
-            return Err(RequestError {
-                code: ErrorCode::UnknownTerminal,
-                message: "there is no such Terminal".to_owned(),
-            });
+            return Err(RequestError::new(
+                ErrorCode::UnknownTerminal,
+                "there is no such Terminal",
+            ));
         }
         storage.resize(terminal_id, size);
         let terminal = storage.terminal(terminal_id);

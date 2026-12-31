@@ -17,7 +17,8 @@ use stead_harness::{
     ContentBlock,
 };
 use stead_protocol::request::{
-    ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
+    ErrorCode, FreshSessionBackgroundWork, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody,
+    RequestError, ResponseBody,
 };
 use stead_protocol::server::Principal;
 use stead_protocol::thread::{
@@ -37,7 +38,6 @@ use crate::database::open_requests::{
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, outbox, projects as db_projects, threads};
 use crate::harnesses::adapter::HarnessAdapter;
-use crate::mapper::MappingState;
 use crate::profile::Profiles;
 use crate::{attachments, handoff, random};
 
@@ -55,7 +55,10 @@ pub mod withdrawals;
 pub use fork::fork;
 pub(crate) use fork::{can_fork, is_at_session_tip};
 pub use messages::{Withdrawal, interrupt_and_send, send, withdraw};
-pub use options::{NewThreadDefaults, rename_profile, set as set_options};
+pub use options::{
+    NewThreadDefaults, apply_pending_switch, apply_profile_settings, cancel_profile_switch,
+    rename_profile, set as set_options, settle_pending_switch,
+};
 pub use rewind::{RewindPoint, rewind, rewind_before, rewind_with_files};
 pub use stop::stop;
 
@@ -79,6 +82,7 @@ pub fn check(
                 return Some(RequestError {
                     code: ErrorCode::InvalidCwd,
                     message: "the cwd isn't an absolute path to a directory".to_owned(),
+                    details: None,
                 });
             }
             let title = title.as_deref();
@@ -99,6 +103,7 @@ pub fn check(
             let too_long = (len > MAX_MESSAGE_LEN).then(|| RequestError {
                 code: ErrorCode::InvalidMessage,
                 message: format!("a draft can't be longer than {MAX_MESSAGE_LEN} bytes"),
+                details: None,
             });
             too_long.or_else(|| attachments::check_refs(attachments.as_deref().unwrap_or_default()))
         }
@@ -122,6 +127,7 @@ pub fn check(
                 message: format!(
                     "an approval message can't be longer than {MAX_MESSAGE_LEN} bytes"
                 ),
+                details: None,
             }),
         RequestBody::QuestionAnswer { answers, .. } => {
             let texts = answers.iter().filter_map(|answer| answer.other.as_deref());
@@ -130,6 +136,7 @@ pub fn check(
                 message: format!(
                     "what is typed for a question can't be longer than {MAX_MESSAGE_LEN} bytes in all"
                 ),
+                details: None,
             })
         }
         _ => None,
@@ -150,6 +157,7 @@ pub(crate) fn check_text(
     (text.trim().is_empty() || text.len() > max_len).then(|| RequestError {
         code,
         message: format!("a {what} can't be blank or longer than {max_len} bytes"),
+        details: None,
     })
 }
 
@@ -164,6 +172,9 @@ pub struct NewThread {
     pub options: ThreadOptions,
     /// What the settings choose for it.
     pub defaults: NewThreadDefaults,
+    /// Whether its agent goes on by itself after any Background work is lost, and not only
+    /// Subagents. That is for Delegated threads and workflow steps (M4).
+    pub resume_any_lost_work: bool,
 }
 
 /// Answers a `thread_create` that passed [`check`]. `resolved_repo` is the canonical repository
@@ -207,6 +218,9 @@ pub fn create(
         parent: None,
     };
     threads::create(tx, &thread, now)?;
+    if new.resume_any_lost_work {
+        threads::set_resume_any_lost_work(tx, &thread.id, true)?;
+    }
     threads::touch_activity(tx, &thread.id, now)?;
     harness_sessions::create_first(tx, &thread.id)?;
     for left_out in options.left_out {
@@ -249,6 +263,7 @@ pub fn interrupt(
 pub fn start_fresh_session(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
+    on_background_work: Option<FreshSessionBackgroundWork>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
@@ -262,14 +277,63 @@ pub fn start_fresh_session(
             "the Thread is working; interrupt it or wait for it first",
         ));
     }
+    let session = harness_sessions::current(tx, thread_id)?;
+    let keep_work = if session.process.is_some() && mapping.has_reported_background_work() {
+        match on_background_work {
+            None => {
+                return Ok(Outcome::Error(RequestError::background_work_running(
+                    "the Thread's Background work would stop; stop it anyway, or keep it",
+                    mapping.reported_background_work().to_vec(),
+                )));
+            }
+            Some(FreshSessionBackgroundWork::Stop) => false,
+            Some(FreshSessionBackgroundWork::Keep) => {
+                if !session.supports(Capability::FreshSession) {
+                    return Ok(refuse(
+                        ErrorCode::UnsupportedCapability,
+                        "the running Harness cannot keep Background work across a Fresh session",
+                    ));
+                }
+                true
+            }
+            Some(_) => {
+                return Ok(refuse(
+                    ErrorCode::UnsupportedOption,
+                    "unsupported `on_background_work` value for Fresh session",
+                ));
+            }
+        }
+    } else {
+        false
+    };
+    let already_pending_fresh = mapping.has_pending_fresh_session();
     crate::usage_limits::cancel(tx, thread_id, true, now)?;
-    harness_sessions::update_mapping(tx, thread_id, MappingState::clear_sticky_state)?;
+    harness_sessions::update_mapping(tx, thread_id, |mapping| {
+        mapping.clear_sticky_state();
+        if keep_work {
+            mapping.begin_fresh_session();
+        } else {
+            mapping.clear_pending_fresh_session();
+        }
+    })?;
     threads::set_state(tx, thread_id, ThreadState::Idle)?;
     threads::set_resets_at(tx, thread_id, None)?;
     threads::touch_activity(tx, thread_id, now)?;
     stead_messages::forget_interrupted_turn(tx, thread_id)?;
+    stead_messages::forget_lost_background_work(tx, thread_id)?;
     crate::notifications::turns::forget(tx, thread_id)?;
-    leave_session(tx, thread_id, SessionStart::Fresh, now)?;
+    if keep_work {
+        harness_sessions::set_suggested_reply(tx, thread_id, None)?;
+        if !already_pending_fresh {
+            outbox::push(
+                tx,
+                thread_id,
+                &Command::new(fresh_command_id(now)?, CommandBody::FreshSession),
+            )?;
+        }
+    } else {
+        leave_session(tx, thread_id, SessionStart::Fresh, now)?;
+    }
     let session_index = next_message_session(tx, thread_id)?;
     add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
     index::publish(tx, thread_id, profiles, now)?;
@@ -536,6 +600,14 @@ pub fn stop_subagent(
         Ok(scope) => scope,
         Err(refusal) => return Ok(refusal),
     };
+    if let Some(process) = harness_sessions::current(tx, thread_id)?.process
+        && let Ok(adapter) = HarnessAdapter::restore(&process.adapter_state)
+    {
+        let work = adapter.work_of_subagent(&scope);
+        harness_sessions::update_mapping(tx, thread_id, |mapping| {
+            mapping.background_work_stopped(BackgroundWorkId::new(work.0));
+        })?;
+    }
     let command = Command::new(
         fresh_command_id(now)?,
         CommandBody::StopSubagent { subagent: scope },
@@ -621,6 +693,9 @@ pub fn stop_background_work(
             "there is no such active Background work on this Thread",
         ));
     }
+    harness_sessions::update_mapping(tx, thread_id, |mapping| {
+        mapping.background_work_stopped(work_id.clone());
+    })?;
     let command = Command::new(
         fresh_command_id(now)?,
         CommandBody::StopBackgroundWork {
@@ -715,8 +790,9 @@ pub(crate) fn next_message_session(
     thread_id: &ThreadId,
 ) -> rusqlite::Result<u32> {
     let current = harness_sessions::current(tx, thread_id)?.index;
-    let is_leaving = threads::next_session(tx, thread_id)?.is_some();
-    Ok(current + u32::from(is_leaving))
+    let will_switch = harness_sessions::mapping(tx, thread_id)?.has_pending_fresh_session()
+        || threads::next_session(tx, thread_id)?.is_some();
+    Ok(current + u32::from(will_switch))
 }
 
 /// Tells the user something in the Thread log.
@@ -807,6 +883,7 @@ pub(crate) fn refuse(code: ErrorCode, message: &str) -> Outcome {
     Outcome::Error(RequestError {
         code,
         message: message.to_owned(),
+        details: None,
     })
 }
 

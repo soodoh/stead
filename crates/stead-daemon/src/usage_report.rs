@@ -68,6 +68,7 @@ fn plan_buckets(request: &UsageReportRequest) -> Result<Vec<UsageBucketBoundary>
     let tz = TimeZone::get(&request.time_zone).map_err(|_| RequestError {
         code: ErrorCode::InvalidTimeZone,
         message: format!("unknown IANA time zone {:?}", request.time_zone),
+        details: None,
     })?;
     if request.end < request.start {
         return Err(invalid_time_range("end must not be earlier than start"));
@@ -664,6 +665,7 @@ fn invalid_time_range(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidTimeRange,
         message: message.into(),
+        details: None,
     }
 }
 

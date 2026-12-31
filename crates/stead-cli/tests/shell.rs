@@ -666,6 +666,7 @@ fn a_message_refused_after_its_thread_was_left_goes_back_to_that_thread() {
         let error = RequestError {
             code: ErrorCode::InvalidMessage,
             message: "too long".to_owned(),
+            details: None,
         };
         matches!(body, RequestBody::ThreadSend { .. }).then_some(Outcome::Error(error))
     });
@@ -841,6 +842,7 @@ fn a_draft_that_cannot_be_created_leaves_needs_you() {
         Outcome::Error(RequestError {
             code: ErrorCode::InvalidCwd,
             message: "no such directory".to_owned(),
+            details: None,
         }),
     );
     let mut driver = start(&steady, STEAD, ClientState::default());
@@ -976,6 +978,7 @@ fn the_text_for_a_thread_that_is_refused_is_for_the_next_new_one() {
         let error = RequestError {
             code: ErrorCode::InvalidCwd,
             message: "no such directory".to_owned(),
+            details: None,
         };
         steady.respond(create(STEAD), Outcome::Error(error));
     };
@@ -1128,6 +1131,7 @@ fn another_request_that_fails_leaves_a_new_thread_waiting() {
         RequestBody::ThreadInterrupt { .. } => Some(Outcome::Error(RequestError {
             code: ErrorCode::UnknownThread,
             message: "no such Thread".to_owned(),
+            details: None,
         })),
         _ => None,
     });

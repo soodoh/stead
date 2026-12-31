@@ -113,6 +113,7 @@ fn canned_responses_answer_in_order_and_anything_else_is_refused() {
     let second = Outcome::Error(RequestError {
         code: ErrorCode::UnknownThread,
         message: "gone".to_owned(),
+        details: None,
     });
     steady.respond(RequestBody::TestIncrement, first.clone());
     steady.respond(RequestBody::TestIncrement, second.clone());
@@ -498,6 +499,7 @@ fn not_attachable_and_unknown_terminals_refuse_attaches() {
     let refused = RequestError {
         code: ErrorCode::UnknownTerminal,
         message: "incompatible holder protocol version".to_owned(),
+        details: None,
     };
     steady.set_terminal_not_attachable(&incompatible, refused.clone());
 

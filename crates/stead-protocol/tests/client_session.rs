@@ -399,10 +399,7 @@ fn a_refused_page_is_reported_and_can_be_asked_for_again() {
     let (mut session, subscription_id) = holding_a_tail();
     session.load_older(subscription_id, 1);
     drain(&mut session);
-    let error = RequestError {
-        code: ErrorCode::UnknownItem,
-        message: "why".to_owned(),
-    };
+    let error = RequestError::new(ErrorCode::UnknownItem, "why");
     session.handle_frame(Frame::Control(ControlFrame::Response(Response {
         id: 2,
         outcome: Outcome::Error(error.clone()),

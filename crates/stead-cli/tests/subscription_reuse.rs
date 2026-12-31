@@ -245,6 +245,7 @@ fn refused(message: &str) -> RequestError {
     RequestError {
         code: ErrorCode::TerminalNotAttachable,
         message: message.to_owned(),
+        details: None,
     }
 }
 
@@ -252,6 +253,7 @@ fn unknown_subscription() -> RequestError {
     RequestError {
         code: ErrorCode::UnknownSubscription,
         message: "not open".to_owned(),
+        details: None,
     }
 }
 
@@ -443,6 +445,7 @@ fn stale_thread_log_events_before_ending_do_not_reach_reused_id() {
             error: RequestError {
                 code: ErrorCode::UnknownThread,
                 message: "STALE_PAGE_FAILED".to_owned(),
+                details: None,
             },
         });
         assert!(!h.screen().contains("STALE_PAGE_FAILED"));
@@ -459,6 +462,7 @@ fn stale_thread_log_events_before_ending_do_not_reach_reused_id() {
             error: RequestError {
                 code: ErrorCode::UnknownThread,
                 message: "STALE_THREAD_REFUSAL".to_owned(),
+                details: None,
             },
         });
         let screen = h.screen();
@@ -580,6 +584,7 @@ fn subscribe_failed_collision_for_environment_index_falls_back_to_thread_list() 
         error: RequestError {
             code: ErrorCode::UnknownStream,
             message: "no index".to_owned(),
+            details: None,
         },
     });
     assert!(
@@ -624,6 +629,7 @@ fn subscribe_failed_collision_for_thread_log_leaves_only_when_still_open() {
         error: RequestError {
             code: ErrorCode::UnknownThread,
             message: "thread vanished".to_owned(),
+            details: None,
         },
     });
     let screen = h.screen();
@@ -652,6 +658,7 @@ fn subscribe_failed_collision_for_thread_log_leaves_only_when_still_open() {
         error: RequestError {
             code: ErrorCode::UnknownThread,
             message: "old thread vanished".to_owned(),
+            details: None,
         },
     });
     let screen = h.screen();
@@ -1100,6 +1107,7 @@ fn terminal_retired_twice_ignores_older_refusal_and_closes_on_unknown_terminal()
         error: RequestError {
             code: ErrorCode::UnknownTerminal,
             message: "gone".to_owned(),
+            details: None,
         },
     });
     let screen = h.screen();
@@ -1137,6 +1145,7 @@ fn thread_retired_twice_ignores_older_refusal_and_reports_newer() {
         error: RequestError {
             code: ErrorCode::UnknownThread,
             message: "error 1".to_owned(),
+            details: None,
         },
     });
     let screen = h.screen();
@@ -1149,6 +1158,7 @@ fn thread_retired_twice_ignores_older_refusal_and_reports_newer() {
         error: RequestError {
             code: ErrorCode::UnknownThread,
             message: "error 2".to_owned(),
+            details: None,
         },
     });
     let screen = h.screen();

@@ -72,6 +72,7 @@ All of these are **[docs]**.
 - In print mode (`-p`), when stdin is an open non-TTY pipe, Claude waits 3 s for stdin data before printing `Warning: no stdin data received in 3s, proceeding without it.` to stderr and continuing; redirecting stdin from `/dev/null` skips the wait. **[tested]** 2.1.358
 - `--output-format json` reports an API error as `subtype: "success"` with `is_error: true`, and the error as `result`. **[tested]** 2.1.348
 - After `/clear`, the new session's id is on the next `init`. `conversation_reset.new_conversation_id` is another id. **[tested]** 2.1.348
+- Claude answers a `/clear` like a message that takes no Turn: `conversation_reset` with its uuid as `user_message_uuid`, the `background_tasks_changed` list, the new session's `init`, a replayed `user` line with that uuid and the command's tags as its text, then a `result` with `num_turns: 0`. **[tested]** 2.1.348 (`fresh_session.jsonl` and `background_clear.jsonl`)
 
 ### Subagents and todos
 
@@ -113,7 +114,7 @@ All of these are **[docs]**.
 - The list names a monitor's task `local_bash`, like a command. The `task_started` that follows names the call, and so the tool. **[tested]** 2.1.348. The `monitor_mcp` and `monitor_ws` types appear only as strings in that release's binary. **[docs]** 2.1.348
 - An interrupt leaves background commands running. **[tested]** 2.1.353 and 2.1.348. It kills background Subagents, during a Turn or between Turns, and starts no Turn for them (delivering their notification with the next message). With `perTaskStopAffordance: true` in `initialize`, it leaves Subagents running too. **[tested]** 2.1.348
 - Without `perTaskStopAffordance`, an interrupt writes the `task_notification` of each Subagent it kills, and the list without them, before its `control_response`: between Turns, during a Turn and before a Turn's first answer. **[tested]** 2.1.348, against a fake API
-- `/clear` leaves background commands running inside the new session, and repeats the list. **[tested]** 2.1.353 and 2.1.348
+- `/clear` leaves background commands running inside the new session, and repeats the list. **[tested]** 2.1.353 and 2.1.348. Whether background Subagents survive it hasn't been tested.
 - When Background work ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353 and 2.1.348. It has the `run_id` of the task as `origin.runId`. An event of a monitor that goes on starts one too, without a `runId`. **[tested]** 2.1.348
 - Before a Turn's `result`, only what comes first tells why it started. The `init` of one that takes messages has `user_message_uuids`. A scheduled wake-up (`ScheduleWakeup`, `CronCreate`) has a `command_lifecycle` with `state: "started"` and a `wakeup_source` before its `init`, and no `origin`. Finished work has had its `task_notification`. **[tested]** 2.1.348
 - When a task ends during a Turn, Claude can tell the model there: a replayed `user` message has `origin.kind: "task-notification"` and the `runId`. That task starts no Turn of its own. **[tested]** 2.1.348

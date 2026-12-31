@@ -511,6 +511,7 @@ fn interrupt_sends_thread_interrupt_and_a_refusal_exits_2() {
         Some(Outcome::Error(RequestError {
             code: ErrorCode::ThreadNotWorking,
             message: "the Thread has no Turn to interrupt".to_owned(),
+            details: None,
         }))
     });
 
@@ -1520,6 +1521,7 @@ fn options_reads_offered_options_sends_typed_values_and_surfaces_refusals() {
                 return Some(Outcome::Error(RequestError {
                     code: ErrorCode::UnsupportedOption,
                     message: "Claude doesn't offer the model option `bogus`; the valid ones are `fast` (true or false)".to_owned(),
+                    details: None,
                 }));
             }
             Some(Outcome::Result(ResponseBody::ThreadOptionsSet {
@@ -1608,6 +1610,7 @@ fn options_reads_offered_options_sends_typed_values_and_surfaces_refusals() {
                 access_level: Some(AccessLevel::AutoAcceptEdits),
                 plan_mode: Some(true),
             },
+            on_background_work: None,
         }
     );
 
@@ -1679,6 +1682,7 @@ fn new_send_failure_names_the_created_thread() {
         RequestBody::ThreadSend { .. } => Some(Outcome::Error(RequestError {
             code: ErrorCode::InvalidMessage,
             message: "a message can't be blank".to_owned(),
+            details: None,
         })),
         _ => None,
     });

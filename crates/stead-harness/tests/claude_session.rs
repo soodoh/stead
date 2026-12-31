@@ -1658,6 +1658,78 @@ fn a_fresh_session_clears_the_conversation_and_follows_claude_to_the_new_one() {
 }
 
 #[test]
+fn the_prompt_of_a_fresh_session_is_no_turn_and_the_message_after_it_is() {
+    let mut adapter = ready();
+    command(&mut adapter, "cmd-1", CommandBody::FreshSession);
+    let (_, clear) = written(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "Hi"));
+    let (_, message) = written(&mut adapter);
+    let echo = |uuid: &Value, content: &str| {
+        json!({"type": "user", "uuid": uuid, "isReplay": true, "session_id": NEW_SESSION,
+            "parent_tool_use_id": null, "message": {"role": "user", "content": content}})
+    };
+    let result = |turns: u32| {
+        json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": turns,
+            "session_id": NEW_SESSION, "result": ""})
+    };
+
+    after(
+        &mut adapter,
+        &[conversation_reset(&clear["uuid"]), init_of(NEW_SESSION)],
+    );
+    // Steady can be upgraded at any point.
+    let mut adapter = restart(&adapter);
+    let echoed = after(
+        &mut adapter,
+        &[echo(&clear["uuid"], "<command-name>/clear</command-name>")],
+    );
+    assert_eq!(echoed, []);
+    let mut adapter = restart(&adapter);
+    assert_eq!(after(&mut adapter, &[result(0)]), []);
+
+    let events = after(&mut adapter, &[echo(&message["uuid"], "Hi"), result(1)]);
+    let kinds: Vec<_> = events.iter().map(|event| &event.kind).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                EventKind::TurnStarted { .. },
+                EventKind::UserMessage { command_id: Some(id), .. },
+                ..,
+                EventKind::TurnFinished { .. },
+            ] if id.as_str() == "cmd-2"
+        ),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn a_fresh_session_that_claude_reports_an_error_for_gives_a_notice_and_no_turn() {
+    let mut adapter = ready();
+    command(&mut adapter, "cmd-1", CommandBody::FreshSession);
+    let (_, clear) = written(&mut adapter);
+    after(
+        &mut adapter,
+        &[conversation_reset(&clear["uuid"]), init_of(NEW_SESSION)],
+    );
+
+    let failed = json!({"type": "result", "subtype": "success", "is_error": true, "num_turns": 0,
+        "session_id": NEW_SESSION, "result": "a hook failed"});
+    let events = after(&mut adapter, &[failed]);
+
+    let [
+        Event {
+            kind: EventKind::Notice { text, .. },
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(text.ends_with("a hook failed"), "{text}");
+}
+
+#[test]
 fn a_reset_that_stead_didnt_ask_for_moved_by_itself() {
     let mut adapter = ready();
     command(&mut adapter, "cmd-1", CommandBody::FreshSession);

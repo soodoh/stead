@@ -660,6 +660,7 @@ fn prepare_existing_repo(
         return Err(RequestError {
             code: ErrorCode::InvalidProjectPath,
             message: "the path isn't an absolute path to an existing directory".to_owned(),
+            details: None,
         });
     }
     let repo_path = git::resolve_repo_with_upgrader(dir, upgrader).map_err(resolve_error)?;
@@ -1096,6 +1097,7 @@ fn delete(
                     message:
                         "deleting a Project permanently deletes its Threads; set `confirm` to true"
                             .to_owned(),
+                    details: None,
                 })));
             }
             match db_projects::get(connection, project_id)? {
@@ -1260,10 +1262,7 @@ fn check_optional_title(title: Option<&str>) -> Result<(), RequestError> {
 
 /// A [`RequestError`].
 fn refusal(code: ErrorCode, message: impl Into<String>) -> RequestError {
-    RequestError {
-        code,
-        message: message.into(),
-    }
+    RequestError::new(code, message)
 }
 
 fn resolve_error(error: git::ResolveError) -> RequestError {
@@ -1273,10 +1272,7 @@ fn resolve_error(error: git::ResolveError) -> RequestError {
             ErrorCode::InvalidProjectPath
         }
     };
-    RequestError {
-        code,
-        message: error.to_string(),
-    }
+    RequestError::new(code, error.to_string())
 }
 
 fn unknown_project() -> Outcome {

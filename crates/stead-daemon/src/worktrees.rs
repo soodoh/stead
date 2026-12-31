@@ -885,6 +885,7 @@ fn invalid_workspace(message: impl Into<String>) -> RequestError {
     RequestError {
         code: ErrorCode::InvalidWorkspace,
         message: message.into(),
+        details: None,
     }
 }
 
@@ -893,6 +894,7 @@ pub fn worktree_failed(reason: String) -> RequestError {
     RequestError {
         code: ErrorCode::WorktreeFailed,
         message: format!("Stead couldn't make the Worktree: {reason}"),
+        details: None,
     }
 }
 

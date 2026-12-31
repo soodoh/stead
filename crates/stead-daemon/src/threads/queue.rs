@@ -189,7 +189,7 @@ pub fn send_now(
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let (intended_path, will_be_suppressed) =
-        messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
+        messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles, now)?;
     // An interrupt ends the question along with its Turn; otherwise refuse before mutating.
     if intended_path != Path::Queue && mapping.has_blocking_question() {
         return Ok(messages::question_pending());
@@ -295,15 +295,10 @@ pub fn put_back(
     if items.is_empty() {
         return Ok(());
     }
-    let archived = threads::is_archived(tx, thread_id)?;
     let mut queue = thread_queue::get(tx, thread_id)?;
     for item_id in last_sent_first(tx, thread_id, items)? {
         let item = thread_log::item(tx, thread_id, &item_id)?;
         match item.map(|item| item.kind) {
-            Some(ItemKind::UserMessage {
-                sender: Some(MessageSender::Stead { .. }),
-                ..
-            }) if archived => db_stead_messages::drop_item(tx, thread_id, &item_id)?,
             Some(ItemKind::UserMessage {
                 sender: Some(MessageSender::Stead { .. }),
                 ..
