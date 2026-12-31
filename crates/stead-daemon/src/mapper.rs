@@ -70,8 +70,8 @@ pub struct MappingState {
     session_index: u32,
     /// The running Turn.
     turn_id: Option<TurnId>,
-    /// Whether the message that started the running Turn is still to be echoed. Any other that is
-    /// echoed into it is a steer.
+    /// Whether an echo of the message that started the running Turn is still to give it that Turn.
+    /// Any other message that is echoed into it is a steer.
     #[serde(skip_serializing_if = "is_false")]
     awaits_opening: bool,
     /// Why the running Turn started, if one is running.
@@ -146,6 +146,10 @@ pub struct MappingState {
     /// In-flight tentative probe from a durable `Resume at reset` timer or retry.
     #[serde(skip_serializing_if = "Option::is_none")]
     scheduled_resume: Option<ScheduledResumeProbe>,
+    /// The scheduled resume's message and the command that sent it, when the message got its Turn
+    /// before the Harness echoed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unechoed_resume: Option<(CommandId, ItemId)>,
     /// Whether the last Turn ended as `Interrupted`.
     #[serde(skip_serializing_if = "is_false")]
     last_turn_interrupted: bool,
@@ -1326,7 +1330,18 @@ impl MappingState {
 
     /// Whether the currently running Turn was started by a user/owner message.
     pub fn is_owner_turn(&self) -> bool {
-        !self.is_stead_turn && matches!(self.turn_cause, None | Some(TurnCause::Message))
+        // A scheduled resume's Turn is Stead's, also before the Harness has reported its start.
+        !self.probe_owns_current_turn()
+            && !self.is_stead_turn
+            && matches!(self.turn_cause, None | Some(TurnCause::Message))
+    }
+
+    /// Whether an unscoped Turn-level event belongs to the tentative scheduled-resume probe rather
+    /// than a visible non-probe Turn (such as `BackgroundWork`).
+    fn probe_owns_current_turn(&self) -> bool {
+        self.scheduled_resume
+            .as_ref()
+            .is_some_and(|probe| probe.in_turn || self.turn_id.is_none())
     }
 
     /// Whether the Harness has reached a usage limit since the last Turn started. While that Turn
@@ -1935,7 +1950,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 }
             }
             EventKind::UsageLimit { limit, resets_at } => {
-                let belongs_to_probe = self.event.scope.is_none() && self.probe_owns_current_turn();
+                let belongs_to_probe =
+                    self.event.scope.is_none() && self.state.probe_owns_current_turn();
                 let updates_thread = self.event.scope.is_none() && !belongs_to_probe;
                 let update = UsageLimitUpdate {
                     limit: limit.clone(),
@@ -2557,21 +2573,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
-    /// Whether an unscoped Turn-level event belongs to the tentative scheduled-resume probe rather
-    /// than a visible non-probe Turn (such as `BackgroundWork`).
-    fn probe_owns_current_turn(&self) -> bool {
-        self.state
-            .scheduled_resume
-            .as_ref()
-            .is_some_and(|probe| probe.in_turn || self.state.turn_id.is_none())
-    }
-
     /// Whether the current event belongs to the main Thread and should be dropped because its
     /// scheduled-resume probe was already refused or cancelled. Scoped Subagent events and
     /// non-probe (`BackgroundWork`) Turns are never suppressed by the main probe.
     fn suppresses_current_event(&self) -> bool {
         self.event.scope.is_none()
-            && self.probe_owns_current_turn()
+            && self.state.probe_owns_current_turn()
             && self.state.is_scheduled_resume_suppressed()
     }
 
@@ -2593,11 +2600,23 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return false;
         }
         let probe = self.state.scheduled_resume.take().expect("checked above");
-        self.updates.read_from_stead.push(probe.item_id);
-        self.entries.extend(probe.buffered);
-        self.state.usage_limited = false;
+        self.commit_probe(probe);
         self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
         true
+    }
+
+    /// Writes what a scheduled resume held back, once a Turn has taken its message, has worked on
+    /// it or is about to end. A message that the Harness hasn't echoed gets the Turn here, and an
+    /// echo that still comes only anchors it.
+    fn commit_probe(&mut self, probe: ScheduledResumeProbe) {
+        self.updates.read_from_stead.push(probe.item_id.clone());
+        self.entries.extend(probe.buffered);
+        if !probe.echoed {
+            self.state.awaits_opening = false;
+            self.set_turn(probe.item_id.clone());
+            self.state.unechoed_resume = Some((probe.command_id, probe.item_id));
+        }
+        self.state.usage_limited = false;
     }
 
     /// Clears only the ephemeral root Turn state left behind by an uncommitted scheduled-resume
@@ -2656,20 +2675,22 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// Settles `TurnFinished` when a tentative scheduled-resume probe owns the Turn (or no
     /// non-probe Turn is open). Returns `true` if handled.
     fn finish_scheduled_resume_turn(&mut self, outcome: &TurnOutcome) -> bool {
-        if !self.probe_owns_current_turn() {
+        if !self.state.probe_owns_current_turn() {
             return false;
         }
-        let probe = self.state.scheduled_resume.take().expect("checked above");
-        if probe.cancelled || probe.refused {
+        if self.state.is_scheduled_resume_suppressed() {
+            let probe = self.state.scheduled_resume.take().expect("checked above");
             self.settle_suppressed_probe(probe);
             return true;
         }
-        self.state.unconfirmed.clear();
+        // The Harness reported only the end of the Turn, and the message needs one all the same.
+        if self.state.turn_id.is_none() {
+            self.start_turn(TurnCause::Message);
+        }
+        let probe = self.state.scheduled_resume.take().expect("checked above");
         self.state.live.clear_root();
         let log_outcome = self.outcome(outcome);
-        self.updates.read_from_stead.push(probe.item_id);
-        self.entries.extend(probe.buffered);
-        self.state.usage_limited = false;
+        self.commit_probe(probe);
         if matches!(log_outcome, log::TurnOutcome::Interrupted { .. }) || !self.state.is_turn_due()
         {
             self.state.interrupt_requested = false;
@@ -2755,6 +2776,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.usage_limited = false;
                 if !probe.in_turn {
                     self.state.echoed.push(probe.item_id);
+                } else if !probe.echoed {
+                    self.set_turn(probe.item_id);
                 }
                 self.updates.scheduled_resume = Some(ScheduledResumeEvent::Failed);
                 None
@@ -2815,6 +2838,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.interrupt_requested &= self.state.turn_due;
         self.state.stopping = false;
         self.state.pending_fresh_session = false;
+        self.state.unechoed_resume = None;
         self.state.work_ended_at = None;
         self.state.stopped_work.clear();
         self.state.pending_plan_mode = None;
@@ -2930,6 +2954,20 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// Anchors the item Steady wrote for this message, or writes one if it wrote none. The
     /// message's Turn is the running one, or else the next.
     fn user_message(&mut self, command_id: Option<&CommandId>, content: &[ContentBlock]) {
+        let unechoed = &mut self.state.unechoed_resume;
+        if let Some((_, item_id)) = unechoed.take_if(|(sent, _)| Some(&*sent) == command_id) {
+            // Its Turn may be over, so the anchor must not go to a later one or be held back with
+            // a later probe's entries.
+            if let Some(anchor) = &self.event.anchor {
+                let anchor = harness_anchor(anchor);
+                let patch = Patch::SetAnchor { anchor };
+                self.entries.push(MappedEntry {
+                    turn_id: None,
+                    body: EntryBody::Patch { item_id, patch },
+                });
+            }
+            return;
+        }
         if let Some(command_id) = command_id
             && let Some(probe) = &mut self.state.scheduled_resume
             && probe.command_id == *command_id
@@ -2966,10 +3004,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 // retroactively hidden, so absorbing the echoed probe prompt commits it into that
                 // Turn. If the Turn subsequently hits a usage limit, it fails visibly into
                 // `waiting_for_reset`.
-                let item_id = probe.item_id;
-                self.updates.read_from_stead.push(item_id.clone());
-                self.entries.extend(probe.buffered);
-                self.state.usage_limited = false;
+                let item_id = probe.item_id.clone();
+                self.commit_probe(probe);
                 self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
                 self.anchor(item_id.clone());
                 let is_opening = std::mem::take(&mut self.state.awaits_opening);
@@ -3108,7 +3144,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             if !is_from_stead {
                 self.state.last_turn_was_stead = false;
             }
-            if self.state.is_owner_turn() && !is_from_stead {
+            // A message between Turns is the user's even while a scheduled resume is armed.
+            let is_owner = self.state.turn_id.is_none() || self.state.is_owner_turn();
+            if is_owner && !is_from_stead {
                 self.updates.owner_activity = true;
             }
             if self.state.turn_id.is_none() {
