@@ -46,6 +46,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
+use stead_protocol::CloseReason;
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::handshake::RejectReason;
@@ -202,6 +203,9 @@ pub enum Effect {
     Copy(String),
     /// Put what a program in a Terminal copied on the user's clipboard.
     CopyForProgram(ClipboardWrite),
+    /// Start the local Steady, which stopped on request. If that fails, tell the app with
+    /// [`App::not_started`].
+    StartSteady,
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -249,6 +253,10 @@ pub enum Memory {
     SidebarHidden(bool),
     /// The one-time hint with this name was shown.
     HintShown(String),
+    /// The terminal reported that it gained or lost the focus.
+    FocusReportSeen,
+    /// An Alt chord arrived as one.
+    AltChordSeen,
     /// This Pane of a Thread's got the focus.
     PaneFocused {
         /// The Thread.
@@ -310,6 +318,8 @@ impl Memory {
             Self::HintShown(name) => {
                 state.hints_shown.insert(name.clone());
             }
+            Self::FocusReportSeen => state.focus_reports_seen = true,
+            Self::AltChordSeen => state.alt_chords_seen = true,
             Self::PaneFocused {
                 thread_id,
                 tab,
@@ -354,6 +364,9 @@ pub(crate) enum ConnectionState {
     Connecting,
     Connected,
     Reconnecting,
+    /// Steady said that it stopped on request. It is reconnected to if it comes back, and
+    /// started only when the user asks.
+    Stopped,
 }
 
 /// What the status line says the open Thread is doing. Unlike the protocol's `ThreadState`, it
@@ -956,7 +969,7 @@ impl App {
         self.changed = false;
     }
 
-    /// Whether the outer terminal has ever sent a `CSI ?1004 h` focus report (for `stead doctor`).
+    /// Whether the outer terminal has sent a `CSI ?1004 h` focus report in this run.
     pub fn seen_focus_report(&self) -> bool {
         self.focus_tracker.seen_focus_report()
     }
@@ -1256,6 +1269,25 @@ impl App {
         self.fail(format!("The browser can't be opened: {reason}"));
     }
 
+    /// Tells the app that an [`Effect::StartSteady`] couldn't be carried out, for this reason.
+    pub fn not_started(&mut self, reason: &str) {
+        // Steady may have come back by other means meanwhile.
+        if self.connection != ConnectionState::Connected {
+            self.connection = ConnectionState::Stopped;
+        }
+        self.fail(format!("Steady wasn't started: {reason}"));
+        self.changed = true;
+    }
+
+    /// Asks for the Steady that stopped on request to be started.
+    fn start_steady(&mut self) -> Vec<Effect> {
+        if self.connection != ConnectionState::Stopped {
+            return Vec::new();
+        }
+        self.connection = ConnectionState::Reconnecting;
+        vec![Effect::StartSteady]
+    }
+
     /// Ends `id` and drops any queued events for it until the ending event arrives.
     pub(super) fn unsubscribe(&mut self, id: SubscriptionId) -> Effect {
         self.pending_endings
@@ -1320,8 +1352,13 @@ impl App {
                 }
                 return effects;
             }
+            ClientEvent::Closed {
+                reason: CloseReason::StoppedOnRequest,
+            } => self.connection = ConnectionState::Stopped,
             ClientEvent::Disconnected => {
-                self.connection = ConnectionState::Reconnecting;
+                if self.connection != ConnectionState::Stopped {
+                    self.connection = ConnectionState::Reconnecting;
+                }
                 self.activity.on_disconnect();
                 self.unanswered.retain(|_, body| {
                     !matches!(
@@ -2233,7 +2270,14 @@ impl App {
 
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let is_first_alt =
+                    key.modifiers.contains(KeyModifiers::ALT) && !self.state.alt_chords_seen;
+                let seen = is_first_alt.then(|| self.remember(Memory::AltChordSeen));
+                let mut effects = self.key(key);
+                effects.splice(..0, seen);
+                return effects;
+            }
             Event::Paste(text) => {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
@@ -2252,10 +2296,15 @@ impl App {
                     self.composer_mut().paste(&text);
                 }
             }
-            Event::FocusGained => self.focus_tracker.focus_gained(),
+            Event::FocusGained => {
+                self.focus_tracker.focus_gained();
+                return self.note_focus_report().into_iter().collect();
+            }
             Event::FocusLost => {
                 self.focus_tracker.focus_lost();
-                return self.type_held_keys().into_iter().collect();
+                let mut effects: Vec<_> = self.note_focus_report().into_iter().collect();
+                effects.extend(self.type_held_keys());
+                return effects;
             }
             Event::Mouse(mouse) => {
                 // A click may take the focus elsewhere.
@@ -2269,6 +2318,12 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Remembers, the first time, that this Device's terminal reports the focus.
+    fn note_focus_report(&mut self) -> Option<Effect> {
+        let is_first = !self.state.focus_reports_seen;
+        is_first.then(|| self.remember(Memory::FocusReportSeen))
     }
 
     fn resize_screen(&mut self, size: Size) {
@@ -2473,6 +2528,8 @@ impl App {
             _ => self.quit_asked.take().map(|(action, _)| action),
         };
         match resolution {
+            // Whatever has the focus, and whatever lies over it.
+            Resolution::Action(Action::StartSteady) => self.start_steady(),
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
             Resolution::Action(action) if self.page_state.is_searching => {
                 self.search_action(action)
