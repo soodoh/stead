@@ -517,3 +517,20 @@ fn a_requested_stop_says_so_and_offers_to_start_steady() {
     assert_shows(&driver, "Steady stopped on request · C-Space S starts it");
     assert_shows(&driver, "Steady wasn't started: no disk space");
 }
+
+#[test]
+fn a_focus_report_and_an_alt_chord_are_remembered_for_stead_doctor() {
+    let steady = FakeSteady::new();
+    Log::new(&steady).append([user("m1", "Go")]);
+    let mut driver = open(&steady);
+    let remembered = |driver: &AppDriver<SteadTui>| {
+        let state = driver.app().remembered();
+        (state.focus_reports_seen, state.alt_chords_seen)
+    };
+    assert_eq!(remembered(&driver), (false, false));
+
+    driver.focus(false);
+    assert_eq!(remembered(&driver), (true, false));
+    driver.key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT));
+    assert_eq!(remembered(&driver), (true, true));
+}

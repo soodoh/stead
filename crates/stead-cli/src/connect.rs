@@ -22,7 +22,7 @@ use stead_protocol::{CloseReason, Ulid};
 pub use error::{ConnectError, format_build, format_rejection, rejection_exit_status};
 pub use launcher::{
     ALREADY_RUNNING_EXIT_CODE, ProcessSteadyLauncher, StartOutput, StartSpawnError, SteadyLauncher,
-    resolve_steady_binary,
+    resolve_steady_binary, steady_beside_stead,
 };
 pub use stead_client::local_socket_path;
 

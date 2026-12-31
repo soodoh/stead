@@ -25,7 +25,9 @@ use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::notification::{CLICKS_CAPABILITY, NotificationClicked};
 use stead_protocol::pairing::PairingCode;
-use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
+use stead_protocol::request::{
+    ErrorCode, Outcome, Request, RequestBody, RequestError, ResponseBody,
+};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
     DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, DeviceRegistry, EnvironmentIndexHead,
@@ -121,6 +123,10 @@ struct Storage {
     hello_capabilities: Vec<Capabilities>,
     /// Connection ids whose `hello` advertised `CLICKS_CAPABILITY`.
     click_clients: Vec<u64>,
+    /// The build that the next `steady_restart` restarts into.
+    restart_into: Option<Build>,
+    /// The build of the fake Steady since it restarted.
+    restarted_into: Option<Build>,
 }
 
 /// One connection's handle to the shared storage as a server session's Steady core.
@@ -128,6 +134,8 @@ struct ConnCore {
     id: u64,
     storage: Arc<Mutex<Storage>>,
     terminal_recorded: Arc<Condvar>,
+    /// Set when this connection is to drop rather than say anything more.
+    dropped: Arc<AtomicBool>,
 }
 
 impl ConnCore {
@@ -187,6 +195,22 @@ impl RequestHandler for ConnCore {
         let storage = &mut *storage;
         if let Some(recorded) = dedupe_key.and_then(|key| storage.recorded_responses.get(&key)) {
             return recorded.outcome.clone();
+        }
+        // As a real Steady does, it records the answer and then replaces itself, so the client
+        // hears it on its next connection.
+        if let RequestBody::SteadyRestart { .. } = &body
+            && let Some(key) = dedupe_key
+            && let Some(build) = storage.restart_into.take()
+        {
+            let outcome = Outcome::Result(ResponseBody::SteadyRestarted);
+            let recorded = RecordedResponse {
+                recorded_at: now,
+                outcome: outcome.clone(),
+            };
+            storage.recorded_responses.insert(key, recorded);
+            storage.restarted_into = Some(build);
+            self.dropped.store(true, Ordering::Release);
+            return outcome;
         }
         let refused = match &body {
             RequestBody::TerminalRestart { terminal_id } => {
@@ -443,6 +467,7 @@ struct Served {
     id: u64,
     stream: UnixStream,
     session: Mutex<ServerSession<ConnCore>>,
+    dropped: Arc<AtomicBool>,
 }
 
 impl Served {
@@ -450,6 +475,10 @@ impl Served {
     fn drive(&self, input: impl FnOnce(&mut ServerSession<ConnCore>)) {
         let mut session = lock(&self.session);
         input(&mut session);
+        if self.dropped.load(Ordering::Acquire) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return;
+        }
         while let Some(output) = session.poll_output() {
             // Either fails only when the client has gone, which ends the reads too.
             let _ = match output {
@@ -546,9 +575,10 @@ impl Shared {
         let Some(connections) = connections.as_mut() else {
             return Err(ErrorKind::ConnectionRefused.into());
         };
+        let restarted_into = self.lock().restarted_into.clone();
         let config = ServerConfig {
             environment_id: ENVIRONMENT_ID.parse().unwrap(),
-            build: self.build.clone(),
+            build: restarted_into.unwrap_or_else(|| self.build.clone()),
             capabilities: Capabilities::new(),
             listener: Listener::Local,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
@@ -556,8 +586,10 @@ impl Shared {
         };
         let id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         let nonce = Nonce::from_bytes([7; Nonce::LEN]);
+        let dropped = Arc::new(AtomicBool::new(false));
         let core = ConnCore {
             id,
+            dropped: Arc::clone(&dropped),
             storage: Arc::clone(&self.storage),
             terminal_recorded: Arc::clone(&self.terminal_recorded),
         };
@@ -565,6 +597,7 @@ impl Shared {
             id,
             stream,
             session: Mutex::new(ServerSession::new(config, nonce, core)),
+            dropped,
         });
         let reader = {
             let (shared, served) = (Arc::clone(self), Arc::clone(&served));
@@ -1095,6 +1128,11 @@ impl FakeSteady {
 }
 
 impl FakeSteady {
+    /// Has the next `steady_restart` restart it into `build`.
+    pub fn restart_into(&self, build: Build) {
+        self.shared.lock().restart_into = Some(build);
+    }
+
     /// Stops as a real Steady does when asked to: it says so on every connection, and then is
     /// gone, with its socket. Dropping it instead is a crash, which says nothing.
     pub fn stop_on_request(self) {

@@ -253,6 +253,10 @@ pub enum Memory {
     SidebarHidden(bool),
     /// The one-time hint with this name was shown.
     HintShown(String),
+    /// The terminal reported that it gained or lost the focus.
+    FocusReportSeen,
+    /// An Alt chord arrived as one.
+    AltChordSeen,
     /// This Pane of a Thread's got the focus.
     PaneFocused {
         /// The Thread.
@@ -314,6 +318,8 @@ impl Memory {
             Self::HintShown(name) => {
                 state.hints_shown.insert(name.clone());
             }
+            Self::FocusReportSeen => state.focus_reports_seen = true,
+            Self::AltChordSeen => state.alt_chords_seen = true,
             Self::PaneFocused {
                 thread_id,
                 tab,
@@ -2264,7 +2270,14 @@ impl App {
 
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let is_first_alt =
+                    key.modifiers.contains(KeyModifiers::ALT) && !self.state.alt_chords_seen;
+                let seen = is_first_alt.then(|| self.remember(Memory::AltChordSeen));
+                let mut effects = self.key(key);
+                effects.splice(..0, seen);
+                return effects;
+            }
             Event::Paste(text) => {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
@@ -2283,10 +2296,15 @@ impl App {
                     self.composer_mut().paste(&text);
                 }
             }
-            Event::FocusGained => self.focus_tracker.focus_gained(),
+            Event::FocusGained => {
+                self.focus_tracker.focus_gained();
+                return self.note_focus_report().into_iter().collect();
+            }
             Event::FocusLost => {
                 self.focus_tracker.focus_lost();
-                return self.type_held_keys().into_iter().collect();
+                let mut effects: Vec<_> = self.note_focus_report().into_iter().collect();
+                effects.extend(self.type_held_keys());
+                return effects;
             }
             Event::Mouse(mouse) => {
                 // A click may take the focus elsewhere.
@@ -2300,6 +2318,12 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Remembers, the first time, that this Device's terminal reports the focus.
+    fn note_focus_report(&mut self) -> Option<Effect> {
+        let is_first = !self.state.focus_reports_seen;
+        is_first.then(|| self.remember(Memory::FocusReportSeen))
     }
 
     fn resize_screen(&mut self, size: Size) {

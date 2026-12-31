@@ -43,6 +43,10 @@ pub struct ClientState {
     pub hints_shown: BTreeSet<String>,
     /// Whether the welcome wizard was finished or skipped.
     pub welcome_done: bool,
+    /// Whether a terminal ever reported that it gained or lost the focus, for `stead doctor`.
+    pub focus_reports_seen: bool,
+    /// Whether an Alt chord ever arrived as one, for `stead doctor`.
+    pub alt_chords_seen: bool,
     /// A click on a notification whose View is still to be opened.
     pub pending_click: Option<PendingClick>,
     /// The fields that only another version of `stead` knows, kept as they are. A field that this
@@ -332,6 +336,8 @@ fn parse(read: io::Result<Option<String>>) -> io::Result<ClientState> {
         dismissed_suggestions: take(&mut fields, "dismissed_suggestions"),
         hints_shown: take(&mut fields, "hints_shown"),
         welcome_done: take(&mut fields, "welcome_done"),
+        focus_reports_seen: take(&mut fields, "focus_reports_seen"),
+        alt_chords_seen: take(&mut fields, "alt_chords_seen"),
         pending_click: take(&mut fields, "pending_click"),
         other: fields,
     })
