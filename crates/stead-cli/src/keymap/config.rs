@@ -37,7 +37,7 @@ pub struct KeysConfig {
     pub conversation: Bindings,
     /// Keys for the composer, by its mode.
     pub composer: ComposerBindings,
-    /// Keys for the selected pending message above the composer.
+    /// Keys for the selected Pending message above the composer.
     pub pending: Bindings,
     /// Keys for a page, such as Needs you or Usage.
     pub page: PageBindings,

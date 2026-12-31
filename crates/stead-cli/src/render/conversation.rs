@@ -18,7 +18,7 @@ use stead_protocol::thread_log::{
 
 use super::folding::{
     Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, is_done,
-    running_turn, thought_end,
+    running_turn, thought_end, unread_messages,
 };
 use super::highlight::Colors;
 use super::item_text::item_text;
@@ -26,7 +26,6 @@ use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain}
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
-use crate::app::pending::unread_messages;
 use crate::app::{Hit, ThreadStatus, ViewState};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};

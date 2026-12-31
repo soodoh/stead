@@ -100,8 +100,8 @@ use pace::Pace;
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 use pages::usage::Usage;
-use pending::{OtherWay, PendingMessages};
 pub(crate) use pending::{PendingMessage, PendingState};
+use pending::{PendingMessages, Way};
 pub(crate) use pointer::Hit;
 use pointer::{Click, ProgramPress, Selecting};
 pub(crate) use popover::{PopoverItem, PopoverKind, PopoverState, PopoverView};
@@ -443,7 +443,7 @@ struct Tip {
 pub struct ViewState<'a> {
     /// How many rows the screen has.
     pub(crate) screen_height: u16,
-    pending: &'a PendingMessages,
+    pending_messages: &'a PendingMessages,
     /// The requests that Steady hasn't answered.
     unanswered: &'a BTreeMap<RequestId, RequestBody>,
     /// The user's home directory, if it is known.
@@ -914,7 +914,7 @@ impl App {
         let thread = self.thread.as_ref();
         ViewState {
             screen_height: self.size.height,
-            pending: &self.pending_messages,
+            pending_messages: &self.pending_messages,
             unanswered: &self.unanswered,
             home: self.home.as_deref(),
             connection: self.connection,
@@ -1117,7 +1117,7 @@ impl App {
         let quits = |it: &Effect| matches!(it, Effect::Exit(_));
         if effects.iter().any(quits) {
             self.put_edit_aside();
-            self.keep_undecided();
+            self.keep_unsent();
         }
         self.save_drafts(was_writing, &mut effects);
         // First, since nothing after an exit is carried out.
@@ -1195,7 +1195,10 @@ impl App {
             });
         }
         self.since_typed = self.since_typed.saturating_add(passed);
-        self.changed |= self.pending_messages.tick(passed);
+        // Behind a Subagent's View its row can't be read, so its time waits.
+        if self.subagent_views() == 0 {
+            self.changed |= self.pending_messages.tick(passed);
+        }
         self.tick_drafts(passed);
         let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
@@ -1224,7 +1227,12 @@ impl App {
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
         self.usage.requested(id, &body);
+        let is_about_pending = pending::is_request(&body);
         self.unanswered.insert(id, body);
+        if is_about_pending {
+            // The rows show at once what was asked.
+            self.follow_selected();
+        }
     }
 
     /// Records the id of the subscription that an [`Effect::Subscribe`] asked for.
@@ -2687,8 +2695,8 @@ impl App {
             Action::QuitIfEmpty => return self.quit_if_empty(asked),
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
-            Action::Send => return self.send(false),
-            Action::SendOtherWay => return self.send(true),
+            Action::Send => return self.send(Way::Usual),
+            Action::SendOtherWay => return self.send_other_way(),
             Action::EditPending => return self.edit_older_pending(),
             Action::EditNewerPending => return self.edit_newer_pending(),
             Action::SelectPending => self.select_newest_pending(),
@@ -2988,17 +2996,23 @@ impl App {
         left.into_iter().chain([create]).collect()
     }
 
-    /// Sends the message, unless it is blank or there is no Thread to send it to yet. The
-    /// `other_way` is to queue it where it would steer the Turn, and the other way around. With
-    /// nothing written, that sends the oldest queued message now.
-    fn send(&mut self, other_way: bool) -> Vec<Effect> {
+    /// Queues the message where it would steer the Turn, and the other way around. With nothing
+    /// written, that sends the oldest queued message now.
+    fn send_other_way(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
+            return self.send(Way::Usual);
+        }
+        if self.composer.text().trim().is_empty() && self.composer.attachments().is_empty() {
+            return self.send_oldest_queued();
+        }
+        self.send(self.other_way())
+    }
+
+    /// Sends the message this way, unless it is blank or there is no Thread to send it to yet. The
+    /// edit of a Pending message is saved instead.
+    fn send(&mut self, way: Way) -> Vec<Effect> {
         if self.is_editing_pending() {
             return self.save_edit();
-        }
-        let is_empty = self.shown_composer().text().trim().is_empty()
-            && self.shown_composer().attachments().is_empty();
-        if other_way && is_empty && self.thread.is_some() && self.subagent_views() == 0 {
-            return self.send_oldest_queued();
         }
         if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
             if !self.shown_composer().attachments().is_empty() {
@@ -3020,22 +3034,20 @@ impl App {
             thread.note_sent(&text);
         }
         let attachments = self.composer.take_attachments();
-        match other_way.then(|| self.other_way()) {
-            Some(OtherWay::Queue) => self.send_message(text, attachments, Some(FollowUp::Queue)),
-            Some(OtherWay::Interrupt) => {
-                self.send_in_view(attachments, |thread_id, attachments| {
-                    RequestBody::ThreadInterruptAndSend {
-                        thread_id,
-                        text,
-                        attachments,
-                    }
-                })
-            }
-            Some(OtherWay::Opposite) => {
+        match way {
+            Way::Queue => self.send_message(text, attachments, Some(FollowUp::Queue)),
+            Way::Interrupt => self.send_in_view(attachments, |thread_id, attachments| {
+                RequestBody::ThreadInterruptAndSend {
+                    thread_id,
+                    text,
+                    attachments,
+                }
+            }),
+            Way::Opposite => {
                 let effect = self.send_opposite(text, attachments);
                 effect.into_iter().collect()
             }
-            Some(OtherWay::Same) | None => self.send_message(text, attachments, None),
+            Way::Usual => self.send_message(text, attachments, None),
         }
     }
 
@@ -3067,8 +3079,7 @@ impl App {
             return Vec::new();
         };
         thread.main.scroll = 0;
-        let refs = attachments.iter().map(|it| it.content_ref.clone());
-        let body = body(thread.id.clone(), refs.collect());
+        let body = body(thread.id.clone(), drafts::refs(&attachments));
         self.lifecycle.sending(&body, attachments);
         vec![Effect::Request(body)]
     }

@@ -6,7 +6,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::{ACCENT, border, width_of};
+use super::{ACCENT, NARROW, border, width_of};
 use crate::app::{Hit, PendingMessage, PendingState, ViewState};
 use crate::keymap::{Action, Context};
 use crate::text::{counted, one_line, truncate};
@@ -124,32 +124,46 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, marks: Rect, are
     }
 }
 
-/// The keys for the selected message, if one is, and fewer of them where there is less room.
-pub(super) fn key_hint(view: &ViewState<'_>, is_tight: bool) -> Option<String> {
-    let selected = view.selected_pending()?;
-    let messages = view.pending_messages();
-    let message = messages.iter().find(|message| message.id == *selected)?;
-    let is_queued = message.state == PendingState::Queued;
-    let is_editing = message.state == PendingState::Editing;
-    let can_change = is_queued || is_editing || view.can_take_back();
-    let key = |action| view.loaded.keymap.key_for(Context::Pending, action);
-    let hint = |action, what: &str| Some(format!("{} {what}", key(action)?));
-    let reorder = || {
-        let (down, up) = (key(Action::MoveMessageDown)?, key(Action::MoveMessageUp)?);
-        Some(format!("{down}/{up} move"))
-    };
-    let hints = [
-        can_change.then(|| hint(Action::EditMessage, "edit")),
-        can_change.then(|| hint(Action::CancelMessage, "cancel")),
-        (is_queued && !is_tight).then(reorder),
-        (!is_editing).then(|| hint(Action::SendMessageNow, "send now")),
-    ];
-    let hints: Vec<String> = hints.into_iter().flatten().flatten().collect();
-    Some(hints.join(" · "))
+/// The keys for the selected message.
+pub(super) struct SelectedKeys<'a> {
+    view: &'a ViewState<'a>,
+    message: PendingMessage,
+}
+
+impl<'a> SelectedKeys<'a> {
+    /// Those of the message that is selected, if one is.
+    pub(super) fn new(view: &'a ViewState<'a>) -> Option<Self> {
+        let selected = view.selected_pending()?;
+        let mut messages = view.pending_messages().into_iter();
+        let message = messages.find(|message| message.id == *selected)?;
+        Some(Self { view, message })
+    }
+
+    /// What they do, with fewer of them where it is tight.
+    pub(super) fn hint(&self, is_tight: bool) -> String {
+        let is_queued = self.message.state == PendingState::Queued;
+        let is_editing = self.message.state == PendingState::Editing;
+        let can_change = is_editing || self.view.can_change(&self.message);
+        let keymap = &self.view.loaded.keymap;
+        let key = |action| keymap.key_for(Context::Pending, action);
+        let hint = |action, what: &str| Some(format!("{} {what}", key(action)?));
+        let reorder = || {
+            let down = key(Action::MoveMessageDown)?;
+            Some(format!("{down}/{} move", key(Action::MoveMessageUp)?))
+        };
+        let hints = [
+            can_change.then(|| hint(Action::EditMessage, "edit")),
+            can_change.then(|| hint(Action::CancelMessage, "cancel")),
+            (is_queued && !is_tight).then(reorder),
+            (!is_editing).then(|| hint(Action::SendMessageNow, "send now")),
+        ];
+        let hints: Vec<String> = hints.into_iter().flatten().flatten().collect();
+        hints.join(" · ")
+    }
 }
 
 fn held_note(width: u16) -> String {
-    let note = if width < 80 {
+    let note = if width < NARROW {
         "held"
     } else {
         "held until you send a message"
@@ -159,11 +173,7 @@ fn held_note(width: u16) -> String {
 
 /// The key that edits the newest of them, if one can be edited and the user isn't at one already.
 fn edit_note(view: &ViewState<'_>, messages: &[PendingMessage]) -> Option<String> {
-    let can_edit = messages.iter().any(|message| match message.state {
-        PendingState::Queued => true,
-        PendingState::Sent => view.can_take_back(),
-        PendingState::Editing | PendingState::AlreadyRead => false,
-    });
+    let can_edit = messages.iter().any(|message| view.can_change(message));
     if !can_edit || view.is_editing_pending() || view.selected_pending().is_some() {
         return None;
     }

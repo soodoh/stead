@@ -792,21 +792,11 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let hint = if has_own_keys {
         None
     } else if let Some(subagent) = subagent.filter(|_| view.focus == Focus::Conversation) {
-        // At least two spaces go between the two sides.
-        let room = usize::from(area.width).saturating_sub(width_of(&spans) + 2);
-        let hint = subagent.hint(view, false);
-        Some(if hint.width() > room {
-            subagent.hint(view, true)
-        } else {
-            hint
-        })
-    } else if let Some(hint) = pending::key_hint(view, false) {
-        let room = usize::from(area.width).saturating_sub(width_of(&spans) + 2);
-        if hint.width() > room {
-            pending::key_hint(view, true)
-        } else {
-            Some(hint)
-        }
+        Some(fitting(&spans, area.width, |is_tight| {
+            subagent.hint(view, is_tight)
+        }))
+    } else if let Some(keys) = pending::SelectedKeys::new(view) {
+        Some(fitting(&spans, area.width, |is_tight| keys.hint(is_tight)))
     } else if view.scroll > 0 {
         Some("↓ more below".to_owned())
     } else {
@@ -814,6 +804,18 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     };
     let hint = hint.map(|hint| hint.dim()).into_iter().collect();
     frame.render_widget(spread(spans, hint, area.width), area);
+}
+
+/// The hint beside `left` in a line of this width, in its tight form if the other has no room.
+fn fitting(left: &[Span<'_>], width: u16, hint: impl Fn(bool) -> String) -> String {
+    // At least two spaces go between the two sides.
+    let room = usize::from(width).saturating_sub(width_of(left) + 2);
+    let whole = hint(false);
+    if whole.width() > room {
+        hint(true)
+    } else {
+        whole
+    }
 }
 
 /// How a match looks that a search has found, and the one that it is at.

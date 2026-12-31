@@ -375,7 +375,7 @@ fn a_up_edits_the_newest_and_then_older_ones_and_a_down_goes_back_to_the_draft()
     assert_eq!(states(&driver), ["✎ editing", "◷ queued"]);
     assert_requests(&steady, 0, &[edit("q2", "update the PR now")]);
     driver.key(alt(NEXT_OLDER));
-    assert_shows(&driver, "the oldest pending message that you can edit");
+    assert_shows(&driver, "the oldest Pending message that you can edit");
     assert_eq!(written(&driver), "run the tests");
 
     driver.key(alt(NEXT_NEWER));
@@ -452,11 +452,12 @@ fn a_sent_message_is_taken_back_to_edit_it_and_sent_again() {
     let (mut driver, mut log) = open(&steady, TAKES_BACK);
     log.stream(&mut driver, [user("s1", "use the old parser")]);
     driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, ",");
     wait_for_answer(&mut driver, is_withdrawal);
     log.stream(&mut driver, [patch("s1", json!({ "type": "withdraw" }))]);
     // Only the edit has it now.
     assert_eq!(states(&driver), ["✎ editing"]);
-    type_text(&mut driver, ", please");
+    type_text(&mut driver, " please");
     driver.key(KeyCode::Enter);
     let again = send("use the old parser, please", Some(FollowUp::Steer));
     assert_requests(&steady, 0, &[withdraw("s1"), again]);
@@ -871,6 +872,7 @@ fn a_message_that_was_taken_back_is_not_lost_when_the_thread_is_left_or_stead_qu
     let (mut driver, mut log) = open(&steady, TAKES_BACK);
     log.stream(&mut driver, [user("s1", "use the old parser")]);
     driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
     wait_for_answer(&mut driver, is_withdrawal);
     log.stream(&mut driver, [patch("s1", json!({ "type": "withdraw" }))]);
     click_on(&mut driver, "Harden CI");
@@ -878,15 +880,16 @@ fn a_message_that_was_taken_back_is_not_lost_when_the_thread_is_left_or_stead_qu
     assert_eq!(written(&driver), "");
     click_on(&mut driver, "Fix the build");
     driver.wait_for(is_snapshot);
-    assert_eq!(written(&driver), "use the old parser");
+    assert_eq!(written(&driver), "use the old parser!");
 
     // The same as the Thread is left for good.
     log.stream(&mut driver, [user("s2", "in Rust")]);
     driver.key(alt(NEXT_OLDER));
-    assert_eq!(written(&driver), "in Rust");
+    type_text(&mut driver, "!");
+    assert_eq!(written(&driver), "in Rust!");
     prefix(&mut driver, 'd');
     assert_eq!(driver.app().exit, Some(Exit::Quit));
-    let draft = "in Rust\nuse the old parser";
+    let draft = "in Rust!\nuse the old parser!";
     steady.wait_for_request(|body| {
         matches!(body, RequestBody::ThreadSetDraft { text: Some(text), .. } if text == draft)
     });
@@ -899,8 +902,8 @@ fn a_message_that_was_taken_back_survives_an_edit_that_is_left_empty() {
     let (mut driver, mut log) = open(&steady, TAKES_BACK);
     log.stream(&mut driver, [user("s1", "use the old parser")]);
     driver.key(alt(NEXT_OLDER));
-    wait_for_answer(&mut driver, is_withdrawal);
     driver.key(control('u'));
+    wait_for_answer(&mut driver, is_withdrawal);
     prefix(&mut driver, 'd');
     assert_eq!(driver.app().exit, Some(Exit::Quit));
     steady.wait_for_request(|body| {
@@ -919,6 +922,134 @@ fn a_message_that_waits_for_the_settings_is_not_lost_when_stead_quits() {
     steady.wait_for_request(|body| {
         matches!(body, RequestBody::ThreadSetDraft { text: Some(text), .. } if text == "and the docs")
     });
+}
+
+#[test]
+fn looking_through_sent_messages_changes_nothing() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(&mut driver, [user("s1", "one"), user("s2", "two")]);
+    type_text(&mut driver, "a draft");
+    for text in ["two", "one"] {
+        driver.key(alt(NEXT_OLDER));
+        assert_eq!(written(&driver), text);
+    }
+    for text in ["two", "a draft"] {
+        driver.key(alt(NEXT_NEWER));
+        assert_eq!(written(&driver), text);
+    }
+    driver.key(alt(NEXT_OLDER));
+    driver.key(KeyCode::Enter);
+    assert_eq!(written(&driver), "a draft");
+    // Only a change takes one back.
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    assert_requests(&steady, 0, &[withdraw("s2")]);
+}
+
+#[test]
+fn an_edit_that_waits_for_the_answer_can_be_opened_again() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(&mut driver, [user("s1", "use the old parser")]);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, " of");
+    driver.key(KeyCode::Enter);
+    assert!(rows(&driver)[0].starts_with("↑ sent, unread  use the old parser of"));
+    driver.key(alt(NEXT_OLDER));
+    assert_eq!(written(&driver), "use the old parser of");
+    type_text(&mut driver, " 2024");
+    wait_for_answer(&mut driver, is_withdrawal);
+    driver.key(KeyCode::Enter);
+    let again = send("use the old parser of 2024", Some(FollowUp::Steer));
+    assert_requests(&steady, 0, &[withdraw("s1"), again]);
+}
+
+#[test]
+fn a_saved_edit_that_waits_for_the_answer_is_not_lost_when_stead_quits() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(&mut driver, [user("s1", "use the old parser")]);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    driver.key(KeyCode::Enter);
+    prefix(&mut driver, 'd');
+    steady.wait_for_request(|body| {
+        matches!(body, RequestBody::ThreadSetDraft { text: Some(text), .. } if text == "use the old parser!")
+    });
+}
+
+#[test]
+fn a_second_edit_replaces_a_first_one_that_came_too_late() {
+    let steady = FakeSteady::new();
+    refuse(&steady, ErrorCode::UnknownQueuedMessage, |body| {
+        matches!(body, RequestBody::ThreadQueueEdit { .. })
+    });
+    accept(&steady);
+    put_queue(&steady, &[("q1", "run the tests")]);
+    let (mut driver, _log) = open(&steady, TAKES_BACK);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    driver.key(KeyCode::Enter);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    wait_for_answer(&mut driver, is_withdrawal);
+    assert_eq!(states(&driver), ["✎ editing"]);
+    driver.key(KeyCode::Enter);
+    let again = send("run the tests!!", Some(FollowUp::Steer));
+    let expected = [edit("q1", "run the tests!"), withdraw("q1"), again];
+    assert_requests(&steady, 0, &expected);
+}
+
+#[test]
+fn an_edit_follows_its_message_that_a_stop_put_back() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(&mut driver, [user("s1", "use the old parser")]);
+    driver.key(alt(NEXT_OLDER));
+    log.stream(&mut driver, [patch("s1", json!({ "type": "withdraw" }))]);
+    put_queue(&steady, &[("n1", "use the old parser")]);
+    driver.wait_for(is_index_change);
+    assert_eq!(states(&driver), ["✎ editing"]);
+    type_text(&mut driver, "!");
+    driver.key(KeyCode::Enter);
+    assert_requests(&steady, 0, &[edit("n1", "use the old parser!")]);
+}
+
+#[test]
+fn a_message_that_a_stop_put_back_first_is_not_sent_twice() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    log.stream(&mut driver, [user("s1", "use the old parser")]);
+    // This is on its way, and comes before the answer does.
+    put_queue(&steady, &[("n1", "use the old parser")]);
+    driver.key(alt(NEXT_OLDER));
+    type_text(&mut driver, "!");
+    driver.key(KeyCode::Enter);
+    wait_for_answer(&mut driver, is_withdrawal);
+    let expected = [withdraw("s1"), edit("n1", "use the old parser!")];
+    assert_requests(&steady, 0, &expected);
+}
+
+#[test]
+fn the_selection_waits_for_a_message_between_the_queue_and_the_log() {
+    let steady = FakeSteady::new();
+    accept(&steady);
+    put_queue(&steady, TWO);
+    let (mut driver, mut log) = open(&steady, TAKES_BACK);
+    click_on(&mut driver, "run the tests");
+    put_queue(&steady, &TWO[1..]);
+    driver.wait_for(is_index_change);
+    // It isn't the other one that is cancelled.
+    driver.key(KeyCode::Char('d'));
+    log.stream(&mut driver, [user("q1", "run the tests")]);
+    driver.key(KeyCode::Char('d'));
+    assert_requests(&steady, 0, &[withdraw("q1")]);
 }
 
 #[test]

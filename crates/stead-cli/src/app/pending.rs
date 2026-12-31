@@ -4,12 +4,11 @@
 //! One is either in the Thread's queue at Steady, whose record says so, or it was sent and is in
 //! the Thread log without a Turn. A message keeps its id when it goes from the one to the other.
 //!
-//! A queued message is changed in the queue. A sent one is taken back first, where the Harness can
-//! do that, and sent again. Whether it was in time only Steady can say, so what is to become of the
+//! A queued message is changed in the queue. A sent one is taken back once its edit changes it, where
+//! the Harness can do that, and sent again. Whether it was in time only Steady can say, so what is to become of the
 //! message then [waits for the answer](Withdrawal). An edit has a composer of its own, so that the
 //! Draft stays as it is.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use stead_protocol::request::{
@@ -17,12 +16,14 @@ use stead_protocol::request::{
 };
 use stead_protocol::thread::{QueuedMessage, ThreadQueue};
 use stead_protocol::thread_log::{
-    Attachment, ContentRef, Item, ItemId, ItemKind, Origin, StoredAttachment, ThreadId, TurnId,
+    Attachment, ItemId, ItemKind, Origin, StoredAttachment, ThreadId,
 };
 
+use super::drafts::refs;
 use super::{App, Effect, Focus, ThreadStatus, ViewState};
 use crate::composer::Composer;
 use crate::keymap::{Action, Context};
+use crate::render::folding::unread_messages;
 
 /// What the Harness's live capabilities say of messages to a running Turn, by their names in
 /// `stead-harness`.
@@ -33,7 +34,8 @@ const REPORTS_READ: &str = "reports_steer_read";
 /// How long a row says that the agent had read its message before it could be taken back.
 const TOO_LATE_TIME: Duration = Duration::from_secs(5);
 
-/// A message that the agent hasn't read.
+/// A row above the composer: a message that the agent hasn't read, or one that it read before it
+/// could be taken back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingMessage {
     pub(crate) id: ItemId,
@@ -79,6 +81,8 @@ struct Selected {
     text: String,
     /// Its place among the others.
     at: usize,
+    /// Whether the user cancelled it, so that another one is selected once it is gone.
+    is_cancelled: bool,
 }
 
 /// The edit of a Pending message.
@@ -93,6 +97,8 @@ struct Editing {
     composer: Composer,
     /// The text that the composer began with.
     began_with: String,
+    /// What the queue had as the edit began. A message that a Stop puts back there is a new one.
+    queued: Vec<ItemId>,
 }
 
 /// Where the message is that is being edited.
@@ -100,6 +106,8 @@ struct Editing {
 enum Held {
     /// In the queue.
     Queue,
+    /// The Harness has it, and Steady wasn't asked for it, since nothing is changed yet.
+    Sent,
     /// Steady was asked to take it back.
     Asked,
     /// It was taken back, so only the edit has it.
@@ -107,6 +115,15 @@ enum Held {
 }
 
 impl Editing {
+    /// Goes on with the message under the id that it has in the queue now, where it says what it said
+    /// at first.
+    fn follow_into_queue(&mut self, id: ItemId, original: Written) {
+        self.id = id;
+        self.held = Held::Queue;
+        self.began_with.clone_from(&original.text);
+        self.original = original;
+    }
+
     /// Brings back what the message said if nothing is left of it, which cancels it only once that
     /// is saved.
     fn restore_if_blank(&mut self) {
@@ -131,6 +148,15 @@ struct Written {
     attachments: Vec<StoredAttachment>,
 }
 
+impl From<PendingMessage> for Written {
+    fn from(message: PendingMessage) -> Self {
+        Self {
+            text: message.text,
+            attachments: message.attachments,
+        }
+    }
+}
+
 /// A message that the agent had read before it could be taken back.
 #[derive(Clone, Debug)]
 struct TooLate {
@@ -144,6 +170,8 @@ struct Withdrawal {
     thread_id: ThreadId,
     id: ItemId,
     original: Written,
+    /// What the queue had when it was asked for, or as its edit began.
+    queued: Vec<ItemId>,
     then: Then,
 }
 
@@ -160,11 +188,11 @@ enum Then {
     Nothing,
 }
 
-/// Which way a message goes that is sent the other way than usual.
+/// Which way a message goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum OtherWay {
-    /// Nothing runs, so there is only one way.
-    Same,
+pub(super) enum Way {
+    /// As Steady's settings have it, which with nothing running is the only way.
+    Usual,
     Queue,
     /// The Turn can't be steered, so it is interrupted.
     Interrupt,
@@ -188,10 +216,19 @@ impl ViewState<'_> {
         self.can(REPORTS_READ)
     }
 
-    /// Whether a sent message may be taken back. Without a session that says what it can do, no
-    /// Harness has the message yet, and Steady can give it back itself.
+    /// Whether a sent message may be taken back. Without a Harness session that says what it
+    /// can do, no Harness has the message yet, and Steady can give it back itself.
     pub(crate) fn can_take_back(&self) -> bool {
         self.can(TAKES_BACK) || self.capabilities().is_empty()
+    }
+
+    /// Whether the user can change this message still.
+    pub(crate) fn can_change(&self, message: &PendingMessage) -> bool {
+        match message.state {
+            PendingState::Queued => true,
+            PendingState::Sent => self.can_take_back(),
+            PendingState::Editing | PendingState::AlreadyRead => false,
+        }
     }
 
     /// Whether the messages in the queue wait although no Turn runs.
@@ -202,12 +239,12 @@ impl ViewState<'_> {
 
     /// Whether a Pending message is being edited in the composer that shows.
     pub(crate) fn is_editing_pending(&self) -> bool {
-        self.pending.edit.is_some() && self.subagent.is_none()
+        self.pending_messages.edit.is_some() && self.subagent.is_none()
     }
 
     /// The Pending message that has the focus.
     pub(crate) fn selected_pending(&self) -> Option<&ItemId> {
-        let selected = self.pending.selected.as_ref();
+        let selected = self.pending_messages.selected.as_ref();
         let selected = selected.filter(|_| self.focus == Focus::Pending);
         selected.map(|selected| &selected.id)
     }
@@ -247,17 +284,41 @@ impl ViewState<'_> {
                 state: PendingState::Sent,
             })
         });
+        let mut messages: Vec<_> = sent.collect();
+        // Edits that go out once their messages are taken back.
+        let mut replaced = Vec::new();
+        for asked in &self.pending_messages.withdrawals {
+            let Then::Send(written) = &asked.then else {
+                continue;
+            };
+            let item = self.items.get(&asked.id);
+            let is_read = item.is_some_and(|item| item.turn_id.is_some());
+            if Some(&asked.thread_id) != self.open_thread() || is_read {
+                continue;
+            }
+            replaced.push(&asked.id);
+            let message = PendingMessage {
+                id: asked.id.clone(),
+                text: written.text.clone(),
+                attachments: written.attachments.clone(),
+                state: PendingState::Sent,
+            };
+            match messages.iter_mut().find(|it| it.id == asked.id) {
+                Some(old) => *old = message,
+                None => messages.push(message),
+            }
+        }
         // The log may have one already that the record still has.
         let queue = self.queue().into_iter();
-        let queue = queue.filter(|message| self.items.get(&message.id).is_none());
-        let queued = queue.map(|message| PendingMessage {
+        let queue =
+            queue.filter(|it| self.items.get(&it.id).is_none() && !replaced.contains(&&it.id));
+        messages.extend(queue.map(|message| PendingMessage {
             id: message.id,
             text: message.text,
             attachments: message.attachments,
             state: PendingState::Queued,
-        });
-        let mut messages: Vec<_> = sent.chain(queued).collect();
-        if let Some(edit) = &self.pending.edit {
+        }));
+        if let Some(edit) = &self.pending_messages.edit {
             match messages.iter_mut().find(|message| message.id == edit.id) {
                 Some(message) => message.state = PendingState::Editing,
                 // It was taken back, or is on its way from the queue into the log.
@@ -278,7 +339,7 @@ impl ViewState<'_> {
     /// The same, after the one that couldn't be taken back in time, if there is one.
     pub(crate) fn pending_rows(&self) -> Vec<PendingMessage> {
         let mut messages = self.pending_messages();
-        let too_late = self.pending.too_late.as_ref();
+        let too_late = self.pending_messages.too_late.as_ref();
         if let Some(TooLate { message, .. }) = too_late.filter(|_| self.subagent.is_none()) {
             // The log says a little later that it was read.
             messages.retain(|it| it.id != message.id);
@@ -345,6 +406,12 @@ fn change_queue(queue: &mut ThreadQueue, thread: &ThreadId, body: &RequestBody) 
     }
 }
 
+/// Where the message is that is being edited, if one is.
+fn place_of_edited(messages: &[PendingMessage]) -> Option<usize> {
+    let mut messages = messages.iter();
+    messages.position(|message| message.state == PendingState::Editing)
+}
+
 /// Whether this is a request about a Pending message, whose answer goes to
 /// [`App::pending_answered`].
 pub(super) fn is_request(body: &RequestBody) -> bool {
@@ -398,13 +465,8 @@ impl App {
         self.pending_messages.edit.is_some() && self.subagent_views() == 0
     }
 
-    /// Whether the user can change this message still.
     fn can_change(&self, message: &PendingMessage) -> bool {
-        match message.state {
-            PendingState::Queued => true,
-            PendingState::Sent => self.view().can_take_back(),
-            PendingState::Editing | PendingState::AlreadyRead => false,
-        }
+        self.view().can_change(message)
     }
 
     fn cannot_take_back(&mut self) {
@@ -431,8 +493,7 @@ impl App {
     /// Edits the newest Pending message, or the one before the one that is being edited.
     pub(super) fn edit_older_pending(&mut self) -> Vec<Effect> {
         let messages = self.pending_now();
-        let editing = |it: &PendingMessage| it.state == PendingState::Editing;
-        let from = messages.iter().position(editing);
+        let from = place_of_edited(&messages);
         let older = &messages[..from.unwrap_or(messages.len())];
         if let Some(at) = older.iter().rposition(|it| self.can_change(it)) {
             return self.edit_pending(messages[at].clone(), at);
@@ -440,7 +501,7 @@ impl App {
         if messages.is_empty() {
             self.say_nothing_is_pending();
         } else if from.is_some() {
-            self.inform("That is the oldest pending message that you can edit".to_owned());
+            self.inform("That is the oldest Pending message that you can edit".to_owned());
         } else {
             // What can be done instead is a key there.
             self.select_newest_pending();
@@ -452,8 +513,7 @@ impl App {
     /// Edits the Pending message after the one that is being edited, or goes back to the Draft.
     pub(super) fn edit_newer_pending(&mut self) -> Vec<Effect> {
         let messages = self.pending_now();
-        let editing = |it: &PendingMessage| it.state == PendingState::Editing;
-        let Some(from) = messages.iter().position(editing) else {
+        let Some(from) = place_of_edited(&messages) else {
             return Vec::new();
         };
         let newer = messages.iter().enumerate().skip(from + 1);
@@ -469,67 +529,96 @@ impl App {
 
     /// Opens a Pending message in a composer of its own, after what was done to another is saved.
     fn edit_pending(&mut self, message: PendingMessage, at: usize) -> Vec<Effect> {
-        let mut effects = self.leave_edit();
+        let effects = self.leave_edit();
         let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
             return effects;
         };
-        let original = Written {
-            text: message.text,
-            attachments: message.attachments,
-        };
-        let held = match message.state {
-            PendingState::Queued => Held::Queue,
-            _ => {
-                effects.extend(self.take_back(&message.id, &original, Then::Edit));
+        let id = message.id.clone();
+        let is_queued = message.state == PendingState::Queued;
+        let original = Written::from(message);
+        let mut asked = self.pending_messages.withdrawals.iter_mut();
+        let held = match asked.find(|it| it.thread_id == thread_id && it.id == id) {
+            // An edit that waits for the answer is gone on with.
+            Some(asked) => {
+                asked.then = Then::Edit;
                 Held::Asked
             }
+            None if is_queued => Held::Queue,
+            None => Held::Sent,
         };
+        let queued = self.queued_ids(&thread_id);
         let mut composer = Composer::with_text(self.loaded.keymap.preset(), &original.text);
         let known = self.compute_known_chips_for(&thread_id, false);
         composer.recognize_chips(&known, false);
         composer.set_attachments(original.attachments.clone());
         self.pending_messages.edit = Some(Editing {
-            id: message.id,
+            id,
             at,
             original,
             held,
             began_with: composer.text().to_owned(),
             composer,
+            queued,
         });
         self.popover.clear_open();
         self.set_focus(Focus::Composer);
         effects
     }
 
-    /// Asks Steady to take back a message of the open Thread's that was sent. It is asked only once,
-    /// though what is to become of the message may change meanwhile.
-    fn take_back(&mut self, id: &ItemId, original: &Written, then: Then) -> Option<Effect> {
-        let thread_id = self.thread.as_ref()?.id.clone();
-        self.take_back_from(thread_id, id, original, then)
+    /// The ids of the messages in a Thread's queue.
+    fn queued_ids(&self, thread_id: &ThreadId) -> Vec<ItemId> {
+        let queue = self.index.queue(thread_id).into_iter();
+        let messages = queue.flat_map(|queue| &queue.messages);
+        messages.map(|message| message.id.clone()).collect()
     }
 
-    fn take_back_from(
-        &mut self,
-        thread_id: ThreadId,
-        id: &ItemId,
-        original: &Written,
-        then: Then,
-    ) -> Option<Effect> {
-        let mut asked = self.pending_messages.withdrawals.iter_mut();
-        if let Some(asked) = asked.find(|it| it.thread_id == thread_id && it.id == *id) {
-            asked.then = then;
-            return None;
-        }
-        self.pending_messages.withdrawals.push(Withdrawal {
-            thread_id: thread_id.clone(),
+    /// The new id of a message that a Stop has put back in the queue, which didn't have it when it
+    /// had these.
+    fn put_back_as(&self, thread_id: &ThreadId, text: &str, queued: &[ItemId]) -> Option<ItemId> {
+        let messages = &self.index.queue(thread_id)?.messages;
+        let is_it = |it: &&QueuedMessage| it.text == text && !queued.contains(&it.id);
+        messages.iter().find(is_it).map(|it| it.id.clone())
+    }
+
+    /// Asks Steady to take back a message of the open Thread's that was sent.
+    fn take_back(&mut self, id: &ItemId, original: &Written, then: Then) -> Option<Effect> {
+        let thread_id = self.thread.as_ref()?.id.clone();
+        let queued = self.queued_ids(&thread_id);
+        self.take_back_from(Withdrawal {
+            thread_id,
             id: id.clone(),
             original: original.clone(),
+            queued,
             then,
-        });
-        Some(Effect::Request(RequestBody::ThreadMessageWithdraw {
-            thread_id,
+        })
+    }
+
+    /// Takes back the message that is edited.
+    fn take_back_edited(&mut self, edit: &Editing, then: Then) -> Option<Effect> {
+        self.take_back_from(Withdrawal {
+            thread_id: self.thread.as_ref()?.id.clone(),
+            id: edit.id.clone(),
+            original: edit.original.clone(),
+            queued: edit.queued.clone(),
+            then,
+        })
+    }
+
+    /// Asks Steady for a message. It is asked only once, though what is to become of the message may
+    /// change meanwhile.
+    fn take_back_from(&mut self, withdrawal: Withdrawal) -> Option<Effect> {
+        let Withdrawal { thread_id, id, .. } = &withdrawal;
+        let mut asked = self.pending_messages.withdrawals.iter_mut();
+        if let Some(asked) = asked.find(|it| it.thread_id == *thread_id && it.id == *id) {
+            asked.then = withdrawal.then;
+            return None;
+        }
+        let body = RequestBody::ThreadMessageWithdraw {
+            thread_id: thread_id.clone(),
             item_id: id.clone(),
-        }))
+        };
+        self.pending_messages.withdrawals.push(withdrawal);
+        Some(Effect::Request(body))
     }
 
     /// Saves the edit, or cancels its message if nothing is left of the text.
@@ -569,28 +658,41 @@ impl App {
             edit.original.clone()
         };
         match edit.held {
-            Held::Queue if !is_changed => None,
+            Held::Queue | Held::Sent if !is_changed => None,
             Held::Queue => {
-                let thread = self.thread.as_mut()?;
-                thread.forget_sent(&edit.original.text);
-                thread.note_sent(&written.text);
-                let files = refs(&written.attachments);
-                let body = RequestBody::ThreadQueueEdit {
-                    thread_id: thread.id.clone(),
-                    item_id: edit.id,
-                    text: written.text.clone(),
-                    attachments: (files != refs(&edit.original.attachments)).then_some(files),
-                };
-                let saving = &mut self.pending_messages.saving;
-                saving.push((body.clone(), written));
-                Some(Effect::Request(body))
+                let thread_id = self.thread.as_ref()?.id.clone();
+                Some(self.save_in_queue(thread_id, edit.id, &edit.original, written))
             }
-            Held::Asked => self.take_back(&edit.id, &edit.original, Then::Send(written)),
+            Held::Sent | Held::Asked => self.take_back_edited(&edit, Then::Send(written)),
             Held::Here => {
                 let thread_id = self.thread.as_ref()?.id.clone();
                 Some(self.send_again(thread_id, written))
             }
         }
+    }
+
+    /// Has Steady change a message in a Thread's queue.
+    fn save_in_queue(
+        &mut self,
+        thread_id: ThreadId,
+        item_id: ItemId,
+        original: &Written,
+        written: Written,
+    ) -> Effect {
+        if let Some(thread) = self.thread.as_mut().filter(|it| it.id == thread_id) {
+            thread.forget_sent(&original.text);
+            thread.note_sent(&written.text);
+        }
+        let files = refs(&written.attachments);
+        let body = RequestBody::ThreadQueueEdit {
+            thread_id,
+            item_id,
+            text: written.text.clone(),
+            attachments: (files != refs(&original.attachments)).then_some(files),
+        };
+        let saving = &mut self.pending_messages.saving;
+        saving.push((body.clone(), written));
+        Effect::Request(body)
     }
 
     /// Sends a message that was taken back.
@@ -635,7 +737,7 @@ impl App {
                     item_id: edit.id,
                 }))
             }
-            Held::Asked => self.take_back(&edit.id, &edit.original, Then::Cancel),
+            Held::Sent | Held::Asked => self.take_back_edited(&edit, Then::Cancel),
             Held::Here => {
                 self.inform("Cancelled the message".to_owned());
                 None
@@ -674,14 +776,15 @@ impl App {
             return;
         };
         edit.restore_if_blank();
-        if edit.held == Held::Queue && !edit.is_changed() {
+        if matches!(edit.held, Held::Queue | Held::Sent) && !edit.is_changed() {
             self.pending_messages.edit = None;
             return;
         }
         if edit.held == Held::Asked {
-            let (id, original) = (edit.id.clone(), edit.original.clone());
-            // It was asked already.
-            let _ = self.take_back(&id, &original, Then::Nothing);
+            let mut asked = self.pending_messages.withdrawals.iter_mut();
+            if let Some(asked) = asked.find(|it| it.id == edit.id) {
+                asked.then = Then::Nothing;
+            }
         }
         self.keep_edit_as_draft();
     }
@@ -693,9 +796,15 @@ impl App {
         self.pending_messages.too_late = None;
     }
 
-    /// Puts the messages back that wait for Steady's settings, before `stead` quits.
-    pub(super) fn keep_undecided(&mut self) {
-        for (thread_id, written) in std::mem::take(&mut self.pending_messages.undecided) {
+    /// Puts the messages in their Drafts that wait for an answer to go out, before `stead` quits.
+    pub(super) fn keep_unsent(&mut self) {
+        let mut unsent = std::mem::take(&mut self.pending_messages.undecided);
+        for asked in &mut self.pending_messages.withdrawals {
+            if let Then::Send(written) = std::mem::replace(&mut asked.then, Then::Nothing) {
+                unsent.push((asked.thread_id.clone(), written));
+            }
+        }
+        for (thread_id, written) in unsent {
             self.put_in_draft(thread_id, written);
         }
     }
@@ -728,20 +837,25 @@ impl App {
             id: message.id.clone(),
             text: message.text.clone(),
             at,
+            is_cancelled: false,
         });
     }
 
     /// Moves the focus through the Pending messages. After the last one comes the composer.
     pub(super) fn step_pending(&mut self, action: Action) {
         let messages = self.pending_now();
-        let Some(at) = self.selected_at(&messages) else {
+        let Some(selected) = self.pending_messages.selected.as_ref() else {
             return;
         };
+        let place = self.selected_at(&messages);
+        let at = place.unwrap_or(selected.at.min(messages.len().saturating_sub(1)));
         let to = match action {
+            // It is gone, so this is the next one already.
+            Action::SelectNext if place.is_none() => at,
             Action::SelectNext => at + 1,
             Action::SelectPrevious => at.saturating_sub(1),
             Action::SelectFirst => 0,
-            _ => messages.len() - 1,
+            _ => messages.len().saturating_sub(1),
         };
         match messages.get(to) {
             Some(message) => self.select_pending(message, to),
@@ -749,14 +863,12 @@ impl App {
         }
     }
 
-    /// Where the selected message is among these, whose id may be a new one. Once it is gone, that is
-    /// where it was.
+    /// Where the selected message is among these, whose id may be a new one.
     fn selected_at(&self, messages: &[PendingMessage]) -> Option<usize> {
         let selected = self.pending_messages.selected.as_ref()?;
-        let last = messages.len().checked_sub(1)?;
         let same_id = messages.iter().position(|it| it.id == selected.id);
         let same_text = || messages.iter().position(|it| it.text == selected.text);
-        Some(same_id.or_else(same_text).unwrap_or(selected.at.min(last)))
+        same_id.or_else(same_text)
     }
 
     fn selected_pending(&self) -> Option<(usize, Vec<PendingMessage>)> {
@@ -793,6 +905,9 @@ impl App {
     }
 
     fn cancel_pending(&mut self, message: PendingMessage) -> Option<Effect> {
+        if let Some(selected) = &mut self.pending_messages.selected {
+            selected.is_cancelled = true;
+        }
         match message.state {
             PendingState::Editing => {
                 let edit = self.pending_messages.edit.take()?;
@@ -804,11 +919,8 @@ impl App {
             }
             PendingState::Queued => {}
             _ => {
-                let original = Written {
-                    text: message.text,
-                    attachments: message.attachments,
-                };
-                return self.take_back(&message.id, &original, Then::Cancel);
+                let id = message.id.clone();
+                return self.take_back(&id, &Written::from(message), Then::Cancel);
             }
         }
         self.forget_sent_message(&message.text);
@@ -884,19 +996,19 @@ impl App {
     }
 
     /// Which way the other way is for a message that is sent now.
-    pub(super) fn other_way(&self) -> OtherWay {
+    pub(super) fn other_way(&self) -> Way {
         let view = self.view();
         if view.is_question_open() {
-            OtherWay::Queue
+            Way::Queue
         } else if !matches!(
             view.status,
             ThreadStatus::Working | ThreadStatus::Interrupting
         ) {
-            OtherWay::Same
+            Way::Usual
         } else if view.can(STEER) || view.capabilities().is_empty() {
-            OtherWay::Opposite
+            Way::Opposite
         } else {
-            OtherWay::Interrupt
+            Way::Interrupt
         }
     }
 
@@ -953,13 +1065,35 @@ impl App {
                 _,
             ) if is_gone => {
                 let written = saved.unwrap_or_default();
-                let then = Then::Send(written.clone());
-                let effect = self.take_back_from(thread_id, &item_id, &written, then);
+                let is_open = self.view().open_thread() == Some(&thread_id);
+                let edit = self.pending_messages.edit.as_mut();
+                // Another edit goes on from what this one wrote.
+                let then = match edit.filter(|edit| is_open && edit.id == item_id) {
+                    Some(edit) => {
+                        edit.held = Held::Asked;
+                        Then::Edit
+                    }
+                    None => Then::Send(written.clone()),
+                };
+                let queued = self.queued_ids(&thread_id);
+                let effect = self.take_back_from(Withdrawal {
+                    thread_id,
+                    id: item_id,
+                    original: written,
+                    queued,
+                    then,
+                });
                 return effect.into_iter().collect();
             }
             (RequestBody::ThreadQueueCancel { thread_id, item_id }, _) if is_gone => {
-                let original = Written::default();
-                let effect = self.take_back_from(thread_id, &item_id, &original, Then::Cancel);
+                let queued = self.queued_ids(&thread_id);
+                let effect = self.take_back_from(Withdrawal {
+                    thread_id,
+                    id: item_id,
+                    original: Written::default(),
+                    queued,
+                    then: Then::Cancel,
+                });
                 return effect.into_iter().collect();
             }
             (RequestBody::ThreadQueueSendNow { .. }, _) if is_gone => {
@@ -1008,7 +1142,12 @@ impl App {
     ) -> Option<Effect> {
         let mut asked = self.pending_messages.withdrawals.iter();
         let at = asked.position(|it| it.thread_id == *thread_id && it.id == *id)?;
-        let Withdrawal { original, then, .. } = self.pending_messages.withdrawals.remove(at);
+        let Withdrawal {
+            original,
+            queued,
+            then,
+            ..
+        } = self.pending_messages.withdrawals.remove(at);
         let is_open = self.view().open_thread() == Some(thread_id);
         let refusal = match outcome {
             Outcome::Result(ResponseBody::ThreadMessageWithdrawn {
@@ -1017,17 +1156,32 @@ impl App {
                 if is_open {
                     self.forget_sent_message(&original.text);
                 }
-                match then {
-                    Then::Edit => {
+                // A Stop may have been first, which has put it back in the queue.
+                let copy = self.put_back_as(thread_id, &original.text, &queued);
+                match (then, copy) {
+                    (Then::Edit, copy) => {
                         if let Some(edit) = &mut self.pending_messages.edit {
-                            edit.held = Held::Here;
+                            match copy {
+                                Some(copy) => edit.follow_into_queue(copy, original),
+                                None => edit.held = Held::Here,
+                            }
                         }
                     }
-                    Then::Send(written) => {
+                    (Then::Send(written), Some(copy)) => {
+                        let thread_id = thread_id.clone();
+                        return Some(self.save_in_queue(thread_id, copy, &original, written));
+                    }
+                    (Then::Send(written), None) => {
                         return Some(self.send_again(thread_id.clone(), written));
                     }
-                    Then::Cancel => self.inform("Cancelled the message".to_owned()),
-                    Then::Nothing => {}
+                    (Then::Cancel, Some(copy)) => {
+                        return Some(Effect::Request(RequestBody::ThreadQueueCancel {
+                            thread_id: thread_id.clone(),
+                            item_id: copy,
+                        }));
+                    }
+                    (Then::Cancel, None) => self.inform("Cancelled the message".to_owned()),
+                    (Then::Nothing, _) => {}
                 }
                 return None;
             }
@@ -1098,99 +1252,82 @@ impl App {
         effect.into_iter().collect()
     }
 
-    /// Takes back the message that is edited once it has left the queue, or keeps the edit as the
-    /// Draft if it is too late for that.
+    /// Takes back the message that is edited once that has changed it, or keeps the edit as the Draft
+    /// if it is too late for that.
     fn follow_edited(&mut self) -> Option<Effect> {
-        self.pending_messages.edit.as_ref()?;
-        let editing = |it: &PendingMessage| it.state == PendingState::Editing;
-        let place = self.pending_now().iter().position(editing);
+        let place = place_of_edited(&self.pending_now());
         let edit = self.pending_messages.edit.as_mut()?;
         edit.at = place.unwrap_or(edit.at);
-        let item = self.thread.as_ref()?.items.get(&edit.id)?;
-        if edit.held != Held::Queue {
+        if matches!(edit.held, Held::Asked | Held::Here) {
             return None;
         }
-        let (id, original) = (edit.id.clone(), edit.original.clone());
+        let thread = self.thread.as_ref()?;
+        let item = thread.items.get(&edit.id)?;
         if item.turn_id.is_some() {
+            let (id, original) = (edit.id.clone(), edit.original.clone());
             self.keep_edit_as_draft();
             self.say_too_late(&id, original);
             self.inform("The agent has read the message; your edit is in the Draft".to_owned());
             return None;
         }
+        edit.held = Held::Sent;
+        if let ItemKind::UserMessage {
+            withdrawn: true, ..
+        } = item.kind
+        {
+            let (text, queued) = (edit.original.text.clone(), edit.queued.clone());
+            let thread_id = thread.id.clone();
+            // The queue may say so a little later.
+            let copy = self.put_back_as(&thread_id, &text, &queued)?;
+            let edit = self.pending_messages.edit.as_mut()?;
+            edit.follow_into_queue(copy, edit.original.clone());
+            return None;
+        }
+        if !edit.is_changed() {
+            return None;
+        }
         edit.held = Held::Asked;
-        self.take_back(&id, &original, Then::Edit)
+        let withdrawal = Withdrawal {
+            thread_id: thread.id.clone(),
+            id: edit.id.clone(),
+            original: edit.original.clone(),
+            queued: edit.queued.clone(),
+            then: Then::Edit,
+        };
+        self.take_back_from(withdrawal)
     }
 
     /// Keeps the focus on the selected message under its new id, or on the one in its place. Without
     /// any left, the composer gets it.
-    fn follow_selected(&mut self) {
+    pub(super) fn follow_selected(&mut self) {
         if self.focus != Focus::Pending {
             self.pending_messages.selected = None;
             return;
         }
         let messages = self.pending_now();
-        match self.selected_at(&messages) {
-            Some(at) => {
-                let message = &messages[at];
-                self.pending_messages.selected = Some(Selected {
-                    id: message.id.clone(),
-                    text: message.text.clone(),
-                    at,
-                });
-            }
-            None => self.set_focus(Focus::Composer),
-        }
+        let Some(selected) = self.pending_messages.selected.clone() else {
+            return self.set_focus(Focus::Composer);
+        };
+        let item = self
+            .thread
+            .as_ref()
+            .and_then(|it| it.items.get(&selected.id));
+        let is_read = item.is_some_and(|item| item.turn_id.is_some());
+        let last = messages.len().checked_sub(1);
+        let at = match (self.selected_at(&messages), last) {
+            (Some(at), _) => at,
+            (None, None) => return self.set_focus(Focus::Composer),
+            (None, Some(last)) if is_read || selected.is_cancelled => selected.at.min(last),
+            // It is on its way from the queue into the log, or back. Until it is there, no key acts
+            // on another one.
+            (None, Some(_)) => return,
+        };
+        let message = &messages[at];
+        self.pending_messages.selected = Some(Selected {
+            is_cancelled: selected.is_cancelled && message.id == selected.id,
+            id: message.id.clone(),
+            text: message.text.clone(),
+            at,
+        });
     }
-}
-
-/// What names these files in a request.
-fn refs(files: &[StoredAttachment]) -> Vec<ContentRef> {
-    files.iter().map(|file| file.content_ref.clone()).collect()
-}
-
-/// Where the user's messages are that were sent and that the agent hasn't read. One that was sent
-/// while nothing went on isn't among them: it starts a Turn, so it is a part of the conversation at
-/// once.
-pub(crate) fn unread_messages(items: &[Item]) -> Vec<usize> {
-    let mut unread = Vec::new();
-    let mut is_running = false;
-    let mut waits = false;
-    let mut started: HashSet<&TurnId> = HashSet::new();
-    // The Turn of an earlier message that hadn't started yet when that was sent.
-    let mut due: Option<&TurnId> = None;
-    for (at, item) in items.iter().enumerate() {
-        if item.scope.is_some() || item.origin != Origin::Live {
-            continue;
-        }
-        match &item.kind {
-            ItemKind::TurnStarted { .. } => {
-                is_running = true;
-                due = due.filter(|due| Some(*due) != item.turn_id.as_ref());
-                started.extend(&item.turn_id);
-            }
-            ItemKind::TurnFinished { .. } => is_running = false,
-            ItemKind::UserMessage {
-                withdrawn: false,
-                sender,
-                ..
-            } if item.rewound_by.is_none() => match &item.turn_id {
-                Some(turn) => {
-                    if !is_running && !started.contains(turn) {
-                        due = Some(turn);
-                    }
-                }
-                None => {
-                    if sender.is_none() && (is_running || waits || due.is_some()) {
-                        unread.push(at);
-                    }
-                    waits = true;
-                }
-            },
-            ItemKind::UserMessage { .. } => {}
-            // The start of the Turn that runs may not be loaded.
-            _ if started.is_empty() => is_running |= item.turn_id.is_some(),
-            _ => {}
-        }
-    }
-    unread
 }

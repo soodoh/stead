@@ -9,7 +9,6 @@ use stead_protocol::thread_log::{
     Item, ItemId, ItemKind, ItemStatus, NoticeLevel, Origin, SubagentId, TurnId, TurnOutcome,
 };
 
-use crate::app::pending::unread_messages;
 use crate::config::{
     CommandOutput, Conversation as Settings, FinishedTurns, Messages, Subagents, Thinking,
     ToolCalls,
@@ -416,7 +415,7 @@ impl<'a> Turn<'a> {
         let is_own = item.turn_id.as_ref() == self.id;
         match &item.kind {
             ItemKind::TurnStarted { .. } => item.scope.is_some(),
-            // A Pending message shows where it was sent, though a later Turn may take it.
+            // A message shows where it was sent, though a later Turn may have taken it.
             ItemKind::UserMessage { .. } => self.finished.is_none(),
             _ => is_own || item.turn_id.is_none() && self.finished.is_none(),
         }
@@ -945,6 +944,53 @@ pub(crate) fn running_turn(items: &[Item], is_cut: bool) -> Option<usize> {
         // It began before what is held, and nothing here has ended it.
         None => (is_cut && items.iter().any(|item| item.turn_id.is_some())).then_some(0),
     }
+}
+
+/// Where the user's messages are that were sent and that the agent hasn't read. One that was sent
+/// while nothing went on isn't among them: it starts a Turn, so it is a part of the conversation at
+/// once.
+pub(crate) fn unread_messages(items: &[Item]) -> Vec<usize> {
+    let mut unread = Vec::new();
+    let mut is_running = false;
+    let mut waits = false;
+    let mut started: HashSet<&TurnId> = HashSet::new();
+    // The Turn of an earlier message that hadn't started yet when that was sent.
+    let mut due: Option<&TurnId> = None;
+    for (at, item) in items.iter().enumerate() {
+        if item.scope.is_some() || item.origin != Origin::Live {
+            continue;
+        }
+        match &item.kind {
+            ItemKind::TurnStarted { .. } => {
+                is_running = true;
+                due = due.filter(|due| Some(*due) != item.turn_id.as_ref());
+                started.extend(&item.turn_id);
+            }
+            ItemKind::TurnFinished { .. } => is_running = false,
+            ItemKind::UserMessage {
+                withdrawn: false,
+                sender,
+                ..
+            } if item.rewound_by.is_none() => match &item.turn_id {
+                Some(turn) => {
+                    if !is_running && !started.contains(turn) {
+                        due = Some(turn);
+                    }
+                }
+                None => {
+                    if sender.is_none() && (is_running || waits || due.is_some()) {
+                        unread.push(at);
+                    }
+                    waits = true;
+                }
+            },
+            ItemKind::UserMessage { .. } => {}
+            // The start of the Turn that runs may not be loaded.
+            _ if started.is_empty() => is_running |= item.turn_id.is_some(),
+            _ => {}
+        }
+    }
+    unread
 }
 
 /// What the agent did after the thought at `at`, which ended it.

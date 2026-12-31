@@ -21,8 +21,8 @@ C-Space C-Space         Send the prefix key itself
 C-Space d               Quit; Steady keeps running
 C-Space S               Start Steady after it stopped on request
 C-Space q               Send the other way, queue or steer
-C-Space u               Edit a pending message, the newest first
-C-Space U               Edit a newer one, or go back to the Draft
+C-Space u               Edit a Pending message, the newest first
+C-Space U               Edit a newer Pending message, or the Draft
 C-Space t               Show or hide the conversation's terminal Pane
 A-v, C-Space %          Split, or open the conversation's Pane, beside
 A-s, C-Space "          Split, or open the conversation's Pane, below
@@ -83,8 +83,8 @@ C-w w                   Focus the next region
 Space a                 What the conversation shows
 i                       Write in the composer
 A-Enter, C-Enter        Send the other way, queue or steer
-A-Up                    Edit a pending message, the newest first
-A-Down                  Edit a newer one, or go back to the Draft
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
 S-Tab                   Cycle supervised, accept edits and plan
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
@@ -115,13 +115,13 @@ s                       Steer the Subagent
 C-w w                   Focus the next region
 i, Esc                  Write in the composer
 A-Enter, C-Enter        Send the other way, queue or steer
-A-Up                    Edit a pending message, the newest first
-A-Down                  Edit a newer one, or go back to the Draft
-e, Enter                Edit the pending message
-d                       Cancel the pending message
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
+e, Enter                Edit the selected Pending message
+d                       Cancel the Pending message
 J                       Move the queued message down
 K                       Move the queued message up
-!                       Send the pending message now
+!                       Send the Pending message now
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
@@ -201,8 +201,8 @@ Enter                   Send the message
 C-j, S-Enter            New line
 Esc                     NORMAL mode
 A-Enter, C-Enter        Send the other way, queue or steer
-A-Up                    Edit a pending message, the newest first
-A-Down                  Edit a newer one, or go back to the Draft
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit
@@ -213,9 +213,9 @@ C-w w                   Focus the next region
 Enter                   Send the message
 Esc                     Focus the conversation
 A-Enter, C-Enter        Send the other way, queue or steer
-A-Up                    Edit a pending message, the newest first
-A-Down                  Edit a newer one, or go back to the Draft
-Q                       Select a pending message
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
+Q                       Select a Pending message
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit

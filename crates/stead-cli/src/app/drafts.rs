@@ -449,6 +449,6 @@ impl App {
 }
 
 /// What names these files in a request.
-fn refs(files: &[StoredAttachment]) -> Vec<ContentRef> {
+pub(super) fn refs(files: &[StoredAttachment]) -> Vec<ContentRef> {
     files.iter().map(|file| file.content_ref.clone()).collect()
 }
