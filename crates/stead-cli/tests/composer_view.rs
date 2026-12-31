@@ -347,6 +347,7 @@ fn a_message_that_steady_refuses_comes_back_and_is_no_sent_one() {
     let refusal = Outcome::Error(RequestError {
         code: ErrorCode::UnknownThread,
         message: "no".to_owned(),
+        details: None,
     });
     steady.respond(send("one"), refusal);
     accept_all(&steady);
@@ -556,6 +557,7 @@ fn a_draft_that_steady_refuses_stays_and_is_tried_again_once_it_changes() {
     let refusal = Outcome::Error(RequestError {
         code: ErrorCode::InvalidMessage,
         message: "the disk is full".to_owned(),
+        details: None,
     });
     steady.respond(set_draft(THREAD, "one"), refusal);
     accept_all(&steady);
@@ -582,6 +584,7 @@ fn a_save_that_changes_nothing_at_steady_keeps_no_other_device_out() {
         let refusal = Outcome::Error(RequestError {
             code: ErrorCode::InvalidMessage,
             message: "too long".to_owned(),
+            details: None,
         });
         steady.respond(set_draft(THREAD, text), refusal);
     };
@@ -629,6 +632,7 @@ fn a_refused_save_does_not_hide_that_the_next_one_changed_nothing() {
     let refusal = Outcome::Error(RequestError {
         code: ErrorCode::InvalidMessage,
         message: "too long".to_owned(),
+        details: None,
     });
     steady.respond(set_draft(THREAD, "bc"), refusal);
     accept_all(&steady);
@@ -780,6 +784,7 @@ fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
             let refusal = Outcome::Error(RequestError {
                 code: ErrorCode::InvalidMessage,
                 message: "too long".to_owned(),
+                details: None,
             });
             steady.respond(set_draft(THREAD, saves[0]), refusal);
         }
@@ -887,6 +892,7 @@ fn a_remote_change_matching_a_save_does_not_misattribute_later_answers() {
                 return Some(Outcome::Error(RequestError {
                     code: ErrorCode::InvalidMessage,
                     message: "too long".to_owned(),
+                    details: None,
                 }));
             }
         }
@@ -1579,6 +1585,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
             },
             RequestBody::ThreadFreshSession {
                 thread_id: ThreadId::new(THREAD),
+                on_background_work: None,
             },
         ]
     );
@@ -2042,6 +2049,7 @@ fn refused_thread_send_and_subagent_send_restore_chips() {
         RequestBody::ThreadSend { .. } => Some(Outcome::Error(RequestError {
             code: ErrorCode::InvalidMessage,
             message: "refused".to_owned(),
+            details: None,
         })),
         _ => None,
     });
@@ -2122,6 +2130,7 @@ fn cross_subagent_view_refusals_and_remote_draft_restore_chips() {
             Some(Outcome::Error(RequestError {
                 code: ErrorCode::InvalidMessage,
                 message: "refused".to_owned(),
+                details: None,
             }))
         }
         _ => None,

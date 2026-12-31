@@ -606,6 +606,7 @@ impl App {
                 let thread_id = self.thread.as_ref()?.id.clone();
                 Some(vec![Effect::Request(RequestBody::ThreadFreshSession {
                     thread_id,
+                    on_background_work: None,
                 })])
             }
             _ => None,

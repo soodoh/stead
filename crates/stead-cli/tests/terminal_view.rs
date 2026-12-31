@@ -436,6 +436,7 @@ fn a_refused_attach_says_why_until_the_terminal_changes() {
         RequestError {
             code: ErrorCode::TerminalNotAttachable,
             message: "its holder is too old".to_owned(),
+            details: None,
         },
     );
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
@@ -1208,6 +1209,7 @@ fn stopping_a_terminal_that_is_gone_already_says_nothing() {
             Outcome::Error(RequestError {
                 code: ErrorCode::UnknownTerminal,
                 message: "there is no such Terminal".to_owned(),
+                details: None,
             })
         })
     });

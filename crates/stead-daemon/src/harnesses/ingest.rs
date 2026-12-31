@@ -14,10 +14,11 @@ use stead_harness::{
 use stead_holder::paths::HolderId;
 use stead_holder::spool::{LinkId, Seq};
 use stead_protocol::quota::{QuotaSource, QuotaWindow};
-use stead_protocol::thread::ThreadState;
+use stead_protocol::thread::{BackgroundWork, BackgroundWorkKind, ThreadState};
 use stead_protocol::thread_log::{
-    EntryBody, HandoffReason, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, Origin,
-    Patch, ThreadId, TurnId, TurnOutcome,
+    EntryBody, HandoffReason, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind,
+    NoticeLevel as LogNoticeLevel, Origin, Patch, SteadReason, SteadReasonKind, ThreadId, TurnId,
+    TurnOutcome,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -45,6 +46,8 @@ use crate::mapper::{
 use crate::model_options::{Report, SetBackBy, Settled, Situation};
 use crate::notifications::{NotificationFact, turns};
 use crate::profile::Profiles;
+use crate::threads::messages::attach_notes;
+use crate::threads::stead_messages::{self, SteadMessage};
 use crate::threads::{index, queue};
 use crate::{handoff, model_options, random, usage_limits};
 
@@ -349,6 +352,7 @@ fn record_events_with_checkpoints(
     for event in events {
         let turn_was_owner = state.is_owner_turn();
         let work_before = turns::Work::of(&state);
+        let had_work = state.has_reported_background_work();
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
@@ -360,7 +364,15 @@ fn record_events_with_checkpoints(
                 TurnOutcome::Interrupted { .. } => {}
             }
         }
-        if has_completed {
+        let has_work = state.has_reported_background_work();
+        if had_work && !has_work {
+            state.background_work_ended(now);
+        }
+        // A completed Turn isn't over yet while work runs whose loss would continue it.
+        if (has_completed || (had_work && !state.is_in_turn()))
+            && !(state.has_reported_background_agents()
+                || has_work && threads::resume_any_lost_work(tx, thread_id)?)
+        {
             threads::set_recoveries(tx, thread_id, 0)?;
         }
         if has_failed {
@@ -448,7 +460,12 @@ fn record_events_with_checkpoints(
                 harness_sessions::set_resumable(tx, thread_id)?;
             }
             EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {
-                harness_sessions::follow(tx, thread_id, to, state.is_in_turn())?;
+                let start = if *cause == SwitchCause::FreshSession {
+                    SessionStart::Fresh
+                } else {
+                    SessionStart::Harness
+                };
+                harness_sessions::follow_as(tx, thread_id, start, to, state.is_in_turn())?;
                 is_record_changed = true;
             }
             _ => {}
@@ -486,6 +503,10 @@ fn record_events_with_checkpoints(
     }
     ids.check()?;
     save(tx, thread_id, &state)?;
+    if !process_ending && crate::threads::settle_pending_switch(tx, thread_id, profiles, now)? {
+        is_record_changed = true;
+        state = harness_sessions::mapping(tx, thread_id)?;
+    }
     // Most batches only stream text while Working, which isn't in the record.
     let published = is_record_changed
         || state_before != Some(state.thread_state())
@@ -662,6 +683,19 @@ fn apply_updates(
         outbox::push(tx, thread_id, &command)?;
     }
     queue::put_back(tx, thread_id, &updates.requeued, now)?;
+    if !updates.requeued_notes.is_empty() {
+        let archived = threads::is_archived(tx, thread_id)?;
+        for note_id in &updates.requeued_notes {
+            if archived {
+                db_stead_messages::drop_item(tx, thread_id, note_id)?;
+            } else {
+                db_stead_messages::put_back(tx, thread_id, note_id)?;
+            }
+        }
+    }
+    for note_id in &updates.confirmed_notes {
+        db_stead_messages::drop_item(tx, thread_id, note_id)?;
+    }
     if updates.withdrawal_settled {
         tx.withdrawal_settled();
     }
@@ -731,6 +765,7 @@ fn can_accept_suggested_reply(
         .as_ref()
         .is_some_and(|process| process.stale)
         || session.pending_rewind.is_some()
+        || harness_sessions::mapping(tx, thread_id)?.has_pending_fresh_session()
     {
         return Ok(false);
     }
@@ -1066,6 +1101,29 @@ fn settle(
     let work_before = turns::Work::of(&state);
     let had_open_requests = state.has_open_requests();
     let was_stopping = state.is_stopping();
+    let lost_work: Vec<BackgroundWork> = state.reported_background_work().to_vec();
+    let had_pending_fresh = state.has_pending_fresh_session();
+    let is_archived = threads::is_archived(tx, thread_id)?;
+    let next_session_before = threads::next_session(tx, thread_id)?;
+    let is_fresh_stop = next_session_before == Some(SessionStart::Fresh);
+    // The user went back to before what the agent would go on with.
+    let is_rewind = matches!(
+        next_session_before,
+        Some(SessionStart::Handoff {
+            reason: HandoffReason::Rewind
+        })
+    );
+    let is_stopped_by_user = was_stopping || is_fresh_stop;
+    let has_lost_work = !lost_work.is_empty()
+        && !is_archived
+        && !matches!(end, ProcessEnd::NeverStarted | ProcessEnd::NeverCameUp);
+    let has_lost_agents = state.has_reported_background_agents();
+    let resume_any_lost_work = has_lost_work && threads::resume_any_lost_work(tx, thread_id)?;
+    let lost_work_resumes = has_lost_work
+        && !is_stopped_by_user
+        && !is_rewind
+        && !had_pending_fresh
+        && (has_lost_agents || resume_any_lost_work);
     let (keep, outcome) = if was_stopping && end != ProcessEnd::NeverStarted {
         // However it ended, the user wanted it to. What was in its outbox then is gone already.
         (Keep::Everything, interrupted(InterruptReason::User))
@@ -1094,16 +1152,19 @@ fn settle(
     let kept = outbox::settle(tx, thread_id, keep)?;
     let given_up: Vec<ItemId> = state.given_up(&kept).cloned().collect();
     let mut ids = Ids::new(now);
-    let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
-    let goes_on = can_go_on
-        && mapped.entries.iter().any(|entry| {
-            matches!(
-                entry.turn_outcome(),
-                Some(TurnOutcome::Interrupted {
-                    reason: InterruptReason::HolderLost | InterruptReason::SteadyRestart
-                })
-            )
-        });
+    let mut mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
+    let turn_interrupted_by_loss = mapped.entries.iter().any(|entry| {
+        matches!(
+            entry.turn_outcome(),
+            Some(TurnOutcome::Interrupted {
+                reason: InterruptReason::HolderLost | InterruptReason::SteadyRestart
+            })
+        )
+    });
+    let goes_on = can_go_on && (turn_interrupted_by_loss || lost_work_resumes);
+    if goes_on && !turn_interrupted_by_loss {
+        mapped.state.mark_interrupted();
+    }
     let failed_in_settle = mapped
         .entries
         .iter()
@@ -1116,16 +1177,6 @@ fn settle(
         turns::forget(tx, thread_id)?;
     }
     let lost_hold = turns::work_lost(tx, thread_id, work_before, had_open_requests)?;
-    if failed_in_settle || lost_hold.is_some() {
-        let reason = problem
-            .map(str::to_owned)
-            .or_else(|| lost_hold.map(|lost| lost.reason().to_owned()));
-        tx.notify(NotificationFact::ThreadFailed {
-            thread_id: thread_id.clone(),
-            reason,
-            at: now,
-        });
-    }
     append_with_checkpoints(
         tx,
         thread_id,
@@ -1135,6 +1186,21 @@ fn settle(
         &mut ids,
         now,
     )?;
+    if has_lost_work {
+        let level = if is_stopped_by_user {
+            LogNoticeLevel::Info
+        } else {
+            LogNoticeLevel::Warning
+        };
+        let text = lost_work_notice(&lost_work, is_stopped_by_user);
+        crate::threads::add_item(
+            tx,
+            thread_id,
+            current_session.index,
+            ItemKind::Notice { level, text },
+            now,
+        )?;
+    }
     ids.check()?;
     apply_updates(
         tx,
@@ -1146,6 +1212,9 @@ fn settle(
         now,
     )?;
     save(tx, thread_id, &mapped.state)?;
+    if had_pending_fresh && threads::next_session(tx, thread_id)?.is_none() {
+        threads::set_next_session(tx, thread_id, Some(SessionStart::Fresh))?;
+    }
     if matches!(current_session.start, Some(SessionStart::Fork { .. }))
         && !current_session.resumable
         && end == ProcessEnd::Exited
@@ -1155,16 +1224,96 @@ fn settle(
         handoff::start_fork_fallback(tx, thread_id, now)?;
     }
     handoff::start_next_session(tx, thread_id, now)?;
+    if !is_archived {
+        crate::threads::apply_pending_switch(tx, thread_id, profiles, now)?;
+    }
     if end == ProcessEnd::NeverStarted {
         // The queued messages would fail to start it too, one after another.
         queue::hold(tx, thread_id, now)?;
     }
-    index::publish(tx, thread_id, profiles, now)?;
-    if goes_on {
-        recovery::go_on(tx, thread_id, &given_up, profiles, now)?;
+    let resumed = if goes_on {
+        recovery::go_on(tx, thread_id, &given_up, profiles, now)?
+    } else {
+        false
+    };
+    // The agent of a Fresh session knows nothing of the work.
+    if has_lost_work && !is_fresh_stop {
+        let note = SteadMessage {
+            reasons: vec![SteadReason {
+                kind: SteadReasonKind::LostBackgroundWork,
+                threads: Vec::new(),
+            }],
+            text: lost_work_note(&lost_work, was_stopping),
+        };
+        stead_messages::queue_note(tx, thread_id, note)?;
+        if !resumed {
+            attach_notes(tx, thread_id, now)?;
+        }
     }
+    // A Thread that goes on by itself hasn't failed yet.
+    if (failed_in_settle || lost_hold.is_some()) && !resumed {
+        let reason = problem
+            .map(str::to_owned)
+            .or_else(|| lost_hold.map(|lost| lost.reason().to_owned()));
+        tx.notify(NotificationFact::ThreadFailed {
+            thread_id: thread_id.clone(),
+            reason,
+            at: now,
+        });
+    }
+    index::publish(tx, thread_id, profiles, now)?;
     let state = harness_sessions::mapping(tx, thread_id)?;
     queue::advance(tx, thread_id, &state, profiles, now)
+}
+
+/// How much of the description of each lost entry the user and the agent are told.
+const MAX_LISTED_CHARS: usize = 200;
+
+/// `text` on one line and cut to [`MAX_LISTED_CHARS`], since a command can be a whole script.
+fn one_line(text: &str) -> String {
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = line.char_indices().nth(MAX_LISTED_CHARS) {
+        line.truncate(end);
+        line.push('…');
+    }
+    line
+}
+
+/// Formats the bullet list of Background work entries that ended with a Harness process.
+fn describe_background_work(entries: &[BackgroundWork]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            let kind = match entry.kind {
+                BackgroundWorkKind::Command => "command",
+                BackgroundWorkKind::Monitor => "monitor",
+                BackgroundWorkKind::Subagent => "subagent",
+                _ => "background work",
+            };
+            format!("- {kind}: {}", one_line(&entry.description))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats the Thread log `notice` listing the Background work that stopped.
+fn lost_work_notice(entries: &[BackgroundWork], was_stopping: bool) -> String {
+    let list = describe_background_work(entries);
+    if was_stopping {
+        format!("Background work stopped by the user:\n{list}")
+    } else {
+        format!("Background work stopped when the Harness process ended:\n{list}")
+    }
+}
+
+/// Formats the short Stead note telling the agent which Background work stopped.
+fn lost_work_note(entries: &[BackgroundWork], was_stopping: bool) -> String {
+    let list = describe_background_work(entries);
+    if was_stopping {
+        format!("The user stopped the following background work:\n{list}")
+    } else {
+        format!("The following background work stopped when the Harness process ended:\n{list}")
+    }
 }
 
 /// Whether an unscoped adapter notice reports that a live native Rewind failed or could not be
@@ -1738,6 +1887,7 @@ mod tests {
                 adapter_state: adapter.save_state().unwrap(),
                 runs_with: None,
                 stale: false,
+                replace_now: false,
             };
             let key = profiles.continuation_key(&profiles.find("claude").unwrap());
             harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
@@ -1943,6 +2093,7 @@ mod tests {
                         adapter_state: adapter.save_state().unwrap(),
                         runs_with: Some(RunsWith::of(&thread, &profile)),
                         stale: false,
+                        replace_now: false,
                     };
                     let key = current.continuation_key(&profile);
                     harness_sessions::start_process(
@@ -1970,6 +2121,7 @@ mod tests {
                             profile: Some("pi_b".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         &current,
                         at(1_500),
                     )
@@ -2022,6 +2174,7 @@ mod tests {
                             profile: Some("pi_a".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         &current,
                         at(2_500),
                     )
@@ -2039,7 +2192,7 @@ mod tests {
         );
         let current = profiles.current();
         let agenda = database
-            .read(|c| replacement::agenda(c, &thread_id, &current))
+            .read(|c| replacement::agenda(c, &thread_id, &current, at(1_000)))
             .unwrap();
         assert_eq!(agenda.replacement, Replacement::Now);
 
@@ -2048,7 +2201,7 @@ mod tests {
             .write({
                 let thread_id = thread_id.clone();
                 let current = profiles.current();
-                move |tx| requests::start_fresh_session(tx, &thread_id, &current, at(3_000))
+                move |tx| requests::start_fresh_session(tx, &thread_id, None, &current, at(3_000))
             })
             .unwrap();
         assert!(matches!(fresh, Outcome::Result(_)));
@@ -2135,7 +2288,7 @@ mod tests {
                 // Cancel via `thread_fresh_session`: `take_back` fails because `given = 1`, so
                 // `probe.cancelled = true` and `Command::Interrupt` is pushed to `outbox`.
                 let fresh = fixture.write(|tx, thread_id, profiles| {
-                    requests::start_fresh_session(tx, thread_id, profiles, at(2_000))
+                    requests::start_fresh_session(tx, thread_id, None, profiles, at(2_000))
                 });
                 assert_eq!(
                     fresh,
@@ -2145,7 +2298,7 @@ mod tests {
                 let current = fixture.profiles.current();
                 let agenda = fixture
                     .database
-                    .read(|c| replacement::agenda(c, &fixture.thread_id, &current))
+                    .read(|c| replacement::agenda(c, &fixture.thread_id, &current, at(1_000)))
                     .unwrap();
                 assert_eq!(agenda.replacement, Replacement::Now);
             } else {
@@ -2401,6 +2554,7 @@ mod tests {
                             &thread, &claude,
                         )),
                         stale: false,
+                        replace_now: false,
                     };
                     let key = profiles.continuation_key(&claude);
                     harness_sessions::start_process(
@@ -2496,6 +2650,7 @@ mod tests {
                             profile: Some("alt".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         profiles,
                         at(2_100),
                     )
@@ -3391,6 +3546,7 @@ mod tests {
                     adapter_state,
                     runs_with: None,
                     stale: false,
+                    replace_now: false,
                 };
                 let key = profiles.continuation_key(&profiles.find("claude").unwrap());
                 harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
@@ -3486,6 +3642,7 @@ mod tests {
                     adapter_state,
                     runs_with: None,
                     stale: false,
+                    replace_now: false,
                 };
                 let key = profiles.continuation_key(&profiles.find("claude").unwrap());
                 harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
@@ -3707,6 +3864,7 @@ mod tests {
                     adapter_state,
                     runs_with: None,
                     stale: false,
+                    replace_now: false,
                 };
                 let key = profiles.continuation_key(&profiles.find("claude").unwrap());
                 harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
@@ -4242,5 +4400,288 @@ mod tests {
         assert_eq!(stored, None);
         assert!(rec.get("suggested_reply").is_none(), "{rec}");
         assert_no_suggested_reply_in_index_changes(&fixture, seq_before);
+    }
+
+    #[test]
+    fn fresh_session_stop_exit_race_never_resumes_and_waiting_for_reset_does_not_mark_interrupted()
+    {
+        use stead_harness::{
+            BackgroundWork as HarnessBg, BackgroundWorkId as HarnessBgId,
+            BackgroundWorkKind as HarnessBgKind, BackgroundWorkReport as HarnessBgReport,
+            Timestamp as HarnessTimestamp,
+        };
+
+        // 1. A Fresh session or a Rewind whose process is lost before Steady ends it never resumes.
+        //    The log has what stopped, and only an agent that keeps its context is told.
+        let rewound = SessionStart::Handoff {
+            reason: HandoffReason::Rewind,
+        };
+        for (start, is_told) in [(SessionStart::Fresh, false), (rewound, true)] {
+            let fixture = Fixture::new();
+            start_test_claude_process(&fixture, "sess-fresh-race");
+            fixture.record(vec![EventKind::BackgroundWorkChanged {
+                report: HarnessBgReport::Reported {
+                    entries: vec![HarnessBg {
+                        id: HarnessBgId("sub-1".to_owned()),
+                        kind: HarnessBgKind::Subagent,
+                        description: "audit".to_owned(),
+                        started_at: None,
+                    }],
+                },
+            }]);
+            fixture.write(|tx, thread_id, profiles| {
+                threads::set_next_session(tx, thread_id, Some(start))?;
+                end_process(tx, thread_id, ProcessEnd::HolderLost, profiles, at(3_000))
+            });
+            let (state, has_stead, notices) = fixture
+                .database
+                .read(|conn| {
+                    let state = harness_sessions::mapping(conn, &fixture.thread_id)?.thread_state();
+                    let has_stead =
+                        !db_stead_messages::waiting(conn, &fixture.thread_id)?.is_empty();
+                    let (_, items) = thread_log::snapshot(conn, &fixture.thread_id)?.unwrap();
+                    let notices: Vec<_> = items
+                        .into_iter()
+                        .filter(|item| matches!(item.kind, ItemKind::Notice { .. }))
+                        .collect();
+                    Ok((state, has_stead, notices))
+                })
+                .unwrap();
+            assert_eq!(state, ThreadState::Idle);
+            assert_eq!(has_stead, is_told);
+            assert_eq!(notices.len(), 1);
+        }
+
+        // 2. Losing a Subagent while WaitingForReset must not leave sticky Interrupted once
+        //    the usage limit clears.
+        {
+            let fixture = Fixture::new();
+            start_test_claude_process(&fixture, "sess-limit-subagent");
+            fixture.record(vec![
+                EventKind::TurnStarted {
+                    cause: stead_harness::TurnCause::Message,
+                },
+                EventKind::BackgroundWorkChanged {
+                    report: HarnessBgReport::Reported {
+                        entries: vec![HarnessBg {
+                            id: HarnessBgId("sub-2".to_owned()),
+                            kind: HarnessBgKind::Subagent,
+                            description: "research".to_owned(),
+                            started_at: None,
+                        }],
+                    },
+                },
+                EventKind::UsageLimit {
+                    limit: Some("five_hour".to_owned()),
+                    resets_at: Some(HarnessTimestamp(60_000)),
+                },
+                EventKind::TurnFinished {
+                    outcome: HarnessOutcome::Failed {
+                        error: "limit".to_owned(),
+                    },
+                },
+            ]);
+            fixture.write(|tx, thread_id, profiles| {
+                end_process(tx, thread_id, ProcessEnd::HolderLost, profiles, at(4_000))
+            });
+            let mut mapping = fixture
+                .database
+                .read(|conn| harness_sessions::mapping(conn, &fixture.thread_id))
+                .unwrap();
+            assert_eq!(mapping.thread_state(), ThreadState::WaitingForReset);
+            mapping.clear_usage_limit();
+            assert_eq!(
+                mapping.thread_state(),
+                ThreadState::Idle,
+                "clearing usage limit must not expose a stale Interrupted state"
+            );
+        }
+    }
+
+    #[test]
+    fn double_keep_fresh_session_and_mid_turn_switch_back_stay_consistent() {
+        use std::sync::Arc;
+
+        use stead_harness::{
+            BackgroundWork as HarnessBg, BackgroundWorkId as HarnessBgId,
+            BackgroundWorkKind as HarnessBgKind, BackgroundWorkReport as HarnessBgReport,
+            Capabilities, Capability, CommandBody,
+        };
+        use stead_protocol::request::{
+            FreshSessionBackgroundWork, Outcome, ProfileSwitchTiming, ResponseBody,
+        };
+        use stead_protocol::thread::ThreadOptions;
+
+        use crate::profile::ProfileSource;
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+
+        // 1. Calling FreshSession(Keep) twice then FreshSession(Stop) before init never
+        //    double-increments next_message_session or leaves pending_fresh_session stuck.
+        {
+            let fixture = Fixture::new();
+            start_test_claude_process(&fixture, "sess-double-keep");
+            fixture.write(|tx, thread_id, _| {
+                let mut caps = Capabilities::default();
+                caps.insert(Capability::FreshSession);
+                harness_sessions::report(
+                    tx,
+                    thread_id,
+                    &crate::mapper::SessionUpdate {
+                        native_session_id: NativeSessionId::new("sess-double-keep"),
+                        harness_version: None,
+                        capabilities: caps,
+                    },
+                )
+            });
+            fixture.record(vec![EventKind::BackgroundWorkChanged {
+                report: HarnessBgReport::Reported {
+                    entries: vec![HarnessBg {
+                        id: HarnessBgId("bg-1".to_owned()),
+                        kind: HarnessBgKind::Command,
+                        description: "dev server".to_owned(),
+                        started_at: None,
+                    }],
+                },
+            }]);
+
+            let (next_after_keep2, fresh_cmd_count, next_after_stop) =
+                fixture.write(|tx, thread_id, profiles| {
+                    assert_eq!(
+                        crate::threads::start_fresh_session(
+                            tx,
+                            thread_id,
+                            Some(FreshSessionBackgroundWork::Keep),
+                            profiles,
+                            at(2_000),
+                        )?,
+                        Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+                    );
+                    assert_eq!(
+                        crate::threads::start_fresh_session(
+                            tx,
+                            thread_id,
+                            Some(FreshSessionBackgroundWork::Keep),
+                            profiles,
+                            at(2_100),
+                        )?,
+                        Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+                    );
+                    let next_after_keep2 = crate::threads::next_message_session(tx, thread_id)?;
+                    let fresh_cmd_count = outbox::accepted(tx, thread_id)?
+                        .into_iter()
+                        .filter(|cmd| matches!(cmd.body, CommandBody::FreshSession))
+                        .count();
+                    assert_eq!(
+                        crate::threads::start_fresh_session(
+                            tx,
+                            thread_id,
+                            Some(FreshSessionBackgroundWork::Stop),
+                            profiles,
+                            at(2_200),
+                        )?,
+                        Outcome::Result(ResponseBody::ThreadFreshSessionStarted)
+                    );
+                    let next_after_stop = crate::threads::next_message_session(tx, thread_id)?;
+                    Ok((next_after_keep2, fresh_cmd_count, next_after_stop))
+                });
+            assert_eq!(next_after_keep2, 1);
+            assert_eq!(fresh_cmd_count, 1);
+            assert_eq!(next_after_stop, 1);
+        }
+
+        // 2. Mid-Turn profile switch back to the running process's own profile is allowed without
+        //    BackgroundWorkRunning refusal.
+        {
+            let fixture = Fixture::new();
+            let dir = std::env::temp_dir().join(format!(
+                "stead-ingest-switch-back-{}",
+                crate::random::uuid().unwrap()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("steady.toml"),
+                "[profiles.claude]\nharness = \"claude\"\n[profiles.other]\nharness = \"claude\"\n",
+            )
+            .unwrap();
+            let files = Arc::new(SettingsFiles::new(
+                dir.join("steady.toml"),
+                dir.join("secrets.json"),
+                registry(),
+            ));
+            let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+            let source = ProfileSource {
+                settings: watcher.settings().clone(),
+                files,
+                variables: Arc::new(|var| (var == "HOME").then(|| "/home/dev".into())),
+            };
+            let profiles = source.current();
+            start_test_claude_process(&fixture, "sess-switch-back");
+            fixture.record(vec![
+                EventKind::TurnStarted {
+                    cause: stead_harness::TurnCause::Message,
+                },
+                EventKind::BackgroundWorkChanged {
+                    report: HarnessBgReport::Reported {
+                        entries: vec![HarnessBg {
+                            id: HarnessBgId("bg-1".to_owned()),
+                            kind: HarnessBgKind::Command,
+                            description: "dev server".to_owned(),
+                            started_at: None,
+                        }],
+                    },
+                },
+            ]);
+
+            fixture
+                .database
+                .write({
+                    let thread_id = fixture.thread_id.clone();
+                    move |tx| {
+                        let thread = threads::get(tx, &thread_id)?.unwrap();
+                        let claude_profile = profiles.find("claude").unwrap();
+                        harness_sessions::set_runs_with(
+                            tx,
+                            &thread_id,
+                            &crate::harnesses::replacement::RunsWith::of(&thread, &claude_profile),
+                        )?;
+                        let to_other = ThreadOptions {
+                            profile: Some("other".to_owned()),
+                            ..ThreadOptions::default()
+                        };
+                        let switched = crate::threads::set_options(
+                            tx,
+                            &thread_id,
+                            to_other,
+                            Some(ProfileSwitchTiming::Now),
+                            &profiles,
+                            at(3_000),
+                        )?;
+                        assert!(matches!(switched, Outcome::Result(_)));
+                        // Switch back to `claude` without `on_background_work`: must succeed
+                        // because the running process already runs `claude`.
+                        let back_to_claude = ThreadOptions {
+                            profile: Some("claude".to_owned()),
+                            ..ThreadOptions::default()
+                        };
+                        let reverted = crate::threads::set_options(
+                            tx,
+                            &thread_id,
+                            back_to_claude,
+                            None,
+                            &profiles,
+                            at(3_100),
+                        )?;
+                        assert!(
+                            matches!(reverted, Outcome::Result(_)),
+                            "expected switch back to running profile to succeed, got {reverted:?}"
+                        );
+                        Ok(())
+                    }
+                })
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

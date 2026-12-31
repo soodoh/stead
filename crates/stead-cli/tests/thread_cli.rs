@@ -500,6 +500,7 @@ fn interrupt_sends_thread_interrupt_and_a_refusal_exits_2() {
         Some(Outcome::Error(RequestError {
             code: ErrorCode::ThreadNotWorking,
             message: "the Thread has no Turn to interrupt".to_owned(),
+            details: None,
         }))
     });
 

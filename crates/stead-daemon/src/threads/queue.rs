@@ -189,7 +189,7 @@ pub fn send_now(
     };
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     let (intended_path, will_be_suppressed) =
-        messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles)?;
+        messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles, now)?;
     // An interrupt ends the question along with its Turn; otherwise refuse before mutating.
     if intended_path != Path::Queue && mapping.has_blocking_question() {
         return Ok(messages::question_pending());

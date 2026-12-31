@@ -630,6 +630,7 @@ fn env_config_commands_handle_schema_scopes_sensitivity_and_conflicts() {
                     return Some(Outcome::Error(RequestError {
                         code: ErrorCode::SettingsConflict,
                         message: "steady.toml has changed since that revision".to_owned(),
+                        details: None,
                     }));
                 }
                 if st.3 {
@@ -637,6 +638,7 @@ fn env_config_commands_handle_schema_scopes_sensitivity_and_conflicts() {
                     return Some(Outcome::Error(RequestError {
                         code: ErrorCode::InvalidSettings,
                         message: "line 1: unknown variant".to_owned(),
+                        details: None,
                     }));
                 }
                 assert_eq!(base.as_str(), format!("r{}", st.0));
@@ -1384,6 +1386,7 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
                         code: ErrorCode::InvalidSecret,
                         message: "names that start with `steady.` are for Steady's own secrets"
                             .to_owned(),
+                        details: None,
                     }));
                 }
                 match store.remove(name) {
@@ -1391,6 +1394,7 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
                     None => Some(Outcome::Error(RequestError {
                         code: ErrorCode::UnknownSecret,
                         message: "there is no such secret".to_owned(),
+                        details: None,
                     })),
                 }
             }

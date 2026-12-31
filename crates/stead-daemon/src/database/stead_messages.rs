@@ -21,33 +21,60 @@ pub struct SteadMessage {
     pub text: String,
 }
 
-/// Adds a message behind the others that wait. It fails when there is no such Thread.
+/// Adds a Turn-starting message behind the others that wait. It fails when there is no such
+/// Thread.
 pub fn add(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     message: &SteadMessage,
 ) -> rusqlite::Result<SteadMessageId> {
-    tx.prepare_cached("INSERT INTO stead_messages (thread_id, reasons, text) VALUES (?1, ?2, ?3)")?
-        .execute(params![
-            thread_id.as_str(),
-            json::encode(&message.reasons)?,
-            message.text
-        ])?;
+    add_with_turn(tx, thread_id, message, true)
+}
+
+/// Adds a passive note that rides along with the next message without starting a Turn of its own.
+/// It fails when there is no such Thread.
+pub fn add_note(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    message: &SteadMessage,
+) -> rusqlite::Result<SteadMessageId> {
+    add_with_turn(tx, thread_id, message, false)
+}
+
+fn add_with_turn(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    message: &SteadMessage,
+    starts_turn: bool,
+) -> rusqlite::Result<SteadMessageId> {
+    tx.prepare_cached(
+        "INSERT INTO stead_messages (thread_id, reasons, text, starts_turn)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        json::encode(&message.reasons)?,
+        message.text,
+        starts_turn,
+    ])?;
     Ok(SteadMessageId(tx.last_insert_rowid()))
 }
 
-/// Whether a message waits for a Thread.
+/// Whether a Turn-starting message waits for a Thread. Passive notes (`starts_turn = 0`) do not
+/// count here, because they never start a Turn on their own.
 pub fn any_waiting(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
     connection
         .prepare_cached(
             "SELECT EXISTS (
-                 SELECT 1 FROM stead_messages WHERE thread_id = ?1 AND item_id IS NULL
+                 SELECT 1 FROM stead_messages
+                 WHERE thread_id = ?1 AND item_id IS NULL AND starts_turn = 1
              )",
         )?
         .query_row([thread_id.as_str()], |row| row.get(0))
 }
 
-/// The messages that wait for a Thread, oldest first.
+/// The messages that wait for a Thread, Turn-starting ones first and then passive notes, oldest
+/// first within each group.
 pub fn waiting(
     connection: &Connection,
     thread_id: &ThreadId,
@@ -55,7 +82,8 @@ pub fn waiting(
     connection
         .prepare_cached(
             "SELECT reasons, text FROM stead_messages
-             WHERE thread_id = ?1 AND item_id IS NULL ORDER BY id",
+             WHERE thread_id = ?1 AND item_id IS NULL
+             ORDER BY starts_turn DESC, id ASC",
         )?
         .query_map([thread_id.as_str()], |row| {
             Ok(SteadMessage {
@@ -66,13 +94,50 @@ pub fn waiting(
         .collect()
 }
 
-/// Records that everything that waited for a Thread goes out as the message `item_id`. What went out
-/// before that is over by now.
+/// The passive notes waiting for a Thread (`starts_turn = 0`), oldest first.
+pub fn waiting_notes(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Vec<SteadMessage>> {
+    connection
+        .prepare_cached(
+            "SELECT reasons, text FROM stead_messages
+             WHERE thread_id = ?1 AND item_id IS NULL AND starts_turn = 0
+             ORDER BY id ASC",
+        )?
+        .query_map([thread_id.as_str()], |row| {
+            Ok(SteadMessage {
+                reasons: json::get(row, 0)?,
+                text: row.get(1)?,
+            })
+        })?
+        .collect()
+}
+
+/// Records that everything that waited for a Thread goes out as the message `item_id`. What went
+/// out before that is over by now.
 pub fn sent(tx: &mut WriteTx<'_>, thread_id: &ThreadId, item_id: &ItemId) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM stead_messages WHERE thread_id = ?1 AND item_id IS NOT NULL")?
         .execute([thread_id.as_str()])?;
-    tx.prepare_cached("UPDATE stead_messages SET item_id = ?2 WHERE thread_id = ?1")?
-        .execute([thread_id.as_str(), item_id.as_str()])?;
+    tx.prepare_cached(
+        "UPDATE stead_messages SET item_id = ?2 WHERE thread_id = ?1 AND item_id IS NULL",
+    )?
+    .execute([thread_id.as_str(), item_id.as_str()])?;
+    Ok(())
+}
+
+/// Records that waiting passive notes (`starts_turn = 0`) went out attached as `item_id`, without
+/// touching other in-flight sent notes.
+pub fn sent_notes(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE stead_messages SET item_id = ?2
+         WHERE thread_id = ?1 AND item_id IS NULL AND starts_turn = 0",
+    )?
+    .execute([thread_id.as_str(), item_id.as_str()])?;
     Ok(())
 }
 

@@ -143,7 +143,7 @@ fn digest_of(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<
     };
     let mapping = harness_sessions::mapping(connection, thread_id)?;
     let is_waiting = |item: &stead_protocol::thread_log::Item| {
-        mapping.accepted_items().any(|waiting| *waiting == item.id)
+        mapping.waiting_items().any(|waiting| *waiting == item.id)
     };
     let slice = items.as_slice();
     let kept_sessions: BTreeSet<u32> = slice

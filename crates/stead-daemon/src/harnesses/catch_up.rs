@@ -585,6 +585,7 @@ mod tests {
                         adapter_state: pi_state,
                         runs_with: None,
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 harness_sessions::report(
@@ -740,6 +741,7 @@ mod tests {
                         adapter_state: claude_state,
                         runs_with: None,
                         stale: false,
+                        replace_now: false,
                     },
                 )?;
                 harness_sessions::report(

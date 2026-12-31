@@ -526,10 +526,7 @@ impl From<ProfileError> for RequestError {
             ProfileError::Unknown(_) => ErrorCode::UnknownProfile,
             _ => ErrorCode::ProfileUnavailable,
         };
-        Self {
-            code,
-            message: error.to_string(),
-        }
+        Self::new(code, error.to_string())
     }
 }
 

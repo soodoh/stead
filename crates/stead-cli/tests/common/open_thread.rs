@@ -54,6 +54,7 @@ pub fn refuse(
     let error = RequestError {
         code,
         message: message.to_owned(),
+        details: None,
     };
     steady.respond_with(move |body, _| refused(body).then(|| Outcome::Error(error.clone())));
 }

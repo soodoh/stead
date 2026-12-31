@@ -411,6 +411,8 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_stop":
 		case "thread_interrupt":
 		case "thread_set_options":
+		case "thread_apply_profile_settings":
+		case "thread_cancel_profile_switch":
 		case "thread_fresh_session":
 		case "thread_fork":
 		case "thread_rewind":

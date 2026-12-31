@@ -1106,12 +1106,14 @@ fn archived_thread_shows_unarchive_and_errors_and_missing_thread_are_shown() {
             Some(Outcome::Error(stead_protocol::request::RequestError {
                 code: stead_protocol::request::ErrorCode::UnknownRequest,
                 message: "search index busy".to_owned(),
+                details: None,
             }))
         }
         RequestBody::FileSearch { .. } => {
             Some(Outcome::Error(stead_protocol::request::RequestError {
                 code: stead_protocol::request::ErrorCode::InvalidCwd,
                 message: "directory missing".to_owned(),
+                details: None,
             }))
         }
         _ => None,

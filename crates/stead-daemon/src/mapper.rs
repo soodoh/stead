@@ -49,7 +49,9 @@ use self::options::ModelChangeKind;
 pub use self::options::{AskedOption, ModelOptionsUpdate, OptionsState};
 use crate::harnesses::adapter::wire_access_level;
 use crate::notifications::StillRunning;
+use crate::notifications::turns::GRACE;
 use crate::threads::stead_messages::OPENING;
+use crate::usage_limits::after;
 
 /// A change of the model or effort that Steady asked the Harness for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,14 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
+    /// Passive Stead note `user_message` items riding along with an `accepted` user message, by
+    /// the same command id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    attached_notes: BTreeMap<CommandId, ItemId>,
+    /// Whether a live native `FreshSession` command (`on_background_work = keep`) is pending on
+    /// the running process until `SessionSwitched` arrives.
+    #[serde(skip_serializing_if = "is_false")]
+    pending_fresh_session: bool,
     /// The last message that Stead sent of its own accord. It is only sent when no other message
     /// waits, so if it still does, the next Turn is for it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +152,9 @@ pub struct MappingState {
     /// What is known about the running process's Background work.
     #[serde(skip_serializing_if = "is_not_reported")]
     background_work: BackgroundWorkReport,
+    /// When the last of the reported Background work ended, until a Turn starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_ended_at: Option<Timestamp>,
     /// A plan-mode change Steady queued for this process that `mode_changed` hasn't confirmed yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_plan_mode: Option<bool>,
@@ -210,6 +223,13 @@ fn is_default_options(options: &OptionsState) -> bool {
 
 fn is_not_reported(report: &BackgroundWorkReport) -> bool {
     *report == BackgroundWorkReport::NotReported
+}
+
+fn is_background_agent(entry: &BackgroundWork) -> bool {
+    !matches!(
+        entry.kind,
+        BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
+    )
 }
 
 fn default_tool_kind() -> log::ToolKind {
@@ -616,6 +636,14 @@ pub struct StateUpdates {
     /// The items of the withdrawn messages that go back to wait where they came from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requeued: Vec<ItemId>,
+    /// Passive Stead note `item_id`s from an uncommitted scheduled-resume probe that should go
+    /// back to waiting (their rows are in `stead_messages`, not yet in `thread_log`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requeued_notes: Vec<ItemId>,
+    /// Attached passive Stead note items whose message was echoed or committed, so their
+    /// `stead_messages` rows can be cleaned up.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_notes: Vec<ItemId>,
     /// Whether it became known what came of taking a message back.
     #[serde(skip_serializing_if = "is_false")]
     pub withdrawal_settled: bool,
@@ -661,6 +689,9 @@ impl StateUpdates {
             && !self.interrupt_cancelled_probe
             && self.withdrawn.is_empty()
             && self.resent.is_empty()
+            && self.requeued.is_empty()
+            && self.requeued_notes.is_empty()
+            && self.confirmed_notes.is_empty()
             && !self.withdrawal_settled
             && self.requests.is_empty()
             && !self.owner_activity
@@ -739,6 +770,12 @@ impl MappingState {
         self.accepted.values()
     }
 
+    /// Every un-echoed `user_message` item (both accepted messages and passive Stead notes riding
+    /// along with them), so session transitions move them together.
+    pub fn waiting_items(&self) -> impl Iterator<Item = &ItemId> {
+        self.accepted.values().chain(self.attached_notes.values())
+    }
+
     /// The Harness scope id assigned to each Steady `SubagentId`, for seeding session-reader
     /// cursors when resuming a Harness session.
     pub fn subagent_scopes(&self) -> impl Iterator<Item = (&SubagentId, &SubagentScope)> {
@@ -763,6 +800,7 @@ impl MappingState {
         Self {
             session_index: self.session_index + 1,
             accepted: self.accepted,
+            attached_notes: self.attached_notes,
             from_stead: self.from_stead,
             turn_due: self.turn_due,
             interrupt_requested: self.interrupt_requested,
@@ -799,6 +837,60 @@ impl MappingState {
         self.usage_limited = false;
         self.last_turn_interrupted = false;
         self.accepted.insert(command_id, item_id);
+    }
+
+    /// Records that Steady accepted a message with a passive Stead note attached, wrote both
+    /// `user_message` items and will send them together under `command_id`.
+    pub fn user_message_accepted_with_note(
+        &mut self,
+        command_id: CommandId,
+        item_id: ItemId,
+        note_item_id: ItemId,
+    ) {
+        self.attach_note(command_id.clone(), note_item_id);
+        self.user_message_accepted(command_id, item_id);
+    }
+
+    /// Records that a note from Stead goes along with the message that `command_id` sends.
+    pub fn attach_note(&mut self, command_id: CommandId, note_item_id: ItemId) {
+        self.attached_notes.insert(command_id, note_item_id);
+    }
+
+    /// Whether a note from Stead goes along with the message that `command_id` sends.
+    pub fn has_attached_note(&self, command_id: &CommandId) -> bool {
+        self.attached_notes.contains_key(command_id)
+    }
+
+    /// The item of the message that `command_id` sends, until the Harness echoes it.
+    pub fn accepted_item(&self, command_id: &CommandId) -> Option<&ItemId> {
+        self.accepted.get(command_id)
+    }
+
+    /// Removes and returns any passive Stead note attached to `command_id`.
+    pub fn take_attached_note(&mut self, command_id: &CommandId) -> Option<ItemId> {
+        self.attached_notes.remove(command_id)
+    }
+
+    /// Marks the Thread as interrupted (used when losing background Subagents counts as an
+    /// interrupted Turn without an active Turn open).
+    pub fn mark_interrupted(&mut self) {
+        self.last_turn_interrupted = true;
+    }
+
+    /// Records that a live native `FreshSession` command is pending on the running process.
+    pub fn begin_fresh_session(&mut self) {
+        self.pending_fresh_session = true;
+    }
+
+    /// Clears a pending live native `FreshSession` flag (for example when replaced by a
+    /// process-ending Fresh session).
+    pub fn clear_pending_fresh_session(&mut self) {
+        self.pending_fresh_session = false;
+    }
+
+    /// Whether a live native `FreshSession` command is still waiting for `SessionSwitched`.
+    pub fn has_pending_fresh_session(&self) -> bool {
+        self.pending_fresh_session
     }
 
     /// Does what [`user_message_accepted`](Self::user_message_accepted) does for a message from
@@ -992,9 +1084,10 @@ impl MappingState {
     }
 
     /// Discards an armed scheduled-resume probe whose command was taken back before reaching the
-    /// Harness (or that was already refused).
-    pub fn discard_scheduled_resume(&mut self) {
-        self.scheduled_resume = None;
+    /// Harness (or that was already refused), returning its item id so any passive Stead notes
+    /// attached to it can be put back to wait.
+    pub fn discard_scheduled_resume(&mut self) -> Option<ItemId> {
+        self.scheduled_resume.take().map(|probe| probe.item_id)
     }
 
     /// Marks an in-flight scheduled-resume probe as cancelled by the user so its completion
@@ -1130,23 +1223,53 @@ impl MappingState {
         &self.background_work
     }
 
+    /// The Background work explicitly reported by the running Harness. Empty when Background work
+    /// is [`BackgroundWorkReport::NotReported`].
+    pub fn reported_background_work(&self) -> &[BackgroundWork] {
+        self.background_entries()
+    }
+
+    /// Whether the running Harness explicitly reports non-empty Background work. Returns `false`
+    /// when Background work is [`BackgroundWorkReport::NotReported`].
+    pub fn has_reported_background_work(&self) -> bool {
+        !self.background_entries().is_empty()
+    }
+
+    /// Records that the last of the reported Background work ended.
+    pub fn background_work_ended(&mut self, now: Timestamp) {
+        self.work_ended_at = Some(now);
+    }
+
+    /// Until when the Harness may still start a Turn for Background work that has ended, unless
+    /// it has started one since. Its process mustn't be replaced for something that can wait
+    /// before that, or the agent never hears what came of the work.
+    pub fn work_settles_at(&self) -> Option<Timestamp> {
+        self.work_ended_at.map(|ended_at| after(ended_at, GRACE))
+    }
+
+    /// Whether what waits for the reported Background work to finish still has to wait at `now`.
+    pub fn awaits_background_work(&self, now: Timestamp) -> bool {
+        self.has_reported_background_work() || self.work_settles_at().is_some_and(|at| at > now)
+    }
+
     /// Whether the Harness is known to have Background work. A Subagent that outlived the Turn
     /// that started it is some, also on a Harness that doesn't report it as such.
     pub fn has_background_work(&self) -> bool {
         !self.background_entries().is_empty() || self.has_earlier_turn_subagent()
     }
 
+    /// Whether the running Harness explicitly reports running background agents (Subagents or
+    /// anything other than a command or monitor). Returns `false` when Background work is
+    /// [`BackgroundWorkReport::NotReported`].
+    pub fn has_reported_background_agents(&self) -> bool {
+        self.background_entries().iter().any(is_background_agent)
+    }
+
     /// Whether agents work in the background: Subagents, or anything else that isn't just a command
     /// or a monitor. A Subagent that outlived the Turn that started it is among them, also on a
     /// Harness that doesn't report it as such.
     pub fn has_background_agents(&self) -> bool {
-        let is_agent = |entry: &BackgroundWork| {
-            !matches!(
-                entry.kind,
-                BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
-            )
-        };
-        self.background_entries().iter().any(is_agent) || self.has_earlier_turn_subagent()
+        self.has_reported_background_agents() || self.has_earlier_turn_subagent()
     }
 
     /// Whether a running Subagent has outlived the Turn that started it (either no visible Turn
@@ -1869,7 +1992,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 cause: SwitchCause::Fork,
                 ..
             } => {}
-            EventKind::SessionSwitched { .. } => {
+            EventKind::SessionSwitched { cause, .. } => {
+                if *cause == SwitchCause::FreshSession {
+                    self.state.pending_fresh_session = false;
+                }
                 self.state.session_index += 1;
                 self.state.live = LiveItems::default();
             }
@@ -2336,6 +2462,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     fn start_turn(&mut self, cause: TurnCause) {
         self.state.turn_usage_limited = false;
+        self.state.work_ended_at = None;
         if !matches!(cause, TurnCause::BackgroundWork { .. })
             && let Some(probe) = &mut self.state.scheduled_resume
         {
@@ -2419,6 +2546,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             return false;
         }
         let probe = self.state.scheduled_resume.take().expect("checked above");
+        self.updates.confirmed_notes.push(probe.item_id);
         self.entries.extend(probe.buffered);
         self.state.usage_limited = false;
         self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
@@ -2443,6 +2571,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// clearing its Turn state if it owned the open Turn.
     fn discard_cancelled_probe(&mut self, probe: ScheduledResumeProbe) {
         self.updates.withdrawn.push(probe.command_id);
+        self.updates.requeued_notes.push(probe.item_id);
         if probe.in_turn {
             self.clear_probe_turn_state();
         }
@@ -2461,6 +2590,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// `waiting_for_reset` and surfacing the refusal to `ingest`.
     fn settle_refused_probe(&mut self, probe: ScheduledResumeProbe) {
         self.updates.withdrawn.push(probe.command_id);
+        self.updates.requeued_notes.push(probe.item_id);
         if probe.in_turn {
             self.clear_probe_turn_state();
         }
@@ -2490,6 +2620,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.unconfirmed.clear();
         self.state.live.clear_root();
         let log_outcome = self.outcome(outcome);
+        self.updates.confirmed_notes.push(probe.item_id);
         self.entries.extend(probe.buffered);
         self.state.usage_limited = false;
         if matches!(log_outcome, log::TurnOutcome::Interrupted { .. }) || !self.state.is_turn_due()
@@ -2569,8 +2700,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 None
             } else {
                 // Non-usage-limit launch or process failure during a scheduled resume: flush
-                // buffered entries and fail as usual with no retry.
+                // buffered entries and fail as usual with no retry. Put back any passive Stead
+                // notes that rode along so the next message still delivers them.
                 self.updates.withdrawn.push(probe.command_id);
+                self.updates.requeued_notes.push(probe.item_id.clone());
                 self.entries.extend(probe.buffered);
                 self.state.usage_limited = false;
                 if !probe.in_turn {
@@ -2598,8 +2731,25 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 .into_iter()
                 .partition(|(id, _)| kept.contains(id));
         self.state.accepted = waiting;
-        // The dropped messages get their Turn as if the Harness had echoed them.
-        self.state.echoed.extend(dropped.into_values());
+        let (waiting_notes, mut dropped_notes): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut self.state.attached_notes)
+                .into_iter()
+                .partition(|(id, _)| kept.contains(id));
+        self.state.attached_notes = waiting_notes;
+        // The dropped messages get their Turn as if the Harness had echoed them. Any attached
+        // passive note joins that Turn in the log and is also put back to wait for the next
+        // message so the replacement agent still learns of the lost work.
+        for (cmd_id, item_id) in dropped {
+            if let Some(note_id) = dropped_notes.remove(&cmd_id) {
+                self.updates.requeued.push(note_id.clone());
+                self.state.echoed.push(note_id);
+            }
+            self.state.echoed.push(item_id);
+        }
+        for note_id in dropped_notes.into_values() {
+            self.updates.requeued.push(note_id.clone());
+            self.state.echoed.push(note_id);
+        }
         let has_failed = !self.state.echoed.is_empty();
         if has_failed {
             self.start_turn(TurnCause::Message);
@@ -2621,6 +2771,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_due = !self.state.accepted.is_empty();
         self.state.interrupt_requested &= self.state.turn_due;
         self.state.stopping = false;
+        self.state.pending_fresh_session = false;
+        self.state.work_ended_at = None;
         self.state.pending_plan_mode = None;
         self.state.pending_access_level = None;
         self.state.asked_models.clear();
@@ -2705,6 +2857,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state
             .accepted
             .insert(again.id.clone(), item_id.clone());
+        if let Some(note_id) = self.state.attached_notes.remove(&command.id) {
+            self.state.attached_notes.insert(again.id.clone(), note_id);
+        }
         self.updates.resent.push(Resent {
             refused: command.id.clone(),
             command: again,
@@ -2720,6 +2875,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.updates.requeued.push(item_id.clone());
             }
             self.patch(item_id, Patch::Withdraw);
+            if let Some(note_id) = self.state.attached_notes.remove(command_id) {
+                self.updates.requeued.push(note_id.clone());
+                self.patch(note_id, Patch::Withdraw);
+            }
             self.updates.withdrawn.push(command_id.clone());
         }
     }
@@ -2764,6 +2923,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 // Turn. If the Turn subsequently hits a usage limit, it fails visibly into
                 // `waiting_for_reset`.
                 let item_id = probe.item_id;
+                self.updates.confirmed_notes.push(item_id.clone());
                 self.entries.extend(probe.buffered);
                 self.state.usage_limited = false;
                 self.updates.scheduled_resume = Some(ScheduledResumeEvent::Resumed);
@@ -2801,6 +2961,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             // (for example when Interrupt dropped the probe without emitting TurnFinished).
             let probe = self.state.scheduled_resume.take().expect("checked above");
             self.updates.withdrawn.push(probe.command_id);
+            self.updates.requeued_notes.push(probe.item_id);
             if probe.in_turn && self.state.turn_id.is_some() {
                 // `start_turn` already opened the new Turn's `turn_id` while swallowing
                 // `TurnStarted`; keep that live `turn_id` and emit the missing `TurnStarted`
@@ -2837,6 +2998,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             && let Some(item_id) = self.state.accepted.remove(command_id)
         {
             self.updates.withdrawal_settled |= self.state.withdrawals.remove(command_id).is_some();
+            let attached_note = self.state.attached_notes.remove(command_id);
+            if let Some(note_id) = &attached_note {
+                self.updates.confirmed_notes.push(note_id.clone());
+            }
             let is_owner = self.state.from_stead.as_ref() != Some(&item_id);
             if is_owner {
                 self.state.last_turn_was_stead = false;
@@ -2846,13 +3011,22 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             if self.state.turn_id.is_none() {
                 // Echoed between Turns, the message is about to get its own.
                 self.state.turn_due = true;
+                if let Some(note_id) = attached_note {
+                    self.state.echoed.push(note_id);
+                }
                 self.state.echoed.push(item_id);
                 return;
             }
             let is_opening = std::mem::take(&mut self.state.awaits_opening);
             if self.state.hides_reads && !is_opening {
+                if let Some(note_id) = attached_note {
+                    self.state.unconfirmed.push(note_id);
+                }
                 self.state.unconfirmed.push(item_id);
             } else {
+                if let Some(note_id) = attached_note {
+                    self.set_turn(note_id);
+                }
                 self.set_turn(item_id);
             }
             // The running Turn took it, so it is due none of its own.

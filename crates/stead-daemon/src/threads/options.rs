@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 
 use stead_harness::{Capabilities, Capability, Command, CommandBody};
 use stead_protocol::Timestamp;
-use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, ProfileSwitchTiming, RequestError, ResponseBody,
+};
 use stead_protocol::thread::{
     AccessLevel, MAX_MODEL_OPTIONS, MAX_OPTION_LEN, ModelOptionValue, Thread, ThreadOptions,
     ThreadState,
@@ -28,7 +30,7 @@ use crate::database::harness_sessions::{HarnessSession, SessionStart};
 use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, untested_notices};
 use crate::harnesses::adapter;
 use crate::harnesses::can_resume;
-use crate::harnesses::replacement::RunsWith;
+use crate::harnesses::replacement::{self, RunsWith};
 use crate::mcp::policy::access_rank;
 use crate::model_options::{self, Chosen, Defaults, EFFORT, LeftOut, ModelOptions};
 use crate::profile::{HarnessProfile, IMPLICIT_CLAUDE, ProfileError, Profiles};
@@ -173,6 +175,7 @@ pub fn set(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     options: ThreadOptions,
+    on_background_work: Option<ProfileSwitchTiming>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
@@ -181,26 +184,77 @@ pub fn set(
     };
     let session = harness_sessions::current(tx, thread_id)?;
     let is_leaving = threads::next_session(tx, thread_id)?.is_some();
-    let Changed {
-        mut after,
-        profile,
-        dropped_speeds,
-    } = match changed(&before, options, &session, is_leaving, profiles) {
+    let changed = match changed(&before, options.clone(), &session, is_leaving, profiles) {
         Ok(changed) => changed,
         Err(refusal) => return Ok(Outcome::Error(refusal)),
     };
+    if changed.after.profile != before.profile {
+        let switches_process = session.process.is_some() && !runs_as(&session, &changed.profile);
+        let mapping = harness_sessions::mapping(tx, thread_id)?;
+        if switches_process && mapping.has_reported_background_work() {
+            match on_background_work {
+                None => {
+                    return Ok(Outcome::Error(RequestError::background_work_running(
+                        "the Thread's Background work would stop; switch now anyway, or when it \
+                         finishes",
+                        mapping.reported_background_work().to_vec(),
+                    )));
+                }
+                Some(ProfileSwitchTiming::WhenFinished) => {
+                    threads::set_pending_profile_switch(tx, thread_id, Some(&options))?;
+                    index::publish(tx, thread_id, profiles, now)?;
+                    return Ok(Outcome::Result(ResponseBody::ThreadOptionsSet {
+                        thread: Box::new(before),
+                    }));
+                }
+                Some(ProfileSwitchTiming::Now) => {}
+                Some(_) => {
+                    return Ok(Outcome::Error(RequestError::new(
+                        ErrorCode::UnsupportedOption,
+                        "unsupported `on_background_work` value for profile switch",
+                    )));
+                }
+            }
+        }
+    }
+    if options.profile.is_some() {
+        // It takes the place of a switch that waits.
+        threads::set_pending_profile_switch(tx, thread_id, None)?;
+    }
+    let after = apply_changed(tx, &before, changed, &session, profiles, now)?;
+    index::publish(tx, thread_id, profiles, now)?;
+    Ok(Outcome::Result(ResponseBody::ThreadOptionsSet {
+        thread: Box::new(after),
+    }))
+}
+
+/// Applies validated `Changed` options onto `before`, recording any profile switch, dropped-speed
+/// notice, and live commands for the running process.
+fn apply_changed(
+    tx: &mut WriteTx<'_>,
+    before: &Thread,
+    Changed {
+        mut after,
+        profile,
+        dropped_speeds,
+    }: Changed,
+    session: &HarnessSession,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Thread> {
+    let thread_id = &before.id;
     threads::set_options(tx, &after)?;
     if after.profile != before.profile {
         usage_limits::cancel(tx, thread_id, true, now)?;
-        switch_profile(tx, &before, &profile, &session, profiles, now)?;
+        switch_profile(tx, before, &profile, session, profiles, now)?;
         after.state = threads::state(tx, thread_id)?.unwrap_or(after.state);
     }
     if !dropped_speeds.is_empty() {
         let dropped = dropped_speeds.iter().map(|id| format!("`{id}`"));
         let dropped = dropped.collect::<Vec<_>>().join(", ");
         let text = format!(
-            "The Harness profile `{}` bills another account, so the Thread no longer has the options \
-             that change its speed and cost: {dropped}.",
+            "The Harness profile `{}` bills another account, so the Thread no longer has the \
+             options that change its speed and cost: {dropped}.",
             after.profile
         );
         let session_index = next_message_session(tx, thread_id)?;
@@ -213,11 +267,122 @@ pub fn set(
             now,
         )?;
     }
-    tell_process(tx, &after, &profile, &session, now)?;
+    tell_process(tx, &after, &profile, session, now)?;
+    Ok(after)
+}
+
+/// Answers `thread_apply_profile_settings`: replaces a Thread's running process without waiting
+/// for its Background work when pending profile settings are waiting.
+pub fn apply_profile_settings(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(unknown_thread());
+    };
+    let session = harness_sessions::current(tx, thread_id)?;
+    let mapping = harness_sessions::mapping(tx, thread_id)?;
+    let is_leaving = threads::next_session(tx, thread_id)?.is_some();
+    if replacement::has_pending_profile_settings(
+        &thread, &session, &mapping, is_leaving, profiles, now,
+    ) {
+        harness_sessions::mark_process_replace_now(tx, thread_id)?;
+        index::publish(tx, thread_id, profiles, now)?;
+    }
+    Ok(Outcome::Result(ResponseBody::ThreadProfileSettingsApplied))
+}
+
+/// Answers `thread_cancel_profile_switch`: cancels a profile switch that was waiting for a
+/// Thread's Background work to finish.
+pub fn cancel_profile_switch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    if threads::state(tx, thread_id)?.is_none() {
+        return Ok(unknown_thread());
+    }
+    if threads::pending_profile_switch(tx, thread_id)?.is_some() {
+        threads::set_pending_profile_switch(tx, thread_id, None)?;
+        index::publish(tx, thread_id, profiles, now)?;
+    }
+    Ok(Outcome::Result(ResponseBody::ThreadProfileSwitchCancelled))
+}
+
+/// Applies the profile switch that waits for a Thread's Background work, if the work has finished,
+/// with what the Harness does of its own accord after that, and publishes the Thread. Returns
+/// whether the Thread changed.
+pub fn settle_pending_switch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    if threads::pending_profile_switch(tx, thread_id)?.is_none() {
+        return Ok(false);
+    }
+    let mapping = harness_sessions::mapping(tx, thread_id)?;
+    if mapping.is_working() || mapping.awaits_background_work(now) {
+        return Ok(false);
+    }
+    let has_changed = apply_pending_switch(tx, thread_id, profiles, now)?;
     index::publish(tx, thread_id, profiles, now)?;
-    Ok(Outcome::Result(ResponseBody::ThreadOptionsSet {
-        thread: Box::new(after),
-    }))
+    Ok(has_changed)
+}
+
+/// Applies the profile switch that waits for a Thread's Background work, which has ended with its
+/// process at the latest. Returns whether the Thread changed. A switch that is no longer possible
+/// leaves a notice instead.
+pub fn apply_pending_switch(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let Some(pending) = threads::pending_profile_switch(tx, thread_id)? else {
+        return Ok(false);
+    };
+    threads::set_pending_profile_switch(tx, thread_id, None)?;
+    if threads::is_archived(tx, thread_id)? {
+        return Ok(false);
+    }
+    let Some(before) = threads::get(tx, thread_id)? else {
+        return Ok(false);
+    };
+    let session = harness_sessions::current(tx, thread_id)?;
+    let is_leaving = threads::next_session(tx, thread_id)?.is_some();
+    if let Some(slug) = &pending.profile {
+        match profiles.find(slug) {
+            Ok(profile) if !profile.settings.enabled => {
+                let text = format!(
+                    "Cancelled the waiting switch to profile `{slug}` because that profile is \
+                     turned off."
+                );
+                super::add_notice(tx, thread_id, NoticeLevel::Warning, &text, now)?;
+                return Ok(true);
+            }
+            Err(error) => {
+                let text = format!("Cancelled the waiting switch to profile `{slug}`: {error}.");
+                super::add_notice(tx, thread_id, NoticeLevel::Warning, &text, now)?;
+                return Ok(true);
+            }
+            Ok(_) => {}
+        }
+    }
+    match changed(&before, pending, &session, is_leaving, profiles) {
+        Ok(changed) => {
+            apply_changed(tx, &before, changed, &session, profiles, now)?;
+            Ok(true)
+        }
+        Err(refusal) => {
+            let text = format!("Cancelled the waiting profile switch: {}.", refusal.message);
+            super::add_notice(tx, thread_id, NoticeLevel::Warning, &text, now)?;
+            Ok(true)
+        }
+    }
 }
 
 /// What a change of its options makes of a Thread.
@@ -332,6 +497,7 @@ fn switch_profile(
             .is_some_and(|old| profiles.continuation_key(&old) == key)
     };
     let mut leaves_session = false;
+    let has_pending_fresh = harness_sessions::mapping(tx, &before.id)?.has_pending_fresh_session();
     let switch = if let Some(next) = threads::next_session(tx, &before.id)? {
         let left_by_switch = SessionStart::Handoff {
             reason: HandoffReason::ProfileSwitch,
@@ -344,6 +510,10 @@ fn switch_profile(
             // The session it is about to leave for can be the new profile's as well.
             starting_with(Some(&next))
         }
+    } else if has_pending_fresh {
+        // A live Fresh session (`/clear`) is already pending on this process, so the next session
+        // starts fresh on the new profile without a Handoff.
+        ProfileSwitch::Native
     } else if !session_has_activity(tx, before, session)? {
         // Nothing has happened in the current session yet (no Turn or settled message in the
         // Thread log, and no running process working in it), so it has no context to bring
@@ -652,5 +822,6 @@ fn unsupported(message: String) -> RequestError {
     RequestError {
         code: ErrorCode::UnsupportedOption,
         message,
+        details: None,
     }
 }

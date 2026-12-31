@@ -222,6 +222,7 @@ fn approval_request_resolves_with_stable_id_and_first_answer_wins() {
             &thread.client,
             RequestBody::ThreadFreshSession {
                 thread_id: thread.thread_id.clone(),
+                on_background_work: None,
             },
         )
         .0,
@@ -1641,6 +1642,7 @@ done
             &fresh_thread.client,
             RequestBody::ThreadFreshSession {
                 thread_id: fresh_thread.thread_id.clone(),
+                on_background_work: None,
             },
         ),
         ResponseBody::ThreadFreshSessionStarted

@@ -23,7 +23,7 @@ use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
-use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
+use crate::thread::{BackgroundWork, BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
     ApprovalOptionId, ContentRef, HarnessRequestId, Item, ItemId, Origin, PromptAnswer, RewindId,
     StoredAttachment, SubagentId, ThreadId, TurnId,
@@ -449,6 +449,23 @@ pub enum RequestBody {
         thread_id: ThreadId,
         /// What to change.
         options: ThreadOptions,
+        /// What to do when switching profile while Background work runs on the current process.
+        /// Without this, Steady refuses with [`ErrorCode::BackgroundWorkRunning`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_background_work: Option<ProfileSwitchTiming>,
+    },
+    /// Applies pending Harness profile settings changes to a Thread's running process now,
+    /// without waiting for its Background work to finish. Steady answers
+    /// [`ResponseBody::ThreadProfileSettingsApplied`].
+    ThreadApplyProfileSettings {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Cancels a profile switch that was waiting for a Thread's Background work to finish.
+    /// Steady answers [`ResponseBody::ThreadProfileSwitchCancelled`].
+    ThreadCancelProfileSwitch {
+        /// The Thread.
+        thread_id: ThreadId,
     },
     /// Starts a Fresh session: the Thread's next message goes to a new Harness session, which
     /// knows nothing of what came before. Steady answers
@@ -459,6 +476,10 @@ pub enum RequestBody {
     ThreadFreshSession {
         /// The Thread.
         thread_id: ThreadId,
+        /// What to do when Background work runs on the current process. Without this, Steady
+        /// refuses with [`ErrorCode::BackgroundWorkRunning`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_background_work: Option<FreshSessionBackgroundWork>,
     },
     /// Forks a Thread at an item of its Thread log into a new Thread, starting with its parent's
     /// profile, model, effort, model options, access level and plan mode. Steady answers
@@ -909,6 +930,8 @@ impl RequestBody {
             | Self::ThreadQueueMove { .. }
             | Self::ThreadQueueSendNow { .. }
             | Self::ThreadSetOptions { .. }
+            | Self::ThreadApplyProfileSettings { .. }
+            | Self::ThreadCancelProfileSwitch { .. }
             | Self::ThreadFreshSession { .. }
             | Self::ThreadFork { .. }
             | Self::ThreadRewind { .. }
@@ -1017,6 +1040,38 @@ pub struct FileSearchMatch {
     pub path: String,
     /// Fuzzy match score (higher is better). `0` for an empty query.
     pub score: i32,
+}
+
+/// When a profile switch takes effect while Background work runs on the Thread's process.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProfileSwitchTiming {
+    /// Replace the process once the running Turn ends (or now if idle), stopping any Background
+    /// work.
+    Now,
+    /// Wait until no Background work is left, then apply the switch.
+    WhenFinished,
+}
+
+/// What a [`RequestBody::ThreadFreshSession`] does with Background work running on the Thread's
+/// process.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FreshSessionBackgroundWork {
+    /// Replace the process, stopping its Background work.
+    #[default]
+    Stop,
+    /// Keep the running process and its Background work, clearing only the conversation with the
+    /// Harness's native Fresh session command.
+    Keep,
 }
 
 /// What a [`RequestBody::ThreadRewind`] takes back.
@@ -1427,6 +1482,10 @@ pub enum ResponseBody {
         // Boxed, so that not every response is as large as a Thread.
         thread: Box<Thread>,
     },
+    /// The answer to [`RequestBody::ThreadApplyProfileSettings`].
+    ThreadProfileSettingsApplied,
+    /// The answer to [`RequestBody::ThreadCancelProfileSwitch`].
+    ThreadProfileSwitchCancelled,
     /// The answer to [`RequestBody::ThreadFreshSession`].
     ThreadFreshSessionStarted,
     /// The answer to [`RequestBody::ThreadFork`].
@@ -1629,6 +1688,58 @@ pub struct RequestError {
     pub code: ErrorCode,
     /// What went wrong, for people rather than programs.
     pub message: String,
+    /// Structured details for error codes that carry them, such as
+    /// [`ErrorCode::BackgroundWorkRunning`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ErrorDetails>,
+}
+
+impl RequestError {
+    /// A typed error with no structured details.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// A [`ErrorCode::BackgroundWorkRunning`] refusal listing the `background_work` that would
+    /// stop.
+    pub fn background_work_running(
+        message: impl Into<String>,
+        background_work: Vec<BackgroundWork>,
+    ) -> Self {
+        Self {
+            code: ErrorCode::BackgroundWorkRunning,
+            message: message.into(),
+            details: Some(ErrorDetails::BackgroundWorkRunning { background_work }),
+        }
+    }
+}
+
+/// Structured details attached to a [`RequestError`] for error codes that carry them.
+///
+/// Later work may add variants, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorDetails {
+    /// Background work that would stop if the request replaced the process now. Carried with
+    /// [`ErrorCode::BackgroundWorkRunning`].
+    BackgroundWorkRunning {
+        /// The Thread's running Background work entries that would stop with the process.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(
+            feature = "ts",
+            ts(optional = nullable, as = "Option<Vec<BackgroundWork>>")
+        )]
+        background_work: Vec<BackgroundWork>,
+    },
+    /// Details of a kind this build doesn't know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What went wrong with a request.
@@ -1780,6 +1891,10 @@ pub enum ErrorCode {
     UnknownSubagent,
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
+    /// A `thread_set_options` (switching profile) or `thread_fresh_session` would stop running
+    /// Background work on the Thread's current process, and the request didn't say how to handle
+    /// it. [`RequestError::details`] carries [`ErrorDetails::BackgroundWorkRunning`].
+    BackgroundWorkRunning,
     /// A `thread_create` has a `workspace` that it can't have: its `cwd` is in no Project, or the
     /// existing Worktree it names isn't one of that Project's. Or a `file_search` gives both
     /// `project_id` and `cwd` for a directory outside that Project.

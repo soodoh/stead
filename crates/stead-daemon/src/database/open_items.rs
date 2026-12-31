@@ -120,10 +120,7 @@ impl OpenItemsError {
                 ErrorCode::InvalidLayout
             }
         };
-        RequestError {
-            code,
-            message: self.to_string(),
-        }
+        RequestError::new(code, self.to_string())
     }
 }
 

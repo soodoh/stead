@@ -148,6 +148,7 @@ impl Upgrader {
         let failed = Outcome::Error(RequestError {
             code: ErrorCode::RestartFailed,
             message: format!("cannot restart into {}: {error}", target.display()),
+            details: None,
         });
         database.write(move |tx| {
             dedupe::record(tx, &key, now, &failed)?;
@@ -293,6 +294,7 @@ pub fn check(body: &RequestBody) -> Option<RequestError> {
     (!Path::new(path).is_absolute()).then(|| RequestError {
         code: ErrorCode::InvalidSteadyPath,
         message: "the path of the `steady` to run is empty or isn't absolute".to_owned(),
+        details: None,
     })
 }
 

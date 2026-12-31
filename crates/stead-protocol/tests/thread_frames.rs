@@ -12,9 +12,10 @@ use stead_protocol::Timestamp;
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, FollowUp, KeptWorktree,
-    MAX_ATTACHMENT_LEN, MAX_ATTACHMENT_NAME_LEN, PrunedPullRef, PrunedWorktree, Request,
-    RequestBody, ResponseBody, RewindMode, WithdrawalOutcome, WorktreeKeepReason,
+    DiffRange, DiffTurnLabel, DiffTurnLabelKind, ErrorCode, ErrorDetails, FollowUp,
+    FreshSessionBackgroundWork, KeptWorktree, MAX_ATTACHMENT_LEN, MAX_ATTACHMENT_NAME_LEN,
+    ProfileSwitchTiming, PrunedPullRef, PrunedWorktree, Request, RequestBody, RequestError,
+    ResponseBody, RewindMode, WithdrawalOutcome, WorktreeKeepReason,
 };
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
@@ -96,8 +97,24 @@ fn thread_options_leave_out_what_they_do_not_choose() {
         RequestBody::ThreadSetOptions {
             thread_id: ThreadId::new(THREAD_ID),
             options,
+            on_background_work: None,
         },
         json!({ "type": "thread_set_options", "thread_id": THREAD_ID, "options": golden }),
+    );
+    assert_golden(
+        RequestBody::ThreadSetOptions {
+            thread_id: ThreadId::new(THREAD_ID),
+            options: ThreadOptions {
+                profile: Some("work".to_owned()),
+                ..ThreadOptions::default()
+            },
+            on_background_work: Some(ProfileSwitchTiming::WhenFinished),
+        },
+        json!({
+            "type": "thread_set_options", "thread_id": THREAD_ID,
+            "options": { "profile": "work" },
+            "on_background_work": "when_finished",
+        }),
     );
     assert_golden(
         RequestBody::ThreadSetOptions {
@@ -106,6 +123,7 @@ fn thread_options_leave_out_what_they_do_not_choose() {
                 access_level: Some(AccessLevel::Supervised),
                 ..ThreadOptions::default()
             },
+            on_background_work: None,
         },
         json!({
             "type": "thread_set_options", "thread_id": THREAD_ID,
@@ -113,14 +131,80 @@ fn thread_options_leave_out_what_they_do_not_choose() {
         }),
     );
     assert_golden(
+        RequestBody::ThreadApplyProfileSettings {
+            thread_id: ThreadId::new(THREAD_ID),
+        },
+        json!({ "type": "thread_apply_profile_settings", "thread_id": THREAD_ID }),
+    );
+    assert_golden(
+        ResponseBody::ThreadProfileSettingsApplied,
+        json!({ "type": "thread_profile_settings_applied" }),
+    );
+    assert_golden(
+        RequestBody::ThreadCancelProfileSwitch {
+            thread_id: ThreadId::new(THREAD_ID),
+        },
+        json!({ "type": "thread_cancel_profile_switch", "thread_id": THREAD_ID }),
+    );
+    assert_golden(
+        ResponseBody::ThreadProfileSwitchCancelled,
+        json!({ "type": "thread_profile_switch_cancelled" }),
+    );
+    assert_golden(
         RequestBody::ThreadFreshSession {
             thread_id: ThreadId::new(THREAD_ID),
+            on_background_work: None,
         },
         json!({ "type": "thread_fresh_session", "thread_id": THREAD_ID }),
     );
     assert_golden(
+        RequestBody::ThreadFreshSession {
+            thread_id: ThreadId::new(THREAD_ID),
+            on_background_work: Some(FreshSessionBackgroundWork::Keep),
+        },
+        json!({
+            "type": "thread_fresh_session",
+            "thread_id": THREAD_ID,
+            "on_background_work": "keep",
+        }),
+    );
+    assert_golden(
         ResponseBody::ThreadFreshSessionStarted,
         json!({ "type": "thread_fresh_session_started" }),
+    );
+    assert_golden(
+        RequestError::background_work_running(
+            "Background work is running",
+            vec![BackgroundWork {
+                id: BackgroundWorkId::new("bg-1"),
+                kind: BackgroundWorkKind::Command,
+                description: "cargo check".to_owned(),
+                started_at: None,
+            }],
+        ),
+        json!({
+            "code": "background_work_running",
+            "message": "Background work is running",
+            "details": {
+                "type": "background_work_running",
+                "background_work": [
+                    { "id": "bg-1", "kind": "command", "description": "cargo check" }
+                ]
+            }
+        }),
+    );
+    assert_eq!(
+        serde_json::from_value::<RequestError>(json!({
+            "code": "background_work_running",
+            "message": "Future detail",
+            "details": { "type": "future_kind", "extra": 1 }
+        }))
+        .unwrap(),
+        RequestError {
+            code: ErrorCode::BackgroundWorkRunning,
+            message: "Future detail".to_owned(),
+            details: Some(ErrorDetails::Unknown),
+        }
     );
 }
 
@@ -532,9 +616,17 @@ fn only_thread_list_is_a_plain_request() {
         RequestBody::ThreadSetOptions {
             thread_id: thread_id.clone(),
             options: ThreadOptions::default(),
+            on_background_work: None,
+        },
+        RequestBody::ThreadApplyProfileSettings {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadCancelProfileSwitch {
+            thread_id: thread_id.clone(),
         },
         RequestBody::ThreadFreshSession {
             thread_id: thread_id.clone(),
+            on_background_work: None,
         },
         RequestBody::ThreadFork {
             thread_id: thread_id.clone(),

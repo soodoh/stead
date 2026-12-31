@@ -18,7 +18,9 @@ use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_daemon::threads::stead_messages::{self, SteadMessage, SteadMessageId};
-use stead_fake_harness::{Action, ApprovalSpec, PiExtensionCompaction, Scenario, TurnSpec};
+use stead_fake_harness::{
+    Action, ApprovalSpec, PiExtensionCompaction, Scenario, TurnResultSpec, TurnSpec,
+};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
     Outcome, RequestBody, RequestError, ResponseBody, WithdrawalOutcome,
@@ -112,6 +114,15 @@ impl Internal {
             let reasons = vec![reason];
             let message = SteadMessage { reasons, text };
             stead_messages::queue(tx, &thread_id, message, profiles, now)
+        })
+    }
+
+    fn queue_note(&self, thread: &Follower, reason: SteadReason, text: &str) -> SteadMessageId {
+        let (thread_id, text) = (thread.thread_id.clone(), text.to_owned());
+        self.call(thread, move |tx, _, _| {
+            let reasons = vec![reason];
+            let message = SteadMessage { reasons, text };
+            stead_messages::queue_note(tx, &thread_id, message)
         })
     }
 
@@ -538,4 +549,303 @@ fn a_message_from_stead_that_a_stop_from_above_leaves_unread_waits_for_the_user(
     let items = child.wait_for_turns(2);
     let sender = from_stead(&[lost_work()]);
     assert_eq!(messages(&items), [("Start", None), (&text, sender)]);
+}
+
+#[test]
+fn a_passive_note_waits_without_starting_a_turn_and_attaches_to_the_next_message() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("Got it")));
+    let internal = Internal::default();
+    let _steady = home.start(internal.options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+
+    // Queue a passive note on an idle Thread -> must NOT launch or start a Turn.
+    internal.queue_note(&thread, lost_work(), "The dev server stopped.");
+    assert_eq!(thread.state(), ThreadState::Idle);
+    assert!(claude.launches().is_empty());
+    assert!(messages(&thread.items()).is_empty());
+
+    // Sending a user message delivers the passive note in the same Turn, clearly marked as Stead.
+    thread.send("Hello");
+    let items = thread.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [COMPLETED]);
+    let note_text = format!("{OPENING}\n\nThe dev server stopped.");
+    let sender = from_stead(&[lost_work()]);
+    assert_eq!(
+        messages(&items),
+        [(note_text.as_str(), sender), ("Hello", None)]
+    );
+    let received = claude.received();
+    let expected_prompt = format!("{note_text}\n\n[Stead] The user's message follows:\n\nHello");
+    assert!(
+        received.iter().any(|entry| entry == &expected_prompt),
+        "expected combined prompt with Stead boundary, got {received:?}"
+    );
+}
+
+#[test]
+fn a_passive_note_survives_message_withdrawal_and_interrupted_turn_forget() {
+    // 1. Withdrawing a refused message puts its attached passive note back for the next message.
+    {
+        let home = Home::new();
+        let (_pi, compacted) = compacting_pi(&home, &["Done"], 0);
+        let internal = Internal::default();
+        let _steady = home.start(internal.options(&home));
+        let thread = pi_thread(&home);
+        internal.queue_note(&thread, lost_work(), "The watcher stopped.");
+        let dropped = thread.send("Never mind");
+        wait_for_refusal(&home);
+
+        let withdrawn = RequestBody::ThreadMessageWithdraw {
+            thread_id: thread.thread_id.clone(),
+            item_id: dropped,
+        };
+        assert_eq!(
+            outcome(&thread.client, thread.client.request(withdrawn)),
+            Outcome::Result(ResponseBody::ThreadMessageWithdrawn {
+                outcome: WithdrawalOutcome::Withdrawn
+            })
+        );
+        thread.send("Try again");
+        wait_for_refusal(&home);
+        fs::write(&compacted, "").unwrap();
+        let items = thread.wait_for_turns(1);
+        let note_text = format!("{OPENING}\n\nThe watcher stopped.");
+        assert_eq!(
+            messages(&items),
+            [
+                (note_text.as_str(), from_stead(&[lost_work()])),
+                ("Try again", None),
+            ]
+        );
+    }
+
+    // 2. Interrupting a Turn forgets `InterruptedTurn` without dropping a passive note.
+    {
+        let home = Home::new();
+        let scenario = Scenario::claude()
+            .with_turn(
+                TurnSpec::new()
+                    .with_action(Action::text(["Working"]))
+                    .with_action(Action::wait_for_interrupt()),
+            )
+            .with_turn(says("After interrupt"));
+        FakeClaude::install(&home, &scenario);
+        let internal = Internal::default();
+        let _steady = home.start(internal.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Start");
+        thread.wait_for_text("Working");
+        internal.queue(&thread, interrupted_turn(), "Continue where you left off");
+        internal.queue_note(&thread, lost_work(), "The command stopped.");
+
+        thread.interrupt();
+        thread.wait_for_turns(1);
+        // `InterruptedTurn` was forgotten, and the passive note does not start a Turn on its own.
+        assert_eq!(thread.state(), ThreadState::Interrupted);
+
+        thread.send("Next");
+        let items = thread.wait_for_turns(2);
+        let note_text = format!("{OPENING}\n\nThe command stopped.");
+        assert_eq!(
+            messages(&items),
+            [
+                ("Start", None),
+                (note_text.as_str(), from_stead(&[lost_work()])),
+                ("Next", None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_passive_note_rides_along_with_usage_limit_resumes_and_handoff_without_duplication() {
+    // 1. Non-user sender (`ThreadResumeNow`): passive note rides in the single Stead message.
+    {
+        let home = Home::new();
+        let reset_at_secs = (home.now().unix_millis() / 1000) + 300;
+        let scenario = Scenario::claude()
+            .with_turn(
+                TurnSpec::new()
+                    .with_action(Action::usage_limit(Some("five_hour"), Some(reset_at_secs)))
+                    .with_result(TurnResultSpec::failed("hit limit")),
+            )
+            .with_turn(says("Resumed"));
+        let claude = FakeClaude::install(&home, &scenario);
+        let internal = Internal::default();
+        let _steady = home.start(internal.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        wait_for("waiting_for_reset", || {
+            (thread.state() == ThreadState::WaitingForReset).then_some(())
+        });
+
+        internal.queue_note(&thread, lost_work(), "The watcher stopped.");
+        assert_eq!(thread.state(), ThreadState::WaitingForReset);
+
+        let req = thread.client.request(RequestBody::ThreadResumeNow {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert_eq!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumed)
+        );
+        let items = thread.wait_for_turns(2);
+        let expected_text =
+            format!("{OPENING}\n\nContinue from where you left off.\n\nThe watcher stopped.");
+        let expected_sender = from_stead(&[
+            SteadReason {
+                kind: SteadReasonKind::UsageLimitReset,
+                threads: Vec::new(),
+            },
+            lost_work(),
+        ]);
+        assert_eq!(
+            messages(&items),
+            [("Start", None), (expected_text.as_str(), expected_sender)]
+        );
+        let received = claude.received();
+        assert!(
+            received.iter().any(|entry| entry == &expected_text),
+            "expected resume_now prompt to include passive note, got {received:?}"
+        );
+    }
+
+    // 2. Non-user sender (`ThreadResumeAtReset` scheduled probe): survives a usage-limit refusal
+    //    on the first probe and rides along with the successful retry.
+    {
+        let home = Home::new();
+        let reset_at_secs = (home.now().unix_millis() / 1000) + 60;
+        let scenario = Scenario::claude()
+            .with_turn(
+                TurnSpec::new()
+                    .with_action(Action::usage_limit(Some("five_hour"), Some(reset_at_secs)))
+                    .with_result(TurnResultSpec::failed("hit limit")),
+            )
+            // First scheduled probe is refused by the usage limit again (with no future reset).
+            .with_turn(
+                TurnSpec::new()
+                    .with_action(Action::usage_limit(Some("five_hour"), None))
+                    .with_result(TurnResultSpec::failed("still limited")),
+            )
+            // Retry after 2 minutes succeeds.
+            .with_turn(says("Back online"));
+        let claude = FakeClaude::install(&home, &scenario);
+        let internal = Internal::default();
+        let _steady = home.start(internal.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+
+        thread.send("Start");
+        thread.wait_for_turns(1);
+        wait_for("waiting_for_reset", || {
+            (thread.state() == ThreadState::WaitingForReset).then_some(())
+        });
+
+        internal.queue_note(&thread, lost_work(), "The tail command stopped.");
+        let req = thread.client.request(RequestBody::ThreadResumeAtReset {
+            thread_id: thread.thread_id.clone(),
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadResumeScheduled { .. })
+        ));
+
+        // Advance past the initial reset (60s): first probe fires and is refused -> retry 1 is
+        // scheduled in 2 minutes. Wait until retry 1 is published before advancing the clock.
+        let (index_client, _) = home.connect();
+        let index_sub = index_client.subscribe_environment_index();
+        home.advance_clock(Duration::from_secs(65));
+        wait_for(
+            "first scheduled probe refused and retry 1 scheduled",
+            || {
+                while index_client.events().try_recv().is_ok() {}
+                let (_, records) = index_client.environment_index(index_sub)?;
+                let rec = records.get(THREAD_RECORD_KIND, thread.thread_id.as_str())?;
+                (rec["usage_limit_resume"]["retry"] == 1).then_some(())
+            },
+        );
+        // Advance past the first 2-minute retry backoff: retry fires and succeeds.
+        home.advance_clock(Duration::from_secs(125));
+        let items = thread.wait_for_turns(2);
+        let expected_text = format!(
+            "{OPENING}\n\nThe usage limit has reset. Continue from where you left off.\n\n\
+             The tail command stopped."
+        );
+        let expected_sender = from_stead(&[
+            SteadReason {
+                kind: SteadReasonKind::UsageLimitReset,
+                threads: Vec::new(),
+            },
+            lost_work(),
+        ]);
+        assert_eq!(
+            messages(&items),
+            [("Start", None), (expected_text.as_str(), expected_sender)]
+        );
+        let received = claude.received();
+        assert_eq!(
+            received.last().map(String::as_str),
+            Some(expected_text.as_str()),
+            "expected successful scheduled retry prompt to carry passive note, got {received:?}"
+        );
+    }
+
+    // 3. Handoff session with a waiting passive note does NOT duplicate the note into the digest.
+    {
+        let home = Home::new();
+        let claude = FakeClaude::install(
+            &home,
+            &Scenario::claude()
+                .with_turn(says("First"))
+                .with_turn(says("Second")),
+        );
+        let second_home = home.root().join("second-claude-home");
+        fs::create_dir_all(&second_home).unwrap();
+        home.configure(&format!(
+            "[profiles.claude]\nharness = \"claude\"\ncommand = \"{}\"\n\
+             [profiles.other]\nharness = \"claude\"\ncommand = \"{}\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n",
+            home.claude().display(),
+            home.claude().display(),
+            second_home.display(),
+        ));
+        let internal = Internal::default();
+        let _steady = home.start(internal.options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+
+        thread.send("First message");
+        thread.wait_for_turns(1);
+
+        // Cross-key profile switch starts a Handoff session, and a passive note waits for the
+        // next message.
+        let req = thread.client.request(RequestBody::ThreadSetOptions {
+            thread_id: thread.thread_id.clone(),
+            options: ThreadOptions {
+                profile: Some("other".to_owned()),
+                ..ThreadOptions::default()
+            },
+            on_background_work: None,
+        });
+        assert!(matches!(
+            outcome(&thread.client, req),
+            Outcome::Result(ResponseBody::ThreadOptionsSet { .. })
+        ));
+        wait_for("old process ended for handoff", || {
+            home.holder_sockets().is_empty().then_some(())
+        });
+
+        internal.queue_note(&thread, lost_work(), "UNIQUE_BG_NOTE_MARKER");
+        thread.send("Second message");
+        thread.wait_for_turns(2);
+
+        let received = claude.received();
+        let second_prompt = received.last().expect("second prompt");
+        assert_eq!(
+            second_prompt.matches("UNIQUE_BG_NOTE_MARKER").count(),
+            1,
+            "passive note must appear once in Handoff prompt, never duplicated in digest: {second_prompt}"
+        );
+    }
 }

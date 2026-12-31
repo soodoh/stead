@@ -1645,7 +1645,7 @@ impl App {
                 self.fail(error.message);
                 Vec::new()
             }
-            (RequestBody::ThreadFreshSession { thread_id }, Outcome::Error(error)) => {
+            (RequestBody::ThreadFreshSession { thread_id, .. }, Outcome::Error(error)) => {
                 let known = self.compute_known_chips_for(&thread_id, false);
                 let composer = self.composer_of(thread_id);
                 composer.restore("/clear");

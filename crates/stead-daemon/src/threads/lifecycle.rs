@@ -531,6 +531,7 @@ fn archive_thread(
 ) -> rusqlite::Result<()> {
     threads::set_pinned(tx, thread_id, false)?;
     threads::set_archived_at(tx, thread_id, Some(now))?;
+    threads::set_pending_profile_switch(tx, thread_id, None)?;
     threads::clear_auto_title_pending(tx, thread_id)?;
     db_terminals::delete_by_thread(tx, thread_id, now)?;
     db_terminals::delete_ephemeral_by_thread(tx, thread_id, now)?;

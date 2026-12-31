@@ -682,6 +682,7 @@ mod tests {
                         adapter_state: adapter.save_state().unwrap(),
                         runs_with: Some(RunsWith::of(&thread, &profile)),
                         stale: false,
+                        replace_now: false,
                     };
                     let key = profiles.continuation_key(&profile);
                     harness_sessions::start_process(
@@ -878,7 +879,7 @@ mod tests {
             .write({
                 let thread_id = fixture.thread_id.clone();
                 let profiles = fixture.profiles.current();
-                move |tx| requests::start_fresh_session(tx, &thread_id, &profiles, at(2_000))
+                move |tx| requests::start_fresh_session(tx, &thread_id, None, &profiles, at(2_000))
             })
             .unwrap();
         assert!(matches!(fresh, Outcome::Result(_)));
@@ -895,6 +896,7 @@ mod tests {
                             profile: Some("prof_b".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         &profiles,
                         at(2_100),
                     )
@@ -1013,6 +1015,7 @@ mod tests {
                             profile: Some("prof_b".to_owned()),
                             ..ThreadOptions::default()
                         },
+                        None,
                         &profiles,
                         at(2_000),
                     )
@@ -1024,7 +1027,7 @@ mod tests {
             .write({
                 let thread_id = fixture.thread_id.clone();
                 let profiles = fixture.profiles.current();
-                move |tx| requests::start_fresh_session(tx, &thread_id, &profiles, at(2_100))
+                move |tx| requests::start_fresh_session(tx, &thread_id, None, &profiles, at(2_100))
             })
             .unwrap();
 
@@ -1096,6 +1099,7 @@ mod tests {
                                 profile: Some(profile.to_owned()),
                                 ..ThreadOptions::default()
                             },
+                            None,
                             &profiles,
                             at(ts),
                         )
@@ -1243,6 +1247,7 @@ mod tests {
                         adapter_state: adapter.save_state().unwrap(),
                         runs_with: Some(RunsWith::of(&thread, &profile)),
                         stale: false,
+                        replace_now: false,
                     };
                     let key = profiles.continuation_key(&profile);
                     harness_sessions::start_process(

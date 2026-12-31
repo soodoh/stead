@@ -162,7 +162,10 @@ function isRequestError(value: unknown): boolean {
 	return (
 		isRecord(value) &&
 		typeof value.code === "string" &&
-		typeof value.message === "string"
+		typeof value.message === "string" &&
+		(value.details === undefined ||
+			value.details === null ||
+			isTaggedObject(value.details))
 	);
 }
 
