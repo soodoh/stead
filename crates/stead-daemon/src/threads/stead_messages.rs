@@ -81,7 +81,7 @@ pub fn queue_note(
 
 /// Has a Thread's agent not go on with an interrupted Turn after all, because the user stopped or
 /// interrupted it, or started a Fresh session.
-pub(super) fn forget_interrupted_turn(
+pub(crate) fn forget_interrupted_turn(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
 ) -> rusqlite::Result<()> {

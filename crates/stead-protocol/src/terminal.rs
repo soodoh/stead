@@ -133,6 +133,8 @@ pub enum TerminalEndReason {
     IdleTimeout,
     /// The Terminal was explicitly closed.
     Closed,
+    /// The Terminal was stopped by the user (for example with `steady stop --all`).
+    StoppedByUser,
 }
 
 /// A Terminal's metadata in the Environment index, under [`TERMINAL_RECORD_KIND`].

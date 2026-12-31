@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,6 +45,7 @@ use crate::settings::sections::Log;
 use crate::settings::watch::Watcher;
 use crate::settings::{self, status};
 use crate::startup::{self, Recovery};
+use crate::stop::{CLOSE_GRACE, Shutdown};
 use crate::terminals::{self, Terminals, TerminalsRuntime};
 use crate::text_generation;
 use crate::threads::lifecycle::{self, DeletedThreadSink};
@@ -220,10 +221,16 @@ pub fn serve(paths: &Paths, inherited: Inherited) -> Result<(), ServeError> {
         config_dir = %paths.config.display(),
         "steady starting"
     );
-    let mut steady = Steady::new(paths.clone(), lock, Options::default());
+    let shutdown = Arc::new(Shutdown::new_for_serve().map_err(failed("create shutdown pipe"))?);
+    let _signals = shutdown
+        .install_signals()
+        .map_err(failed("install signal handlers"))?;
+    let mut steady = Steady::new(paths.clone(), lock, Options::default(), shutdown);
     steady.inherited_listener = inherited.local;
     steady.log_level = Some(log_level);
-    startup::run(&mut steady).map_err(failed("start"))
+    let result = startup::run(&mut steady).map_err(failed("start"));
+    steady.finish_shutdown();
+    result
 }
 
 /// Runs the same recovery start as [`serve`] on a thread of this process, and returns once
@@ -234,19 +241,22 @@ pub fn start_in_process(
     lock: InstanceLock,
     options: Options,
 ) -> Result<RunningSteady, ServeError> {
-    let mut steady = Steady::new(paths.clone(), lock, options);
+    let shutdown = Arc::new(Shutdown::new().map_err(failed("create shutdown pipe"))?);
+    let mut steady = Steady::new(paths.clone(), lock, options, Arc::clone(&shutdown));
     let (listening, listens) = mpsc::channel();
     steady.listening = Some(listening);
-    let stopping = Arc::clone(&steady.stopping);
     let thread = thread::Builder::new()
         .name("steady".to_owned())
-        .spawn(move || startup::run(&mut steady))
+        .spawn(move || {
+            let result = startup::run(&mut steady);
+            steady.finish_shutdown();
+            result
+        })
         .map_err(failed("start"))?;
     // The sender is dropped without a message when the start fails.
     if let Ok(handles) = listens.recv() {
         return Ok(RunningSteady {
-            socket: paths.socket(),
-            stopping,
+            shutdown,
             database: handles.database,
             terminals: handles.terminals,
             worktrees: handles.worktrees,
@@ -269,8 +279,7 @@ pub fn start_in_process(
 /// connection, leaves the Harnesses and non-ephemeral Terminals to their holders, then closes
 /// the database and releases the single-instance lock.
 pub struct RunningSteady {
-    socket: PathBuf,
-    stopping: Arc<AtomicBool>,
+    shutdown: Arc<Shutdown>,
     database: Arc<Database>,
     terminals: Arc<Terminals>,
     worktrees: Arc<Worktrees>,
@@ -321,11 +330,8 @@ impl RunningSteady {
 
 impl Drop for RunningSteady {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        // Accepting blocks, so a connection has to wake it.
-        if UnixStream::connect(&self.socket).is_ok()
-            && let Some(thread) = self.thread.take()
-        {
+        self.shutdown.abort();
+        if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
@@ -419,7 +425,7 @@ struct Steady {
     options: Options,
     /// Told once connections are accepted.
     listening: Option<Sender<StartedHandles>>,
-    stopping: Arc<AtomicBool>,
+    shutdown: Arc<Shutdown>,
     /// Changes the log's level, if this Steady has the log. Taken by the settings.
     log_level: Option<LevelHandle>,
     /// The listener of the Steady that upgraded into this one.
@@ -429,7 +435,7 @@ struct Steady {
 }
 
 impl Steady {
-    fn new(paths: Paths, lock: InstanceLock, options: Options) -> Self {
+    fn new(paths: Paths, lock: InstanceLock, options: Options, shutdown: Arc<Shutdown>) -> Self {
         let (notifier, notifications) = harnesses::notifier();
         let (terminal_notifier, terminal_notifications) = terminals::notifier();
         let (git_status_notifier, git_status_notifications) = git_status::notifier();
@@ -501,10 +507,47 @@ impl Steady {
             paths,
             options,
             listening: None,
-            stopping: Arc::default(),
+            shutdown: Arc::clone(&shutdown),
             log_level: None,
             inherited_listener: None,
-            upgrader: Arc::new(Upgrader::new(lock)),
+            upgrader: Arc::new(Upgrader::with_shutdown(lock, shutdown)),
+        }
+    }
+
+    fn finish_shutdown(&mut self) {
+        if !self.shutdown.stop_all() {
+            return;
+        }
+        // Snapshot profiles before tearing down the settings watcher, then drop every monitor,
+        // Harness runner, and Terminal runner before stopping holders so nothing reacts to holder
+        // exits or spawns new holders while we tear them down.
+        let profiles = self.settings.as_ref().map(|_| self.profiles().current());
+        self.forge = None;
+        self.keep_awake = None;
+        self.workflows = None;
+        self.worktrees_cleanup = None;
+        self.titles = None;
+        self.attachments = None;
+        self.attachment_files = None;
+        self.quota = None;
+        self.archive = None;
+        self.usage_limits = None;
+        self.git_status = None;
+        self.projects = None;
+        self.settings = None;
+        self.worktrees_supervisor = None;
+        self.harnesses = None;
+        self.terminals_runtime = None;
+        self.terminals = None;
+        self.worktrees_cleaner = None;
+        self.worktrees = None;
+        self.notify = None;
+        if let (Some(database), Some(profiles)) = (&self.database, profiles) {
+            let now = (self.options.clock)();
+            if let Err(error) = crate::stop::stop_all_holders(&self.paths, database, profiles, now)
+            {
+                tracing::error!(%error, "failed to stop all holders");
+            }
         }
     }
 
@@ -954,11 +997,12 @@ impl Recovery for Steady {
             connections: self.connections.clone(),
             withdrawals: Arc::clone(&self.withdrawals),
             upgrader: Arc::clone(&self.upgrader),
+            shutdown: Arc::clone(&self.shutdown),
             dead_after: self.options.dead_after,
         }));
         let mut handler = Handler {
             sessions: Arc::clone(&sessions),
-            stopping: Arc::clone(&self.stopping),
+            shutdown: Arc::clone(&self.shutdown),
         };
         let socket = self.paths.socket();
         let inherited = self
@@ -989,19 +1033,34 @@ impl Recovery for Steady {
                 workflows: workflows.reloader(),
             });
         }
-        listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)
+        let result = listener::serve(
+            listener,
+            &self.upgrader,
+            &self.shutdown,
+            effective_uid(),
+            &mut handler,
+        );
+        // Stop accepting network connections before closing existing sessions so no new session
+        // starts after the close-reason broadcast.
+        drop(web);
+        drop(handler);
+        if let Some(reason) = self.shutdown.close_reason() {
+            self.connections.close_all_with_reason(reason, CLOSE_GRACE);
+        }
+        drop(sessions);
+        result
     }
 }
 
 /// Runs a session on each admitted connection, until Steady is stopping.
 struct Handler {
     sessions: Arc<Sessions>,
-    stopping: Arc<AtomicBool>,
+    shutdown: Arc<Shutdown>,
 }
 
 impl ConnectionHandler for Handler {
     fn handle(&mut self, stream: UnixStream) -> ControlFlow<()> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.shutdown.is_stopping() {
             return ControlFlow::Break(());
         }
         tracing::debug!("connection admitted");

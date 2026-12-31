@@ -10,6 +10,7 @@ import type {
 	Auth,
 	Build,
 	ClientKind,
+	CloseReason,
 	ControlFrame,
 	Cursor,
 	EnvironmentIndexChange,
@@ -119,6 +120,7 @@ export interface EnvironmentIndexState {
 export type ClientEvent =
 	| { type: "connected"; environment_id: Ulid }
 	| { type: "disconnected" }
+	| { type: "closed"; reason: CloseReason }
 	| { type: "rejected"; reason: RejectReason }
 	| ({ type: "response"; request_id: RequestId } & (
 			| { result: ResponseBody }
@@ -459,6 +461,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "terminal_restart":
 		case "open_items_layout_edit":
 		case "steady_restart":
+		case "steady_stop":
 			return true;
 		default: {
 			const exhaustive: never = body;
@@ -672,6 +675,15 @@ export class ClientSession {
 			this.state = { kind: "rejected" };
 			this.emitEvent({ type: "rejected", reason: control.reason });
 			this.outputs.push({ kind: "close" });
+			return;
+		}
+		if (
+			control.type === "close" &&
+			(this.state.kind === "awaiting_server_hello" ||
+				this.state.kind === "awaiting_welcome" ||
+				this.state.kind === "open")
+		) {
+			this.emitEvent({ type: "closed", reason: control.reason });
 			return;
 		}
 		if (this.state.kind === "open") {

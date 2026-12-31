@@ -9,6 +9,7 @@ import {
 	MAX_U32,
 } from "./decode.ts";
 import type {
+	CloseReason,
 	ControlFrame,
 	Cursor,
 	IndexRecord,
@@ -112,6 +113,13 @@ function decodeNotificationObject(
 		default:
 			return { type: "unsupported" };
 	}
+}
+
+function decodeCloseReason(value: unknown): CloseReason | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	return value === "stopped_on_request" ? "stopped_on_request" : "unsupported";
 }
 
 function isStringArray(value: unknown): boolean {
@@ -361,6 +369,10 @@ const CONTROL_FRAME_DECODERS: Record<
 			...(typeof needs_you_id === "string" && { needs_you_id }),
 			...(typeof activation_token === "string" && { activation_token }),
 		};
+	},
+	close: (frame) => {
+		const reason = decodeCloseReason(frame.reason);
+		return reason !== undefined ? { type: "close", reason } : undefined;
 	},
 	protocol_error: (frame) =>
 		typeof frame.reason === "string" ? (frame as ControlFrame) : undefined,

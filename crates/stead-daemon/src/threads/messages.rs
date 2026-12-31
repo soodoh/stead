@@ -525,7 +525,7 @@ fn end_unsent(
 /// Ends the messages that the Harness never got, before its process is ended for good. The end of
 /// the process would otherwise give each a Turn, as if the agent had read it. One from Stead waits
 /// again, since nobody can send it another time.
-pub(super) fn end_never_sent(
+pub(crate) fn end_never_sent(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,

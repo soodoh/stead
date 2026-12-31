@@ -13,11 +13,10 @@ use std::mem;
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use stead_protocol::Timestamp;
 use stead_protocol::codec::{Frame, ProtocolError};
 use stead_protocol::handshake::{Build, Capabilities};
 use stead_protocol::notification::NotificationClicked;
@@ -27,6 +26,7 @@ use stead_protocol::server::{
     ServerSession, TerminalSnapshot, TerminalViewId,
 };
 use stead_protocol::thread_log::ThreadId;
+use stead_protocol::{CloseReason, Timestamp};
 
 use crate::attachments::AttachmentFiles;
 use crate::database::Database;
@@ -37,6 +37,7 @@ use crate::projects::ProjectContext;
 use crate::random;
 use crate::session::{BegunRequests, RequestThreads, Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
+use crate::stop::Shutdown as StopController;
 use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
 use crate::upgrade::Upgrader;
@@ -165,6 +166,8 @@ enum Input {
     },
     /// The user clicked a notification, and this client is to show what it was about.
     NotificationClicked(NotificationClicked),
+    /// Steady is stopping cleanly and closes this connection with a machine-readable reason.
+    Close(CloseReason),
     /// The client closed its side of the connection, or all of it.
     Closed,
     /// The client closed the WebSocket, and gets nothing after these bytes.
@@ -178,7 +181,7 @@ enum Input {
 /// The open connections, which hear of every change to a Thread's log and to the Environment
 /// index.
 #[derive(Clone, Default)]
-pub struct OpenConnections(Arc<Mutex<Registry>>);
+pub struct OpenConnections(Arc<(Mutex<Registry>, Condvar)>);
 
 #[derive(Default)]
 struct Registry {
@@ -205,6 +208,33 @@ impl OpenConnections {
         }
     }
 
+    /// Tells every open session to send `ControlFrame::Close { reason }` and close cleanly, waits
+    /// up to `grace` for them to flush and exit, then force-closes any stalled sockets that remain.
+    pub fn close_all_with_reason(&self, reason: CloseReason, grace: Duration) {
+        let mut registry = self.registry();
+        for (inputs, _) in registry.open.values() {
+            let _ = inputs.send(Input::Close(reason));
+        }
+        let deadline = Instant::now() + grace;
+        while !registry.open.is_empty() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            let (guard, _) = self
+                .0
+                .1
+                .wait_timeout(registry, left)
+                .unwrap_or_else(PoisonError::into_inner);
+            registry = guard;
+        }
+        for (_, socket) in registry.open.values() {
+            socket.close();
+        }
+    }
+
     fn close_all(&self) {
         for (_, socket) in self.registry().open.values() {
             socket.close();
@@ -224,7 +254,7 @@ impl OpenConnections {
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -240,6 +270,7 @@ impl Drop for Registered {
     fn drop(&mut self) {
         self.socket.close();
         self.connections.registry().open.remove(&self.id);
+        self.connections.0.1.notify_all();
     }
 }
 
@@ -279,6 +310,8 @@ pub struct Context {
     pub withdrawals: Arc<Withdrawals>,
     /// Replaces this Steady when a client asks for it, or is newer.
     pub upgrader: Arc<Upgrader>,
+    /// Coordinates requested clean shutdown (`steady stop [--all]`).
+    pub shutdown: Arc<StopController>,
     /// A session ends once its client has been quiet for this long.
     pub dead_after: Duration,
 }
@@ -351,6 +384,7 @@ impl Sessions {
         let diagnostics = Arc::clone(&context.diagnostics);
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
+        let shutdown = Arc::clone(&context.shutdown);
         let socket = Arc::new(socket);
         let (inputs, inbox) = mpsc::channel();
         // Registered before the session reads any log or the index, so it hears of every later
@@ -420,6 +454,7 @@ impl Sessions {
                     failure: failure.clone(),
                     build,
                     upgrader,
+                    shutdown,
                     socket: Arc::clone(&socket),
                 };
                 let session = ServerSession::new(config, nonce, core);
@@ -660,6 +695,12 @@ fn run_session(
                 tracing::warn!(%error, "a client broke the protocol");
                 reader = Reader::Done;
                 session.handle_broken_frame(&error);
+            }
+            Input::Close(reason) => {
+                reader = Reader::Done;
+                if end.is_none() {
+                    session.close_with_reason(reason);
+                }
             }
             Input::Closed => reader = Reader::Done,
             Input::ClosedWebSocket(bytes) => {

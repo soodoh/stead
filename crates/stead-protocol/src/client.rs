@@ -60,7 +60,7 @@ use crate::stream::{
 };
 use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
-use crate::{ControlFrame, Ulid, UuidV7};
+use crate::{CloseReason, ControlFrame, Ulid, UuidV7};
 
 /// How a [`ClientSession`] proves who it is in every `hello`.
 #[derive(Clone, Debug)]
@@ -187,6 +187,15 @@ pub enum ClientEvent {
     },
     /// The open connection dropped. The client reconnects; nothing is lost.
     Disconnected,
+    /// Steady sent a [`ControlFrame::Close`] before closing the connection.
+    ///
+    /// Unlike [`ClientEvent::Rejected`], the session does not stop: [`ClientEvent::Disconnected`]
+    /// follows when the transport closes (if the connection was open), and the client can still
+    /// reconnect if Steady starts again.
+    Closed {
+        /// Why Steady closed the connection.
+        reason: CloseReason,
+    },
     /// The server refused the client's `hello`. The session stops: it sends nothing more,
     /// and its owner should not reconnect.
     Rejected {
@@ -654,6 +663,12 @@ impl ClientSession {
             }
             (State::Open, ControlFrame::NotificationClicked(click)) => {
                 self.event(ClientEvent::NotificationClicked { click });
+            }
+            (
+                State::AwaitingServerHello | State::AwaitingWelcome(_) | State::Open,
+                ControlFrame::Close { reason },
+            ) => {
+                self.event(ClientEvent::Closed { reason });
             }
             // The server is closing the connection, and the transport will drop.
             (_, ControlFrame::ProtocolError { .. }) => {}

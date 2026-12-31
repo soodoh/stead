@@ -1300,4 +1300,24 @@ describe("ClientSession Terminal streams", () => {
 		}
 		expect(session.drainOutputs()).toEqual([]);
 	});
+
+	test("emits closed event on close frame without stopping reconnect", () => {
+		const session = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(session);
+		session.handleFrame(
+			control({ type: "close", reason: "stopped_on_request" }),
+		);
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: { type: "closed", reason: "stopped_on_request" },
+			},
+		]);
+		session.transportDisconnected(100);
+		expect(session.drainOutputs()).toContainEqual({
+			kind: "event",
+			event: { type: "disconnected" },
+		});
+		expect(isMutatingRequest({ type: "steady_stop" })).toBe(true);
+	});
 });
