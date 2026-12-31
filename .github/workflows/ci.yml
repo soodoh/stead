@@ -158,6 +158,7 @@ jobs:
             crates/stead-daemon/tests/common/mod.rs
             crates/stead-daemon/tests/common/pi.rs
             crates/stead-daemon/tests/common/process.rs
+            crates/stead-daemon/tests/devices.rs
             crates/stead-daemon/tests/diagnostics.rs
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/environment_index.rs

@@ -23,6 +23,7 @@ use crate::attachments::{self, AttachmentFiles};
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
+use crate::devices::Devices;
 use crate::diagnostics::Diagnostics;
 use crate::forge::{self, Forge, github};
 use crate::git_status;
@@ -420,6 +421,7 @@ struct Steady {
     sinks: Arc<[Box<dyn Sink>]>,
     clicks: Arc<ClickRouter>,
     connections: OpenConnections,
+    devices: Arc<Devices>,
     withdrawals: Arc<Withdrawals>,
     paths: Paths,
     options: Options,
@@ -503,6 +505,7 @@ impl Steady {
             sinks: Arc::new([]),
             clicks,
             connections: OpenConnections::default(),
+            devices: Arc::default(),
             withdrawals: Arc::default(),
             paths,
             options,
@@ -564,6 +567,7 @@ impl Steady {
 impl Recovery for Steady {
     fn open_database(&mut self) -> io::Result<()> {
         let connections = self.connections.clone();
+        let devices = Arc::clone(&self.devices);
         let notifier = self.notifier.clone();
         let terminal_notifier = self.terminal_notifier.clone();
         let git_status_notifier = self.git_status_notifier.clone();
@@ -585,6 +589,10 @@ impl Recovery for Steady {
             &self.options.migrations,
             (self.options.clock)(),
             move |changes: &Changes| {
+                devices.on_commit(changes);
+                for &device_id in &changes.revoked_devices {
+                    connections.device_revoked(device_id);
+                }
                 if let Some(paths) = &changes.project_paths {
                     settings_files.set_projects(paths.clone());
                 }
@@ -975,6 +983,7 @@ impl Recovery for Steady {
             clock: Arc::clone(&self.options.clock),
             requests: Arc::clone(&self.options.requests),
             database: Arc::clone(database),
+            devices: Arc::clone(&self.devices),
             settings: Arc::clone(&self.settings_files),
             projects,
             terminals: Arc::clone(&terminals),

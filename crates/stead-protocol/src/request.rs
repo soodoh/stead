@@ -2176,4 +2176,6 @@ pub enum ErrorCode {
     /// A `pair_code_revoke` names a pairing code that isn't outstanding: Steady didn't mint it, or
     /// it can no longer be used anyway.
     UnknownPairingCode,
+    /// The paired Device that sent the request was revoked before Steady could apply it.
+    DeviceRevoked,
 }

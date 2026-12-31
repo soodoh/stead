@@ -28,10 +28,10 @@ use tungstenite::error::ProtocolError;
 use tungstenite::handshake::machine::TryParse;
 use tungstenite::handshake::server::{Request, create_response_with_body, write_response};
 use tungstenite::http::header::{
-    ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
     REFERRER_POLICY, SEC_WEBSOCKET_VERSION, X_CONTENT_TYPE_OPTIONS,
 };
-use tungstenite::http::{HeaderValue, Response, StatusCode};
+use tungstenite::http::{HeaderMap, HeaderValue, Response, StatusCode};
 
 use crate::connections::{Sessions, tcp};
 use crate::listener::is_transient;
@@ -315,9 +315,13 @@ fn serve(
     // Output comes in small pieces, and each should arrive at once.
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    let mut response = match read_request(&stream)? {
-        Ok(request) => answer(&request, &settings.current(), variables),
-        Err(refusal) => refusal,
+    let (mut response, host) = match read_request(&stream)? {
+        Ok(request) => {
+            let response = answer(&request, &settings.current(), variables);
+            let host = request_host(request.headers());
+            (response, host)
+        }
+        Err(refusal) => (refusal, None),
     };
     // Here, so that no answer is without them.
     let headers = response.headers_mut();
@@ -339,9 +343,25 @@ fn serve(
     // Unless Steady is stopping, and just now closing it.
     if let Some(stream) = Arc::into_inner(stream) {
         tracing::debug!("connection from the network admitted");
-        sessions.start_web_socket(stream)?;
+        sessions.start_web_socket(stream, host)?;
     }
     Ok(())
+}
+
+/// The single `Host` header of an HTTP request, trimmed, if it is valid single-line text.
+fn request_host(headers: &HeaderMap) -> Option<String> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (Some(host), None) => host.to_str().ok()?.trim(),
+        _ => return None,
+    };
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    Some(host.to_owned())
 }
 
 /// Reads a request, which has no body, or returns what to answer to something else.

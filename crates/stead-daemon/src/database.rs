@@ -24,6 +24,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
+use stead_protocol::request::Outcome;
+use stead_protocol::server::DedupeKey;
 use stead_protocol::stream::Epoch;
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
@@ -32,6 +34,7 @@ use stead_protocol::{Timestamp, Ulid};
 pub mod attachments;
 pub mod checkpoints;
 pub mod dedupe;
+pub mod devices;
 pub mod environment_index;
 pub mod harness_sessions;
 pub mod holders;
@@ -44,6 +47,7 @@ pub mod needs_you;
 pub mod open_items;
 pub mod open_requests;
 pub mod outbox;
+pub mod pairing_codes;
 pub mod projects;
 pub mod quota;
 pub mod search;
@@ -122,6 +126,24 @@ impl From<io::Error> for OpenError {
     }
 }
 
+/// A newly minted pairing code recorded in memory on commit for `pair_mint` deduplication
+/// without ever writing the plaintext code or link into SQLite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MintedPairingCode {
+    /// The request's dedupe key (`principal` and `client_request_id`).
+    pub key: DedupeKey,
+    /// The pairing code's id.
+    pub code_id: Ulid,
+    /// The Device that minted it, or `None` when minted by a local client.
+    pub minted_by: Option<Ulid>,
+    /// When the code stops working.
+    pub expires_at: Timestamp,
+    /// When `pair_mint` ran.
+    pub recorded_at: Timestamp,
+    /// The `PairMinted` outcome returned to the caller.
+    pub outcome: Outcome,
+}
+
 /// What a commit changed that others wait to hear of.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "nobody hears of the changes until they are published"]
@@ -159,6 +181,13 @@ pub struct Changes {
     pub deleted_thread_events: Vec<DeletedThread>,
     /// Notification facts produced by this transaction, dispatched after commit.
     pub notification_facts: Vec<NotificationFact>,
+    /// Paired Devices revoked by this transaction, whose active connections must close at once.
+    pub revoked_devices: Vec<Ulid>,
+    /// Newly minted pairing codes to cache in memory for dedupe once committed.
+    pub minted_pairing_codes: Vec<MintedPairingCode>,
+    /// Pairing codes that are no longer outstanding (used, revoked, or exhausted wrong attempts),
+    /// evicted from the in-memory `pair_mint` dedupe cache once committed.
+    pub invalidated_pairing_codes: Vec<Ulid>,
 }
 
 impl Changes {
@@ -251,6 +280,24 @@ impl WriteTx<'_> {
     /// Enqueues a [`NotificationFact`] to dispatch once this transaction commits.
     pub fn notify(&mut self, fact: NotificationFact) {
         self.changes.notification_facts.push(fact);
+    }
+
+    /// Records that `device_id` was revoked so active sessions close and cached minted codes clear
+    /// once this transaction commits.
+    pub fn device_revoked(&mut self, device_id: Ulid) {
+        self.changes.revoked_devices.push(device_id);
+    }
+
+    /// Records a newly minted pairing code to cache in memory for dedupe once this transaction
+    /// commits.
+    pub fn pairing_code_minted(&mut self, minted: MintedPairingCode) {
+        self.changes.minted_pairing_codes.push(minted);
+    }
+
+    /// Records that `code_id` is no longer outstanding so its cached `pair_mint` outcome is evicted
+    /// once this transaction commits.
+    pub fn pairing_code_invalidated(&mut self, code_id: Ulid) {
+        self.changes.invalidated_pairing_codes.push(code_id);
     }
 }
 
@@ -543,6 +590,16 @@ impl Drop for Reader<'_> {
 fn get_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Timestamp> {
     let millis = row.get(column)?;
     Timestamp::from_unix_millis(millis)
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
+}
+
+/// The optional time in a column of nullable Unix milliseconds.
+fn get_optional_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Timestamp>> {
+    let Some(millis) = row.get::<_, Option<i64>>(column)? else {
+        return Ok(None);
+    };
+    Timestamp::from_unix_millis(millis)
+        .map(Some)
         .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
 }
 

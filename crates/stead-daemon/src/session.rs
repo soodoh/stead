@@ -31,6 +31,7 @@ use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
+use crate::devices::Devices;
 use crate::diagnostics::Diagnostics;
 use crate::file_search::{self, FileSearchParams};
 use crate::forge;
@@ -40,6 +41,7 @@ use crate::migration::{self, MigrationRequest};
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
+use crate::settings::sections::Listen;
 use crate::settings::{self, requests as settings_requests};
 use crate::stop::Shutdown;
 use crate::terminals::Terminals;
@@ -535,6 +537,8 @@ impl ThreadCreation {
 pub struct SteadyCore {
     /// The database.
     pub database: Arc<Database>,
+    /// Paired Devices, pairing codes and throttled last-seen state.
+    pub devices: Arc<Devices>,
     /// Tells the time.
     pub clock: Clock,
     /// The requests Steady answers.
@@ -575,6 +579,8 @@ pub struct SteadyCore {
     pub shutdown: Arc<Shutdown>,
     /// The connection, which says what program a local client is.
     pub socket: Arc<Socket>,
+    /// The HTTP `Host` header of a `/ws` connection, if it came over the network listener.
+    pub ws_host: Option<String>,
 }
 
 impl Drop for SteadyCore {
@@ -596,27 +602,59 @@ impl BuildMismatchPolicy for SteadyCore {
 }
 
 impl DeviceRegistry for SteadyCore {
-    fn device(&mut self, _device_id: Ulid) -> Option<RegisteredDevice> {
-        // Persistent paired Devices land in #211.
-        None
+    fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
+        self.failure
+            .check(self.devices.device(&self.database, device_id))
+            .flatten()
+    }
+
+    fn device_seen(&mut self, device_id: Ulid, now: Timestamp) {
+        let _ = self.failure.check(self.devices.note_seen(
+            &self.database,
+            device_id,
+            now,
+            self.ws_host.as_deref(),
+        ));
     }
 }
 
 impl PairingCodeStore for SteadyCore {
-    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
-        // Minting, storing and using pairing codes land in #211.
-        None
+    fn pairing_code(&mut self, code: &PairingCode) -> Option<StoredPairingCode> {
+        self.failure
+            .check(self.devices.pairing_code(&self.database, code))
+            .flatten()
     }
 
-    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+    fn record_wrong_pairing_attempt(&mut self, code: &PairingCode) {
+        let _ = self.failure.check(
+            self.devices
+                .record_wrong_pairing_attempt(&self.database, code),
+        );
+    }
 
-    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
-        None
+    fn pair_device(
+        &mut self,
+        code: &PairingCode,
+        device: NewDevice,
+        now: Timestamp,
+    ) -> Option<Ulid> {
+        self.failure
+            .check(self.devices.pair_device(
+                &self.database,
+                code,
+                device,
+                self.ws_host.clone(),
+                now,
+            ))
+            .flatten()
     }
 }
 
 impl DedupeStore for SteadyCore {
     fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
+        if let Some(recorded) = self.devices.recorded_pair_mint(key, (self.clock)()) {
+            return Some(recorded);
+        }
         self.read(|connection| dedupe::recorded(connection, key))
     }
 }
@@ -901,8 +939,15 @@ impl RequestHandler for SteadyCore {
         dedupe_key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Outcome {
+        if self.failure.happened() {
+            return unsent_outcome();
+        }
         // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
+            if let RequestBody::DevicesList = body {
+                let outcome = self.devices.list(&self.database, principal, now);
+                return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+            }
             if let RequestBody::TerminalPalette { palette } = body {
                 return match self
                     .terminals
@@ -943,6 +988,32 @@ impl RequestHandler for SteadyCore {
         // The session looks the key up first, and may have failed to.
         if self.failure.happened() {
             return unsent_outcome();
+        }
+        if let RequestBody::PairMint = body {
+            let public_url = self
+                .profiles
+                .settings
+                .current()
+                .get::<Listen>()
+                .listen
+                .public_url
+                .clone();
+            let outcome =
+                self.devices
+                    .mint(&self.database, key, public_url, self.ws_host.clone(), now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        if let RequestBody::DeviceRevoke { device_id } = body {
+            let outcome = self
+                .devices
+                .revoke_device(&self.database, key, device_id, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        if let RequestBody::PairCodeRevoke { pairing_code } = body {
+            let outcome = self
+                .devices
+                .revoke_pairing_code(&self.database, key, pairing_code, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         if settings_requests::changes(&body) {
             let outcome = self.change_settings(key, body, now);

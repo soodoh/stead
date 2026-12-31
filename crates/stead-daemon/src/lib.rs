@@ -33,6 +33,7 @@
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`handoff`]: starting a Harness session where another can't go on;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
+//! - [`devices`]: paired Devices, pairing codes, pairing links and throttled last-seen tracking;
 //! - [`diagnostics`]: the `doctor` report, the holders' processes and `holder_kill`;
 //! - [`keep_awake`]: keeping the machine awake while an agent works;
 //! - [`attachments`]: the files that clients upload for their messages;
@@ -56,6 +57,7 @@ pub mod build;
 pub mod checkpoints;
 pub mod connections;
 pub mod database;
+pub mod devices;
 pub mod diagnostics;
 pub mod file_search;
 pub mod forge;
