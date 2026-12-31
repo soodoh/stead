@@ -41,7 +41,7 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
-use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid};
+use stead_protocol::{CloseReason, ControlFrame, Nonce, Timestamp, Ulid};
 
 use super::PATIENCE;
 
@@ -1091,6 +1091,22 @@ impl FakeSteady {
             .map(std::mem::take)
             .unwrap_or_default();
         Shared::close(dropped);
+    }
+}
+
+impl FakeSteady {
+    /// Stops as a real Steady does when asked to: it says so on every connection, and then is
+    /// gone, with its socket. Dropping it instead is a crash, which says nothing.
+    pub fn stop_on_request(self) {
+        let close = Frame::Control(ControlFrame::Close {
+            reason: CloseReason::StoppedOnRequest,
+        });
+        let close = length_prefixed::encode(&close).unwrap();
+        for (served, _) in lock(&self.shared.connections).iter().flatten() {
+            let _writing = lock(&served.session);
+            // It fails only when the client has gone.
+            let _ = (&served.stream).write_all(&close);
+        }
     }
 }
 

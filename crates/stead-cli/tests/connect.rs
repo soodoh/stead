@@ -6,21 +6,21 @@ mod common;
 
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{ENVIRONMENT_ID, FakeSteady, Scratch, write_script};
+use common::{ENVIRONMENT_ID, FakeSteady, Scratch, wait_for, write_script};
 use stead_cli::cli::{AutoStartPolicy, ExitStatus};
 use stead_cli::connect::{
     ALREADY_RUNNING_EXIT_CODE, ConnectError, Connections, EnvironmentEvent, EnvironmentName,
     LocalConnectConfig, ProcessSteadyLauncher, StartOutput, StartSpawnError, SteadyLauncher,
 };
 use stead_client::{Backoff, ClientConfig, ClientEvent};
-use stead_protocol::Ulid;
 use stead_protocol::handshake::{Build, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::{CloseReason, Ulid};
 
 fn test_build(version: &str, sha: &str) -> Build {
     Build {
@@ -587,4 +587,137 @@ fn build_mismatch_rejections_return_exit_3_with_required_messages() {
     assert!(message.contains("0.1.0 (11111111)"), "{message}");
     drop(connections);
     drop(steady);
+}
+
+/// A connection to a fake Steady that reconnects fast, and a launcher that counts how often it
+/// is asked to start Steady, which `start` then does or fails to do.
+struct Stoppable {
+    scratch: Scratch,
+    starts: Arc<AtomicUsize>,
+    started: Arc<Mutex<Option<FakeSteady>>>,
+    /// Whether starting Steady fails from here on.
+    start_fails: Arc<AtomicBool>,
+    connections: Connections,
+}
+
+impl Stoppable {
+    fn connect(name: &str) -> (Self, FakeSteady) {
+        let scratch = Scratch::new(name);
+        let socket = scratch.socket();
+        let first = FakeSteady::listen(socket.clone(), matching_build());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let started: Arc<Mutex<Option<FakeSteady>>> = Arc::default();
+        let start_fails = Arc::new(AtomicBool::new(false));
+        let launcher = {
+            let started = Arc::clone(&started);
+            let start_fails = Arc::clone(&start_fails);
+            CallbackLauncher::new(Arc::clone(&starts), move |_| {
+                let fails = start_fails.load(Ordering::SeqCst);
+                if !fails {
+                    *started.lock().unwrap() =
+                        Some(FakeSteady::listen(socket.clone(), matching_build()));
+                }
+                Ok(StartOutput {
+                    path: PathBuf::from("/fake/steady"),
+                    status_code: Some(i32::from(fails)),
+                    stderr: if fails { "no disk space\n" } else { "" }.to_owned(),
+                })
+            })
+        };
+        let config = LocalConnectConfig::from_env()
+            .with_client_config(ClientConfig::local(matching_build(), ClientKind::Stead))
+            .with_socket_path(scratch.socket())
+            .with_reconnect_backoff(Backoff {
+                initial: Duration::from_millis(5),
+                max: Duration::from_millis(20),
+            })
+            .with_launcher(launcher);
+        let connections = Connections::connect_local(config).expect("initial connect");
+        let stoppable = Self {
+            scratch,
+            starts,
+            started,
+            start_fails,
+            connections,
+        };
+        stoppable.expect_connected();
+        (stoppable, first)
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    #[track_caller]
+    fn expect_connected(&self) {
+        let event = next_event(&self.connections).event;
+        assert!(matches!(event, ClientEvent::Connected { .. }), "{event:?}");
+    }
+
+    #[track_caller]
+    fn expect_stopped_on_request(&self) {
+        assert_eq!(
+            next_event(&self.connections).event,
+            ClientEvent::Closed {
+                reason: CloseReason::StoppedOnRequest,
+            }
+        );
+        assert_eq!(
+            next_event(&self.connections).event,
+            ClientEvent::Disconnected
+        );
+    }
+
+    /// Long enough for dozens of reconnect attempts.
+    fn let_reconnects_fail(&self) {
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn a_requested_stop_is_not_auto_started_but_a_later_crash_is() {
+    let (stoppable, first) = Stoppable::connect("stop-requested");
+
+    first.stop_on_request();
+    stoppable.expect_stopped_on_request();
+    stoppable.let_reconnects_fail();
+    assert_eq!(stoppable.starts(), 0);
+
+    // It comes back by other means, and then crashes.
+    let second = FakeSteady::listen(stoppable.scratch.socket(), matching_build());
+    stoppable.expect_connected();
+    assert_eq!(stoppable.starts(), 0);
+    drop(second);
+    assert_eq!(
+        next_event(&stoppable.connections).event,
+        ClientEvent::Disconnected
+    );
+    stoppable.expect_connected();
+    assert_eq!(stoppable.starts(), 1);
+
+    drop(stoppable.connections);
+    drop(stoppable.started.lock().unwrap().take());
+}
+
+#[test]
+fn a_stopped_steady_is_started_when_the_user_asks() {
+    let (stoppable, first) = Stoppable::connect("stop-start");
+    first.stop_on_request();
+    stoppable.expect_stopped_on_request();
+
+    stoppable.start_fails.store(true, Ordering::SeqCst);
+    stoppable.connections.start_steady();
+    let failure = wait_for(|| stoppable.connections.take_start_failure()).expect("a failure");
+    assert!(failure.contains("no disk space"), "{failure}");
+    stoppable.let_reconnects_fail();
+    assert_eq!(stoppable.starts(), 1, "it stays stopped");
+
+    stoppable.start_fails.store(false, Ordering::SeqCst);
+    stoppable.connections.start_steady();
+    stoppable.expect_connected();
+    assert_eq!(stoppable.starts(), 2);
+    assert_eq!(stoppable.connections.take_start_failure(), None);
+
+    drop(stoppable.connections);
+    drop(stoppable.started.lock().unwrap().take());
 }
