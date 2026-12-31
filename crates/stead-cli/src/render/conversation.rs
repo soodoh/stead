@@ -96,7 +96,10 @@ pub(crate) fn lines(view: &ViewState<'_>, size: Size) -> (ConversationLines, Sta
         rows.extend(blank);
         rows.extend(block);
     }
-    rows.extend(conversation.footer());
+    for below in conversation.below() {
+        rows.extend(below.blank);
+        rows.extend(below.rows);
+    }
     let top = rows.len().saturating_sub(view.scroll + shown.len());
     let block = cursor(view, &shown);
     let at = block.and_then(|id| shown.iter().position(|it| it.block.as_ref() == Some(id)));
@@ -117,7 +120,9 @@ pub(crate) fn cursor<'s>(view: &ViewState<'_>, shown: &'s [Shown]) -> Option<&'s
     let chosen = blocks
         .clone()
         .find(|it| Some(*it) == view.folds.cursor.as_ref());
-    chosen.or_else(|| blocks.next())
+    // By itself it stays on what was said, above the cards.
+    let said = || blocks.clone().find(|it| it.level != Level::PullRequest);
+    chosen.or_else(said).or_else(|| blocks.next())
 }
 
 /// How many rows the conversation has at this size. It stops counting soon after `enough`.
@@ -131,7 +136,19 @@ pub(crate) fn height(view: &ViewState<'_>, size: Size, enough: usize) -> usize {
 pub(crate) fn placed(view: &ViewState<'_>, size: Size, enough: usize) -> (Vec<Placed>, usize) {
     let conversation = Conversation::new(view, size);
     let mut placed = Vec::new();
-    let mut count = conversation.footer().len();
+    let mut count = 0;
+    for below in conversation.below().into_iter().rev() {
+        if let Some(id) = below.id {
+            placed.push(Placed {
+                id,
+                around: Vec::new(),
+                open: None,
+                start: count + below.rows.len(),
+                end: count,
+            });
+        }
+        count += below.blank.len() + below.rows.len();
+    }
     for at in (0..conversation.layout.blocks.len()).rev() {
         let is_enough = count >= enough;
         let (blank, rows) = conversation.block(at, Colors::Off);
@@ -159,6 +176,13 @@ pub(crate) fn placed(view: &ViewState<'_>, size: Size, enough: usize) -> (Vec<Pl
 /// How many rows there are from the first one of this block on, if there is such a block.
 pub(crate) fn start_of(view: &ViewState<'_>, size: Size, id: &BlockId) -> Option<usize> {
     let conversation = Conversation::new(view, size);
+    let mut under = 0;
+    for below in conversation.below().into_iter().rev() {
+        if below.id.as_ref() == Some(id) {
+            return Some(under + below.rows.len());
+        }
+        under += below.blank.len() + below.rows.len();
+    }
     let blocks = &conversation.layout.blocks;
     let at = conversation.find(id)?;
     let rows = |at| {
@@ -167,7 +191,7 @@ pub(crate) fn start_of(view: &ViewState<'_>, size: Size, id: &BlockId) -> Option
     };
     let after = (at + 1..blocks.len()).map(rows);
     let after: usize = after.map(|(blank, rows)| blank + rows).sum();
-    Some(conversation.footer().len() + after + rows(at).1)
+    Some(under + after + rows(at).1)
 }
 
 /// The items that are in this block, if there is such a block.
@@ -194,6 +218,9 @@ pub(crate) fn open_blocks(view: &ViewState<'_>) -> Vec<(BlockId, Vec<ItemId>)> {
 /// What there is to copy of the block: what its item says, or what everything says that is folded
 /// into it.
 pub(crate) fn text_of(view: &ViewState<'_>, id: &BlockId) -> Option<String> {
+    if id.level == Level::PullRequest {
+        return Some(id.item.as_str().to_owned());
+    }
     let conversation = Conversation::new(view, Size::default());
     let (layout, items) = (&conversation.layout, conversation.items);
     let block = &layout.blocks[conversation.find(id)?];
@@ -449,6 +476,13 @@ struct ThoughtView {
     all: bool,
 }
 
+/// Rows under the last block of the log, which are one more block if they have an id.
+struct Below {
+    id: Option<BlockId>,
+    blank: Vec<Row>,
+    rows: Vec<Row>,
+}
+
 /// What the blocks are drawn from.
 struct Conversation<'a> {
     view: &'a ViewState<'a>,
@@ -477,6 +511,47 @@ impl<'a> Conversation<'a> {
             width: size.width.into(),
             height: size.height,
         }
+    }
+
+    /// What shows under the last block, from the top: what the agent is doing, and then the
+    /// cards of the Thread's pull requests. The one that the header's badge names shows whole, and
+    /// any other in a line, so that they leave room for the conversation.
+    fn below(&self) -> Vec<Below> {
+        let mut below = vec![Below {
+            id: None,
+            blank: Vec::new(),
+            rows: self.footer(),
+        }];
+        let thread = self.view.open_thread().filter(|_| {
+            self.view.open_subagent().is_none() && self.view.status != ThreadStatus::Opening
+        });
+        let Some(thread) = thread else {
+            return below;
+        };
+        let cards = self.view.index.pull_requests(thread);
+        let badge = self.view.index.badge_card(thread);
+        for (at, card) in cards.iter().enumerate() {
+            let is_whole = badge.map_or(at == 0, |badge| badge == card);
+            let follows_line = at > 0 && !is_whole && badge != cards.get(at - 1);
+            below.push(Below {
+                id: Some(BlockId {
+                    level: Level::PullRequest,
+                    item: ItemId::new(card.url.as_str()),
+                }),
+                // Lines go together.
+                blank: if follows_line {
+                    Vec::new()
+                } else {
+                    vec![Row::default()]
+                },
+                rows: if is_whole {
+                    cards::pull_request(card, self.width)
+                } else {
+                    vec![cards::pull_request_line(card, self.width)]
+                },
+            });
+        }
+        below
     }
 
     /// The rows below the last block while the Thread's Turn runs: what the agent does, and for how
@@ -532,11 +607,24 @@ impl<'a> Conversation<'a> {
         let end = scroll.saturating_add(height);
         let mut blocks = Vec::new();
         let mut count = 0;
-        let footer = self.footer();
-        count += footer.len();
-        if count > scroll {
-            let rows = footer.into_iter().map(|row| Shown { row, block: None });
-            blocks.push(rows.take(count - scroll).collect());
+        for under in self.below().into_iter().rev() {
+            if count >= end {
+                break;
+            }
+            let below = count;
+            count += under.blank.len() + under.rows.len();
+            if count > scroll {
+                let blank = under.blank.into_iter();
+                let blank = blank.map(|row| Shown { row, block: None });
+                let id = under.id;
+                let rows = under.rows.into_iter().map(|row| Shown {
+                    row,
+                    block: id.clone(),
+                });
+                let mut shown: Vec<Shown> = blank.chain(rows).collect();
+                shown.truncate(count - scroll.max(below));
+                blocks.push(shown);
+            }
         }
         for at in (0..self.layout.blocks.len()).rev() {
             if count >= end {

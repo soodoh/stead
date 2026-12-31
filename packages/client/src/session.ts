@@ -1,4 +1,4 @@
-import { type Frame, MAX_STREAM_BYTES } from "./codec.ts";
+import { type Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES } from "./codec.ts";
 import {
 	applyIndexChange,
 	type IndexRecords,
@@ -396,10 +396,12 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "view_activity":
 		case "view_close":
 		case "usage_report":
+		case "attachment_path":
 		case "unsupported":
 			return false;
 		case "thread_create":
 		case "thread_send":
+		case "attachment_upload":
 		case "thread_interrupt_and_send":
 		case "thread_message_withdraw":
 		case "thread_queue_cancel":
@@ -412,6 +414,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_fresh_session":
 		case "thread_fork":
 		case "thread_rewind":
+		case "thread_rewind_before":
 		case "thread_setup_retry":
 		case "thread_setup_continue":
 		case "thread_resume_now":
@@ -459,6 +462,15 @@ export function isMutatingRequest(body: RequestBody): boolean {
 			return (exhaustive as { type?: unknown }).type === "test_increment";
 		}
 	}
+}
+
+/** Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself. */
+function fitsInNoFrame(body: RequestBody): boolean {
+	// JSON writes a UTF-16 code unit of the name in up to 6 bytes, and the rest takes less than 1 KiB.
+	return (
+		body.type === "attachment_upload" &&
+		body.bytes.length + body.name.length * 6 + 1024 > MAX_FRAME_LEN
+	);
 }
 
 /** Whether a subscription's state already includes the event at `cursor`. */
@@ -695,6 +707,17 @@ export class ClientSession {
 	 */
 	request(body: RequestBody, clientRequestId?: UuidV7 | null): RequestId {
 		const requestId = this.nextRequestId++;
+		if (fitsInNoFrame(body)) {
+			this.emitEvent({
+				type: "response",
+				request_id: requestId,
+				error: {
+					code: "attachment_too_large",
+					message: "a file can't have more than 10485760 bytes",
+				},
+			});
+			return requestId;
+		}
 		const tracked: TrackedRequest = {
 			body,
 			clientRequestId: clientRequestId ?? undefined,

@@ -25,8 +25,8 @@ use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions, WorkspaceStrategy};
 use crate::thread_log::{
-    ApprovalOptionId, HarnessRequestId, Item, ItemId, Origin, PromptAnswer, RewindId, SubagentId,
-    ThreadId, TurnId,
+    ApprovalOptionId, ContentRef, HarnessRequestId, Item, ItemId, Origin, PromptAnswer, RewindId,
+    StoredAttachment, SubagentId, ThreadId, TurnId,
 };
 use crate::usage_report::{UsageReport, UsageReportRequest};
 use crate::{Timestamp, UuidV7};
@@ -38,6 +38,15 @@ pub const DEDUPE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest text a `thread_send` may carry, in bytes of UTF-8: 2 MiB. However much of it
 /// JSON escapes, the message then fits in one frame when Steady sends it to a client.
 pub const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
+
+/// The largest file an `attachment_upload` may carry: 10 MiB. As base64 it still fits in one frame.
+pub const MAX_ATTACHMENT_LEN: usize = 10 * 1024 * 1024;
+
+/// The longest name of an Attachment, in bytes of UTF-8.
+pub const MAX_ATTACHMENT_NAME_LEN: usize = 255;
+
+/// The most Attachments that one message or Draft can have.
+pub const MAX_MESSAGE_ATTACHMENTS: usize = 100;
 
 /// The longest title a Thread may have, in bytes of UTF-8: 1 KiB.
 pub const MAX_TITLE_LEN: usize = 1024;
@@ -290,6 +299,36 @@ pub enum RequestBody {
         /// Steady's settings says so.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         follow_up: Option<FollowUp>,
+        /// The files sent with it, at most [`MAX_MESSAGE_ATTACHMENTS`], in the order that the text
+        /// refers to them. Each was [uploaded](Self::AttachmentUpload) before. The agent gets the
+        /// text as it is, and then the files in this order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<ContentRef>>"))]
+        attachments: Vec<ContentRef>,
+    },
+    /// Stores a file, for a message or a Draft to refer to. Steady answers
+    /// [`ResponseBody::AttachmentUploaded`].
+    ///
+    /// Steady deletes the file a day after the last Thread, Draft or Pending message that uses it is
+    /// gone, or a day after the upload when nothing ever did. A file that it has already isn't
+    /// stored again.
+    AttachmentUpload {
+        /// The file's name: not blank, without a directory or control characters, and at most
+        /// [`MAX_ATTACHMENT_NAME_LEN`] long.
+        name: String,
+        /// What is in the file, carried on the wire as canonical standard RFC 4648 base64 (with `=`
+        /// padding). More than [`MAX_ATTACHMENT_LEN`] bytes are refused with
+        /// [`ErrorCode::AttachmentTooLarge`]. The client library answers that itself for a file that
+        /// fits in no frame.
+        #[serde(with = "crate::base64_bytes")]
+        #[cfg_attr(feature = "ts", ts(type = "string"))]
+        bytes: Vec<u8>,
+    },
+    /// Asks where a stored file is on the Environment. Steady answers
+    /// [`ResponseBody::AttachmentPath`].
+    AttachmentPath {
+        /// The file.
+        content_ref: ContentRef,
     },
     /// Interrupts a Thread's Turn, whether it is running or about to. Steady answers
     /// [`ResponseBody::ThreadInterruptRequested`] once it has recorded the request; the
@@ -312,6 +351,10 @@ pub enum RequestBody {
         thread_id: ThreadId,
         /// The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
         text: String,
+        /// The files sent with it, as in a [`ThreadSend`](Self::ThreadSend).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<ContentRef>>"))]
+        attachments: Vec<ContentRef>,
     },
     /// Stops a Thread, and every Delegated thread that it launched, at any depth. Steady answers
     /// [`ResponseBody::ThreadStopRequested`] once it has recorded the request, or refuses with
@@ -344,7 +387,7 @@ pub enum RequestBody {
         /// The message's `user_message` item.
         item_id: ItemId,
     },
-    /// Changes the text of a message in a Thread's [queue](crate::thread::ThreadQueue). Steady
+    /// Changes a message in a Thread's [queue](crate::thread::ThreadQueue). Steady
     /// answers [`ResponseBody::ThreadQueueEdited`].
     ThreadQueueEdit {
         /// The Thread.
@@ -353,6 +396,10 @@ pub enum RequestBody {
         item_id: ItemId,
         /// Its new text: not blank, and at most [`MAX_MESSAGE_LEN`] long.
         text: String,
+        /// The files sent with it, as in a [`ThreadSend`](Self::ThreadSend). Without this, it keeps
+        /// the ones it has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<ContentRef>>,
     },
     /// Takes a message out of a Thread's queue without sending it. Steady answers
     /// [`ResponseBody::ThreadQueueCancelled`].
@@ -454,6 +501,27 @@ pub enum RequestBody {
         #[serde(default)]
         mode: RewindMode,
     },
+    /// Rewinds a Thread to before one of its messages, as a [`ThreadRewind`](Self::ThreadRewind)
+    /// does to after an item: the message goes too, with all that followed from it. The rest of a
+    /// Turn that ran already when the message was sent stays. Where none of the conversation is
+    /// kept, the Thread's next message starts a new Harness session. Steady answers
+    /// [`ResponseBody::ThreadRewound`].
+    ///
+    /// When `mode` is [`RewindMode::FilesToo`], the working tree is restored from the `start`
+    /// checkpoint of the Turn that the message opened. There is none for a message that steered a
+    /// Turn which had done some work, or that no Turn took, so those are refused with
+    /// [`ErrorCode::CheckpointUnavailable`]. Other refusals are those of a
+    /// [`ThreadRewind`](Self::ThreadRewind), and an item that is no message is refused with
+    /// [`ErrorCode::InvalidItem`].
+    ThreadRewindBefore {
+        /// The Thread to rewind.
+        thread_id: ThreadId,
+        /// The message's `user_message` item.
+        item_id: ItemId,
+        /// What the Rewind takes back. Defaults to [`RewindMode::ConversationOnly`].
+        #[serde(default)]
+        mode: RewindMode,
+    },
     /// Asks for a unified diff patch for one of a Thread's four diff ranges: a single Turn, the
     /// whole Thread, uncommitted workspace changes, or the branch against its base ref. Steady
     /// answers [`ResponseBody::ThreadDiff`], labelling any Turns in the range that pulled or
@@ -514,13 +582,18 @@ pub enum RequestBody {
         remove_worktree: bool,
     },
     /// Stores or clears a Thread's unsent composer Draft, synced across Devices. An omitted or
-    /// empty `text` clears the Draft. Steady answers [`ResponseBody::ThreadDraftSet`].
+    /// empty `text` clears the Draft, unless there are `attachments`. Steady answers
+    /// [`ResponseBody::ThreadDraftSet`].
     ThreadSetDraft {
         /// The Thread.
         thread_id: ThreadId,
         /// The unsent composer text, at most [`MAX_MESSAGE_LEN`] bytes long, or `None` to clear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// The Draft's Attachments, as in a [`ThreadSend`](Self::ThreadSend). They take the place of
+        /// the ones it had. Without this, it keeps those, unless `text` is omitted or empty too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<ContentRef>>,
     },
     /// Sets or clears a Thread's title on behalf of the user, marking `title_user_set` so Harness
     /// and automatic title updates leave it alone, and pushes the new title to the Harness when
@@ -843,9 +916,11 @@ impl RequestBody {
             | Self::ViewActivity { .. }
             | Self::ViewClose { .. }
             | Self::UsageReport(_)
+            | Self::AttachmentPath { .. }
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
+            | Self::AttachmentUpload { .. }
             | Self::ThreadInterrupt { .. }
             | Self::ThreadInterruptAndSend { .. }
             | Self::ThreadStop { .. }
@@ -858,6 +933,7 @@ impl RequestBody {
             | Self::ThreadFreshSession { .. }
             | Self::ThreadFork { .. }
             | Self::ThreadRewind { .. }
+            | Self::ThreadRewindBefore { .. }
             | Self::ThreadSetupRetry { .. }
             | Self::ThreadSetupContinue { .. }
             | Self::ThreadResumeNow { .. }
@@ -965,7 +1041,7 @@ pub struct FileSearchMatch {
     pub score: i32,
 }
 
-/// What a [`RequestBody::ThreadRewind`] takes back.
+/// What a [`RequestBody::ThreadRewind`] or [`RequestBody::ThreadRewindBefore`] takes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -1340,6 +1416,18 @@ pub enum ResponseBody {
         #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
         queued: bool,
     },
+    /// The answer to [`RequestBody::AttachmentUpload`].
+    AttachmentUploaded {
+        /// The file. Its [`content_ref`](StoredAttachment::content_ref) is what a request refers to
+        /// it by.
+        attachment: StoredAttachment,
+    },
+    /// The answer to [`RequestBody::AttachmentPath`].
+    AttachmentPath {
+        /// The file's absolute path on the Environment. Its name isn't the Attachment's. Nothing may
+        /// write to it, since other messages can use the same file.
+        path: String,
+    },
     /// The answer to [`RequestBody::ThreadInterrupt`].
     ThreadInterruptRequested,
     /// The answer to [`RequestBody::ThreadStop`].
@@ -1369,7 +1457,7 @@ pub enum ResponseBody {
         // Boxed, so that not every response is as large as a Thread.
         thread: Box<Thread>,
     },
-    /// The answer to [`RequestBody::ThreadRewind`].
+    /// The answer to [`RequestBody::ThreadRewind`] and [`RequestBody::ThreadRewindBefore`].
     ThreadRewound {
         /// The id of the Rewind marker written to the Thread log.
         rewind_id: RewindId,
@@ -1591,12 +1679,13 @@ pub enum ErrorCode {
     /// `terminal_resize` one that isn't a Terminal's, or a `thread_log_page` one that isn't a
     /// Thread log's.
     UnknownSubscription,
-    /// A `thread_log_page`, `thread_fork` or `thread_rewind` names an item that isn't in the
-    /// Thread log (or, for `thread_log_page`, as far as the subscription has been sent it).
+    /// A `thread_log_page`, `thread_fork`, `thread_rewind` or `thread_rewind_before` names an
+    /// item that isn't in the Thread log (or, for `thread_log_page`, as far as the subscription has been sent it).
     UnknownItem,
-    /// A `thread_fork` or `thread_rewind` names an item that exists in the Thread log but cannot
-    /// be used as a fork point or rewind target, such as one that was already rewound or belongs
-    /// to a Subagent scope.
+    /// A `thread_fork`, `thread_rewind` or `thread_rewind_before` names an item that exists in
+    /// the Thread log but cannot be used as a fork point or rewind target, such as one that was
+    /// already rewound or belongs to a Subagent scope, or for `thread_rewind_before` one that is
+    /// no message.
     InvalidItem,
     /// A `thread_create`, `terminal_open` or `file_search` has a `cwd` that isn't an absolute path
     /// to a directory (or `file_search` omitted both `project_id` and `cwd`, or failed to list
@@ -1607,6 +1696,16 @@ pub enum ErrorCode {
     InvalidTitle,
     /// A message to a Thread has a text that is blank or longer than [`MAX_MESSAGE_LEN`].
     InvalidMessage,
+    /// An `attachment_upload` has a file larger than [`MAX_ATTACHMENT_LEN`]. Nothing was stored.
+    AttachmentTooLarge,
+    /// An `attachment_upload` has a name that a file can't have, or a message or Draft has more than
+    /// [`MAX_MESSAGE_ATTACHMENTS`] files.
+    InvalidAttachment,
+    /// A request names an Attachment that Steady doesn't have, or no longer has. The client uploads
+    /// the file again.
+    UnknownAttachment,
+    /// Steady couldn't store an uploaded file.
+    AttachmentStoreFailed,
     /// A `thread_interrupt` names a Thread that has no Turn to interrupt, or a `thread_stop` one
     /// with nothing to stop.
     ThreadNotWorking,
@@ -1759,7 +1858,7 @@ pub enum ErrorCode {
     /// A file-inclusive `thread_rewind` was refused because another live Thread shares the same
     /// working tree.
     WorkspaceShared,
-    /// A file-inclusive `thread_rewind` or Turn diff has no git checkpoint for the target (for
+    /// A file-inclusive Rewind or a Turn diff has no git checkpoint for the target (for
     /// example outside a git repository or when the checkpoint ref is missing).
     CheckpointUnavailable,
     /// A file-inclusive `thread_rewind` failed while restoring working tree files (Steady restored

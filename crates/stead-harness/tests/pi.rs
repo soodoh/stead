@@ -964,6 +964,46 @@ fn attachments_are_sent_as_images_and_file_mentions() {
     assert_eq!(records[0].1, prompt_record("cmd-2", "", "followUp"));
 }
 
+#[test]
+fn an_image_is_encoded_only_for_a_model_that_takes_images() {
+    let with_model = |model: Value| {
+        let mut adapter = PiAdapter::new(new_session());
+        drain(&mut adapter);
+        assert!(!adapter.knows_native_attachments());
+        assert_eq!(adapter.native_attachment("image/png", b"hi"), None);
+        feed(
+            &mut adapter,
+            &[session_report(SESSION, "1.10.0"), state(&model)],
+        );
+        assert!(adapter.knows_native_attachments());
+        adapter
+    };
+    let sees = with_model(json!({"model": {"input": ["text", "image"]}}));
+    assert_eq!(
+        sees.native_attachment("image/png", b"hi"),
+        Some(Attachment::native_with_media_type(
+            "image/png",
+            json!({"type": "image", "data": "aGk=", "mimeType": "image/png"})
+        ))
+    );
+    assert_eq!(sees.native_attachment("application/pdf", b"%PDF"), None);
+    assert_eq!(sees.native_attachment("image/tiff", b"II"), None);
+
+    let blind = with_model(json!({"model": {"input": ["text"]}}));
+    assert_eq!(blind.native_attachment("image/png", b"hi"), None);
+}
+
+#[test]
+fn a_pi_that_cannot_report_its_state_does_not_hold_up_a_file() {
+    let mut adapter = PiAdapter::new(new_session());
+    drain(&mut adapter);
+    let refused = json!({"type": "response", "id": "stead-1", "command": "get_state",
+        "success": false, "error": "no state"});
+    feed(&mut adapter, &[refused]);
+    assert!(adapter.knows_native_attachments());
+    assert_eq!(adapter.native_attachment("image/png", b"hi"), None);
+}
+
 // --- Steering and interrupts --------------------------------------------------------------
 
 fn queues(steering: &[&str], follow_up: &[&str]) -> Value {

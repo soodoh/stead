@@ -28,7 +28,8 @@ use stead_protocol::{Timestamp, UuidV7};
 /// How the tests' Steady runs, answering the requests a released one does. Its Harness logs
 /// everything it is sent, answers only the launch `initialize` and `get_settings` handshake so
 /// prompts leave the adapter, and says nothing about Turns, so whatever is in a Thread log is
-/// Steady's own.
+/// Steady's own. `get_settings` is the last request of the launch, and `cat` logs what follows
+/// it: the shell's `read` takes a byte at a time, too slow for the longest message.
 fn options(home: &Home) -> Options {
     home.install(
         r#"while IFS= read -r line; do
@@ -38,7 +39,8 @@ fn options(home: &Home) -> Options {
         *'"subtype":"initialize"'*)
             printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.348","commands":[],"models":[]}}}\n' "$id";;
         *'"subtype":"get_settings"'*)
-            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$id";;
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"applied":{"model":"claude-haiku-5-5","effort":"high"}}}}\n' "$id"
+            exec cat >> "$0.stdin";;
     esac
 done"#,
     );
@@ -94,6 +96,7 @@ fn send_request(thread_id: &ThreadId, text: &str) -> RequestBody {
         thread_id: thread_id.clone(),
         text: text.to_owned(),
         follow_up: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -500,6 +503,7 @@ fn an_interrupt_follows_the_message_it_interrupts() {
     let instead = RequestBody::ThreadInterruptAndSend {
         thread_id,
         text: "Goodbye".to_owned(),
+        attachments: Vec::new(),
     };
     result(&client, instead);
     assert_eq!(

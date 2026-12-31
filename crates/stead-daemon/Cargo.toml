@@ -26,6 +26,16 @@ getrandom = { version = "0.4.4", features = ["std"] }
 globset = { version = "0.4.22", default-features = false }
 # Local time zones, DST rules and bundled IANA data for `usage_report` bucketing.
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
+# Tells what sort of image an Attachment is, and how large, from its first bytes.
+imagesize = { version = "0.15.0", default-features = false, features = [
+    "bmp",
+    "gif",
+    "heif",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+] }
 libc = "0.2.192"
 # Watches `[[projects.roots]]` directories for newly created or vanished git repositories.
 notify = "9.0.1"
@@ -63,6 +73,10 @@ uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 zbus = { version = "6.11.1", default-features = false, features = ["default-rt", "proxy"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Queries `SessionGetInfo` (`sessionHasGraphicAccess`) to detect an Aqua GUI session.
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "AuthSession"] }
 
 [dev-dependencies]
 # Checks the hashes by which the web listener's policy allows its built-in pages' style and script.

@@ -47,6 +47,34 @@ function openSession(session: ClientSession): SessionOutput[] {
 }
 
 describe("ClientSession (sans-IO core)", () => {
+	test("refuses a file that fits in no frame without sending it", () => {
+		const session = new ClientSession({
+			build: BUILD,
+			clientKind: "web",
+			auth: { type: "local" },
+		});
+		openSession(session);
+		const bytes = "A".repeat(16 * 1024 * 1024);
+		const request_id = session.request({
+			type: "attachment_upload",
+			name: "big.bin",
+			bytes,
+		});
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id,
+					error: {
+						code: "attachment_too_large",
+						message: expect.any(String),
+					},
+				},
+			},
+		]);
+	});
+
 	test("runs handshake with caller-chosen client kind, auth, and sorted capabilities", () => {
 		const session = new ClientSession({
 			build: BUILD,
@@ -424,6 +452,12 @@ describe("ClientSession (sans-IO core)", () => {
 				thread_id,
 				target_item_id: "01KCRT0000ITEM000000000003",
 				mode: "files_too",
+			},
+			{
+				type: "thread_rewind_before",
+				thread_id,
+				item_id: "01KCRT0000ITEM000000000003",
+				mode: "conversation_only",
 			},
 			{ type: "thread_setup_retry", thread_id },
 			{ type: "thread_setup_continue", thread_id },

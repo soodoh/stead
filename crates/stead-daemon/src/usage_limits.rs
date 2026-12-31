@@ -255,6 +255,7 @@ pub fn resume_now(
             let message = Message {
                 id: item_id,
                 text: format!("{OPENING}\n\n{RESUME_NOW_TEXT}"),
+                attachments: Vec::new(),
                 sender: Some(MessageSender::Stead {
                     reasons: vec![SteadReason {
                         kind: SteadReasonKind::UsageLimitReset,

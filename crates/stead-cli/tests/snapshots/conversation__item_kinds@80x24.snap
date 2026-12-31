@@ -36,19 +36,19 @@ source: crates/stead-cli/tests/conversation.rs
  ── Another program wrote to the Harness session ───────────────────────────────
 
  ┆ External: from another program
- ┆                                                      ╭──────────────────────╮
- ┆                                                      │ From another program │
+ ┆                                                  ╭──────────────────────────╮
+ ┆                                                  │ From another program     │
 ~~~ next page ~~~
- ⇢ Delegated to Review the diff
- ± Changes of this Turn
  ! Couldn't fetch origin/main.
 
  ── Another program wrote to the Harness session ───────────────────────────────
 
  ┆ External: from another program
- ┆                                                      ╭──────────────────────╮
- ┆                                                      │ From another program │
- ┆                                                      ╰──────────────────────╯
+ ┆                                                  ╭──────────────────────────╮
+ ┆                                                  │ From another program     │
+ ┆                                                  │ attached: screenshot.png │
+ ┆                                                  │ attached: report.pdf     │
+ ┆                                                  ╰──────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────────────────────────
 

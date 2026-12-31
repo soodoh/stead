@@ -103,6 +103,7 @@ fn set_draft(id: &str, text: &str) -> RequestBody {
     RequestBody::ThreadSetDraft {
         thread_id: ThreadId::new(id),
         text: (!text.is_empty()).then(|| text.to_owned()),
+        attachments: None,
     }
 }
 
@@ -1499,6 +1500,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
             thread_id: ThreadId::new(THREAD),
             text: "/tdd fix it".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         }]
     );
 
@@ -1542,11 +1544,13 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
                 thread_id: ThreadId::new(THREAD),
                 text: "/skill:tdd go".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
             RequestBody::ThreadSend {
                 thread_id: ThreadId::new(THREAD),
                 text: "/compact now".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
         ],
     );
@@ -1557,7 +1561,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     assert_shows(&pi_driver, "Thread options: not built yet");
     type_text(&mut pi_driver, "/fork ");
     pi_driver.key(KeyCode::Enter);
-    assert_shows(&pi_driver, "Fork from the item: not built yet");
+    assert_shows(&pi_driver, "There is no completed reply to fork from yet");
     assert_eq!(
         asked(&steady_pi),
         [
@@ -1565,11 +1569,13 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
                 thread_id: ThreadId::new(THREAD),
                 text: "/skill:tdd go".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
             RequestBody::ThreadSend {
                 thread_id: ThreadId::new(THREAD),
                 text: "/compact now".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
             RequestBody::ThreadFreshSession {
                 thread_id: ThreadId::new(THREAD),
@@ -1831,11 +1837,13 @@ fn sending_while_working_steers_or_queues_via_steady() {
                 thread_id: ThreadId::new(THREAD),
                 text: "steer me".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
             RequestBody::ThreadSend {
                 thread_id: ThreadId::new(THREAD),
                 text: "queue me".to_owned(),
                 follow_up: None,
+                attachments: Vec::new(),
             },
         ]
     );
@@ -1966,6 +1974,7 @@ fn harness_skill_clashing_with_stead_command_loses_in_dollar_and_chips() {
             thread_id: ThreadId::new(THREAD),
             text: "$clear hi".to_owned(),
             follow_up: None,
+            attachments: Vec::new(),
         }]
     );
 }

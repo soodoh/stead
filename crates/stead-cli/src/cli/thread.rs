@@ -171,6 +171,7 @@ impl<W: Write> Invocation<'_, '_, W> {
             thread_id: thread_id.clone(),
             text,
             follow_up: None,
+            attachments: Vec::new(),
         };
         let response = self.link.call(body, |event| early.push(event))?;
         let ResponseBody::ThreadSent { item_id, queued } = response else {

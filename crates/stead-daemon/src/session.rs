@@ -24,6 +24,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ItemId, Items, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
+use crate::attachments::{self, AttachmentFiles};
 use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
@@ -38,7 +39,7 @@ use crate::settings::files::SettingsFiles;
 use crate::settings::{self, requests as settings_requests};
 use crate::terminals::Terminals;
 use crate::threads::withdrawals::Withdrawals;
-use crate::threads::{self, NewThread, NewThreadDefaults, Withdrawal};
+use crate::threads::{self, NewThread, NewThreadDefaults, RewindPoint, Withdrawal};
 use crate::upgrade::{self, Upgrader};
 use crate::usage_limits;
 use crate::usage_report;
@@ -139,6 +140,11 @@ impl Requests for SteadyRequests {
                 target_item_id,
                 mode,
             } => threads::rewind(tx, &thread_id, &target_item_id, mode, profiles, now),
+            RequestBody::ThreadRewindBefore {
+                thread_id,
+                item_id,
+                mode,
+            } => threads::rewind_before(tx, &thread_id, &item_id, mode, profiles, now),
             RequestBody::ThreadSetupRetry { thread_id } => {
                 worktrees::retry_setup(tx, &thread_id, profiles, now)
             }
@@ -155,17 +161,21 @@ impl Requests for SteadyRequests {
                 thread_id,
                 text,
                 follow_up,
-            } => threads::send(tx, &thread_id, text, follow_up, profiles, now),
+                attachments,
+            } => threads::send(tx, &thread_id, text, &attachments, follow_up, profiles, now),
             RequestBody::ThreadInterrupt { thread_id } => threads::interrupt(tx, &thread_id, now),
-            RequestBody::ThreadInterruptAndSend { thread_id, text } => {
-                threads::interrupt_and_send(tx, &thread_id, text, profiles, now)
-            }
+            RequestBody::ThreadInterruptAndSend {
+                thread_id,
+                text,
+                attachments,
+            } => threads::interrupt_and_send(tx, &thread_id, text, &attachments, profiles, now),
             RequestBody::ThreadStop { thread_id } => threads::stop(tx, &thread_id, profiles, now),
             RequestBody::ThreadQueueEdit {
                 thread_id,
                 item_id,
                 text,
-            } => threads::queue::edit(tx, &thread_id, &item_id, text, now),
+                attachments,
+            } => threads::queue::edit(tx, &thread_id, &item_id, text, attachments.as_deref(), now),
             RequestBody::ThreadQueueCancel { thread_id, item_id } => {
                 threads::queue::cancel(tx, &thread_id, &item_id, now)
             }
@@ -196,9 +206,18 @@ impl Requests for SteadyRequests {
                 thread_id,
                 remove_worktree,
             } => threads::lifecycle::delete(tx, &thread_id, remove_worktree, profiles, now),
-            RequestBody::ThreadSetDraft { thread_id, text } => {
-                threads::lifecycle::set_draft(tx, &thread_id, text, profiles, now)
-            }
+            RequestBody::ThreadSetDraft {
+                thread_id,
+                text,
+                attachments,
+            } => threads::lifecycle::set_draft(
+                tx,
+                &thread_id,
+                text,
+                attachments.as_deref(),
+                profiles,
+                now,
+            ),
             RequestBody::ThreadRename { thread_id, title } => {
                 threads::lifecycle::rename(tx, &thread_id, title, profiles, now)
             }
@@ -276,6 +295,9 @@ impl Requests for SteadyRequests {
     ) -> rusqlite::Result<Outcome> {
         match body {
             RequestBody::ThreadList => threads::list(connection),
+            RequestBody::AttachmentPath { content_ref } => {
+                attachments::answer_path(connection, &content_ref)
+            }
             RequestBody::SettingsSchema => Ok(Outcome::Result(ResponseBody::SettingsSchema {
                 schema: settings::registry().schema().clone(),
             })),
@@ -510,6 +532,8 @@ pub struct SteadyCore {
     pub worktrees: Arc<Worktrees>,
     /// Runs on-demand `worktree_prune` sweeps.
     pub cleaner: Arc<Cleaner>,
+    /// The Attachments' files.
+    pub attachment_files: Arc<AttachmentFiles>,
     /// Tracks open Views across connected clients.
     pub view_activity: Arc<ViewActivityTracker>,
     /// This connection's unique id inside Steady.
@@ -673,24 +697,17 @@ impl RequestHandler for SteadyCore {
                 target_item_id,
                 mode: RewindMode::FilesToo,
             } => {
-                let database = Arc::clone(&self.database);
-                let profiles = self.profiles.clone();
-                let clock = Arc::clone(&self.clock);
-                let upgrader = Arc::clone(&self.upgrader);
-                let clones = Arc::clone(&self.projects.clones);
-                self.begun.begin(id, move || {
-                    let _under_way = clones.begin(key);
-                    threads::rewind_with_files(
-                        &database,
-                        &thread_id,
-                        &target_item_id,
-                        key,
-                        &profiles,
-                        &clock,
-                        &upgrader,
-                        now,
-                    )
-                });
+                let point = RewindPoint::After(target_item_id);
+                self.begin_file_rewind(id, key, thread_id, point, now);
+                None
+            }
+            RequestBody::ThreadRewindBefore {
+                thread_id,
+                item_id,
+                mode: RewindMode::FilesToo,
+            } => {
+                let point = RewindPoint::Before(item_id);
+                self.begin_file_rewind(id, key, thread_id, point, now);
                 None
             }
             RequestBody::WorktreePrune { dry_run } => {
@@ -732,6 +749,12 @@ impl RequestHandler for SteadyCore {
                 };
                 self.begun
                     .begin(id, move || creation.create(key, body, now));
+                None
+            }
+            RequestBody::AttachmentUpload { name, bytes } => {
+                let files = Arc::clone(&self.attachment_files);
+                self.begun
+                    .begin(id, move || files.upload(key, name, &bytes, now));
                 None
             }
             RequestBody::TerminalOpen(request) => {
@@ -861,7 +884,8 @@ impl RequestHandler for SteadyCore {
             | RequestBody::ThreadInterruptAndSend { thread_id, .. }
             | RequestBody::ThreadQueueSendNow { thread_id, .. }
             | RequestBody::ThreadFork { thread_id, .. }
-            | RequestBody::ThreadRewind { thread_id, .. } = &body
+            | RequestBody::ThreadRewind { thread_id, .. }
+            | RequestBody::ThreadRewindBefore { thread_id, .. } = &body
             && self
                 .failure
                 .check(catch_up::check_thread(
@@ -885,6 +909,28 @@ impl RequestHandler for SteadyCore {
 }
 
 impl SteadyCore {
+    /// Begins a Rewind that restores files too, which runs git outside the transaction.
+    fn begin_file_rewind(
+        &mut self,
+        id: u64,
+        key: DedupeKey,
+        thread_id: ThreadId,
+        point: RewindPoint,
+        now: Timestamp,
+    ) {
+        let database = Arc::clone(&self.database);
+        let profiles = self.profiles.clone();
+        let clock = Arc::clone(&self.clock);
+        let upgrader = Arc::clone(&self.upgrader);
+        let clones = Arc::clone(&self.projects.clones);
+        self.begun.begin(id, move || {
+            let _under_way = clones.begin(key);
+            threads::rewind_with_files(
+                &database, &thread_id, &point, key, &profiles, &clock, &upgrader, now,
+            )
+        });
+    }
+
     /// Applies `body`, which changes the settings' files, and records its outcome for dedupe.
     ///
     /// The files aren't part of the transaction, so a crash can come between the two, and dedupe

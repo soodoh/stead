@@ -313,23 +313,15 @@ enum Defect {
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
     RunAfterStop,
-    /// A transcript-only `Interrupt` (no live `Interrupt`) whose `CANCELED` or `STOPPED_NOTICE`
-    /// record is read in a poll *after* an earlier poll already read a post-interrupt
-    /// child-transcript `Start` or `Message` causes
-    /// `AgyAdapter::apply_transcript_only_interrupt` to stop and cut off that later run (falsely
-    /// emitting `Stopped` while it runs or on a same-poll answer waking an idle starter, cutting
-    /// it off from a later `Message(Parent, target)` if it already answered, or merging a
-    /// pre-interrupt run with the post-interrupt run so a later answer drops the pre-interrupt
-    /// `Stopped`).
-    TranscriptOnlyInterruptStopsLaterRun,
     /// After `Parent` has already flushed an `Interrupt`'s stop boundary (`CANCELED`, `USER_INPUT`,
     /// or `STOPPED_NOTICE`), a subagent transcript flushes a post-resume `Start` or `Message`
     /// ahead of the unread caller `send_message` (either `Child` ahead of a left-out/unread
     /// `Message(Parent, Child)`, or `Nested` ahead of an unread `Message(Child, Nested)` once
     /// `Child` has already flushed its post-interrupt `sender=parent` message). Even though FIFO
     /// transcript ordering and the incoming `sender=parent` / `sender=child` `SYSTEM_MESSAGE`
-    /// prove the call is post-resume, `AgyAdapter` ignores incoming parent messages in subagent
-    /// transcripts and treats the call as pre-stop.
+    /// prove the call is post-resume, `AgyAdapter` counts incoming starter messages for late
+    /// transcript-only interrupts but does not yet use them to treat a call as post-resume once
+    /// the stop boundary has already been read.
     UnreadResumeReadLate,
     /// A nested Subagent whose `Start` and completing `Answer` are read only at or after a parent
     /// stop (`kill`/`kill_all`/interrupt) that has already been read from `Parent` is recorded in
@@ -380,8 +372,6 @@ rules! {
     PostStopCallBeforeUnreadResume => UnreadResumeReadLate,
     LateInterruptNestedCallUnproven => UntellableOrder,
     LateInterruptNestedCallBeforeUnreadResume => UnreadResumeReadLate,
-    LateInterruptAfterLaterTask => TranscriptOnlyInterruptStopsLaterRun,
-    LateInterruptRecordAfterResumedCall => TranscriptOnlyInterruptStopsLaterRun,
     StoppedRunUndone => RunAfterStop,
     LiveStopOvertakesUnreadLines => RunAfterStop,
 }
@@ -851,15 +841,6 @@ impl World {
             .any(|read| act.is_read(*read) && !self.is_stop_read(stop, *read))
     }
 
-    /// Whether some transcript record of `stop` (`CANCELED` or `STOPPED_NOTICE`) that is read by
-    /// `read` was still unread in an earlier poll that already read `act`.
-    fn was_read_before_a_stop_record(&self, act: &Act, stop: &Act, read: Cursors) -> bool {
-        (stop.canceled && stop.is_read(read) && self.read_before(act, stop))
-            || self
-                .stop_notice_prompt(stop)
-                .is_some_and(|p| p.is_read(read) && self.read_before(act, p))
-    }
-
     /// Whether `Parent` has read at least the interrupt boundary of `stop` (`CANCELED` or the
     /// follow-up `Prompt`'s `USER_INPUT` / `STOPPED_NOTICE`), proving no earlier `send_message`
     /// can appear before it in `Parent`'s FIFO transcript.
@@ -1042,7 +1023,9 @@ impl World {
                                 // Nested`, `Child` already flushed its post-interrupt
                                 // `sender=parent` delivery), so FIFO order plus the incoming
                                 // `SYSTEM_MESSAGE` proves `act` is post-resume; `AgyAdapter`
-                                // ignores incoming parent messages in subagent transcripts.
+                                // counts incoming starter messages for late transcript-only
+                                // interrupts but does not yet use them to treat a call as
+                                // post-resume once the stop boundary has been read.
                                 defects.insert(Rule::PostStopCallBeforeUnreadResume);
                             }
                         }
@@ -1054,7 +1037,7 @@ impl World {
                 && self.is_stop_newly_read(act, before, read)
             {
                 for later in &self.acts[act.index + 1..] {
-                    let (Start(target) | Message(_, target)) = later.action else {
+                    let (Start(_) | Message(..)) = later.action else {
                         continue;
                     };
                     let by = later.transcript;
@@ -1073,56 +1056,6 @@ impl World {
                             defects.insert(Rule::LateInterruptNestedCallUnproven);
                         } else {
                             defects.insert(Rule::LateInterruptNestedCallBeforeUnreadResume);
-                        }
-                        continue;
-                    }
-                    let answered_before = self.acts[later.index + 1..]
-                        .iter()
-                        .any(|end| end.action == Answer(target) && end.is_read(before));
-                    let answered_this_poll = self.acts[later.index + 1..]
-                        .iter()
-                        .any(|end| end.action == Answer(target) && end.is_newly_read(before, read));
-                    let stopped_by_read = self.acts[later.index + 1..]
-                        .iter()
-                        .any(|end| end.action.stops(target) && self.is_stop_known(end, read));
-                    let child_resume_known = by == Child
-                        && self.acts[act.index + 1..later.index].iter().any(|it| {
-                            it.action == Message(Parent, Child)
-                                && (it.live == LiveReport::Reported || it.is_read(read))
-                        });
-                    if !(answered_before || answered_this_poll || stopped_by_read)
-                        || (act.was_running[target as usize]
-                            && (answered_before || answered_this_poll))
-                        || (answered_this_poll
-                            && !act.was_running[by as usize]
-                            && (by == Nested || !child_resume_known))
-                    {
-                        defects.insert(Rule::LateInterruptAfterLaterTask);
-                    }
-                }
-            }
-            if let Message(Parent, target @ (Nested | Deep)) = act.action
-                && (act.live == LiveReport::Reported || act.is_newly_read(before, read))
-            {
-                let earlier = &self.acts[..act.index];
-                if let Some(stop_idx) = earlier.iter().rposition(|it| it.action.stops(target)) {
-                    let stop = &earlier[stop_idx];
-                    if stop.action == Interrupt && self.is_stop_read(stop, read) {
-                        let by = target.starter();
-                        if stop.live == LiveReport::LeftOut
-                            && earlier[stop_idx + 1..].iter().any(|later| {
-                                matches!(later.action, Start(who) | Message(_, who) if who == target)
-                                    && later.transcript != Parent
-                                    && self.was_read_before_a_stop_record(later, stop, read)
-                                    && !earlier[later.index + 1..].iter().any(|clear| {
-                                        clear.action == Message(by, target)
-                                            && !self.was_read_before_a_stop_record(
-                                                clear, stop, read,
-                                            )
-                                    })
-                            })
-                        {
-                            defects.insert(Rule::LateInterruptRecordAfterResumedCall);
                         }
                     }
                 }
@@ -3102,6 +3035,579 @@ fn a_nested_answer_from_before_a_canceled_response_that_is_read_after_it_stops_t
         Poll,
         Do(Prompt),
         Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_does_not_stop_a_nested_subagent_started_after_it() {
+    // Exact reproduction from #932 (plain transcript-only interrupt).
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // Same history with a `CANCELED` record before `Prompt` + `STOPPED_NOTICE`, both split and
+    // combined with the follow-up prompt.
+    for split_canceled in [false, true] {
+        let mut history = vec![
+            Do(Start(Child)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Write(Child),
+            Poll,
+            DoCanceled,
+            LeaveOut,
+            Do(Prompt),
+            Live,
+            Do(Message(Parent, Child)),
+            Live,
+            Do(Start(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Poll,
+            Write(Parent),
+        ];
+        if split_canceled {
+            history.push(Poll);
+        }
+        history.extend([
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Poll,
+        ]);
+        play(&history);
+    }
+
+    // Control case: a nested Subagent started *before* the transcript-only interrupt is still
+    // reported `Stopped`.
+    for interrupt in [Do(Interrupt), DoCanceled] {
+        let mut history = vec![
+            Do(Start(Child)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Write(Child),
+            Poll,
+            Do(Start(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            interrupt,
+            LeaveOut,
+            Do(Prompt),
+            Live,
+            Do(Message(Parent, Child)),
+            Live,
+            Poll,
+        ];
+        if interrupt == DoCanceled {
+            history.push(Write(Parent));
+        }
+        history.extend([
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Poll,
+        ]);
+        play(&history);
+    }
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_does_not_stop_an_idle_nested_subagent_messaged_after_it() {
+    for interrupt in [Do(Interrupt), DoCanceled] {
+        let mut history = vec![
+            Do(Start(Child)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Write(Child),
+            Do(Start(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Do(Answer(Nested)),
+            Write(Child),
+            Poll,
+            interrupt,
+            LeaveOut,
+            Do(Prompt),
+            Live,
+            Do(Message(Parent, Child)),
+            Live,
+            Do(Message(Child, Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Poll,
+        ];
+        if interrupt == DoCanceled {
+            history.push(Write(Parent));
+        }
+        history.extend([
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Poll,
+            // Answering and then messaging `nested` from `parent` proves the late interrupt
+            // neither stopped `nested` nor left it cut off.
+            Do(Answer(Nested)),
+            Write(Child),
+            Poll,
+            Do(Message(Parent, Nested)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Write(Nested),
+            Poll,
+            Do(KillAll(Parent)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Poll,
+        ]);
+        play(&history);
+    }
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_stops_pre_interrupt_run_of_a_resumed_nested_subagent_once() {
+    // `nested` was running before the transcript-only interrupt, resumed by `child` after it,
+    // and answered before `parent` flushed the stop notice and a later `kill_all`: `nested` must
+    // report `Stopped` for its pre-interrupt run before `Completed` for its post-interrupt run.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        DoIdleAnswer(Nested),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(KillAll(Parent)),
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_with_live_parent_message_to_resumed_idle_nested_does_not_stop_it()
+ {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        DoIdleAnswer(Nested),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Message(Child, Nested)),
+        Do(Message(Parent, Nested)),
+        Live,
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Do(KillAll(Parent)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_does_not_stop_a_deep_subagent_read_before_child_resume() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Message(Child, Nested)),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn held_answer_does_not_preserve_a_pre_answer_parent_message_run_after_a_steer() {
+    // Idle `nested` receives `Message(Parent, Nested)`, then a steer `Prompt` +
+    // `Message(Parent, Child)` + `Message(Child, Nested)` + `Answer(Nested)` (no interrupt).
+    // Poll 2 holds `Answer(Nested)`; Poll 3 reads the pre-answer `Message(Parent, Nested)` and
+    // releases `Answer(Nested)`, which must clear `nested`'s run so a later left-out `KillAll`
+    // does not emit a false `Nested Stopped`.
+    for send_nested_live in [true, false] {
+        play(&[
+            Do(Start(Child)),
+            Live,
+            Write(Parent),
+            Write(Parent),
+            Write(Child),
+            Do(Start(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Do(Answer(Nested)),
+            Write(Child),
+            Poll,
+            Do(Message(Parent, Nested)),
+            if send_nested_live { Live } else { LeaveOut },
+            Do(Prompt),
+            Live,
+            Do(Message(Parent, Child)),
+            Live,
+            Do(Message(Child, Nested)),
+            Do(Answer(Nested)),
+            Write(Child),
+            Write(Child),
+            Write(Child),
+            Write(Child),
+            Write(Nested),
+            Write(Nested),
+            Poll,
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Write(Parent),
+            Poll,
+            Do(KillAll(Parent)),
+            LeaveOut,
+            Write(Parent),
+            Write(Parent),
+            Poll,
+        ]);
+    }
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_does_not_stop_an_idle_nested_woken_by_deep_before_child_resume()
+{
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_orders_deep_stopped_before_post_interrupt_answer_before_child_resume()
+ {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Do(Message(Nested, Deep)),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_canceled_interrupt_does_not_stop_an_idle_child_woken_by_a_post_interrupt_nested_answer() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Answer(Child)),
+        Write(Parent),
+        Poll,
+        DoCanceled,
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(Answer(Nested)),
+        Write(Child),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_late_transcript_only_interrupt_still_stops_a_direct_child_resumed_before_it_even_after_post_interrupt_wake()
+ {
+    // Plain interrupt (`USER_INPUT` + stop notice, `stop_parent_subagent` path).
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Answer(Child)),
+        Write(Parent),
+        Poll,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        Do(Answer(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // `CANCELED` record (`apply_transcript_only_interrupt` path).
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Answer(Child)),
+        Write(Parent),
+        Poll,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        DoCanceled,
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        Do(Answer(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // Control: when `Child` also finished its pre-interrupt message before the late `CANCELED`
+    // interrupt, `Child` was idle again at the interrupt and must not emit a false `Stopped`.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Answer(Child)),
+        Write(Parent),
+        Poll,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Answer(Child)),
+        DoCanceled,
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        Do(Answer(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
         Write(Parent),
         Write(Parent),
         Poll,
