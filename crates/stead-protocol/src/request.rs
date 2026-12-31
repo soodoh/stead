@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::diagnostics::{DoctorReport, HolderInfo, HolderSignal};
 use crate::harness::HarnessInfo;
 use crate::layout::ThreadLayout;
 use crate::migration::MigrationReport;
@@ -804,6 +805,24 @@ pub enum RequestBody {
     ///
     /// It can take some seconds, because Steady runs each binary it finds to ask for its version.
     HarnessList,
+    /// Asks what is wrong with Steady, and what it runs on. Steady answers
+    /// [`ResponseBody::Doctor`].
+    ///
+    /// It can take some seconds, because Steady runs each Harness to ask for its version.
+    Doctor,
+    /// Asks for every holder, orphans too. Steady answers [`ResponseBody::HoldersList`].
+    HoldersList,
+    /// Sends a signal to the process group of a holder's child. Steady answers
+    /// [`ResponseBody::HolderKilled`], or refuses with [`ErrorCode::UnknownHolder`].
+    ///
+    /// An orphan holder also ends once its child has. One that Steady knows ends as it does when
+    /// its child ends by itself.
+    HolderKill {
+        /// The holder, as a [`HolderInfo::id`] names it.
+        holder_id: String,
+        /// The signal to send.
+        signal: HolderSignal,
+    },
     /// Starts a sign-in Terminal: the TUI of a profile's Harness, with the profile's environment and
     /// home, where the user signs in. Steady answers [`ResponseBody::ProfileSignInStarted`], or
     /// refuses with [`ErrorCode::SignInUnsupported`] where the Harness has no TUI that Steady can
@@ -953,6 +972,8 @@ impl RequestBody {
             | Self::SettingsText
             | Self::SecretList
             | Self::HarnessList
+            | Self::Doctor
+            | Self::HoldersList
             | Self::ProjectList
             | Self::ProjectResolve { .. }
             | Self::ViewActivity { .. }
@@ -1005,6 +1026,7 @@ impl RequestBody {
             | Self::SettingsReplace { .. }
             | Self::SecretSet { .. }
             | Self::SecretRemove { .. }
+            | Self::HolderKill { .. }
             | Self::ProfileSignIn { .. }
             | Self::ProjectAdd { .. }
             | Self::ProjectClone { .. }
@@ -1669,6 +1691,19 @@ pub enum ResponseBody {
         /// ACP, and last the plain `acp` one.
         harnesses: Vec<HarnessInfo>,
     },
+    /// The answer to [`RequestBody::Doctor`].
+    Doctor {
+        /// What Steady found.
+        // Boxed, so that not every response is as large as a report.
+        report: Box<DoctorReport>,
+    },
+    /// The answer to [`RequestBody::HoldersList`].
+    HoldersList {
+        /// The holders that Steady knows, in the order of their ids, and then the orphans.
+        holders: Vec<HolderInfo>,
+    },
+    /// The answer to [`RequestBody::HolderKill`]: the signal was sent.
+    HolderKilled,
     /// The answer to [`RequestBody::ProfileSignIn`].
     ProfileSignInStarted {
         /// The sign-in Terminal's id.
@@ -2025,4 +2060,8 @@ pub enum ErrorCode {
     /// A `usage_report` had `end < start`, timestamps outside the representable calendar range in
     /// its time zone, or a window spanning more buckets than Steady permits.
     InvalidTimeRange,
+    /// A `holder_kill` names a holder that isn't there, or whose child has ended.
+    UnknownHolder,
+    /// Steady couldn't send a `holder_kill`'s signal.
+    HolderKillFailed,
 }

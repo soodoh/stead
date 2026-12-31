@@ -68,7 +68,7 @@
 		},
 		"keep_awake": {
 			"type": ["boolean", "null"],
-			"description": "Keep the machine awake while a Turn runs. On by default on macOS, and off elsewhere.",
+			"description": "Keep the machine awake while a Turn runs, or a Thread has Background work. On by default\non macOS, and off elsewhere.",
 			"default": null
 		},
 		"harness": {

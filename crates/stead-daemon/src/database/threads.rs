@@ -112,10 +112,10 @@ pub struct TitleState {
 }
 
 use super::attachments::{self, UsedBy};
-use super::harness_sessions::SessionStart;
+use super::harness_sessions::{self, SessionStart};
 use super::thread_log::{from_sql, to_sql};
 use super::{
-    WriteTx, environment_index, get_timestamp, json, links, open_items, search, terminals,
+    WriteTx, environment_index, get_timestamp, holders, json, links, open_items, search, terminals,
     usage_limit_resumes, worktrees,
 };
 use crate::needs_you::{self, Owner};
@@ -612,6 +612,28 @@ pub fn state(
         .prepare_cached("SELECT state FROM threads WHERE id = ?1")?
         .query_row([thread_id.as_str()], |row| json::get(row, 0))
         .optional()
+}
+
+/// Whether a Turn runs, or is about to, in any Thread, or a Harness has Background work.
+pub fn is_agent_working(connection: &Connection) -> rusqlite::Result<bool> {
+    let has_working = connection
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM threads WHERE state = ?1)")?
+        .query_row([json::encode(&ThreadState::Working)?], |row| row.get(0))?;
+    if has_working {
+        return Ok(true);
+    }
+    // A Turn that waits for an answer still runs, and Background work goes on after its Turn.
+    // Both need a process, so only the Threads with one are looked into.
+    for holder in holders::open_for_threads(connection)? {
+        let Some(thread_id) = holder.thread_id() else {
+            continue;
+        };
+        let mapping = harness_sessions::mapping(connection, thread_id).optional()?;
+        if mapping.is_some_and(|it| it.is_working_visible() || it.has_background_work()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Records what a Thread is doing now. While its Worktree's setup has failed, that is

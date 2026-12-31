@@ -73,6 +73,13 @@ pub enum HolderState {
     Incompatible,
 }
 
+impl HolderState {
+    /// Whether Steady expects nothing more of the holder.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Exited | Self::Lost)
+    }
+}
+
 /// A holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holder {
@@ -147,6 +154,14 @@ pub fn get(connection: &Connection, id: &HolderId) -> rusqlite::Result<Option<Ho
         .prepare_cached(select!("WHERE id = ?1"))?
         .query_row([id.as_str()], decode)
         .optional()
+}
+
+/// Every holder, in the order of their ids.
+pub fn all(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    connection
+        .prepare_cached(select!("ORDER BY id"))?
+        .query_map([], decode)?
+        .collect()
 }
 
 /// The Thread Harness holders whose processes have exited.
