@@ -414,6 +414,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_fresh_session":
 		case "thread_fork":
 		case "thread_rewind":
+		case "thread_rewind_before":
 		case "thread_setup_retry":
 		case "thread_setup_continue":
 		case "thread_resume_now":

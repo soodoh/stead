@@ -70,10 +70,10 @@ use open::{
 };
 use parked::ParkedViews;
 use runner::{
-    AttachedView, Closer, HolderLoss, OnFinish, RunnerCommand, RunnerEvent, RunnerHandle,
-    RunnerInit, RunnerOutcome, SPAWN_GRACE, connect_with_grace, is_gone, persist_holder_loss,
-    pty_size, remove_holder_files, spawn_runner, stop_pty_holder, stop_pty_holder_socket,
-    terminal_environment,
+    AttachedView, Closer, HolderLoss, OnFinish, PendingRemoval, RunnerCommand, RunnerEvent,
+    RunnerHandle, RunnerInit, RunnerOutcome, SPAWN_GRACE, connect_with_grace, is_gone,
+    persist_holder_loss, pty_size, remove_holder_files, remove_terminal_if_present, spawn_runner,
+    stop_pty_holder, stop_pty_holder_socket, terminal_environment,
 };
 
 /// How long an ephemeral Terminal may stay without any attached View before Steady ends it.
@@ -186,6 +186,8 @@ enum SupervisorEvent {
     RunnerExited(JoinHandle<()>),
     /// A holder-loss database write failed and must be retried while the Terminal stays intact.
     RetryHolderLoss(Box<HolderLoss>),
+    /// Removing an exited Terminal failed and must be retried until storage works again.
+    RetryRemoval(Box<PendingRemoval>),
     /// Steady is shutting down.
     Stop,
 }
@@ -488,6 +490,7 @@ impl Inner {
             Some(TerminalEntry::Live(handle)) if handle.id() == runner_id
         );
         let mut retry_loss = None;
+        let mut retry_removal = None;
         if is_current {
             match outcome {
                 RunnerOutcome::Parked {
@@ -519,11 +522,18 @@ impl Inner {
                 RunnerOutcome::Removed => {
                     entries.remove(&terminal_id);
                 }
+                RunnerOutcome::RemovalPending(removal) => {
+                    entries.remove(&terminal_id);
+                    retry_removal = Some(removal);
+                }
             }
         }
         drop(entries);
         if let Some(loss) = retry_loss {
             let _ = self.events.send(SupervisorEvent::RetryHolderLoss(loss));
+        }
+        if let Some(removal) = retry_removal {
+            let _ = self.events.send(SupervisorEvent::RetryRemoval(removal));
         }
         if let Some(thread) = self.runner_threads().remove(&runner_id) {
             let _ = self.events.send(SupervisorEvent::RunnerExited(thread));
@@ -627,20 +637,41 @@ impl Drop for TerminalsRuntime {
     }
 }
 
-struct LossRetry {
-    loss: HolderLoss,
+struct PendingRetry<T> {
+    item: T,
     next_attempt: Instant,
     backoff: Duration,
 }
 
-fn next_retry_wait(pending: &BTreeMap<TerminalId, LossRetry>, now: Instant) -> Option<Duration> {
-    pending
+impl<T> PendingRetry<T> {
+    fn new(item: T, now: Instant) -> Self {
+        Self {
+            item,
+            next_attempt: now + END_RETRY_INITIAL,
+            backoff: END_RETRY_INITIAL,
+        }
+    }
+
+    fn schedule_next(&mut self, now: Instant) {
+        self.backoff = (self.backoff * 2).min(END_RETRY_MAX);
+        self.next_attempt = now + self.backoff;
+    }
+}
+
+fn next_retry_wait(
+    losses: &BTreeMap<TerminalId, PendingRetry<HolderLoss>>,
+    removals: &BTreeMap<TerminalId, PendingRetry<PendingRemoval>>,
+    now: Instant,
+) -> Option<Duration> {
+    losses
         .values()
-        .map(|entry| entry.next_attempt.saturating_duration_since(now))
+        .map(|entry| entry.next_attempt)
+        .chain(removals.values().map(|entry| entry.next_attempt))
+        .map(|due| due.saturating_duration_since(now))
         .min()
 }
 
-fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, LossRetry>) {
+fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, PendingRetry<HolderLoss>>) {
     let now = Instant::now();
     let due_ids: Vec<TerminalId> = pending
         .iter()
@@ -654,7 +685,7 @@ fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, LossRetry>
         let Some(entry) = pending.get(&terminal_id) else {
             continue;
         };
-        let loss = entry.loss.clone();
+        let loss = entry.item.clone();
         let holder_id = loss.holder_id.clone();
         let clock_now = (inner.context.clock)();
         match inner
@@ -686,22 +717,121 @@ fn retry_due_losses(inner: &Inner, pending: &mut BTreeMap<TerminalId, LossRetry>
                         %error,
                         "cannot store Terminal holder loss; retrying"
                     );
-                    entry.backoff = (entry.backoff * 2).min(END_RETRY_MAX);
-                    entry.next_attempt = Instant::now() + entry.backoff;
+                    entry.schedule_next(Instant::now());
                 }
             }
         }
     }
 }
 
+fn retry_due_removals(
+    inner: &Arc<Inner>,
+    cleanups: &mut Vec<JoinHandle<()>>,
+    pending: &mut BTreeMap<TerminalId, PendingRetry<PendingRemoval>>,
+) {
+    let now = Instant::now();
+    let due_ids: Vec<TerminalId> = pending
+        .iter()
+        .filter(|(_, entry)| entry.next_attempt <= now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for terminal_id in due_ids {
+        if inner.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(entry) = pending.get(&terminal_id) else {
+            continue;
+        };
+        let record = entry.item.record.clone();
+        let holder_id = entry.item.holder_id.clone();
+        let clock_now = (inner.context.clock)();
+        let write_holder_id = holder_id.clone();
+        match inner
+            .context
+            .database
+            .write(move |tx| remove_terminal_if_present(tx, &record, &write_holder_id, clock_now))
+        {
+            Ok(applied) => {
+                let Some(entry) = pending.remove(&terminal_id) else {
+                    continue;
+                };
+                if applied {
+                    tracing::debug!(
+                        %terminal_id,
+                        %holder_id,
+                        "removed exited Terminal on retry"
+                    );
+                    if !inner.stopping.load(Ordering::Relaxed) {
+                        let removal = entry.item;
+                        spawn_cleanup(inner, cleanups, move |inner| {
+                            finish_removed_holder(inner, removal);
+                        });
+                    }
+                } else {
+                    tracing::debug!(
+                        %terminal_id,
+                        %holder_id,
+                        "dropped pending Terminal removal for already removed Terminal"
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(entry) = pending.get_mut(&terminal_id) {
+                    tracing::warn!(
+                        %terminal_id,
+                        %holder_id,
+                        %error,
+                        "cannot remove a Terminal; retrying"
+                    );
+                    entry.schedule_next(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+fn finish_removed_holder(inner: &Inner, removal: PendingRemoval) {
+    let PendingRemoval {
+        holder_id,
+        holder_paths,
+        exit_seq,
+        holder_gone,
+        ..
+    } = removal;
+    let Some(_cleaning) = inner.begin_holder_cleanup(holder_id.clone()) else {
+        return;
+    };
+    let ended = holder_gone
+        || match stop_pty_holder_socket(&holder_paths, exit_seq) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%holder_id, %error, "cannot stop a removed Terminal's holder");
+                false
+            }
+        };
+    if !ended {
+        return;
+    }
+    remove_holder_files(&holder_paths);
+    let delete_id = holder_id.clone();
+    if let Err(error) = inner
+        .context
+        .database
+        .write(move |tx| holders::delete(tx, &delete_id))
+    {
+        tracing::warn!(%holder_id, %error, "cannot forget an ended Terminal holder");
+    }
+}
+
 fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned: Vec<Holder>) {
     let mut cleanups: Vec<JoinHandle<()>> = Vec::new();
-    let mut pending_losses: BTreeMap<TerminalId, LossRetry> = BTreeMap::new();
+    let mut pending_losses: BTreeMap<TerminalId, PendingRetry<HolderLoss>> = BTreeMap::new();
+    let mut pending_removals: BTreeMap<TerminalId, PendingRetry<PendingRemoval>> = BTreeMap::new();
     spawn_cleanup(&inner, &mut cleanups, move |inner| {
         end_holders(inner, abandoned);
     });
     loop {
-        let event = match next_retry_wait(&pending_losses, Instant::now()) {
+        let event = match next_retry_wait(&pending_losses, &pending_removals, Instant::now()) {
             Some(wait) => match inbox.recv_timeout(wait) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -715,6 +845,7 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
         match event {
             Some(SupervisorEvent::TerminalDeleted(terminal_id)) => {
                 pending_losses.remove(&terminal_id);
+                pending_removals.remove(&terminal_id);
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     clean_up_deleted(inner, &terminal_id);
                 });
@@ -746,20 +877,22 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                 let _ = thread.join();
             }
             Some(SupervisorEvent::RetryHolderLoss(loss)) => {
-                let next_attempt = Instant::now() + END_RETRY_INITIAL;
                 pending_losses.insert(
                     loss.stored.id.clone(),
-                    LossRetry {
-                        loss: *loss,
-                        next_attempt,
-                        backoff: END_RETRY_INITIAL,
-                    },
+                    PendingRetry::new(*loss, Instant::now()),
+                );
+            }
+            Some(SupervisorEvent::RetryRemoval(removal)) => {
+                pending_removals.insert(
+                    removal.record.id.clone(),
+                    PendingRetry::new(*removal, Instant::now()),
                 );
             }
             Some(SupervisorEvent::Stop) => break,
             None => {}
         }
         retry_due_losses(&inner, &mut pending_losses);
+        retry_due_removals(&inner, &mut cleanups, &mut pending_removals);
     }
     for cleanup in cleanups {
         let _ = cleanup.join();
@@ -2393,5 +2526,34 @@ fn spawn_failed(message: String) -> RequestError {
     RequestError {
         code: ErrorCode::TerminalSpawnFailed,
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_retry_backs_off_from_initial_to_max() {
+        let start = Instant::now();
+        let mut retry = PendingRetry::new((), start);
+        assert_eq!(retry.backoff, END_RETRY_INITIAL);
+        assert_eq!(retry.next_attempt, start + END_RETRY_INITIAL);
+
+        let mut expected = END_RETRY_INITIAL;
+        let mut now = start;
+        while expected < END_RETRY_MAX {
+            expected = (expected * 2).min(END_RETRY_MAX);
+            now += Duration::from_millis(1);
+            retry.schedule_next(now);
+            assert_eq!(retry.backoff, expected);
+            assert_eq!(retry.next_attempt, now + expected);
+        }
+
+        // Stays capped at END_RETRY_MAX on further failures.
+        now += Duration::from_millis(1);
+        retry.schedule_next(now);
+        assert_eq!(retry.backoff, END_RETRY_MAX);
+        assert_eq!(retry.next_attempt, now + END_RETRY_MAX);
     }
 }

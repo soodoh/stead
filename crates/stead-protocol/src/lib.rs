@@ -23,6 +23,7 @@
 //! [`quota`] holds per-billing-account quota records,
 //! [`usage_report`] holds the Cost & tokens usage report request and response,
 //! [`notification`] holds the clicks on notifications,
+//! [`notifier`] holds the local socket IPC protocol between Steady and macOS's `Stead Notifier.app`,
 //! [`open_items`] holds a Project's open Threads, open Terminals, and per-Thread layouts,
 //! [`thread`] holds a Thread's metadata, [`terminal`] holds what names and measures a Terminal,
 //! and [`server`] holds the server session, the sans-IO state machine that Steady core runs for
@@ -52,6 +53,7 @@ pub mod harness;
 pub mod keepalive;
 pub mod layout;
 pub mod notification;
+pub mod notifier;
 pub mod open_items;
 pub mod project;
 pub mod quota;

@@ -497,7 +497,9 @@ pub enum ItemKind {
     Rewind {
         /// The Rewind's id.
         rewind_id: RewindId,
-        /// The last item the Thread keeps.
+        /// The last item the Thread keeps. Where a
+        /// [`ThreadRewindBefore`](crate::request::RequestBody::ThreadRewindBefore) keeps none,
+        /// it is the message that was rewound to before.
         target_item_id: ItemId,
     },
     /// A Fresh session began. The agent knows nothing of the items before it.

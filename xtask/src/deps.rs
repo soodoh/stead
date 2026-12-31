@@ -18,6 +18,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("stead-cli", &["stead-client", "stead-protocol", "stead-vt"]),
     // The PTY holder runs stead-vt; its spawn spec stays independent of stead-harness.
     ("stead-holder", &["stead-vt"]),
+    // Companion macOS notification helper behind Stead Notifier.app.
+    ("stead-notifier", &["stead-protocol"]),
     // Steady uses stead-client for remote notification subscriptions and its own tests.
     (
         "stead-daemon",
@@ -192,6 +194,24 @@ mod tests {
     }
 
     #[test]
+    fn stead_notifier_may_depend_only_on_stead_protocol() {
+        assert!(
+            violations(&metadata(&[
+                ("stead-notifier", &["stead-protocol"]),
+                ("stead-protocol", &[]),
+            ]))
+            .is_empty()
+        );
+        assert_eq!(
+            violations(&metadata(&[
+                ("stead-notifier", &["stead-daemon"]),
+                ("stead-daemon", &[]),
+            ])),
+            ["stead-notifier may not depend on stead-daemon (allowed: stead-protocol)"]
+        );
+    }
+
+    #[test]
     fn any_crate_may_depend_on_stead_fake_harness_only_for_its_tests() {
         let crates = [
             "stead-protocol",
@@ -201,6 +221,7 @@ mod tests {
             "stead-client",
             "stead-cli",
             "stead-holder",
+            "stead-notifier",
             "stead-daemon",
             "stead-fake-harness",
             "xtask",
@@ -216,6 +237,7 @@ mod tests {
             "stead-client may not depend on stead-fake-harness (allowed: stead-protocol)",
             "stead-cli may not depend on stead-fake-harness (allowed: stead-client, stead-protocol, stead-vt)",
             "stead-holder may not depend on stead-fake-harness (allowed: stead-vt)",
+            "stead-notifier may not depend on stead-fake-harness (allowed: stead-protocol)",
             "stead-daemon may not depend on stead-fake-harness (allowed: stead-client, stead-engine, stead-harness, stead-holder, stead-protocol)",
             "stead-fake-harness may not depend on stead-fake-harness (allowed: no workspace crates)",
             "xtask may not depend on stead-fake-harness (allowed: stead-harness, stead-protocol)",
