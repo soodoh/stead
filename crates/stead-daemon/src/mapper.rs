@@ -1034,6 +1034,8 @@ impl MappingState {
         user_entry: MappedEntry,
     ) {
         self.usage_limited = true;
+        // It only fires when no other message waits.
+        self.from_stead = Some(item_id.clone());
         self.scheduled_resume = Some(ScheduledResumeProbe {
             command_id,
             item_id,
