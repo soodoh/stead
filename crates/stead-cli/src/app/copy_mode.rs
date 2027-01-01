@@ -252,7 +252,11 @@ impl App {
                         self.inform("Nothing was pasted: the program has ended".to_owned());
                     }
                     Some(_) => effects.extend(self.paste_in_terminal(&text)),
-                    None => self.composer_mut().insert(&text),
+                    None => {
+                        if !self.paste_in_question(&text) {
+                            self.composer_mut().insert(&text);
+                        }
+                    }
                 },
                 Outcome::Leave => self.leave_copying(),
                 Outcome::Tell(why) => self.inform(why.to_owned()),

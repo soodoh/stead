@@ -26,6 +26,7 @@ use stead_protocol::terminal::{
 };
 use stead_protocol::thread::{
     HarnessCommand, RunId, THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue, ThreadState,
+    UsageLimitResume,
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
@@ -64,6 +65,10 @@ pub(crate) struct ThreadRecord {
     pub(crate) commands: Vec<HarnessCommand>,
     /// The latest Suggested reply offered by the Harness, if any.
     pub(crate) suggested_reply: Option<String>,
+    /// When a usage limit resets, while `state == WaitingForReset`.
+    pub(crate) resets_at: Option<Timestamp>,
+    /// Scheduled resume or refusal state, while `state == WaitingForReset`.
+    pub(crate) usage_limit_resume: Option<UsageLimitResume>,
     /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
 }

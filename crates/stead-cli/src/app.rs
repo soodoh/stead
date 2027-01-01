@@ -12,6 +12,7 @@
 mod conversation;
 mod copy_mode;
 pub mod diff;
+mod dock;
 mod drafts;
 pub mod filter_bar;
 mod find;
@@ -86,6 +87,13 @@ use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
+use dock::DockState;
+pub(crate) use dock::{
+    ApprovalChoice, ApprovalKeys, BannerAction, DockHit, Docked, DockedQuestion, InterruptedBanner,
+    SetupFailedBanner, UsageLimitBanner, approval_keys, approval_offers_always, choice_label,
+    clean_inline, clean_multiline, help_group as dock_help_group,
+    thread_context as dock_thread_context,
+};
 use drafts::Saving;
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestCard, PullRequestState, ThreadRecord};
@@ -444,6 +452,7 @@ pub struct ViewState<'a> {
     /// How many rows the screen has.
     pub(crate) screen_height: u16,
     pending_messages: &'a PendingMessages,
+    pub(crate) dock: &'a DockState,
     /// The requests that Steady hasn't answered.
     unanswered: &'a BTreeMap<RequestId, RequestBody>,
     /// The user's home directory, if it is known.
@@ -487,7 +496,7 @@ pub struct ViewState<'a> {
     pub(crate) picker_environment: Option<&'a EnvironmentName>,
     pub(crate) palette_commands: &'a [PaletteCommand],
     pub(crate) command_palette: &'a PaletteState,
-    settings: &'a Settings,
+    pub(crate) settings: &'a Settings,
     /// The note that shows over the View, if one does.
     pub(crate) tip: Option<&'a str>,
     /// What the user is doing on the outline page.
@@ -662,6 +671,11 @@ impl ViewState<'_> {
             ProjectKey::One { project_id, .. } => self.index.project_name(project_id),
         })
     }
+
+    /// The IANA time zone configured for this client.
+    pub(crate) fn time_zone(&self) -> &str {
+        &self.usage.time_zone
+    }
 }
 
 /// The TUI's state.
@@ -747,6 +761,8 @@ pub struct App {
     recent: [Option<ThreadId>; 2],
     /// What the user does with the open Thread's Pending messages.
     pending_messages: PendingMessages,
+    /// Docked questions, approval card state, and status banner state.
+    dock: DockState,
     /// What the user is doing on the outline page.
     page_state: PageState,
     /// What each page's tab lists.
@@ -852,6 +868,7 @@ impl App {
             quit_asked: None,
             recent: [None, None],
             pending_messages: PendingMessages::default(),
+            dock: DockState::default(),
             page_state: PageState::default(),
             lists: BTreeMap::new(),
             usage: Usage::default(),
@@ -915,6 +932,7 @@ impl App {
         ViewState {
             screen_height: self.size.height,
             pending_messages: &self.pending_messages,
+            dock: &self.dock,
             unanswered: &self.unanswered,
             home: self.home.as_deref(),
             connection: self.connection,
@@ -1085,6 +1103,7 @@ impl App {
                     for composer in subagents.chain([&mut app.composer]).chain(edited) {
                         composer.set_preset(app.loaded.keymap.preset());
                     }
+                    app.dock.set_preset(app.loaded.keymap.preset());
                     if !app.view().pulse().is_smooth()
                         && let Some(thread) = &mut app.thread
                     {
@@ -1113,6 +1132,7 @@ impl App {
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
+        self.sync_dock();
         effects.extend(self.sync_pending());
         effects.extend(self.sync_popover());
         let quits = |it: &Effect| matches!(it, Effect::Exit(_));
@@ -1167,7 +1187,18 @@ impl App {
     fn ages_change(&self, now: Timestamp) -> bool {
         let is_same =
             |then| render::age(Some(then), self.now) == render::age(Some(then), Some(now));
-        !self.index.times().all(is_same)
+        if !self.index.times().all(is_same) {
+            return true;
+        }
+        let view = self.view();
+        if let Some(Docked::UsageLimit(banner)) = view.dock()
+            && let Some(ts) = banner.shown_timestamp()
+        {
+            let mut next = view;
+            next.now = Some(now);
+            return view.format_reset_time(ts) != next.format_reset_time(ts);
+        }
+        false
     }
 
     /// Lets time pass until `now`.
@@ -1459,7 +1490,8 @@ impl App {
                 } else if let IndexChange::Upsert { record } = &change
                     && kind == THREAD_RECORD_KIND
                 {
-                    self.change_thread(&ThreadId::new(&record.key), |index| index.apply(&change));
+                    let id = ThreadId::new(&record.key);
+                    self.in_place(|app| app.change_thread(&id, |index| index.apply(&change)));
                 } else if [THREAD_LINKS_RECORD_KIND, THREAD_QUEUE_RECORD_KIND]
                     .contains(&kind.as_str())
                 {
@@ -1486,6 +1518,7 @@ impl App {
                     && let id = ThreadId::new(key)
                 {
                     self.popover.forget_thread(&id);
+                    self.dock.forget_thread(&id);
                     if self.state.thread_panes.contains_key(&id)
                         || self.state.dismissed_suggestions.contains_key(&id)
                     {
@@ -1691,6 +1724,9 @@ impl App {
         }
         if pending::is_request(&body) {
             return self.pending_answered(body, outcome);
+        }
+        if dock::is_request(&body) {
+            return self.dock_answered(body, outcome);
         }
         if matches!(body, RequestBody::UsageReport(_)) {
             self.usage.answered(request_id, outcome);
@@ -2348,6 +2384,7 @@ impl App {
                     // Its keys move borders, and no program gets what is typed.
                 } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
                     return self.paste_in_terminal(&text);
+                } else if self.paste_in_question(&text) {
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().paste(&text);
                 }
@@ -2578,6 +2615,10 @@ impl App {
             self.quit_asked = None;
             return effects;
         }
+        if let Some(effects) = self.handle_dock_key(key) {
+            self.quit_asked = None;
+            return effects;
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
@@ -2711,10 +2752,20 @@ impl App {
             | Action::MoveMessageDown
             | Action::MoveMessageUp
             | Action::SendMessageNow => return self.act_on_pending(action),
+            Action::Approve => return self.answer_approval(ApprovalChoice::Approve),
+            Action::AlwaysAllow => return self.answer_approval(ApprovalChoice::AlwaysAllow),
+            Action::Deny => return self.answer_approval(ApprovalChoice::Deny),
+            Action::PreviousQuestion => self.question_back(),
+            Action::SkipQuestion => return self.skip_question(),
+            Action::DismissQuestion => return self.dismiss_question(),
             Action::Newline => {
+                if self.is_question_composer_locked() {
+                    return Vec::new();
+                }
                 let known = self.popover.known.clone();
                 self.composer_mut().chipify_before_cursor(&known);
                 self.composer_mut().newline();
+                self.after_question_composer_edit();
             }
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
@@ -2724,6 +2775,9 @@ impl App {
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
             Action::Open if self.focus == Focus::Conversation => {
+                if self.is_answering_question() && self.cursor_confirms_question() {
+                    return self.confirm_question();
+                }
                 return self.open_or_fold_block().into_iter().collect();
             }
             Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
@@ -3005,18 +3059,34 @@ impl App {
     /// Queues the message where it would steer the Turn, and the other way around. With nothing
     /// written, that sends the oldest queued message now.
     fn send_other_way(&mut self) -> Vec<Effect> {
-        if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
-            return self.send(Way::Usual);
+        if self.is_question_submitting() {
+            return Vec::new();
         }
-        if self.composer.text().trim().is_empty() && self.composer.attachments().is_empty() {
+        if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
+            return self.send_thread_message(Way::Usual);
+        }
+        if self.shown_composer().text().trim().is_empty()
+            && self.shown_composer().attachments().is_empty()
+        {
             return self.send_oldest_queued();
         }
-        self.send(self.other_way())
+        self.send_thread_message(self.other_way())
     }
 
     /// Sends the message this way, unless it is blank or there is no Thread to send it to yet. The
-    /// edit of a Pending message is saved instead.
+    /// edit of a Pending message is saved instead, and a docked question confirms/submits its
+    /// answer.
     fn send(&mut self, way: Way) -> Vec<Effect> {
+        if self.is_editing_pending() {
+            return self.save_edit();
+        }
+        if self.is_answering_question() {
+            return self.confirm_question();
+        }
+        self.send_thread_message(way)
+    }
+
+    fn send_thread_message(&mut self, way: Way) -> Vec<Effect> {
         if self.is_editing_pending() {
             return self.save_edit();
         }
@@ -3039,7 +3109,7 @@ impl App {
         if let Some(thread) = &mut self.thread {
             thread.note_sent(&text);
         }
-        let attachments = self.composer.take_attachments();
+        let attachments = self.composer_mut().take_attachments();
         match way {
             Way::Queue => self.send_message(text, attachments, Some(FollowUp::Queue)),
             Way::Interrupt => self.send_in_view(attachments, |thread_id, attachments| {

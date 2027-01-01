@@ -311,6 +311,16 @@ pub fn click_on(driver: &mut AppDriver<SteadTui>, text: &str) {
     });
 }
 
+/// The text of the conversation block marked by the `█` cursor gutter.
+pub fn at_cursor(driver: &AppDriver<SteadTui>) -> String {
+    driver
+        .screen()
+        .lines()
+        .filter_map(|line| line.split_once('█').map(|(_, rest)| rest))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The bodies of the requests received, without subscriptions and view activity reports.
 pub fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
     let requests = steady.requests().into_iter().map(|request| request.body);

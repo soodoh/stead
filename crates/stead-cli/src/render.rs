@@ -11,6 +11,7 @@ pub mod composer;
 pub(crate) mod conversation;
 mod copy_mode;
 pub mod diff;
+mod dock;
 mod filter_bar;
 pub(crate) mod folding;
 mod full_screen;
@@ -222,6 +223,8 @@ struct ThreadAreas {
     output: Rect,
     /// The Pending messages, which is empty if there are none.
     pending: Rect,
+    /// The docked question or status banner, between `pending` and `border`.
+    dock: Rect,
     /// The composer's top border.
     border: Rect,
     composer: Rect,
@@ -242,12 +245,23 @@ impl ThreadAreas {
         );
         // The status line has a row too.
         let room = area.height.saturating_sub(composer + 1);
-        let pending = pending::height(view, room);
-        let output = output_box::height(view, room.saturating_sub(pending));
-        let [conversation, output, pending, border, composer, status] = Layout::vertical([
+        let dock = dock::height(view, area.width, room);
+        let above_dock = room.saturating_sub(dock);
+        let pending = pending::height(view, above_dock);
+        let output = output_box::height(view, above_dock.saturating_sub(pending));
+        let [
+            conversation,
+            output,
+            pending,
+            dock,
+            border,
+            composer,
+            status,
+        ] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(output),
             Constraint::Length(pending),
+            Constraint::Length(dock),
             Constraint::Length(1),
             Constraint::Length(composer - 1),
             Constraint::Length(1),
@@ -261,6 +275,11 @@ impl ThreadAreas {
             conversation,
             output,
             pending,
+            dock: Rect {
+                x: area.x,
+                width: area.width,
+                ..dock
+            },
             border: Rect {
                 x: area.x,
                 width: area.width,
@@ -548,6 +567,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 Some(hit)
             } else if areas.pending.contains(at) {
                 pending::message_at(view, areas.pending, at)
+            } else if areas.dock.contains(at) {
+                dock::hit(view, areas.dock, at)
             } else if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at)
@@ -676,6 +697,7 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ..areas.pending
     };
     pending::draw(frame, view, marks, areas.pending);
+    dock::draw(frame, view, areas.dock);
     let has_focus = view.focus == Focus::Composer;
     let label = composer_label(view);
     let widget = composer::ComposerWidget {
@@ -716,6 +738,11 @@ fn composer_label(view: &ViewState<'_>) -> Option<String> {
         let save = key.map(|key| format!(" · {key} saves, empty cancels"));
         format!("editing{}", save.unwrap_or_default())
     });
+    if editing.is_none()
+        && let Some(label) = dock::composer_label(view)
+    {
+        return Some(label);
+    }
     let files = view.composer.attachments().iter();
     let names: Vec<_> = files.map(|file| one_line(&file.name)).collect();
     let attached = (!names.is_empty()).then(|| format!("attached: {}", names.join(", ")));

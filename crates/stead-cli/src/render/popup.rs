@@ -32,7 +32,7 @@ const KEYS_WIDTH: usize = 24;
 
 /// The help for `of` over `area`: its lines, and where its popup goes.
 fn help_layout(view: &ViewState<'_>, of: Context, area: Rect) -> (Vec<Line<'static>>, Rect) {
-    let lines = help(view, of, area.width.min(WIDTH).saturating_sub(2));
+    let lines = help(view, of, area);
     let outer = frame_of(area, lines.len());
     (lines, outer)
 }
@@ -96,9 +96,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 PickerKind::Projects => "Projects".to_owned(),
                 PickerKind::Commands => "Command Palette".to_owned(),
                 PickerKind::Files => "Files".to_owned(),
+                PickerKind::Profiles => "Switch profile".to_owned(),
             };
             let footer_text = if *kind == PickerKind::Files {
                 "Enter edits · file:line · Esc closes"
+            } else if *kind == PickerKind::Profiles {
+                "Enter switches · Esc closes"
             } else if picker.is_search {
                 "Enter opens · Tab filters · Esc closes"
             } else {
@@ -400,8 +403,9 @@ pub(super) fn help_max_scroll(view: &ViewState<'_>, of: Context, area: Rect) -> 
     lines.len().saturating_sub(inside(outer).height.into())
 }
 
-/// The keys that work in `of`, as lines `width` wide.
-fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
+/// The keys that work in `of`, formatted for a popup over `area`.
+fn help(view: &ViewState<'_>, of: Context, area: Rect) -> Vec<Line<'static>> {
+    let width = area.width.min(WIDTH).saturating_sub(2);
     // Steady can't restart an ephemeral Terminal, which a popup's is.
     let restart = view
         .terminal_popup
@@ -412,10 +416,28 @@ fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
         entries.retain(|entry| Some(&entry.description) != restart.as_ref());
         (group.context.to_string(), group.entries)
     });
-    let own = view.line_mode().map(|mode| match mode {
-        Mode::Copy(_) => ("copy mode".to_owned(), copy_mode::help()),
-        Mode::QuickSelect(_) => ("quick select".to_owned(), quick_select::help()),
-    });
+    let own = view
+        .line_mode()
+        .map(|mode| match mode {
+            Mode::Copy(_) => ("copy mode".to_owned(), copy_mode::help()),
+            Mode::QuickSelect(_) => ("quick select".to_owned(), quick_select::help()),
+        })
+        .or_else(|| {
+            let focused_approval = (of == Context::Conversation
+                && view.tab_id().is_none()
+                && view.full_screen.is_none()
+                && view.terminal_popup.is_none()
+                && view.has_open_approval())
+            .then(|| {
+                let size =
+                    super::conversation_size(view, Size::new(area.width, view.screen_height));
+                let shown = super::conversation::window(view, size);
+                let cursor = super::conversation::cursor(view, &shown)?;
+                (cursor.level == super::folding::Level::Item).then(|| cursor.item.clone())
+            })
+            .flatten();
+            crate::app::dock_help_group(view, of, focused_approval.as_ref())
+        });
     let groups: Vec<_> = own.into_iter().chain(groups).collect();
     let entries = groups.iter().flat_map(|(_, entries)| entries);
     let keys_width = entries
@@ -723,6 +745,14 @@ fn status_lines(
 ) -> Vec<Line<'static>> {
     let status = if kind == PickerKind::Files {
         file_status(view)
+    } else if kind == PickerKind::Profiles {
+        if view.settings.is_loading_harnesses() {
+            "Loading profiles…".to_owned()
+        } else if view.settings.has_no_enabled_profiles() {
+            "No Harness profiles available".to_owned()
+        } else {
+            "No matching profiles".to_owned()
+        }
     } else if is_search {
         search_status(view, query)
     } else {
@@ -975,6 +1005,27 @@ fn row(
             ),
             None => ((*id).to_owned(), "command".to_owned()),
         },
+        Choice::Profile(slug) => {
+            let current = view
+                .open_thread()
+                .and_then(|id| view.index.thread(id))
+                .is_some_and(|t| t.profile == *slug);
+            let info = view.settings.profile_info(slug);
+            let title = match info
+                .and_then(|(_, name)| name)
+                .filter(|n| !n.trim().is_empty())
+            {
+                Some(name) => format!("{slug} · {name}"),
+                None => slug.clone(),
+            };
+            let harness = info.map_or("", |(h, _)| h);
+            let right = match (harness, current) {
+                ("", true) => "current".to_owned(),
+                (h, true) => format!("{h} · current"),
+                (h, false) => h.to_owned(),
+            };
+            (title, right)
+        }
         Choice::SearchHit(_) | Choice::File(_) => (String::new(), String::new()),
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);

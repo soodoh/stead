@@ -26,7 +26,7 @@ use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain}
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
-use crate::app::{Hit, ThreadStatus, ViewState};
+use crate::app::{Hit, ThreadStatus, ViewState, approval_keys};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
 use crate::keymap::{Action, Context};
@@ -761,7 +761,7 @@ impl<'a> Conversation<'a> {
         for row in rows.iter_mut().take(clickable) {
             let hit = Hit::OpenOrFold(self.id(block.level, block.at));
             // The space after the text too.
-            row.click = Some((0..width - indent, hit));
+            row.clicks = vec![(0..width - indent, hit)];
         }
         if indent > 0 {
             let indented = |row: Row| row.after(" ".repeat(indent).into());
@@ -955,9 +955,29 @@ impl<'a> Conversation<'a> {
                 let (text, grows) = self.so_far(item, text, all);
                 in_gutter("".into(), markdown::render(text, grows, colors, text_width))
             }
-            ItemKind::ApprovalRequest { .. } => {
+            ItemKind::ApprovalRequest {
+                reason,
+                options,
+                can_always_allow,
+                ..
+            } => {
                 let resolution = item.resolution.as_ref();
-                let approval = |call| cards::approval(call, resolution, all, width);
+                let approval = |call| {
+                    cards::approval(
+                        cards::ApprovalCard {
+                            item_id: &item.id,
+                            call,
+                            reason: reason.as_deref(),
+                            options,
+                            can_always_allow: *can_always_allow,
+                            is_open: self.view.is_open_approval(item),
+                            keys: approval_keys(self.view),
+                            resolution,
+                            held: all,
+                        },
+                        width,
+                    )
+                };
                 Call::of(item).map_or_else(Vec::new, approval)
             }
             ItemKind::Question { prompts, .. } => {
@@ -1098,7 +1118,7 @@ fn origin_bar() -> Span<'static> {
 /// A row of an item that a Rewind left behind: its text is dimmed and struck through, and a click
 /// on it does nothing.
 fn left_behind(mut row: Row) -> Row {
-    row.click = None;
+    row.clicks.clear();
     for span in &mut row.line.spans {
         span.style = span.style.dim();
         if span.content.chars().any(char::is_alphanumeric) {

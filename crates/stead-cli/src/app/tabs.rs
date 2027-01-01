@@ -244,7 +244,7 @@ impl App {
     }
 
     /// Opens a Tab, with the focus where it was last there.
-    fn open_tab(&mut self, id: Option<TabId>) {
+    pub(super) fn open_tab(&mut self, id: Option<TabId>) {
         let tab = OpenTab { id, pane: None };
         let focus = self.last_region_in(&tab);
         self.focus_in(focus, tab);

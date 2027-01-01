@@ -6,33 +6,31 @@ source: crates/stead-cli/tests/conversation.rs
  │ $ cargo publish -p stead-protocol --token "$TOKEN" &&   │
  │   git push --tags                                       │
  │ timeout: 120000                                         │
- ╰─────────────────────────────────────────────────────────╯
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────╯
 
  ╭─ Approval ──────────────────────────── waiting for you ─╮
  │ /work/stead/a.rs                                        │
  │   a                                                     │
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases should the tests use? (multi-select)
+│   1 ☐ SQLite  In memory, so there is nothing to install
+│   2 ☐ Postgres
+~~~ next page ~~~
  │ - b                                                     │
  │ + c                                                     │
  │ replace_all: true                                       │
- ╰─────────────────────────────────────────────────────────╯
-~~~ next page ~~~
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────╯
 
  ╭─ Approval ──────────────────────────── waiting for you ─╮
  │ github · create_issue                                   │
  │ title: A bug                                            │
  │ labels: ["bug"]                                         │
- ╰─────────────────────────────────────────────────────────╯
-
- ╭─ Question ──────────────────────────── waiting for you ─╮
- │ Database  Which databases should the tests use?         │
- │ ☐ SQLite  In memory, so there is nothing to install     │
- │ ☐ Postgres                                              │
- │                                                         │
- │ What should the crate be called?                        │
- │ ○ stead-store                                           │
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────╯
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases should the tests use? (multi-select)
+│   1 ☐ SQLite  In memory, so there is nothing to install
+│   2 ☐ Postgres
 ~~~ next page ~~~
- │ labels: ["bug"]                                         │
- ╰─────────────────────────────────────────────────────────╯
 
  ╭─ Question ──────────────────────────── waiting for you ─╮
  │ Database  Which databases should the tests use?         │
@@ -43,5 +41,22 @@ source: crates/stead-cli/tests/conversation.rs
  │ ○ stead-store                                           │
  │ Or answer in your own words                             │
  ╰─────────────────────────────────────────────────────────╯
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases should the tests use? (multi-select)
+│   1 ☐ SQLite  In memory, so there is nothing to install
+│   2 ☐ Postgres
+~~~ next page ~~~
+ │ Database  Which databases should the tests use?         │
+ │ ☐ SQLite  In memory, so there is nothing to install     │
+ │ ☐ Postgres                                              │
+ │                                                         │
+ │ What should the crate be called?                        │
+ │ ○ stead-store                                           │
+ │ Or answer in your own words                             │
+ ╰─────────────────────────────────────────────────────────╯
 
  ⠋ Working
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases should the tests use? (multi-select)
+│   1 ☐ SQLite  In memory, so there is nothing to install
+│   2 ☐ Postgres

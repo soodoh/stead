@@ -11,6 +11,7 @@ use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::{ItemId, ThreadId, TurnId};
 use stead_vt::MouseTracking;
 
+use super::dock::{ApprovalChoice, DockHit};
 use super::outline::Move;
 use super::popup::{Choice, PaletteFilter, PickerKind};
 use super::sidebar::Entry;
@@ -51,6 +52,12 @@ pub(crate) enum Hit {
     OpenOrFold(BlockId),
     /// The button of a proposed plan that has the agent carry it out.
     ImplementPlan,
+    /// Clicking approve, always allow, or deny on an open approval card.
+    Approve(ItemId),
+    AlwaysAllow(ItemId),
+    Deny(ItemId),
+    /// A control inside the dock above the composer.
+    Dock(DockHit),
     /// The line about what a Turn changed, carrying its Turn id when known.
     TurnDiff(Option<TurnId>),
     /// Something inside the right diff panel.
@@ -586,6 +593,12 @@ impl App {
                 self.open_or_fold_block();
             }
             Hit::ImplementPlan => return self.implement_plan(),
+            Hit::Approve(id) => return self.answer_approval_item(&id, ApprovalChoice::Approve),
+            Hit::AlwaysAllow(id) => {
+                return self.answer_approval_item(&id, ApprovalChoice::AlwaysAllow);
+            }
+            Hit::Deny(id) => return self.answer_approval_item(&id, ApprovalChoice::Deny),
+            Hit::Dock(dock_hit) => return self.click_dock(dock_hit),
             Hit::TurnDiff(turn_id) => return self.open_diff_turn(turn_id).into_iter().collect(),
             Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
