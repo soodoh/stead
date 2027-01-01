@@ -235,6 +235,8 @@ jobs:
             crates/stead-holder
             crates/stead-notifier
             crates/stead-vt # native code
+            scripts/check-advisories.test.ts
+            scripts/check-advisories.ts
             scripts/check-stress.test.ts
             scripts/check-stress.ts
             scripts/dist-tsc.test.ts
@@ -471,8 +473,8 @@ jobs:
       - name: Run supply chain checks
         env:
           # The merge commit's first parent, so advisories gate the PRs that change Cargo.lock,
-          # deny.toml or mise.toml. New advisories on main are reported by the daily Advisories
-          # workflow instead, so a push to main compares HEAD with itself.
+          # deny.toml or the cargo-deny pin in mise.toml. New advisories on main are reported by
+          # the daily Advisories workflow instead, so a push to main compares HEAD with itself.
           ADVISORIES_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
         run: mise run check:deny
 
