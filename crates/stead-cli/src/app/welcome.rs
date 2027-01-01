@@ -8,6 +8,7 @@
 //!    `project_add`, and clone via `project_clone`).
 
 use std::collections::VecDeque;
+use std::path::Path;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value as Json, json};
@@ -24,10 +25,14 @@ use super::settings::later;
 use super::{App, ConnectionState, Effect, Exit, Memory};
 use crate::cli::MIGRATION_HARNESSES;
 use crate::keymap::{Action, Context, Resolution};
+use crate::tui::expand_home;
 
 /// How long after `prefix x` closes a sign-in Terminal the wizard waits for its index record to
 /// end before re-reading `harness_list` anyway.
 const SIGN_IN_SETTLE_MS: i64 = 2_000;
+
+/// How long to wait after the last Root path edit before scanning the filesystem for preview.
+const ROOT_PREVIEW_DEBOUNCE_MS: i64 = 200;
 
 /// Maximum directory depth allowed for a Project root.
 const MAX_ROOT_DEPTH: u8 = 3;
@@ -180,8 +185,11 @@ pub(crate) enum MigrationMode {
         active: Option<usize>,
         done: usize,
         total: usize,
+        failed: usize,
     },
-    Finished,
+    Finished {
+        failed: usize,
+    },
 }
 
 /// Active sub-section in Step 3 (Projects).
@@ -254,6 +262,7 @@ pub(crate) struct Welcome {
     pub(crate) root_preview: RootPreview,
     default_root_scan_id: Option<u64>,
     root_scan_id: Option<u64>,
+    root_preview_due: Option<Timestamp>,
     saving_root: Option<(Option<RequestId>, String, u8)>,
     pub(crate) saved_roots: Vec<(String, u8)>,
     pub(crate) browse_path: String,
@@ -312,6 +321,7 @@ impl Default for Welcome {
             root_preview: RootPreview::Empty,
             default_root_scan_id: None,
             root_scan_id: None,
+            root_preview_due: None,
             saving_root: None,
             saved_roots: Vec::new(),
             browse_path: String::new(),
@@ -375,8 +385,17 @@ impl Welcome {
 
     pub(crate) fn migration_totals(&self) -> SourceTotals {
         let mut total = SourceTotals::default();
+        let results_only = matches!(
+            self.migration_mode,
+            MigrationMode::Running { .. } | MigrationMode::Finished { .. }
+        );
         for item in &self.migrations {
-            total.add(item.totals());
+            let sources = if results_only {
+                item.result.as_deref()
+            } else {
+                item.sources()
+            };
+            total.add(SourceTotals::of(sources.unwrap_or(&[])));
         }
         total
     }
@@ -454,6 +473,132 @@ fn update_roots_array(existing: &[Json], path: &str, depth: u8) -> Json {
     Json::Array(updated)
 }
 
+fn strip_git_suffix(text: &str) -> &str {
+    let split = text
+        .len()
+        .checked_sub(".git".len())
+        .and_then(|at| text.split_at_checked(at));
+    match split {
+        Some((name, suffix)) if suffix.eq_ignore_ascii_case(".git") => name,
+        _ => text,
+    }
+}
+
+fn split_scheme(text: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = text.split_once("://")?;
+    let valid = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    valid.then_some((scheme, rest))
+}
+
+fn split_scp(text: &str) -> Option<(&str, &str)> {
+    if let Some(after_at) = text.find("@[") {
+        let bracket_end = text[after_at + 1..].find(']')? + after_at + 1;
+        let path = text[bracket_end + 1..].strip_prefix(':')?;
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        return Some((&text[..=bracket_end], path));
+    }
+    if text.starts_with('[') {
+        let bracket_end = text.find(']')?;
+        let path = text[bracket_end + 1..].strip_prefix(':')?;
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        return Some((&text[..=bracket_end], path));
+    }
+    let (host, path) = text.split_once(':')?;
+    if host.is_empty() || path.is_empty() || path.starts_with(':') {
+        return None;
+    }
+    Some((host, path))
+}
+
+fn is_safe_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name
+            .chars()
+            .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
+}
+
+fn is_safe_shorthand_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('-')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn extract_repo_name(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let segment = trimmed.rsplit('/').next()?;
+    let name = strip_git_suffix(segment);
+    is_safe_repo_name(name).then(|| name.to_owned())
+}
+
+/// Extracts the destination directory name for a valid `owner/repo` shorthand or git remote URL,
+/// mirroring `stead-daemon`'s `git::parse_clone_source`.
+fn clone_repo_name(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    if let Some((scheme, rest)) = split_scheme(raw) {
+        let scheme = scheme.to_ascii_lowercase();
+        let supported = matches!(
+            scheme.as_str(),
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "git+https" | "git+http" | "file"
+        );
+        if !supported {
+            return None;
+        }
+        let no_query = rest.split(['?', '#']).next().unwrap_or(rest);
+        let path = if scheme == "file" {
+            no_query
+        } else {
+            let (authority, path) = no_query.split_once('/')?;
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            if host.is_empty() || host.starts_with('-') {
+                return None;
+            }
+            path
+        };
+        return extract_repo_name(path);
+    }
+    if raw.starts_with(['/', '.', '~']) {
+        return None;
+    }
+    if let Some((host_part, path)) = split_scp(raw)
+        && !host_part.contains('/')
+    {
+        let host = host_part
+            .rsplit_once('@')
+            .map_or(host_part, |(_, host)| host);
+        if host.is_empty() || host.starts_with('-') {
+            return None;
+        }
+        return extract_repo_name(path);
+    }
+    let (owner, repo) = raw.split_once('/')?;
+    if repo.contains('/') || !is_safe_shorthand_segment(owner) {
+        return None;
+    }
+    let repo_name = strip_git_suffix(repo);
+    is_safe_shorthand_segment(repo_name).then(|| repo_name.to_owned())
+}
+
 impl App {
     /// Opens the welcome wizard on startup when `open` is `true`.
     pub fn with_welcome(mut self, open: bool) -> Self {
@@ -499,7 +644,7 @@ impl App {
         }
         if welcome.root_scan_id == Some(request_id) {
             welcome.root_scan_id = None;
-            if welcome.root_path == path && welcome.root_depth == depth {
+            if welcome.root_path.trim() == path && welcome.root_depth == depth {
                 welcome.root_preview = match result {
                     Ok(repos) => RootPreview::Found(repos),
                     Err(err) => RootPreview::Error(err),
@@ -639,6 +784,16 @@ impl App {
         {
             welcome.sync_roots_from_json(&roots);
         }
+        let preview_due = self.welcome.as_ref().is_some_and(|w| {
+            w.root_preview_due
+                .is_some_and(|due| self.now.is_some_and(|now| now >= due))
+                || (w.root_preview == RootPreview::Scanning
+                    && w.root_scan_id.is_none()
+                    && w.root_preview_due.is_none())
+        });
+        if preview_due && let Some(effect) = self.trigger_root_preview() {
+            effects.push(effect);
+        }
         effects
     }
 
@@ -698,6 +853,7 @@ impl App {
             active: None,
             done: 0,
             total,
+            failed: 0,
         };
         self.changed = true;
         self.pump_migration_queue().into_iter().collect()
@@ -731,20 +887,35 @@ impl App {
                 active,
                 done,
                 total,
+                failed,
             } => {
                 if active.is_some() {
                     return None;
                 }
                 let Some(next) = queue.pop_front() else {
                     *done = *total;
-                    welcome.migration_mode = MigrationMode::Finished;
-                    welcome.set_info("Migration complete");
+                    let failed_count = *failed;
+                    let total_count = *total;
+                    welcome.migration_mode = MigrationMode::Finished {
+                        failed: failed_count,
+                    };
+                    if failed_count == 0 {
+                        welcome.set_info("Migration complete");
+                    } else if failed_count == 1
+                        && welcome.message.as_ref().is_some_and(|(is_err, _)| *is_err)
+                    {
+                        // Preserve the failing Harness's specific error banner.
+                    } else {
+                        welcome.set_error(format!(
+                            "Migration finished with {failed_count}/{total_count} failed"
+                        ));
+                    }
                     return None;
                 };
                 *active = Some(next);
                 (next, false)
             }
-            MigrationMode::Idle | MigrationMode::Finished => return None,
+            MigrationMode::Idle | MigrationMode::Finished { .. } => return None,
         };
         let item = &mut welcome.migrations[next];
         item.phase = if dry_run {
@@ -864,6 +1035,7 @@ impl App {
                             welcome.saved_roots.push((path.clone(), depth));
                         }
                         welcome.set_info(format!("Saved Project root {path} (depth {depth})"));
+                        welcome.requested_settings_text = true;
                     }
                     self.changed = true;
                     self.settings.mark_steadys_text_requested();
@@ -873,6 +1045,7 @@ impl App {
                     if let Some(welcome) = &mut self.welcome {
                         welcome
                             .set_error("steady.toml changed — reloaded; press Enter to save again");
+                        welcome.requested_settings_text = true;
                     }
                     self.changed = true;
                     self.settings.mark_steadys_text_requested();
@@ -983,6 +1156,9 @@ impl App {
                         ));
                         stopped = true;
                     } else {
+                        if let MigrationMode::Running { failed, .. } = &mut welcome.migration_mode {
+                            *failed += 1;
+                        }
                         welcome.set_error(format!("{label}: {}", error.message));
                     }
                 }
@@ -995,7 +1171,7 @@ impl App {
                         *active = None;
                         *done += 1;
                     }
-                    MigrationMode::Idle | MigrationMode::Finished => {}
+                    MigrationMode::Idle | MigrationMode::Finished { .. } => {}
                 }
             }
         }
@@ -1041,8 +1217,11 @@ impl App {
                     self.changed = true;
                 }
             }
-            (RequestBody::SettingsText, Outcome::Error(_)) => {
-                welcome.requested_settings_text = false;
+            (RequestBody::SettingsText, Outcome::Error(error)) => {
+                // Keep `requested_settings_text = true` so `sync_welcome_projects` does not retry
+                // in a tight loop; explicit refresh (`r`), reconnect, or save clears/retries it.
+                welcome.set_error(format!("Could not read steady.toml: {}", error.message));
+                self.changed = true;
             }
             _ => {}
         }
@@ -1103,6 +1282,13 @@ impl App {
         Vec::new()
     }
 
+    /// Allows Step 3 to fetch `SettingsText` again after reconnecting to Steady.
+    pub(super) fn welcome_connected(&mut self) {
+        if let Some(welcome) = &mut self.welcome {
+            welcome.requested_settings_text = false;
+        }
+    }
+
     /// Expires the post-`prefix x` fallback timer if the index record never updated.
     pub(super) fn welcome_tick(&mut self) {
         let Some(now) = self.now else {
@@ -1141,7 +1327,7 @@ impl App {
             }
         };
         if rescan {
-            self.trigger_root_preview().into_iter().collect()
+            self.schedule_root_preview().into_iter().collect()
         } else {
             Vec::new()
         }
@@ -1150,8 +1336,9 @@ impl App {
     /// Handles a key event while the welcome wizard is visible (and not covered by a full-screen
     /// Terminal or popup).
     pub(super) fn welcome_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let was_after_prefix = self.pending.after_prefix();
         // Keep global quit (`prefix d`), help (`F1` / `prefix ?`), and start-Steady working.
-        if self.pending.after_prefix()
+        if was_after_prefix
             || matches!(key.code, KeyCode::F(1))
             || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
         {
@@ -1170,6 +1357,7 @@ impl App {
                     return Vec::new();
                 }
                 Resolution::Pending => return Vec::new(),
+                _ if was_after_prefix => return Vec::new(),
                 _ => {}
             }
         } else if let Resolution::Pending =
@@ -1213,6 +1401,7 @@ impl App {
         if let Some(welcome) = &mut self.welcome {
             welcome.step = step;
             welcome.editing_input = false;
+            welcome.root_preview_due = None;
             welcome.message = None;
             self.changed = true;
         }
@@ -1235,6 +1424,12 @@ impl App {
     }
 
     fn welcome_harnesses_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(welcome) = &mut self.welcome {
@@ -1308,6 +1503,12 @@ impl App {
     }
 
     fn welcome_migration_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 if let Some(welcome) = &mut self.welcome {
@@ -1362,7 +1563,7 @@ impl App {
                 let finished = self
                     .welcome
                     .as_ref()
-                    .is_some_and(|w| w.migration_mode == MigrationMode::Finished);
+                    .is_some_and(|w| matches!(w.migration_mode, MigrationMode::Finished { .. }));
                 if finished {
                     return self.go_welcome_step(WelcomeStep::Projects);
                 }
@@ -1380,6 +1581,12 @@ impl App {
     }
 
     fn welcome_projects_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Tab => {
                 if let Some(welcome) = &mut self.welcome {
@@ -1472,6 +1679,12 @@ impl App {
     }
 
     fn welcome_browse_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Vec::new();
+        }
         enum Action {
             None,
             List(String),
@@ -1530,10 +1743,20 @@ impl App {
         match action {
             Action::None => Vec::new(),
             Action::List(path) => self.list_welcome_dir(path).into_iter().collect(),
-            Action::Add(path) => vec![Effect::Request(RequestBody::ProjectAdd {
-                path,
-                title: None,
-            })],
+            Action::Add(path) => {
+                if self
+                    .welcome
+                    .as_ref()
+                    .is_some_and(|w| w.adding_project.is_some())
+                {
+                    Vec::new()
+                } else {
+                    vec![Effect::Request(RequestBody::ProjectAdd {
+                        path,
+                        title: None,
+                    })]
+                }
+            }
         }
     }
 
@@ -1596,19 +1819,65 @@ impl App {
         };
         match action {
             Action::None => Vec::new(),
-            Action::Rescan => self.trigger_root_preview().into_iter().collect(),
+            Action::Rescan => self.schedule_root_preview().into_iter().collect(),
             Action::SaveRoot => self.save_welcome_root(),
             Action::Clone => self.clone_welcome_project(),
         }
     }
 
-    fn trigger_root_preview(&mut self) -> Option<Effect> {
+    fn validate_root_path(&self, path: &str) -> Result<(), String> {
+        let expanded = expand_home(path, self.home.as_deref());
+        if !expanded.is_absolute() {
+            return Err(format!(
+                "`{path}` must be an absolute path or start with `~/`"
+            ));
+        }
+        if expanded.parent().is_none() {
+            return Err("cannot preview filesystem root `/` — choose a subdirectory".to_owned());
+        }
+        Ok(())
+    }
+
+    fn schedule_root_preview(&mut self) -> Option<Effect> {
+        let path = self.welcome.as_ref()?.root_path.trim().to_owned();
+        let validation = (!path.is_empty()).then(|| self.validate_root_path(&path));
+        let now = self.now;
         let welcome = self.welcome.as_mut()?;
         welcome.default_root_scan_id = None;
-        let path = welcome.root_path.trim().to_owned();
+        welcome.root_scan_id = None;
+        if path.is_empty() {
+            welcome.root_preview_due = None;
+            welcome.root_preview = RootPreview::Empty;
+            return None;
+        }
+        if let Some(Err(err)) = validation {
+            welcome.root_preview_due = None;
+            welcome.root_preview = RootPreview::Error(err);
+            return None;
+        }
+        if let Some(now) = now {
+            welcome.root_preview_due = later(Some(now), ROOT_PREVIEW_DEBOUNCE_MS);
+            welcome.root_preview = RootPreview::Scanning;
+            self.changed = true;
+            return None;
+        }
+        self.trigger_root_preview()
+    }
+
+    fn trigger_root_preview(&mut self) -> Option<Effect> {
+        let path = self.welcome.as_ref()?.root_path.trim().to_owned();
+        let validation = (!path.is_empty()).then(|| self.validate_root_path(&path));
+        let welcome = self.welcome.as_mut()?;
+        welcome.default_root_scan_id = None;
+        welcome.root_preview_due = None;
         if path.is_empty() {
             welcome.root_scan_id = None;
             welcome.root_preview = RootPreview::Empty;
+            return None;
+        }
+        if let Some(Err(err)) = validation {
+            welcome.root_scan_id = None;
+            welcome.root_preview = RootPreview::Error(err);
             return None;
         }
         let depth = welcome.root_depth.clamp(1, MAX_ROOT_DEPTH);
@@ -1650,6 +1919,9 @@ impl App {
             effects.push(effect);
         }
         if !self.settings.is_steadys_text_in_flight() {
+            if let Some(welcome) = &mut self.welcome {
+                welcome.requested_settings_text = true;
+            }
             self.settings.mark_steadys_text_requested();
             effects.push(Effect::Request(RequestBody::SettingsText));
         }
@@ -1657,11 +1929,30 @@ impl App {
     }
 
     fn save_welcome_root(&mut self) -> Vec<Effect> {
+        let path = match self.welcome.as_ref() {
+            Some(welcome) => welcome.root_path.trim().to_owned(),
+            None => return Vec::new(),
+        };
+        if path.is_empty() {
+            if let Some(welcome) = &mut self.welcome {
+                welcome.set_error("Enter a directory path for the Project root");
+            }
+            return Vec::new();
+        }
+        if let Err(err) = self.validate_root_path(&path) {
+            if let Some(welcome) = &mut self.welcome {
+                welcome.set_error(err);
+            }
+            return Vec::new();
+        }
         let Some(base) = self.settings.steadys_revision() else {
             if let Some(welcome) = &mut self.welcome {
                 welcome.set_error("Still reading steady.toml — try again in a moment");
             }
             if !self.settings.is_steadys_text_in_flight() {
+                if let Some(welcome) = &mut self.welcome {
+                    welcome.requested_settings_text = true;
+                }
                 self.settings.mark_steadys_text_requested();
                 return vec![Effect::Request(RequestBody::SettingsText)];
             }
@@ -1672,11 +1963,6 @@ impl App {
             return Vec::new();
         };
         if welcome.saving_root.is_some() {
-            return Vec::new();
-        }
-        let path = welcome.root_path.trim().to_owned();
-        if path.is_empty() {
-            welcome.set_error("Enter a directory path for the Project root");
             return Vec::new();
         }
         let depth = welcome.root_depth.clamp(1, MAX_ROOT_DEPTH);
@@ -1694,24 +1980,99 @@ impl App {
         })]
     }
 
+    fn default_clone_base(&self, welcome: &Welcome) -> Option<std::path::PathBuf> {
+        let usable = |p: &Path| p.is_absolute() && p.parent().is_some();
+        let root = welcome.root_path.trim();
+        if !root.is_empty() {
+            let expanded = expand_home(root, self.home.as_deref());
+            if usable(&expanded) {
+                return Some(expanded);
+            }
+        }
+        let browse = welcome.browse_path.trim();
+        if !browse.is_empty() && usable(Path::new(browse)) {
+            return Some(Path::new(browse).to_path_buf());
+        }
+        if let Some(home) = self.home.as_deref()
+            && usable(Path::new(home))
+        {
+            return Some(Path::new(home).to_path_buf());
+        }
+        usable(Path::new(&self.cwd)).then(|| Path::new(&self.cwd).to_path_buf())
+    }
+
     fn clone_welcome_project(&mut self) -> Vec<Effect> {
+        let has_clone_dir = self.settings.steadys_clone_dir().is_some();
+        let waiting_for_settings = !has_clone_dir
+            && self.settings.steadys_revision().is_none()
+            && self.settings.is_steadys_text_in_flight();
+        let (source, destination) = {
+            let Some(welcome) = &self.welcome else {
+                return Vec::new();
+            };
+            if welcome.cloning {
+                return Vec::new();
+            }
+            let source = welcome.clone_source.trim().to_owned();
+            if source.is_empty() {
+                if let Some(welcome) = &mut self.welcome {
+                    welcome.set_error("Enter a git URL or owner/repo");
+                }
+                return Vec::new();
+            }
+            if waiting_for_settings {
+                if let Some(welcome) = &mut self.welcome {
+                    welcome.set_error("Still reading steady.toml — try again in a moment");
+                }
+                return Vec::new();
+            }
+            let destination = if has_clone_dir {
+                None
+            } else {
+                clone_repo_name(&source)
+                    .zip(self.default_clone_base(welcome))
+                    .map(|(repo, base)| base.join(repo).to_string_lossy().into_owned())
+            };
+            (source, destination)
+        };
         let Some(welcome) = &mut self.welcome else {
             return Vec::new();
         };
-        if welcome.cloning {
-            return Vec::new();
-        }
-        let source = welcome.clone_source.trim().to_owned();
-        if source.is_empty() {
-            welcome.set_error("Enter a git URL or owner/repo");
-            return Vec::new();
-        }
         welcome.cloning = true;
-        welcome.set_info(format!("Cloning {source}…"));
+        match &destination {
+            Some(dest) => welcome.set_info(format!("Cloning {source} to {dest}…")),
+            None => welcome.set_info(format!("Cloning {source}…")),
+        }
         vec![Effect::Request(RequestBody::ProjectClone {
             source,
-            destination: None,
+            destination,
             title: None,
         })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clone_repo_name;
+
+    #[test]
+    fn clone_repo_name_handles_case_ipv6_and_remote_helpers() {
+        assert_eq!(
+            clone_repo_name("soodoh/stead.GIT").as_deref(),
+            Some("stead")
+        );
+        assert_eq!(
+            clone_repo_name("https://github.com/soodoh/stead.GIT").as_deref(),
+            Some("stead")
+        );
+        assert_eq!(
+            clone_repo_name("git@[::1]:stead.git").as_deref(),
+            Some("stead")
+        );
+        assert_eq!(
+            clone_repo_name("[::1]:org/repo.GIT").as_deref(),
+            Some("repo")
+        );
+        assert_eq!(clone_repo_name("ext::/tmp/repo"), None);
     }
 }

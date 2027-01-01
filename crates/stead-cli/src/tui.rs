@@ -236,7 +236,7 @@ fn tick() -> AppInput {
 }
 
 /// Expands a leading `~` or `~/` using `home`.
-fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
+pub(crate) fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
     if path == "~"
         && let Some(home) = home
     {
@@ -250,28 +250,62 @@ fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Maximum number of directories visited when live-previewing a Project root.
+const MAX_PREVIEW_DIRS: usize = 500;
+
+/// Maximum number of directory entries collected per directory during live preview.
+const MAX_PREVIEW_ENTRIES: usize = 1_000;
+
 /// Scans `path` for git repositories up to `depth` (clamped to `1..=3`), skipping hidden
 /// directories, symlinks, `.git` files, and nested repositories.
 pub fn scan_project_root(path: &str, depth: u8, home: Option<&str>) -> Result<Vec<String>, String> {
     let expanded = expand_home(path, home);
+    if !expanded.is_absolute() {
+        return Err(format!(
+            "`{path}` must be an absolute path or start with `~/`"
+        ));
+    }
+    if expanded.parent().is_none() {
+        return Err("cannot preview filesystem root `/` — choose a subdirectory".to_owned());
+    }
     let canonical =
         fs::canonicalize(&expanded).map_err(|error| format!("cannot read `{path}`: {error}"))?;
     if !canonical.is_dir() {
         return Err(format!("`{path}` is not a directory"));
     }
+    if canonical.parent().is_none() {
+        return Err("cannot preview filesystem root `/` — choose a subdirectory".to_owned());
+    }
     let max_depth = depth.clamp(1, 3);
     let mut repos = Vec::new();
-    walk_root(&canonical, "", 1, max_depth, &mut repos);
+    let mut visited = 0;
+    walk_root(&canonical, "", 1, max_depth, &mut visited, &mut repos);
     Ok(repos)
 }
 
-fn walk_root(dir: &Path, prefix: &str, level: u8, max_depth: u8, repos: &mut Vec<String>) {
+fn walk_root(
+    dir: &Path,
+    prefix: &str,
+    level: u8,
+    max_depth: u8,
+    visited: &mut usize,
+    repos: &mut Vec<String>,
+) {
+    if *visited >= MAX_PREVIEW_DIRS {
+        return;
+    }
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    let mut entries: Vec<_> = read_dir
+        .take(MAX_PREVIEW_ENTRIES)
+        .filter_map(Result::ok)
+        .collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
+        if *visited >= MAX_PREVIEW_DIRS {
+            return;
+        }
         let name = entry.file_name();
         if name.as_encoded_bytes().starts_with(b".") {
             continue;
@@ -282,6 +316,7 @@ fn walk_root(dir: &Path, prefix: &str, level: u8, max_depth: u8, repos: &mut Vec
         if !file_type.is_dir() {
             continue;
         }
+        *visited += 1;
         let name_str = name.to_string_lossy();
         let rel = if prefix.is_empty() {
             name_str.into_owned()
@@ -293,7 +328,7 @@ fn walk_root(dir: &Path, prefix: &str, level: u8, max_depth: u8, repos: &mut Vec
             Ok(meta) if meta.is_dir() => repos.push(rel),
             Ok(_) => {}
             Err(_) if level < max_depth => {
-                walk_root(&entry_path, &rel, level + 1, max_depth, repos);
+                walk_root(&entry_path, &rel, level + 1, max_depth, visited, repos);
             }
             Err(_) => {}
         }
@@ -504,7 +539,21 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::list_directories;
+    use super::{list_directories, scan_project_root};
+
+    #[test]
+    fn scan_project_root_rejects_relative_and_filesystem_root() {
+        assert!(
+            scan_project_root("Projects", 1, Some("/home/owner"))
+                .unwrap_err()
+                .contains("absolute path")
+        );
+        assert!(
+            scan_project_root("/", 3, Some("/home/owner"))
+                .unwrap_err()
+                .contains("filesystem root")
+        );
+    }
 
     #[test]
     fn list_directories_includes_symlink_dirs_and_git_files() {

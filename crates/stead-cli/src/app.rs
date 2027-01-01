@@ -1580,6 +1580,7 @@ impl App {
                 let mut effects: Vec<_> = self.send_palette().into_iter().collect();
                 self.forget_refusals();
                 self.forget_settings_failure();
+                self.welcome_connected();
                 // The Steady that answers now may be a newer one, which has an index.
                 if first || std::mem::take(&mut self.index_refused) {
                     effects.push(Effect::Subscribe(Topic::EnvironmentIndex));

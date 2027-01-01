@@ -5,12 +5,14 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{assert_hides, assert_shows, control, type_text};
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use stead_cli::app::DirEntry;
 use stead_cli::config::ClientState;
@@ -596,7 +598,7 @@ fn step_3_projects_root_preview_save_add_clone_and_finish() {
     });
     assert_shows(&driver, "Added Project notes-repo");
 
-    // Clone a repository via `owner/repo`.
+    // Clone a repository via `owner/repo` on an empty `steady.toml` (no `project.clone_dir`).
     driver.key(KeyCode::Tab); // CloneSource
     driver.key(KeyCode::Char('e'));
     type_text(&mut driver, "soodoh/stead");
@@ -605,6 +607,14 @@ fn step_3_projects_root_preview_save_add_clone_and_finish() {
         matches!(b, ResponseBody::ProjectCloned { .. })
     });
     assert_shows(&driver, "Cloned Project soodoh/stead");
+    assert!(steady.requests().iter().any(|req| matches!(
+        &req.body,
+        RequestBody::ProjectClone {
+            source,
+            destination,
+            ..
+        } if source == "soodoh/stead" && destination.as_deref() == Some("/home/owner/Projects/stead")
+    )));
 
     // Finish marks `welcome_done` in `client-state.json` and proceeds to normal startup.
     assert!(!driver.app().remembered().welcome_done);
@@ -652,4 +662,355 @@ fn directory_picker_clears_stale_entries_on_error() {
             .any(|req| matches!(req.body, RequestBody::ProjectAdd { .. })),
         "must not send project_add for stale entries after a directory error"
     );
+}
+
+#[test]
+fn step_3_clone_uses_configured_clone_dir_when_set() {
+    let steady = FakeSteady::new();
+    let _settings = install_settings(&steady, "[project]\nclone_dir = \"/clones\"\n");
+    steady.respond_with(|body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        RequestBody::ProjectClone { source, .. } => {
+            Some(Outcome::Result(ResponseBody::ProjectCloned {
+                project: Project {
+                    id: ProjectId::new("p-cloned"),
+                    path: "/clones/stead".to_owned(),
+                    title: Some(source.clone()),
+                    found_by_root: false,
+                    missing: false,
+                    remote_url: None,
+                },
+            }))
+        }
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('3'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsText { .. })
+    });
+    driver.key(KeyCode::Tab); // RootDepth
+    driver.key(KeyCode::Tab); // BrowseRepos
+    driver.key(KeyCode::Tab); // CloneSource
+    driver.key(KeyCode::Char('e'));
+    type_text(&mut driver, "soodoh/stead");
+    driver.key(KeyCode::Enter);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::ProjectCloned { .. })
+    });
+    assert!(steady.requests().iter().any(|req| matches!(
+        &req.body,
+        RequestBody::ProjectClone {
+            source,
+            destination: None,
+            ..
+        } if source == "soodoh/stead"
+    )));
+}
+
+#[test]
+fn step_3_settings_text_error_does_not_retry_loop() {
+    let steady = FakeSteady::new();
+    let text_calls = Arc::new(Mutex::new(0usize));
+    let calls_ref = Arc::clone(&text_calls);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        RequestBody::SettingsText => {
+            *calls_ref.lock().unwrap() += 1;
+            Some(Outcome::Error(RequestError::new(
+                ErrorCode::InvalidSettings,
+                "cannot read steady.toml",
+            )))
+        }
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('3'));
+    wait_error(&mut driver, ErrorCode::InvalidSettings);
+    assert_shows(
+        &driver,
+        "Could not read steady.toml: cannot read steady.toml",
+    );
+    driver.tick();
+    driver.tick_at(500);
+    assert_eq!(*text_calls.lock().unwrap(), 1);
+
+    driver.key(KeyCode::Char('r'));
+    wait_error(&mut driver, ErrorCode::InvalidSettings);
+    assert_eq!(*text_calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn step_3_rapid_root_save_waits_for_reload_and_external_removal_clears_roots() {
+    let steady = FakeSteady::new();
+    let text_calls = Arc::new(Mutex::new(0usize));
+    let edit_calls = Arc::new(AtomicUsize::new(0));
+    let text_body = Arc::new(Mutex::new(String::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let rev = Arc::new(Mutex::new(1u32));
+
+    let calls_ref = Arc::clone(&text_calls);
+    let edits_ref = Arc::clone(&edit_calls);
+    let body_ref = Arc::clone(&text_body);
+    let release_ref = Arc::clone(&release);
+    let rev_ref = Arc::clone(&rev);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        RequestBody::SettingsText => {
+            let call = {
+                let mut guard = calls_ref.lock().unwrap();
+                *guard += 1;
+                *guard
+            };
+            if call == 2 {
+                let (lock, cvar) = &*release_ref;
+                let ready = lock.lock().unwrap();
+                let (guard, wait_result) = cvar
+                    .wait_timeout_while(ready, Duration::from_secs(5), |r| !*r)
+                    .unwrap();
+                drop(guard);
+                assert!(!wait_result.timed_out(), "reload gate timed out");
+            }
+            let r = *rev_ref.lock().unwrap();
+            let text = body_ref.lock().unwrap().clone();
+            Some(Outcome::Result(ResponseBody::SettingsText {
+                revision: SettingsRevision::new(format!("r{r}")),
+                text,
+            }))
+        }
+        RequestBody::SettingsEdit { .. } => {
+            edits_ref.fetch_add(1, Ordering::SeqCst);
+            let mut r = rev_ref.lock().unwrap();
+            *r += 1;
+            Some(Outcome::Result(ResponseBody::SettingsWritten {
+                revision: SettingsRevision::new(format!("r{}", *r)),
+            }))
+        }
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('3'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsText { .. })
+    });
+    driver.key(KeyCode::Enter);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsWritten { .. })
+    });
+    assert_shows(&driver, "Saved Project root ~/Projects (depth 1)");
+
+    // Second save before SettingsText reload returns must not overwrite with stale roots.
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Still reading steady.toml");
+    assert_eq!(edit_calls.load(Ordering::SeqCst), 1);
+
+    // Release the reload with empty steady.toml (roots removed externally) -> clears Saved roots.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsText { .. })
+    });
+    assert_eq!(edit_calls.load(Ordering::SeqCst), 1);
+    assert_shows(&driver, "Saved roots: none yet");
+}
+
+#[test]
+fn step_3_relative_root_rejected_whitespace_trimmed_and_slash_guarded() {
+    let steady = FakeSteady::new();
+    let _settings = install_settings(&steady, "");
+    steady.respond_with(|body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        _ => None,
+    });
+    let scans = Arc::new(Mutex::new(Vec::<(String, u8)>::new()));
+    let scans_ref = Arc::clone(&scans);
+    let tui = SteadTui::on_device(HOME, ClientState::default())
+        .with_home(HOME)
+        .with_welcome(true)
+        .with_root_scanner(move |path, depth| {
+            scans_ref.lock().unwrap().push((path.to_owned(), depth));
+            if path.ends_with("/Projects") || path == "~/Projects" {
+                Ok(vec!["api".to_owned(), "stead".to_owned()])
+            } else {
+                Err(format!("cannot read `{path}`"))
+            }
+        });
+    let mut driver = AppDriver::new(tui, steady.client());
+    driver.tick();
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexSnapshot { .. }));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('3'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsText { .. })
+    });
+    assert_shows(&driver, "Preview (2 repos): api, stead");
+    scans.lock().unwrap().clear();
+
+    // Clear `~/Projects` and enter a relative path -> rejected without saving.
+    driver.key(KeyCode::Char('e'));
+    for _ in 0.."~/Projects".len() {
+        driver.key(KeyCode::Backspace);
+    }
+    type_text(&mut driver, "Projects");
+    assert_shows(&driver, "must be an absolute path");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "must be an absolute path");
+    assert!(
+        !steady
+            .requests()
+            .iter()
+            .any(|r| matches!(r.body, RequestBody::SettingsEdit { .. }))
+    );
+
+    // `/` is rejected before scanning and cannot be saved.
+    driver.key(KeyCode::Char('e'));
+    for _ in 0.."Projects".len() {
+        driver.key(KeyCode::Backspace);
+    }
+    driver.key(KeyCode::Char('/'));
+    assert_shows(&driver, "filesystem root");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "filesystem root");
+    assert!(
+        !steady
+            .requests()
+            .iter()
+            .any(|r| matches!(r.body, RequestBody::SettingsEdit { .. }))
+    );
+    driver.tick_at(500);
+    assert!(scans.lock().unwrap().is_empty());
+    driver.key(KeyCode::Char('e'));
+
+    // Debounce coalesces rapid edits and trims trailing whitespace before comparing result.
+    driver.key(KeyCode::Backspace);
+    type_text(&mut driver, "~/Projects ");
+    assert!(scans.lock().unwrap().is_empty());
+    assert_shows(&driver, "scanning…");
+    driver.tick_at(800);
+    assert_eq!(
+        scans.lock().unwrap().as_slice(),
+        &[("~/Projects".to_owned(), 1)]
+    );
+    assert_shows(&driver, "Preview (2 repos): api, stead");
+}
+
+#[test]
+fn step_2_final_report_excludes_unmigrated_and_keeps_errors() {
+    let steady = FakeSteady::new();
+    steady.respond_with(|body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        RequestBody::MigrationRun {
+            harnesses, dry_run, ..
+        } => {
+            let name = harnesses.first().map(String::as_str).unwrap_or("claude");
+            if !*dry_run && name == "agy" {
+                return Some(Outcome::Error(RequestError::new(
+                    ErrorCode::UnknownHarness,
+                    "agy boom",
+                )));
+            }
+            Some(Outcome::Result(ResponseBody::MigrationRan {
+                dry_run: *dry_run,
+                report: migration_report_for(name),
+            }))
+        }
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('2'));
+    for _ in 0..7 {
+        wait_result(&mut driver, |b| {
+            matches!(b, ResponseBody::MigrationRan { dry_run: true, .. })
+        });
+    }
+    // Uncheck `agy` and run only `claude`: Total must exclude agy's dry-run counts.
+    driver.key(KeyCode::Char('j')); // pi
+    driver.key(KeyCode::Char('j')); // agy
+    driver.key(KeyCode::Char(' ')); // uncheck agy
+    driver.key(KeyCode::Char('m'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::MigrationRan { dry_run: false, .. })
+    });
+    assert_shows(&driver, "Migration complete");
+    assert_shows(&driver, "Total: 8 sessions · 5 threads · 2 projects");
+
+    // Re-run with only `agy` selected so it fails: error banner must stay and Total must be 0.
+    driver.key(KeyCode::Char(' ')); // check agy
+    driver.key(KeyCode::Char('k')); // pi
+    driver.key(KeyCode::Char('k')); // claude
+    driver.key(KeyCode::Char(' ')); // uncheck claude
+    driver.key(KeyCode::Char('m'));
+    wait_error(&mut driver, ErrorCode::UnknownHarness);
+    assert_shows(&driver, "Migration finished (1 failed)");
+    assert_shows(&driver, "agy: agy boom");
+    assert_shows(&driver, "Total: 0 sessions · 0 threads · 0 projects");
+}
+
+#[test]
+fn welcome_prefix_and_modifier_chords_do_not_leak() {
+    let steady = FakeSteady::new();
+    let _settings = install_settings(&steady, "");
+    steady.respond_with(|body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('3'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsText { .. })
+    });
+    assert_shows(&driver, "Step 3 of 3");
+
+    // Unbound `prefix <key>` must not skip Step 3 or close the wizard.
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('s'));
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('b'));
+    assert_shows(&driver, "Step 3 of 3");
+    assert!(!driver.app().remembered().welcome_done);
+
+    // Ctrl/Alt chords must not trigger step actions or finish the wizard.
+    driver.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    driver.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+    driver.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+    driver.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert_shows(&driver, "Step 3 of 3");
+    assert!(!driver.app().remembered().welcome_done);
 }

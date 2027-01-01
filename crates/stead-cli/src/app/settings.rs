@@ -313,18 +313,40 @@ impl Settings {
     }
 
     pub(super) fn steadys_revision(&self) -> Option<SettingsRevision> {
-        self.steadys.as_ref().map(|file| file.revision.clone())
+        let file = self.steadys.as_ref()?;
+        (!file.is_behind).then(|| file.revision.clone())
     }
 
     pub(super) fn steadys_roots(&self) -> Option<Vec<Json>> {
-        self.steadys
+        let file = self.steadys.as_ref()?;
+        if file.is_behind || !file.is_toml {
+            return None;
+        }
+        let own = file.own.as_ref()?;
+        match own.get("projects") {
+            None | Some(Json::Null) => Some(Vec::new()),
+            Some(Json::Object(projects)) => match projects.get("roots") {
+                None => Some(Vec::new()),
+                Some(Json::Array(roots)) => Some(roots.clone()),
+                Some(_) => None,
+            },
+            Some(_) => None,
+        }
+    }
+
+    pub(super) fn steadys_clone_dir(&self) -> Option<String> {
+        let file = self.steadys.as_ref()?;
+        if file.is_behind || !file.is_toml {
+            return None;
+        }
+        file.own
             .as_ref()?
-            .own
-            .as_ref()?
-            .get("projects")?
-            .get("roots")?
-            .as_array()
-            .cloned()
+            .get("project")?
+            .get("clone_dir")?
+            .as_str()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned)
     }
 
     pub(super) fn is_steadys_text_in_flight(&self) -> bool {

@@ -347,7 +347,10 @@ fn draw_migration(frame: &mut Frame<'_>, welcome: &Welcome, area: Rect) {
                 .unwrap_or("…");
             format!("Step 2 of 3 · Migrating {done}/{total} · {who}…")
         }
-        MigrationMode::Finished => "Step 2 of 3 · Migration complete".to_owned(),
+        MigrationMode::Finished { failed: 0 } => "Step 2 of 3 · Migration complete".to_owned(),
+        MigrationMode::Finished { failed } => {
+            format!("Step 2 of 3 · Migration finished ({failed} failed)")
+        }
         MigrationMode::Idle => "Step 2 of 3 · Migration (choose Harnesses)".to_owned(),
     };
     frame.render_widget(
@@ -413,8 +416,13 @@ fn draw_migration(frame: &mut Frame<'_>, welcome: &Welcome, area: Rect) {
     let totals = welcome.migration_totals();
     let total_text = if compact {
         format!(
-            "Total: {}s {}t {}p {} flag",
-            totals.sessions, totals.new_threads, totals.new_projects, totals.flagged
+            "Total: {}s {}t {}p +{} {}d {} flag",
+            totals.sessions,
+            totals.new_threads,
+            totals.new_projects,
+            totals.records_appended,
+            totals.duplicates_collapsed,
+            totals.flagged,
         )
     } else if total_area.width < 86 {
         format!(
@@ -453,32 +461,41 @@ fn draw_migration(frame: &mut Frame<'_>, welcome: &Welcome, area: Rect) {
                     truncate(&format!("error: {err}"), detail_area.width.into()).red(),
                 ));
             } else {
-                detail.push(Line::from(truncate(
-                    &format!(
-                        "{}: {} sessions · {} threads · {} projects · {} appended · {} dupes",
-                        item.label,
-                        t.sessions,
-                        t.new_threads,
-                        t.new_projects,
-                        t.records_appended,
-                        t.duplicates_collapsed,
-                    ),
-                    detail_area.width.into(),
-                )));
-                detail.push(Line::from(
-                    truncate(
-                        &format!(
-                            "being written: {} · empty: {} · skipped: {} · missing content: {} · flagged: {}",
-                            t.being_written,
-                            t.empty,
-                            t.skipped,
-                            t.missing_content,
-                            t.flagged
+                let (summary, extra) = if detail_area.width < COMPACT {
+                    (
+                        format!(
+                            "{}: {}s · {}t · {}p · +{} · {} dup",
+                            item.label,
+                            t.sessions,
+                            t.new_threads,
+                            t.new_projects,
+                            t.records_appended,
+                            t.duplicates_collapsed,
                         ),
-                        detail_area.width.into(),
+                        format!(
+                            "writing: {} · empty: {} · skip: {} · miss: {} · flag: {}",
+                            t.being_written, t.empty, t.skipped, t.missing_content, t.flagged
+                        ),
                     )
-                    .dim(),
-                ));
+                } else {
+                    (
+                        format!(
+                            "{}: {} sessions · {} threads · {} projects · {} appended · {} dupes",
+                            item.label,
+                            t.sessions,
+                            t.new_threads,
+                            t.new_projects,
+                            t.records_appended,
+                            t.duplicates_collapsed,
+                        ),
+                        format!(
+                            "being written: {} · empty: {} · skipped: {} · missing content: {} · flagged: {}",
+                            t.being_written, t.empty, t.skipped, t.missing_content, t.flagged
+                        ),
+                    )
+                };
+                detail.push(Line::from(truncate(&summary, detail_area.width.into())));
+                detail.push(Line::from(truncate(&extra, detail_area.width.into()).dim()));
                 if let Some(sources) = item.result.as_deref().or(item.dry_run.as_deref()) {
                     let homes: Vec<String> = sources
                         .iter()
