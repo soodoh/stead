@@ -1182,6 +1182,7 @@ fn all_projects_card_budgets_status_environment_and_project_at_33_columns() {
         1,
         true,
     );
+    add_card("t-int-2", "stead", "Card int two", "interrupted", 2, true);
     add_card(
         "t-fail-1",
         "stead",
@@ -1226,6 +1227,8 @@ fn all_projects_card_budgets_status_environment_and_project_at_33_columns() {
 
     let mut state = ClientState::default();
     state.last_project = Some(ProjectKey::All);
+    state.last_views.insert(ProjectKey::All, View::NeedsYou);
+    state.last_views.insert(one("stead"), View::NeedsYou);
     let mut driver = AppDriver::new(SteadTui::on_device("/tmp", state), steady.client());
     driver.tick();
     driver.wait_for(is_index);
@@ -1235,6 +1238,7 @@ fn all_projects_card_budgets_status_environment_and_project_at_33_columns() {
         ("Card needs one", "   ◆ Need… · local · stead #57 ◆ "),
         ("Card needs two", "   ◆ Need… · loc… · stead #57 ◆2 "),
         ("Card interrupted", "   ◌ Inte… · local · stead #57 ◆ "),
+        ("Card int two", "   ◌ Inte… · loc… · stead #57 ◆2 "),
         ("Card fail one", "   ✗ Setu… · local · stead #57 ◆ "),
         ("Card fail two", "   ✗ Setu… · loc… · stead #57 ◆2 "),
         ("Card long project", "   ◆ Need… · local · cust… #57 ◆ "),

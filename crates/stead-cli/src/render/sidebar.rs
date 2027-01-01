@@ -24,6 +24,7 @@ const DRAFT: &str = "\u{f0dc9}";
 
 /// The button that closes the sidebar where it is a sheet, with no header to have it.
 const BUTTON: &str = " ≡";
+const SEP: &str = " · ";
 
 /// A line of the sidebar, and what a click on it is on.
 type Shown = (Line<'static>, Option<Hit>);
@@ -290,7 +291,7 @@ impl Painter<'_> {
         self.select(&Entry::Archived, spread(left, right, self.width))
     }
 
-    fn project_name(&self, thread: &ThreadRecord) -> Option<String> {
+    fn project_chip_name(&self, thread: &ThreadRecord) -> Option<String> {
         (self.view.project == Some(&ProjectKey::All))
             .then(|| self.view.index.project_id(thread))
             .flatten()
@@ -298,7 +299,8 @@ impl Painter<'_> {
     }
 
     fn project_chip(&self, thread: &ThreadRecord) -> Option<String> {
-        self.project_name(thread).map(|name| format!(" · {name}"))
+        self.project_chip_name(thread)
+            .map(|name| format!("{SEP}{name}"))
     }
 
     /// An archived Thread. It is quiet unless it has a Draft.
@@ -354,26 +356,28 @@ impl Painter<'_> {
         } else {
             status(self.view.activity(id, thread))
         };
-        const SEP: &str = " · ";
         let mut left = vec![self.mark(&entry), "  ".into()];
         let badges = self.badges(id);
-        if let Some(project) = self.project_name(thread) {
+        let (word, env, project) = if let Some(project) = self.project_chip_name(thread) {
             let env = one_line(&self.view.environment.to_string());
             let prefix_width: usize = left.iter().map(Span::width).sum();
             let badges_width: usize = badges.iter().map(Span::width).sum();
             let overhead = prefix_width + badges_width + sign.width() + 1 + SEP.width() * 2;
             let budget = usize::from(self.width).saturating_sub(overhead);
-            let [word_w, env_w, project_w] =
-                fit_widths([word.width(), env.width(), project.width()], budget);
-            let word = truncate(word, word_w);
-            let env = truncate(&env, env_w);
-            let project = truncate(&project, project_w);
-            left.push(Span::styled(format!("{sign} {word}"), color));
-            left.push(format!("{SEP}{env}").dim());
-            left.push(format!("{SEP}{project}").dim());
+            let (word_w, env_w, project_w) =
+                fit_card_widths(word.width(), env.width(), project.width(), budget);
+            (
+                truncate(word, word_w),
+                truncate(&env, env_w),
+                Some(truncate(&project, project_w)),
+            )
         } else {
-            left.push(Span::styled(format!("{sign} {word}"), color));
-            left.push(format!("{SEP}{}", self.view.environment).dim());
+            (word.to_owned(), self.view.environment.to_string(), None)
+        };
+        left.push(Span::styled(format!("{sign} {word}"), color));
+        left.push(format!("{SEP}{env}").dim());
+        if let Some(project) = project {
+            left.push(format!("{SEP}{project}").dim());
         }
         let second = spread(left, badges, self.width);
         let lines = vec![first, second];
@@ -438,21 +442,28 @@ fn window(blocks: &[Block], anchor: usize, height: usize) -> std::ops::Range<usi
     first..last.unwrap_or(anchor + 1)
 }
 
-/// Shrinks `[status, environment, project]` display widths until their sum fits in `budget`,
-/// trimming the widest entry first and breaking ties by trimming environment, then status, then
-/// project.
-fn fit_widths(widths: [usize; 3], budget: usize) -> [usize; 3] {
+/// Fits status, Environment, and Project display widths within `budget`, shrinking the widest
+/// first. On ties, trims Environment, then status, then Project.
+fn fit_card_widths(
+    status: usize,
+    env: usize,
+    project: usize,
+    budget: usize,
+) -> (usize, usize, usize) {
     // Clamp up front so huge names don't spin the loop past `budget`.
-    let mut widths = widths.map(|width| width.min(budget));
-    while widths.iter().sum::<usize>() > budget {
-        // `max_by_key` returns the last maximum, so `[project, status, env]` trims env first.
-        let widest = [2, 0, 1]
-            .into_iter()
-            .max_by_key(|&index| widths[index])
-            .unwrap_or(1);
-        widths[widest] -= 1;
+    let mut status = status.min(budget);
+    let mut env = env.min(budget);
+    let mut project = project.min(budget);
+    while status + env + project > budget {
+        if env >= status && env >= project {
+            env -= 1;
+        } else if status >= project {
+            status -= 1;
+        } else {
+            project -= 1;
+        }
     }
-    widths
+    (status, env, project)
 }
 
 /// The color of a pull request's badge.
