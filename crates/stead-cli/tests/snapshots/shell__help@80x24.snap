@@ -13,7 +13,7 @@ source: crates/stead-cli/tests/shell.rs
 " π│ A-Down                    Edit a newer Pending message, or the Draft     │  "
 "  │ A-Left                    Back to the previous question                  │  "
 "  │ Tab                       Skip the optional question                     │  "
-"▌│ C-g                       Dismiss the question to reply in chat          │  "
+"▌│ C-g                       Dismiss the question to reply in the Thread    │  "
 "▌ │ S-Tab                     Cycle supervised, accept edits and plan        │  "
 "  │ C-d                       Quit if empty, else delete forward             │  "
 "  │ C-c                       Leave INSERT, stop, clear or quit              │  "

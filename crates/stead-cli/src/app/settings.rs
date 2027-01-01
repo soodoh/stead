@@ -255,9 +255,37 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The Harnesses Steady knows, once fetched.
-    pub(crate) fn harnesses(&self) -> Option<&[HarnessInfo]> {
-        self.harnesses.as_deref()
+    /// Enabled Harness profiles paired with their Harness display name, once fetched.
+    pub(crate) fn enabled_profiles(
+        &self,
+    ) -> impl Iterator<Item = (&str, &stead_protocol::harness::HarnessProfileInfo)> {
+        self.harnesses
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .flat_map(|harness| {
+                harness
+                    .profiles
+                    .iter()
+                    .filter(|profile| profile.enabled)
+                    .map(move |profile| (harness.name.as_str(), profile))
+            })
+    }
+
+    /// Whether `HarnessList` has completed with zero enabled profiles.
+    pub(crate) fn has_no_enabled_profiles(&self) -> bool {
+        self.harnesses.is_some() && self.enabled_profiles().next().is_none()
+    }
+
+    /// Harness display name and optional configured profile name for `slug`.
+    pub(crate) fn profile_info(&self, slug: &str) -> Option<(&str, Option<&str>)> {
+        self.harnesses.as_deref()?.iter().find_map(|harness| {
+            harness
+                .profiles
+                .iter()
+                .find(|profile| profile.slug == slug)
+                .map(|profile| (harness.name.as_str(), profile.name.as_deref()))
+        })
     }
 
     /// Whether a `HarnessList` request is currently in flight.
@@ -267,9 +295,15 @@ impl Settings {
 }
 
 impl App {
-    /// Fetches `HarnessList` if not already loaded or in flight.
+    /// Fetches `HarnessList` if not yet loaded (or empty after an error) and not in flight.
     pub(super) fn request_harnesses_if_needed(&mut self) -> Option<Effect> {
-        if self.settings.harnesses.is_some() || self.settings.asked.harnesses {
+        if self.settings.asked.harnesses
+            || self
+                .settings
+                .harnesses
+                .as_deref()
+                .is_some_and(|harnesses| !harnesses.is_empty())
+        {
             return None;
         }
         self.settings.asked.harnesses = true;

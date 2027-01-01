@@ -88,7 +88,7 @@ A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
 Left, A-Left            Back to the previous question
 Tab                     Skip the optional question
-C-g                     Dismiss the question to reply in chat
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
@@ -212,7 +212,7 @@ A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
 A-Left                  Back to the previous question
 Tab                     Skip the optional question
-C-g                     Dismiss the question to reply in chat
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit
@@ -231,7 +231,7 @@ Y                       Always allow the open request
 n                       Deny the open request
 A-Left                  Back to the previous question
 Tab                     Skip the optional question
-C-g                     Dismiss the question to reply in chat
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit

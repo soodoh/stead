@@ -443,14 +443,42 @@ fn build_choice_lines(q: &DockedQuestion<'_>, inner: usize, budget: usize) -> Ve
     out
 }
 
+fn build_banner_lines(
+    title: &str,
+    color: Color,
+    body: &str,
+    error: Option<&str>,
+    actions: &[BannerAction],
+    width: usize,
+    max_height: usize,
+) -> Vec<DockLine> {
+    let inner = width.saturating_sub(2).max(1);
+    let mut lines = vec![simple_top_rule(title, color, width)];
+    for row in wrap(body, inner).into_iter().take(2) {
+        lines.push(bar_line(color, vec![Span::raw(row)]));
+    }
+    if let Some(err) = error.and_then(clean_inline) {
+        for row in wrap(&err, inner.saturating_sub(2).max(1))
+            .into_iter()
+            .take(1)
+        {
+            lines.push(bar_line(
+                color,
+                vec![Span::styled(format!("✗ {row}"), Style::new().red().bold())],
+            ));
+        }
+    }
+    lines.extend(action_button_lines(color, actions, inner));
+    lines.truncate(max_height);
+    lines
+}
+
 fn build_usage_limit_lines(
     view: &ViewState<'_>,
     banner: &UsageLimitBanner<'_>,
     width: usize,
     max_height: usize,
 ) -> Vec<DockLine> {
-    let inner = width.saturating_sub(2).max(1);
-    let mut lines = vec![simple_top_rule("Usage limit", USAGE_LIMIT_COLOR, width)];
     let status_text = match (&banner.resume, banner.resets_at) {
         (
             Some(UsageLimitResume::Scheduled {
@@ -487,27 +515,15 @@ fn build_usage_limit_lines(
         (None, None) => "Usage limit reached · reset time unknown".to_owned(),
         (Some(_), _) => "Usage limit reached".to_owned(),
     };
-    for row in wrap(&status_text, inner).into_iter().take(2) {
-        lines.push(bar_line(USAGE_LIMIT_COLOR, vec![Span::raw(row)]));
-    }
-    if let Some(err) = banner.error.and_then(clean_inline) {
-        for row in wrap(&err, inner.saturating_sub(2).max(1))
-            .into_iter()
-            .take(1)
-        {
-            lines.push(bar_line(
-                USAGE_LIMIT_COLOR,
-                vec![Span::styled(format!("✗ {row}"), Style::new().red().bold())],
-            ));
-        }
-    }
-    lines.extend(action_button_lines(
+    build_banner_lines(
+        "Usage limit",
         USAGE_LIMIT_COLOR,
+        &status_text,
+        banner.error,
         &banner.actions(),
-        inner,
-    ));
-    lines.truncate(max_height);
-    lines
+        width,
+        max_height,
+    )
 }
 
 fn build_setup_failed_lines(
@@ -515,34 +531,15 @@ fn build_setup_failed_lines(
     width: usize,
     max_height: usize,
 ) -> Vec<DockLine> {
-    let inner = width.saturating_sub(2).max(1);
-    let mut lines = vec![simple_top_rule(
+    build_banner_lines(
         "Worktree setup failed",
         SETUP_FAILED_COLOR,
-        width,
-    )];
-    let msg = "Setup command failed; messages wait until resolved.";
-    for row in wrap(msg, inner).into_iter().take(2) {
-        lines.push(bar_line(SETUP_FAILED_COLOR, vec![Span::raw(row)]));
-    }
-    if let Some(err) = banner.error.and_then(clean_inline) {
-        for row in wrap(&err, inner.saturating_sub(2).max(1))
-            .into_iter()
-            .take(1)
-        {
-            lines.push(bar_line(
-                SETUP_FAILED_COLOR,
-                vec![Span::styled(format!("✗ {row}"), Style::new().red().bold())],
-            ));
-        }
-    }
-    lines.extend(action_button_lines(
-        SETUP_FAILED_COLOR,
+        "Setup command failed; messages wait until resolved.",
+        banner.error,
         &banner.actions(),
-        inner,
-    ));
-    lines.truncate(max_height);
-    lines
+        width,
+        max_height,
+    )
 }
 
 fn build_interrupted_lines(
@@ -550,39 +547,21 @@ fn build_interrupted_lines(
     width: usize,
     max_height: usize,
 ) -> Vec<DockLine> {
-    let inner = width.saturating_sub(2).max(1);
-    let mut lines = vec![simple_top_rule(
-        "Turn interrupted",
-        INTERRUPTED_COLOR,
-        width,
-    )];
     let msg = match banner.reason {
         Some(InterruptReason::User) => "The last Turn was interrupted by you.",
         Some(InterruptReason::SteadyRestart) => "The last Turn was interrupted (Steady restarted).",
         Some(InterruptReason::HolderLost) => "The last Turn was interrupted (holder lost).",
         None => "The last Turn was interrupted.",
     };
-    for row in wrap(msg, inner).into_iter().take(2) {
-        lines.push(bar_line(INTERRUPTED_COLOR, vec![Span::raw(row)]));
-    }
-    if let Some(err) = banner.error.and_then(clean_inline) {
-        for row in wrap(&err, inner.saturating_sub(2).max(1))
-            .into_iter()
-            .take(1)
-        {
-            lines.push(bar_line(
-                INTERRUPTED_COLOR,
-                vec![Span::styled(format!("✗ {row}"), Style::new().red().bold())],
-            ));
-        }
-    }
-    lines.extend(action_button_lines(
+    build_banner_lines(
+        "Turn interrupted",
         INTERRUPTED_COLOR,
+        msg,
+        banner.error,
         &banner.actions(),
-        inner,
-    ));
-    lines.truncate(max_height);
-    lines
+        width,
+        max_height,
+    )
 }
 
 /// Renders numbered clickable banner action buttons (`[1] Label  [2] Label`), wrapping onto

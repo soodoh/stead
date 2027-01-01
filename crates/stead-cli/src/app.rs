@@ -2759,6 +2759,9 @@ impl App {
             Action::SkipQuestion => return self.skip_question(),
             Action::DismissQuestion => return self.dismiss_question(),
             Action::Newline => {
+                if self.is_answering_question() && !self.question_allows_free_text() {
+                    return Vec::new();
+                }
                 let known = self.popover.known.clone();
                 self.composer_mut().chipify_before_cursor(&known);
                 self.composer_mut().newline();
@@ -3074,14 +3077,14 @@ impl App {
     /// written, that sends the oldest queued message now.
     fn send_other_way(&mut self) -> Vec<Effect> {
         if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
-            return self.send_chat(Way::Usual);
+            return self.send_thread_message(Way::Usual);
         }
         if self.shown_composer().text().trim().is_empty()
             && self.shown_composer().attachments().is_empty()
         {
             return self.send_oldest_queued();
         }
-        self.send_chat(self.other_way())
+        self.send_thread_message(self.other_way())
     }
 
     /// Sends the message this way, unless it is blank or there is no Thread to send it to yet. The
@@ -3094,10 +3097,10 @@ impl App {
         if self.is_answering_question() {
             return self.confirm_question();
         }
-        self.send_chat(way)
+        self.send_thread_message(way)
     }
 
-    fn send_chat(&mut self, way: Way) -> Vec<Effect> {
+    fn send_thread_message(&mut self, way: Way) -> Vec<Effect> {
         if self.is_editing_pending() {
             return self.save_edit();
         }

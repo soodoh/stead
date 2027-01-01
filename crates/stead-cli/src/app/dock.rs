@@ -124,12 +124,13 @@ impl PromptDraft {
                     show_detail = true;
                 }
             }
-            Some(PromptDefault::Text { text }) => {
-                let cleaned = printable(text);
-                composer = Composer::with_text(preset, &cleaned);
-                had_text_default = true;
+            Some(PromptDefault::Text { text }) if prompt.free_text => {
+                if let Some(cleaned) = clean_multiline(text) {
+                    composer = Composer::with_text(preset, &cleaned);
+                    had_text_default = true;
+                }
             }
-            None => {}
+            Some(PromptDefault::Text { .. }) | None => {}
         }
 
         Self {
@@ -142,6 +143,44 @@ impl PromptDraft {
             multi_toggled_chain: false,
             skipped: false,
         }
+    }
+
+    /// Toggles `choice_id` in `selected`, keeping choices in the prompt's display order.
+    fn toggle_choice(&mut self, prompt: &QuestionPrompt, choice_id: ChoiceId) {
+        if let Some(pos) = self.selected.iter().position(|id| *id == choice_id) {
+            self.selected.remove(pos);
+        } else {
+            self.selected.push(choice_id);
+            self.selected.sort_by_key(|id| {
+                prompt
+                    .choices
+                    .iter()
+                    .position(|c| c.id == *id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+    }
+
+    /// Converts a tentatively-selected digit into composer text (and clears single-select choice)
+    /// when the user begins typing or pasting free text.
+    fn begin_free_text(&mut self, multi_select: bool) {
+        if let Some(pending) = self.digit_pending.take() {
+            if multi_select {
+                self.selected = pending.prev_selected;
+                self.focused_choice = pending.prev_focused;
+                self.show_detail = pending.prev_show_detail;
+            } else {
+                self.selected.clear();
+                self.show_detail = false;
+            }
+            let mut buf = [0u8; 4];
+            self.composer.insert(pending.digit.encode_utf8(&mut buf));
+        } else if !multi_select {
+            self.selected.clear();
+            self.show_detail = false;
+        }
+        self.multi_toggled_chain = false;
+        self.skipped = false;
     }
 
     /// The [`PromptAnswer`] this draft currently represents.
@@ -563,15 +602,24 @@ impl<'a> ViewState<'a> {
     /// conversation cursor is on one, else the oldest open approval in this View.
     pub(crate) fn target_approval(&self) -> Option<&'a Item> {
         let thread_id = self.open_thread()?;
-        if self.focus == Focus::Conversation
-            && let Some(BlockId {
+        if self.focus == Focus::Conversation {
+            if let Some(BlockId {
                 level: Level::Item,
                 item,
             }) = &self.folds.cursor
-            && let Some(focused) = self.items.get(item)
-            && is_open_approval(focused, self.dock, thread_id)
-        {
-            return Some(focused);
+            {
+                if let Some(focused) = self.items.get(item)
+                    && is_open_approval(focused, self.dock, thread_id)
+                {
+                    return Some(focused);
+                }
+            } else if self.scroll == 0
+                && self.index.pull_requests(thread_id).is_empty()
+                && let Some(last) = self.view_items().last()
+                && is_open_approval(last, self.dock, thread_id)
+            {
+                return Some(last);
+            }
         }
         self.view_items()
             .find(|item| is_open_approval(item, self.dock, thread_id))
@@ -720,16 +768,12 @@ impl App {
         let mut open_ids: BTreeSet<HarnessRequestId> = BTreeSet::new();
         let mut to_init: Vec<(HarnessRequestId, Vec<QuestionPrompt>)> = Vec::new();
         for item in thread.items.as_slice() {
-            if let ItemKind::Question {
-                request_id,
-                prompts,
-                ..
-            } = &item.kind
-                && item.origin == Origin::Live
-                && item.rewound_by.is_none()
-                && item.resolution.is_none()
-                && !prompts.is_empty()
-                && !self.dock.is_settled(&thread_id, request_id)
+            if is_open_question(item, &self.dock, &thread_id)
+                && let ItemKind::Question {
+                    request_id,
+                    prompts,
+                    ..
+                } = &item.kind
             {
                 open_ids.insert(request_id.clone());
                 let key = (thread_id.clone(), request_id.clone());
@@ -845,6 +889,18 @@ impl App {
         // Ensure draft exists before mutating.
         let key_pair = (thread_id.clone(), request_id);
         let draft = self.dock.questions.get_mut(&key_pair)?;
+        if draft.submitting {
+            // While submitting, block mutating text input in INSERT/EMACS and let navigation pass.
+            return (in_writing
+                && matches!(
+                    (key.code, key.modifiers),
+                    (
+                        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete,
+                        KeyModifiers::NONE | KeyModifiers::SHIFT
+                    )
+                ))
+            .then(Vec::new);
+        }
         let pd = draft.prompts.get_mut(step)?;
         let is_empty = pd.composer.text().is_empty();
 
@@ -859,21 +915,12 @@ impl App {
                 let choice_id = prompt.choices[idx].id.clone();
 
                 if prompt.multi_select {
-                    if let Some(pos) = pd.selected.iter().position(|id| *id == choice_id) {
-                        pd.selected.remove(pos);
-                    } else {
-                        pd.selected.push(choice_id);
-                        // Keep selected choices in the prompt's order.
-                        pd.selected.sort_by_key(|id| {
-                            prompt
-                                .choices
-                                .iter()
-                                .position(|c| c.id == *id)
-                                .unwrap_or(usize::MAX)
-                        });
-                    }
+                    pd.toggle_choice(&prompt, choice_id);
                 } else {
                     pd.selected = vec![choice_id];
+                    if !pd.composer.text().is_empty() {
+                        pd.composer.take();
+                    }
                 }
                 pd.focused_choice = idx;
                 pd.show_detail = true;
@@ -938,23 +985,7 @@ impl App {
                 (KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT)
             )
         {
-            if let Some(pending) = pd.digit_pending.take() {
-                if prompt.multi_select {
-                    pd.selected = pending.prev_selected;
-                    pd.focused_choice = pending.prev_focused;
-                    pd.show_detail = pending.prev_show_detail;
-                } else {
-                    pd.selected.clear();
-                    pd.show_detail = false;
-                }
-                let mut buf = [0u8; 4];
-                pd.composer.insert(pending.digit.encode_utf8(&mut buf));
-            } else if !prompt.multi_select {
-                pd.selected.clear();
-                pd.show_detail = false;
-            }
-            pd.multi_toggled_chain = false;
-            pd.skipped = false;
+            pd.begin_free_text(prompt.multi_select);
             return None;
         }
 
@@ -966,18 +997,7 @@ impl App {
         {
             let idx = pd.focused_choice.min(prompt.choices.len() - 1);
             let choice_id = prompt.choices[idx].id.clone();
-            if let Some(pos) = pd.selected.iter().position(|id| *id == choice_id) {
-                pd.selected.remove(pos);
-            } else {
-                pd.selected.push(choice_id);
-                pd.selected.sort_by_key(|id| {
-                    prompt
-                        .choices
-                        .iter()
-                        .position(|c| c.id == *id)
-                        .unwrap_or(usize::MAX)
-                });
-            }
+            pd.toggle_choice(&prompt, choice_id);
             pd.show_detail = true;
             pd.skipped = false;
             pd.digit_pending = None;
@@ -1088,25 +1108,10 @@ impl App {
             return true;
         }
         if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
+            && !draft.submitting
             && let Some(pd) = draft.prompts.get_mut(step)
         {
-            if let Some(pending) = pd.digit_pending.take() {
-                if multi_select {
-                    pd.selected = pending.prev_selected;
-                    pd.focused_choice = pending.prev_focused;
-                    pd.show_detail = pending.prev_show_detail;
-                } else {
-                    pd.selected.clear();
-                    pd.show_detail = false;
-                }
-                let mut buf = [0u8; 4];
-                pd.composer.insert(pending.digit.encode_utf8(&mut buf));
-            } else if !multi_select {
-                pd.selected.clear();
-                pd.show_detail = false;
-            }
-            pd.multi_toggled_chain = false;
-            pd.skipped = false;
+            pd.begin_free_text(multi_select);
             pd.composer.paste(text);
         }
         if self.focus == Focus::Conversation {
@@ -1282,24 +1287,14 @@ impl App {
         };
         let choice_id = choice.id.clone();
         if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
+            && !draft.submitting
             && let Some(pd) = draft.prompts.get_mut(step)
         {
             pd.digit_pending = None;
             pd.multi_toggled_chain = false;
             pd.skipped = false;
             if prompt.multi_select {
-                if let Some(pos) = pd.selected.iter().position(|id| *id == choice_id) {
-                    pd.selected.remove(pos);
-                } else {
-                    pd.selected.push(choice_id);
-                    pd.selected.sort_by_key(|id| {
-                        prompt
-                            .choices
-                            .iter()
-                            .position(|c| c.id == *id)
-                            .unwrap_or(usize::MAX)
-                    });
-                }
+                pd.toggle_choice(&prompt, choice_id);
             } else {
                 pd.selected = vec![choice_id];
                 if !pd.composer.text().is_empty() {
@@ -1529,38 +1524,6 @@ impl App {
                 self.popover.clear_open();
             }
             (
-                RequestBody::QuestionAnswer {
-                    thread_id,
-                    request_id,
-                    ..
-                },
-                Outcome::Error(RequestError {
-                    code: ErrorCode::AlreadyAnswered,
-                    message,
-                    ..
-                }),
-            ) => {
-                let key = (thread_id, request_id);
-                self.dock.questions.remove(&key);
-                self.dock.settled.insert(key);
-                self.popover.clear_open();
-                self.inform(message);
-            }
-            (
-                RequestBody::QuestionAnswer {
-                    thread_id,
-                    request_id,
-                    ..
-                },
-                Outcome::Error(error),
-            ) => {
-                if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id)) {
-                    draft.submitting = false;
-                    draft.error = Some(error.message.clone());
-                }
-                self.fail(error.message);
-            }
-            (
                 RequestBody::QuestionDismiss {
                     thread_id,
                     request_id,
@@ -1572,10 +1535,15 @@ impl App {
                 self.dock.settled.insert(key);
                 self.popover.clear_open();
                 self.set_focus(Focus::Composer);
-                self.inform("Dismissed the question; reply in chat".to_owned());
+                self.inform("Dismissed the question; reply in the Thread".to_owned());
             }
             (
-                RequestBody::QuestionDismiss {
+                RequestBody::QuestionAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                }
+                | RequestBody::QuestionDismiss {
                     thread_id,
                     request_id,
                 },
@@ -1592,7 +1560,12 @@ impl App {
                 self.inform(message);
             }
             (
-                RequestBody::QuestionDismiss {
+                RequestBody::QuestionAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                }
+                | RequestBody::QuestionDismiss {
                     thread_id,
                     request_id,
                 },
@@ -1803,7 +1776,7 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
                 if !q.prompt.required {
                     rows.push((&["Tab"], "Skip this optional question"));
                 }
-                rows.push((&["C-g"], "Dismiss the question to reply in chat"));
+                rows.push((&["C-g"], "Dismiss the question to reply in the Thread"));
                 return Some(("question".to_owned(), unnamed_keys(&rows)));
             }
             _ => {

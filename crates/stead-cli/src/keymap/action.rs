@@ -105,7 +105,7 @@ actions! {
     Deny "deny" "Deny the open request",
     PreviousQuestion "previous_question" "Back to the previous question",
     SkipQuestion "skip_question" "Skip the optional question",
-    DismissQuestion "dismiss_question" "Dismiss the question to reply in chat",
+    DismissQuestion "dismiss_question" "Dismiss the question to reply in the Thread",
     CycleMode "cycle_mode" "Cycle supervised, accept edits and plan",
     QuitIfEmpty "quit_if_empty" "Quit if empty, else delete forward",
     Cancel "cancel" "Leave INSERT, stop, clear or quit",

@@ -672,31 +672,19 @@ impl ViewState<'_> {
                     .map(Choice::File)
                     .collect();
             }
-            PickerKind::Profiles => {
-                let Some(harnesses) = self.settings.harnesses() else {
-                    return Vec::new();
-                };
-                harnesses
-                    .iter()
-                    .flat_map(|harness| {
-                        harness
-                            .profiles
-                            .iter()
-                            .filter(|p| p.enabled)
-                            .map(move |profile| {
-                                let label = profile
-                                    .name
-                                    .as_deref()
-                                    .filter(|n| !n.trim().is_empty())
-                                    .map(|n| format!("{} {n} {}", profile.slug, harness.name))
-                                    .unwrap_or_else(|| {
-                                        format!("{} {}", profile.slug, harness.name)
-                                    });
-                                (Choice::Profile(profile.slug.clone()), label)
-                            })
-                    })
-                    .collect()
-            }
+            PickerKind::Profiles => self
+                .settings
+                .enabled_profiles()
+                .map(|(harness, profile)| {
+                    let label = profile
+                        .name
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .map(|n| format!("{} {n} {harness}", profile.slug))
+                        .unwrap_or_else(|| format!("{} {harness}", profile.slug));
+                    (Choice::Profile(profile.slug.clone()), label)
+                })
+                .collect(),
         };
         matching(choices, query)
     }

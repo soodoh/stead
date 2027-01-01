@@ -642,7 +642,7 @@ fn skip_optional_question_refuses_required_and_dismisses_request() {
     wait_for_outcome(&mut driver, |o| {
         matches!(o, Outcome::Result(ResponseBody::QuestionDismissed))
     });
-    assert_shows(&driver, "Dismissed the question; reply in chat");
+    assert_shows(&driver, "Dismissed the question; reply in the Thread");
     assert_hides(&driver, "C-g dismiss");
 }
 
@@ -1417,4 +1417,133 @@ fn usage_limit_without_reset_time_and_setup_failed_without_tab_handle_edge_cases
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Char('3'));
     assert_shows(&driver, "No setup Terminal Tab is open for this Thread");
+}
+
+#[test]
+fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_list_retries() {
+    // 1. Selecting a choice via digit in NORMAL mode clears stale free-text so Enter submits the
+    //    visibly selected choice rather than the old text.
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let q = json!({
+        "type": "question",
+        "request_id": "req-stale",
+        "prompts": [{
+            "id": "p1",
+            "text": "Pick one or type",
+            "choices": [
+                { "id": "a", "label": "Alpha" },
+                { "id": "b", "label": "Beta" },
+            ],
+            "multi_select": false,
+            "free_text": true,
+            "required": true,
+        }],
+    });
+    log.stream(&mut driver, [create("q1", q)]);
+    type_text(&mut driver, "stale text");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('2'));
+    assert_shows(&driver, "● Beta");
+    assert_hides(&driver, "stale text");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|b| matches!(b, RequestBody::QuestionAnswer { .. }));
+    assert!(asked(&steady).contains(&RequestBody::QuestionAnswer {
+        thread_id: ThreadId::new(THREAD),
+        request_id: HarnessRequestId::new("req-stale"),
+        answers: vec![PromptAnswer {
+            prompt_id: PromptId::new("p1"),
+            choices: vec![ChoiceId::new("b")],
+            other: None,
+        }],
+    }));
+    wait_for_outcome(&mut driver, |o| {
+        matches!(o, Outcome::Result(ResponseBody::QuestionAnswered))
+    });
+
+    // 2. Empty/escape-only PromptDefault::Text is treated as absent, and choices-only ignores
+    //    PromptDefault::Text and blocks C-j newline.
+    let q2 = json!({
+        "type": "question",
+        "request_id": "req-empty-default",
+        "prompts": [
+            {
+                "id": "p1",
+                "text": "Required text",
+                "choices": [],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+                "default": { "type": "text", "text": "\x1b[31m\x1b[0m" },
+            },
+            {
+                "id": "p2",
+                "text": "Choices only",
+                "choices": [{ "id": "x", "label": "X" }],
+                "multi_select": false,
+                "free_text": false,
+                "required": true,
+                "default": { "type": "text", "text": "must not appear" },
+            },
+        ],
+    });
+    log.stream(&mut driver, [create("q2", q2)]);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Type an answer before submitting");
+    type_text(&mut driver, "real answer");
+    driver.key(KeyCode::Enter);
+    assert_hides(&driver, "must not appear");
+    driver.key(control('j'));
+    driver.key(KeyCode::Char('1'));
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|b| {
+        matches!(
+            b,
+            RequestBody::QuestionAnswer { request_id, .. } if request_id.as_str() == "req-empty-default"
+        )
+    });
+
+    // 3. After a HarnessList failure, reopening Switch profile retries HarnessList.
+    let steady = FakeSteady::new();
+    let fail_first = std::sync::atomic::AtomicBool::new(true);
+    let harnesses = harnesses_fixture();
+    steady.respond_with(move |body, _| match body {
+        RequestBody::HarnessList => {
+            if fail_first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Some(Outcome::Error(RequestError {
+                    code: ErrorCode::UnknownRequest,
+                    message: "temporary failure".to_owned(),
+                    details: None,
+                }))
+            } else {
+                Some(Outcome::Result(ResponseBody::HarnessList {
+                    harnesses: harnesses.clone(),
+                }))
+            }
+        }
+        _ => None,
+    });
+    let (mut driver, _log) = open_idle(
+        &steady,
+        json!({ "state": "waiting_for_reset" }),
+        vec![
+            user("m1", "Fix the build"),
+            started(),
+            set_turn("m1"),
+            finished("f1", json!({ "type": "failed" })),
+        ],
+    );
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('2'));
+    wait_for_outcome(
+        &mut driver,
+        |o| matches!(o, Outcome::Error(RequestError { message, .. }) if message == "temporary failure"),
+    );
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('2'));
+    wait_for_outcome(&mut driver, |o| {
+        matches!(o, Outcome::Result(ResponseBody::HarnessList { .. }))
+    });
+    assert_shows(&driver, "Codex Work");
 }

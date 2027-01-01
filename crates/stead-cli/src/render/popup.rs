@@ -732,11 +732,7 @@ fn status_lines(
     } else if kind == PickerKind::Profiles {
         if view.settings.is_loading_harnesses() {
             "Loading profiles…".to_owned()
-        } else if view
-            .settings
-            .harnesses()
-            .is_some_and(|h| h.iter().flat_map(|h| &h.profiles).all(|p| !p.enabled))
-        {
+        } else if view.settings.has_no_enabled_profiles() {
             "No Harness profiles available".to_owned()
         } else {
             "No matching profiles".to_owned()
@@ -998,14 +994,7 @@ fn row(
                 .open_thread()
                 .and_then(|id| view.index.thread(id))
                 .is_some_and(|t| t.profile == *slug);
-            let info = view.settings.harnesses().and_then(|harnesses| {
-                harnesses.iter().find_map(|h| {
-                    h.profiles
-                        .iter()
-                        .find(|p| p.slug == *slug)
-                        .map(|p| (h.name.as_str(), p.name.as_deref()))
-                })
-            });
+            let info = view.settings.profile_info(slug);
             let title = match info
                 .and_then(|(_, name)| name)
                 .filter(|n| !n.trim().is_empty())

@@ -192,36 +192,37 @@ fn state_of(card: &PullRequestCard) -> Option<Span<'static>> {
     Some(name.fg(pull_request_color(state)))
 }
 
+/// Details of an approval card unpacked from an [`ItemKind::ApprovalRequest`].
+pub(super) struct ApprovalCard<'a> {
+    pub(super) item_id: &'a ItemId,
+    pub(super) call: Call<'a>,
+    pub(super) reason: Option<&'a str>,
+    pub(super) options: &'a [ApprovalOption],
+    pub(super) can_always_allow: bool,
+    pub(super) resolution: Option<&'a Resolution>,
+    pub(super) held: bool,
+}
+
 /// An approval request. What it would do shows in full until it is answered, or longer if it is
 /// `held`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "card details come straight from the item"
-)]
-pub(super) fn approval(
-    item_id: &ItemId,
-    call: Call<'_>,
-    reason: Option<&str>,
-    options: &[ApprovalOption],
-    can_always_allow: bool,
-    resolution: Option<&Resolution>,
-    held: bool,
-    width: usize,
-) -> Vec<Row> {
+pub(super) fn approval(card: ApprovalCard<'_>, width: usize) -> Vec<Row> {
     let room = width.saturating_sub(BORDERS).max(1);
-    let Some(resolution) = resolution else {
-        let mut rows = call.detail(room);
-        if let Some(reason) = reason.and_then(clean_inline) {
+    let Some(resolution) = card.resolution else {
+        let mut rows = card.call.detail(room);
+        if let Some(reason) = card.reason.and_then(clean_inline) {
             rows.extend(plain(&reason, Style::new().dim(), room));
         }
-        let mut footer = vec![("y Approve".green(), Some(Hit::Approve(item_id.clone())))];
-        if approval_offers_always(options, can_always_allow) {
+        let mut footer = vec![(
+            "y Approve".green(),
+            Some(Hit::Approve(card.item_id.clone())),
+        )];
+        if approval_offers_always(card.options, card.can_always_allow) {
             footer.push((
                 "Y Always allow".cyan(),
-                Some(Hit::AlwaysAllow(item_id.clone())),
+                Some(Hit::AlwaysAllow(card.item_id.clone())),
             ));
         }
-        footer.push(("n Deny".red(), Some(Hit::Deny(item_id.clone()))));
+        footer.push(("n Deny".red(), Some(Hit::Deny(card.item_id.clone()))));
         return request("Approval", None, &footer, rows, width);
     };
     let answer = serde_json::from_value::<ApprovalAnswer>(resolution.answer.clone());
@@ -232,10 +233,10 @@ pub(super) fn approval(
         Ok(ApprovalDecision::Cancelled) => "withdrawn",
         Err(_) => "answered",
     };
-    let rows = if held {
-        call.detail(room)
+    let rows = if card.held {
+        card.call.detail(room)
     } else {
-        vec![call.summary(room)]
+        vec![card.call.summary(room)]
     };
     request("Approval", Some(outcome.to_owned()), &[], rows, width)
 }

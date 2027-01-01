@@ -964,13 +964,15 @@ impl<'a> Conversation<'a> {
                 let resolution = item.resolution.as_ref();
                 let approval = |call| {
                     cards::approval(
-                        &item.id,
-                        call,
-                        reason.as_deref(),
-                        options,
-                        *can_always_allow,
-                        resolution,
-                        all,
+                        cards::ApprovalCard {
+                            item_id: &item.id,
+                            call,
+                            reason: reason.as_deref(),
+                            options,
+                            can_always_allow: *can_always_allow,
+                            resolution,
+                            held: all,
+                        },
                         width,
                     )
                 };
