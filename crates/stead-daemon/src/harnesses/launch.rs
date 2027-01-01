@@ -279,6 +279,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
     let request = HolderSpawnRequest::new(steady, holder_id.clone(), paths, spawn);
     match spawn_detached(&request) {
         Ok(spawned) => {
+            if let Some(warning) = &spawned.warning {
+                tracing::warn!(%thread_id, %holder_id, %warning, "holder fell back to setsid");
+            }
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
             let thread_id = thread_id.clone();
             let current_profiles = context.profiles.current();

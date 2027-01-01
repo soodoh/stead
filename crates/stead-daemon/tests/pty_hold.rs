@@ -32,17 +32,14 @@ impl Holder {
 
     fn start(script: &str, configure: impl FnOnce(SpawnSpec) -> SpawnSpec) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         // Short, so that the socket path stays under macOS's limit.
-        let root = std::env::temp_dir().join(format!(
-            "sp-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = std::env::temp_dir().join(format!("sp-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         // As the programs see it: macOS's temporary directory is behind a symlink.
         let root = root.canonicalize().unwrap();
-        let id = HolderId::new("t").unwrap();
+        let id = HolderId::new(format!("t{n}-{:x}", std::process::id())).unwrap();
         let paths = HolderPaths::from_dirs(&root.join("rt"), &root.join("st"), &id);
         let spec = SpawnSpec::new("/bin/sh", &root)
             .args(["-c", script])
@@ -526,8 +523,22 @@ fn everything_the_program_wrote_arrives_before_its_exit() {
 
 #[test]
 fn a_process_left_in_the_background_doesnt_hold_back_the_exit() {
+    struct KillOnDrop(libc::pid_t);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: ends the SIGHUP-ignoring background sleeper started by this test.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
     // It keeps the PTY open for longer than the test waits.
-    let holder = Holder::run("(trap '' HUP; exec sleep 30) & echo bye; exit 3");
+    let holder = Holder::run(
+        "(trap '' HUP; : > \"$DIR/ready\"; exec sleep 30) & \
+         printf '%s' \"$!\" > \"$DIR/bg.tmp\"; mv \"$DIR/bg.tmp\" \"$DIR/bg\"; \
+         while [ ! -e \"$DIR/ready\" ]; do sleep 0.01; done; \
+         echo bye; exit 3",
+    );
+    let _bg = KillOnDrop(holder.file("bg").trim().parse().unwrap());
     let mut client = holder.connect();
     assert_eq!(client.exit().1, ExitStatus::Code(3));
     client.attach();
@@ -603,6 +614,7 @@ fn only_the_childs_oom_score_adj_is_raised() {
     for pty in [None, Some(size(80, 24))] {
         for (asked, expected) in [
             (None, inherited),
+            (Some(0), inherited),
             (Some(raised), raised),
             // It is only ever raised.
             (Some(inherited - 1), inherited),

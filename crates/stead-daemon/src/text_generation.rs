@@ -471,6 +471,9 @@ fn run_holder(
                 )));
             }
         };
+        if let Some(warning) = &spawned.warning {
+            tracing::warn!(%holder_id, %warning, "holder fell back to setsid");
+        }
         guard.paths = spawned.paths.clone();
         let id = holder_id.clone();
         let pid = spawned.pid;

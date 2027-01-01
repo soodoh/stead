@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
 	chmodSync,
 	mkdirSync,
@@ -10,6 +10,10 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { parseOsPaths } from "./check-os-paths.ts";
+
+// Each test spawns multiple synchronous git subprocesses that can exceed Bun's default 5s timeout
+// under host contention.
+setDefaultTimeout(60_000);
 
 const SCRIPT = join(import.meta.dir, "macos-already-passed.sh");
 const REPOSITORY = "acme/widget";
