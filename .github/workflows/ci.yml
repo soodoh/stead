@@ -161,6 +161,7 @@ jobs:
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/checkpoints.rs
             crates/stead-daemon/tests/client_api.rs
+            crates/stead-daemon/tests/common/diagnostics.rs
             crates/stead-daemon/tests/common/github.rs
             crates/stead-daemon/tests/common/mod.rs
             crates/stead-daemon/tests/common/pi.rs
