@@ -40,6 +40,7 @@ mod subagent_view;
 mod tabs;
 mod terminal;
 mod terminal_popup;
+mod thread_options;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -99,7 +100,10 @@ pub(crate) use dock::{
 };
 use drafts::Saving;
 pub(crate) use find::Find;
-pub(crate) use index::{Activity, Index, PullRequestCard, PullRequestState, ThreadRecord};
+pub(crate) use index::{
+    Activity, GitStatusRecord, Index, PullRequestCard, PullRequestState, ThreadRecord,
+    is_same_or_descendant, trim_trailing_slash,
+};
 pub use launch::Launch;
 use layout::Layouts;
 use lifecycle::Lifecycle;
@@ -140,6 +144,12 @@ use terminal::Terminals;
 pub(crate) use terminal::{FullScreen, PaneState};
 pub use terminal_popup::PopupPlace;
 pub(crate) use terminal_popup::TerminalPopup;
+pub(crate) use thread_options::{
+    CAP_PLAN_MODE, OptionEditor, ThreadOptionField, ThreadOptionHit, ThreadOptionsState,
+    access_level_label, default_effort, effort_choices, effort_levels, format_option_value,
+    profile_candidates, profile_switch_warnings, supported_access_levels, supports_capability,
+    thread_option_fields,
+};
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -2782,6 +2792,10 @@ impl App {
         match action {
             Action::FocusConversation if is_operating => {}
             Action::ToggleSidebar => return self.toggle_sidebar(),
+            Action::ThreadOptions => {
+                return self.open_thread_options(ThreadOptionField::Profile);
+            }
+            Action::CycleMode => return self.cycle_mode(),
             Action::NextRegion => self.next_region(),
             Action::NormalMode if self.focus == Focus::Composer => {
                 self.composer_mut().enter_normal();
@@ -3265,13 +3279,29 @@ impl App {
         vec![Effect::Request(body)]
     }
 
-    /// Has the agent carry out the plan it proposed. What is in the composer stays there.
+    /// Has the agent carry out the plan it proposed, turning plan mode off first when the live
+    /// capabilities include it. What is in the composer stays there.
     fn implement_plan(&mut self) -> Vec<Effect> {
         if self.view().proposed_plan().is_none() {
             self.inform("There is no plan to implement".to_owned());
             return Vec::new();
         }
-        self.send_message(IMPLEMENT.to_owned(), Vec::new(), None)
+        let mut effects = Vec::new();
+        if let Some((thread_id, record)) = self.view().open_thread_record()
+            && record.plan_mode
+            && supports_capability(record, CAP_PLAN_MODE)
+        {
+            effects.push(Effect::Request(RequestBody::ThreadSetOptions {
+                thread_id: thread_id.clone(),
+                options: ThreadOptions {
+                    plan_mode: Some(false),
+                    ..ThreadOptions::default()
+                },
+                on_background_work: None,
+            }));
+        }
+        effects.extend(self.send_message(IMPLEMENT.to_owned(), Vec::new(), None));
+        effects
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.

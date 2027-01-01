@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/statusline.rs
+---
+" ≡ ◆ CC stead / Fix the build                    i   >_   ± "
+"─ feat/statusline ●2 ↑1 ────────────────────────────────────"
+"                                    ╭──────────────────────╮"
+"                                    │ Check the statusline │"
+"                                    ╰──────────────────────╯"
+"                                                            "
+"   Ready.                                                   "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━ ⏵⏵ accept edits ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"  ◆ CC claude-opus-4   high   Turbo (paused) · Deep   ◆ 40%…"
+"  local   checkout                                          "
+" connected · idle                                   C-c quit"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

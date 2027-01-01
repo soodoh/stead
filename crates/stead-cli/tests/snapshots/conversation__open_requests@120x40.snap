@@ -29,15 +29,13 @@ source: crates/stead-cli/tests/conversation.rs
  │                                                                                                                     │
  │ What should the crate be called?                                                                                    │
  │ ○ stead-store                                                                                                       │
- │ Or answer in your own words                                                                                         │
- ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ── Database · 1 of 2 ──────────────────────────────────────────────────────────────────────────────────── C-g dismiss ──
 │ Which databases should the tests use? (multi-select)
 │   1 ☐ SQLite  In memory, so there is nothing to install
 │   2 ☐ Postgres
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- │ $ cargo publish -p stead-protocol --token "$TOKEN" &&                                                               │
- │   git push --tags                                                                                                   │
  │ timeout: 120000                                                                                                     │
  ╰─ y Approve · Y Always allow · n Deny ───────────────────────────────────────────────────────────────────────────────╯
 
@@ -70,3 +68,5 @@ source: crates/stead-cli/tests/conversation.rs
 │ Which databases should the tests use? (multi-select)
 │   1 ☐ SQLite  In memory, so there is nothing to install
 │   2 ☐ Postgres
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

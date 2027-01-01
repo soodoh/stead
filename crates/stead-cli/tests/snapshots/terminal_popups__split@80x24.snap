@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/terminal_popups.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │── sized by another V──┃━━━━━━━━━━━━━━━━━━━━━━"
 " + New thread                A-n │$ tab                  ┃gitui is here         "

@@ -13,9 +13,11 @@ source: crates/stead-cli/tests/conversation.rs
 █  │ line 8
 █  │ line 9
 █  │ line 10
+── ⚠ full access ───────────────────────────────────────────
+ ›
+~~~ next page ~~~
 █  │ line 11
 █  │ line 12
-~~~ next page ~~~
 ┃⠋ $ ls -la
 ┃  │ total 0 see https://a.dev
 ┃✗ $ cargo clippy
@@ -26,43 +28,39 @@ source: crates/stead-cli/tests/conversation.rs
 ┃  │ +     2();
 ┃  │       three();
 ┃  │ +     four();
+── ⚠ full access ───────────────────────────────────────────
+ ›
+~~~ next page ~~~
 ┃  │   }
 █✓ Edit src/new.rs +12
 █  │ + line 1
 █  │ + line 2
+█  │ + line 3
+█  │ + line 4
+█  │ + line 5
+█  │ + line 6
+█  │ + line 7
+█  │ + line 8
+█  │ + line 9
+█  │ + line 10
+── ⚠ full access ───────────────────────────────────────────
+ ›
 ~~~ next page ~~~
-┃  │ + line 3
-┃  │ + line 4
-┃  │ + line 5
-┃  │ + line 6
-┃  │ + line 7
-┃  │ + line 8
-┃  │ + line 9
-┃  │ + line 10
 ┃  │ + line 11
 ┃  │ + line 12
 ┃  │ \ No newline at the end
-█✓ apply_patch +1 −1
-█  │ *** Update File: src/lib.rs
-█  │ @@
-~~~ next page ~~~
+┃✓ apply_patch +1 −1
+┃  │ *** Update File: src/lib.rs
+┃  │ @@
 ┃  │ - old
 ┃  │ + new
 ┃✗ Edit src/b.rs
 ┃  │ No such file
-┃✓ Read /work/stead/src/lib.rs
-┃  │ what it read
-┃✓ Read https://b.dev/x
-┃  │ No output
-┃✓ Search fn main
-┃  │ No output
-┃✓ github · create_issue
-┃  │ No output
-┃⠋ docs · search  Search the docs
-█○ Skill  tdd
+█✓ Read /work/stead/src/lib.rs
+█  │ what it read
+── ⚠ full access ───────────────────────────────────────────
+ ›
 ~~~ next page ~~~
-┃✗ Edit src/b.rs
-┃  │ No such file
 ┃✓ Read /work/stead/src/lib.rs
 ┃  │ what it read
 ┃✓ Read https://b.dev/x
@@ -75,3 +73,5 @@ source: crates/stead-cli/tests/conversation.rs
 █○ Skill  tdd
 ┃
 ┃⠋ Working
+── ⚠ full access ───────────────────────────────────────────
+ ›

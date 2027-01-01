@@ -455,17 +455,21 @@ impl App {
             self.inform("Already using that workspace".to_owned());
             return Vec::new();
         }
+        let model_options = record
+            .model_options
+            .into_iter()
+            .map(|(k, v)| (k, Some(v)))
+            .collect();
         let options = ThreadOptions {
             profile: (!record.profile.is_empty()).then_some(record.profile),
             model: record.model,
             effort: record.effort,
-            ..ThreadOptions::default()
+            model_options,
+            access_level: Some(record.access_level),
+            plan_mode: Some(record.plan_mode),
         };
-        let has_options =
-            options.profile.is_some() || options.model.is_some() || options.effort.is_some();
-        let options = has_options.then(|| Box::new(options));
         self.new_thread.queued_workspace = Some((old_thread_id, strategy.clone()));
-        self.await_new_thread_with(cwd, options, Some(Box::new(strategy)))
+        self.await_new_thread_with(cwd, Some(Box::new(options)), Some(Box::new(strategy)))
     }
 
     /// Requests `model_list` for `profile` (`refresh: false`, letting Steady serve its cached

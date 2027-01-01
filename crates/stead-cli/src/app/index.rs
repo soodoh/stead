@@ -21,12 +21,13 @@ use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
+use stead_protocol::quota::{QUOTA_RECORD_KIND, QuotaRecord};
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
 use stead_protocol::thread::{
-    BackgroundWorkReport, HarnessCommand, RunId, THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue,
-    ThreadState, UsageLimitResume,
+    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, ModelOptionValue, RunId,
+    THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue, ThreadState, UsageLimitResume,
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
@@ -34,8 +35,12 @@ use super::sidebar::is_hidden;
 use crate::config::{self, ProjectKey};
 use crate::text::created_at;
 
+fn default_access_level() -> AccessLevel {
+    AccessLevel::Supervised
+}
+
 /// A `thread` record, whose key is the Thread's id.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(crate) struct ThreadRecord {
     /// The directory its Harness runs in.
@@ -49,6 +54,15 @@ pub(crate) struct ThreadRecord {
     pub(crate) model: Option<String>,
     /// The effort level it is configured with, if any.
     pub(crate) effort: Option<String>,
+    /// The model options chosen for this Thread, by option id.
+    pub(crate) model_options: BTreeMap<String, ModelOptionValue>,
+    /// The model options currently on offer for this Thread's model.
+    pub(crate) offered_model_options: Vec<ModelOption>,
+    /// What its agent may do without asking.
+    #[serde(default = "default_access_level")]
+    pub(crate) access_level: AccessLevel,
+    /// Whether plan mode is enabled.
+    pub(crate) plan_mode: bool,
     pub(crate) state: Activity,
     /// Its live Background work report, beside its state.
     pub(crate) background_work: BackgroundWorkReport,
@@ -68,6 +82,10 @@ pub(crate) struct ThreadRecord {
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
     pub(crate) capabilities: Vec<String>,
+    /// Whether `model` can be changed at launch when live capabilities omit `set_model`.
+    pub(crate) model_at_launch: bool,
+    /// Whether `effort` can be changed at launch when live capabilities omit `set_effort`.
+    pub(crate) effort_at_launch: bool,
     /// Slash commands and skills advertised by the running Harness.
     pub(crate) commands: Vec<HarnessCommand>,
     /// The latest Suggested reply offered by the Harness, if any.
@@ -78,6 +96,41 @@ pub(crate) struct ThreadRecord {
     pub(crate) usage_limit_resume: Option<UsageLimitResume>,
     /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
+}
+
+impl Default for ThreadRecord {
+    fn default() -> Self {
+        Self {
+            cwd: String::new(),
+            title: None,
+            profile: String::new(),
+            harness: None,
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            offered_model_options: Vec::new(),
+            access_level: AccessLevel::Supervised,
+            plan_mode: false,
+            state: Activity::default(),
+            background_work: BackgroundWorkReport::default(),
+            project_id: None,
+            parent_id: None,
+            pinned: false,
+            archived: false,
+            empty: false,
+            draft: None,
+            draft_attachments: Vec::new(),
+            tags: Vec::new(),
+            capabilities: Vec::new(),
+            model_at_launch: false,
+            effort_at_launch: false,
+            commands: Vec::new(),
+            suggested_reply: None,
+            resets_at: None,
+            usage_limit_resume: None,
+            updated_at: None,
+        }
+    }
 }
 
 impl ThreadRecord {
@@ -313,6 +366,8 @@ pub(crate) struct Index {
     terminals: BTreeMap<TerminalId, TerminalRecord>,
     /// By the ids of their Projects.
     open_items: BTreeMap<String, OpenItemsRecord>,
+    /// Per-billing-account quota records keyed by billing account id.
+    quotas: BTreeMap<String, QuotaRecord>,
     /// Whether the Environment index has said anything of Threads or Projects.
     is_live: bool,
 }
@@ -339,6 +394,7 @@ impl Index {
         self.thread_links = all(records, THREAD_LINKS_RECORD_KIND, str::to_owned);
         self.terminals = all(records, TERMINAL_RECORD_KIND, |id| TerminalId::new(id));
         self.open_items = all(records, OPEN_ITEMS_RECORD_KIND, str::to_owned);
+        self.quotas = all(records, QUOTA_RECORD_KIND, str::to_owned);
         self.is_live = !threads.is_empty() || !self.projects.is_empty();
         if self.is_live {
             self.threads = threads;
@@ -383,6 +439,7 @@ impl Index {
             THREAD_LINKS_RECORD_KIND => set(&mut self.thread_links, key.clone(), value),
             TERMINAL_RECORD_KIND => set(&mut self.terminals, TerminalId::new(key), value),
             OPEN_ITEMS_RECORD_KIND => set(&mut self.open_items, key.clone(), value),
+            QUOTA_RECORD_KIND => set(&mut self.quotas, key.clone(), value),
             _ => {}
         }
     }
@@ -424,6 +481,9 @@ impl Index {
             profile: thread.profile,
             model: thread.model,
             effort: thread.effort,
+            model_options: thread.model_options,
+            access_level: thread.access_level,
+            plan_mode: thread.plan_mode,
             state: match thread.state {
                 ThreadState::Idle => Activity::Idle,
                 ThreadState::Working => Activity::Working,
@@ -456,13 +516,29 @@ impl Index {
         }
     }
 
-    /// Applies updated profile, model, and effort from a `ThreadOptionsSet` response.
+    /// Applies updated profile, model, effort, model options, access level, and plan mode from
+    /// a `ThreadOptionsSet` response.
     pub(crate) fn apply_options(&mut self, thread: &Thread) {
         if let Some(record) = self.threads.get_mut(&thread.id) {
             record.profile.clone_from(&thread.profile);
             record.model.clone_from(&thread.model);
             record.effort.clone_from(&thread.effort);
+            record.model_options.clone_from(&thread.model_options);
+            record.access_level = thread.access_level;
+            record.plan_mode = thread.plan_mode;
         }
+    }
+
+    /// The quota record for a specific billing account id, if published.
+    pub(crate) fn quota_for_account(&self, account: &str) -> Option<&QuotaRecord> {
+        self.quotas.get(account)
+    }
+
+    /// The quota record whose enabled `profiles` list includes `profile`, if published.
+    pub(crate) fn quota_for_profile(&self, profile: &str) -> Option<&QuotaRecord> {
+        self.quotas
+            .values()
+            .find(|quota| quota.profiles.iter().any(|slug| slug == profile))
     }
 
     /// Whether `project_id` still has any non-archived, non-hidden Thread.

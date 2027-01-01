@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/terminal_view.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "━━ sized by another View ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 "   Compiling stead v                                        "

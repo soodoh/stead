@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/diff.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Polish greeting                                  details   terminal   diff "
+" stead ▾                 ● local │ ≡  stead / Polish greeting                                details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │                                  ╭───────────╮┃ Diff  2 files +2 -2       Esc closes "
 " + New thread                A-n │                                  │ Say hello │┃  Turn   Thread   Uncomm.   Branch    "
@@ -35,9 +35,9 @@ source: crates/stead-cli/tests/diff.rs
 "                                 │                                               ┃                                      "
 "                                 │                                               ┃                                      "
 "─────────────────────────────────│                                               ┃                                      "
-" ▶ Workflows                     │                                               ┃                                      "
-" ⇅ Pull requests                 │                                               ┃                                      "
-" ◎ Issues                        │───────────────────────────────────────────────┃                                      "
-" ▤ Usage                         │ ›                                             ┃                                      "
+" ▶ Workflows                     │───────────────────────────────────────────────┃                                      "
+" ⇅ Pull requests                 │ ›                                             ┃                                      "
+" ◎ Issues                        │   claude                                     ┃                                      "
+" ▤ Usage                         │  local   checkout                             ┃                                      "
 " ⚙ Settings                      │ connected · idle                      C-c quit┃ j file  z fold  Tab range  P pager   "
 " stead  ● local  1/1   1 󰍪                                                                                      F1 keys "

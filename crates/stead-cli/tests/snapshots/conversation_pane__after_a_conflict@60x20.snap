@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/conversation_pane.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                                            "
-"                                                            "
 "                                                            "
 "                                                            "
 "                                                            "
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/conversation_pane.rs
 "                                                            "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  1/1   1 󰍪  2 build                 F1 keys "

@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/composer_view.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build                                    details   terminal   diff "
+" stead ▾                 ● local │ ≡  stead / Fix the build                                  details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │                                                                                      "
 " + New thread                A-n │                                                                                      "
@@ -34,10 +34,10 @@ source: crates/stead-cli/tests/composer_view.rs
 "                                 │                                                                                      "
 "                                 │                                                                                      "
 "                                 │                                                                                      "
-"─────────────────────────────────│                                                                                      "
-" ▶ Workflows                     │                                                                                      "
-" ⇅ Pull requests                 │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-" ◎ Issues                        │ › - one                                                                              "
-" ▤ Usage                         │   - two                                                                              "
+"─────────────────────────────────│━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ▶ Workflows                     │ › - one                                                                              "
+" ⇅ Pull requests                 │   - two                                                                              "
+" ◎ Issues                        │   claude                                                                            "
+" ▤ Usage                         │  local   checkout                                                                    "
 " ⚙ Settings                      │ connected · idle                                                       C-Space d quit"
 " stead  ● local  1/2   1 󰍪   Opened stead, the Project of this directory                                        F1 keys "

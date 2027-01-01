@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/diff.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Polish greeting         i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Polish greeting       i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │┃ Diff  1 file +1                  Esc closes "
 " + New thread                A-n │┃  Turn   Thread   Uncommitted   Branch       "

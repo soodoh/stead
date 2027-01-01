@@ -33,3 +33,5 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

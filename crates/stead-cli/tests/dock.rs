@@ -94,6 +94,8 @@ fn harnesses_fixture() -> Vec<HarnessInfo> {
                     enabled: true,
                     binary: found.clone(),
                     instructions: None,
+                    continuation_key: Some("claude:/home/me/.claude".to_owned()),
+                    billing_account: Some("claude:/home/me/.claude".to_owned()),
                 },
                 HarnessProfileInfo {
                     slug: "claude-disabled".to_owned(),
@@ -102,6 +104,8 @@ fn harnesses_fixture() -> Vec<HarnessInfo> {
                     enabled: false,
                     binary: found.clone(),
                     instructions: None,
+                    continuation_key: Some("claude:/home/me/.claude".to_owned()),
+                    billing_account: Some("claude:/home/me/.claude".to_owned()),
                 },
             ],
         },
@@ -118,6 +122,8 @@ fn harnesses_fixture() -> Vec<HarnessInfo> {
                 enabled: true,
                 binary: found,
                 instructions: None,
+                continuation_key: Some("codex:/home/me/.codex".to_owned()),
+                billing_account: Some("codex:/home/me/.codex".to_owned()),
             }],
         },
     ]

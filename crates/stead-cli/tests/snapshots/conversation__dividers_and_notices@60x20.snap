@@ -13,11 +13,9 @@ source: crates/stead-cli/tests/conversation.rs
 
  ── Handoff, since the Harness session was lost ────────────
 
- ── Fresh session: the agent knows nothing from before ─────
-
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- ── Handoff for the Fork ───────────────────────────────────
-
  ── Handoff for the Rewind ─────────────────────────────────
 
  ── Handoff, since the Harness session was lost ────────────
@@ -30,3 +28,5 @@ source: crates/stead-cli/tests/conversation.rs
    with, so some things may look different.
  ! Couldn't fetch origin/main.
  ✗ The Worktree is gone.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
