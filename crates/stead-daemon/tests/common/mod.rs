@@ -117,21 +117,36 @@ impl Home {
         write_script(&self.claude(), script);
     }
 
+    /// The directory holding the holder sockets on this home.
+    fn holder_sockets_dir(&self) -> PathBuf {
+        self.root.join("h")
+    }
+
+    /// The directory holding the holder spools on this home.
+    fn spools_dir(&self) -> PathBuf {
+        self.root.join("state/holders")
+    }
+
     /// The sockets of the holders on this home.
     pub fn holder_sockets(&self) -> Vec<PathBuf> {
-        files_in(&self.root.join("h"))
+        files_in(&self.holder_sockets_dir())
     }
 
     /// Waits until no Harness runs on this home.
     #[track_caller]
     pub fn wait_for_no_process(&self) {
-        self.wait_for_no_process_with("", String::new);
+        self.wait_for_no_process_inner(None, String::new);
     }
 
     /// Waits until no Harness runs on this home, reporting `context`, remaining holder sockets
     /// and spools, and `details` if the wait times out.
     #[track_caller]
     pub fn wait_for_no_process_with(&self, context: &str, details: impl FnOnce() -> String) {
+        self.wait_for_no_process_inner(Some(context), details);
+    }
+
+    #[track_caller]
+    fn wait_for_no_process_inner(&self, context: Option<&str>, details: impl FnOnce() -> String) {
         let start = Instant::now();
         wait_for_or(
             || self.holder_sockets().is_empty().then_some(()),
@@ -141,42 +156,30 @@ impl Home {
 
     fn no_process_timeout_message(
         &self,
-        context: &str,
+        context: Option<&str>,
         elapsed: Duration,
         details: &str,
     ) -> String {
-        let mut sockets = self.holder_sockets();
-        sockets.sort();
-        let mut spools = self.spools();
-        spools.sort();
         let mut out =
             format!("the end of the process never came (elapsed={elapsed:?}, timeout={PATIENCE:?}");
-        if !context.is_empty() {
+        if let Some(context) = context {
             let _ = write!(out, ", context={context}");
         }
         let _ = writeln!(out, ")");
-        let _ = write!(out, "  holder sockets {}:", self.root.join("h").display());
-        if sockets.is_empty() {
-            let _ = writeln!(out, " []");
-        } else {
-            let _ = writeln!(out);
-            for socket in &sockets {
-                let _ = writeln!(out, "    {}", describe_socket(socket));
-            }
-        }
-        let _ = write!(
-            out,
-            "  holder spools {}:",
-            self.root.join("state/holders").display()
+        write_diagnostic_dir(
+            &mut out,
+            "holder sockets",
+            &self.holder_sockets_dir(),
+            self.holder_sockets(),
+            describe_socket,
         );
-        if spools.is_empty() {
-            let _ = writeln!(out, " []");
-        } else {
-            let _ = writeln!(out);
-            for spool in &spools {
-                let _ = writeln!(out, "    {}", describe_spool(spool));
-            }
-        }
+        write_diagnostic_dir(
+            &mut out,
+            "holder spools",
+            &self.spools_dir(),
+            self.spools(),
+            describe_spool,
+        );
         if !details.is_empty() {
             let _ = write!(out, "{details}");
             if !details.ends_with('\n') {
@@ -188,7 +191,7 @@ impl Home {
 
     /// The spools of the holders on this home.
     pub fn spools(&self) -> Vec<PathBuf> {
-        files_in(&self.root.join("state/holders"))
+        files_in(&self.spools_dir())
     }
 
     /// The environment that the tests' Steady finds Harnesses in. Only what a test
@@ -281,6 +284,25 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+fn write_diagnostic_dir(
+    out: &mut String,
+    label: &str,
+    dir: &Path,
+    mut entries: Vec<PathBuf>,
+    describe: impl Fn(&Path) -> String,
+) {
+    entries.sort();
+    let _ = write!(out, "  {label} {}:", dir.display());
+    if entries.is_empty() {
+        let _ = writeln!(out, " []");
+        return;
+    }
+    let _ = writeln!(out);
+    for entry in &entries {
+        let _ = writeln!(out, "    {}", describe(entry));
+    }
 }
 
 fn describe_socket(path: &Path) -> String {

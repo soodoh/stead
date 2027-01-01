@@ -1466,10 +1466,25 @@ fn pi_switch_timeout_details(
     pi: &Scripted,
     claude: Option<&FakeClaude>,
 ) -> String {
-    let mut out = String::new();
     let thread_id = &thread.thread_id;
-    let db_state = steady.database().read(|conn| {
+    let mut out = match steady.database().read(|conn| {
+        let mut db_out = String::new();
         let all_holders = holders::all(conn)?;
+        let _ = writeln!(db_out, "  db holders ({}):", all_holders.len());
+        for holder in all_holders {
+            let _ = writeln!(
+                db_out,
+                "    id={} owner={:?} state={:?} pid={} protocol={:?} cursor={} socket_exists={} spool_exists={}",
+                holder.id,
+                holder.owner,
+                holder.state,
+                describe_pid(holder.pid),
+                holder.protocol_version,
+                holder.cursor,
+                holder.paths.socket.exists(),
+                holder.paths.spool.exists(),
+            );
+        }
         let thread_row = threads::get(conn, thread_id)?;
         let next_session = threads::next_session(conn, thread_id)?;
         let pending_switch = threads::pending_profile_switch(conn, thread_id)?;
@@ -1479,55 +1494,28 @@ fn pi_switch_timeout_details(
             .as_ref()
             .map(|_| harness_sessions::mapping(conn, thread_id))
             .transpose()?;
-        Ok((
-            all_holders,
-            thread_row,
-            next_session,
-            pending_switch,
-            session,
-            unsent,
-            mapping,
-        ))
-    });
-    match db_state {
-        Ok((all_holders, thread_row, next_session, pending_switch, session, unsent, mapping)) => {
-            let _ = writeln!(out, "  db holders ({}):", all_holders.len());
-            for holder in all_holders {
-                let _ = writeln!(
-                    out,
-                    "    id={} owner={:?} state={:?} pid={} protocol={:?} cursor={} socket_exists={} spool_exists={}",
-                    holder.id,
-                    holder.owner,
-                    holder.state,
-                    describe_pid(holder.pid),
-                    holder.protocol_version,
-                    holder.cursor,
-                    holder.paths.socket.exists(),
-                    holder.paths.spool.exists(),
-                );
-            }
-            let _ = writeln!(out, "  db thread {thread_id}: {thread_row:?}");
-            let _ = writeln!(out, "  db next_session: {next_session:?}");
-            let _ = writeln!(out, "  db pending_profile_switch: {pending_switch:?}");
-            let _ = writeln!(out, "  db current session: {session:?}");
-            let _ = writeln!(out, "  db outbox unsent ({}): {unsent:?}", unsent.len());
-            if let Some(mapping) = mapping {
-                let _ = writeln!(
-                    out,
-                    "  db mapping: in_turn={} working={} between_turns={} open_requests={} reported_bg_work={} work_settles_at={:?}",
-                    mapping.is_in_turn(),
-                    mapping.is_working(),
-                    mapping.is_between_turns(&unsent),
-                    mapping.has_open_requests(),
-                    mapping.has_reported_background_work(),
-                    mapping.work_settles_at(),
-                );
-            }
+        let _ = writeln!(db_out, "  db thread {thread_id}: {thread_row:?}");
+        let _ = writeln!(db_out, "  db next_session: {next_session:?}");
+        let _ = writeln!(db_out, "  db pending_profile_switch: {pending_switch:?}");
+        let _ = writeln!(db_out, "  db current session: {session:?}");
+        let _ = writeln!(db_out, "  db outbox unsent ({}): {unsent:?}", unsent.len());
+        if let Some(mapping) = mapping {
+            let _ = writeln!(
+                db_out,
+                "  db mapping: in_turn={} working={} between_turns={} open_requests={} reported_bg_work={} work_settles_at={:?}",
+                mapping.is_in_turn(),
+                mapping.is_working(),
+                mapping.is_between_turns(&unsent),
+                mapping.has_open_requests(),
+                mapping.has_reported_background_work(),
+                mapping.work_settles_at(),
+            );
         }
-        Err(error) => {
-            let _ = writeln!(out, "  db read failed: {error}");
-        }
-    }
+        Ok(db_out)
+    }) {
+        Ok(db_out) => db_out,
+        Err(error) => format!("  db read failed: {error}\n"),
+    };
     let _ = writeln!(out, "  thread items: {:?}", shape(&thread.items()));
     let _ = writeln!(out, "  pi launches: {:?}", pi.beside("launches"));
     let _ = writeln!(out, "  pi stdin: {:?}", pi.beside("stdin"));
