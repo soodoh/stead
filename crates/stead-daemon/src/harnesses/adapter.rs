@@ -369,12 +369,29 @@ impl HarnessAdapter {
         with!(self, adapter => adapter.parse_one_shot(stdout))
     }
 
+    /// Whether this Harness supports [`ProbeKind::Models`] (asking for models without opening a
+    /// session). Generic ACP agents return `false` and supply models only from live sessions.
+    pub fn supports_models_probe(harness: &Harness) -> bool {
+        let request = ProbeLaunchRequest {
+            cwd: "/".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile::default(),
+        };
+        let spec = Self::without_session(harness).probe_launch_spec(&request);
+        !matches!(spec, Err(LaunchError::Unsupported(_)))
+    }
+
     /// [`Adapter::probe_launch_spec`].
     pub fn probe_launch_spec(
         &self,
         request: &ProbeLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         with!(self, adapter => adapter.probe_launch_spec(request))
+    }
+
+    /// [`Adapter::probe_stdin`].
+    pub fn probe_stdin(&self, probe: ProbeKind) -> Vec<u8> {
+        with!(self, adapter => adapter.probe_stdin(probe))
     }
 
     /// [`Adapter::parse_probe`].

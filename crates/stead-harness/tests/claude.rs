@@ -18,12 +18,13 @@ use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, Version
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Anchor, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
+    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    WithdrawalOutcome,
 };
 use stead_harness::launch::{
-    HeadlessLaunchRequest, LaunchError, LaunchProfile, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    SignInLaunchRequest,
+    HeadlessLaunchRequest, LaunchError, LaunchProfile, OutputError, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, SignInLaunchRequest,
 };
 
 /// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
@@ -168,6 +169,180 @@ fn the_version_probe_runs_claude_version_and_reads_its_answer() {
     assert!(matches!(
         adapter().probe_launch_spec(&request),
         Err(LaunchError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initialize() {
+    let request = ProbeLaunchRequest {
+        cwd: "/tmp".into(),
+        probe: ProbeKind::Models,
+        profile: LaunchProfile {
+            binary: Some("/opt/claude".into()),
+            extra_args: vec!["--model".to_owned(), "sonnet".to_owned()],
+            env: [("FOO".to_owned(), "bar".to_owned())].into(),
+            home_dir: Some("/homes/work".into()),
+            ..LaunchProfile::default()
+        },
+    };
+    let spec = adapter().probe_launch_spec(&request).unwrap();
+    assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+    assert_eq!(
+        spec.args,
+        [
+            "--model",
+            "sonnet",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+        ]
+    );
+
+    let stdin = adapter().probe_stdin(ProbeKind::Models);
+    let stdin_lines: Vec<Value> = String::from_utf8(stdin)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(stdin_lines.len(), 2);
+    assert_eq!(stdin_lines[0]["type"], "control_request");
+    assert_eq!(stdin_lines[0]["request"]["subtype"], "initialize");
+    assert_eq!(stdin_lines[1]["type"], "control_request");
+    assert_eq!(stdin_lines[1]["request"]["subtype"], "get_settings");
+
+    // Without a `get_settings` answer, Claude's real default is unknown so `default_model` is
+    // `None` rather than guessing `"default"`.
+    let recorded = include_bytes!("../fixtures/claude/2.1.348/models.json");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter().parse_probe(ProbeKind::Models, recorded).unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model, None);
+    assert_eq!(models.len(), 6);
+    assert_eq!(
+        models[0],
+        HarnessModel {
+            id: "default".to_owned(),
+            name: "Default (recommended)".to_owned(),
+            description: Some(
+                "Use the default model (currently Opus 5.5) · $4/$20 per Mtok".to_owned()
+            ),
+            effort_levels: Some(vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ]),
+            default_effort: None,
+        }
+    );
+    assert_eq!(models[1].id, "opus");
+    assert_eq!(models[1].name, "Opus");
+    assert_eq!(models[5].id, "claude-haiku-4-5-20251001");
+    assert_eq!(models[5].name, "Haiku 4.5");
+    assert_eq!(models[5].effort_levels, Some(Vec::new()));
+
+    // With `get_settings` returning `applied.model`, map through exact id or `resolvedModel`.
+    let compact: Value = serde_json::from_slice(recorded).unwrap();
+    let with_settings = |applied_model: &str| {
+        let settings = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "stead-settings",
+                "response": {
+                    "effective": {"apiKeyHelper": "SECRET_MUST_BE_IGNORED"},
+                    "applied": {"model": applied_model}
+                }
+            }
+        });
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_invalidate\"}}\n{compact}\n{settings}\n")
+    };
+    // Bare profile (no model configured): applied.model resolves to Opus 5.5 -> `"default"`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-opus-5-5").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("default")
+    ));
+    // Profile with `--model sonnet`, `ANTHROPIC_MODEL=sonnet`, or `settings.json` `"model": "sonnet"`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-sonnet-5-5").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("sonnet")
+    ));
+    // Profile pinned to an exact model id listed in `initialize.models`.
+    assert!(matches!(
+        adapter().parse_probe(
+            ProbeKind::Models,
+            with_settings("claude-haiku-4-5-20251001").as_bytes()
+        ),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("claude-haiku-4-5-20251001")
+    ));
+    // Claude appends a configured `opusplan`, which resolves to the same model as `sonnet`.
+    for plan in ["opusplan", "opusplan[1m]"] {
+        let mut appended = compact.clone();
+        appended["response"]["response"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .splice(
+                5..,
+                [json!({
+                    "value": plan,
+                    "resolvedModel": "claude-sonnet-5-5",
+                    "displayName": "Opus Plan Mode"
+                })],
+            );
+        let settings = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "stead-settings",
+                "response": {"applied": {"model": "claude-sonnet-5-5"}}
+            }
+        });
+        let output = format!("{appended}\n{settings}\n");
+        let report = adapter().parse_probe(ProbeKind::Models, output.as_bytes());
+        let Ok(ProbeReport::Models { default_model, .. }) = report else {
+            panic!("expected Models probe report, got {report:?}");
+        };
+        assert_eq!(default_model.as_deref(), Some(plan));
+    }
+    // Unlisted `applied.model` or failed `get_settings` falls back to `default_model: None`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-unknown-9").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.is_none()
+    ));
+    let failed_settings = format!(
+        "{compact}\n{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"stead-settings\",\"error\":\"denied\"}}}}\n"
+    );
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, failed_settings.as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.is_none()
+    ));
+
+    let failed = br#"{"type":"control_response","response":{"subtype":"error","request_id":"stead-models","error":"not allowed"}}"#;
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, failed),
+        Err(OutputError::Failed(_))
+    ));
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, b"not json"),
+        Err(OutputError::Malformed(_))
     ));
 }
 

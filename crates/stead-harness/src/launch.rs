@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::LaunchSettings;
 use crate::capabilities::{AccessLevel, Capabilities};
-use crate::event::{Anchor, NativeSessionId};
+use crate::event::{Anchor, HarnessModel, NativeSessionId};
 use crate::model_option::ModelOptionValue;
 use crate::time::Timestamp;
 
@@ -295,6 +295,8 @@ pub enum ProbeKind {
     Version,
     /// How much of the account's quota is used, as `agy usage` does.
     Usage,
+    /// Which models and effort levels the Harness offers.
+    Models,
 }
 
 /// What a probe found out.
@@ -311,6 +313,14 @@ pub enum ProbeReport {
     Usage {
         /// Every quota the Harness reports.
         windows: Vec<UsageWindow>,
+    },
+    /// The answer to [`ProbeKind::Models`].
+    Models {
+        /// Every model the Harness reports, in its own order.
+        models: Vec<HarnessModel>,
+        /// The Harness's default model id, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
     },
 }
 

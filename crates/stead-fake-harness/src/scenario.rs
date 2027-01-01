@@ -600,6 +600,16 @@ pub struct PiConfigSpec {
     /// Optional delay in milliseconds before acknowledging an incoming `prompt`.
     #[serde(default)]
     pub prompt_ack_delay_ms: u64,
+    /// Optional models list returned by `get_available_models`. When `None`, returns a single
+    /// entry for the scenario's configured `provider`/`model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<Vec<Value>>,
+    /// Optional delay in milliseconds before answering `get_available_models`.
+    #[serde(default)]
+    pub models_delay_ms: u64,
+    /// When set, `get_available_models` fails with this error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_error: Option<String>,
 }
 
 impl Default for PiConfigSpec {
@@ -622,6 +632,9 @@ impl Default for PiConfigSpec {
             compact_error: None,
             extension_compaction: None,
             prompt_ack_delay_ms: 0,
+            available_models: None,
+            models_delay_ms: 0,
+            models_error: None,
         }
     }
 }

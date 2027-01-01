@@ -12,9 +12,9 @@ use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, Version
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, Cost,
-    Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId, NoticeLevel,
-    PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem, TodoStatus,
-    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId, NativeSessionId,
+    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
+    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OutputError, ProbeKind,
@@ -181,6 +181,15 @@ fn the_version_probe_asks_the_profiles_binary_and_takes_dates_too() {
     assert!(matches!(
         adapter.probe_launch_spec(&request),
         Err(LaunchError::Unsupported(_))
+    ));
+    request.probe = ProbeKind::Models;
+    assert!(matches!(
+        adapter.probe_launch_spec(&request),
+        Err(LaunchError::Unsupported(_))
+    ));
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Models, b""),
+        Err(OutputError::Unsupported(_))
     ));
 
     for (output, version) in [
@@ -3577,6 +3586,25 @@ fn config_options_drive_live_capabilities_plan_mode_model_and_effort() {
                 model: "fast-1".to_owned(),
                 effort: Some("low".to_owned()),
             }),
+            Event::new(EventKind::ModelsChanged {
+                models: vec![
+                    HarnessModel {
+                        id: "fast-1".to_owned(),
+                        name: "Fast".to_owned(),
+                        description: None,
+                        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        default_effort: Some("low".to_owned()),
+                    },
+                    HarnessModel {
+                        id: "pro-1".to_owned(),
+                        name: "Pro".to_owned(),
+                        description: None,
+                        effort_levels: None,
+                        default_effort: None,
+                    },
+                ],
+                default_model: Some("fast-1".to_owned()),
+            }),
         ]
     );
 
@@ -3693,10 +3721,31 @@ fn config_options_drive_live_capabilities_plan_mode_model_and_effort() {
     );
     assert_eq!(
         events(&mut adapter),
-        [Event::new(EventKind::ModelChanged {
-            model: "pro-1".to_owned(),
-            effort: Some("low".to_owned()),
-        })]
+        [
+            Event::new(EventKind::ModelChanged {
+                model: "pro-1".to_owned(),
+                effort: Some("low".to_owned()),
+            }),
+            Event::new(EventKind::ModelsChanged {
+                models: vec![
+                    HarnessModel {
+                        id: "fast-1".to_owned(),
+                        name: "Fast".to_owned(),
+                        description: None,
+                        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        default_effort: Some("low".to_owned()),
+                    },
+                    HarnessModel {
+                        id: "pro-1".to_owned(),
+                        name: "Pro".to_owned(),
+                        description: None,
+                        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        default_effort: None,
+                    },
+                ],
+                default_model: Some("fast-1".to_owned()),
+            }),
+        ]
     );
 
     let set_effort = send(
@@ -3859,6 +3908,16 @@ fn v1_legacy_modes_models_and_session_load_metadata_work() {
             Event::new(EventKind::ModelChanged {
                 model: "large-1".to_owned(),
                 effort: None,
+            }),
+            Event::new(EventKind::ModelsChanged {
+                models: vec![HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                }],
+                default_model: None,
             }),
             Event::new(EventKind::CommandsChanged {
                 commands: vec![HarnessCommand {
@@ -5427,4 +5486,388 @@ fn failed_acp_fork_persists_exit_requested_across_restart() {
     assert_eq!(drained.exits.len(), 1);
     assert!(adapter.exit_requested());
     assert!(round_trip(&adapter).exit_requested());
+}
+
+#[test]
+fn generic_acp_sessions_report_models_and_learn_efforts_per_model() {
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "configOptions": [
+                    {
+                        "configId": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "big-2",
+                        "options": [
+                            {"value": "big-2", "name": "Big 2", "description": "Deep reasoning"},
+                            {"value": "fast-2", "name": "Fast 2"},
+                        ],
+                    },
+                    {
+                        "configId": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "low",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    },
+                ],
+            }),
+        )],
+    );
+    let evs = events(&mut adapter);
+    assert!(
+        evs.contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "big-2".to_owned(),
+                    name: "Big 2".to_owned(),
+                    description: Some("Deep reasoning".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("low".to_owned()),
+                },
+                HarnessModel {
+                    id: "fast-2".to_owned(),
+                    name: "Fast 2".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("big-2".to_owned()),
+        })),
+        "expected ModelsChanged in {evs:?}"
+    );
+
+    // Switching models learns effort levels for the newly selected model while keeping the
+    // session's initial default_model and earlier model's effort levels.
+    let set_model = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-model"),
+            CommandBody::SetModel {
+                model: "fast-2".to_owned(),
+            },
+        ),
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &set_model,
+            &json!({
+                "configOptions": [
+                    {
+                        "configId": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "fast-2",
+                        "options": [
+                            {"value": "big-2", "name": "Big 2", "description": "Deep reasoning"},
+                            {"value": "fast-2", "name": "Fast 2"},
+                        ],
+                    },
+                    {
+                        "configId": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "minimal", "name": "Minimal"},
+                            {"value": "medium", "name": "Medium"},
+                        ],
+                    },
+                ],
+            }),
+        )],
+    );
+    let after_switch = events(&mut adapter);
+    assert!(
+        after_switch.contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "big-2".to_owned(),
+                    name: "Big 2".to_owned(),
+                    description: Some("Deep reasoning".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("low".to_owned()),
+                },
+                HarnessModel {
+                    id: "fast-2".to_owned(),
+                    name: "Fast 2".to_owned(),
+                    description: None,
+                    effort_levels: Some(vec!["minimal".to_owned(), "medium".to_owned()]),
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("big-2".to_owned()),
+        })),
+        "expected updated ModelsChanged in {after_switch:?}"
+    );
+
+    // State round-trips without emitting duplicate ModelsChanged on unchanged config update.
+    let mut restored = round_trip(&adapter);
+    feed(
+        &mut restored,
+        &[update(&json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "configId": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "fast-2",
+                    "options": [
+                        {"value": "big-2", "name": "Big 2", "description": "Deep reasoning"},
+                        {"value": "fast-2", "name": "Fast 2"},
+                    ],
+                },
+                {
+                    "configId": "effort",
+                    "name": "Effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "minimal",
+                    "options": [
+                        {"value": "minimal", "name": "Minimal"},
+                        {"value": "medium", "name": "Medium"},
+                    ],
+                },
+            ],
+        }))],
+    );
+    let after_effort = events(&mut restored);
+    assert!(
+        !after_effort
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelsChanged { .. })),
+        "unchanged models must not emit duplicate ModelsChanged: {after_effort:?}"
+    );
+
+    // Resumed sessions report available models and current model's efforts, but do not guess
+    // default_model or default_effort.
+    let mut resumed_adapter = self::adapter(resumed("sess-1"));
+    let init = written(&mut resumed_adapter);
+    feed(&mut resumed_adapter, &[result(&init, &v2_agent())]);
+    let resume = written(&mut resumed_adapter);
+    feed(
+        &mut resumed_adapter,
+        &[result(
+            &resume,
+            &json!({
+                "configOptions": [
+                    {
+                        "configId": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "fast-2",
+                        "options": [
+                            {"value": "big-2", "name": "Big 2"},
+                            {"value": "fast-2", "name": "Fast 2"},
+                        ],
+                    },
+                    {
+                        "configId": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [{"value": "high", "name": "High"}],
+                    },
+                ],
+            }),
+        )],
+    );
+    assert!(
+        events(&mut resumed_adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "big-2".to_owned(),
+                    name: "Big 2".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+                HarnessModel {
+                    id: "fast-2".to_owned(),
+                    name: "Fast 2".to_owned(),
+                    description: None,
+                    effort_levels: Some(vec!["high".to_owned()]),
+                    default_effort: None,
+                },
+            ],
+            default_model: None,
+        }))
+    );
+}
+
+#[test]
+fn v1_legacy_available_models_emit_models_changed() {
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "models": {
+                    "currentModelId": "small-1",
+                    "availableModels": [
+                        {"modelId": "small-1", "name": "Small", "description": "Quick"},
+                        {"modelId": "large-1", "name": "Large"},
+                    ],
+                },
+            }),
+        )],
+    );
+    assert!(
+        events(&mut adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "small-1".to_owned(),
+                    name: "Small".to_owned(),
+                    description: Some("Quick".to_owned()),
+                    effort_levels: None,
+                    default_effort: None,
+                },
+                HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+}
+
+#[test]
+fn v1_legacy_models_with_thought_level_config_option_records_efforts() {
+    // 1. Both legacy `models` and `configOptions` (`thought_level`) in the session/new result.
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "configOptions": [
+                    {
+                        "id": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    },
+                ],
+                "models": {
+                    "currentModelId": "small-1",
+                    "availableModels": [
+                        {"modelId": "small-1", "name": "Small", "description": "Quick"},
+                        {"modelId": "large-1", "name": "Large"},
+                    ],
+                },
+            }),
+        )],
+    );
+    assert!(
+        events(&mut adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "small-1".to_owned(),
+                    name: "Small".to_owned(),
+                    description: Some("Quick".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("high".to_owned()),
+                },
+                HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+
+    // 2. Early `config_option_update` with `thought_level` before session/new answers with
+    //    legacy `models` and no `configOptions`.
+    let mut early_adapter = self::adapter(new_session());
+    let init = written(&mut early_adapter);
+    feed(&mut early_adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut early_adapter);
+    feed(
+        &mut early_adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                        ],
+                    },
+                ],
+            })),
+            result(
+                &open,
+                &json!({
+                    "sessionId": "sess-1",
+                    "models": {
+                        "currentModelId": "small-1",
+                        "availableModels": [
+                            {"modelId": "small-1", "name": "Small"},
+                        ],
+                    },
+                }),
+            ),
+        ],
+    );
+    assert!(
+        events(&mut early_adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![HarnessModel {
+                id: "small-1".to_owned(),
+                name: "Small".to_owned(),
+                description: None,
+                effort_levels: Some(vec!["low".to_owned(), "medium".to_owned()]),
+                default_effort: Some("medium".to_owned()),
+            }],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
 }

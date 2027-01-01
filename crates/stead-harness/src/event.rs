@@ -378,6 +378,25 @@ pub enum HarnessCommandKind {
     Skill,
 }
 
+/// One model a Harness offers, with its effort levels when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModel {
+    /// The Harness's own identifier for the model.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Short description of the model, if the Harness reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Effort levels this model accepts, in display order. `Some(vec![])` means the model takes
+    /// no effort levels; `None` means the effort levels are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
+    /// The model's default effort level, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
 /// An amount of money, kept as an integer so that it adds up and compares exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cost {
@@ -780,6 +799,14 @@ pub enum EventKind {
     CommandsChanged {
         /// All of them, which replaces the previous list.
         commands: Vec<HarnessCommand>,
+    },
+    /// The models a Harness session offers changed, such as from an ACP session's config options.
+    ModelsChanged {
+        /// Every model the session offers, in the Harness's order.
+        models: Vec<HarnessModel>,
+        /// The profile's default model, when the session opened without a chosen model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
     },
     /// Something the user should know about how the Harness runs, such as an untested version.
     Notice {

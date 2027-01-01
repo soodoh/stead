@@ -43,6 +43,7 @@ mod json;
 pub mod links;
 pub mod migration;
 mod migrations;
+pub mod model_lists;
 pub mod needs_you;
 pub mod open_items;
 pub mod open_requests;

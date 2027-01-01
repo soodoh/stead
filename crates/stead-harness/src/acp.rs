@@ -992,7 +992,7 @@ impl AcpAdapter {
         self.config.answered(change, result.is_ok());
         match result {
             Ok(answer) if is_option => match self.protocol.options(&answer) {
-                Ok(options) => self.config.take_options(options),
+                Ok(options) => self.config.take_options(options, false),
                 Err(_) => self.unrecognized(None, raw),
             },
             Ok(_) => {}
@@ -1001,11 +1001,19 @@ impl AcpAdapter {
         self.report_config();
     }
 
+    /// Whether this adapter emits `EventKind::ModelsChanged` from live sessions.
+    ///
+    /// Generic ACP agents supply their model list only through open sessions; `agy` uses
+    /// `agy models` (`ProbeKind::Models`) instead.
+    fn reports_models(&self) -> bool {
+        self.flavor == Flavor::Generic && !self.fell_back_from_agy
+    }
+
     /// Reports what is set now, if that changed. If plan mode is over, this also sets the access
     /// level that was chosen meanwhile.
     fn report_config(&mut self) {
         let overdue = self.config.overdue_access();
-        for change in self.config.changes() {
+        for change in self.config.changes(self.reports_models()) {
             self.emit(Event::new(change));
         }
         if let Some(model) = self.config.model() {
@@ -1144,6 +1152,7 @@ impl AcpAdapter {
                 return self.fail(format!("can't open the session: {error}"));
             }
         };
+        let is_new_session = self.session_id.is_none() && self.fork.is_none();
         let new_id = opened.session_id.as_deref().map(NativeSessionId::new);
         let Some(session_id) = self.session_id.clone().or(new_id) else {
             self.unrecognized(None, raw);
@@ -1151,16 +1160,16 @@ impl AcpAdapter {
         };
         self.session_id = Some(session_id.clone());
         for params in std::mem::take(&mut self.early) {
-            self.take_early(params, &opened);
+            self.take_early(params, &opened, is_new_session);
         }
         if !opened.options.is_empty() {
-            self.config.take_options(opened.options);
+            self.config.take_options(opened.options, is_new_session);
         }
         if let Some((mode, modes)) = opened.modes {
             self.config.take_modes(mode, modes);
         }
-        if let Some(model) = opened.model {
-            self.config.take_model(model);
+        if let Some((model, available)) = opened.models {
+            self.config.take_models(model, available, is_new_session);
         }
         self.phase = Phase::Ready;
         self.report_capabilities();
@@ -1190,11 +1199,11 @@ impl AcpAdapter {
     /// Takes an update from before the answer that opened the session. What the answer says is
     /// newer, so such an update only counts for what the answer leaves out. Any that isn't about
     /// how the session is set up is kept for when that is done.
-    fn take_early(&mut self, params: Value, opened: &Opened) {
+    fn take_early(&mut self, params: Value, opened: &Opened, is_new_session: bool) {
         let update = self.protocol.session_update(&params).ok();
         let own = update.filter(|update| self.session_id.as_ref() == Some(&update.session_id));
         match own.map(|own| own.update) {
-            Some(Update::Options(options)) => self.config.take_options(options),
+            Some(Update::Options(options)) => self.config.take_options(options, is_new_session),
             Some(Update::Mode(_)) => {}
             Some(Update::Commands(_)) if !opened.commands.is_empty() => {}
             _ => self.early.push(params),
@@ -1936,7 +1945,7 @@ impl AcpAdapter {
                 self.meter.report(usage);
             }
             Update::Options(options) => {
-                self.config.take_options(options);
+                self.config.take_options(options, false);
                 self.report_config();
             }
             Update::Mode(mode) => {

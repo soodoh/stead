@@ -984,3 +984,100 @@ fn pi_clean_turn_resume_preserves_unique_ids_and_monotonic_timestamps() {
         "clean pi resume entry ids collided: {ids1:?} vs {ids2:?}"
     );
 }
+
+#[test]
+fn pi_get_available_models_returns_scripted_models_empty_or_error_and_version_uses_scenario() {
+    let scenario = json!({
+        "wire": "pi",
+        "pi": {
+            "version": "1.11.0",
+            "provider": "anthropic",
+            "model": "claude-opus-5-5",
+            "thinking_level": "xhigh",
+            "available_models": [
+                {
+                    "id": "claude-opus-5-5",
+                    "name": "Claude Opus 5.5",
+                    "provider": "anthropic",
+                    "reasoning": true,
+                    "thinkingLevelMap": {"off": null, "xhigh": "xhigh", "max": "max"}
+                },
+                {
+                    "id": "gpt-4.1",
+                    "name": "GPT-4.1",
+                    "provider": "openai",
+                    "reasoning": false
+                }
+            ]
+        }
+    });
+    let (mut child, mut stdin, stdout) = spawn_pi(&["--no-session"], &scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"id": "m-1", "type": "get_available_models"})
+    )
+    .unwrap();
+    writeln!(stdin, "{}", json!({"id": "s-1", "type": "get_state"})).unwrap();
+    drop(stdin);
+    let frames = read_ndjson_frames(stdout);
+    assert!(child.wait().unwrap().success());
+    let models_resp = frames.iter().find(|f| f["id"] == "m-1").unwrap();
+    assert_eq!(models_resp["command"], "get_available_models");
+    assert_eq!(models_resp["success"], true);
+    assert_eq!(models_resp["data"]["models"].as_array().unwrap().len(), 2);
+    let state_resp = frames.iter().find(|f| f["id"] == "s-1").unwrap();
+    assert_eq!(state_resp["data"]["model"]["id"], "claude-opus-5-5");
+
+    // Version flag reads the scenario version when provided.
+    let version = Command::new(bin())
+        .args(["--scenario-json", &scenario.to_string(), "--version"])
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "1.11.0");
+
+    // Empty available_models also returns null model in get_state.
+    let empty_scenario = json!({
+        "wire": "pi",
+        "pi": {
+            "available_models": []
+        }
+    });
+    let (mut child, mut stdin, stdout) = spawn_pi(&["--no-session"], &empty_scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"id": "m-1", "type": "get_available_models"})
+    )
+    .unwrap();
+    writeln!(stdin, "{}", json!({"id": "s-1", "type": "get_state"})).unwrap();
+    drop(stdin);
+    let frames = read_ndjson_frames(stdout);
+    assert!(child.wait().unwrap().success());
+    let models_resp = frames.iter().find(|f| f["id"] == "m-1").unwrap();
+    assert_eq!(models_resp["data"]["models"], json!([]));
+    let state_resp = frames.iter().find(|f| f["id"] == "s-1").unwrap();
+    assert!(state_resp["data"]["model"].is_null());
+
+    // Error scenario returns success: false.
+    let error_scenario = json!({
+        "wire": "pi",
+        "pi": {
+            "models_error": "not configured"
+        }
+    });
+    let (mut child, mut stdin, stdout) = spawn_pi(&["--no-session"], &error_scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"id": "m-1", "type": "get_available_models"})
+    )
+    .unwrap();
+    drop(stdin);
+    let frames = read_ndjson_frames(stdout);
+    assert!(child.wait().unwrap().success());
+    let models_resp = frames.iter().find(|f| f["id"] == "m-1").unwrap();
+    assert_eq!(models_resp["success"], false);
+    assert_eq!(models_resp["error"], "not configured");
+}

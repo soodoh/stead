@@ -1,6 +1,7 @@
 {"type":"session_started","session_id":"sess-v1","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","supervised_access","full_access","plan_mode","set_model","rename","fork","system_prompt"]}
 {"type":"mode_changed","access_level":"supervised","plan_mode":false}
 {"type":"model_changed","model":"big-1"}
+{"type":"models_changed","models":[{"id":"big-1","name":"Big"},{"id":"small-1","name":"Small"}],"default_model":"big-1"}
 {"type":"commands_changed","commands":[{"name":"init","kind":"command","description":"Set up"}]}
 {"type":"turn_started"}
 {"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the tests"},{"type":"attachment","attachment":{"type":"path","path":"/work/notes.md","media_type":"text/markdown"}}]}

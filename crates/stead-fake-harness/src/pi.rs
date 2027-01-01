@@ -246,12 +246,47 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         }))
     }
 
+    fn handle_get_available_models(&mut self, id: &str) -> Result<(), RunError> {
+        if self.scenario.pi.models_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(self.scenario.pi.models_delay_ms));
+        }
+        if let Some(err) = self.scenario.pi.models_error.clone() {
+            return self.respond_err(id, "get_available_models", err);
+        }
+        let models = self
+            .scenario
+            .pi
+            .available_models
+            .clone()
+            .unwrap_or_else(|| {
+                vec![json!({
+                    "id": self.model,
+                    "name": self.model,
+                    "provider": self.scenario.pi.provider,
+                    "reasoning": self.scenario.pi.reasoning,
+                })]
+            });
+        self.respond_ok(
+            id,
+            "get_available_models",
+            Some(json!({ "models": models })),
+        )
+    }
+
     fn handle_get_state(&mut self, id: &str) -> Result<(), RunError> {
         // The Stead pi extension reports the session and version before get_state returns.
         self.emit_session_report()?;
         let pending = self.steering_queue.len() + self.follow_up_queue.len();
-        let mut data = json!({
-            "model": {
+        let no_models = self
+            .scenario
+            .pi
+            .available_models
+            .as_ref()
+            .is_some_and(Vec::is_empty);
+        let model = if no_models {
+            Value::Null
+        } else {
+            json!({
                 "id": self.model,
                 "name": self.model,
                 "api": "openai-completions",
@@ -261,7 +296,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 "cost": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25 },
                 "contextWindow": self.scenario.pi.context_window,
                 "maxTokens": 8000,
-            },
+            })
+        };
+        let mut data = json!({
+            "model": model,
             "thinkingLevel": self.scenario.pi.thinking_level,
             "isStreaming": self.streaming,
             "isCompacting": self.compacting,
@@ -1445,6 +1483,7 @@ where
                 }
                 let id = entry.request_id.as_deref().unwrap_or_default().to_owned();
                 match entry.control_subtype.as_deref() {
+                    Some("get_available_models") => ctx.handle_get_available_models(&id)?,
                     Some("get_state") => ctx.handle_get_state(&id)?,
                     Some("clear_queue") => ctx.handle_clear_queue(&id)?,
                     Some("abort") => ctx.respond_ok(&id, "abort", None)?,

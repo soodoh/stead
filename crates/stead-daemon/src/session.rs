@@ -38,6 +38,7 @@ use crate::forge;
 use crate::harness_list;
 use crate::harnesses::catch_up;
 use crate::migration::{self, MigrationRequest};
+use crate::model_list::ModelLists;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
@@ -567,6 +568,8 @@ pub struct SteadyCore {
     pub withdrawals: Arc<Withdrawals>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Cached model lists and effort levels per Harness profile.
+    pub model_lists: Arc<ModelLists>,
     /// Answers the requests on Steady itself.
     pub diagnostics: Arc<Diagnostics>,
     /// Set once the database has failed.
@@ -681,6 +684,19 @@ impl RequestHandler for SteadyCore {
                         let is_stopping = || requests.is_stopping();
                         let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
                         Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+                    });
+                    return None;
+                }
+                RequestBody::ModelList {
+                    profile,
+                    refresh,
+                    thread_id,
+                } => {
+                    let model_lists = Arc::clone(&self.model_lists);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        model_lists.list(&profile, refresh, thread_id.as_ref(), &is_stopping)
                     });
                     return None;
                 }
@@ -1131,10 +1147,13 @@ impl SteadyCore {
         }
         let current_profiles = self.profiles.current();
         let recorded = outcome.clone();
+        let terminals = Arc::clone(&self.terminals);
         self.database.write(move |tx| {
             if let Outcome::Result(_) = &recorded {
                 for (from, to) in &renamed {
                     threads::rename_profile(tx, from, to, &current_profiles, now)?;
+                    crate::database::model_lists::rename_profile(tx, from, to)?;
+                    terminals.rename_sign_in_profile(from, to);
                 }
             }
             dedupe::record(tx, &key, now, &recorded)

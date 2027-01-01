@@ -1,16 +1,21 @@
 //! The [`LaunchSpec`]s for pi, and what its one-shot prints.
 
-use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::wire::{FAST_ID, Message, StopReason, WireEvent};
+use crate::capabilities::HarnessVersion;
+use crate::event::HarnessModel;
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, SignInLaunchRequest,
-    StateFile,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    SignInLaunchRequest, StateFile,
 };
 use crate::model_option::ModelOptionValue;
-use std::path::{Path, PathBuf};
 
 /// The Stead pi extension.
 const EXTENSION: &str = include_str!("../../pi-extension/stead.ts");
@@ -107,17 +112,299 @@ pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, Lau
     Ok(spec)
 }
 
-/// `pi --version` exits before it loads any extension, so it gets none.
+/// Flags that start pi's RPC loop long enough to answer `get_available_models` and `get_state`
+/// without creating a session file. User extensions stay enabled because they can register models.
+const MODELS_PROBE_FLAGS: &[&str] = &[
+    "--mode",
+    "rpc",
+    "--no-session",
+    "--no-tools",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-context-files",
+];
+
+/// Request ids sent for [`ProbeKind::Models`].
+const MODELS_REQUEST_ID: &str = "stead-models";
+const STATE_REQUEST_ID: &str = "stead-state";
+
+/// Canonical pi thinking levels, matching `@earendil-works/pi-ai`'s `EXTENDED_THINKING_LEVELS`.
+const EXTENDED_THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// pi's default thinking level when none is configured (`DEFAULT_THINKING_LEVEL`).
+const DEFAULT_THINKING_LEVEL: &str = "medium";
+
+/// `pi --version` or a no-session RPC probe (`get_available_models` + `get_state`), neither of
+/// which needs the Stead pi extension.
 pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
-    if request.probe != ProbeKind::Version {
-        return Err(LaunchError::Unsupported(format!(
-            "{:?} probe",
-            request.probe
-        )));
-    }
     let mut spec = base(&request.cwd, &request.profile)?;
-    spec.args.push("--version".to_owned());
+    match request.probe {
+        ProbeKind::Version => spec.args.push("--version".to_owned()),
+        ProbeKind::Models => spec
+            .args
+            .extend(MODELS_PROBE_FLAGS.iter().map(ToString::to_string)),
+        ProbeKind::Usage => {
+            return Err(LaunchError::Unsupported(format!(
+                "{:?} probe",
+                request.probe
+            )));
+        }
+    }
     Ok(spec)
+}
+
+pub(super) fn probe_stdin(probe: ProbeKind) -> Vec<u8> {
+    match probe {
+        ProbeKind::Models => {
+            let mut bytes = jsonl::line(&json!({
+                "id": MODELS_REQUEST_ID,
+                "type": "get_available_models",
+            }));
+            bytes.extend(jsonl::line(&json!({
+                "id": STATE_REQUEST_ID,
+                "type": "get_state",
+            })));
+            bytes
+        }
+        ProbeKind::Version | ProbeKind::Usage => Vec::new(),
+    }
+}
+
+pub(super) fn parse_probe(probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+    match probe {
+        ProbeKind::Version => HarnessVersion::find_in(&String::from_utf8_lossy(stdout))
+            .map(|version| ProbeReport::Version {
+                version: version.to_string(),
+            })
+            .ok_or_else(|| OutputError::Malformed("it has no version".to_owned())),
+        ProbeKind::Models => parse_models(stdout),
+        ProbeKind::Usage => Err(OutputError::Unsupported("Usage probe".to_owned())),
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcResponse {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    success: bool,
+    #[serde(default)]
+    data: Value,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Whitelisted fields of `get_available_models.data`; provider headers, base URLs, and other
+/// metadata are ignored.
+#[derive(Deserialize)]
+struct AvailableModelsData {
+    models: Vec<AvailableModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AvailableModel {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    reasoning: bool,
+    #[serde(default)]
+    thinking_level_map: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeStateData {
+    #[serde(default)]
+    model: Option<ProbeStateModel>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProbeStateModel {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    reasoning: Option<bool>,
+}
+
+fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+    let mut responses = Vec::new();
+    if let Ok(value) = serde_json::from_slice::<Value>(stdout)
+        && let Ok(resp) = RpcResponse::deserialize(value)
+        && resp.kind == "response"
+    {
+        responses.push(resp);
+    } else {
+        let mut lines = LineBuffer::default();
+        let mut complete = lines.push(stdout);
+        complete.push(lines.take());
+        for line in complete {
+            let Some(value) = jsonl::parse(&line) else {
+                continue;
+            };
+            if let Ok(resp) = RpcResponse::deserialize(value)
+                && resp.kind == "response"
+            {
+                responses.push(resp);
+            }
+        }
+    }
+
+    let models_resp = responses
+        .iter()
+        .find(|resp| {
+            resp.command.as_deref() == Some("get_available_models")
+                || resp.id.as_deref() == Some(MODELS_REQUEST_ID)
+        })
+        .ok_or_else(|| {
+            OutputError::Malformed("it has no get_available_models response".to_owned())
+        })?;
+    if !models_resp.success {
+        return Err(OutputError::Failed(
+            models_resp
+                .error
+                .clone()
+                .unwrap_or_else(|| "get_available_models failed".to_owned()),
+        ));
+    }
+
+    let available: AvailableModelsData =
+        serde_json::from_value(models_resp.data.clone()).map_err(|_| {
+            OutputError::Malformed("get_available_models response has unexpected shape".to_owned())
+        })?;
+
+    let state = responses
+        .iter()
+        .find(|resp| {
+            resp.success
+                && (resp.command.as_deref() == Some("get_state")
+                    || resp.id.as_deref() == Some(STATE_REQUEST_ID))
+        })
+        .and_then(|resp| serde_json::from_value::<ProbeStateData>(resp.data.clone()).ok());
+
+    let default_model = state
+        .as_ref()
+        .and_then(|state| state.model.as_ref())
+        .and_then(|model| canonical_model_id(model.provider.as_deref(), model.id.as_deref()?));
+
+    let base_thinking = state
+        .as_ref()
+        .filter(|state| {
+            state
+                .model
+                .as_ref()
+                .is_some_and(|model| model.reasoning == Some(true))
+        })
+        .and_then(|state| state.thinking_level.as_deref())
+        .map(str::trim)
+        .filter(|level| !level.is_empty())
+        .unwrap_or(DEFAULT_THINKING_LEVEL);
+
+    let mut models = Vec::with_capacity(available.models.len());
+    for entry in available.models {
+        let Some(id) = canonical_model_id(entry.provider.as_deref(), &entry.id) else {
+            continue;
+        };
+        let name = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| entry.id.trim().to_owned(), str::to_owned);
+        let levels = supported_thinking_levels(entry.reasoning, entry.thinking_level_map.as_ref());
+        let default_effort = clamp_thinking_level(&levels, base_thinking);
+        models.push(HarnessModel {
+            id,
+            name,
+            description: None,
+            effort_levels: Some(levels),
+            default_effort,
+        });
+    }
+
+    Ok(ProbeReport::Models {
+        models,
+        default_model,
+    })
+}
+
+fn canonical_model_id(provider: Option<&str>, id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let provider = provider.map(str::trim).filter(|p| !p.is_empty());
+    Some(match provider {
+        Some(provider) => format!("{provider}/{id}"),
+        None => id.to_owned(),
+    })
+}
+
+/// Computes supported pi thinking levels using `@earendil-works/pi-ai`'s
+/// `getSupportedThinkingLevels` rules:
+/// - `reasoning: false` -> `["off"]`
+/// - `null` in `thinkingLevelMap` marks a level unsupported
+/// - `xhigh` and `max` require a non-null entry in `thinkingLevelMap`
+fn supported_thinking_levels(
+    reasoning: bool,
+    thinking_level_map: Option<&BTreeMap<String, Value>>,
+) -> Vec<String> {
+    if !reasoning {
+        return vec!["off".to_owned()];
+    }
+    EXTENDED_THINKING_LEVELS
+        .iter()
+        .filter(|&&level| {
+            let mapped = thinking_level_map.and_then(|map| map.get(level));
+            if matches!(mapped, Some(Value::Null)) {
+                return false;
+            }
+            if matches!(level, "xhigh" | "max") {
+                return mapped.is_some();
+            }
+            true
+        })
+        .map(|&level| level.to_owned())
+        .collect()
+}
+
+/// Clamps `requested` into `available` following `@earendil-works/pi-ai`'s `clampThinkingLevel`:
+/// exact match, else first supported level at or above `requested`, else nearest below.
+fn clamp_thinking_level(available: &[String], requested: &str) -> Option<String> {
+    if available.is_empty() {
+        return None;
+    }
+    if available.iter().any(|level| level == requested) {
+        return Some(requested.to_owned());
+    }
+    let Some(index) = EXTENDED_THINKING_LEVELS
+        .iter()
+        .position(|&level| level == requested)
+    else {
+        return available.first().cloned();
+    };
+    for &level in &EXTENDED_THINKING_LEVELS[index..] {
+        if available.iter().any(|supported| supported == level) {
+            return Some(level.to_owned());
+        }
+    }
+    for &level in EXTENDED_THINKING_LEVELS[..index].iter().rev() {
+        if available.iter().any(|supported| supported == level) {
+            return Some(level.to_owned());
+        }
+    }
+    available.first().cloned()
 }
 
 /// The text of the last answer in a one-shot's JSON event stream.
