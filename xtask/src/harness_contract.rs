@@ -888,7 +888,7 @@ mod tests {
 
         #[test]
         fn request_exit_fails_fast_and_uses_fallback_version() {
-            let cmd = shell("echo ready; sleep 60");
+            let cmd = shell("echo ready; exec cat > /dev/null");
             let (version, res) = drive_turn(
                 ContractHarness::PiAcp,
                 FakeAdapter::new(Mode::ExitOnStart),
@@ -910,7 +910,7 @@ mod tests {
                 "read -r second\n",
                 "[ \"$second\" = prompt ] || exit 2\n",
                 "echo prompt_reply\n",
-                "sleep 1\n"
+                "exec cat > /dev/null\n"
             );
             let (version, ok) = drive_turn(
                 ContractHarness::PiAcp,
@@ -922,7 +922,7 @@ mod tests {
             assert_eq!(version.as_deref(), Some("1.0.0"));
             assert!(ok.is_ok(), "{ok:?}");
 
-            let err_script = "echo ready; read -r first; echo model_reply; sleep 60";
+            let err_script = "echo ready; read -r first; echo model_reply; exec cat > /dev/null";
             let (_, err) = drive_turn(
                 ContractHarness::PiAcp,
                 FakeAdapter::new(Mode::SetModelThenPrompt { fail_model: true }),
@@ -942,7 +942,7 @@ mod tests {
                 "read -r second\n",
                 "[ \"$second\" = prompt ] || exit 2\n",
                 "echo prompt_reply\n",
-                "sleep 1\n"
+                "exec cat > /dev/null\n"
             );
             let (_, res) = drive_turn(
                 ContractHarness::PiAcp,
