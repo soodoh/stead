@@ -812,6 +812,26 @@ test("comment-insensitive plain mod edits still narrow while non-mod, attribute,
 			'pub const S: &str = "\npub mod helper;\n";\n',
 		],
 		[
+			"multiline string literal blank-line edit",
+			'pub const S: &str = "a\nb";\n',
+			'pub mod helper;\npub const S: &str = "a\n\nb";\n',
+		],
+		[
+			"multiline string literal leading-whitespace edit",
+			'pub const S: &str = "a\nb";\n',
+			'pub mod helper;\npub const S: &str = "a\n  b";\n',
+		],
+		[
+			"multiline raw string literal trailing-whitespace edit",
+			'pub const S: &str = r#"\nline\n"#;\n',
+			'pub mod helper;\npub const S: &str = r#"\nline \n"#;\n',
+		],
+		[
+			"char literal whitespace edit",
+			"pub const C: char = ' ';\n",
+			"pub mod helper;\npub const C: char = '\\t';\n",
+		],
+		[
 			"inline mod block",
 			"pub struct Home;\n",
 			"pub mod helper { pub fn help() {} }\npub struct Home;\n",
@@ -852,6 +872,149 @@ test("comment-insensitive plain mod edits still narrow while non-mod, attribute,
 			"pub struct Home;\n",
 		),
 	).toEqual(allImporters);
+});
+
+test("reordering a plain mod across macros or within a gap stays conservative while inserting in place narrows", () => {
+	const alpha = binary("daemon", "alpha");
+	const other = binary("daemon", "other");
+	const daemonBins = [hold, alpha, serve, other];
+	const baseFiles = {
+		"crates/daemon/tests/common/alpha.rs": "pub fn run() {}\n",
+		"crates/daemon/tests/common/helper.rs": "pub fn help() {}\n",
+		"crates/daemon/tests/common/macros.rs": "macro_rules! m { () => {} }\n",
+		"crates/daemon/tests/hold.rs": "mod common;\nuse common::helper::help;\n",
+		"crates/daemon/tests/alpha.rs": "mod common;\nuse common::alpha::run;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+		"crates/daemon/tests/other.rs": "fn standalone() {}\n",
+	};
+
+	// Inserting `pub mod helper;` alphabetically between existing plain mods still narrows.
+	expect(
+		selectWithBase(
+			daemonBins,
+			{
+				...baseFiles,
+				[COMMON_MOD]: "pub mod alpha;\npub mod helper;\npub mod macros;\n",
+			},
+			[COMMON_MOD],
+			"pub mod alpha;\npub mod macros;\n",
+		),
+	).toEqual([hold]);
+
+	// Moving `pub mod alpha;` across `macro_rules!` alongside adding `pub mod helper;` keeps `alpha` selected.
+	expect(
+		selectWithBase(
+			daemonBins,
+			{
+				...baseFiles,
+				[COMMON_MOD]:
+					"macro_rules! m { () => {} }\npub mod alpha;\npub mod helper;\n",
+			},
+			[COMMON_MOD],
+			"pub mod alpha;\nmacro_rules! m { () => {} }\n",
+		),
+	).toEqual([hold, alpha]);
+
+	// Moving `pub mod alpha;` across `#[macro_use] pub mod macros;` keeps `alpha` selected.
+	expect(
+		selectWithBase(
+			daemonBins,
+			{
+				...baseFiles,
+				[COMMON_MOD]:
+					"#[macro_use] pub mod macros;\npub mod alpha;\npub mod helper;\n",
+			},
+			[COMMON_MOD],
+			"pub mod alpha;\n#[macro_use] pub mod macros;\n",
+		),
+	).toEqual([hold, alpha]);
+
+	// Reordering existing plain mods within the same gap falls back to all hub importers
+	// (in case one exposes macros via `#![macro_use]`).
+	expect(
+		selectWithBase(
+			daemonBins,
+			{
+				...baseFiles,
+				[COMMON_MOD]: "pub mod macros;\npub mod alpha;\npub mod helper;\n",
+			},
+			[COMMON_MOD],
+			"pub mod alpha;\npub mod macros;\n",
+		),
+	).toEqual([hold, alpha, serve]);
+});
+
+test("adding pub mod helper; for an unchanged macro-exporting subtree falls back to all hub importers", () => {
+	const base = {
+		"crates/daemon/tests/hold.rs": "mod common;\nuse common::helper::help;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+	};
+
+	// Unchanged direct child with `#[macro_export]`.
+	expect(
+		selectWithBase(
+			[hold, serve],
+			{
+				...base,
+				[COMMON_MOD]: "pub mod helper;\n",
+				"crates/daemon/tests/common/helper.rs":
+					"#[macro_export]\nmacro_rules! m { () => {} }\npub fn help() {}\n",
+			},
+			[COMMON_MOD],
+			"",
+		),
+	).toEqual([hold, serve]);
+
+	// Unchanged grandchild with `#![macro_use]`.
+	expect(
+		selectWithBase(
+			[hold, serve],
+			{
+				...base,
+				[COMMON_MOD]: "pub mod helper;\n",
+				"crates/daemon/tests/common/helper.rs":
+					"mod inner;\npub fn help() {}\n",
+				"crates/daemon/tests/common/helper/inner.rs":
+					"#![macro_use]\nmacro_rules! m { () => {} }\n",
+			},
+			[COMMON_MOD],
+			"",
+		),
+	).toEqual([hold, serve]);
+
+	// Unchanged macro-exporting child added to a nested hub flips the outer hub too.
+	const subMod = "crates/daemon/tests/common/sub/mod.rs";
+	expect(
+		selectTestBinaries(
+			[hold, serve],
+			new Map(
+				Object.entries({
+					...base,
+					[COMMON_MOD]: "pub mod sub;\n",
+					[subMod]: "pub mod helper;\n",
+					"crates/daemon/tests/common/sub/helper.rs":
+						"#[macro_export]\nmacro_rules! m { () => {} }\n",
+				}),
+			),
+			[subMod],
+			new Map([[subMod, ""]]),
+		),
+	).toEqual([hold, serve]);
+
+	// Removing `pub mod helper;` when the unchanged file still exists in `sources` with `#[macro_export]`.
+	expect(
+		selectWithBase(
+			[hold, serve],
+			{
+				...base,
+				[COMMON_MOD]: "",
+				"crates/daemon/tests/common/helper.rs":
+					"#[macro_export]\nmacro_rules! m { () => {} }\npub fn help() {}\n",
+			},
+			[COMMON_MOD],
+			"pub mod helper;\n",
+		),
+	).toEqual([hold, serve]);
 });
 
 test("adding pub mod x; falls back to all hub importers when mod.rs references x", () => {
