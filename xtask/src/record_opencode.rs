@@ -454,19 +454,19 @@ pub fn run(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String
     let binary = bin.unwrap_or_else(|| Path::new(ON_PATH));
     let version = version(binary)?;
     let is_1x = version.starts_with("1.");
-    let (layout, driven) = match scenario.from {
-        Origin::Import => (&IMPORT, executable_1x(&version)?),
+    let (layout, driven, importer) = match scenario.from {
+        Origin::Import => (&IMPORT, executable_1x(&version)?, Some(binary)),
         Origin::V1 if !is_1x => {
             return Err(format!(
                 "{} is recorded from opencode 1.x only, and this is {version}",
                 scenario.name
             ));
         }
-        Origin::V1 | Origin::Either => (if is_1x { &V1 } else { &V2 }, binary.to_owned()),
+        Origin::V1 | Origin::Either => (if is_1x { &V1 } else { &V2 }, binary.to_owned(), None),
     };
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record_in(scenario, layout, driven, binary, &scratch);
+    let recorded = record_in(scenario, layout, driven, importer, &scratch);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     let (rows, literals) = recorded?;
@@ -540,7 +540,7 @@ fn record_in(
     scenario: &Scenario,
     layout: &'static Layout,
     driven: PathBuf,
-    importer: &Path,
+    importer: Option<&Path>,
     scratch: &Path,
 ) -> Result<(String, Vec<Literal>), String> {
     let work = scratch.join("work");
@@ -566,7 +566,7 @@ fn record_in(
         home,
     };
     (scenario.drive)(&opencode)?;
-    if scenario.from == Origin::Import {
+    if let Some(importer) = importer {
         opencode.executable = importer.to_owned();
         opencode.import()?;
     }
