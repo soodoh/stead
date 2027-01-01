@@ -23,7 +23,6 @@ fn project(id: &str, name: &str, active: bool, missing: bool) -> ProjectEntry {
     ProjectEntry {
         id: id.to_owned(),
         name: name.to_owned(),
-        path: format!("/work/{id}"),
         active,
         missing,
     }
@@ -83,14 +82,17 @@ fn query_ranks_every_row_by_fuzzy_match_ignoring_active_part() {
 }
 
 #[test]
-fn query_ranks_prefix_boundary_substring_and_unicode_names() {
+fn query_ranks_prefix_boundary_substring_slash_titles_and_wide_subsequences() {
     let entries = vec![
         project("subseq", "s_x_t_x_a", true, false),
         project("substr", "xstax", true, false),
         project("bound", "my-sta", false, false),
         project("pref", "Staged", false, false),
         project("cafe", "café-api", false, false),
+        project("slash", "org/repo", false, false),
+        project("substr-org", "forget", true, false),
         project("wide", "a-very-long-unrelated-name-with-z", true, false),
+        project("tight", "a-z", false, false),
     ];
 
     assert_eq!(
@@ -98,7 +100,16 @@ fn query_ranks_prefix_boundary_substring_and_unicode_names() {
         ["pref", "bound", "substr", "subseq"]
     );
     assert_eq!(ids(picker_rows(&entries, "CAFÉ")), ["cafe"]);
-    assert!(picker_rows(&entries, "az").is_empty());
+    // `/` does not demote a title prefix below a substring elsewhere.
+    assert_eq!(ids(picker_rows(&entries, "org")), ["slash", "substr-org"]);
+    // Later word-boundary match beats an earlier non-boundary substring.
+    let bar = vec![
+        project("sub", "xbar", true, false),
+        project("late-bound", "xbar-bar", false, false),
+    ];
+    assert_eq!(ids(picker_rows(&bar, "bar")), ["late-bound", "sub"]);
+    // Wide subsequences stay searchable and rank behind tighter ones.
+    assert_eq!(ids(picker_rows(&entries, "az")), ["tight", "wide"]);
 }
 
 fn add_project(steady: &FakeSteady, id: &str, title: &str, missing: bool) {

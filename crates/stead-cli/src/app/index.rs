@@ -753,13 +753,11 @@ impl Index {
             .into_iter()
             .map(|id| {
                 let name = self.project_name(&id);
-                let path = self.project_path(&id).unwrap_or_default();
                 let active = self.has_active_threads(&id, settings);
                 let missing = self.is_project_missing(&id);
                 ProjectEntry {
                     id,
                     name,
-                    path,
                     active,
                     missing,
                 }
