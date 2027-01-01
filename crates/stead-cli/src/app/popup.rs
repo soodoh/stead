@@ -241,6 +241,8 @@ pub(crate) enum PickerKind {
     Files,
     /// Harness profile picker opened from the usage-limit banner's Switch profile action.
     Profiles,
+    /// Attachment picker opened when pressing Enter on a block with multiple openable files.
+    Attachments,
 }
 
 /// A row of a picker.
@@ -269,6 +271,8 @@ pub(crate) enum Choice {
     File(usize),
     /// A Harness profile slug.
     Profile(String),
+    /// An openable Attachment at this index in [`App::picked_attachments`].
+    Attachment(usize),
 }
 
 /// Which filter chip of the Command Palette's Thread search is selected or clicked.
@@ -778,6 +782,12 @@ impl ViewState<'_> {
                     (Choice::Profile(profile.slug.clone()), label)
                 })
                 .collect(),
+            PickerKind::Attachments => self
+                .picked_attachments
+                .iter()
+                .enumerate()
+                .map(|(index, (label, _))| (Choice::Attachment(index), label.clone()))
+                .collect(),
         };
         matching(choices, query)
     }
@@ -803,6 +813,7 @@ impl App {
             PickerKind::Commands
             | PickerKind::Files
             | PickerKind::Profiles
+            | PickerKind::Attachments
             | PickerKind::NewThreadProjects
             | PickerKind::Environments
             | PickerKind::Workspaces
@@ -813,6 +824,12 @@ impl App {
             query: String::new(),
             selected,
         });
+    }
+
+    /// Opens a picker listing the openable attachments of the block at the cursor.
+    pub(super) fn open_attachment_picker(&mut self, files: Vec<(String, super::FileTarget)>) {
+        self.picked_attachments = files;
+        self.open_picker(PickerKind::Attachments);
     }
 
     /// Opens the fuzzy file picker for the open Thread's Project directory or Worktree.
@@ -1255,6 +1272,13 @@ impl App {
                 .map(|m| m.path.clone()),
             _ => None,
         };
+        let attachment = match &choice {
+            Choice::Attachment(index) => self
+                .picked_attachments
+                .get(*index)
+                .map(|(_, target)| target.clone()),
+            _ => None,
+        };
         let line = match &self.popup {
             Some(Popup::Picker {
                 kind: PickerKind::Files,
@@ -1297,6 +1321,10 @@ impl App {
             Choice::SearchHit(_) => hit.map_or_else(Vec::new, |hit| self.open_search_hit(hit)),
             Choice::File(_) => file.map_or_else(Vec::new, |path| self.open_picked_file(path, line)),
             Choice::Profile(slug) => self.switch_profile(slug),
+            Choice::Attachment(_) => attachment
+                .and_then(|target| self.open_attachment(target))
+                .into_iter()
+                .collect(),
         }
     }
 

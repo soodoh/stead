@@ -2,12 +2,14 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 
 use common::{Scratch, wait_for, write_script};
 use stead_cli::config::LoadedConfig;
-use stead_cli::opener::{Opener, RaiseCommand, plan_raise};
+use stead_cli::opener::{OpenKind, Opener, RaiseCommand, is_ssh_env, plan_raise};
 
 const URL: &str = "https://github.com/soodoh/stead/pull/57?a=1&b=$(date)";
 
@@ -183,4 +185,61 @@ fn a_missing_command_and_what_is_no_web_address_are_refused() {
         let refused = opener.open(url).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{url}");
     }
+}
+
+#[test]
+fn is_ssh_env_checks_standard_non_empty_ssh_variables() {
+    assert!(!is_ssh_env(None, None, None));
+    assert!(!is_ssh_env(
+        Some(OsStr::new("")),
+        Some(OsStr::new("")),
+        Some(OsStr::new(""))
+    ));
+    assert!(is_ssh_env(Some(OsStr::new("/dev/pts/3")), None, None));
+    assert!(is_ssh_env(
+        None,
+        Some(OsStr::new("1.2.3.4 123 5.6.7.8 22")),
+        None
+    ));
+    assert!(is_ssh_env(None, None, Some(OsStr::new("1.2.3.4 123 22"))));
+}
+
+#[test]
+fn open_path_passes_paths_verbatim_and_guards_leading_dashes() {
+    let scratch = Scratch::new("opener-path");
+    let script = scratch.root.join("open");
+    write_script(
+        &script,
+        "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" > \"$0.tmp\"\nmv \"$0.tmp\" \"$0.got\"\n",
+    );
+    let opener = Opener::new(&script);
+
+    let weird = scratch.root.join("my chart $(date).png");
+    opener.open_path(&weird).unwrap();
+    let got = wait_for(|| fs::read_to_string(scratch.root.join("open.got")).ok());
+    assert_eq!(got, Some(format!("1\n{}\n", weird.display())));
+    fs::remove_file(scratch.root.join("open.got")).unwrap();
+
+    opener.open_path(Path::new("-chart.png")).unwrap();
+    let got = wait_for(|| fs::read_to_string(scratch.root.join("open.got")).ok());
+    assert_eq!(got, Some("1\n./-chart.png\n".to_owned()));
+}
+
+#[test]
+fn open_path_rejects_empty_and_reports_late_failure_kind() {
+    let opener = Opener::new("/no/such/command");
+    assert_eq!(
+        opener.open_path(Path::new("")).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let scratch = Scratch::new("opener-path-fail");
+    let script = scratch.root.join("open");
+    write_script(&script, "#!/bin/sh\nexit 7\n");
+    let opener = Opener::new(&script);
+    opener.open_path(Path::new("/tmp/x.png")).unwrap();
+    let (kind, failure) = wait_for(|| opener.take_failure()).unwrap();
+    assert_eq!(kind, OpenKind::Path);
+    assert!(failure.ends_with("ended with exit status: 7"), "{failure}");
+    assert_eq!(opener.take_failure(), None);
 }

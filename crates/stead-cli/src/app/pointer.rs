@@ -17,7 +17,7 @@ use super::new_thread::NewThreadChip;
 use super::outline::Move;
 use super::popup::{Choice, PaletteFilter, PickerKind};
 use super::sidebar::Entry;
-use super::{App, CopySource, Effect, Focus, Mode, Toggle};
+use super::{App, CopySource, Effect, FileTarget, Focus, Mode, Toggle};
 use crate::config::View;
 use crate::copy_mode::{Outcome, Position as LinePosition, Unit};
 use crate::geometry::{Border, Pane};
@@ -72,6 +72,8 @@ pub(crate) enum Hit {
     Diff(render::diff::DiffHit),
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
+    /// An attachment or local image line that opens in the system's viewer (or copies over SSH).
+    OpenFile(FileTarget),
     Composer,
     /// The row of this Pending message.
     Pending(ItemId),
@@ -617,6 +619,7 @@ impl App {
             Hit::TurnDiff(turn_id) => return self.open_diff_turn(turn_id).into_iter().collect(),
             Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
+            Hit::OpenFile(target) => return self.open_attachment(target).into_iter().collect(),
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Pending(id) => self.select_pending_id(&id),
             Hit::PopoverItem(index) => self.accept_popover_index(index),

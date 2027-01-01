@@ -9,10 +9,11 @@ use stead_protocol::thread_log::{
 };
 
 use super::GUTTER;
+use super::attachment;
 use super::composer::chip_style;
 use super::highlight::Colors;
 use super::hyperlink::Link;
-use super::markdown;
+use super::markdown::{self, ImageLookup};
 use super::rows::{Piece, Row, boxed, boxed_with_footer, cut, gutter_of, marked, plain, wrapped};
 use super::sidebar::pull_request_color;
 use super::tool_calls::Call;
@@ -50,13 +51,12 @@ pub(super) fn bubble(
             rows.extend(bubble_with_chips(trimmed, known, chips, room));
         }
     }
-    rows.extend(attachments.iter().map(|attachment| {
-        let name = match attachment {
-            Attachment::Path { path } => path.as_str(),
-            Attachment::Content(stored) => stored.name.as_str(),
-        };
-        cut(&format!("attached: {name}"), Style::new().dim(), room)
-    }));
+    let mut image_number = 0;
+    rows.extend(
+        attachments
+            .iter()
+            .map(|attachment| attachment::message_row(attachment, &mut image_number, room)),
+    );
     let text_width = rows.iter().map(|row| row.line.width()).max().unwrap_or(0);
     let bubble_width = text_width + BORDERS;
     let left = " ".repeat(width.saturating_sub(bubble_width));
@@ -361,13 +361,15 @@ pub(super) fn plan(
     grows: bool,
     colors: Colors,
     implement: Option<&str>,
+    images: Option<&ImageLookup<'_>>,
     width: usize,
 ) -> Vec<Row> {
     let button = implement.map(|key| {
         let label = format!(" {} ", format!("{key} Implement").trim());
         (label.cyan().reversed(), Some(Hit::ImplementPlan))
     });
-    let rows = markdown::render(text, grows, colors, width.saturating_sub(BORDERS));
+    let rows =
+        markdown::render_with_images(text, grows, colors, width.saturating_sub(BORDERS), images);
     boxed(
         "Plan".cyan().bold(),
         button,

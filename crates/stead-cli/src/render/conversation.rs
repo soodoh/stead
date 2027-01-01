@@ -15,6 +15,7 @@ use stead_protocol::thread_log::{
     HandoffReason, Item, ItemId, ItemKind, Items, Origin, ProfileSwitch, ThreadId, ThreadRelation,
     ToolKind, TurnId, TurnOutcome,
 };
+use unicode_width::UnicodeWidthChar;
 
 use super::folding::{
     Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, is_done,
@@ -26,10 +27,11 @@ use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, notice
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
-use crate::app::{Hit, ThreadStatus, ViewState, approval_keys};
+use crate::app::{FileTarget, Hit, ThreadStatus, ViewState, approval_keys};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
 use crate::keymap::{Action, Context};
+use crate::opener::LocalImage;
 use crate::text::{counted, duration, one_line, outcome_name};
 
 /// How far what is in an open block is from its left.
@@ -261,6 +263,52 @@ pub(crate) fn text_of(view: &ViewState<'_>, id: &BlockId) -> Option<String> {
         }));
     }
     (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// The openable files (stored Attachments and found local images) that show in this block.
+/// Collapsed foldable blocks and rewound items return none.
+pub(crate) fn openable_files(view: &ViewState<'_>, id: &BlockId) -> Vec<(String, FileTarget)> {
+    if id.level != Level::Item {
+        return Vec::new();
+    }
+    let conversation = Conversation::new(view, Size::new(u16::MAX, 0));
+    let Some(at) = conversation.find(id) else {
+        return Vec::new();
+    };
+    let block = &conversation.layout.blocks[at];
+    if conversation.items[block.at].rewound_by.is_some() || block.open() == Some(false) {
+        return Vec::new();
+    }
+    let (_, rows) = conversation.block(at, Colors::Off);
+    rows.into_iter()
+        .flat_map(|row| {
+            let line = row.line;
+            row.clicks.into_iter().filter_map(move |(columns, hit)| {
+                let Hit::OpenFile(target) = hit else {
+                    return None;
+                };
+                Some((columns_text(&line, columns), target))
+            })
+        })
+        .collect()
+}
+
+fn columns_text(line: &Line<'_>, columns: Range<usize>) -> String {
+    let mut out = String::new();
+    let mut at = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if at >= columns.start && at < columns.end {
+                out.push(ch);
+            }
+            at += width;
+            if at >= columns.end {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// The outermost folded block that hides `item`, or some of what it says, with the items in it.
@@ -703,12 +751,25 @@ impl<'a> Conversation<'a> {
                 let at = self.items.iter().rposition(|it| it.id == item.id);
                 at.map_or_else(Vec::new, |at| self.thought(at, WHOLE, text_width))
             }
-            ItemKind::ToolCall { output, status, .. } => {
+            ItemKind::ToolCall {
+                output,
+                attachments,
+                status,
+                ..
+            } => {
                 let call = Call::of(item);
                 call.map_or_else(Vec::new, |call| {
                     let detail = Detail::Open(usize::MAX);
                     let still = self.view.pulse().still();
-                    tool_call(call, output, *status, detail, still, text_width)
+                    tool_call(
+                        call,
+                        output,
+                        attachments,
+                        *status,
+                        detail,
+                        still,
+                        text_width,
+                    )
                 })
             }
             ItemKind::SubagentStarted { .. } => {
@@ -815,8 +876,15 @@ impl<'a> Conversation<'a> {
                 in_gutter(vec![folded(&summary, ends.collect(), text_width)])
             }
             BlockKind::Call { live, open } => {
-                let (Some(call), ItemKind::ToolCall { output, status, .. }) =
-                    (Call::of(item), &item.kind)
+                let (
+                    Some(call),
+                    ItemKind::ToolCall {
+                        output,
+                        attachments,
+                        status,
+                        ..
+                    },
+                ) = (Call::of(item), &item.kind)
                 else {
                     return Vec::new();
                 };
@@ -833,7 +901,15 @@ impl<'a> Conversation<'a> {
                 };
                 // One that the Harness never ended doesn't run on after its Turn.
                 let pulse = if *live { pulse } else { pulse.still() };
-                tool_call(call, output, *status, detail, pulse, text_width)
+                tool_call(
+                    call,
+                    output,
+                    attachments,
+                    *status,
+                    detail,
+                    pulse,
+                    text_width,
+                )
             }
             BlockKind::Subagent { boxed, peek, .. } => {
                 let ended = self.view.folds.ended.get(&item.id).copied();
@@ -953,7 +1029,15 @@ impl<'a> Conversation<'a> {
             ),
             ItemKind::AssistantMessage { text } => {
                 let (text, grows) = self.so_far(item, text, all);
-                in_gutter("".into(), markdown::render(text, grows, colors, text_width))
+                let lookup = |dest: &str| {
+                    self.view
+                        .local_image(dest)
+                        .cloned()
+                        .unwrap_or(LocalImage::Missing)
+                };
+                let rows =
+                    markdown::render_with_images(text, grows, colors, text_width, Some(&lookup));
+                in_gutter("".into(), rows)
             }
             ItemKind::ApprovalRequest {
                 reason,
@@ -994,7 +1078,13 @@ impl<'a> Conversation<'a> {
                     key.unwrap_or_default()
                 });
                 let (text, grows) = self.so_far(item, text, all);
-                cards::plan(text, grows, colors, key.as_deref(), width)
+                let lookup = |dest: &str| {
+                    self.view
+                        .local_image(dest)
+                        .cloned()
+                        .unwrap_or(LocalImage::Missing)
+                };
+                cards::plan(text, grows, colors, key.as_deref(), Some(&lookup), width)
             }
             ItemKind::TodoList { todos } => cards::todo_list(todos, width),
             ItemKind::TurnDiff { .. } => {

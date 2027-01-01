@@ -7,6 +7,7 @@
 //! committed snapshot per size in [`SIZES`].
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -18,10 +19,13 @@ use ratatui::layout::{Position, Size};
 use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
-use stead_cli::app::{App, AppInput, Effect, Exit, Launch, Mark, PaletteCommand, PopupPlace};
+use stead_cli::app::{
+    App, AppInput, Effect, Exit, FileTarget, Launch, Mark, PaletteCommand, PopupPlace,
+};
 use stead_cli::click_routing::ClickTarget;
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
+use stead_cli::opener::probe_local_image;
 use stead_cli::{render, tui};
 use stead_client::{Client, ClientEvent};
 use stead_protocol::Timestamp;
@@ -64,6 +68,8 @@ pub struct SteadTui {
     _directory: Scratch,
     /// The web addresses it opened in the browser.
     pub opened: RefCell<Vec<String>>,
+    /// The local file paths it opened in the system's viewer.
+    pub opened_paths: RefCell<Vec<PathBuf>>,
     /// The activation tokens passed when raising the terminal app after clicks.
     pub raised: RefCell<Vec<Option<String>>>,
     /// What it put on the clipboard.
@@ -74,6 +80,8 @@ pub struct SteadTui {
     pub steady_starts: Cell<usize>,
     /// Why the browser can't be opened, if it can't.
     pub no_browser: Option<String>,
+    /// Why the system viewer can't be opened, if it can't.
+    pub no_viewer: Option<String>,
     pub exit: Option<Exit>,
 }
 
@@ -94,11 +102,13 @@ impl SteadTui {
             config: RefCell::new(ConfigFile::open(directory.root.join("config.toml"))),
             _directory: directory,
             opened: RefCell::default(),
+            opened_paths: RefCell::default(),
             raised: RefCell::default(),
             copied: RefCell::default(),
             copied_for_programs: RefCell::default(),
             steady_starts: Cell::new(0),
             no_browser: None,
+            no_viewer: None,
             exit: None,
         }
     }
@@ -115,6 +125,12 @@ impl SteadTui {
         self
     }
 
+    /// Simulates running `stead` over SSH.
+    pub fn over_ssh(mut self) -> Self {
+        self.app = self.app.with_ssh(true);
+        self
+    }
+
     fn carry_out(&mut self, effects: Vec<Effect>, client: &Client) {
         let outside = tui::Outside {
             client,
@@ -127,6 +143,14 @@ impl SteadTui {
                     Ok(())
                 }
             },
+            open_path: &|path| match &self.no_viewer {
+                Some(reason) => Err(io::Error::other(reason.clone())),
+                None => {
+                    self.opened_paths.borrow_mut().push(path.to_path_buf());
+                    Ok(())
+                }
+            },
+            inspect_image: &probe_local_image,
             raise_terminal: &|token| {
                 self.raised.borrow_mut().push(token.map(str::to_owned));
                 Ok(())
@@ -411,6 +435,17 @@ impl AppDriver<SteadTui> {
         self.app.opened.borrow().clone()
     }
 
+    /// The local file paths that were opened in the system's viewer.
+    pub fn opened_paths(&self) -> Vec<PathBuf> {
+        self.app.opened_paths.borrow().clone()
+    }
+
+    /// Calls the reusable attachment opener helper directly, as a composer chip will.
+    pub fn open_attachment(&mut self, target: FileTarget) {
+        let effects: Vec<_> = self.app.app.open_attachment(target).into_iter().collect();
+        self.app.carry_out(effects, self.connection.client());
+    }
+
     /// The activation tokens passed when raising the terminal app.
     pub fn raised(&self) -> Vec<Option<String>> {
         self.app.raised.borrow().clone()
@@ -459,6 +494,11 @@ impl AppDriver<SteadTui> {
     /// Has the browser fail to open from here on, for this reason.
     pub fn lose_the_browser(&mut self, reason: &str) {
         self.app.no_browser = Some(reason.to_owned());
+    }
+
+    /// Has the system viewer fail to open from here on, for this reason.
+    pub fn lose_the_viewer(&mut self, reason: &str) {
+        self.app.no_viewer = Some(reason.to_owned());
     }
 
     /// Saves `text` as the `config.toml`, and has the app take it over.

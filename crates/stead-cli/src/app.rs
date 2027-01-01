@@ -43,6 +43,7 @@ mod terminal_popup;
 mod thread_options;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -82,12 +83,13 @@ use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::geometry::{Direction, Pane};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
+use crate::opener::{LocalImage, resolve_local_image_path};
 use crate::render;
 use crate::render::conversation::Moving;
 use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
 use crate::render::terminal::ClipboardWrite;
-use crate::text::one_line;
+use crate::text::{one_line, printable};
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
@@ -224,6 +226,10 @@ pub enum Effect {
     },
     /// Open this web address in the user's browser.
     OpenUrl(String),
+    /// Open this local file path in the system's viewer.
+    OpenPath(PathBuf),
+    /// Inspect metadata and header dimensions for a local markdown image path in place.
+    InspectImage(PathBuf),
     /// Raise the terminal app after routing a notification click.
     RaiseTerminal {
         /// The `XDG_ACTIVATION_TOKEN` passed by Steady with the click, if any.
@@ -238,6 +244,16 @@ pub enum Effect {
     StartSteady,
     /// Leave the TUI.
     Exit(Exit),
+}
+
+/// A stored Attachment or local file that can be opened in the system's viewer, or copied by path
+/// when `stead` runs over SSH.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileTarget {
+    /// A file stored by Steady, resolved via `attachment_path`.
+    Stored(ContentRef),
+    /// A file already on disk at this path.
+    Path(PathBuf),
 }
 
 /// What the app subscribes to.
@@ -476,6 +492,8 @@ pub struct ViewState<'a> {
     unanswered: &'a BTreeMap<RequestId, RequestBody>,
     /// The user's home directory, if it is known.
     home: Option<&'a str>,
+    /// Whether `stead` appears to be running inside an SSH session.
+    pub(crate) is_ssh: bool,
     pub(crate) connection: ConnectionState,
     pub(crate) environment: &'a EnvironmentName,
     pub(crate) environment_id: Option<Ulid>,
@@ -527,6 +545,12 @@ pub struct ViewState<'a> {
     pub(crate) diff: &'a DiffView,
     pub(crate) status: ThreadStatus,
     pub(crate) items: &'a Items,
+    /// Cached metadata for local markdown images in the open Thread.
+    local_images: &'a BTreeMap<PathBuf, LocalImage>,
+    /// Working directory used to resolve relative local markdown image paths.
+    image_cwd: &'a str,
+    /// Attachments listed in the open attachment picker.
+    pub(crate) picked_attachments: &'a [(String, FileTarget)],
     /// How much shows of the text that streams in.
     pub(crate) pace: &'a Pace,
     /// How many lines the conversation is scrolled up from its end.
@@ -599,6 +623,12 @@ impl ViewState<'_> {
     pub(crate) fn open_thread_record(&self) -> Option<(&ThreadId, &ThreadRecord)> {
         let id = self.open_thread()?;
         Some((id, self.index.thread(id)?))
+    }
+
+    /// Cached local image metadata for a markdown image destination, if it resolves to a local path.
+    pub(crate) fn local_image(&self, dest: &str) -> Option<&LocalImage> {
+        let path = resolve_local_image_path(self.image_cwd, dest)?;
+        self.local_images.get(&path)
     }
 
     /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
@@ -710,6 +740,7 @@ impl ViewState<'_> {
 pub struct App {
     cwd: String,
     home: Option<String>,
+    is_ssh: bool,
     size: Size,
     environment: EnvironmentName,
     environment_id: Option<Ulid>,
@@ -838,6 +869,8 @@ pub struct App {
     changed: bool,
     /// What a View that isn't a Thread has for items.
     no_items: Items,
+    no_local_images: BTreeMap<PathBuf, LocalImage>,
+    picked_attachments: Vec<(String, FileTarget)>,
     no_pace: Pace,
     no_folds: Folds,
 }
@@ -849,6 +882,7 @@ impl App {
         Self {
             cwd,
             home: None,
+            is_ssh: false,
             size: Size::default(),
             environment: EnvironmentName::Local,
             environment_id: None,
@@ -925,6 +959,8 @@ impl App {
             now: None,
             changed: true,
             no_items: Items::new(),
+            no_local_images: BTreeMap::new(),
+            picked_attachments: Vec::new(),
             no_pace: Pace::default(),
             no_folds: Folds::default(),
         }
@@ -933,6 +969,12 @@ impl App {
     /// Has `home`, the user's home directory, show as `~`.
     pub fn with_home(mut self, home: Option<String>) -> Self {
         self.home = home;
+        self
+    }
+
+    /// Tells the app whether `stead` is running over SSH, so opening a file copies its path.
+    pub fn with_ssh(mut self, is_ssh: bool) -> Self {
+        self.is_ssh = is_ssh;
         self
     }
 
@@ -965,6 +1007,7 @@ impl App {
             dock: &self.dock,
             unanswered: &self.unanswered,
             home: self.home.as_deref(),
+            is_ssh: self.is_ssh,
             connection: self.connection,
             environment: &self.environment,
             environment_id: self.environment_id,
@@ -998,6 +1041,15 @@ impl App {
             diff: &self.diff,
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
+            local_images: thread.map_or(&self.no_local_images, |thread| &thread.local_images),
+            image_cwd: thread.map_or(self.cwd.as_str(), |thread| {
+                if thread.image_cwd.is_empty() {
+                    self.cwd.as_str()
+                } else {
+                    thread.image_cwd.as_str()
+                }
+            }),
+            picked_attachments: &self.picked_attachments,
             pace: thread.map_or(&self.no_pace, |thread| &thread.pace),
             scroll: thread.map_or(0, |thread| thread.reading().scroll),
             folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
@@ -1364,6 +1416,44 @@ impl App {
         self.fail(format!("The browser can't be opened: {reason}"));
     }
 
+    /// Tells the app that an [`Effect::OpenPath`] couldn't be carried out, for this reason.
+    pub fn path_not_opened(&mut self, reason: &str) {
+        self.fail(format!("The file can't be opened: {reason}"));
+    }
+
+    /// Stores the result of an [`Effect::InspectImage`] probe for the open Thread.
+    pub fn local_image_inspected(&mut self, path: PathBuf, image: LocalImage) {
+        if let Some(thread) = &mut self.thread
+            && thread.local_images.get(&path) != Some(&image)
+        {
+            thread.local_images.insert(path, image);
+            self.changed = true;
+        }
+    }
+
+    /// Opens a stored Attachment or local file path in the system's viewer. When `stead` runs over
+    /// SSH, copies its path instead and tells the user. Reusable for conversation lines and
+    /// composer chips alike.
+    pub fn open_attachment(&mut self, target: FileTarget) -> Option<Effect> {
+        match target {
+            FileTarget::Stored(content_ref) => {
+                Some(Effect::Request(RequestBody::AttachmentPath { content_ref }))
+            }
+            FileTarget::Path(path) => Some(self.open_local_path(&path)),
+        }
+    }
+
+    /// Opens `path` in the system's viewer, or copies its path when running over SSH.
+    pub(crate) fn open_local_path(&mut self, path: &Path) -> Effect {
+        let shown = path.to_string_lossy().into_owned();
+        if self.is_ssh {
+            self.inform(format!("Over SSH, copied {shown}"));
+            Effect::Copy(printable(&shown))
+        } else {
+            Effect::OpenPath(path.to_path_buf())
+        }
+    }
+
     /// Tells the app that an [`Effect::StartSteady`] couldn't be carried out, for this reason.
     pub fn not_started(&mut self, reason: &str) {
         // Steady may have come back by other means meanwhile.
@@ -1583,6 +1673,7 @@ impl App {
                         self.lose_subagent_view();
                     }
                     let mut effects: Vec<_> = self.load_missing_starts().into_iter().collect();
+                    effects.extend(self.refresh_local_images());
                     effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
                     effects.extend(self.diff_thread_loaded());
@@ -1599,6 +1690,7 @@ impl App {
                     self.in_place(|app| app.put_before(items, has_older));
                     self.keep_cursor_on_screen();
                     let mut effects: Vec<_> = self.go_on_seeking().into_iter().collect();
+                    effects.extend(self.refresh_local_images());
                     effects.extend(self.load_missing_starts());
                     effects.extend(self.go_to_sought());
                     effects.extend(self.go_on_recalling());
@@ -1637,9 +1729,11 @@ impl App {
                     });
                     // Smooth text shows with the next tick, at its own pace.
                     self.changed |= !smooth && self.moving().is_some();
+                    let mut effects = self.inspect_entry_images(&entry);
                     if is_scoped {
-                        return self.load_missing_starts().into_iter().collect();
+                        effects.extend(self.load_missing_starts());
                     }
+                    return effects;
                 }
             }
             ClientEvent::TerminalAttached {
@@ -1773,6 +1867,10 @@ impl App {
             return Vec::new();
         }
         match (body, outcome) {
+            (
+                RequestBody::AttachmentPath { .. },
+                Outcome::Result(ResponseBody::AttachmentPath { path }),
+            ) => vec![self.open_local_path(Path::new(&path))],
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 self.index.list(threads);
                 self.index_changed()
@@ -2049,7 +2147,7 @@ impl App {
             self.inform(notice.to_owned());
             return effects;
         }
-        Vec::new()
+        self.refresh_local_images()
     }
 
     /// The Project of the open Thread, or All Projects.

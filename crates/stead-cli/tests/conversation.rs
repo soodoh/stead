@@ -3,6 +3,10 @@
 
 mod common;
 
+use std::fs;
+use std::path::PathBuf;
+
+use common::Scratch;
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::{FakeSteady, whole_fixture_thread_log};
 use common::open_thread::*;
@@ -10,8 +14,12 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style};
 use serde_json::{Value, json};
-use stead_protocol::request::RequestBody;
-use stead_protocol::thread_log::ThreadId;
+use stead_cli::app::FileTarget;
+use stead_client::ClientEvent;
+use stead_protocol::request::{
+    ErrorCode, MAX_ATTACHMENT_LEN, Outcome, RequestBody, RequestError, ResponseBody,
+};
+use stead_protocol::thread_log::{ContentRef, ThreadId};
 
 /// The TUI with a Thread open whose log is these entries. It also knows the Thread `other`.
 fn open_log(steady: &FakeSteady, bodies: impl IntoIterator<Item = Value>) -> AppDriver<SteadTui> {
@@ -126,7 +134,7 @@ fn the_smallest_messages_have_a_bubble_too() {
     let driver = open_log(&steady, [read(user("m1", "y")), read(files)]);
     assert_shows(&driver, "│ y │");
     // Without a text, the files come right under the border.
-    let first = find(&driver, "│ attached: a.log │");
+    let first = find(&driver, "│ a.log │");
     assert_eq!(first.y, find(&driver, "╰───╯").y + 3);
 }
 
@@ -1025,4 +1033,362 @@ fn a_setting_clicked_over_the_conversation_stays_on_its_line_and_opens_on_a_seco
     assert_eq!(find(&driver, "motion"), at);
     click_on(&mut driver, "motion");
     assert_shows(&driver, "Enter saves");
+}
+
+/// Minimal PNG header bytes carrying `width` and `height` so `imagesize` reads them without a
+/// full encoder dependency in tests.
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..]);
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    bytes
+}
+
+fn answer_with_attachments(
+    steady: &FakeSteady,
+    cwd: &str,
+    id: &str,
+    paths: Vec<(&'static str, Result<&'static str, &'static str>)>,
+) {
+    let threads = vec![a_thread(id, cwd, Some("Fix the build"))];
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ThreadList => Some(Outcome::Result(ResponseBody::ThreadList {
+            threads: threads.clone(),
+        })),
+        RequestBody::AttachmentPath { content_ref } => {
+            let entry = paths
+                .iter()
+                .find(|(key, _)| *key == content_ref.as_str())
+                .map(|(_, result)| *result)?;
+            Some(match entry {
+                Ok(path) => Outcome::Result(ResponseBody::AttachmentPath {
+                    path: path.to_owned(),
+                }),
+                Err(message) => Outcome::Error(RequestError {
+                    code: ErrorCode::UnknownAttachment,
+                    message: message.to_owned(),
+                    details: None,
+                }),
+            })
+        }
+        _ => None,
+    });
+}
+
+fn wait_for_response(driver: &mut AppDriver<SteadTui>) {
+    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
+}
+
+#[test]
+fn sent_message_attachments_open_by_click_enter_and_picker() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut message = user("m1", "Check these");
+    message["item"]["attachments"] = json!([
+        {
+            "type": "content",
+            "content_ref": "img-ref",
+            "name": "screenshot.png",
+            "media_type": "image/png",
+            "size": 348_160,
+            "dimensions": { "width": 1512, "height": 982 },
+        },
+        {
+            "type": "content",
+            "content_ref": "pdf-ref",
+            "name": "report.pdf",
+            "media_type": "application/pdf",
+            "size": 51_200,
+        },
+        {
+            "type": "content",
+            "content_ref": "gone-ref",
+            "name": "old.png",
+            "media_type": "image/png",
+            "size": 1024,
+        },
+        { "type": "path", "path": "/work/notes.txt" },
+    ]);
+    log.append([read(message)]);
+    answer_with_attachments(
+        &steady,
+        CWD,
+        THREAD,
+        vec![
+            ("img-ref", Ok("/data/blobs/abc.png")),
+            ("pdf-ref", Ok("/data/blobs/report.pdf")),
+            ("gone-ref", Err("the Attachment file is gone")),
+        ],
+    );
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+
+    assert_shows(&driver, "Image 1 · PNG · 1512×982 · 340 KB");
+    assert_shows(&driver, "report.pdf · PDF · 50 KB");
+    assert_shows(&driver, "Image 2 · PNG · 1 KB");
+    assert_shows(&driver, "/work/notes.txt");
+    assert!(has(&driver, "Image 1", Modifier::UNDERLINED));
+
+    // Clicking a stored image asks Steady for its path and opens it.
+    click_on(&mut driver, "Image 1 · PNG · 1512×982 · 340 KB");
+    wait_for_response(&mut driver);
+    assert_eq!(
+        driver.opened_paths(),
+        [PathBuf::from("/data/blobs/abc.png")]
+    );
+
+    // Clicking a path attachment opens it directly without asking Steady.
+    let before = steady.requests().len();
+    click_on(&mut driver, "/work/notes.txt");
+    assert_eq!(steady.requests().len(), before);
+    assert_eq!(
+        driver.opened_paths(),
+        [
+            PathBuf::from("/data/blobs/abc.png"),
+            PathBuf::from("/work/notes.txt")
+        ]
+    );
+
+    // Enter on a message with multiple attachments opens the picker so each can be reached.
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Attachments");
+    assert_shows(&driver, "report.pdf · PDF · 50 KB");
+    driver.key(KeyCode::Down);
+    driver.key(KeyCode::Enter);
+    wait_for_response(&mut driver);
+    assert_eq!(
+        driver.opened_paths(),
+        [
+            PathBuf::from("/data/blobs/abc.png"),
+            PathBuf::from("/work/notes.txt"),
+            PathBuf::from("/data/blobs/report.pdf"),
+        ]
+    );
+
+    // UnknownAttachment reports an error instead of opening anything.
+    driver.open_attachment(FileTarget::Stored(ContentRef::new("gone-ref")));
+    wait_for_response(&mut driver);
+    assert_shows(&driver, "the Attachment file is gone");
+    assert_eq!(driver.opened_paths().len(), 3);
+
+    // A viewer spawn error reports a file error instead of a browser error.
+    driver.lose_the_viewer("xdg-open missing");
+    driver.open_attachment(FileTarget::Path(PathBuf::from("/work/notes.txt")));
+    assert_shows(&driver, "The file can't be opened: xdg-open missing");
+
+    // A message with a single attachment opens directly on Enter with no picker.
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut single = user("m1", "Solo");
+    single["item"]["attachments"] = json!([{
+        "type": "content",
+        "content_ref": "solo-ref",
+        "name": "solo.png",
+        "media_type": "image/png",
+        "size": 2048,
+    }]);
+    log.append([read(single)]);
+    answer_with_attachments(
+        &steady,
+        CWD,
+        THREAD,
+        vec![("solo-ref", Ok("/data/solo.png"))],
+    );
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    wait_for_response(&mut driver);
+    assert_hides(&driver, "Enter opens · Esc closes");
+    assert_eq!(driver.opened_paths(), [PathBuf::from("/data/solo.png")]);
+}
+
+#[test]
+fn tool_call_images_show_inside_output_and_open() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut screenshot = call(
+        "t1",
+        ("mcp__browser__screenshot", "mcp"),
+        "mcp__browser__screenshot",
+        json!({}),
+        "completed",
+    );
+    screenshot["item"]["output"] = json!("");
+    screenshot["item"]["attachments"] = json!([
+        {
+            "type": "content",
+            "content_ref": "tool-img-1",
+            "name": "image.png",
+            "media_type": "image/png",
+            "size": 348_160,
+            "dimensions": { "width": 1512, "height": 982 },
+        },
+        {
+            "type": "left_out",
+            "media_type": "image/png",
+            "size": MAX_ATTACHMENT_LEN as u64 + 1024 * 1024,
+        },
+        {
+            "type": "left_out",
+            "media_type": "image/png",
+            "size": 409_600,
+        },
+    ]);
+    log.append([started(), screenshot]);
+    answer_with_attachments(
+        &steady,
+        CWD,
+        THREAD,
+        vec![("tool-img-1", Ok("/data/blobs/tool-img-1.png"))],
+    );
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    driver.save_config("conversation.tools = 'list'");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('G'));
+
+    // Collapsed call stays one row until opened.
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Image 1 · PNG · 1512×982 · 340 KB");
+    assert_shows(&driver, "Image 2 · PNG · 11 MB · not stored (over 10 MiB)");
+    assert_shows(&driver, "Image 3 · PNG · 400 KB · not stored");
+    assert_hides(&driver, "Image 3 · PNG · 400 KB · not stored (over 10 MiB)");
+    assert_hides(&driver, "No output");
+    assert_hides(&driver, "image.png");
+    assert_pages!(driver, "tool_images");
+
+    // Clicking the stored image requests its path and opens it.
+    click_on(&mut driver, "Image 1 · PNG · 1512×982 · 340 KB");
+    wait_for_response(&mut driver);
+    assert_eq!(
+        driver.opened_paths(),
+        [PathBuf::from("/data/blobs/tool-img-1.png")]
+    );
+
+    // Clicking a left-out image does nothing.
+    let before = steady.requests().len();
+    click_on(&mut driver, "Image 2 · PNG · 11 MB");
+    assert_eq!(steady.requests().len(), before);
+
+    // Enter on the open call with one stored image opens it directly.
+    driver.key(KeyCode::Enter);
+    wait_for_response(&mut driver);
+    assert_eq!(
+        driver.opened_paths(),
+        [
+            PathBuf::from("/data/blobs/tool-img-1.png"),
+            PathBuf::from("/data/blobs/tool-img-1.png"),
+        ]
+    );
+}
+
+#[test]
+fn markdown_local_images_read_in_place_and_urls_stay_links() {
+    let scratch = Scratch::new("md-images");
+    let out = scratch.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let chart = out.join("chart.png");
+    let bytes = png_header(320, 200);
+    let size = bytes.len();
+    fs::write(&chart, &bytes).unwrap();
+    let cwd = scratch.root.to_str().unwrap();
+
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let reply = "Here is the output:\n\n\
+                 ![chart](out/chart.png)\n\n\
+                 ![missing chart](out/missing.png)\n\n\
+                 ![remote](https://example.com/pic.png)\n\n\
+                 [![badge](out/badge.png)](https://example.com/ci)";
+    log.append([text("a1", "assistant_message", reply)]);
+    answer(&steady, vec![a_thread(THREAD, cwd, Some("Charts"))]);
+    let mut driver = AppDriver::new(SteadTui::new(cwd), steady.client());
+    driver.wait_for(is_snapshot);
+
+    let expected_chart = format!("chart · PNG · 320×200 · {size} B");
+    assert_shows(&driver, &expected_chart);
+    assert_shows(&driver, "missing chart · missing (out/missing.png)");
+    assert!(
+        driver.links().contains(&(
+            "remote".to_owned(),
+            "https://example.com/pic.png".to_owned()
+        )),
+        "{:?}",
+        driver.links()
+    );
+    assert!(
+        driver
+            .links()
+            .contains(&("badge".to_owned(), "https://example.com/ci".to_owned())),
+        "{:?}",
+        driver.links()
+    );
+    assert_pages!(driver, "markdown_images");
+
+    // Opening reads the file where it is, with no AttachmentPath request and no copy.
+    let before = steady.requests().len();
+    click_on(&mut driver, &expected_chart);
+    assert_eq!(steady.requests().len(), before);
+    assert_eq!(driver.opened_paths(), [chart.clone()]);
+
+    // Enter on the assistant message opens the one found local image directly.
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    assert_eq!(steady.requests().len(), before);
+    assert_eq!(driver.opened_paths(), [chart.clone(), chart]);
+}
+
+#[test]
+fn opening_over_ssh_copies_path_and_announces_it() {
+    let scratch = Scratch::new("ssh-images");
+    let chart = scratch.root.join("chart.png");
+    fs::write(&chart, png_header(100, 50)).unwrap();
+    let cwd = scratch.root.to_str().unwrap();
+
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut message = user("m1", "Look");
+    message["item"]["attachments"] = json!([{
+        "type": "content",
+        "content_ref": "img-ref",
+        "name": "shot.png",
+        "media_type": "image/png",
+        "size": 1024,
+    }]);
+    log.append([
+        read(message),
+        text("a1", "assistant_message", "![chart](chart.png)"),
+    ]);
+    answer_with_attachments(
+        &steady,
+        cwd,
+        THREAD,
+        vec![("img-ref", Ok("/remote/blobs/shot.png"))],
+    );
+    let mut driver = AppDriver::new(SteadTui::new(cwd).over_ssh(), steady.client());
+    driver.wait_for(is_snapshot);
+
+    click_on(&mut driver, "Image 1 · PNG · 1 KB");
+    wait_for_response(&mut driver);
+    assert!(driver.opened_paths().is_empty());
+    assert_eq!(driver.copied(), ["/remote/blobs/shot.png"]);
+    assert_shows(&driver, "Over SSH, copied /remote/blobs/shot.png");
+
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    assert!(driver.opened_paths().is_empty());
+    let expected = chart.to_string_lossy().into_owned();
+    assert_eq!(
+        driver.copied(),
+        ["/remote/blobs/shot.png", expected.as_str()]
+    );
+    assert_shows(&driver, "Over SSH, copied ");
 }
