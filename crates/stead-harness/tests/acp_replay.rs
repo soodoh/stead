@@ -288,6 +288,20 @@ fn each_recorded_scenario_shows_what_it_was_recorded_for() {
                     "{name}"
                 );
                 assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::Notice { .. })),
+                    "{name}: unexpected Notice during rewind/fork"
+                );
+                assert!(
+                    transcript.records.iter().any(|record| matches!(
+                        record,
+                        replay::Record::Stdin(line)
+                            if String::from_utf8_lossy(line).contains(r#""method":"session/rewind""#)
+                    )),
+                    "{name}: missing session/rewind request on wire"
+                );
+                assert!(
                     events.iter().any(|e| matches!(
                         e.kind,
                         EventKind::SessionSwitched {

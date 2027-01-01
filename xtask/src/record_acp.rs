@@ -435,7 +435,7 @@ pub fn scrub_transcript(
     Ok(replace_init_version(&scrubbed))
 }
 
-fn replace_init_version(transcript: &str) -> String {
+pub(crate) fn replace_init_version(transcript: &str) -> String {
     let needle = concat!("\"version\":\"", env!("CARGO_PKG_VERSION"), "\"");
     transcript
         .lines()

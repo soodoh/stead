@@ -47,27 +47,29 @@ struct Scenario {
     processes: &'static [&'static [Step]],
 }
 
+struct PromptStep {
+    text: &'static str,
+    approvals: &'static [&'static str],
+    answers: &'static [(&'static str, &'static [&'static str], Option<&'static str>)],
+    /// When set, sends this steer prompt as soon as a tool call starts.
+    steer_on_tool: Option<&'static str>,
+    /// Wait for a promptless wake Turn to finish after the prompt Turn.
+    wait_for_wake: bool,
+}
+
 enum Step {
-    Prompt {
-        text: &'static str,
-        approvals: &'static [&'static str],
-        answers: &'static [(&'static str, &'static [&'static str], Option<&'static str>)],
-        /// When set, sends this steer prompt as soon as a tool call starts.
-        steer_on_tool: Option<&'static str>,
-        /// Wait for a promptless wake Turn to finish after the prompt Turn.
-        wait_for_wake: bool,
-    },
+    Prompt(PromptStep),
     Fork,
 }
 
 const fn prompt(text: &'static str) -> Step {
-    Step::Prompt {
+    Step::Prompt(PromptStep {
         text,
         approvals: &[],
         answers: &[],
         steer_on_tool: None,
         wait_for_wake: false,
-    }
+    })
 }
 
 const SCENARIOS: &[Scenario] = &[
@@ -75,48 +77,48 @@ const SCENARIOS: &[Scenario] = &[
         name: "streaming",
         replies: streaming_replies,
         processes: &[&[
-            Step::Prompt {
+            Step::Prompt(PromptStep {
                 text: "Run echo hi and reply",
                 approvals: &["allow"],
                 answers: &[],
                 steer_on_tool: None,
                 wait_for_wake: false,
-            },
+            }),
             prompt("Reply with ok"),
         ]],
     },
     Scenario {
         name: "approvals",
         replies: approvals_replies,
-        processes: &[&[Step::Prompt {
+        processes: &[&[Step::Prompt(PromptStep {
             text: "Create one.txt and two.txt",
             approvals: &["allow", "deny"],
             answers: &[],
             steer_on_tool: None,
             wait_for_wake: false,
-        }]],
+        })]],
     },
     Scenario {
         name: "questions",
         replies: questions_replies,
-        processes: &[&[Step::Prompt {
+        processes: &[&[Step::Prompt(PromptStep {
             text: "Ask me two questions",
             approvals: &[],
             answers: &[("q1", &["1"], Some("custom")), ("q2", &["1", "2"], None)],
             steer_on_tool: None,
             wait_for_wake: false,
-        }]],
+        })]],
     },
     Scenario {
         name: "steer",
         replies: steer_replies,
-        processes: &[&[Step::Prompt {
+        processes: &[&[Step::Prompt(PromptStep {
             text: "Run a slow command",
             approvals: &["allow"],
             answers: &[],
             steer_on_tool: Some("Also say heron"),
             wait_for_wake: false,
-        }]],
+        })]],
     },
     Scenario {
         name: "subagents",
@@ -131,13 +133,13 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "wake",
         replies: wake_replies,
-        processes: &[&[Step::Prompt {
+        processes: &[&[Step::Prompt(PromptStep {
             text: "Start a daemon command",
             approvals: &["allow"],
             answers: &[],
             steer_on_tool: None,
             wait_for_wake: true,
-        }]],
+        })]],
     },
 ];
 
@@ -432,24 +434,10 @@ fn record_with_copy(
         session_id = Some(rec.wait_ready()?);
         for step in start_steps {
             match step {
-                Step::Prompt {
-                    text,
-                    approvals,
-                    answers,
-                    steer_on_tool,
-                    wait_for_wake,
-                } => {
+                Step::Prompt(spec) => {
                     cmd_seq += 1;
                     let id = CommandId::new(format!("cmd-{cmd_seq}"));
-                    rec.run_prompt(
-                        id,
-                        text,
-                        approvals,
-                        answers,
-                        *steer_on_tool,
-                        *wait_for_wake,
-                        &mut cmd_seq,
-                    )?;
+                    rec.run_prompt(id, spec, &mut cmd_seq)?;
                 }
                 Step::Fork => return Err("Fork must start a process".to_owned()),
             }
@@ -482,19 +470,7 @@ fn scrub_transcript(transcript: &str, scratch: &Path, model_url: &str) -> Result
         is_path: false,
     });
     let scrubbed = scrub::transcript(transcript, &literals)?;
-    let needle = concat!("\"version\":\"", env!("CARGO_PKG_VERSION"), "\"");
-    Ok(scrubbed
-        .lines()
-        .map(|line| {
-            if line.starts_with("{\"stdin\":") && line.contains("\"method\":\"initialize\"") {
-                line.replacen(needle, "\"version\":\"$VERSION\"", 1)
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + if scrubbed.ends_with('\n') { "\n" } else { "" })
+    Ok(crate::record_acp::replace_init_version(&scrubbed))
 }
 
 struct Recording<'a> {
@@ -591,23 +567,15 @@ impl<'a> Recording<'a> {
         self.drain()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "keeps prompt scenario options explicit without a one-off config struct"
-    )]
     fn run_prompt(
         &mut self,
         id: CommandId,
-        text: &str,
-        approvals: &[&str],
-        answers: &[(&str, &[&str], Option<&str>)],
-        steer_on_tool: Option<&str>,
-        wait_for_wake: bool,
+        spec: &PromptStep,
         cmd_seq: &mut usize,
     ) -> Result<(), String> {
-        let mut events = self.send(Command::prompt(id, vec![ContentBlock::text(text)]))?;
-        let mut approvals = approvals.iter();
-        let mut pending_steer = steer_on_tool;
+        let mut events = self.send(Command::prompt(id, vec![ContentBlock::text(spec.text)]))?;
+        let mut approvals = spec.approvals.iter();
+        let mut pending_steer = spec.steer_on_tool;
         let mut saw_turn_end = false;
         loop {
             for event in events {
@@ -639,7 +607,8 @@ impl<'a> Recording<'a> {
                         ))?;
                     }
                     EventKind::QuestionAsked { request_id, .. } => {
-                        let question_answers = answers
+                        let question_answers = spec
+                            .answers
                             .iter()
                             .map(|(qid, selected, text)| QuestionAnswer {
                                 question_id: QuestionId::new(*qid),
@@ -661,7 +630,7 @@ impl<'a> Recording<'a> {
                     } => {
                         if !saw_turn_end {
                             saw_turn_end = true;
-                            if !wait_for_wake {
+                            if !spec.wait_for_wake {
                                 return Ok(());
                             }
                         } else {

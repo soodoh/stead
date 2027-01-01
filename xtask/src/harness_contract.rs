@@ -66,7 +66,10 @@ impl ContractHarness {
     }
 
     fn requires_turn_usage(self) -> bool {
-        matches!(self, Self::Claude | Self::Pi | Self::ClaudeAgentAcp)
+        matches!(
+            self,
+            Self::Claude | Self::Pi | Self::Agy | Self::ClaudeAgentAcp
+        )
     }
 }
 
@@ -101,26 +104,48 @@ pub fn parse_args(args: &[&str]) -> Result<ContractArgs, String> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionStatus {
+    Tested,
+    OutsideRange,
+    Untested,
+    Unparseable,
+    Unknown,
+}
+
+impl VersionStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tested => "tested",
+            Self::OutsideRange => "outside_range",
+            Self::Untested => "untested",
+            Self::Unparseable => "unparseable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct HarnessResult {
     pub harness: String,
     pub passed: bool,
     pub version: Option<String>,
-    pub version_status: String,
+    pub version_status: VersionStatus,
     pub elapsed_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-fn version_status(version: Option<&str>, tested: &TestedVersionRange) -> &'static str {
+fn version_status(version: Option<&str>, tested: &TestedVersionRange) -> VersionStatus {
     let Some(version) = version else {
-        return "unknown";
+        return VersionStatus::Unknown;
     };
     match tested.check_str(version) {
-        VersionCheck::Tested => "tested",
-        VersionCheck::OutsideRange => "outside_range",
-        VersionCheck::Untested => "untested",
-        VersionCheck::Unparseable => "unparseable",
+        VersionCheck::Tested => VersionStatus::Tested,
+        VersionCheck::OutsideRange => VersionStatus::OutsideRange,
+        VersionCheck::Untested => VersionStatus::Untested,
+        VersionCheck::Unparseable => VersionStatus::Unparseable,
     }
 }
 
@@ -174,7 +199,12 @@ pub fn format_report(results: &[HarnessResult]) -> String {
         let detail = row.error.as_deref().unwrap_or("");
         out.push_str(&format!(
             "{:<17} {:<7} {:<12} {:<14} {:<7} {}\n",
-            row.harness, status, version, row.version_status, row.elapsed_ms, detail
+            row.harness,
+            status,
+            version,
+            row.version_status.as_str(),
+            row.elapsed_ms,
+            detail
         ));
     }
     if let Ok(json) = serde_json::to_string(results) {
@@ -208,10 +238,10 @@ fn run_one(harness: ContractHarness) -> HarnessResult {
         ContractHarness::Claude => run_claude(),
         ContractHarness::Pi => run_pi(),
         ContractHarness::Agy => run_agy(),
-        ContractHarness::PiAcp => run_acp("pi-acp"),
-        ContractHarness::ClaudeAgentAcp => run_acp("claude-agent-acp"),
+        ContractHarness::PiAcp => run_acp(ContractHarness::PiAcp),
+        ContractHarness::ClaudeAgentAcp => run_acp(ContractHarness::ClaudeAgentAcp),
     };
-    let status = version_status(version.as_deref(), &tested).to_owned();
+    let status = version_status(version.as_deref(), &tested);
     let (passed, error) = match outcome {
         Ok(()) => (true, None),
         Err(err) => (false, Some(err)),
@@ -329,8 +359,13 @@ fn run_agy() -> (Option<String>, TestedVersionRange, Result<(), String>) {
             return (None, tested, Err(err));
         }
     };
+    let tmp = scratch.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
     let mut cmd = Process::new(&copied);
+    // Keep HOME inherited for live auth, and put scratch in TMPDIR so kill_marked_processes
+    // matches daemon descendants spawned in separate sessions.
     cmd.args(["acp", "--process-per-session"])
+        .env("TMPDIR", &tmp)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .current_dir(&work)
         .stdin(Stdio::piped())
@@ -343,11 +378,7 @@ fn run_agy() -> (Option<String>, TestedVersionRange, Result<(), String>) {
     (version, tested, res)
 }
 
-fn run_acp(binary: &str) -> (Option<String>, TestedVersionRange, Result<(), String>) {
-    let harness = match binary {
-        "pi-acp" => ContractHarness::PiAcp,
-        _ => ContractHarness::ClaudeAgentAcp,
-    };
+fn run_acp(harness: ContractHarness) -> (Option<String>, TestedVersionRange, Result<(), String>) {
     let scratch = match record::scratch_dir() {
         Ok(dir) => dir,
         Err(err) => return (None, TestedVersionRange::Untested, Err(err)),
@@ -360,7 +391,7 @@ fn run_acp(binary: &str) -> (Option<String>, TestedVersionRange, Result<(), Stri
         }
     };
     let tested = adapter.tested_versions();
-    let mut cmd = Process::new(binary);
+    let mut cmd = Process::new(harness.id());
     cmd.current_dir(&scratch)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -489,8 +520,8 @@ mod tests {
     use stead_harness::event::{Event, EventKind, NativeSessionId, TurnCause, TurnOutcome};
 
     use super::{
-        ContractArgs, ContractHarness, HarnessResult, USAGE, format_report, parse_args,
-        verify_turn_events, version_status,
+        ContractArgs, ContractHarness, HarnessResult, USAGE, VersionStatus, format_report,
+        parse_args, verify_turn_events, version_status,
     };
 
     #[test]
@@ -527,13 +558,19 @@ mod tests {
             HarnessVersion::new(1, 6, 4),
         )
         .unwrap();
-        assert_eq!(version_status(Some("1.6.4"), &range), "tested");
-        assert_eq!(version_status(Some("1.7.0"), &range), "outside_range");
-        assert_eq!(version_status(Some("nightly"), &range), "unparseable");
-        assert_eq!(version_status(None, &range), "unknown");
+        assert_eq!(version_status(Some("1.6.4"), &range), VersionStatus::Tested);
+        assert_eq!(
+            version_status(Some("1.7.0"), &range),
+            VersionStatus::OutsideRange
+        );
+        assert_eq!(
+            version_status(Some("nightly"), &range),
+            VersionStatus::Unparseable
+        );
+        assert_eq!(version_status(None, &range), VersionStatus::Unknown);
         assert_eq!(
             version_status(Some("0.0.36"), &TestedVersionRange::Untested),
-            "untested"
+            VersionStatus::Untested
         );
     }
 
@@ -577,6 +614,11 @@ mod tests {
                 .unwrap_err()
                 .contains("TurnUsage")
         );
+        assert!(
+            verify_turn_events(ContractHarness::Agy, &completed_turn(false))
+                .unwrap_err()
+                .contains("TurnUsage")
+        );
         assert!(verify_turn_events(ContractHarness::PiAcp, &completed_turn(false)).is_ok());
     }
 
@@ -586,7 +628,7 @@ mod tests {
             harness: "pi-acp".to_owned(),
             passed: true,
             version: Some("0.0.36".to_owned()),
-            version_status: "untested".to_owned(),
+            version_status: VersionStatus::Untested,
             elapsed_ms: 420,
             error: None,
         }]);
@@ -594,5 +636,9 @@ mod tests {
         assert!(report.contains("pi-acp"), "{report}");
         assert!(report.contains("CONTRACT_JSON="), "{report}");
         assert!(report.contains(r#""version":"0.0.36""#), "{report}");
+        assert!(
+            report.contains(r#""version_status":"untested""#),
+            "{report}"
+        );
     }
 }
