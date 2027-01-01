@@ -885,7 +885,7 @@ pub fn set_instructions_fingerprint(
 pub fn set_process_instructions_fingerprint(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
-    fingerprint: Option<&str>,
+    fingerprint: &str,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(current!(
         "UPDATE harness_sessions SET process_instructions_fingerprint = ?2"

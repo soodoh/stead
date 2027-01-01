@@ -204,13 +204,13 @@ pub fn fork(
         let copied_id = ItemId::new(fresh_id(now)?.to_string());
         if keep_anchors
             && orig.session_index == fork_session_index
-            && let Some(pi) = &parent_prompt_instructions
-            && pi.item_id.as_ref() == Some(&orig.id)
+            && let Some(delivered) = &parent_prompt_instructions
+            && delivered.item_id.as_ref() == Some(&orig.id)
         {
             copied_prompt_instructions = Some(PromptInstructions {
-                fingerprint: pi.fingerprint.clone(),
+                fingerprint: delivered.fingerprint.clone(),
                 item_id: Some(copied_id.clone()),
-                anchor: pi.anchor.clone(),
+                anchor: delivered.anchor.clone(),
             });
         }
         let copied = Item {

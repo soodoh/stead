@@ -384,25 +384,18 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         let Some(target) = params.get("cursorId").and_then(Value::as_str) else {
             return self.respond_error(id, -32602, "missing cursorId");
         };
-        if let Some(msg_id) = target.strip_prefix("before-") {
-            let Some(pos) = self
-                .history
-                .iter()
-                .position(|h| h.get("messageId").and_then(Value::as_str) == Some(msg_id))
-            else {
-                return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
-            };
-            self.history.truncate(pos);
-        } else {
-            let Some(pos) = self
-                .history
-                .iter()
-                .position(|h| h.get("messageId").and_then(Value::as_str) == Some(target))
-            else {
-                return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
-            };
-            self.history.truncate(pos + 1);
-        }
+        let (msg_id, keep_target) = match target.strip_prefix("before-") {
+            Some(msg_id) => (msg_id, false),
+            None => (target, true),
+        };
+        let Some(pos) = self
+            .history
+            .iter()
+            .position(|h| h.get("messageId").and_then(Value::as_str) == Some(msg_id))
+        else {
+            return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
+        };
+        self.history.truncate(pos + usize::from(keep_target));
         self.persist_state()?;
         if self.version == AcpVersion::V2 {
             self.emit_update(json!({

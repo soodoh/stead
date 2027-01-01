@@ -106,6 +106,17 @@ fn strips_standalone_and_concatenated_trailing_prompt_blocks() {
     ];
     strip_prompt_block(&mut chunks);
     assert_eq!(chunks, vec![ContentBlock::text("Hello")]);
+
+    // Split inside `</stead_instructions>` itself, plus a trailing empty chunk.
+    let tag_split = wrapped.len() - "instructions>".len();
+    let mut tag_chunks = vec![
+        ContentBlock::text("Hello"),
+        ContentBlock::text(&wrapped[..tag_split]),
+        ContentBlock::text(&wrapped[tag_split..]),
+        ContentBlock::text(""),
+    ];
+    strip_prompt_block(&mut tag_chunks);
+    assert_eq!(tag_chunks, vec![ContentBlock::text("Hello")]);
 }
 
 #[test]

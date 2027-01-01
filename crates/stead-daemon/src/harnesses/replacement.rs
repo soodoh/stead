@@ -48,11 +48,19 @@ pub struct RunsWith {
     pub access_level: AccessLevel,
     /// Whether it is in plan mode.
     pub plan_mode: bool,
+    /// Fingerprint of Stead's fixed instructions text when enabled on the profile (`None` when
+    /// disabled or when started by a Steady that predates Stead's instructions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl RunsWith {
     /// What `thread` is to run with under `profile`, which is its profile.
     pub fn of(thread: &Thread, profile: &HarnessProfile) -> Self {
+        let instructions = profile.settings.instructions.stead.then(|| {
+            let text = stead_harness::instructions::build();
+            stead_harness::instructions::fingerprint(Some(&text))
+        });
         Self {
             profile: profile.slug.clone(),
             settings: profile.fingerprint(),
@@ -61,6 +69,7 @@ impl RunsWith {
             model_options: thread.model_options.clone(),
             access_level: thread.access_level,
             plan_mode: thread.plan_mode,
+            instructions,
         }
     }
 }
@@ -115,13 +124,14 @@ impl Replacement {
 }
 
 /// Whether the only difference between `runs_with` and `wanted` is the profile's settings
-/// fingerprint.
+/// fingerprint or Stead's instructions text fingerprint.
 fn is_settings_only(runs_with: Option<&RunsWith>, wanted: Option<&RunsWith>) -> bool {
     matches!(
         (runs_with, wanted),
         (Some(runs_with), Some(wanted))
             if runs_with.profile == wanted.profile
-                && runs_with.settings != wanted.settings
+                && (runs_with.settings != wanted.settings
+                    || runs_with.instructions != wanted.instructions)
                 && runs_with.model == wanted.model
                 && runs_with.effort == wanted.effort
                 && runs_with.model_options == wanted.model_options
@@ -370,6 +380,7 @@ mod tests {
             model_options: BTreeMap::new(),
             access_level: AccessLevel::FullAccess,
             plan_mode: false,
+            instructions: Some("i1".to_owned()),
         };
         let change = |change: fn(&mut RunsWith)| {
             let mut changed = runs_with.clone();
@@ -414,6 +425,7 @@ mod tests {
             }),
             change(|it| it.access_level = AccessLevel::Supervised),
             change(|it| it.plan_mode = true),
+            change(|it| it.instructions = Some("i2".to_owned())),
         ] {
             let wanted = Some(&wanted);
             assert_eq!(decide(wanted, false, false, &idle, &[]), Replacement::Now);
@@ -480,6 +492,7 @@ mod tests {
             model_options: BTreeMap::new(),
             access_level: AccessLevel::FullAccess,
             plan_mode: false,
+            instructions: Some("i1".to_owned()),
         };
         let mut settings_changed = runs_with.clone();
         settings_changed.settings = "f2".to_owned();

@@ -6541,3 +6541,100 @@ fn prompt_borne_instructions_roll_back_on_refusal_and_rearm_on_v1_compaction() {
         ])
     );
 }
+
+#[test]
+fn prompt_borne_instructions_are_not_double_sent_after_later_rewind_past_cursor_window() {
+    let stead = stead_harness::instructions::build();
+    let wrapped = stead_harness::instructions::wrap_prompt_block(&stead);
+
+    let mut adapter = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_instructions(&stead);
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(&open, &json!({"sessionId": "sess-1"}))],
+    );
+    let _ = events(&mut adapter);
+
+    // Deliver instructions on message m-0.
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-0"), "Initial"));
+    let req = drain(&mut adapter).writes[0].1.clone();
+    assert_eq!(
+        req["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "Initial"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+    feed(
+        &mut adapter,
+        &[
+            result(&req, &json!({"messageId": "m-0"})),
+            update(&json!({"sessionUpdate": "state_update", "state": "running"})),
+            update(&json!({
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+            })),
+        ],
+    );
+    let _ = events(&mut adapter);
+
+    // Push >512 agent messages so m-0 ages off the front of Cursors::timeline.
+    let mut updates = Vec::new();
+    for i in 1..=520 {
+        let id = format!("a-{i}");
+        updates.push(update(&json!({
+            "sessionUpdate": "agent_message",
+            "messageId": id,
+            "content": [{"type": "text", "text": "ok"}],
+        })));
+    }
+    updates.push(update(&json!({
+        "sessionUpdate": "cursor_update",
+        "cursorId": "cur-519",
+        "anchor": {"type": "agent_message", "messageId": "a-519", "position": "after"},
+        "capabilities": {"rewind": {}},
+    })));
+    feed(&mut adapter, &updates);
+    let _ = events(&mut adapter);
+
+    // Rewinding to a known recent cursor (after m-0) keeps delivery and must NOT resend.
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "session_rewound",
+            "cursorId": "cur-519",
+        }))],
+    );
+    let _ = events(&mut adapter);
+
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-1"), "Later"));
+    assert_eq!(
+        drain(&mut adapter).writes[0].1["params"]["prompt"],
+        json!([{"type": "text", "text": "Later"}])
+    );
+
+    // Rewinding to an unknown older cursor (before the 512-entry window) clears delivery so the
+    // next prompt resends.
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "session_rewound",
+            "cursorId": "cur-ancient",
+        }))],
+    );
+    let _ = events(&mut adapter);
+
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "After ancient"));
+    assert_eq!(
+        drain(&mut adapter).writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "After ancient"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+}

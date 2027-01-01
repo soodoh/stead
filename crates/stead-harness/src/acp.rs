@@ -227,36 +227,105 @@ pub struct AcpAdapter {
     outputs: VecDeque<AdapterOutput>,
 }
 
+/// Prompt-borne `<stead_instructions>` that the agent has already received in this session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DeliveredPromptInstructions {
+    fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+}
+
+/// Prompt-borne `<stead_instructions>` carried on a `session/prompt` request awaiting confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InFlightPromptInstructions {
+    command_id: CommandId,
+    fingerprint: String,
+}
+
 /// Tracks prompt-borne `<stead_instructions>` delivery on ACP agents without native
 /// `Capability::SystemPrompt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct PromptInstructionsState {
     #[serde(skip_serializing_if = "Option::is_none")]
-    delivered_fingerprint: Option<String>,
+    delivered: Option<DeliveredPromptInstructions>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    delivered_message_id: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    delivered_in_this_process: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    in_flight_command: Option<CommandId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    in_flight_fingerprint: Option<String>,
+    in_flight: Option<InFlightPromptInstructions>,
 }
 
 impl PromptInstructionsState {
     fn is_empty(&self) -> bool {
-        self.delivered_fingerprint.is_none()
-            && self.delivered_message_id.is_none()
-            && !self.delivered_in_this_process
-            && self.in_flight_command.is_none()
-            && self.in_flight_fingerprint.is_none()
+        self.delivered.is_none() && self.in_flight.is_none()
     }
 
-    fn clear_delivered(&mut self) {
-        self.delivered_fingerprint = None;
-        self.delivered_message_id = None;
-        self.delivered_in_this_process = false;
+    fn seed_delivered(&mut self, fingerprint: String, message_id: Option<String>) {
+        self.delivered = Some(DeliveredPromptInstructions {
+            fingerprint,
+            message_id,
+        });
+    }
+
+    fn delivered_message_id(&self) -> Option<&str> {
+        self.delivered
+            .as_ref()
+            .and_then(|delivered| delivered.message_id.as_deref())
+    }
+
+    fn needs_delivery(&self, fingerprint: &str) -> bool {
+        self.delivered
+            .as_ref()
+            .is_none_or(|delivered| delivered.fingerprint != fingerprint)
+            && self
+                .in_flight
+                .as_ref()
+                .is_none_or(|in_flight| in_flight.fingerprint != fingerprint)
+    }
+
+    fn mark_in_flight(&mut self, command_id: CommandId, fingerprint: String) {
+        self.in_flight = Some(InFlightPromptInstructions {
+            command_id,
+            fingerprint,
+        });
+    }
+
+    fn confirm(&mut self, command_id: &CommandId, message_id: Option<&str>) -> Option<String> {
+        if self.in_flight.as_ref().map(|entry| &entry.command_id) != Some(command_id) {
+            return None;
+        }
+        let in_flight = self.in_flight.take()?;
+        self.delivered = Some(DeliveredPromptInstructions {
+            fingerprint: in_flight.fingerprint.clone(),
+            message_id: message_id.map(str::to_owned),
+        });
+        Some(in_flight.fingerprint)
+    }
+
+    fn rollback(&mut self, command_id: &CommandId) {
+        if self.in_flight.as_ref().map(|entry| &entry.command_id) == Some(command_id) {
+            self.in_flight = None;
+        }
+    }
+
+    fn on_compacted(&mut self) {
+        self.delivered = None;
+    }
+
+    /// Updates delivered state after a Rewind. If the delivered message was inside the active
+    /// cursor timeline before the rewind, it survives iff it is still in the timeline afterward.
+    /// Otherwise (it either came from an earlier process or aged off the front of the bounded
+    /// timeline), it survives iff the rewind target was a known cursor strictly newer than it.
+    fn on_rewound(&mut self, was_in_timeline: bool, still_in_timeline: bool, known_cursor: bool) {
+        if self.delivered.is_none() {
+            return;
+        }
+        let kept = if was_in_timeline {
+            still_in_timeline
+        } else {
+            known_cursor
+        };
+        if !kept {
+            self.delivered = None;
+        }
     }
 }
 
@@ -579,9 +648,8 @@ impl AcpAdapter {
         fingerprint: impl Into<String>,
         message_id: Option<String>,
     ) -> Self {
-        self.prompt_instructions.delivered_fingerprint = Some(fingerprint.into());
-        self.prompt_instructions.delivered_message_id = message_id;
-        self.prompt_instructions.delivered_in_this_process = false;
+        self.prompt_instructions
+            .seed_delivered(fingerprint.into(), message_id);
         self
     }
 
@@ -1656,10 +1724,7 @@ impl AcpAdapter {
             return (Cow::Borrowed(content), None);
         }
         let fingerprint = instructions::fingerprint(Some(text));
-        if self.prompt_instructions.delivered_fingerprint.as_deref() == Some(fingerprint.as_str())
-            || self.prompt_instructions.in_flight_fingerprint.as_deref()
-                == Some(fingerprint.as_str())
-        {
+        if !self.prompt_instructions.needs_delivery(&fingerprint) {
             return (Cow::Borrowed(content), None);
         }
         let mut wire = Vec::with_capacity(content.len() + 1);
@@ -1669,16 +1734,9 @@ impl AcpAdapter {
     }
 
     fn confirm_prompt_instructions(&mut self, command_id: &CommandId, message_id: Option<&str>) {
-        if self.prompt_instructions.in_flight_command.as_ref() != Some(command_id) {
-            return;
-        }
-        self.prompt_instructions.in_flight_command = None;
-        let Some(fingerprint) = self.prompt_instructions.in_flight_fingerprint.take() else {
+        let Some(fingerprint) = self.prompt_instructions.confirm(command_id, message_id) else {
             return;
         };
-        self.prompt_instructions.delivered_fingerprint = Some(fingerprint.clone());
-        self.prompt_instructions.delivered_message_id = message_id.map(str::to_owned);
-        self.prompt_instructions.delivered_in_this_process = true;
         let mut event = Event::new(EventKind::PromptInstructionsDelivered {
             command_id: command_id.clone(),
             fingerprint,
@@ -1690,10 +1748,16 @@ impl AcpAdapter {
     }
 
     fn rollback_prompt_instructions(&mut self, command_id: &CommandId) {
-        if self.prompt_instructions.in_flight_command.as_ref() == Some(command_id) {
-            self.prompt_instructions.in_flight_command = None;
-            self.prompt_instructions.in_flight_fingerprint = None;
+        self.prompt_instructions.rollback(command_id);
+    }
+
+    fn settle_unreported_prompt(&mut self, prompt: Prompt, outcome: &TurnOutcome) {
+        if *outcome == TurnOutcome::Completed {
+            self.confirm_prompt_instructions(&prompt.command_id, None);
+        } else {
+            self.rollback_prompt_instructions(&prompt.command_id);
         }
+        self.report_prompt(prompt, None);
     }
 
     /// Sends a user message.
@@ -1715,8 +1779,8 @@ impl AcpAdapter {
             Ok(message) => {
                 self.is_cancelled = false;
                 if let Some(fingerprint) = pending_fp {
-                    self.prompt_instructions.in_flight_command = Some(command_id.clone());
-                    self.prompt_instructions.in_flight_fingerprint = Some(fingerprint);
+                    self.prompt_instructions
+                        .mark_in_flight(command_id.clone(), fingerprint);
                 }
                 self.in_flight.push(prompt);
                 self.open_prompts.push(command_id.clone());
@@ -1815,12 +1879,7 @@ impl AcpAdapter {
                         self.start_turn();
                     }
                     if let Some(prompt) = unreported {
-                        if outcome == TurnOutcome::Completed {
-                            self.confirm_prompt_instructions(&prompt.command_id, None);
-                        } else {
-                            self.rollback_prompt_instructions(&prompt.command_id);
-                        }
-                        self.report_prompt(prompt, None);
+                        self.settle_unreported_prompt(prompt, &outcome);
                     }
                     if let Some(usage) = usage {
                         self.meter.report(usage);
@@ -1905,12 +1964,7 @@ impl AcpAdapter {
             self.start_turn();
         }
         if let Some(prompt) = unreported {
-            if outcome == TurnOutcome::Completed {
-                self.confirm_prompt_instructions(&prompt.command_id, None);
-            } else {
-                self.rollback_prompt_instructions(&prompt.command_id);
-            }
-            self.report_prompt(prompt, None);
+            self.settle_unreported_prompt(prompt, &outcome);
         }
         self.finish_turn(Ending::unspecified(outcome, usage));
     }
@@ -2279,20 +2333,20 @@ impl AcpAdapter {
             }
             Update::Rewound { cursor_id } => {
                 self.transcribe(Transcript::close_text);
+                let was_in_timeline = self
+                    .prompt_instructions
+                    .delivered_message_id()
+                    .is_some_and(|id| self.cursors.contains_user_message(id));
                 let known_cursor = self.cursors.rewound_to(&cursor_id);
-                if self.prompt_instructions.delivered_fingerprint.is_some() {
-                    let kept = if self.prompt_instructions.delivered_in_this_process {
-                        self.prompt_instructions
-                            .delivered_message_id
-                            .as_deref()
-                            .is_some_and(|id| self.cursors.contains_user_message(id))
-                    } else {
-                        known_cursor
-                    };
-                    if !kept {
-                        self.prompt_instructions.clear_delivered();
-                    }
-                }
+                let still_in_timeline = self
+                    .prompt_instructions
+                    .delivered_message_id()
+                    .is_some_and(|id| self.cursors.contains_user_message(id));
+                self.prompt_instructions.on_rewound(
+                    was_in_timeline,
+                    still_in_timeline,
+                    known_cursor,
+                );
                 let is_ours = |request: &Request| matches!(request, Request::Rewind);
                 if !self.connection.is_waiting_for(is_ours) {
                     let text = format!(
@@ -2306,7 +2360,7 @@ impl AcpAdapter {
             }
             Update::Compacted { id } => {
                 if self.completed_compactions.insert(id) {
-                    self.prompt_instructions.clear_delivered();
+                    self.prompt_instructions.on_compacted();
                     self.emit(Event::new(EventKind::Compacted));
                 }
             }

@@ -66,7 +66,7 @@ struct PendingClaim {
     opening_saves_session: bool,
     stead_mcp: SteadMcpState,
     session_instructions_fingerprint: Option<String>,
-    process_instructions_fingerprint: Option<String>,
+    process_instructions_fingerprint: String,
 }
 
 /// Whether `thread_id` still exists, is active (not archived), and wants a Harness process.
@@ -120,7 +120,7 @@ fn claim_slot(
     harness_sessions::set_process_instructions_fingerprint(
         tx,
         thread_id,
-        claim.process_instructions_fingerprint.as_deref(),
+        &claim.process_instructions_fingerprint,
     )?;
     match (&claim.stead_mcp, &current.stead_mcp) {
         (SteadMcpState::Disabled, _)
@@ -358,7 +358,7 @@ struct Built {
     /// Instructions fingerprint to persist on the session row when starting a new session.
     session_instructions_fingerprint: Option<String>,
     /// Effective instructions fingerprint the running process is launched with.
-    process_instructions_fingerprint: Option<String>,
+    process_instructions_fingerprint: String,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -644,7 +644,7 @@ fn prepare(
         }
         let session_instructions_fingerprint =
             (!is_existing).then(|| effective_instructions_fp.clone());
-        let process_instructions_fingerprint = Some(effective_instructions_fp);
+        let process_instructions_fingerprint = effective_instructions_fp;
         let request = HeadlessLaunchRequest {
             session: session.clone(),
             access_level,

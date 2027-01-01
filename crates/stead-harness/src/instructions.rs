@@ -126,16 +126,15 @@ pub fn strip_prompt_block(content: &mut Vec<ContentBlock>) {
         }
         return;
     }
-    if !text.ends_with(PROMPT_CLOSE_TAG) {
-        return;
-    }
     // Check whether a streaming echo split the single trailing block across contiguous trailing
-    // text chunks.
+    // text chunks (including splits inside `</stead_instructions>` or trailing empty text chunks).
     let mut run_start = content.len() - 1;
     while run_start > 0 && matches!(content[run_start - 1], ContentBlock::Text { .. }) {
         run_start -= 1;
     }
-    if run_start == content.len() - 1 {
+    if run_start == content.len() - 1
+        || !trailing_text_ends_with(&content[run_start..], PROMPT_CLOSE_TAG.as_bytes())
+    {
         return;
     }
     for k in (run_start..content.len() - 1).rev() {
@@ -155,4 +154,27 @@ pub fn strip_prompt_block(content: &mut Vec<ContentBlock>) {
             return;
         }
     }
+}
+
+/// Whether the concatenation of `blocks` (all [`ContentBlock::Text`]) ends with `suffix`.
+fn trailing_text_ends_with(blocks: &[ContentBlock], suffix: &[u8]) -> bool {
+    let mut need = suffix.len();
+    for block in blocks.iter().rev() {
+        let ContentBlock::Text { text } = block else {
+            return false;
+        };
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        let take = bytes.len().min(need);
+        if &bytes[bytes.len() - take..] != &suffix[need - take..need] {
+            return false;
+        }
+        need -= take;
+        if need == 0 {
+            return true;
+        }
+    }
+    false
 }
