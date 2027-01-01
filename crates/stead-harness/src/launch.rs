@@ -64,6 +64,25 @@ pub struct LaunchProfile {
     pub gcp_location: Option<String>,
 }
 
+/// Stdio MCP server configuration Stead injects into a Harness session alongside the profile's
+/// own MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    /// MCP server name (for example `"stead"`).
+    pub name: String,
+    /// Absolute path to the executable (for example `steady`).
+    pub command: PathBuf,
+    /// Command-line arguments passed to `command` (for example `["mcp"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables for the MCP server process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Unprefixed tool names on this server that Stead pre-approves by name (never a wildcard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
+}
+
 /// Whether a headless launch starts a new Harness session, resumes an existing one or forks one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -131,6 +150,9 @@ pub struct HeadlessLaunchRequest {
     /// `None` when the caller has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<PathBuf>,
+    /// Optional stdio MCP server Stead injects alongside the profile's own MCP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<McpServerSpec>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -173,6 +195,7 @@ impl HeadlessLaunchRequest {
             effort: None,
             model_options: BTreeMap::new(),
             state_dir: None,
+            mcp_server: None,
             profile: LaunchProfile::default(),
         }
     }
@@ -215,6 +238,13 @@ impl HeadlessLaunchRequest {
     #[must_use]
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
         self.profile.home_dir = Some(home_dir.into());
+        self
+    }
+
+    /// Sets a stdio MCP server to inject alongside the profile's own MCP servers.
+    #[must_use]
+    pub fn with_mcp_server(mut self, mcp_server: McpServerSpec) -> Self {
+        self.mcp_server = Some(mcp_server);
         self
     }
 

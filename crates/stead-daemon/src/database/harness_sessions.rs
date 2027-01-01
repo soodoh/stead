@@ -67,8 +67,46 @@ pub struct HarnessSession {
     /// For a native Claude Fork, the seq of the last copied item whose anchor may still need
     /// translation once Claude writes the forked transcript on its first Turn.
     pub fork_anchor_limit: Option<u64>,
+    /// Whether Stead's injected MCP server is available to this Harness session.
+    pub stead_mcp: SteadMcpState,
     /// The process that runs it, unless that has ended.
     pub process: Option<SessionProcess>,
+}
+
+/// Whether Stead's injected MCP server is available to a Harness session, readable by Steady and
+/// workflow steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SteadMcpState {
+    /// No process has launched with Stead MCP tracking yet (or the session predates it).
+    #[default]
+    Unknown,
+    /// Stead MCP injection is turned off for this session (for example `mcp.stead = false`).
+    Disabled,
+    /// Stead injected its MCP server at launch and is waiting for the Harness to list tools.
+    Pending,
+    /// The Harness listed or called Stead's MCP tools.
+    Available,
+    /// The Harness rejected Stead's MCP server or finished its first Turn without listing tools.
+    Unavailable {
+        /// Why Stead's tools are not available.
+        reason: String,
+    },
+}
+
+impl SteadMcpState {
+    /// Whether the Harness has confirmed access to Stead's MCP tools.
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    /// Why Stead's MCP tools are unavailable, if they were rejected or never discovered.
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// How a Thread's Harness session started, other than its first.
@@ -291,10 +329,10 @@ pub fn follow_as(
         "INSERT INTO harness_sessions
          (thread_id, session_index, start, native_id, resumable, harness_version, capabilities,
           commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-          runs_with, process_replace_now, model_options)
+          runs_with, process_replace_now, model_options, stead_mcp)
          SELECT thread_id, session_index + 1, ?2, ?3, ?4, harness_version, capabilities,
              commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-             runs_with, process_replace_now, model_options
+             runs_with, process_replace_now, model_options, stead_mcp
          FROM harness_sessions"
     ))?
     .execute(params![
@@ -326,7 +364,7 @@ pub fn get(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
                  runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
-                 process_replace_now
+                 process_replace_now, stead_mcp
              FROM harness_sessions
              WHERE thread_id = ?1 AND session_index = ?2",
         )?
@@ -344,7 +382,7 @@ pub fn current_optional(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
                  runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
-                 process_replace_now
+                 process_replace_now, stead_mcp
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], decode_session)
@@ -380,6 +418,7 @@ fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
         last_anchor: json::get_optional(row, 8)?,
         pending_rewind: json::get_optional(row, 9)?,
         fork_anchor_limit: row.get::<_, Option<i64>>(15)?.map(thread_log::from_sql),
+        stead_mcp: json::get_optional::<SteadMcpState>(row, 18)?.unwrap_or_default(),
         process,
     })
 }
@@ -762,4 +801,27 @@ pub fn set_resumable(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Re
     tx.prepare_cached(current!("UPDATE harness_sessions SET resumable = 1"))?
         .execute([thread_id.as_str()])?;
     Ok(())
+}
+
+/// Records whether Stead's injected MCP server is available to a Thread's current Harness session.
+pub fn set_stead_mcp(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    state: &SteadMcpState,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!("UPDATE harness_sessions SET stead_mcp = ?2"))?
+        .execute(params![thread_id.as_str(), json::encode(state)?])?;
+    Ok(())
+}
+
+/// Reads whether Stead's injected MCP server is available to a Thread's current Harness session.
+pub fn stead_mcp(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<SteadMcpState> {
+    let state = connection
+        .prepare_cached(current!("SELECT stead_mcp FROM harness_sessions"))?
+        .query_row([thread_id.as_str()], |row| {
+            json::get_optional::<SteadMcpState>(row, 0)
+        })
+        .optional()?
+        .flatten();
+    Ok(state.unwrap_or_default())
 }

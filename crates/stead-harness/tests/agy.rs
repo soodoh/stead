@@ -26485,3 +26485,183 @@ fn late_transcript_only_interrupt_does_not_stop_nested_under_live_started_direct
         assert_nothing_runs(&mut adapter, &reader, &temp, &case);
     }
 }
+
+#[test]
+fn agy_pre_approves_only_steads_named_tools_and_asks_for_similar_names() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::new(),
+        pre_approved_tools: vec!["link".to_owned(), "thread_read".to_owned()],
+    };
+    let mut adapter = AgyAdapter::new(
+        Path::new("/work"),
+        HeadlessSession::New { session_id: None },
+    )
+    .unwrap()
+    .with_mcp_server(mcp);
+
+    let init = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": init[0]["id"],
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": { "loadSession": true },
+                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+                "authMethods": [],
+            }
+        }),
+    );
+    let open = drain_writes(&mut adapter);
+    assert_eq!(open[0]["method"], "session/new");
+    assert_eq!(open[0]["params"]["mcpServers"][0]["name"], "stead");
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": open[0]["id"],
+            "result": { "sessionId": "s1" }
+        }),
+    );
+    let _ = drain_events(&mut adapter);
+
+    let ask = |adapter: &mut AgyAdapter, rpc_id: &str, call_id: &str, name: &str, input: Value| {
+        feed_json(
+            adapter,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {
+                        "toolCallId": call_id,
+                        "name": name,
+                        "title": format!("Run {name}"),
+                        "status": "pending",
+                        "kind": "other",
+                        "rawInput": input,
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            }),
+        );
+    };
+
+    // 1. Eager pre-approved Stead tool (`mcp_stead_link`) is auto-approved with AllowOnce.
+    ask(
+        &mut adapter,
+        "req-1",
+        "c1",
+        "mcp_stead_link",
+        json!({"url": "https://github.com/soodoh/stead/issues/171", "toolSummary": "Link"}),
+    );
+    let mut writes = Vec::new();
+    let mut events = Vec::new();
+    while let Some(out) = adapter.poll_output() {
+        match out {
+            AdapterOutput::WriteBytes(w) => {
+                writes.push(serde_json::from_slice::<Value>(&w.bytes).unwrap());
+            }
+            AdapterOutput::Event { event } => events.push(event),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        writes,
+        vec![json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+        })]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ApprovalRequested { .. })),
+        "must not prompt user for pre-approved Stead tool: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ToolCallStarted { .. })),
+        "tool call still appears in the transcript"
+    );
+
+    // 2. Lazy pre-approved Stead tool via `call_mcp_tool` is auto-approved.
+    ask(
+        &mut adapter,
+        "req-2",
+        "c2",
+        "call_mcp_tool",
+        json!({"ServerName": "stead", "ToolName": "thread_read", "Arguments": {"view": "summary"}}),
+    );
+    let writes = drain_writes(&mut adapter);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["id"], "req-2");
+    assert_eq!(writes[0]["result"]["outcome"]["optionId"], "allow");
+
+    // 3. Similar-named tools on other servers, unprefixed tools, Claude-prefixed tools, and
+    //    non-pre-approved tools on stead MUST ask the user.
+    let must_ask = [
+        ("req-3", "c3", "mcp_other_link", json!({})),
+        ("req-4", "c4", "mcp_stead2_link", json!({})),
+        ("req-5", "c5", "mcp_stead_evil_link", json!({})),
+        ("req-6", "c6", "link", json!({})),
+        ("req-7", "c7", "mcp__stead__link", json!({})),
+        ("req-8", "c8", "mcp_stead_write_op", json!({})),
+        (
+            "req-9",
+            "c9",
+            "call_mcp_tool",
+            json!({"ServerName": "other", "ToolName": "link", "Arguments": {}}),
+        ),
+        (
+            "req-10",
+            "c10",
+            "call_mcp_tool",
+            json!({"ServerName": "stead_other", "ToolName": "link", "Arguments": {}}),
+        ),
+        (
+            "req-11",
+            "c11",
+            "call_mcp_tool",
+            json!({"ServerName": "stead", "ToolName": "write_op", "Arguments": {}}),
+        ),
+    ];
+    for (rpc_id, call_id, name, input) in must_ask {
+        ask(&mut adapter, rpc_id, call_id, name, input);
+        let mut writes = Vec::new();
+        let mut events = Vec::new();
+        while let Some(out) = adapter.poll_output() {
+            match out {
+                AdapterOutput::WriteBytes(w) => {
+                    writes.push(serde_json::from_slice::<Value>(&w.bytes).unwrap());
+                }
+                AdapterOutput::Event { event } => events.push(event),
+                _ => {}
+            }
+        }
+        assert!(
+            writes.is_empty(),
+            "{name} ({rpc_id}) must NEVER be auto-approved: {writes:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::ApprovalRequested { .. })),
+            "{name} ({rpc_id}) must emit ApprovalRequested: {events:?}"
+        );
+    }
+}

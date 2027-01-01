@@ -68,10 +68,10 @@ use crate::event::{
     ToolCallId, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use crate::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, OutputError,
-    ProbeKind, ProbeLaunchRequest, ProbeReport,
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, McpServerSpec,
+    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
 };
-use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
+use crate::request::{AnswerError, ApprovalOptionKind, OptionId, QuestionAnswer, RequestId};
 
 use cursors::{Cursors, Entity};
 use modes::{Action, ConfigChange, SessionConfig, Setting};
@@ -200,6 +200,17 @@ pub struct AcpAdapter {
     /// Steady to replace the un-rewound process with a Handoff.
     #[serde(default)]
     rewind_failed: bool,
+    /// Optional stdio MCP server passed on every session open and used for flavor-specific
+    /// pre-approval.
+    #[serde(default)]
+    mcp_server: Option<McpServerSpec>,
+    /// Whether `EventKind::McpServerRejected` has already been emitted for this process.
+    #[serde(default)]
+    mcp_rejected_reported: bool,
+    /// Rejection reason captured before retrying session open without MCP servers, emitted once
+    /// the session starts.
+    #[serde(default)]
+    pending_mcp_rejection: Option<(String, String)>,
     outputs: VecDeque<AdapterOutput>,
 }
 
@@ -235,9 +246,18 @@ enum Phase {
 enum Request {
     Initialize,
     ReplayParent,
-    OpenSession,
-    Prompt { command_id: CommandId },
-    Configure { change: ConfigChange },
+    OpenSession {
+        #[serde(default)]
+        with_mcp: bool,
+        #[serde(default)]
+        fork_cursor: Option<String>,
+    },
+    Prompt {
+        command_id: CommandId,
+    },
+    Configure {
+        change: ConfigChange,
+    },
     Rename,
     Rewind,
 }
@@ -392,6 +412,9 @@ impl AcpAdapter {
             title: None,
             capabilities: Capabilities::empty(),
             rewind_failed: false,
+            mcp_server: None,
+            mcp_rejected_reported: false,
+            pending_mcp_rejection: None,
             outputs: VecDeque::new(),
         };
         adapter.request(initial_protocol.initialize(), Request::Initialize);
@@ -469,6 +492,15 @@ impl AcpAdapter {
     #[must_use]
     pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
         self.process_id = Some(process_id.into());
+        self
+    }
+
+    /// Configures a stdio MCP server to pass on every session open (`session/new`,
+    /// `session/resume`, `session/load`, and `session/fork`) and, where the adapter's flavor can
+    /// reliably recognize server and tool names, to pre-approve its named v1 tools.
+    #[must_use]
+    pub fn with_mcp_server(mut self, mcp_server: McpServerSpec) -> Self {
+        self.mcp_server = Some(mcp_server);
         self
     }
 
@@ -651,9 +683,11 @@ impl AcpAdapter {
         }
         self.begin_work(&scope);
         let mut call_title = None;
+        let mut call_name = None;
         let (call_id, terminal_id, input) = match permission.subject {
             Subject::Call(patch) => {
                 let call_id = patch.id.clone();
+                let patch_name = patch.name.clone();
                 let told = (patch.title.clone(), patch.input.clone());
                 self.transcribe_in(&scope, |transcript, events| {
                     transcript.tool_call(patch, events);
@@ -661,8 +695,11 @@ impl AcpAdapter {
                 });
                 // One that is over isn't known any more.
                 let known = self.describe_call(&scope, &call_id);
-                let (title, input) =
-                    known.map_or(told, |call| (Some(call.title), Some(call.input)));
+                let (name, title, input) = known
+                    .map_or((patch_name.clone(), told.0, told.1), |call| {
+                        (call.name.or(patch_name), Some(call.title), Some(call.input))
+                    });
+                call_name = name;
                 call_title = title;
                 (Some(call_id), None, input.unwrap_or_default())
             }
@@ -676,6 +713,16 @@ impl AcpAdapter {
             }
             Subject::Other(input) => (None, None, input),
         };
+        if self.should_auto_approve_mcp(call_name.as_deref(), &input)
+            && let Some(option) = permission
+                .options
+                .iter()
+                .find(|option| option.kind == ApprovalOptionKind::AllowOnce)
+        {
+            let answer = requests::permission_answer(Some(&option.id));
+            self.answer(id, Ok(answer));
+            return;
+        }
         let title = permission.title.or(call_title);
         let request_id = self.next_request_id();
         let asked = EventKind::ApprovalRequested {
@@ -949,9 +996,32 @@ impl AcpAdapter {
                     ));
                 }
             },
-            Request::OpenSession => match result {
+            Request::OpenSession {
+                with_mcp,
+                fork_cursor,
+            } => match result {
                 Ok(answer) => self.start_session(&answer, raw),
+                Err(error) if with_mcp && self.mcp_server.is_some() => {
+                    let server = self
+                        .mcp_server
+                        .as_ref()
+                        .expect("checked above")
+                        .name
+                        .clone();
+                    let reason = format!(
+                        "{} rejected MCP server \"{server}\": {}",
+                        self.name(),
+                        wire::error_text(&error)
+                    );
+                    self.pending_mcp_rejection = Some((server, reason));
+                    if self.fork.is_some() {
+                        self.open_fork_with(fork_cursor.as_deref(), None);
+                    } else {
+                        self.open_regular(None);
+                    }
+                }
                 Err(error) => {
+                    self.pending_mcp_rejection = None;
                     self.fail(format!(
                         "can't open the session: {}",
                         wire::error_text(&error)
@@ -1094,6 +1164,52 @@ impl AcpAdapter {
         }
     }
 
+    /// Whether this permission request is for one of Stead's pre-approved MCP tools, on a flavor
+    /// that can reliably identify both server and tool name (`Flavor::Agy`).
+    fn should_auto_approve_mcp(&self, call_name: Option<&str>, input: &Value) -> bool {
+        if self.flavor != Flavor::Agy {
+            return false;
+        }
+        let Some(mcp) = &self.mcp_server else {
+            return false;
+        };
+        let Some(call_name) = call_name else {
+            return false;
+        };
+        let tool_name = if call_name == "call_mcp_tool" {
+            let server = input.get("ServerName").and_then(Value::as_str);
+            if server != Some(mcp.name.as_str()) {
+                return false;
+            }
+            input.get("ToolName").and_then(Value::as_str)
+        } else {
+            let prefix = format!("mcp_{}_", mcp.name);
+            call_name.strip_prefix(&prefix)
+        };
+        let Some(tool_name) = tool_name else {
+            return false;
+        };
+        mcp.pre_approved_tools
+            .iter()
+            .any(|allowed| allowed == tool_name)
+    }
+
+    /// Selects the stdio MCP server to include on session open, recording a rejection notice if
+    /// the agent did not advertise stdio MCP support (ACP v2).
+    fn mcp_for_open(&mut self) -> Option<McpServerSpec> {
+        let spec = self.mcp_server.as_ref()?;
+        if !self.agent.supports_stdio_mcp {
+            let server = spec.name.clone();
+            let reason = format!(
+                "{} does not advertise stdio MCP server support",
+                self.name()
+            );
+            self.pending_mcp_rejection = Some((server, reason));
+            return None;
+        }
+        Some(spec.clone())
+    }
+
     fn open_session(&mut self) {
         if let Some(fork) = &self.fork {
             if !self.agent.forks {
@@ -1108,20 +1224,31 @@ impl AcpAdapter {
             }
             let replay = self
                 .protocol
-                .open(&self.cwd, &Setup::Replayed(&fork.parent));
+                .open(&self.cwd, &Setup::Replayed(&fork.parent), None);
             self.phase = Phase::FindingForkPoint;
             self.cursors = Cursors::of_a_replay();
             return self.request(replay, Request::ReplayParent);
         }
+        let mcp = self.mcp_for_open();
+        self.open_regular(mcp.as_ref());
+    }
+
+    fn open_regular(&mut self, mcp: Option<&McpServerSpec>) {
         let setup = match (&self.session_id, self.agent.reopens) {
             (None, _) => Setup::New,
             (Some(id), Some(reopen)) => Setup::Existing(id, reopen),
             (Some(_), None) => return self.fail("can't resume a session".to_owned()),
         };
         let replays = matches!(setup, Setup::Existing(_, Reopen::Load));
-        let open = self.protocol.open(&self.cwd, &setup);
+        let open = self.protocol.open(&self.cwd, &setup, mcp);
         self.phase = Phase::Opening { replays };
-        self.request(open, Request::OpenSession);
+        self.request(
+            open,
+            Request::OpenSession {
+                with_mcp: mcp.is_some(),
+                fork_cursor: None,
+            },
+        );
     }
 
     fn fork_at_cursor(&mut self) {
@@ -1134,13 +1261,24 @@ impl AcpAdapter {
     }
 
     fn open_fork(&mut self, cursor: Option<&str>) {
+        let mcp = self.mcp_for_open();
+        self.open_fork_with(cursor, mcp.as_ref());
+    }
+
+    fn open_fork_with(&mut self, cursor: Option<&str>, mcp: Option<&McpServerSpec>) {
         if let Some(fork) = &self.fork {
             let setup = Setup::Fork(&fork.parent, cursor);
-            let open = self.protocol.open(&self.cwd, &setup);
+            let open = self.protocol.open(&self.cwd, &setup, mcp);
             // The new session has cursors of its own.
             self.cursors = Cursors::default();
             self.phase = Phase::Opening { replays: false };
-            self.request(open, Request::OpenSession);
+            self.request(
+                open,
+                Request::OpenSession {
+                    with_mcp: mcp.is_some(),
+                    fork_cursor: cursor.map(str::to_owned),
+                },
+            );
         }
     }
 
@@ -1173,6 +1311,12 @@ impl AcpAdapter {
         }
         self.phase = Phase::Ready;
         self.report_capabilities();
+        if let Some((server, reason)) = self.pending_mcp_rejection.take()
+            && !self.mcp_rejected_reported
+        {
+            self.mcp_rejected_reported = true;
+            self.emit(Event::new(EventKind::McpServerRejected { server, reason }));
+        }
         if let Some(fork) = &self.fork {
             let from = fork.parent.clone();
             // It holds the parent's Turns already.

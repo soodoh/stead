@@ -29,7 +29,9 @@ use super::adapter::{self, HarnessAdapter};
 use super::replacement::RunsWith;
 use super::runner::{Error, Process};
 use super::{Context, ingest};
-use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
+use crate::database::harness_sessions::{
+    self, HarnessSession, SessionProcess, SessionStart, SteadMcpState,
+};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
@@ -62,6 +64,7 @@ struct PendingClaim {
     opening_inputs: Vec<outbox::Input>,
     opening_events: Vec<stead_harness::Event>,
     opening_saves_session: bool,
+    stead_mcp: SteadMcpState,
 }
 
 /// Whether `thread_id` still exists, is active (not archived), and wants a Harness process.
@@ -107,6 +110,7 @@ fn claim_slot(
         &claim.continuation_key,
         &claim.session_process,
     )?;
+    harness_sessions::set_stead_mcp(tx, thread_id, &claim.stead_mcp)?;
     harness_sessions::update_mapping(tx, thread_id, |mapping| {
         mapping
             .options_mut()
@@ -158,6 +162,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     spawn,
                     opening: bodies,
                     launched_with,
+                    stead_mcp,
                 },
             native_id,
             continuation_key,
@@ -216,6 +221,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             opening_inputs: opening.inputs,
             opening_events: opening.events,
             opening_saves_session: opening.saves_session,
+            stead_mcp,
         };
         let claimed = database.write({
             let thread_id = thread_id.clone();
@@ -323,6 +329,8 @@ struct Built {
     opening: Vec<CommandBody>,
     /// The model options that are given at launch.
     launched_with: BTreeMap<String, ModelOptionValue>,
+    /// Initial Stead MCP availability tracking state for this process launch.
+    stead_mcp: SteadMcpState,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -533,6 +541,28 @@ fn prepare(
         if thread.plan_mode {
             opening.push(CommandBody::SetPlanMode { enabled: true });
         }
+        let mcp_server =
+            (profile.settings.mcp.stead && adapter.supports_mcp_injection()).then(|| {
+                stead_harness::McpServerSpec {
+                    name: crate::mcp::SERVER_NAME.to_owned(),
+                    command: context.steady_binary.clone(),
+                    args: vec!["mcp".to_owned()],
+                    env: BTreeMap::new(),
+                    pre_approved_tools: context
+                        .mcp
+                        .registry()
+                        .pre_approved_tool_names()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                }
+            });
+        let stead_mcp = if let Some(spec) = &mcp_server {
+            adapter = adapter.with_mcp_server(spec.clone());
+            SteadMcpState::Pending
+        } else {
+            SteadMcpState::Disabled
+        };
         let request = HeadlessLaunchRequest {
             session: session.clone(),
             access_level,
@@ -540,6 +570,7 @@ fn prepare(
             effort,
             model_options: launched_with.clone(),
             state_dir: Some(context.paths.state.clone()),
+            mcp_server,
             profile: profiles.resolve(&profile)?,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
@@ -568,6 +599,7 @@ fn prepare(
             spawn,
             opening,
             launched_with,
+            stead_mcp,
         })
     };
     Ok(build().map(|built| Prepared {
@@ -3874,6 +3906,7 @@ mod tests {
                         adapter,
                         opening: bodies,
                         launched_with,
+                        stead_mcp,
                         ..
                     },
                 native_id,
@@ -3918,6 +3951,7 @@ mod tests {
                 opening_inputs: opening.inputs,
                 opening_events: opening.events,
                 opening_saves_session: opening.saves_session,
+                stead_mcp,
             }
         };
 

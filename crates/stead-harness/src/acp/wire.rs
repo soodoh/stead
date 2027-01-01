@@ -21,6 +21,7 @@ use crate::event::{
     Cost, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel, PlanContent,
     SubagentScope, ToolCallId, ToolKind, TurnOutcome,
 };
+use crate::launch::McpServerSpec;
 use crate::request::{ApprovalOption, ApprovalOptionKind, OptionId};
 
 /// The version of ACP a process is driven with.
@@ -47,7 +48,7 @@ impl Outgoing {
 }
 
 /// What the agent says about itself in its answer to `initialize`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Agent {
     /// The name to show for it.
     pub(super) name: Option<String>,
@@ -67,6 +68,30 @@ pub(super) struct Agent {
     /// Whether an Antigravity session advertises `_meta.antigravity.systemPrompt.append`.
     #[serde(default)]
     pub(super) takes_agy_instructions: bool,
+    /// Whether the agent accepts stdio MCP servers on session open (implied in v1, explicit via
+    /// `capabilities.session.mcp.stdio` in v2).
+    #[serde(default = "default_true")]
+    pub(super) supports_stdio_mcp: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            name: None,
+            version: None,
+            reopens: None,
+            takes: PromptContent::default(),
+            forks: false,
+            renames: false,
+            takes_instructions: false,
+            takes_agy_instructions: false,
+            supports_stdio_mcp: true,
+        }
+    }
 }
 
 /// How an agent opens an existing session.
@@ -415,10 +440,15 @@ impl Protocol {
         }
     }
 
-    pub(super) fn open(self, cwd: &Path, setup: &Setup<'_>) -> Outgoing {
+    pub(super) fn open(
+        self,
+        cwd: &Path,
+        setup: &Setup<'_>,
+        mcp_server: Option<&McpServerSpec>,
+    ) -> Outgoing {
         match self {
-            Self::V1 => v1::open(cwd, setup),
-            Self::V2 => v2::open(cwd, setup),
+            Self::V1 => v1::open(cwd, setup, mcp_server),
+            Self::V2 => v2::open(cwd, setup, mcp_server),
         }
     }
 

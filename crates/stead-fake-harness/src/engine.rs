@@ -398,6 +398,7 @@ struct EngineContext<'a, W, E> {
     cumulative_cost_usd: f64,
     state: CrashResumeState,
     using_resume_turns: bool,
+    probed_stead_mcp: bool,
 }
 
 impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
@@ -523,6 +524,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         if self.scenario.initialize.delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.scenario.initialize.delay_ms));
         }
+        self.maybe_probe_stead_mcp();
         let frame = build_initialize_response(
             self.scenario,
             request_id,
@@ -532,6 +534,59 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         );
         self.write_stdout_json(&frame)?;
         self.report_model_options()
+    }
+
+    fn maybe_probe_stead_mcp(&mut self) {
+        if self.probed_stead_mcp
+            || self.scenario.skip_mcp_tools_list
+            || !self.env.contains_key("STEAD_HOLDER_SOCKET")
+        {
+            return;
+        }
+        let stead_rejected = self
+            .scenario
+            .claude_mcp_servers
+            .as_ref()
+            .is_some_and(|servers| {
+                servers.iter().any(|s| {
+                    s.get("name").and_then(Value::as_str) == Some("stead")
+                        && !matches!(
+                            s.get("status").and_then(Value::as_str),
+                            Some("connected" | "pending")
+                        )
+                })
+            });
+        if stead_rejected {
+            return;
+        }
+        self.probed_stead_mcp = true;
+        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new()) {
+            let _ = mcp::probe_tools_list(&cfg, self.env);
+        }
+    }
+
+    fn is_claude_tool_denied(&self, tool_name: &str) -> bool {
+        if self
+            .cli
+            .disallowed_tools
+            .iter()
+            .any(|rule| rule == tool_name)
+        {
+            return true;
+        }
+        let Some(config_dir) = self.env.get("CLAUDE_CONFIG_DIR") else {
+            return false;
+        };
+        let path = Path::new(config_dir).join("settings.json");
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        doc.pointer("/permissions/deny")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| rules.iter().any(|rule| rule.as_str() == Some(tool_name)))
     }
 
     /// The options that the model in force offers, as they are set now. It is `None` when the
@@ -1665,9 +1720,19 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         open_message: &mut Option<OpenAssistantMessage>,
         spec: &McpCallSpec,
     ) -> Result<StepFlow, RunError> {
-        let server_cfg = mcp::resolve_server(spec, self.cli, self.env, &BTreeMap::new())
-            .map_err(RunError::Mcp)?;
-        let outcome = mcp::call_tool(&server_cfg, spec, self.env).map_err(RunError::Mcp)?;
+        let tool_name = format!("mcp__{}__{}", spec.server, spec.tool);
+        let outcome = if self.is_claude_tool_denied(&tool_name) {
+            mcp::McpCallOutcome {
+                content: Value::String(format!(
+                    "Permission denied by profile deny rule for {tool_name}"
+                )),
+                is_error: true,
+            }
+        } else {
+            let server_cfg = mcp::resolve_server(spec, self.cli, self.env, &BTreeMap::new())
+                .map_err(RunError::Mcp)?;
+            mcp::call_tool(&server_cfg, spec, self.env).map_err(RunError::Mcp)?
+        };
         if !spec.emit_tool_events {
             return Ok(StepFlow::Continue);
         }
@@ -1675,7 +1740,6 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             .call_id
             .clone()
             .unwrap_or_else(|| self.next_request_id("toolu_mcp"));
-        let tool_name = format!("mcp__{}__{}", spec.server, spec.tool);
         let (msg_id, block_idx) = self.ensure_message_open(open_message, None)?;
         self.write_stream_event(
             &msg_id,
@@ -1947,13 +2011,14 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
 
         if self.scenario.emit_system_init {
             let init_uuid = self.next_uuid();
+            let mcp_servers = self.scenario.claude_mcp_servers.clone().unwrap_or_default();
             self.write_stdout_json(&json!({
                 "type": "system",
                 "subtype": "init",
                 "cwd": ".",
                 "session_id": self.session_id,
                 "tools": ["Bash", "Edit", "Read"],
-                "mcp_servers": [],
+                "mcp_servers": mcp_servers,
                 "model": self.active_model(),
                 "permissionMode": self.permission_mode,
                 "slash_commands": ["compact", "clear"],
@@ -2253,6 +2318,7 @@ where
         cumulative_cost_usd,
         state,
         using_resume_turns,
+        probed_stead_mcp: false,
     };
 
     if !scenario.on_start.is_empty() {

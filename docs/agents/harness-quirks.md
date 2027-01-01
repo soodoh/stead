@@ -46,6 +46,7 @@ All of these are **[docs]**.
 ### Tools
 
 - Plan mode refuses an MCP tool that isn't marked `readOnlyHint`, even with an allow rule. It denies a read-only one that has no allow rule. Both are needed. **[tested]** 2.1.353
+- Repeated `--mcp-config` and `--allowedTools` flags are additive: every configured server appears in `system/init`'s `mcp_servers` list with `{name, status}` (such as `"connected"` or `"failed"`), and rules from all `--allowedTools` flags apply. **[tested]** 2.1.358
 - An upfront tool's description, and the server's instructions, are cut at 4,096 characters. **[docs]**
 - Read-only tools may run in parallel. **[docs]**
 - Newer models return longer text between tool calls only as a summary, so the client never gets the full text. **[docs]**
@@ -254,6 +255,7 @@ agy speaks ACP v1 only.
 - **Tools:** a `run_command` call without `toolSummary`, or with `toolAction`, fails validation before any permission request. A scripted model has to send the one and not the other. **[tested]** 1.6.4
 - **Tools:** the 10 KB limit is on _results_ of on-demand tools, not on tool lists. **[docs]**
 - **Tools:** models copy a display-only `toolSummary` into the arguments of MCP calls. Ignore it. **[T3]**
+- **Tools:** `agy acp` sends `session/request_permission` even in `default` mode for `readOnlyHint: true` MCP tools, using `toolCall.name: "mcp_<server>_<tool>"` for upfront (`antigravity/alwaysLoad`) tools (which also require `toolSummary` in their arguments) and `toolCall.name: "call_mcp_tool"` with `rawInput: {ServerName, ToolName, Arguments}` for lazy tools, with `optionId: "allow"` (`kind: "allow_once"`). Before `initialize`, `agy` probes an MCP server with `server/discover` and falls back cleanly on JSON-RPC `-32601`. **[tested]** 1.6.4
 - **Questions:** they arrive as ACP forms. Question `qN` is paired with a text field `qN_other`, and keys are in lexical order, so `q10` comes before `q2`. Answering `q1` with `"1"` and `q1_other` with `"custom"` returns `A1: Yes, custom` to the model. **`agy` requires ACP v1 `initialize` with `clientCapabilities.elicitation.form`:** if a client sends ACP v2 `initialize` (with `capabilities`), `agy` answers `protocolVersion: 1` without failing and skips `elicitation/create`, dumping questions as plain text instead. **[tested]** 1.6.4
 - **Questions:** some arrive as permission requests with fixed options. **[T3]** Subagents don't ask by default since 1.6.0. **[docs]**
 - **Questions:** steering a Turn that had an open question once failed the Turn ([Agent loop](https://github.com/soodoh/stead/issues/28)).

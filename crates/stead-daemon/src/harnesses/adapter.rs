@@ -16,8 +16,8 @@ use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
     AcpAdapter, Adapter, AdapterOutput, Anchor, Attachment, BackgroundWorkId, Capabilities,
     ClaudeAdapter, ClockTick, Command, CommandId, DeclaredModelOptions, Event, LaunchError,
-    LaunchSettings, LaunchSpec, NativeSessionId, OutputError, OutputStream, PiAdapter, StateBlob,
-    StateError, SubagentScope, TestedVersionRange,
+    LaunchSettings, LaunchSpec, McpServerSpec, NativeSessionId, OutputError, OutputStream,
+    PiAdapter, StateBlob, StateError, SubagentScope, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -209,6 +209,31 @@ impl HarnessAdapter {
                 Self::Agy(Box::new(adapter.with_access_level(access_level)))
             }
             other => other,
+        }
+    }
+
+    /// Whether this adapter supports injecting Stead's stdio MCP server.
+    pub fn supports_mcp_injection(&self) -> bool {
+        match self {
+            #[cfg(feature = "test-support")]
+            Self::Fake(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Configures Stead's injected MCP server on this adapter (for ACP `mcpServers` + pre-approval
+    /// and Claude/pi rejection detection).
+    #[must_use]
+    pub fn with_mcp_server(self, mcp_server: McpServerSpec) -> Self {
+        match self {
+            Self::Claude(adapter) => {
+                Self::Claude(Box::new(adapter.with_mcp_server(mcp_server.name)))
+            }
+            Self::Pi(adapter) => Self::Pi(Box::new(adapter.with_mcp_server(mcp_server.name))),
+            Self::Acp(adapter) => Self::Acp(Box::new(adapter.with_mcp_server(mcp_server))),
+            Self::Agy(adapter) => Self::Agy(Box::new(adapter.with_mcp_server(mcp_server))),
+            #[cfg(feature = "test-support")]
+            Self::Fake(adapter) => Self::Fake(adapter),
         }
     }
 

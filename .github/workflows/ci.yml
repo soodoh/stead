@@ -123,6 +123,7 @@ jobs:
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
             crates/stead-daemon/src/logging.rs
+            crates/stead-daemon/src/mcp/shim.rs
             crates/stead-daemon/src/migration
             crates/stead-daemon/src/migration.rs
             crates/stead-daemon/src/model_list.rs

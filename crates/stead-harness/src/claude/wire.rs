@@ -235,6 +235,16 @@ pub(super) struct Init {
     pub(super) skills: Vec<String>,
     /// The optional parts of the protocol that this Claude has.
     pub(super) capabilities: Vec<String>,
+    /// MCP server connection statuses reported by Claude on Turn init.
+    pub(super) mcp_servers: Vec<McpServerStatus>,
+}
+
+/// One MCP server entry in Claude's `system/init` `mcp_servers` array.
+#[derive(Deserialize)]
+pub(super) struct McpServerStatus {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) status: String,
 }
 
 /// A command or skill Claude advertises.

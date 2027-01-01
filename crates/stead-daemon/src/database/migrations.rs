@@ -1094,6 +1094,11 @@ pub const MIGRATIONS: &[&str] = &[
         invalidated INTEGER NOT NULL DEFAULT 0
     ) STRICT;
 ",
+    "
+    -- Whether Stead's injected MCP server is available to this Harness session (`SteadMcpState`
+    -- as JSON), readable by Steady and workflow steps (#171).
+    ALTER TABLE harness_sessions ADD COLUMN stead_mcp TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

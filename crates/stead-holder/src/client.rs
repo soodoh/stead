@@ -537,6 +537,31 @@ impl HolderReader {
     }
 }
 
+/// A message received by a link shim from its holder on [`LinkReader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkMessage {
+    /// The holder durably spooled a link frame previously sent by this shim.
+    Queued,
+    /// Steady sent or broadcast a frame to this link shim.
+    Frame(Vec<u8>),
+}
+
+/// The reading half of a [`LinkClient`], created by [`LinkClient::split`].
+pub struct LinkReader {
+    reader: HolderReader,
+    /// Frames that arrived before [`LinkClient::split`].
+    received: VecDeque<Vec<u8>>,
+}
+
+/// The writing half of a [`LinkClient`], created by [`LinkClient::split`].
+///
+/// `Clone + Send + Sync` so a shim can send link frames while another thread drains
+/// [`LinkReader`] continuously.
+#[derive(Clone)]
+pub struct LinkWriter {
+    writer: HolderWriter,
+}
+
 /// A link shim's connection to its holder, such as `steady mcp`'s.
 ///
 /// It works whether or not Steady is connected: the holder queues each frame until Steady
@@ -546,6 +571,8 @@ pub struct LinkClient {
     writer: HolderWriter,
     /// Frames that arrived while [`send`](LinkClient::send) waited.
     received: VecDeque<Vec<u8>>,
+    /// Set once a send fails after writing, so a late `LinkQueued` can never desync later calls.
+    broken: bool,
 }
 
 impl LinkClient {
@@ -558,24 +585,53 @@ impl LinkClient {
             reader,
             writer,
             received: VecDeque::new(),
+            broken: false,
         })
     }
 
     /// Sends Steady a frame, and returns once the holder has queued it durably.
+    ///
+    /// If waiting for the holder's acknowledgement fails or times out, the connection is closed
+    /// so a delayed acknowledgement cannot desynchronize subsequent calls; reconnect to continue.
     pub fn send(&mut self, frame: &[u8]) -> Result<(), ClientError> {
+        self.send_with_timeout(frame, QUEUE_TIMEOUT)
+    }
+
+    /// Sends Steady a frame and waits up to `timeout` for the holder to confirm it is queued.
+    pub fn send_with_timeout(
+        &mut self,
+        frame: &[u8],
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        if self.broken {
+            return Err(ClientError::NotQueued);
+        }
         if frame.len() > MAX_LINK_FRAME_LEN {
             return Err(ClientError::LinkFrameTooLarge { len: frame.len() });
         }
-        self.writer.send(&ClientMessage::LinkFrame {
+        if let Err(err) = self.writer.send(&ClientMessage::LinkFrame {
             bytes: frame.to_vec(),
-        })?;
-        let deadline = Instant::now() + QUEUE_TIMEOUT;
+        }) {
+            self.fail_connection();
+            return Err(err);
+        }
+        let deadline = Instant::now() + timeout;
         loop {
-            match self.reader.read_until(Some(deadline))? {
-                Some(HolderMessage::LinkQueued) => return Ok(()),
-                Some(HolderMessage::LinkReply { bytes }) => self.received.push_back(bytes),
-                Some(other) => return Err(unexpected(&other, "LinkQueued")),
-                None => return Err(ClientError::NotQueued),
+            match self.reader.read_until(Some(deadline)) {
+                Ok(Some(HolderMessage::LinkQueued)) => return Ok(()),
+                Ok(Some(HolderMessage::LinkReply { bytes })) => self.received.push_back(bytes),
+                Ok(Some(other)) => {
+                    self.fail_connection();
+                    return Err(unexpected(&other, "LinkQueued"));
+                }
+                Ok(None) => {
+                    self.fail_connection();
+                    return Err(ClientError::NotQueued);
+                }
+                Err(err) => {
+                    self.fail_connection();
+                    return Err(err);
+                }
             }
         }
     }
@@ -586,6 +642,9 @@ impl LinkClient {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, ClientError> {
+        if self.broken {
+            return Err(ClientError::NotQueued);
+        }
         if let Some(frame) = self.received.pop_front() {
             return Ok(Some(frame));
         }
@@ -594,6 +653,80 @@ impl LinkClient {
             Some(other) => Err(unexpected(&other, "LinkReply")),
             None => Ok(None),
         }
+    }
+
+    /// Splits this link client into independent reading and writing halves.
+    pub fn split(self) -> (LinkReader, LinkWriter) {
+        (
+            LinkReader {
+                reader: self.reader,
+                received: self.received,
+            },
+            LinkWriter {
+                writer: self.writer,
+            },
+        )
+    }
+
+    /// Shuts down the underlying Unix socket connection cleanly.
+    pub fn close(self) {
+        self.writer.shutdown();
+    }
+
+    fn fail_connection(&mut self) {
+        self.broken = true;
+        self.received.clear();
+        self.writer.shutdown();
+    }
+}
+
+impl LinkReader {
+    /// Blocks until the next message arrives from the holder, or returns `Ok(None)` on EOF.
+    pub fn next_message(&mut self) -> Result<Option<LinkMessage>, ClientError> {
+        if let Some(frame) = self.received.pop_front() {
+            return Ok(Some(LinkMessage::Frame(frame)));
+        }
+        match self.reader.next_message()? {
+            Some(HolderMessage::LinkQueued) => Ok(Some(LinkMessage::Queued)),
+            Some(HolderMessage::LinkReply { bytes }) => Ok(Some(LinkMessage::Frame(bytes))),
+            Some(other) => Err(unexpected(&other, "LinkQueued or LinkReply")),
+            None => Ok(None),
+        }
+    }
+
+    /// Waits up to `timeout` for the next message from the holder, returning
+    /// [`ClientError::TimedOut`] if none arrives in time.
+    pub fn next_message_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<LinkMessage>, ClientError> {
+        if let Some(frame) = self.received.pop_front() {
+            return Ok(Some(LinkMessage::Frame(frame)));
+        }
+        match self.reader.next_message_timeout(timeout)? {
+            Some(HolderMessage::LinkQueued) => Ok(Some(LinkMessage::Queued)),
+            Some(HolderMessage::LinkReply { bytes }) => Ok(Some(LinkMessage::Frame(bytes))),
+            Some(other) => Err(unexpected(&other, "LinkQueued or LinkReply")),
+            None => Ok(None),
+        }
+    }
+}
+
+impl LinkWriter {
+    /// Sends Steady a link frame without waiting for the holder's [`LinkMessage::Queued`]
+    /// confirmation, which arrives on [`LinkReader`].
+    pub fn send_frame(&self, frame: &[u8]) -> Result<(), ClientError> {
+        if frame.len() > MAX_LINK_FRAME_LEN {
+            return Err(ClientError::LinkFrameTooLarge { len: frame.len() });
+        }
+        self.writer.send(&ClientMessage::LinkFrame {
+            bytes: frame.to_vec(),
+        })
+    }
+
+    /// Shuts down both directions of the holder socket, unblocking any concurrent [`LinkReader`].
+    pub fn shutdown(&self) {
+        self.writer.shutdown();
     }
 }
 
@@ -706,5 +839,126 @@ mod tests {
         let timeout = Duration::from_secs(10);
         assert_eq!(reader.next_message_timeout(timeout).unwrap(), Some(message));
         assert_eq!(reader.next_message_timeout(timeout).unwrap(), None);
+    }
+
+    fn link_client_pair() -> (LinkClient, UnixStream) {
+        let (stream, holder) = UnixStream::pair().unwrap();
+        let writer_stream = stream.try_clone().unwrap();
+        let client = LinkClient {
+            reader: reader(stream),
+            writer: HolderWriter {
+                stream: Arc::new(Mutex::new(writer_stream)),
+            },
+            received: VecDeque::new(),
+            broken: false,
+        };
+        (client, holder)
+    }
+
+    #[test]
+    fn link_client_split_allows_concurrent_reads_and_writes_and_preserves_buffered_frames() {
+        let (mut client, mut holder) = link_client_pair();
+        // Queue a reply before LinkQueued so `send` buffers it in `received`.
+        holder
+            .write_all(
+                &protocol::encode(&HolderMessage::LinkReply {
+                    bytes: b"cached".to_vec(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        holder
+            .write_all(&protocol::encode(&HolderMessage::LinkQueued).unwrap())
+            .unwrap();
+        client.send(b"first").unwrap();
+
+        // Drain the first frame sent by client on holder side.
+        let mut decoder = Decoder::<ClientMessage>::new();
+        let mut buf = [0u8; 256];
+        let n = holder.read(&mut buf).unwrap();
+        decoder.push(&buf[..n]);
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(ClientMessage::LinkFrame {
+                bytes: b"first".to_vec()
+            })
+        );
+
+        let (mut link_reader, link_writer) = client.split();
+        // Buffered frame arrives first without hitting the socket.
+        assert_eq!(
+            link_reader
+                .next_message_timeout(Duration::from_secs(2))
+                .unwrap(),
+            Some(LinkMessage::Frame(b"cached".to_vec()))
+        );
+
+        // Concurrent send via LinkWriter and receive via LinkReader.
+        let writer_clone = link_writer.clone();
+        let sender = std::thread::spawn(move || {
+            writer_clone.send_frame(b"second").unwrap();
+        });
+        let n = holder.read(&mut buf).unwrap();
+        decoder.push(&buf[..n]);
+        assert_eq!(
+            decoder.next_message().unwrap(),
+            Some(ClientMessage::LinkFrame {
+                bytes: b"second".to_vec()
+            })
+        );
+        sender.join().unwrap();
+
+        holder
+            .write_all(&protocol::encode(&HolderMessage::LinkQueued).unwrap())
+            .unwrap();
+        holder
+            .write_all(
+                &protocol::encode(&HolderMessage::LinkReply {
+                    bytes: b"reply".to_vec(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            link_reader
+                .next_message_timeout(Duration::from_secs(2))
+                .unwrap(),
+            Some(LinkMessage::Queued)
+        );
+        assert_eq!(
+            link_reader
+                .next_message_timeout(Duration::from_secs(2))
+                .unwrap(),
+            Some(LinkMessage::Frame(b"reply".to_vec()))
+        );
+
+        // Oversized frames are rejected without breaking the writer.
+        assert!(matches!(
+            link_writer.send_frame(&vec![0u8; MAX_LINK_FRAME_LEN + 1]),
+            Err(ClientError::LinkFrameTooLarge { .. })
+        ));
+
+        // Shutting down the writer unblocks a concurrent reader cleanly.
+        drop(holder);
+        assert_eq!(link_reader.next_message().unwrap(), None);
+    }
+
+    #[test]
+    fn link_client_closes_connection_after_send_timeout_to_prevent_protocol_desync() {
+        let (mut client, mut holder) = link_client_pair();
+        assert!(matches!(
+            client.send_with_timeout(b"slow", Duration::from_millis(20)),
+            Err(ClientError::TimedOut)
+        ));
+        // Even if the holder later sends a delayed LinkQueued, reusing the client must fail
+        // rather than accepting the stale ack for a subsequent frame.
+        let _ = holder.write_all(&protocol::encode(&HolderMessage::LinkQueued).unwrap());
+        assert!(client.send(b"after-timeout").is_err());
+        assert!(
+            client
+                .next_frame_timeout(Duration::from_millis(50))
+                .is_err()
+        );
     }
 }
