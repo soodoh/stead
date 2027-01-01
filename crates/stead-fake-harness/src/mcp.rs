@@ -24,6 +24,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum wait for the MCP subprocess to exit after closing its stdin.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// Maximum wait for the stderr reader thread to finish after the child has been reaped, so a
+/// grandchild inheriting stderr cannot hang the fake harness.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Maximum bytes captured from a failing MCP server's stderr.
+const MAX_STDERR_BYTES: u64 = 4 * 1024;
+
 /// Resolved launch configuration for a stdio MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct McpServerConfig {
@@ -194,12 +201,7 @@ pub(crate) fn probe_tools_list(
         }
     });
 
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        let mut reader = BufReader::new(stderr);
-        let _ = reader.read_to_string(&mut buf);
-        buf
-    });
+    let stderr_rx = spawn_stderr_reader(stderr);
 
     let result = (|| -> Result<Value, String> {
         send_json(
@@ -243,16 +245,7 @@ pub(crate) fn probe_tools_list(
 
     drop(stdin);
     reap_child(&mut child);
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-
-    result.map_err(|err| {
-        let trimmed = stderr_text.trim();
-        if trimmed.is_empty() {
-            err
-        } else {
-            format!("{err} (stderr: {trimmed})")
-        }
-    })
+    attach_stderr(result, &stderr_rx)
 }
 
 /// Spawns `config`, runs the MCP stdio handshake, invokes `tools/call`, and stops the server.
@@ -307,12 +300,7 @@ pub(crate) fn call_tool(
         }
     });
 
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = String::new();
-        let mut reader = BufReader::new(stderr);
-        let _ = reader.read_to_string(&mut buf);
-        buf
-    });
+    let stderr_rx = spawn_stderr_reader(stderr);
 
     let result = (|| -> Result<McpCallOutcome, String> {
         send_json(
@@ -384,16 +372,7 @@ pub(crate) fn call_tool(
 
     drop(stdin);
     reap_child(&mut child);
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-
-    result.map_err(|err| {
-        let trimmed = stderr_text.trim();
-        if trimmed.is_empty() {
-            err
-        } else {
-            format!("{err} (stderr: {trimmed})")
-        }
-    })
+    attach_stderr(result, &stderr_rx)
 }
 
 fn load_mcp_config(raw: &str) -> Result<BTreeMap<String, McpServerConfig>, String> {
@@ -510,6 +489,35 @@ fn read_response(
             return Ok(msg);
         }
     }
+}
+
+fn spawn_stderr_reader(stderr: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = BufReader::new(stderr)
+            .take(MAX_STDERR_BYTES)
+            .read_to_end(&mut buf);
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    rx
+}
+
+fn attach_stderr<T>(
+    result: Result<T, String>,
+    stderr_rx: &mpsc::Receiver<String>,
+) -> Result<T, String> {
+    result.map_err(|err| {
+        let stderr_text = stderr_rx
+            .recv_timeout(STDERR_DRAIN_TIMEOUT)
+            .unwrap_or_default();
+        let trimmed = stderr_text.trim();
+        if trimmed.is_empty() {
+            err
+        } else {
+            format!("{err} (stderr: {trimmed})")
+        }
+    })
 }
 
 fn reap_child(child: &mut Child) {
