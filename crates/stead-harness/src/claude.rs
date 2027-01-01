@@ -132,6 +132,15 @@ pub struct ClaudeAdapter {
     /// What else is known about the `pending_prompts`, by the same uuids.
     #[serde(default)]
     sent_messages: BTreeMap<String, SentMessage>,
+    /// Which sent user messages belong to the Turn currently starting or running, cleared when
+    /// the Turn's `result` arrives.
+    #[serde(default, skip_serializing_if = "TurnPrompts::is_unknown")]
+    turn_prompts: TurnPrompts,
+    /// Messages Claude marked `started` and then `cancelled` without echoing yet, kept only so a
+    /// late `user` replay still maps to its command id and original content without keeping
+    /// `turn_in_progress()` wedged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cancelled_read_messages: BTreeMap<String, CancelledReadMessage>,
     #[serde(default)]
     background: Background,
     /// Commands held back after a Rewind restart was staged, so Steady gives them to the next
@@ -501,6 +510,66 @@ struct SentMessage {
     is_withdrawing: bool,
 }
 
+/// Echo metadata kept briefly for a message that reached `cancelled` after `started` without an
+/// echo yet, so a late `user` replay can still report its command id and original content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CancelledReadMessage {
+    command_id: CommandId,
+    content: Option<Vec<ContentBlock>>,
+}
+
+/// Which sent user messages belong to the Turn currently starting or running.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TurnPrompts {
+    /// No `system/init`, wake-up, or user echo has identified this Turn's messages yet.
+    #[default]
+    Unknown,
+    /// Claude explicitly started a Turn with no user messages (such as a scheduled wake-up or
+    /// Background work), so an error `result` must never clear unread queued user messages.
+    NoMessages,
+    /// Messages identified for this Turn (from `init.user_message_uuids`, echoed `user` lines,
+    /// `result.user_message_uuid(s)`, or `started` messages cancelled/completed before `result`).
+    Messages { uuids: BTreeSet<String> },
+}
+
+impl TurnPrompts {
+    fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    fn record_message(&mut self, uuid: String) {
+        match self {
+            Self::Messages { uuids } => {
+                uuids.insert(uuid);
+            }
+            Self::Unknown | Self::NoMessages => {
+                let mut uuids = BTreeSet::new();
+                uuids.insert(uuid);
+                *self = Self::Messages { uuids };
+            }
+        }
+    }
+
+    fn record_messages(&mut self, incoming: impl IntoIterator<Item = String>) {
+        let mut iter = incoming.into_iter().peekable();
+        if iter.peek().is_none() {
+            if matches!(self, Self::Unknown) {
+                *self = Self::NoMessages;
+            }
+            return;
+        }
+        match self {
+            Self::Messages { uuids } => uuids.extend(iter),
+            Self::Unknown | Self::NoMessages => {
+                *self = Self::Messages {
+                    uuids: iter.collect(),
+                };
+            }
+        }
+    }
+}
+
 /// A control request the adapter sent.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -606,6 +675,8 @@ impl ClaudeAdapter {
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
+            turn_prompts: TurnPrompts::Unknown,
+            cancelled_read_messages: BTreeMap::new(),
             background: Background::spared_by_interrupts(),
             held_commands: Vec::new(),
             held_messages: BTreeSet::new(),
@@ -1108,13 +1179,29 @@ impl ClaudeAdapter {
                 wire::LifecycleState::Started if wakeup_source.is_some() => {
                     if !self.turn_active {
                         self.background.announce_wake_up(command_uuid);
+                        if self.turn_prompts.is_unknown() {
+                            self.turn_prompts = TurnPrompts::NoMessages;
+                        }
                     }
                 }
                 wire::LifecycleState::Started => self.mark_read(&command_uuid),
-                wire::LifecycleState::Completed => self.background.end_wake_up(&command_uuid),
+                wire::LifecycleState::Completed => {
+                    if self.background.end_wake_up(&command_uuid)
+                        && !self.turn_active
+                        && matches!(self.turn_prompts, TurnPrompts::NoMessages)
+                    {
+                        self.turn_prompts = TurnPrompts::Unknown;
+                    }
+                    self.complete_message(&command_uuid);
+                }
                 // Claude doesn't have to repeat the `wakeup_source`.
                 wire::LifecycleState::Cancelled => {
-                    self.background.end_wake_up(&command_uuid);
+                    if self.background.end_wake_up(&command_uuid)
+                        && !self.turn_active
+                        && matches!(self.turn_prompts, TurnPrompts::NoMessages)
+                    {
+                        self.turn_prompts = TurnPrompts::Unknown;
+                    }
                     self.drop_message(&command_uuid);
                 }
                 wire::LifecycleState::Other => {}
@@ -1617,6 +1704,15 @@ impl ClaudeAdapter {
         if !self.turn_active {
             let takes_messages = !init.user_message_uuids.is_empty();
             self.background.begin_turn(takes_messages);
+            self.turn_prompts = if takes_messages {
+                TurnPrompts::Messages {
+                    uuids: init.user_message_uuids.into_iter().collect(),
+                }
+            } else {
+                TurnPrompts::NoMessages
+            };
+        } else {
+            self.turn_prompts.record_messages(init.user_message_uuids);
         }
         if let Some(model) = init.model {
             self.usage.start_turn(model);
@@ -1841,6 +1937,30 @@ impl ClaudeAdapter {
         Some((command_id, message))
     }
 
+    /// Claims a sent message for an arriving `user` echo, including one that reached `cancelled`
+    /// after `started` before its echo arrived.
+    fn take_echo_message(&mut self, uuid: &str) -> Option<(CommandId, SentMessage)> {
+        self.take_message(uuid).or_else(|| {
+            let cancelled = self.cancelled_read_messages.remove(uuid)?;
+            Some((
+                cancelled.command_id,
+                SentMessage {
+                    content: cancelled.content,
+                    is_read: true,
+                    is_withdrawing: false,
+                },
+            ))
+        })
+    }
+
+    /// Requests any staged Rewind exit once idle, otherwise flushes deferred commands.
+    fn flush_idle(&mut self) {
+        self.maybe_request_rewind_exit();
+        if !self.identity.exit_requested() {
+            self.flush_deferred();
+        }
+    }
+
     /// The bytes that ask Claude to drop a message, unless it has read it.
     fn withdraw(&mut self, steer: CommandId) -> Option<Vec<u8>> {
         if self.held_messages.remove(&steer) {
@@ -1887,6 +2007,30 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Stops waiting for a prompt that Claude already took and ended without echoing it.
+    pub(super) fn settle_read_message(&mut self, uuid: &str) -> bool {
+        let Some((command_id, message)) = self.take_message(uuid) else {
+            return false;
+        };
+        self.forget_fresh_session(uuid);
+        if message.is_withdrawing {
+            self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
+        }
+        true
+    }
+
+    /// Stops waiting for a prompt that Claude marked `completed` without echoing it.
+    fn complete_message(&mut self, uuid: &str) {
+        if self.settle_read_message(uuid) {
+            if self.turn_active || !self.pending_prompts.is_empty() {
+                self.turn_prompts.record_message(uuid.to_owned());
+            } else {
+                self.turn_prompts = TurnPrompts::Unknown;
+            }
+            self.flush_idle();
+        }
+    }
+
     /// Removes an unread message that Claude dropped or can no longer read, without flushing
     /// deferred commands (for example when stdout has already ended).
     fn drop_unread_message(&mut self, uuid: &str) -> bool {
@@ -1902,20 +2046,59 @@ impl ClaudeAdapter {
         true
     }
 
-    /// Gives up on a message that Claude dropped. For one it has taken, this is only the end of an
-    /// interrupted Turn.
+    /// Gives up on a message that Claude dropped. Unread messages are reported as withdrawn; one
+    /// Claude already took (`started`) no longer keeps a Turn in progress, while keeping its
+    /// command id and content until the next Turn ends in case a late `user` replay arrives.
     fn drop_message(&mut self, uuid: &str) {
         if self.drop_unread_message(uuid) {
-            self.maybe_request_rewind_exit();
-            if !self.identity.exit_requested() {
-                self.flush_deferred();
+            if !self.turn_active && self.pending_prompts.is_empty() {
+                self.turn_prompts = TurnPrompts::Unknown;
             }
+            self.flush_idle();
+            return;
         }
+        let Some((command_id, message)) = self.take_message(uuid) else {
+            return;
+        };
+        self.forget_fresh_session(uuid);
+        if message.is_withdrawing {
+            self.finish_withdrawal(command_id.clone(), WithdrawalOutcome::AlreadyRead);
+        }
+        self.cancelled_read_messages.insert(
+            uuid.to_owned(),
+            CancelledReadMessage {
+                command_id,
+                content: message.content,
+            },
+        );
+        if self.turn_active || !self.pending_prompts.is_empty() {
+            self.turn_prompts.record_message(uuid.to_owned());
+        } else {
+            self.turn_prompts = TurnPrompts::Unknown;
+        }
+        self.flush_idle();
     }
 
     /// Clears prompts that failed before Claude started a Turn, so they don't keep Turn-end
-    /// commands or Rewind exit blocked forever.
+    /// commands or Rewind exit blocked forever. When Claude already marked some pending prompts
+    /// as `started`, only those belonged to the failing Turn and unread queued steers stay pending.
     fn clear_unstarted_prompts(&mut self) {
+        let read_uuids: Vec<String> = self
+            .pending_prompts
+            .keys()
+            .filter(|uuid| {
+                self.sent_messages
+                    .get(*uuid)
+                    .is_some_and(|message| message.is_read)
+            })
+            .cloned()
+            .collect();
+        if !read_uuids.is_empty() {
+            for uuid in read_uuids {
+                self.settle_read_message(&uuid);
+            }
+            return;
+        }
         for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
             if let Some((command_id, message)) = self.take_message(&uuid) {
                 self.forget_fresh_session(&uuid);
@@ -2122,23 +2305,23 @@ impl ClaudeAdapter {
             self.usage.clear_turn_speed();
             self.settings.out_of_credits_this_turn = false;
             self.background.discard_empty_turn();
-            self.maybe_request_rewind_exit();
-            if !self.identity.exit_requested() {
-                self.flush_deferred();
-            }
+            self.turn_prompts = TurnPrompts::Unknown;
+            self.cancelled_read_messages.clear();
+            self.flush_idle();
             return;
         }
-        let unstarted_error = !self.turn_active && result.is_unstarted_error();
+        let is_unstarted_error = result.is_unstarted_error();
         let from_task = result.is_from_task();
         if !self.turn_active {
             if result.is_empty_task_result() {
                 self.usage.clear_turn_speed();
                 self.settings.out_of_credits_this_turn = false;
                 self.background.discard_empty_turn();
+                self.turn_prompts = TurnPrompts::Unknown;
                 return;
             }
             self.background.refine_from_result(&result);
-            if !unstarted_error {
+            if !is_unstarted_error {
                 self.session_saved = true;
             }
         }
@@ -2163,16 +2346,29 @@ impl ClaudeAdapter {
         if fast_updated {
             self.sync_unsolicited_options();
         }
+        let mut turn_prompts = std::mem::take(&mut self.turn_prompts);
+        let result_uuids: Vec<String> = result.user_message_uuids().map(str::to_owned).collect();
+        if !result_uuids.is_empty() {
+            turn_prompts.record_messages(result_uuids);
+        }
         self.turn_active = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
-        if unstarted_error && !from_task {
-            self.clear_unstarted_prompts();
+        match turn_prompts {
+            TurnPrompts::Messages { uuids } => {
+                for uuid in uuids {
+                    self.settle_read_message(&uuid);
+                }
+            }
+            TurnPrompts::NoMessages => {}
+            TurnPrompts::Unknown => {
+                if is_unstarted_error && !from_task {
+                    self.clear_unstarted_prompts();
+                }
+            }
         }
-        self.maybe_request_rewind_exit();
-        if !self.identity.exit_requested() {
-            self.flush_deferred();
-        }
+        self.cancelled_read_messages.clear();
+        self.flush_idle();
     }
 
     fn handle_user(&mut self, user: wire::User) {
@@ -2189,7 +2385,7 @@ impl ClaudeAdapter {
         if is_echo && scope.is_none() && self.is_clearing_echo(user.uuid.as_deref()) {
             // Steady sent it for a Fresh session, so it is no message of the user's.
             if let Some(uuid) = &user.uuid {
-                self.take_message(uuid);
+                self.settle_read_message(uuid);
             }
             return;
         }
@@ -2199,9 +2395,12 @@ impl ClaudeAdapter {
                 if !self.turn_active {
                     self.background.begin_turn(true);
                 }
+                if let Some(uuid) = &user.uuid {
+                    self.turn_prompts.record_message(uuid.clone());
+                }
             }
             self.ensure_turn(scope);
-            let sent = user.uuid.and_then(|uuid| self.take_message(&uuid));
+            let sent = user.uuid.and_then(|uuid| self.take_echo_message(&uuid));
             let (command_id, sent) = sent.unzip();
             let SentMessage {
                 content,

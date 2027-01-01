@@ -514,6 +514,11 @@ pub(super) struct TurnResult {
     /// How many times the model answered.
     num_turns: Option<u64>,
     origin: Option<Origin>,
+    /// The sent user message uuid(s) this Turn covered, when Claude reports them.
+    #[serde(default)]
+    pub(super) user_message_uuid: Option<String>,
+    #[serde(default)]
+    pub(super) user_message_uuids: Vec<String>,
     #[serde(default)]
     pub(super) fast_mode_state: Option<String>,
     #[serde(default)]
@@ -521,6 +526,14 @@ pub(super) struct TurnResult {
 }
 
 impl TurnResult {
+    /// Every sent user message uuid named on this `result`.
+    pub(super) fn user_message_uuids(&self) -> impl Iterator<Item = &str> {
+        self.user_message_uuid
+            .as_deref()
+            .into_iter()
+            .chain(self.user_message_uuids.iter().map(String::as_str))
+    }
+
     pub(super) fn is_interrupted(&self) -> bool {
         matches!(
             self.terminal_reason.as_deref(),

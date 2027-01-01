@@ -156,7 +156,7 @@ impl ClaudeAdapter {
         if self.turn_active {
             return false;
         }
-        self.take_message(&uuid);
+        self.settle_read_message(&uuid);
         true
     }
 

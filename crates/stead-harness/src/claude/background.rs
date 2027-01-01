@@ -88,8 +88,8 @@ impl Background {
 
     /// Notes that Claude is done with a message, which may be a scheduled wake-up: a running Turn
     /// took it, or it was cancelled.
-    pub(super) fn end_wake_up(&mut self, uuid: &str) {
-        self.wake_ups.remove(uuid);
+    pub(super) fn end_wake_up(&mut self, uuid: &str) -> bool {
+        self.wake_ups.remove(uuid)
     }
 
     /// Notes that an `init` begins a Turn, unless an empty `result` follows. Work that ends from
