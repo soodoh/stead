@@ -2651,3 +2651,60 @@ fn emits_usage_limit_refusal_rate_limit_event_and_get_usage_rate_limits() {
         1_798_099_200
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_fails_when_stead_mcp_tools_list_probe_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("claude-mcp-probe-fail");
+    let server_bin = dir.path().join("broken-stead-mcp");
+    std::fs::write(&server_bin, "#!/bin/sh\necho 'holder gone' >&2\nexit 1\n").unwrap();
+    let mut perms = std::fs::metadata(&server_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&server_bin, perms).unwrap();
+
+    let mcp_config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config_path,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "stead": {
+                    "type": "stdio",
+                    "command": server_bin,
+                    "args": [],
+                    "env": { "STEAD_HOLDER_SOCKET": dir.path().join("holder.sock") }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = spawn_claude_m1(
+        "15151515-1515-4151-8151-151515151515",
+        &[
+            "--mcp-config",
+            mcp_config_path.to_str().unwrap(),
+            "--scenario-json",
+            "{}",
+        ],
+    );
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "req_init",
+                "request": { "subtype": "initialize" }
+            })
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "expected probe failure to fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("holder gone"), "stderr was: {stderr:?}");
+}

@@ -57,8 +57,9 @@ const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(20);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Maximum time `tools/list` waits for the holder's local `LinkQueued` ack on `ToolsListed`
-/// before returning the cached tool list to the Harness.
-const TOOLS_LISTED_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// (including across transient disconnects/reconnects) before returning the cached tool list to
+/// the Harness.
+const TOOLS_LISTED_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -396,14 +397,16 @@ impl<W: Write> Shared<W> {
     }
 
     /// Sends `ShimMessage::ToolsListed` once per shim process (retrying across disconnects until
-    /// confirmed by `LinkMessage::Queued`), waiting briefly for the holder's local confirmation
-    /// when connected so the spooled record precedes the Harness's subsequent stdout output.
+    /// confirmed by `LinkMessage::Queued`), waiting up to [`TOOLS_LISTED_ACK_TIMEOUT`] (or
+    /// shutdown) for the holder's local confirmation so the spooled record precedes the Harness's
+    /// subsequent stdout output.
     fn notify_tools_listed(&self) {
         let Ok(encoded) = encode_shim_frame(&ShimMessage::ToolsListed) else {
             return;
         };
-        let wait_gen = loop {
-            let send_info = {
+        let ack_deadline = Instant::now() + TOOLS_LISTED_ACK_TIMEOUT;
+        loop {
+            let (writer, conn_gen) = {
                 let mut state = self
                     .state
                     .lock()
@@ -412,21 +415,27 @@ impl<W: Write> Shared<W> {
                 if state.shutdown || state.tools_listed_acked {
                     return;
                 }
-                if state.tools_listed_ack_target.is_some() {
-                    break state.writer.is_some().then_some(state.conn_generation);
+                let Some(remaining) = ack_deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                if remaining.is_zero() {
+                    return;
                 }
-                if let Some(writer) = state.writer.clone() {
+                if state.tools_listed_ack_target.is_none()
+                    && let Some(writer) = state.writer.clone()
+                {
                     state.sent_on_conn += 1;
                     state.tools_listed_ack_target = Some(state.sent_on_conn);
-                    Some((writer, state.conn_generation))
+                    (writer, state.conn_generation)
                 } else {
-                    break None;
+                    let _ = self
+                        .changed
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
                 }
             };
 
-            let Some((writer, conn_gen)) = send_info else {
-                return;
-            };
             if writer.send_frame(&encoded).is_err() {
                 let mut state = self
                     .state
@@ -436,42 +445,8 @@ impl<W: Write> Shared<W> {
                     state.tools_listed_ack_target = None;
                     drop(state);
                     writer.shutdown();
-                    return;
                 }
-                // `holder_loop` already tore down or replaced `conn_gen`; loop to inspect the new
-                // connection (or return if disconnected so `holder_loop` flushes on reconnect).
-                continue;
             }
-            break Some(conn_gen);
-        };
-
-        let Some(conn_gen) = wait_gen else {
-            return;
-        };
-
-        // Wait briefly for the holder's local durable spool acknowledgement so `ToolsListed`
-        // lands at a lower spool seq than any TurnFinished the Harness writes next.
-        let ack_deadline = Instant::now() + TOOLS_LISTED_ACK_TIMEOUT;
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !state.shutdown
-            && !state.tools_listed_acked
-            && state.conn_generation == conn_gen
-            && state.writer.is_some()
-        {
-            let Some(remaining) = ack_deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if remaining.is_zero() {
-                break;
-            }
-            let (guard, _) = self
-                .changed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = guard;
         }
     }
 
@@ -1611,6 +1586,9 @@ mod tests {
 
         let (conn1_dropped_tx, conn1_dropped_rx) = mpsc::channel();
         let (allow_conn2_tx, allow_conn2_rx) = mpsc::channel();
+        let (listed_replied_tx, listed_replied_rx) = mpsc::channel();
+        let (conn3_dropped_tx, conn3_dropped_rx) = mpsc::channel();
+        let (allow_conn4_tx, allow_conn4_rx) = mpsc::channel();
         let cache_clone = cache.clone();
         let holder_thread = thread::spawn(move || {
             // 1. First connection delivers cache, reads ToolsListed, and drops BEFORE sending
@@ -1625,9 +1603,9 @@ mod tests {
             drop(stream1);
             let _ = conn1_dropped_tx.send(());
 
-            // Wait until both tools/call frames have been queued while disconnected, then accept
-            // conn2, read Hello, shut down its read side BEFORE sending Welcome so the very first
-            // flush write (`ToolsListed`) deterministically hits EPIPE, and drop it.
+            // 2. Wait until the test confirms tools/list did not reply during the disconnect, then
+            //    accept conn2, read Hello, shut down its read side BEFORE sending Welcome so the
+            //    very first flush write (`ToolsListed`) deterministically hits EPIPE, and drop it.
             allow_conn2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let (mut stream2, _) = listener.accept().unwrap();
             let mut dec2 = Decoder::<ClientMessage>::new();
@@ -1658,8 +1636,7 @@ mod tests {
                 .unwrap();
             drop(stream2);
 
-            // 3. Third connection must receive ToolsListed again AND both queued calls in exact
-            //    FIFO order (id=10 then id=11).
+            // 3. Third connection must receive ToolsListed again and ack it so tools/list replies.
             let (mut stream3, _) = listener.accept().unwrap();
             handshake_link_shim(&mut stream3, Some(&cache_clone));
             let mut dec3 = Decoder::new();
@@ -1667,14 +1644,58 @@ mod tests {
                 read_shim_frame(&mut stream3, &mut dec3),
                 ShimMessage::ToolsListed
             );
+            listed_replied_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            drop(stream3);
+            let _ = conn3_dropped_tx.send(());
+
+            // 4. Wait until both tools/call frames have been queued while disconnected, then accept
+            //    conn4, shut down its read side before Welcome so flushing call 10 hits EPIPE, and
+            //    drop it.
+            allow_conn4_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (mut stream4, _) = listener.accept().unwrap();
+            let mut dec4 = Decoder::<ClientMessage>::new();
+            let mut buf4 = [0u8; 4096];
+            loop {
+                let n = stream4.read(&mut buf4).unwrap();
+                assert!(n > 0);
+                dec4.push(&buf4[..n]);
+                if let Some(msg) = dec4.next_message().unwrap() {
+                    assert!(matches!(
+                        msg,
+                        ClientMessage::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            ..
+                        }
+                    ));
+                    break;
+                }
+            }
+            stream4.shutdown(std::net::Shutdown::Read).unwrap();
+            stream4
+                .write_all(
+                    &protocol::encode(&HolderMessage::Welcome {
+                        protocol_version: PROTOCOL_VERSION,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            drop(stream4);
+
+            // 5. Fifth connection must NOT resend the already-acked ToolsListed, and must deliver
+            //    both queued calls in exact FIFO order (id=10 then id=11).
+            let (mut stream5, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream5, Some(&cache_clone));
+            let mut dec5 = Decoder::new();
             let ShimMessage::ToolsCall { request: first, .. } =
-                read_shim_frame(&mut stream3, &mut dec3)
+                read_shim_frame(&mut stream5, &mut dec5)
             else {
                 panic!("expected first queued ToolsCall");
             };
             let ShimMessage::ToolsCall {
                 request: second, ..
-            } = read_shim_frame(&mut stream3, &mut dec3)
+            } = read_shim_frame(&mut stream5, &mut dec5)
             else {
                 panic!("expected second queued ToolsCall");
             };
@@ -1690,12 +1711,12 @@ mod tests {
                     }),
                 })
                 .unwrap();
-                stream3
+                stream5
                     .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes }).unwrap())
                     .unwrap();
             }
             let mut eof = [0u8; 16];
-            let _ = stream3.read(&mut eof);
+            let _ = stream5.read(&mut eof);
         });
 
         let (stdin_tx, stdin_reader) = PipeReader::new();
@@ -1706,19 +1727,31 @@ mod tests {
         };
         let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
 
-        // tools/list triggers ToolsListed on conn1, which drops pre-ack.
+        // tools/list triggers ToolsListed on conn1, which drops pre-ack; tools/list must wait
+        // across conn1's drop and conn2's flush EPIPE until conn3 sends LinkQueued.
         send_line(
             &stdin_tx,
             &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
         );
-        let listed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(listed["id"], 1);
         conn1_dropped_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
+        assert_eq!(
+            stdout_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "tools/list must not reply before LinkQueued after pre-ack disconnect"
+        );
+        let _ = allow_conn2_tx.send(());
 
-        // Queue two calls while disconnected (conn1 is closed and conn2 has not been accepted
-        // yet), round-trip ping to guarantee both are enqueued in FIFO order, then release conn2.
+        let listed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(listed["id"], 1);
+        let _ = listed_replied_tx.send(());
+        conn3_dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // Queue two calls while disconnected (conn3 is closed and conn4 has not been accepted
+        // yet), round-trip ping to guarantee both are enqueued in FIFO order, then release conn4.
         send_line(
             &stdin_tx,
             &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "link", "arguments": {"seq": 1}}}),
@@ -1733,7 +1766,7 @@ mod tests {
         );
         let sync = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(sync["id"], "sync");
-        let _ = allow_conn2_tx.send(());
+        let _ = allow_conn4_tx.send(());
 
         let r1 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let r2 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1853,6 +1886,162 @@ mod tests {
         assert_eq!(r1["result"]["content"][0]["text"], "fresh-1");
         assert_eq!(r2["id"], 2);
         assert_eq!(r2["result"]["content"][0]["text"], "fresh-2");
+
+        drop(stdin_tx);
+        shim_thread.join().unwrap().unwrap();
+        holder_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tools_list_waits_for_link_queued_past_500ms() {
+        let (holder, listener) = FakeHolder::bind();
+        let cache = ServerMessage::ToolsCache {
+            initialize: json!({ "protocolVersion": "2025-03-26" }),
+            tools_list: json!({ "tools": [{ "name": "link", "description": "Link", "inputSchema": {"type": "object"} }] }),
+        };
+
+        let (release_ack_tx, release_ack_rx) = mpsc::channel();
+        let (listed_received_tx, listed_received_rx) = mpsc::channel();
+        let cache_clone = cache.clone();
+        let holder_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream, Some(&cache_clone));
+            let mut dec = Decoder::new();
+            assert_eq!(
+                read_shim_frame_without_ack(&mut stream, &mut dec),
+                ShimMessage::ToolsListed
+            );
+            let _ = listed_received_tx.send(());
+            release_ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream
+                .write_all(&protocol::encode(&HolderMessage::LinkQueued).unwrap())
+                .unwrap();
+            let mut eof = [0u8; 16];
+            let _ = stream.read(&mut eof);
+        });
+
+        let (stdin_tx, stdin_reader) = PipeReader::new();
+        let (sink, stdout_rx) = LineSink::new();
+        let config = ShimConfig {
+            socket_path: holder.socket.clone(),
+            hold_timeout: Duration::from_secs(5),
+        };
+        let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
+
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        );
+        assert_eq!(
+            stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap()["id"],
+            0
+        );
+
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        );
+        listed_received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            stdout_rx.recv_timeout(Duration::from_millis(700)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "tools/list must not reply before LinkQueued arrives even past 500ms"
+        );
+        let _ = release_ack_tx.send(());
+        let listed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(listed["id"], 1);
+        assert_eq!(listed["result"]["tools"][0]["name"], "link");
+
+        drop(stdin_tx);
+        shim_thread.join().unwrap().unwrap();
+        holder_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tools_list_waits_for_reconnect_when_writer_is_disconnected() {
+        let (holder, listener) = FakeHolder::bind();
+        let cache = ServerMessage::ToolsCache {
+            initialize: json!({ "protocolVersion": "2025-03-26" }),
+            tools_list: json!({ "tools": [{ "name": "link", "description": "Link", "inputSchema": {"type": "object"} }] }),
+        };
+
+        let (init_done_tx, init_done_rx) = mpsc::channel();
+        let (conn1_dropped_tx, conn1_dropped_rx) = mpsc::channel();
+        let (allow_conn2_tx, allow_conn2_rx) = mpsc::channel();
+        let (listed_received_tx, listed_received_rx) = mpsc::channel();
+        let (release_ack_tx, release_ack_rx) = mpsc::channel();
+        let cache_clone = cache.clone();
+        let holder_thread = thread::spawn(move || {
+            let (mut stream1, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream1, Some(&cache_clone));
+            init_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(stream1);
+            let _ = conn1_dropped_tx.send(());
+
+            // Hold conn2 back until tools/list has been sent while disconnected, then verify
+            // tools/list waits for both the reconnect and LinkQueued before replying.
+            allow_conn2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (mut stream2, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream2, Some(&cache_clone));
+            let mut dec2 = Decoder::new();
+            assert_eq!(
+                read_shim_frame_without_ack(&mut stream2, &mut dec2),
+                ShimMessage::ToolsListed
+            );
+            let _ = listed_received_tx.send(());
+            release_ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream2
+                .write_all(&protocol::encode(&HolderMessage::LinkQueued).unwrap())
+                .unwrap();
+            let mut eof = [0u8; 16];
+            let _ = stream2.read(&mut eof);
+        });
+
+        let (stdin_tx, stdin_reader) = PipeReader::new();
+        let (sink, stdout_rx) = LineSink::new();
+        let config = ShimConfig {
+            socket_path: holder.socket.clone(),
+            hold_timeout: Duration::from_secs(5),
+        };
+        let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
+
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        );
+        assert_eq!(
+            stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap()["id"],
+            0
+        );
+        let _ = init_done_tx.send(());
+        conn1_dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        );
+        assert_eq!(
+            stdout_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "tools/list must wait for reconnect when writer is disconnected"
+        );
+        let _ = allow_conn2_tx.send(());
+        listed_received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            stdout_rx.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "tools/list must wait for LinkQueued after reconnect"
+        );
+        let _ = release_ack_tx.send(());
+        let listed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(listed["id"], 1);
+        assert_eq!(listed["result"]["tools"][0]["name"], "link");
 
         drop(stdin_tx);
         shim_thread.join().unwrap().unwrap();

@@ -17,10 +17,12 @@ use crate::scenario::McpCallSpec;
 const DEFAULT_MCP_TIMEOUT_MS: u64 = 10_000;
 
 /// Timeout for startup `initialize` + `tools/list` probing of Stead's injected MCP server.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Exceeds `steady mcp`'s 10s `ToolsListed` ack wait (and `DEFAULT_MCP_TIMEOUT_MS`) so spawning,
+/// waiting for `ToolsCache`, `initialize`, and `tools/list` have headroom under load.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum wait for the MCP subprocess to exit after closing its stdin.
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Resolved launch configuration for a stdio MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +158,7 @@ pub(crate) fn probe_tools_list(
         .envs(&config.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -169,6 +171,10 @@ pub(crate) fn probe_tools_list(
         .stdout
         .take()
         .ok_or_else(|| "MCP server stdout was not piped".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "MCP server stderr was not piped".to_owned())?;
 
     let (tx, rx) = mpsc::channel::<Result<String, String>>();
     thread::spawn(move || {
@@ -186,6 +192,13 @@ pub(crate) fn probe_tools_list(
                 }
             }
         }
+    });
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
     });
 
     let result = (|| -> Result<Value, String> {
@@ -230,7 +243,16 @@ pub(crate) fn probe_tools_list(
 
     drop(stdin);
     reap_child(&mut child);
-    result
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    result.map_err(|err| {
+        let trimmed = stderr_text.trim();
+        if trimmed.is_empty() {
+            err
+        } else {
+            format!("{err} (stderr: {trimmed})")
+        }
+    })
 }
 
 /// Spawns `config`, runs the MCP stdio handshake, invokes `tools/call`, and stops the server.
