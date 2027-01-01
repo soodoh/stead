@@ -1,4 +1,9 @@
-import { type Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES } from "./codec.ts";
+import {
+	type Frame,
+	MAX_FRAME_LEN,
+	MAX_STREAM_BYTES,
+	textExceedsByteLen,
+} from "./codec.ts";
 import {
 	type DeviceSigner,
 	deviceAuthChallenge,
@@ -556,13 +561,189 @@ export function isMutatingRequest(body: RequestBody): boolean {
 	}
 }
 
-/** Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself. */
-function fitsInNoFrame(body: RequestBody): boolean {
-	// JSON writes a UTF-16 code unit of the name in up to 6 bytes, and the rest takes less than 1 KiB.
-	return (
-		body.type === "attachment_upload" &&
-		body.bytes.length + body.name.length * 6 + 1024 > MAX_FRAME_LEN
-	);
+/**
+ * More than the frame envelope (kind byte, `type`, `id`, optional `client_request_id`,
+ * `body` tag, and field names) takes up for the bounded request variants below.
+ */
+const REQUEST_ENVELOPE_BOUND = 1024;
+
+function requestTooLargeError(): RequestError {
+	return {
+		code: "request_too_large",
+		message: `a request frame can't have more than ${MAX_FRAME_LEN} bytes`,
+	};
+}
+
+/**
+ * If sending `body` with `wireId` and `clientRequestId` exceeds `MAX_FRAME_LEN` in the
+ * stricter (length-prefixed) framing, returns the local error response for it.
+ */
+function oversizedRequestError(
+	wireId: number,
+	clientRequestId: UuidV7 | undefined,
+	body: RequestBody,
+): RequestError | undefined {
+	if (!requestExceedsMaxFrame(wireId, clientRequestId, body)) {
+		return undefined;
+	}
+	return body.type === "attachment_upload"
+		? {
+				code: "attachment_too_large",
+				message: "a file can't have more than 10485760 bytes",
+			}
+		: requestTooLargeError();
+}
+
+function requestExceedsMaxFrame(
+	wireId: number,
+	clientRequestId: UuidV7 | undefined,
+	body: RequestBody,
+): boolean {
+	const exceedsByBounds = requestBoundsCheck(body);
+	if (exceedsByBounds !== undefined) {
+		return exceedsByBounds;
+	}
+	const frame: ControlFrame =
+		clientRequestId !== undefined
+			? {
+					type: "request",
+					id: wireId,
+					client_request_id: clientRequestId,
+					body,
+				}
+			: { type: "request", id: wireId, body };
+	// Length-prefixed framing counts one kind byte before the JSON payload.
+	return textExceedsByteLen(JSON.stringify(frame), MAX_FRAME_LEN - 1);
+}
+
+/**
+ * Cheap bounds check for large request bodies: returns `true` when guaranteed over
+ * `MAX_FRAME_LEN`, `false` when guaranteed to fit, or `undefined` to measure exactly.
+ */
+function requestBoundsCheck(body: RequestBody): boolean | undefined {
+	let lower: number;
+	let upper: () => number;
+	switch (body.type) {
+		case "attachment_upload":
+			lower = body.bytes.length;
+			upper = () => escapedUpperBound(body.name) + base64UpperBound(body.bytes);
+			break;
+		case "thread_send":
+		case "thread_interrupt_and_send":
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
+		case "thread_queue_edit":
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.item_id) +
+				escapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
+		case "thread_set_draft":
+			lower = body.text?.length ?? 0;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				optEscapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
+		case "subagent_steer":
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.subagent_id) +
+				escapedUpperBound(body.text);
+			break;
+		case "settings_replace":
+			lower = body.text.length;
+			upper = () => escapedUpperBound(body.base) + escapedUpperBound(body.text);
+			break;
+		case "terminal_open": {
+			let placementUpper = 0;
+			if (body.placement !== undefined && body.placement !== null) {
+				switch (body.placement.type) {
+					case "conversation_pane":
+						break;
+					case "new_tab":
+						if (body.placement.position?.type === "after") {
+							placementUpper = escapedUpperBound(
+								body.placement.position.tab_id,
+							);
+						}
+						break;
+					case "split":
+						placementUpper = escapedUpperBound(body.placement.terminal_id);
+						break;
+					default:
+						return undefined;
+				}
+			}
+			lower =
+				(body.cwd?.length ?? 0) +
+				(body.command?.length ?? 0) +
+				(body.input_file?.bytes.length ?? 0);
+			upper = () =>
+				optEscapedUpperBound(body.project_id) +
+				optEscapedUpperBound(body.thread_id) +
+				optEscapedUpperBound(body.cwd) +
+				optEscapedUpperBound(body.command) +
+				optEscapedUpperBound(body.input_file?.name) +
+				(body.input_file !== undefined && body.input_file !== null
+					? base64UpperBound(body.input_file.bytes)
+					: 0) +
+				placementUpper;
+			break;
+		}
+		default:
+			return undefined;
+	}
+	if (lower >= MAX_FRAME_LEN) {
+		return true;
+	}
+	if (upper() + REQUEST_ENVELOPE_BOUND <= MAX_FRAME_LEN) {
+		return false;
+	}
+	return undefined;
+}
+
+/**
+ * Returns `text.length` when every code unit is unescaped printable ASCII (such as canonical
+ * base64), or `escapedUpperBound(text)` when any character could expand under JSON/UTF-8.
+ */
+function base64UpperBound(text: string): number {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code >= 0x7f || code === 0x22 || code === 0x5c) {
+			return escapedUpperBound(text);
+		}
+	}
+	return text.length;
+}
+
+/** JSON writes every UTF-16 code unit in at most 6 UTF-8 bytes (control chars / lone surrogates). */
+function escapedUpperBound(text: string): number {
+	return text.length * 6;
+}
+
+function optEscapedUpperBound(text: string | null | undefined): number {
+	return text === undefined || text === null ? 0 : escapedUpperBound(text);
+}
+
+function attachmentsUpperBound(
+	attachments: readonly string[] | null | undefined,
+): number {
+	if (attachments === undefined || attachments === null) {
+		return 0;
+	}
+	let total = 0;
+	for (const ref of attachments) {
+		total += escapedUpperBound(ref) + 3;
+	}
+	return total;
 }
 
 /** Whether a subscription's state already includes the event at `cursor`. */
@@ -884,23 +1065,21 @@ export class ClientSession {
 	/**
 	 * Queues a request to send now (if open) or on the next connection, keeping it until
 	 * answered with a `response` event.
+	 *
+	 * A request whose encoded frame exceeds `MAX_FRAME_LEN` (counting the length-prefixed
+	 * framing's kind byte) is answered here with `attachment_too_large` for
+	 * `attachment_upload` or `request_too_large` for any other request, without tracking or
+	 * sending it.
 	 */
 	request(body: RequestBody, clientRequestId?: UuidV7 | null): RequestId {
 		const requestId = this.nextRequestId++;
-		if (fitsInNoFrame(body)) {
-			this.emitEvent({
-				type: "response",
-				request_id: requestId,
-				error: {
-					code: "attachment_too_large",
-					message: "a file can't have more than 10485760 bytes",
-				},
-			});
+		const normalizedClientRequestId = clientRequestId ?? undefined;
+		if (this.rejectIfOversized(requestId, normalizedClientRequestId, body)) {
 			return requestId;
 		}
 		const tracked: TrackedRequest = {
 			body,
-			clientRequestId: clientRequestId ?? undefined,
+			clientRequestId: normalizedClientRequestId,
 		};
 		this.requests.set(requestId, tracked);
 		if (this.state.kind === "open") {
@@ -1257,6 +1436,12 @@ export class ClientSession {
 			this.sendPageLoad(subscriptionId);
 		}
 		for (const [requestId, tracked] of this.requests) {
+			if (
+				this.rejectIfOversized(requestId, tracked.clientRequestId, tracked.body)
+			) {
+				this.requests.delete(requestId);
+				continue;
+			}
 			this.sendRequest(requestId, tracked);
 		}
 	}
@@ -1631,6 +1816,27 @@ export class ClientSession {
 			tracked.clientRequestId,
 			tracked.body,
 		);
+	}
+
+	private rejectIfOversized(
+		requestId: RequestId,
+		clientRequestId: UuidV7 | undefined,
+		body: RequestBody,
+	): boolean {
+		const oversizedError = oversizedRequestError(
+			this.nextWireId,
+			clientRequestId,
+			body,
+		);
+		if (oversizedError === undefined) {
+			return false;
+		}
+		this.emitEvent({
+			type: "response",
+			request_id: requestId,
+			error: oversizedError,
+		});
+		return true;
 	}
 
 	private sendWire(
