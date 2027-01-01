@@ -2,7 +2,7 @@
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":false}]}
-{"type":"model_changed","model":"claude-opus-5-6","effort":"high"}
+{"type":"model_changed","model":"claude-opus-5-5","effort":"high"}
 {"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":false},{"id":"fast","name":"Fast mode","description":"Faster replies that cost more per token. On a Claude subscription it's paid from usage credits, not from your plan. Turning it on during a Thread also pays again for the conversation so far.","category":"speed","value":false}]}
 {"type":"model_options_changed","options":[{"id":"ultracode","name":"Ultracode","description":"Claude may run larger workflows on its own. Uses more tokens and time per task.","value":false},{"id":"fast","name":"Fast mode","description":"Faster replies that cost more per token. On a Claude subscription it's paid from usage credits, not from your plan. Turning it on during a Thread also pays again for the conversation so far.","category":"speed","value":true}]}
 {"type":"model_changed","model":"claude-fable-5-2","effort":"high"}

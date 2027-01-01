@@ -684,6 +684,7 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     })
                     .collect();
                 assert_eq!(models.len(), 3, "{name}: {models:?}");
+                assert_eq!(models[0], "claude-opus-5-5", "{name}");
                 assert_eq!(models[1], "claude-fable-5-2", "{name}");
                 assert_eq!(models[2], "claude-opus-4-8", "{name}");
                 let fast: Vec<Option<bool>> = events

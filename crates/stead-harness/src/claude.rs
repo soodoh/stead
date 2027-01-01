@@ -432,21 +432,22 @@ impl Settings {
     }
 
     fn record_turn_fast(&mut self, state: Option<&str>, reason: Option<String>) -> bool {
-        let mut updated = false;
-        if let Some(state) = state.and_then(FastModeState::parse) {
-            self.fast_state = state;
-            if state == FastModeState::On {
-                self.fast_disabled_reason = None;
-            }
-            updated = true;
+        if let Some(parsed) = state.and_then(FastModeState::parse) {
+            self.fast_state = parsed;
+            self.fast_disabled_reason = if parsed == FastModeState::On {
+                None
+            } else {
+                reason
+            };
+            return true;
         }
         if let Some(reason) = reason {
             if self.fast_state != FastModeState::On {
                 self.fast_disabled_reason = Some(reason);
             }
-            updated = true;
+            return true;
         }
-        updated
+        false
     }
 
     fn latest_or_reported_options(&self) -> Vec<ReportedModelOption> {
@@ -756,8 +757,13 @@ impl ClaudeAdapter {
         })
     }
 
+    /// Whether a Turn is running or a sent message is waiting for Claude to echo it and start one.
+    pub(super) fn turn_in_progress(&self) -> bool {
+        self.turn_active || !self.pending_prompts.is_empty()
+    }
+
     fn waits_for_turn_end(&self, body: &CommandBody) -> bool {
-        if !self.turn_active {
+        if !self.turn_in_progress() {
             return false;
         }
         match body {
@@ -769,7 +775,7 @@ impl ClaudeAdapter {
 
     fn should_defer(&self, body: &CommandBody) -> bool {
         if matches!(body, CommandBody::Interrupt) {
-            return !self.turn_active
+            return !self.turn_in_progress()
                 && self.deferred_commands.iter().any(|command| {
                     matches!(
                         command.body,
@@ -778,7 +784,7 @@ impl ClaudeAdapter {
                 });
         }
         if matches!(body, CommandBody::Steer { .. })
-            && self.turn_active
+            && self.turn_in_progress()
             && !self.settings.is_waiting_for_startup()
             && !self.has_settings_command_in_flight()
             && !self
@@ -835,16 +841,38 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Index of the first deferred `Steer` or `Interrupt` queued behind Turn-end settings changes
+    /// (ahead of any deferred `Prompt`, `Compact`, or `FreshSession`), so a running or starting
+    /// Turn can still be steered or interrupted.
+    fn next_turn_command_index(&self) -> Option<usize> {
+        if !self.turn_in_progress() {
+            return None;
+        }
+        for (index, command) in self.deferred_commands.iter().enumerate() {
+            match command.body {
+                CommandBody::Steer { .. } | CommandBody::Interrupt => return Some(index),
+                CommandBody::Prompt { .. }
+                | CommandBody::Compact { .. }
+                | CommandBody::FreshSession => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn flush_deferred(&mut self) {
         while !self.settings.is_waiting_for_startup() && !self.has_settings_command_in_flight() {
-            if self
-                .deferred_commands
-                .front()
-                .is_some_and(|command| self.waits_for_turn_end(&command.body))
-            {
-                break;
-            }
-            let Some(command) = self.deferred_commands.pop_front() else {
+            let next_index = match self.deferred_commands.front() {
+                None => break,
+                Some(command) if !self.waits_for_turn_end(&command.body) => 0,
+                Some(_) => {
+                    let Some(index) = self.next_turn_command_index() else {
+                        break;
+                    };
+                    index
+                }
+            };
+            let Some(command) = self.deferred_commands.remove(next_index) else {
                 break;
             };
             match self.carry_out(&command.id, command.body) {
@@ -1509,7 +1537,7 @@ impl ClaudeAdapter {
                     self.settings.fast_state = FastModeState::Off;
                     self.settings.fast_disabled_reason = None;
                 }
-                if !self.turn_active && (fast_available || restore_fast) {
+                if !self.turn_in_progress() && (fast_available || restore_fast) {
                     self.settings.pending_switch =
                         Some(PendingSwitch::ModelRefreshingFast { target });
                     self.request_refresh_fast();
@@ -1859,17 +1887,42 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Removes an unread message that Claude dropped or can no longer read, without flushing
+    /// deferred commands (for example when stdout has already ended).
+    fn drop_unread_message(&mut self, uuid: &str) -> bool {
+        let message = self.sent_messages.get(uuid);
+        if message.is_some_and(|message| message.is_read) {
+            return false;
+        }
+        let Some((command_id, _)) = self.take_message(uuid) else {
+            return false;
+        };
+        self.forget_fresh_session(uuid);
+        self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+        true
+    }
+
     /// Gives up on a message that Claude dropped. For one it has taken, this is only the end of an
     /// interrupted Turn.
     fn drop_message(&mut self, uuid: &str) {
-        let message = self.sent_messages.get(uuid);
-        if message.is_some_and(|message| message.is_read) {
-            return;
-        }
-        if let Some((command_id, _)) = self.take_message(uuid) {
-            self.forget_fresh_session(uuid);
-            self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+        if self.drop_unread_message(uuid) {
             self.maybe_request_rewind_exit();
+            if !self.identity.exit_requested() {
+                self.flush_deferred();
+            }
+        }
+    }
+
+    /// Clears prompts that failed before Claude started a Turn, so they don't keep Turn-end
+    /// commands or Rewind exit blocked forever.
+    fn clear_unstarted_prompts(&mut self) {
+        for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
+            if let Some((command_id, message)) = self.take_message(&uuid) {
+                self.forget_fresh_session(&uuid);
+                if message.is_withdrawing {
+                    self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+                }
+            }
         }
     }
 
@@ -2075,6 +2128,8 @@ impl ClaudeAdapter {
             }
             return;
         }
+        let unstarted_error = !self.turn_active && result.is_unstarted_error();
+        let from_task = result.is_from_task();
         if !self.turn_active {
             if result.is_empty_task_result() {
                 self.usage.clear_turn_speed();
@@ -2083,7 +2138,7 @@ impl ClaudeAdapter {
                 return;
             }
             self.background.refine_from_result(&result);
-            if !result.is_unstarted_error() {
+            if !unstarted_error {
                 self.session_saved = true;
             }
         }
@@ -2111,6 +2166,9 @@ impl ClaudeAdapter {
         self.turn_active = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
+        if unstarted_error && !from_task {
+            self.clear_unstarted_prompts();
+        }
         self.maybe_request_rewind_exit();
         if !self.identity.exit_requested() {
             self.flush_deferred();
@@ -2629,7 +2687,7 @@ impl Adapter for ClaudeAdapter {
         for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
             let message = self.sent_messages.get(&uuid);
             if message.is_some_and(|message| message.is_withdrawing) {
-                self.drop_message(&uuid);
+                self.drop_unread_message(&uuid);
             }
         }
         self.fail_open_calls(|_| true);

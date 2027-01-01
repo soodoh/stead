@@ -450,7 +450,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "fast_mode",
         processes: &[&[Turn {
             settings: &[
-                Setting::Model("opus"),
+                Setting::Model("claude-opus-5-5"),
                 Setting::ModelOption("fast", true),
                 Setting::Model("fable"),
                 Setting::ModelOption("fast", false),
