@@ -1,4 +1,9 @@
-import { type Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES } from "./codec.ts";
+import {
+	type Frame,
+	MAX_FRAME_LEN,
+	MAX_STREAM_BYTES,
+	textExceedsByteLen,
+} from "./codec.ts";
 import {
 	type DeviceSigner,
 	deviceAuthChallenge,
@@ -556,13 +561,175 @@ export function isMutatingRequest(body: RequestBody): boolean {
 	}
 }
 
-/** Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself. */
-function fitsInNoFrame(body: RequestBody): boolean {
-	// JSON writes a UTF-16 code unit of the name in up to 6 bytes, and the rest takes less than 1 KiB.
-	return (
-		body.type === "attachment_upload" &&
-		body.bytes.length + body.name.length * 6 + 1024 > MAX_FRAME_LEN
-	);
+/**
+ * More than the frame envelope (kind byte, `type`, `id`, optional `client_request_id`,
+ * `body` tag, and field names) takes up for the bounded request variants below.
+ */
+const REQUEST_ENVELOPE_BOUND = 1024;
+
+function requestTooLargeError(): RequestError {
+	return {
+		code: "request_too_large",
+		message: `a request frame can't have more than ${MAX_FRAME_LEN} bytes`,
+	};
+}
+
+/**
+ * If sending `body` with `wireId` and `clientRequestId` exceeds `MAX_FRAME_LEN` in the
+ * stricter (length-prefixed) framing, returns the local error response for it.
+ */
+function oversizedRequestError(
+	wireId: number,
+	clientRequestId: UuidV7 | undefined,
+	body: RequestBody,
+): RequestError | undefined {
+	if (body.type === "attachment_upload") {
+		// JSON writes a UTF-16 code unit of the name in up to 6 bytes.
+		return body.bytes.length +
+			escapedUpperBound(body.name) +
+			REQUEST_ENVELOPE_BOUND >
+			MAX_FRAME_LEN
+			? {
+					code: "attachment_too_large",
+					message: "a file can't have more than 10485760 bytes",
+				}
+			: undefined;
+	}
+	return requestExceedsMaxFrame(wireId, clientRequestId, body)
+		? requestTooLargeError()
+		: undefined;
+}
+
+function requestExceedsMaxFrame(
+	wireId: number,
+	clientRequestId: UuidV7 | undefined,
+	body: RequestBody,
+): boolean {
+	const bounds = requestSizeBounds(body);
+	if (bounds !== undefined) {
+		if (bounds.upper + REQUEST_ENVELOPE_BOUND <= MAX_FRAME_LEN) {
+			return false;
+		}
+		if (bounds.lower >= MAX_FRAME_LEN) {
+			return true;
+		}
+	}
+	const frame: ControlFrame =
+		clientRequestId !== undefined
+			? {
+					type: "request",
+					id: wireId,
+					client_request_id: clientRequestId,
+					body,
+				}
+			: { type: "request", id: wireId, body };
+	// Length-prefixed framing counts one kind byte before the JSON payload.
+	return textExceedsByteLen(JSON.stringify(frame), MAX_FRAME_LEN - 1);
+}
+
+/** Cheap lower/upper bounds on the variable-length JSON bytes of large request bodies. */
+function requestSizeBounds(
+	body: RequestBody,
+): { lower: number; upper: number } | undefined {
+	switch (body.type) {
+		case "thread_send":
+		case "thread_interrupt_and_send":
+			return {
+				lower: body.text.length,
+				upper:
+					escapedUpperBound(body.thread_id) +
+					escapedUpperBound(body.text) +
+					attachmentsUpperBound(body.attachments),
+			};
+		case "thread_queue_edit":
+			return {
+				lower: body.text.length,
+				upper:
+					escapedUpperBound(body.thread_id) +
+					escapedUpperBound(body.item_id) +
+					escapedUpperBound(body.text) +
+					attachmentsUpperBound(body.attachments),
+			};
+		case "thread_set_draft":
+			return {
+				lower: body.text?.length ?? 0,
+				upper:
+					escapedUpperBound(body.thread_id) +
+					optEscapedUpperBound(body.text) +
+					attachmentsUpperBound(body.attachments),
+			};
+		case "subagent_steer":
+			return {
+				lower: body.text.length,
+				upper:
+					escapedUpperBound(body.thread_id) +
+					escapedUpperBound(body.subagent_id) +
+					escapedUpperBound(body.text),
+			};
+		case "settings_replace":
+			return {
+				lower: body.text.length,
+				upper: escapedUpperBound(body.base) + escapedUpperBound(body.text),
+			};
+		case "terminal_open": {
+			let placementUpper = 0;
+			if (body.placement !== undefined && body.placement !== null) {
+				switch (body.placement.type) {
+					case "conversation_pane":
+						break;
+					case "new_tab":
+						if (body.placement.position?.type === "after") {
+							placementUpper = escapedUpperBound(
+								body.placement.position.tab_id,
+							);
+						}
+						break;
+					case "split":
+						placementUpper = escapedUpperBound(body.placement.terminal_id);
+						break;
+					default:
+						return undefined;
+				}
+			}
+			const inputBytesLen = body.input_file?.bytes.length ?? 0;
+			return {
+				lower:
+					(body.cwd?.length ?? 0) + (body.command?.length ?? 0) + inputBytesLen,
+				upper:
+					optEscapedUpperBound(body.project_id) +
+					optEscapedUpperBound(body.thread_id) +
+					optEscapedUpperBound(body.cwd) +
+					optEscapedUpperBound(body.command) +
+					optEscapedUpperBound(body.input_file?.name) +
+					inputBytesLen +
+					placementUpper,
+			};
+		}
+		default:
+			return undefined;
+	}
+}
+
+/** JSON writes every UTF-16 code unit in at most 6 UTF-8 bytes (control chars / lone surrogates). */
+function escapedUpperBound(text: string): number {
+	return text.length * 6;
+}
+
+function optEscapedUpperBound(text: string | null | undefined): number {
+	return text === undefined || text === null ? 0 : escapedUpperBound(text);
+}
+
+function attachmentsUpperBound(
+	attachments: readonly string[] | null | undefined,
+): number {
+	if (attachments === undefined || attachments === null) {
+		return 0;
+	}
+	let total = 0;
+	for (const ref of attachments) {
+		total += escapedUpperBound(ref) + 3;
+	}
+	return total;
 }
 
 /** Whether a subscription's state already includes the event at `cursor`. */
@@ -884,23 +1051,31 @@ export class ClientSession {
 	/**
 	 * Queues a request to send now (if open) or on the next connection, keeping it until
 	 * answered with a `response` event.
+	 *
+	 * A request whose encoded frame exceeds `MAX_FRAME_LEN` (counting the length-prefixed
+	 * framing's kind byte) is answered here with `attachment_too_large` for
+	 * `attachment_upload` or `request_too_large` for any other request, without tracking or
+	 * sending it.
 	 */
 	request(body: RequestBody, clientRequestId?: UuidV7 | null): RequestId {
 		const requestId = this.nextRequestId++;
-		if (fitsInNoFrame(body)) {
+		const normalizedClientRequestId = clientRequestId ?? undefined;
+		const oversizedError = oversizedRequestError(
+			this.nextWireId,
+			normalizedClientRequestId,
+			body,
+		);
+		if (oversizedError !== undefined) {
 			this.emitEvent({
 				type: "response",
 				request_id: requestId,
-				error: {
-					code: "attachment_too_large",
-					message: "a file can't have more than 10485760 bytes",
-				},
+				error: oversizedError,
 			});
 			return requestId;
 		}
 		const tracked: TrackedRequest = {
 			body,
-			clientRequestId: clientRequestId ?? undefined,
+			clientRequestId: normalizedClientRequestId,
 		};
 		this.requests.set(requestId, tracked);
 		if (this.state.kind === "open") {
@@ -1257,6 +1432,20 @@ export class ClientSession {
 			this.sendPageLoad(subscriptionId);
 		}
 		for (const [requestId, tracked] of this.requests) {
+			const oversizedError = oversizedRequestError(
+				this.nextWireId,
+				tracked.clientRequestId,
+				tracked.body,
+			);
+			if (oversizedError !== undefined) {
+				this.requests.delete(requestId);
+				this.emitEvent({
+					type: "response",
+					request_id: requestId,
+					error: oversizedError,
+				});
+				continue;
+			}
 			this.sendRequest(requestId, tracked);
 		}
 	}

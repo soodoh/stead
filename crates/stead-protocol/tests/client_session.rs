@@ -18,12 +18,15 @@ use stead_protocol::pairing::{DeviceName, PairingCode};
 use stead_protocol::request::{
     ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
+use stead_protocol::settings::SettingsRevision;
 use stead_protocol::stream::{
     Cursor, Epoch, SubscriptionId, TerminalResync, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
 };
-use stead_protocol::terminal::{TerminalId, TerminalSize};
+use stead_protocol::terminal::{TerminalId, TerminalInputFile, TerminalOpen, TerminalSize};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId, TurnCause};
-use stead_protocol::{CloseReason, ControlFrame, Ed25519PublicKey, Ed25519Signature, Nonce, Ulid};
+use stead_protocol::{
+    CloseReason, ControlFrame, Ed25519PublicKey, Ed25519Signature, Nonce, Ulid, UuidV7,
+};
 
 fn build() -> Build {
     Build {
@@ -66,6 +69,181 @@ fn a_file_that_fits_in_no_frame_is_refused_without_sending_it() {
         })] if *request_id == request),
         "{outputs:?}"
     );
+}
+
+fn thread_send(text: String) -> RequestBody {
+    RequestBody::ThreadSend {
+        thread_id: ThreadId::new("01KCRT0000THREAD0000000001"),
+        text,
+        follow_up: None,
+        attachments: Vec::new(),
+    }
+}
+
+fn frame_len_with_kind_byte(
+    id: u64,
+    client_request_id: Option<UuidV7>,
+    body: RequestBody,
+) -> usize {
+    let frame = Frame::Control(ControlFrame::Request(Request {
+        id,
+        client_request_id,
+        body,
+    }));
+    // Subtract the 4-byte u32 length prefix; the 1-byte frame kind stays counted.
+    length_prefixed::encode(&frame).unwrap().len() - 4
+}
+
+fn assert_request_too_large(outputs: &[Output], expected_id: stead_protocol::client::RequestId) {
+    assert!(
+        matches!(
+            outputs,
+            [Output::Event(ClientEvent::Response {
+                request_id,
+                outcome: Outcome::Error(RequestError {
+                    code: ErrorCode::RequestTooLarge,
+                    ..
+                }),
+            })] if *request_id == expected_id
+        ),
+        "{outputs:?}"
+    );
+}
+
+#[test]
+fn oversized_non_attachment_requests_are_refused_without_tracking_or_sending() {
+    let bodies = [
+        // Exceeds MAX_FRAME_LEN raw.
+        thread_send("a".repeat(MAX_FRAME_LEN)),
+        // Under 16 MiB raw, over 16 MiB once JSON-escaped.
+        thread_send("\x00".repeat(3 * 1024 * 1024)),
+        RequestBody::SettingsReplace {
+            base: SettingsRevision::new("rev-1"),
+            text: "\n".repeat(9 * 1024 * 1024),
+        },
+        RequestBody::TerminalOpen(Box::new(TerminalOpen {
+            input_file: Some(TerminalInputFile {
+                name: "big.bin".to_owned(),
+                bytes: vec![0; MAX_FRAME_LEN / 4 * 3],
+            }),
+            ..TerminalOpen::default()
+        })),
+    ];
+
+    for (index, body) in bodies.into_iter().enumerate() {
+        // Connected: refused immediately, nothing sent now or after reconnect.
+        let mut session = open_session();
+        let refused = session.request(body.clone(), None);
+        assert_request_too_large(&drain(&mut session), refused);
+        session.disconnected();
+        connect(&mut session);
+        assert_eq!(drain(&mut session), [], "body {index} connected reconnect");
+
+        // Disconnected: refused immediately, nothing sent when connecting.
+        let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
+        let refused = session.request(body, None);
+        assert_request_too_large(&drain(&mut session), refused);
+        connect(&mut session);
+        assert_eq!(drain(&mut session), [], "body {index} disconnected connect");
+    }
+
+    // Oversized attachment_upload while disconnected still returns attachment_too_large.
+    let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
+    let refused = session.request(
+        RequestBody::AttachmentUpload {
+            name: "big.bin".to_owned(),
+            bytes: vec![0; MAX_FRAME_LEN / 4 * 3],
+        },
+        None,
+    );
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [Output::Event(ClientEvent::Response {
+                request_id,
+                outcome: Outcome::Error(RequestError { code: ErrorCode::AttachmentTooLarge, .. }),
+            })] if *request_id == refused
+        ),
+        "{outputs:?}"
+    );
+    connect(&mut session);
+    assert_eq!(drain(&mut session), []);
+}
+
+#[test]
+fn request_frame_limit_counts_envelope_and_kind_byte_exactly() {
+    let client_request_id: UuidV7 = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap();
+    let base_len = frame_len_with_kind_byte(1, Some(client_request_id), thread_send(String::new()));
+    let max_text_len = MAX_FRAME_LEN - base_len;
+
+    // Exact MAX_FRAME_LEN (including kind byte and client_request_id) fits and is sent.
+    let mut session = open_session();
+    let fitting = session.request(
+        thread_send("a".repeat(max_text_len)),
+        Some(client_request_id),
+    );
+    let outputs = drain(&mut session);
+    let [Output::Send(frame)] = outputs.as_slice() else {
+        panic!("expected one sent frame, got {outputs:?}");
+    };
+    let encoded = length_prefixed::encode(frame).expect("frame fits length-prefixed limit");
+    assert_eq!(encoded.len() - 4, MAX_FRAME_LEN);
+    session.handle_frame(Frame::Control(ControlFrame::Response(Response {
+        id: 1,
+        outcome: Outcome::Result(ResponseBody::ThreadInterruptRequested),
+    })));
+    assert!(matches!(
+        drain(&mut session).as_slice(),
+        [Output::Event(ClientEvent::Response { request_id, outcome: Outcome::Result(_) })]
+            if *request_id == fitting
+    ));
+
+    // One byte longer exceeds length-prefixed framing (even though WebSocket would accept it).
+    let mut session = open_session();
+    let refused = session.request(
+        thread_send("a".repeat(max_text_len + 1)),
+        Some(client_request_id),
+    );
+    assert_request_too_large(&drain(&mut session), refused);
+
+    // Queued while disconnected fitting id=1, then pushed over MAX_FRAME_LEN when 9 subscriptions
+    // bump its wire id to 10 (one extra digit).
+    let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
+    for _ in 0..9 {
+        session.subscribe_environment_index();
+    }
+    let queued = session.request(
+        thread_send("a".repeat(max_text_len)),
+        Some(client_request_id),
+    );
+    assert_eq!(drain(&mut session), []);
+    session.connected();
+    session.handle_frame(server_hello());
+    drain(&mut session);
+    session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
+    let outputs = drain(&mut session);
+    let sent_requests = outputs
+        .iter()
+        .filter(|output| matches!(output, Output::Send(_)))
+        .count();
+    assert_eq!(sent_requests, 9, "only the 9 subscriptions should be sent");
+    let refused_events: Vec<_> = outputs
+        .iter()
+        .filter(|output| {
+            matches!(
+                output,
+                Output::Event(ClientEvent::Response {
+                    request_id,
+                    outcome: Outcome::Error(RequestError {
+                        code: ErrorCode::RequestTooLarge,
+                        ..
+                    }),
+                }) if *request_id == queued
+            )
+        })
+        .collect();
+    assert_eq!(refused_events.len(), 1, "{outputs:?}");
 }
 
 #[test]
