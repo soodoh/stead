@@ -7,6 +7,7 @@
 //! - The other scenarios need no key. A [`ScriptedModel`] answers them, and they run in Gemini
 //!   CLI's interactive UI, in a [`Pty`], because only that has `/rewind` and `/resume`.
 //!
+//! By default it runs the `gemini` on `PATH`; pass `--bin <path>` to use another executable.
 //! This records one with the Gemini CLI that the fixtures are from, without installing it:
 //!
 //! ```sh
@@ -140,7 +141,7 @@ const MODEL_VARIABLE: &str = "GEMINI_MODEL";
 /// make the scrubber take `.gemini` for a user's name.
 const HOME: &str = "gemini-home";
 
-pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
+pub fn run(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
     let scenario = SCENARIOS
         .iter()
         .find(|known| known.name == scenario)
@@ -151,10 +152,11 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     if matches!(scenario.run, Run::Headless(_)) && std::env::var_os("GEMINI_API_KEY").is_none() {
         return Err("set GEMINI_API_KEY: the recording uses a Gemini home of its own".to_owned());
     }
-    let version = super::harness_version("gemini")?;
+    let binary = bin.unwrap_or_else(|| Path::new("gemini"));
+    let version = super::harness_version(binary)?;
 
     let scratch = super::scratch_dir()?;
-    let recorded = record(scenario, &scratch);
+    let recorded = record(scenario, &scratch, binary);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     let recorded = recorded?;
@@ -242,7 +244,11 @@ fn recording_literals(
 }
 
 /// Runs the scenario and returns the unscrubbed files, by their path under `.gemini`.
-fn record(scenario: &Scenario, scratch: &Path) -> Result<Vec<(String, String)>, String> {
+fn record(
+    scenario: &Scenario,
+    scratch: &Path,
+    binary: &Path,
+) -> Result<Vec<(String, String)>, String> {
     let work = scratch.join("work");
     let home = scratch.join(HOME);
     let gemini = home.join(".gemini");
@@ -259,8 +265,8 @@ fn record(scenario: &Scenario, scratch: &Path) -> Result<Vec<(String, String)>, 
     .map_err(io)?;
 
     match scenario.run {
-        Run::Headless(prompts) => run_headless(prompts, &work, &home)?,
-        Run::Interactive(processes) => run_interactive(processes, &work, &home)?,
+        Run::Headless(prompts) => run_headless(prompts, &work, &home, binary)?,
+        Run::Interactive(processes) => run_interactive(processes, &work, &home, binary)?,
     }
 
     let mut files = Vec::new();
@@ -268,9 +274,9 @@ fn record(scenario: &Scenario, scratch: &Path) -> Result<Vec<(String, String)>, 
     Ok(files)
 }
 
-fn run_headless(prompts: &[&str], work: &Path, home: &Path) -> Result<(), String> {
+fn run_headless(prompts: &[&str], work: &Path, home: &Path, binary: &Path) -> Result<(), String> {
     for (number, prompt) in prompts.iter().enumerate() {
-        let mut command = Process::new("gemini");
+        let mut command = Process::new(binary);
         set_up(&mut command, work, home);
         command
             .args(["--approval-mode", "yolo", "--prompt", prompt])
@@ -281,9 +287,11 @@ fn run_headless(prompts: &[&str], work: &Path, home: &Path) -> Result<(), String
         if number > 0 {
             command.args(["--resume", "latest"]);
         }
-        let status = command.status().map_err(|err| format!("gemini: {err}"))?;
+        let status = command
+            .status()
+            .map_err(|err| format!("{}: {err}", binary.display()))?;
         if !status.success() {
-            return Err(format!("gemini exited with {status}"));
+            return Err(format!("{} exited with {status}", binary.display()));
         }
     }
     Ok(())
@@ -297,14 +305,19 @@ fn set_up(command: &mut Process, work: &Path, home: &Path) {
         .current_dir(work);
 }
 
-fn run_interactive(processes: &[&[Step]], work: &Path, home: &Path) -> Result<(), String> {
+fn run_interactive(
+    processes: &[&[Step]],
+    work: &Path,
+    home: &Path,
+    binary: &Path,
+) -> Result<(), String> {
     let model = ScriptedModel::start(Vec::new()).map_err(|err| format!("scripted model: {err}"))?;
     for (number, steps) in processes.iter().enumerate() {
         if number > 0 {
             // A start titles the session before it, on its own time.
             model.add([Reply::text("Birds of the shallows and the sky")]);
         }
-        let mut ui = Ui::start(&model, work, home)?;
+        let mut ui = Ui::start(&model, work, home, binary)?;
         ui.pty
             .wait_until("a title being asked for", |_| model.is_spent())?;
         for step in *steps {
@@ -336,8 +349,13 @@ struct Ui<'a> {
 }
 
 impl<'a> Ui<'a> {
-    fn start(model: &'a ScriptedModel, work: &Path, home: &Path) -> Result<Self, String> {
-        let mut command = Process::new("gemini");
+    fn start(
+        model: &'a ScriptedModel,
+        work: &Path,
+        home: &Path,
+        binary: &Path,
+    ) -> Result<Self, String> {
+        let mut command = Process::new(binary);
         // Only what it needs, so that no key, proxy or setting of this machine's is used.
         command.env_clear();
         set_up(&mut command, work, home);

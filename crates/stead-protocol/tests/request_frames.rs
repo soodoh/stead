@@ -544,6 +544,7 @@ fn a_response_carries_the_request_id_and_a_typed_error() {
             "missing_client_request_id",
         ),
         (ErrorCode::UnknownRequest, "unknown_request"),
+        (ErrorCode::RequestTooLarge, "request_too_large"),
     ] {
         assert_golden(
             ControlFrame::Response(Response {

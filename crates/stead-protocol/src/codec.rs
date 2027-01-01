@@ -85,6 +85,37 @@ pub(crate) fn json_len(value: &impl Serialize) -> usize {
     counter.0
 }
 
+/// Whether `value` serializes to more than `limit` bytes of JSON, stopping once it does.
+pub(crate) fn json_exceeds(value: &impl Serialize, limit: usize) -> bool {
+    struct BoundedCounter {
+        len: usize,
+        limit: usize,
+    }
+
+    impl io::Write for BoundedCounter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.len = self.len.saturating_add(bytes.len());
+            if self.len > self.limit {
+                return Err(io::Error::other("limit exceeded"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter { len: 0, limit };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => false,
+        Err(err) => {
+            assert!(err.is_io(), "a protocol value always serializes: {err}");
+            true
+        }
+    }
+}
+
 /// A frame broke the protocol. The connection can't continue, and it closes with
 /// [`reason`](ProtocolError::reason), for example in a [`ControlFrame::ProtocolError`]
 /// from [`closing_frame`](ProtocolError::closing_frame).

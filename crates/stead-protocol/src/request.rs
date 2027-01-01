@@ -1988,6 +1988,10 @@ pub enum ErrorCode {
     MissingClientRequestId,
     /// The request is of a kind this build doesn't know. It wasn't applied.
     UnknownRequest,
+    /// A request's encoded frame is larger than
+    /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN). The client library answers this itself
+    /// instead of sending a frame that no peer may carry.
+    RequestTooLarge,
     /// A `subscribe` asks for a stream of a kind this build doesn't know, or one that this
     /// Steady doesn't serve.
     UnknownStream,
