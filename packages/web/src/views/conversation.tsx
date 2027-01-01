@@ -16,7 +16,7 @@ export function ConversationView({
 	onBack,
 }: ConversationViewProps) {
 	return (
-		<section className="flex flex-1 flex-col gap-3 p-4">
+		<section className="flex min-w-0 flex-1 flex-col gap-3 p-4">
 			<div className="flex items-center gap-2">
 				<Button
 					variant="ghost"
@@ -29,19 +29,19 @@ export function ConversationView({
 				</Button>
 				<h1 className="text-xl font-semibold tracking-tight">Conversation</h1>
 			</div>
-			<dl className="grid gap-1 text-sm text-muted-foreground">
-				<div>
+			<dl className="grid min-w-0 gap-1 text-sm text-muted-foreground">
+				<div className="min-w-0">
 					<dt className="inline font-medium text-foreground">Environment: </dt>
-					<dd className="inline font-mono">{environmentId}</dd>
+					<dd className="inline break-all font-mono">{environmentId}</dd>
 				</div>
-				<div>
+				<div className="min-w-0">
 					<dt className="inline font-medium text-foreground">Thread: </dt>
-					<dd className="inline font-mono">{threadId}</dd>
+					<dd className="inline break-all font-mono">{threadId}</dd>
 				</div>
 				{itemId !== undefined ? (
-					<div>
+					<div className="min-w-0">
 						<dt className="inline font-medium text-foreground">Item: </dt>
-						<dd className="inline font-mono">{itemId}</dd>
+						<dd className="inline break-all font-mono">{itemId}</dd>
 					</div>
 				) : null}
 			</dl>

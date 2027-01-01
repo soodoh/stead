@@ -7,6 +7,7 @@ import { APP_BUILD } from "./build.ts";
 import {
 	createBrowserEnvironmentDialer,
 	EnvironmentConnections,
+	readSessionStorage,
 } from "./connections.ts";
 import { createBrowserRouter } from "./router.ts";
 
@@ -17,9 +18,9 @@ if (rootElement === null) {
 
 const store = new EnvironmentConnections({
 	build: APP_BUILD,
-	storage: createBrowserStorage(),
+	storage: () => createBrowserStorage(),
 	pageOrigin: window.location.origin,
-	sessionStorage: window.sessionStorage,
+	sessionStorage: readSessionStorage(window),
 	reload: () => window.location.reload(),
 	createDialer: createBrowserEnvironmentDialer,
 	attachReconnect: attachBrowserReconnectListeners,

@@ -12,11 +12,12 @@ export function NeedsYouView({
 }: NeedsYouViewProps) {
 	if (environmentId !== undefined && recordId !== undefined) {
 		return (
-			<section className="flex flex-1 flex-col gap-3 p-4">
+			<section className="flex min-w-0 flex-1 flex-col gap-3 p-4">
 				<h1 className="text-xl font-semibold tracking-tight">Needs you item</h1>
 				<p className="text-sm text-muted-foreground">
-					Environment <code className="font-mono">{environmentId}</code> ·
-					Record <code className="font-mono">{recordId}</code>
+					Environment{" "}
+					<code className="break-all font-mono">{environmentId}</code> · Record{" "}
+					<code className="break-all font-mono">{recordId}</code>
 				</p>
 			</section>
 		);

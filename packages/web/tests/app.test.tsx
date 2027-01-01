@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { type Build, DEAD_AFTER_MS } from "@stead/client";
-import { normalizeRouteUrl } from "../src/connections.ts";
+import { type Build, DEAD_AFTER_MS, PROTOCOL_MAJOR } from "@stead/client";
+import { normalizeRouteUrl, readSessionStorage } from "../src/connections.ts";
 import {
+	act,
 	FakeSteady,
 	fireEvent,
 	InMemorySessionStorage,
@@ -15,7 +16,7 @@ import {
 } from "./harness.tsx";
 
 const ENV_SERVING = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-const ENV_REMOTE = "01KCRT0000ENVB000000000002";
+const ENV_SECONDARY = "01KCRT0000ENVB000000000002";
 
 function makeServingSteady() {
 	return new FakeSteady({
@@ -76,12 +77,12 @@ describe("URL routing", () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({
 			environments: [serving],
-			url: `/e/${ENV_REMOTE}/t/thr-42`,
+			url: `/e/${ENV_SECONDARY}/t/thr-42`,
 		});
 		await serving.acceptAndSyncIndex([]);
 
 		await app.screen.findByRole("heading", { level: 1, name: /conversation/i });
-		expect(app.screen.getByText(new RegExp(ENV_REMOTE))).toBeTruthy();
+		expect(app.screen.getByText(new RegExp(ENV_SECONDARY))).toBeTruthy();
 		expect(app.screen.getByText(/thr-42/)).toBeTruthy();
 		expect(app.screen.queryByText(/^Item:/)).toBeNull();
 		expect(
@@ -93,12 +94,12 @@ describe("URL routing", () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({
 			environments: [serving],
-			url: `/e/${ENV_REMOTE}/t/thr-99?item=itm-7`,
+			url: `/e/${ENV_SECONDARY}/t/thr-99?item=itm-7`,
 		});
 		await serving.acceptAndSyncIndex([]);
 
 		await app.screen.findByRole("heading", { level: 1, name: /conversation/i });
-		expect(app.screen.getByText(new RegExp(ENV_REMOTE))).toBeTruthy();
+		expect(app.screen.getByText(new RegExp(ENV_SECONDARY))).toBeTruthy();
 		expect(app.screen.getByText(/thr-99/)).toBeTruthy();
 		expect(app.screen.getByText(/itm-7/)).toBeTruthy();
 		expect(
@@ -202,20 +203,20 @@ describe("home route (/) and Needs you count", () => {
 
 	test("/ opens /needs-you when pending records exist and sums counts across Environments", async () => {
 		const serving = makeServingSteady();
-		const remote = new FakeSteady({
+		const workMac = new FakeSteady({
 			name: "work-mac",
-			environmentId: ENV_REMOTE,
+			environmentId: ENV_SECONDARY,
 			routes: ["wss://mac.example.test"],
 		});
 		const app = await renderApp({
-			environments: [serving, remote],
+			environments: [serving, workMac],
 			url: "/",
 		});
 
 		const s1 = await serving.acceptAndSyncIndex([
 			makeNeedsYouRecord("ny-1", { title: "Approve cargo test" }),
 		]);
-		const s2 = await remote.acceptAndSyncIndex([
+		const s2 = await workMac.acceptAndSyncIndex([
 			makeNeedsYouRecord("ny-2", { title: "Answer question" }),
 			makeNeedsYouRecord("ny-3", { title: "Resume held run" }),
 		]);
@@ -253,11 +254,56 @@ describe("home route (/) and Needs you count", () => {
 		).toBeTruthy();
 	});
 
+	test("/ opens /needs-you when welcome and a pending snapshot arrive before connected is drained", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/" });
+
+		const conn = await serving.acceptConnection();
+		conn.send({
+			type: "server_hello",
+			protocol_major: PROTOCOL_MAJOR,
+			build: TEST_BUILD,
+			environment_id: ENV_SERVING,
+			capabilities: [],
+			nonce: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+		});
+		const hello = await conn.nextControlFrame();
+		expect(hello.type).toBe("hello");
+
+		// Deliver welcome, subscribed, and the pending snapshot synchronously so React flushes
+		// while `pumpEvents` has not yet drained the async `connected` event.
+		act(() => {
+			conn.send({ type: "welcome" });
+			conn.respond(1, { type: "subscribed" });
+			conn.sendIndexSnapshot(1, [
+				makeNeedsYouRecord("ny-burst", { title: "Approve fast burst" }),
+			]);
+		});
+
+		// Must not settle or redirect to /threads before `connected` is drained.
+		expect(app.store.getSnapshot().initialSyncSettled).toBe(false);
+		expect(app.currentPath()).toBe("/");
+
+		// Flush the queued `connected` microtask; `/` now settles to `/needs-you`.
+		await act(async () => {
+			await Promise.resolve();
+		});
+
+		await app.screen.findByRole("heading", { level: 1, name: "Needs you" });
+		expect(app.currentPath()).toBe("/needs-you");
+		const nav = app.screen.getByRole("navigation", { name: "Primary" });
+		expect(
+			within(within(nav).getByRole("link", { name: /needs you/i })).getByText(
+				"1",
+			),
+		).toBeTruthy();
+	});
+
 	test("/ opens /threads even when one Environment is offline and the other has no pending items", async () => {
 		const serving = makeServingSteady();
 		const offlineSteady = new FakeSteady({
 			name: "lab-box",
-			environmentId: ENV_REMOTE,
+			environmentId: ENV_SECONDARY,
 			routes: ["wss://lab.example.test"],
 			offline: true,
 		});
@@ -270,6 +316,35 @@ describe("home route (/) and Needs you count", () => {
 
 		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
 		expect(app.currentPath()).toBe("/threads");
+	});
+});
+
+describe("browser storage error handling", () => {
+	test("renders Browser storage unavailable when storage creation throws synchronously", async () => {
+		const app = await renderApp({
+			url: "/",
+			storage: () => {
+				throw new Error("IndexedDB is not available in this environment");
+			},
+		});
+
+		await app.screen.findByRole("heading", {
+			level: 1,
+			name: "Browser storage unavailable",
+		});
+		expect(
+			app.screen.getByText("IndexedDB is not available in this environment"),
+		).toBeTruthy();
+	});
+
+	test("readSessionStorage returns undefined when browser blocks sessionStorage access", () => {
+		const blockedWindow = {
+			get sessionStorage(): never {
+				throw new Error("SecurityError: storage is disabled");
+			},
+		};
+		expect(readSessionStorage(blockedWindow)).toBeUndefined();
+		expect(readSessionStorage(undefined)).toBeUndefined();
 	});
 });
 
@@ -289,11 +364,34 @@ describe("Environment connection states and chips", () => {
 		});
 	});
 
+	test("constrains the Environments container and long chips to prevent viewport overflow", async () => {
+		const unreachableSteady = new FakeSteady({
+			name: "docker-host",
+			environmentId: ENV_SERVING,
+			routes: [`wss://${new URL(TEST_ORIGIN).host}`],
+			dialError: "This Device was revoked; pair again to reconnect",
+		});
+		const app = await renderApp({
+			environments: [unreachableSteady],
+			url: "/threads",
+		});
+
+		const section = app.screen.getByRole("region", { name: "Environments" });
+		expect(section.className).toContain("min-w-0");
+		expect(section.className).toContain("max-w-full");
+
+		const chip = app.screen.getByRole("status");
+		expect(chip.className).toContain("min-w-0");
+		expect(chip.className).toContain("max-w-full");
+		expect(chip.className).toContain("justify-start");
+		expect(chip.className).toContain("overflow-hidden");
+	});
+
 	test("shows Offline with the last error when dialing fails, connection drops, or Steady closes", async () => {
 		const serving = makeServingSteady();
 		const unreachableDial = new FakeSteady({
 			name: "lab-box",
-			environmentId: ENV_REMOTE,
+			environmentId: ENV_SECONDARY,
 			routes: ["wss://lab.example.test"],
 			dialError: "WebSocket dial refused",
 		});
@@ -319,6 +417,40 @@ describe("Environment connection states and chips", () => {
 			);
 			expect(dockerChip?.textContent).toContain("Offline");
 			expect(dockerChip?.textContent).toContain("Steady stopped");
+		});
+	});
+
+	test("replaces a pre-welcome close error with the newer error on a subsequent reconnect failure", async () => {
+		const clock = new TestClock(1_000);
+		const steady = makeServingSteady();
+		const app = await renderApp({
+			environments: [steady],
+			url: "/threads",
+			clock,
+			backoff: { initialMs: 500, maxMs: 500, jitter: 0 },
+		});
+
+		// Steady sends `close` during handshake (before `welcome`) and closes the socket.
+		const conn = await steady.acceptConnection();
+		await act(async () => {
+			conn.close("stopped_on_request");
+			await Promise.resolve();
+		});
+		await waitFor(() => {
+			const chip = app.screen.getByRole("status");
+			expect(chip.textContent).toContain("Offline");
+			expect(chip.textContent).toContain("Steady stopped");
+		});
+
+		// The next reconnect attempt fails with a fresh dial error that must replace the stale close reason.
+		steady.setDialError("Connection refused on retry");
+		await clock.advanceBy(500);
+
+		await waitFor(() => {
+			const chip = app.screen.getByRole("status");
+			expect(chip.textContent).toContain("Offline");
+			expect(chip.textContent).toContain("Connection refused on retry");
+			expect(chip.textContent).not.toContain("Steady stopped");
 		});
 	});
 
@@ -376,16 +508,20 @@ describe("Environment connection states and chips", () => {
 		});
 	});
 
-	test("shows Offline with reason on unreachable (wrong Environment id) and device_revoked", async () => {
+	test("shows Offline with reason and detaches reconnect listeners on unreachable and device_revoked", async () => {
+		let detachedCount = 0;
 		const serving = makeServingSteady();
 		const wrongEnv = new FakeSteady({
 			name: "impostor",
-			environmentId: ENV_REMOTE,
+			environmentId: ENV_SECONDARY,
 			routes: ["wss://impostor.example.test"],
 		});
 		const app = await renderApp({
 			environments: [serving, wrongEnv],
 			url: "/threads",
+			attachReconnect: () => () => {
+				detachedCount++;
+			},
 		});
 
 		await serving.acceptAndReject({ type: "device_revoked" });
@@ -413,37 +549,43 @@ describe("Environment connection states and chips", () => {
 			);
 			expect(impostorChip?.textContent).toContain("Offline");
 			expect(impostorChip?.textContent).toContain("01KCRT0000OTHER00000000099");
+			expect(detachedCount).toBe(2);
 		});
 	});
 
 	test("shows Mismatched with the side to upgrade for build_mismatch and major_mismatch", async () => {
-		const remoteSteady = new FakeSteady({
+		const olderSteady = new FakeSteady({
 			name: "old-mac",
 			environmentId: "01KCRT0000ENVC000000000001",
 			routes: ["wss://old-mac.example.test"],
 		});
-		const remoteClient = new FakeSteady({
+		const newerSteady = new FakeSteady({
 			name: "new-mac",
 			environmentId: "01KCRT0000ENVC000000000002",
 			routes: ["wss://new-mac.example.test"],
 		});
-		const remoteEither = new FakeSteady({
+		const sameVersionSteady = new FakeSteady({
 			name: "dev-mac",
 			environmentId: "01KCRT0000ENVC000000000003",
 			routes: ["wss://dev-mac.example.test"],
 		});
-		const remoteMajor = new FakeSteady({
+		const majorMismatchSteady = new FakeSteady({
 			name: "v2-mac",
 			environmentId: "01KCRT0000ENVC000000000004",
 			routes: ["wss://v2-mac.example.test"],
 		});
 
 		const app = await renderApp({
-			environments: [remoteSteady, remoteClient, remoteEither, remoteMajor],
+			environments: [
+				olderSteady,
+				newerSteady,
+				sameVersionSteady,
+				majorMismatchSteady,
+			],
 			url: "/threads",
 		});
 
-		await remoteSteady.acceptAndReject({
+		await olderSteady.acceptAndReject({
 			type: "build_mismatch",
 			server_build: {
 				version: "0.0.1",
@@ -451,7 +593,7 @@ describe("Environment connection states and chips", () => {
 			},
 			upgrade: "server",
 		});
-		await remoteClient.acceptAndReject({
+		await newerSteady.acceptAndReject({
 			type: "build_mismatch",
 			server_build: {
 				version: "0.2.0",
@@ -459,7 +601,7 @@ describe("Environment connection states and chips", () => {
 			},
 			upgrade: "client",
 		});
-		await remoteEither.acceptAndReject({
+		await sameVersionSteady.acceptAndReject({
 			type: "build_mismatch",
 			server_build: {
 				version: "0.1.0",
@@ -467,7 +609,7 @@ describe("Environment connection states and chips", () => {
 			},
 			upgrade: "either",
 		});
-		await remoteMajor.acceptAndReject({ type: "major_mismatch" });
+		await majorMismatchSteady.acceptAndReject({ type: "major_mismatch" });
 
 		await waitFor(() => {
 			const chips = app.screen.getAllByRole("status");

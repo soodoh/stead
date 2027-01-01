@@ -71,23 +71,26 @@ export function ConnectionChip({
 			variant={variant}
 			role="status"
 			data-state={state.kind}
-			className={cn("max-w-full gap-1.5 py-1 text-xs", className)}
+			className={cn(
+				"min-w-0 max-w-full justify-start overflow-hidden gap-1.5 py-1 text-xs",
+				className,
+			)}
 		>
 			<span
 				aria-hidden="true"
 				className={cn("size-2 shrink-0 rounded-full", dotClass)}
 			/>
-			<span className="font-semibold">{name}</span>
-			<span aria-hidden="true" className="opacity-60">
+			<span className="max-w-40 shrink-0 truncate font-semibold">{name}</span>
+			<span aria-hidden="true" className="shrink-0 opacity-60">
 				·
 			</span>
-			<span>{statusText}</span>
+			<span className="shrink-0">{statusText}</span>
 			{detail !== undefined && detail.length > 0 ? (
 				<>
-					<span aria-hidden="true" className="opacity-60">
+					<span aria-hidden="true" className="shrink-0 opacity-60">
 						·
 					</span>
-					<span className="truncate font-normal">{detail}</span>
+					<span className="min-w-0 truncate font-normal">{detail}</span>
 				</>
 			) : null}
 		</Badge>

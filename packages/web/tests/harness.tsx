@@ -376,8 +376,8 @@ export class FakeSteady {
 	readonly entry: EnvironmentEntry;
 	readonly build: Build;
 	private readonly transport: InMemoryTransport;
-	private readonly offline: boolean;
-	private readonly dialError: string | undefined;
+	private offline: boolean;
+	private dialError: string | undefined;
 
 	constructor(options: FakeSteadyOptions) {
 		this.entry = {
@@ -390,6 +390,16 @@ export class FakeSteady {
 		this.transport = createInMemoryTransport();
 		this.offline = options.offline ?? false;
 		this.dialError = options.dialError;
+	}
+
+	/** Updates whether subsequent dial attempts throw synchronously with `error`. */
+	setDialError(error: string | undefined): void {
+		this.dialError = error;
+	}
+
+	/** Updates whether subsequent dial attempts close immediately before opening. */
+	setOffline(offline: boolean): void {
+		this.offline = offline;
 	}
 
 	/** `TransportDialer` passed into `EnvironmentConnections` for this Environment. */
@@ -418,12 +428,15 @@ export class FakeSteady {
 		return new FakeSteadyConnection(await this.transport.nextConnection());
 	}
 
-	/** Completes `server_hello` -> `hello` -> `welcome` and returns the open connection. */
-	async acceptAndWelcome(options?: {
-		environmentId?: Ulid;
-		build?: Build;
-		nonce?: string;
-	}): Promise<FakeSteadyConnection> {
+	/** Runs `server_hello` -> client `hello`, then calls `finish` inside `act`. */
+	private async acceptHandshake(
+		finish: (conn: FakeSteadyConnection) => void,
+		options?: {
+			environmentId?: Ulid;
+			build?: Build;
+			nonce?: string;
+		},
+	): Promise<FakeSteadyConnection> {
 		const conn = await this.acceptConnection();
 		await act(async () => {
 			conn.send({
@@ -438,36 +451,32 @@ export class FakeSteady {
 			if (hello.type !== "hello") {
 				throw new Error(`expected "hello", received "${hello.type}"`);
 			}
-			conn.send({ type: "welcome" });
+			finish(conn);
 			await Promise.resolve();
 		});
 		return conn;
 	}
 
+	/** Completes `server_hello` -> `hello` -> `welcome` and returns the open connection. */
+	acceptAndWelcome(options?: {
+		environmentId?: Ulid;
+		build?: Build;
+		nonce?: string;
+	}): Promise<FakeSteadyConnection> {
+		return this.acceptHandshake((conn) => {
+			conn.send({ type: "welcome" });
+		}, options);
+	}
+
 	/** Sends `server_hello`, receives `hello`, replies with `rejected`, and closes. */
-	async acceptAndReject(
+	acceptAndReject(
 		reason: RejectReason,
 		options?: { build?: Build; nonce?: string },
 	): Promise<FakeSteadyConnection> {
-		const conn = await this.acceptConnection();
-		await act(async () => {
-			conn.send({
-				type: "server_hello",
-				protocol_major: PROTOCOL_MAJOR,
-				build: options?.build ?? this.build,
-				environment_id: this.entry.environmentId,
-				capabilities: [],
-				nonce: options?.nonce ?? TEST_NONCE,
-			});
-			const hello = await conn.nextControlFrame();
-			if (hello.type !== "hello") {
-				throw new Error(`expected "hello", received "${hello.type}"`);
-			}
+		return this.acceptHandshake((conn) => {
 			conn.send({ type: "rejected", reason });
 			conn.close();
-			await Promise.resolve();
-		});
-		return conn;
+		}, options);
 	}
 
 	/**
@@ -511,10 +520,13 @@ export interface RenderAppOptions {
 	readonly origin?: string;
 	/** Build identity the app was served with (defaults to `TEST_BUILD`). */
 	readonly build?: Build;
+	/** Optional storage override (or throwing factory) instead of the default in-memory storage. */
+	readonly storage?: BrowserStorage | (() => BrowserStorage);
 	/** Device key store; defaults to an `InMemoryDeviceKeyStore` initialized when Environments exist. */
 	readonly keyStore?: DeviceKeyStore;
 	/** Session storage for the Serving Environment upgrade-reload guard. */
 	readonly sessionStorage?: StorageLike;
+	readonly attachReconnect?: (client: { reconnectNow(): void }) => () => void;
 	readonly backoff?: Partial<BackoffConfig>;
 	readonly clock?: Clock;
 }
@@ -595,12 +607,13 @@ export async function renderApp(
 			keyStore = inMemoryKeys;
 		}
 
-		const storage: BrowserStorage = {
-			deviceKeys: keyStore,
-			environments: new InMemoryEnvironmentList(
-				environments.map((env) => env.entry),
-			),
-		};
+		const storage: BrowserStorage | (() => BrowserStorage) =
+			options.storage ?? {
+				deviceKeys: keyStore,
+				environments: new InMemoryEnvironmentList(
+					environments.map((env) => env.entry),
+				),
+			};
 		const sessionStorage =
 			options.sessionStorage ?? new InMemorySessionStorage();
 		let reloadCount = 0;
@@ -622,6 +635,7 @@ export async function renderApp(
 				}
 				return dialer;
 			},
+			attachReconnect: options.attachReconnect,
 			backoff: options.backoff ?? {
 				initialMs: 60_000,
 				maxMs: 60_000,

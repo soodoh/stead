@@ -5,10 +5,10 @@ import { cn } from "../lib/utils.ts";
 import { ConnectionChip } from "./connection-chip.tsx";
 import { Badge } from "./ui/badge.tsx";
 
-export type PrimaryTab = "needs_you" | "threads" | "browser";
+export type PrimaryDestination = "needs_you" | "threads" | "browser";
 
 export interface AppShellProps {
-	readonly activeTab: PrimaryTab | undefined;
+	readonly activeDestination: PrimaryDestination | undefined;
 	readonly environments: readonly EnvironmentConnectionSnapshot[];
 	readonly pendingNeedsYouCount: number;
 	readonly showNavigation: boolean;
@@ -17,7 +17,7 @@ export interface AppShellProps {
 }
 
 interface NavItem {
-	readonly id: PrimaryTab;
+	readonly id: PrimaryDestination;
 	readonly label: string;
 	readonly href: string;
 	readonly Icon: typeof Bell;
@@ -40,7 +40,7 @@ function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
  * All data arrives via props so a later Tauri shell can reuse this layout directly.
  */
 export function AppShell({
-	activeTab,
+	activeDestination,
 	environments,
 	pendingNeedsYouCount,
 	showNavigation,
@@ -73,11 +73,13 @@ export function AppShell({
 		<div className="flex min-h-dvh flex-col bg-background text-foreground">
 			<header className="sticky top-0 z-10 border-b border-border bg-background/95 backdrop-blur">
 				<div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-					<span className="text-sm font-semibold tracking-tight">Stead</span>
+					<span className="shrink-0 text-sm font-semibold tracking-tight">
+						Stead
+					</span>
 					{environments.length > 0 ? (
 						<section
 							aria-label="Environments"
-							className="flex flex-wrap items-center gap-1.5"
+							className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5"
 						>
 							{environments.map((env) => (
 								<ConnectionChip
@@ -102,7 +104,7 @@ export function AppShell({
 				>
 					<div className="mx-auto grid max-w-6xl grid-cols-3">
 						{navItems.map(({ id, label, href, Icon, badgeCount }) => {
-							const active = activeTab === id;
+							const active = activeDestination === id;
 							return (
 								<a
 									key={id}

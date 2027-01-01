@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { AppShell, type PrimaryTab } from "./components/app-shell.tsx";
+import { AppShell, type PrimaryDestination } from "./components/app-shell.tsx";
 import type { Route, Router } from "./router.ts";
 import {
 	type AppStore,
@@ -18,9 +18,9 @@ export interface AppProps {
 	readonly router: Router;
 }
 
-function activeTabFor(
+function activeDestinationFor(
 	route: Exclude<Route, { kind: "home" }>,
-): PrimaryTab | undefined {
+): PrimaryDestination | undefined {
 	switch (route.kind) {
 		case "needs_you":
 			return "needs_you";
@@ -68,7 +68,7 @@ function AppContent({ router }: { readonly router: Router }) {
 	if (!snapshot.ready) {
 		return (
 			<AppShell
-				activeTab={undefined}
+				activeDestination={undefined}
 				environments={[]}
 				pendingNeedsYouCount={0}
 				showNavigation={false}
@@ -84,7 +84,7 @@ function AppContent({ router }: { readonly router: Router }) {
 	if (snapshot.startupError !== undefined) {
 		return (
 			<AppShell
-				activeTab={undefined}
+				activeDestination={undefined}
 				environments={[]}
 				pendingNeedsYouCount={0}
 				showNavigation={false}
@@ -105,7 +105,7 @@ function AppContent({ router }: { readonly router: Router }) {
 	if (!hasEnvironments) {
 		return (
 			<AppShell
-				activeTab={undefined}
+				activeDestination={undefined}
 				environments={[]}
 				pendingNeedsYouCount={0}
 				showNavigation={false}
@@ -119,7 +119,7 @@ function AppContent({ router }: { readonly router: Router }) {
 	if (route.kind === "home") {
 		return (
 			<AppShell
-				activeTab={undefined}
+				activeDestination={undefined}
 				environments={snapshot.environments}
 				pendingNeedsYouCount={snapshot.pendingNeedsYouCount}
 				showNavigation
@@ -146,12 +146,12 @@ function AppContent({ router }: { readonly router: Router }) {
 		case "threads":
 			surface = (
 				<div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[minmax(18rem,22rem)_1fr]">
-					<section className="flex min-h-0 flex-1 flex-col md:border-r md:border-border">
+					<section className="flex min-h-0 min-w-0 flex-1 flex-col md:border-r md:border-border">
 						<ThreadsView />
 					</section>
 					<section
 						aria-label="Conversation"
-						className="hidden items-center justify-center p-6 text-sm text-muted-foreground md:flex"
+						className="hidden min-w-0 items-center justify-center p-6 text-sm text-muted-foreground md:flex"
 					>
 						Select a Thread to read its conversation.
 					</section>
@@ -163,7 +163,7 @@ function AppContent({ router }: { readonly router: Router }) {
 				<div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[minmax(18rem,22rem)_1fr]">
 					<aside
 						aria-label="Threads"
-						className="hidden min-h-0 flex-col border-r border-border md:flex"
+						className="hidden min-h-0 min-w-0 flex-col border-r border-border md:flex"
 					>
 						<ThreadsView asSidebar />
 					</aside>
@@ -186,7 +186,7 @@ function AppContent({ router }: { readonly router: Router }) {
 
 	return (
 		<AppShell
-			activeTab={activeTabFor(route)}
+			activeDestination={activeDestinationFor(route)}
 			environments={snapshot.environments}
 			pendingNeedsYouCount={snapshot.pendingNeedsYouCount}
 			showNavigation

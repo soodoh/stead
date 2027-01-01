@@ -84,7 +84,8 @@ export interface AppStoreSnapshot {
 /** Options for `EnvironmentConnections`. */
 export interface EnvironmentConnectionsOptions {
 	readonly build: Build;
-	readonly storage: BrowserStorage;
+	/** Browser storage instance or lazy opener (deferred into `start()` so errors surface in UI). */
+	readonly storage: BrowserStorage | (() => BrowserStorage);
 	readonly pageOrigin: string;
 	readonly sessionStorage?: StorageLike;
 	readonly reload?: () => void;
@@ -95,6 +96,20 @@ export interface EnvironmentConnectionsOptions {
 	readonly backoff?: Partial<BackoffConfig>;
 	readonly clock?: Clock;
 	readonly random?: () => number;
+}
+
+/** Reads `sessionStorage` safely, returning `undefined` when browser storage access is blocked. */
+export function readSessionStorage(
+	source: { readonly sessionStorage?: StorageLike | null } | undefined,
+): StorageLike | undefined {
+	if (source === undefined) {
+		return undefined;
+	}
+	try {
+		return source.sessionStorage ?? undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 const EMPTY_INDEX_SNAPSHOT: EnvironmentIndexCacheSnapshot = {
@@ -231,8 +246,8 @@ function makeEnvSnapshot(
 	const indexSettled =
 		state.kind === "offline" ||
 		state.kind === "mismatched" ||
-		index.cursor !== undefined ||
-		indexSubscriptionFailed;
+		(state.kind === "connected" &&
+			(index.cursor !== undefined || indexSubscriptionFailed));
 	return {
 		entry,
 		isServing,
@@ -267,7 +282,7 @@ function createManagedEnvironment(
 
 /** Extracts the `reason` of a `protocol_error` frame the client sends before closing. */
 function protocolErrorFromWire(message: unknown): string | undefined {
-	if (typeof message !== "string") {
+	if (typeof message !== "string" || !message.includes('"protocol_error"')) {
 		return undefined;
 	}
 	try {
@@ -355,9 +370,13 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		let entries: EnvironmentEntry[];
 		let signer: Awaited<ReturnType<BrowserStorage["deviceKeys"]["load"]>>;
 		try {
+			const storage =
+				typeof this.options.storage === "function"
+					? this.options.storage()
+					: this.options.storage;
 			[entries, signer] = await Promise.all([
-				this.options.storage.environments.list(),
-				this.options.storage.deviceKeys.load(),
+				storage.environments.list(),
+				storage.deviceKeys.load(),
 			]);
 		} catch (error) {
 			if (this.disposed) {
@@ -395,8 +414,7 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		this.disposed = true;
 		for (const item of this.managed.values()) {
 			this.rejectPendingRequests(item, "Environment connections disposed");
-			item.detachReconnect?.();
-			item.detachIndex?.();
+			this.detachListeners(item);
 			item.client?.close();
 		}
 		this.managed.clear();
@@ -487,6 +505,10 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		};
 
 		const observedDial: TransportDialer = (callbacks) => {
+			// Clear any close reason from an earlier connection before dialing anew so a
+			// pre-welcome `close` frame cannot mask errors from later reconnect attempts.
+			record.lastCloseError = undefined;
+			record.lastCloseRejectReason = undefined;
 			let opened = false;
 			let closedByClient = false;
 			let lastProtocolError: string | undefined;
@@ -513,9 +535,11 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 				});
 				return {
 					send: (message) => {
-						const protocolError = protocolErrorFromWire(message);
-						if (protocolError !== undefined) {
-							lastProtocolError = protocolError;
+						if (record.state.kind !== "connected") {
+							const protocolError = protocolErrorFromWire(message);
+							if (protocolError !== undefined) {
+								lastProtocolError = protocolError;
+							}
 						}
 						try {
 							connection.send(message);
@@ -667,6 +691,7 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 				case "rejected":
 					record.final = true;
 					record.state = rejectReasonState(event.reason);
+					this.detachListeners(record);
 					this.rejectPendingRequests(
 						record,
 						`Environment ${record.entry.environmentId} rejected connection`,
@@ -687,6 +712,7 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 						error: event.reason,
 						unreachable: true,
 					};
+					this.detachListeners(record);
 					this.rejectPendingRequests(record, event.reason);
 					this.refreshEnvironment(record);
 					break;
@@ -710,6 +736,13 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 				}
 			}
 		}
+	}
+
+	private detachListeners(record: ManagedEnvironment): void {
+		record.detachReconnect?.();
+		record.detachReconnect = undefined;
+		record.detachIndex?.();
+		record.detachIndex = undefined;
 	}
 
 	private rejectPendingRequests(
