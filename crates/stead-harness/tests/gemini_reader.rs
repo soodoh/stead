@@ -3175,8 +3175,39 @@ fn strips_trailing_stead_instructions_from_user_messages() {
         "work/chats/session-a.jsonl",
         &[header("a"), msg, gemini("2", "ok")],
     );
-    let messages: Vec<_> = home
-        .read("a")
+    // A Subagent task that quotes a trailing `<stead_instructions>` block must stay untouched,
+    // both when reading the Subagent directly and in the parent's `SubagentStarted.prompt`.
+    let subagent_task = format!("Inspect this quote:\n\n{wrapped}");
+    home.log(
+        "work/chats/a/sub.jsonl",
+        &[
+            header("sub"),
+            user("s1", &subagent_task),
+            gemini("s2", "done"),
+        ],
+    );
+    let parent_events = home.read("a");
+    let messages: Vec<_> = parent_events
+        .iter()
+        .filter_map(|ev| match &ev.event.kind {
+            EventKind::UserMessage { content, .. } if ev.event.scope.is_none() => {
+                Some(content.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![vec![stead_harness::ContentBlock::text("Hello Gemini")]]
+    );
+    let subagent_prompt = parent_events.iter().find_map(|ev| match &ev.event.kind {
+        EventKind::SubagentStarted { prompt, .. } => prompt.clone(),
+        _ => None,
+    });
+    assert_eq!(subagent_prompt.as_deref(), Some(subagent_task.as_str()));
+
+    let subagent_messages: Vec<_> = home
+        .read("sub")
         .into_iter()
         .filter_map(|ev| match ev.event.kind {
             EventKind::UserMessage { content, .. } => Some(content),
@@ -3184,7 +3215,7 @@ fn strips_trailing_stead_instructions_from_user_messages() {
         })
         .collect();
     assert_eq!(
-        messages,
-        vec![vec![stead_harness::ContentBlock::text("Hello Gemini")]]
+        subagent_messages,
+        vec![vec![stead_harness::ContentBlock::text(subagent_task)]]
     );
 }

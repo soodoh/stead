@@ -1103,11 +1103,15 @@ pub const MIGRATIONS: &[&str] = &[
     -- Stead's instructions tracking per Harness session (#498):
     -- `instructions_fingerprint` holds the fingerprint of the text Claude snapshotted
     -- for this session (`NULL` when unknown, such as migrated or pre-migration sessions).
+    -- `instructions_compacted_at_seq` holds the Thread log seq at which a compaction last changed
+    -- or established `instructions_fingerprint`, so a Claude Rewind or Fork cutting at or before
+    -- that seq invalidates the stored fingerprint.
     -- `process_instructions_fingerprint` holds the effective fingerprint of the currently running
     -- process, so compaction and live session switches can update `instructions_fingerprint`.
     -- `prompt_instructions` holds JSON `PromptInstructions` for ACP sessions without native
     -- `Capability::SystemPrompt` so prompt-borne delivery is not repeated across restarts.
     ALTER TABLE harness_sessions ADD COLUMN instructions_fingerprint TEXT;
+    ALTER TABLE harness_sessions ADD COLUMN instructions_compacted_at_seq INTEGER;
     ALTER TABLE harness_sessions ADD COLUMN process_instructions_fingerprint TEXT;
     ALTER TABLE harness_sessions ADD COLUMN prompt_instructions TEXT;
 ",

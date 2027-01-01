@@ -85,11 +85,7 @@ pub fn list(
                             configured: profiles.is_configured(&profile.slug),
                             enabled: profile.settings.enabled,
                             binary: binary(lookup),
-                            instructions: profile
-                                .settings
-                                .instructions
-                                .stead
-                                .then(stead_harness::instructions::build),
+                            instructions: profile.stead_instructions(),
                             continuation_key: Some(key.to_string()),
                             billing_account: Some(profiles.billing_account(profile)),
                         }

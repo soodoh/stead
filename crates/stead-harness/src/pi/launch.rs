@@ -78,8 +78,10 @@ pub(super) fn headless(
         .as_deref()
         .filter(|text| !text.is_empty())
     {
+        // Pass as `--flag=value` so pi's CLI parser never mistakes text starting with `-` or `@`
+        // for a separate flag or file reference.
         spec.args
-            .extend([INSTRUCTIONS_FLAG.to_owned(), instructions.to_owned()]);
+            .push(format!("{INSTRUCTIONS_FLAG}={instructions}"));
     }
     let session_flags = match own {
         HeadlessSession::New { session_id } => vec![("--session-id", session_id.as_ref())],

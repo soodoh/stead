@@ -23,7 +23,7 @@ use stead_protocol::thread_log::{
     EntryBody, HandoffReason, Item, ItemId, ItemKind, Patch, RewindId, SubagentId, ThreadId, TurnId,
 };
 
-use super::fork::{is_conversation_item, resolve_anchor};
+use super::fork::{is_conversation_item, resolve_anchor, resolve_anchor_item};
 use super::stead_messages::forget_interrupted_turn;
 use super::{add_item, fresh_command_id, fresh_id, index, leave_session, refuse, unknown_thread};
 use crate::attachments::AttachmentFiles;
@@ -570,7 +570,13 @@ fn apply_conversation_rewind(
         };
         let archived = threads::is_archived(tx, thread_id)?;
         match native {
-            Some(NativeRewind::Claude(anchor)) => {
+            Some(NativeRewind::Claude { anchor, item_id }) => {
+                if let Some(compacted_seq) = current_session.instructions_compacted_at_seq
+                    && thread_log::created_seq(tx, thread_id, &item_id)?
+                        .is_none_or(|seq| seq <= compacted_seq)
+                {
+                    harness_sessions::set_instructions_fingerprint(tx, thread_id, None)?;
+                }
                 // Keep `last_anchor` at the disk tip so external catch-up stays quiet until
                 // another program actually writes past it.
                 harness_sessions::set_pending_rewind(tx, thread_id, Some(&anchor))?;
@@ -616,7 +622,7 @@ fn has_context(kept: &[Item]) -> bool {
 
 enum NativeRewind {
     /// Persist `pending_rewind`, and tell the running Claude process (if any) via `RewindTo`.
-    Claude(Anchor),
+    Claude { anchor: Anchor, item_id: ItemId },
     /// Send `CommandBody::RewindTo { anchor }` through the outbox (pi or live ACP).
     Command(Anchor),
 }
@@ -655,8 +661,12 @@ fn plan_native_rewind(
             {
                 return None;
             }
-            let anchor = resolve_anchor(items, target_pos, session.index, AnchorKind::ClaudeUuid)?;
-            Some(NativeRewind::Claude(anchor))
+            let (item, anchor) =
+                resolve_anchor_item(items, target_pos, session.index, AnchorKind::ClaudeUuid)?;
+            Some(NativeRewind::Claude {
+                anchor,
+                item_id: item.id.clone(),
+            })
         }
         (_, Protocol::Pi) => {
             if session

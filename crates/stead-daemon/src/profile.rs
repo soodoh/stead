@@ -455,6 +455,15 @@ impl HarnessProfile {
         }
     }
 
+    /// Stead's fixed instructions text for this profile, or `None` when `instructions.stead` is
+    /// turned off.
+    pub fn stead_instructions(&self) -> Option<String> {
+        self.settings
+            .instructions
+            .stead
+            .then(stead_harness::instructions::build)
+    }
+
     /// A fingerprint of the settings that a running process has to be replaced for when they
     /// change: all of them, but not the name and the color, which only the user sees.
     ///

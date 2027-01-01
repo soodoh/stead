@@ -308,6 +308,7 @@ impl PromptInstructionsState {
 
     fn on_compacted(&mut self) {
         self.delivered = None;
+        self.in_flight = None;
     }
 
     /// Updates delivered state after a Rewind. If the delivered message was inside the active
@@ -2361,6 +2362,7 @@ impl AcpAdapter {
             Update::Compacted { id } => {
                 if self.completed_compactions.insert(id) {
                     self.prompt_instructions.on_compacted();
+                    self.start_prompted_turn();
                     self.emit(Event::new(EventKind::Compacted));
                 }
             }

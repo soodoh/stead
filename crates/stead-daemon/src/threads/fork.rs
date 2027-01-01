@@ -83,6 +83,9 @@ pub fn fork(
     let parent_instructions_fp = parent_session
         .as_ref()
         .and_then(|session| session.instructions_fingerprint.clone());
+    let parent_compacted_at_seq = parent_session
+        .as_ref()
+        .and_then(|session| session.instructions_compacted_at_seq);
     let parent_prompt_instructions = parent_session
         .as_ref()
         .and_then(|session| session.prompt_instructions.clone());
@@ -134,9 +137,18 @@ pub fn fork(
         continuation_key,
         inherited_model_options.as_ref(),
     )?;
-    if native_plan.is_some()
-        && let Some(fingerprint) = parent_instructions_fp.as_deref()
-    {
+    let cut_before_compaction = match (&native_plan, parent_compacted_at_seq) {
+        (Some(plan), Some(compacted_seq)) if plan.at.is_some() => {
+            let cut_seq = match &plan.at_item_id {
+                Some(at_id) => thread_log::created_seq(tx, parent_id, at_id)?,
+                None => None,
+            };
+            cut_seq.is_none_or(|seq| seq <= compacted_seq)
+        }
+        _ => false,
+    };
+    let inherit_instructions_fp = native_plan.is_some() && !cut_before_compaction;
+    if inherit_instructions_fp && let Some(fingerprint) = parent_instructions_fp.as_deref() {
         harness_sessions::set_instructions_fingerprint(tx, &thread.id, Some(fingerprint))?;
     }
 
@@ -155,6 +167,7 @@ pub fn fork(
     let keep_anchors = native_plan.is_some();
     let mut open_turn: Option<TurnId> = None;
     let mut last_copied_seq = 0_u64;
+    let mut copied_compacted_at_seq: Option<u64> = None;
     let mut copied_prompt_instructions: Option<PromptInstructions> = None;
     let mut kept_turn_work: std::collections::BTreeSet<TurnId> = std::collections::BTreeSet::new();
     let mut copied_turn_diffs: std::collections::BTreeSet<TurnId> =
@@ -234,6 +247,14 @@ pub fn fork(
                 body: EntryBody::Create { item: copied },
             },
         )?;
+        if inherit_instructions_fp
+            && orig.session_index == fork_session_index
+            && let Some(parent_cseq) = parent_compacted_at_seq
+            && thread_log::created_seq(tx, parent_id, &orig.id)?
+                .is_some_and(|seq| seq <= parent_cseq)
+        {
+            copied_compacted_at_seq = Some(entry.seq);
+        }
         last_copied_seq = entry.seq;
     }
 
@@ -321,6 +342,13 @@ pub fn fork(
     }
 
     if let Some(plan) = &native_plan {
+        if inherit_instructions_fp && parent_compacted_at_seq.is_some() {
+            harness_sessions::set_instructions_compacted_at_seq(
+                tx,
+                &thread.id,
+                Some(copied_compacted_at_seq.unwrap_or(0)),
+            )?;
+        }
         if let Some(delivered) = copied_prompt_instructions.as_ref() {
             harness_sessions::set_prompt_instructions(tx, &thread.id, Some(delivered))?;
         }
@@ -341,6 +369,7 @@ pub fn fork(
 struct NativeForkPlan {
     parent_session_id: NativeSessionId,
     at: Option<Anchor>,
+    at_item_id: Option<ItemId>,
     continuation_key: ContinuationKey,
     needs_anchor_translation: bool,
 }
@@ -385,64 +414,83 @@ fn plan_native_fork(
     let session_index = items[fork_pos].session_index;
     let at_tip = parent_session.pending_rewind.is_none()
         && is_at_session_tip(items, fork_pos, session_index);
-    let (at, needs_anchor_translation) = match (profile.harness.id, profile.harness.protocol) {
-        ("agy", _) => {
-            if !at_tip || has_rewound_conversation_in_session(items, fork_pos, session_index) {
-                return None;
-            }
-            (None, false)
-        }
-        (_, Protocol::Claude) => {
-            let anchor = resolve_anchor(items, fork_pos, session_index, AnchorKind::ClaudeUuid)?;
-            (Some(anchor), true)
-        }
-        (_, Protocol::Pi) => {
-            let anchor = resolve_anchor(items, fork_pos, session_index, AnchorKind::PiEntryId)?;
-            (Some(anchor), false)
-        }
-        (_, Protocol::Acp) => {
-            if at_tip {
-                // ACP v1 rejects `at: Some(_)`, and ACP v2 agents typically announce cursors
-                // before user messages rather than after the tip message.
-                (None, false)
-            } else {
-                let anchor =
-                    resolve_anchor(items, fork_pos, session_index, AnchorKind::AcpMessageId)?;
-                if let Some(process) = &parent_session.process
-                    && let Ok(adapter) = HarnessAdapter::restore(&process.adapter_state)
-                    && !adapter.can_fork_at(&anchor)
-                {
+    let (at, at_item_id, needs_anchor_translation) =
+        match (profile.harness.id, profile.harness.protocol) {
+            ("agy", _) => {
+                if !at_tip || has_rewound_conversation_in_session(items, fork_pos, session_index) {
                     return None;
                 }
-                (Some(anchor), false)
+                (None, None, false)
             }
-        }
-        _ => return None,
-    };
+            (_, Protocol::Claude) => {
+                let (item, anchor) =
+                    resolve_anchor_item(items, fork_pos, session_index, AnchorKind::ClaudeUuid)?;
+                (Some(anchor), Some(item.id.clone()), true)
+            }
+            (_, Protocol::Pi) => {
+                let (item, anchor) =
+                    resolve_anchor_item(items, fork_pos, session_index, AnchorKind::PiEntryId)?;
+                (Some(anchor), Some(item.id.clone()), false)
+            }
+            (_, Protocol::Acp) => {
+                if at_tip {
+                    // ACP v1 rejects `at: Some(_)`, and ACP v2 agents typically announce cursors
+                    // before user messages rather than after the tip message.
+                    (None, None, false)
+                } else {
+                    let (item, anchor) = resolve_anchor_item(
+                        items,
+                        fork_pos,
+                        session_index,
+                        AnchorKind::AcpMessageId,
+                    )?;
+                    if let Some(process) = &parent_session.process
+                        && let Ok(adapter) = HarnessAdapter::restore(&process.adapter_state)
+                        && !adapter.can_fork_at(&anchor)
+                    {
+                        return None;
+                    }
+                    (Some(anchor), Some(item.id.clone()), false)
+                }
+            }
+            _ => return None,
+        };
 
     Some(NativeForkPlan {
         parent_session_id,
         at,
+        at_item_id,
         continuation_key: key,
         needs_anchor_translation,
     })
 }
 
 /// Resolves the Harness-native anchor for `items[target_pos]` within `session_index`.
-///
-/// If the target item carries its own anchor, that anchor is used directly. If the target is a
-/// non-conversation boundary or metadata item (such as `turn_finished` or `context_usage`), this
-/// walks backward over kept unscoped items in the same session without crossing any unanchored
-/// conversation item or `fresh_session` boundary.
 pub(super) fn resolve_anchor(
     items: &[Item],
     target_pos: usize,
     session_index: u32,
     kind: AnchorKind,
 ) -> Option<Anchor> {
+    resolve_anchor_item(items, target_pos, session_index, kind).map(|(_, anchor)| anchor)
+}
+
+/// Resolves the Harness-native anchor and the item carrying it for `items[target_pos]` within
+/// `session_index`.
+///
+/// If the target item carries its own anchor, that item and anchor are used directly. If the
+/// target is a non-conversation boundary or metadata item (such as `turn_finished` or
+/// `context_usage`), this walks backward over kept unscoped items in the same session without
+/// crossing any unanchored conversation item or `fresh_session` boundary.
+pub(super) fn resolve_anchor_item(
+    items: &[Item],
+    target_pos: usize,
+    session_index: u32,
+    kind: AnchorKind,
+) -> Option<(&Item, Anchor)> {
     let target = &items[target_pos];
     if let Some(anchor) = target.anchor.as_ref().filter(|a| !a.as_str().is_empty()) {
-        return Some(Anchor::new(kind, anchor.as_str()));
+        return Some((target, Anchor::new(kind, anchor.as_str())));
     }
     if requires_own_anchor(&target.kind) {
         return None;
@@ -455,7 +503,7 @@ pub(super) fn resolve_anchor(
             break;
         }
         if let Some(anchor) = item.anchor.as_ref().filter(|a| !a.as_str().is_empty()) {
-            return Some(Anchor::new(kind, anchor.as_str()));
+            return Some((item, Anchor::new(kind, anchor.as_str())));
         }
         if requires_own_anchor(&item.kind) {
             return None;
@@ -1068,6 +1116,7 @@ mod tests {
                 fork_anchor_limit: None,
                 stead_mcp: crate::database::harness_sessions::SteadMcpState::Unknown,
                 instructions_fingerprint: None,
+                instructions_compacted_at_seq: None,
                 prompt_instructions: None,
                 process: None,
             }

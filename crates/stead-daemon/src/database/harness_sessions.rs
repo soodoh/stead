@@ -72,6 +72,10 @@ pub struct HarnessSession {
     /// Fingerprint of the instructions text snapshotted for this Harness session (`None` when
     /// unknown, such as a migrated session or one started outside Stead).
     pub instructions_fingerprint: Option<String>,
+    /// Thread log seq at which a compaction last changed or established
+    /// `instructions_fingerprint`, used to invalidate it when a Claude Rewind or Fork cuts at or
+    /// before that compaction.
+    pub instructions_compacted_at_seq: Option<u64>,
     /// Prompt-borne `<stead_instructions>` delivery state for ACP sessions without native
     /// `Capability::SystemPrompt`.
     pub prompt_instructions: Option<PromptInstructions>,
@@ -403,7 +407,8 @@ pub fn get(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
                  runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
-                 process_replace_now, stead_mcp, instructions_fingerprint, prompt_instructions
+                 process_replace_now, stead_mcp, instructions_fingerprint, prompt_instructions,
+                 instructions_compacted_at_seq
              FROM harness_sessions
              WHERE thread_id = ?1 AND session_index = ?2",
         )?
@@ -421,7 +426,8 @@ pub fn current_optional(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
                  runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
-                 process_replace_now, stead_mcp, instructions_fingerprint, prompt_instructions
+                 process_replace_now, stead_mcp, instructions_fingerprint, prompt_instructions,
+                 instructions_compacted_at_seq
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], decode_session)
@@ -459,6 +465,7 @@ fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
         fork_anchor_limit: row.get::<_, Option<i64>>(15)?.map(thread_log::from_sql),
         stead_mcp: json::get_optional::<SteadMcpState>(row, 18)?.unwrap_or_default(),
         instructions_fingerprint: row.get(19)?,
+        instructions_compacted_at_seq: row.get::<_, Option<i64>>(21)?.map(thread_log::from_sql),
         prompt_instructions: json::get_optional(row, 20)?,
         process,
     })
@@ -867,16 +874,36 @@ pub fn stead_mcp(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Res
     Ok(state.unwrap_or_default())
 }
 
-/// Records the snapshotted instructions fingerprint of a Thread's current Harness session.
+/// Records or clears the snapshotted instructions fingerprint of a Thread's current Harness
+/// session. Clearing it to `None` also clears `instructions_compacted_at_seq`.
 pub fn set_instructions_fingerprint(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     fingerprint: Option<&str>,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(current!(
-        "UPDATE harness_sessions SET instructions_fingerprint = ?2"
+        "UPDATE harness_sessions
+         SET instructions_fingerprint = ?2,
+             instructions_compacted_at_seq = CASE
+                 WHEN ?2 IS NULL THEN NULL
+                 ELSE instructions_compacted_at_seq
+             END"
     ))?
     .execute(params![thread_id.as_str(), fingerprint])?;
+    Ok(())
+}
+
+/// Records or clears the Thread log seq at which a compaction last changed or established
+/// `instructions_fingerprint` on a Thread's current Harness session.
+pub fn set_instructions_compacted_at_seq(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    seq: Option<u64>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions SET instructions_compacted_at_seq = ?2"
+    ))?
+    .execute(params![thread_id.as_str(), seq.map(thread_log::to_sql)])?;
     Ok(())
 }
 
@@ -912,13 +939,29 @@ pub fn set_prompt_instructions(
 }
 
 /// Updates a Thread's current Harness session after a compaction: promotes the running process's
-/// instructions fingerprint (when known) onto the session and clears prompt-borne delivery state.
-pub fn on_compacted(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
+/// instructions fingerprint (when known) onto the session, records `compacted_at_seq` when that
+/// changes or establishes the session fingerprint so an earlier Rewind or Fork can invalidate it,
+/// and clears prompt-borne delivery state.
+pub fn on_compacted(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    compacted_at_seq: u64,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
-         SET instructions_fingerprint = coalesce(process_instructions_fingerprint, instructions_fingerprint),
+         SET instructions_compacted_at_seq = CASE
+                 WHEN process_instructions_fingerprint IS NOT NULL
+                      AND (instructions_fingerprint IS NULL
+                           OR instructions_fingerprint <> process_instructions_fingerprint)
+                 THEN ?2
+                 ELSE instructions_compacted_at_seq
+             END,
+             instructions_fingerprint = coalesce(process_instructions_fingerprint, instructions_fingerprint),
              prompt_instructions = NULL"
     ))?
-    .execute([thread_id.as_str()])?;
+    .execute(params![
+        thread_id.as_str(),
+        thread_log::to_sql(compacted_at_seq)
+    ])?;
     Ok(())
 }

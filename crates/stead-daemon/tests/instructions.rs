@@ -386,6 +386,422 @@ fn claude_fork_inherits_parent_fingerprint_and_updates_on_compaction() {
 }
 
 #[test]
+fn claude_rewind_before_compaction_invalidates_fingerprint_while_after_preserves_it() {
+    let home = Home::new();
+    let one_turn = |reply: &str| {
+        let mut scenario = Scenario::claude().with_turn(says(reply));
+        scenario.exit_after_turns = true;
+        scenario
+    };
+    let claude = FakeHarness::install(&home, "claude", &one_turn("Turn 1"), true);
+    let claude_path = claude.path().display().to_string();
+
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+
+    // Turn 1: New session with Stead's instructions on -> snapshotted fp_on.
+    thread.send("First");
+    let after_1 = thread.wait_for_turns(1);
+    home.wait_for_no_process();
+    let turn1_assistant = after_1
+        .iter()
+        .rev()
+        .find(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+
+    // Disable Stead's instructions -> fp_off.
+    home.configure(&format!(
+        r#"
+        [profiles.claude]
+        harness = "claude"
+        binary_path = "{claude_path}"
+        instructions.stead = false
+        "#,
+    ));
+    wait_for("profile reload with instructions.stead = false", || {
+        let req = thread.client.request(RequestBody::HarnessList);
+        let Outcome::Result(ResponseBody::HarnessList { harnesses }) = outcome(&thread.client, req)
+        else {
+            return None;
+        };
+        let profile = harnesses
+            .iter()
+            .find(|h| h.id == "claude")?
+            .profiles
+            .iter()
+            .find(|p| p.slug == "claude")?;
+        profile.instructions.is_none().then_some(())
+    });
+
+    // Turn 2: Resumes with `--system-prompt-snapshot off` and compacts, promoting fp_off and
+    // recording `instructions_compacted_at_seq`.
+    let mut compact_turn = Scenario::claude().with_turn(
+        TurnSpec::new()
+            .with_action(Action::compact())
+            .with_action(Action::text(["Turn 2 compacted"])),
+    );
+    compact_turn.exit_after_turns = true;
+    claude.script(&compact_turn);
+    thread.send("Second");
+    let after_2 = thread.wait_for_turns(2);
+    home.wait_for_no_process();
+    let turn2_assistant = after_2
+        .iter()
+        .rev()
+        .find(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+
+    // Turn 3: Resumes after compaction -> drops `--system-prompt-snapshot off`.
+    claude.script(&one_turn("Turn 3"));
+    thread.send("Third");
+    thread.wait_for_turns(3);
+    home.wait_for_no_process();
+
+    // Rewind to AFTER Turn 2's assistant message (post-compaction) -> keeps fp_off and still omits
+    // `--system-prompt-snapshot off`.
+    let req = thread.client.request(RequestBody::ThreadRewind {
+        thread_id: thread.thread_id.clone(),
+        target_item_id: turn2_assistant,
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(
+        outcome(&thread.client, req),
+        Outcome::Result(ResponseBody::ThreadRewound { .. })
+    ));
+    claude.script(&one_turn("Turn 4"));
+    thread.send("Fourth");
+    thread.wait_for_turns(4);
+    home.wait_for_no_process();
+
+    // Rewind to AFTER Turn 1's assistant message (pre-compaction) -> cuts before compact_boundary
+    // so fp_off must be invalidated and the next launch MUST pass `--system-prompt-snapshot off`.
+    let req = thread.client.request(RequestBody::ThreadRewind {
+        thread_id: thread.thread_id.clone(),
+        target_item_id: turn1_assistant,
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(
+        outcome(&thread.client, req),
+        Outcome::Result(ResponseBody::ThreadRewound { .. })
+    ));
+    claude.script(&one_turn("Turn 5"));
+    thread.send("Fifth");
+    thread.wait_for_turns(5);
+    home.wait_for_no_process();
+
+    let launches: Vec<_> = claude
+        .launches()
+        .into_iter()
+        .filter(|entry| !entry.args.iter().any(|arg| arg == "--version"))
+        .collect();
+    assert_eq!(launches.len(), 5, "{launches:#?}");
+
+    assert_eq!(launches[0].system_prompt_snapshot, None);
+    assert_eq!(launches[1].system_prompt_snapshot.as_deref(), Some("off"));
+    assert_eq!(launches[2].system_prompt_snapshot, None);
+    // Launch 3 (after post-compaction rewind): keeps fp_off -> omits snapshot off.
+    assert!(
+        launches[3]
+            .args
+            .iter()
+            .any(|arg| arg == "--resume-session-at")
+    );
+    assert_eq!(launches[3].system_prompt_snapshot, None);
+    // Launch 4 (after pre-compaction rewind): fp_off invalidated -> passes snapshot off.
+    assert!(
+        launches[4]
+            .args
+            .iter()
+            .any(|arg| arg == "--resume-session-at")
+    );
+    assert_eq!(launches[4].system_prompt_snapshot.as_deref(), Some("off"));
+}
+
+#[test]
+fn claude_fork_before_compaction_invalidates_fingerprint_and_after_preserves_remapped_seq() {
+    let home = Home::new();
+    let one_turn = |reply: &str| {
+        let mut scenario = Scenario::claude().with_turn(says(reply));
+        scenario.exit_after_turns = true;
+        scenario
+    };
+    let claude = FakeHarness::install(&home, "claude", &one_turn("Parent 1"), true);
+    let claude_path = claude.path().display().to_string();
+
+    let _steady = home.start(options(&home));
+    let parent = Follower::of_a_new_thread(&home);
+
+    // Parent Turn 1: instructions.stead = true -> snapshotted fp_on.
+    parent.send("Parent 1");
+    let after_1 = parent.wait_for_turns(1);
+    home.wait_for_no_process();
+    let turn1_assistant = after_1
+        .iter()
+        .rev()
+        .find(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+
+    // Turn instructions.stead off -> fp_off.
+    home.configure(&format!(
+        r#"
+        [profiles.claude]
+        harness = "claude"
+        binary_path = "{claude_path}"
+        instructions.stead = false
+        "#,
+    ));
+    wait_for("profile reload with instructions.stead = false", || {
+        let req = parent.client.request(RequestBody::HarnessList);
+        let Outcome::Result(ResponseBody::HarnessList { harnesses }) = outcome(&parent.client, req)
+        else {
+            return None;
+        };
+        let profile = harnesses
+            .iter()
+            .find(|h| h.id == "claude")?
+            .profiles
+            .iter()
+            .find(|p| p.slug == "claude")?;
+        profile.instructions.is_none().then_some(())
+    });
+
+    // Parent Turn 2: compacts with fp_off -> updates parent fingerprint & compaction seq.
+    let mut compact_turn = Scenario::claude().with_turn(
+        TurnSpec::new()
+            .with_action(Action::compact())
+            .with_action(Action::text(["Parent 2 compacted"])),
+    );
+    compact_turn.exit_after_turns = true;
+    claude.script(&compact_turn);
+    parent.send("Parent 2");
+    let after_2 = parent.wait_for_turns(2);
+    home.wait_for_no_process();
+    let turn2_assistant = after_2
+        .iter()
+        .rev()
+        .find(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+
+    // Fork A at Turn 1 (BEFORE compaction): must NOT inherit fp_off, so Fork A passes
+    // `--system-prompt-snapshot off`.
+    claude.script(&one_turn("Fork A reply"));
+    let fork_a = parent.fork(turn1_assistant, Some("Fork before compaction"));
+    let fork_a_follower = Follower::follow(home.connect().0, fork_a.id);
+    fork_a_follower.send("Fork A prompt");
+    fork_a_follower.wait_for_turns(2);
+    home.wait_for_no_process();
+
+    // Fork B at Turn 2 (AFTER compaction): inherits fp_off -> omits `--system-prompt-snapshot off`.
+    claude.script(&one_turn("Fork B reply"));
+    let fork_b = parent.fork(turn2_assistant, Some("Fork after compaction"));
+    let fork_b_follower = Follower::follow(home.connect().0, fork_b.id);
+    fork_b_follower.send("Fork B prompt");
+    let fork_b_items = fork_b_follower.wait_for_turns(3);
+    home.wait_for_no_process();
+
+    // Rewind Fork B back to its copied Turn 1 assistant message (before the remapped compaction
+    // seq) -> Fork B's next launch MUST pass `--system-prompt-snapshot off`.
+    let fork_b_turn1_assistant = fork_b_items
+        .iter()
+        .find(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let req = fork_b_follower.client.request(RequestBody::ThreadRewind {
+        thread_id: fork_b_follower.thread_id.clone(),
+        target_item_id: fork_b_turn1_assistant,
+        mode: RewindMode::ConversationOnly,
+    });
+    assert!(matches!(
+        outcome(&fork_b_follower.client, req),
+        Outcome::Result(ResponseBody::ThreadRewound { .. })
+    ));
+    claude.script(&one_turn("Fork B after rewind"));
+    fork_b_follower.send("Fork B rewound prompt");
+    fork_b_follower.wait_for_turns(4);
+    home.wait_for_no_process();
+
+    let launches: Vec<_> = claude
+        .launches()
+        .into_iter()
+        .filter(|entry| !entry.args.iter().any(|arg| arg == "--version"))
+        .collect();
+    assert_eq!(launches.len(), 5, "{launches:#?}");
+
+    // Launch 0: Parent Turn 1 (New, fp_on).
+    assert_eq!(launches[0].system_prompt_snapshot, None);
+    // Launch 1: Parent Turn 2 (fp_off, compacts).
+    assert_eq!(launches[1].system_prompt_snapshot.as_deref(), Some("off"));
+    // Launch 2: Fork A (pre-compaction) -> must pass `--system-prompt-snapshot off`.
+    assert!(launches[2].args.iter().any(|arg| arg == "--fork-session"));
+    assert_eq!(launches[2].system_prompt_snapshot.as_deref(), Some("off"));
+    // Launch 3: Fork B (post-compaction) -> inherits fp_off, omits snapshot off.
+    assert!(launches[3].args.iter().any(|arg| arg == "--fork-session"));
+    assert_eq!(launches[3].system_prompt_snapshot, None);
+    // Launch 4: Fork B rewound before remapped compaction seq -> passes snapshot off.
+    assert!(
+        launches[4]
+            .args
+            .iter()
+            .any(|arg| arg == "--resume-session-at")
+    );
+    assert_eq!(launches[4].system_prompt_snapshot.as_deref(), Some("off"));
+}
+
+#[test]
+fn claude_external_catch_up_invalidates_fingerprint_and_forces_snapshot_off() {
+    let home = Home::new();
+    let claude = FakeHarness::install(
+        &home,
+        "claude",
+        &Scenario::claude().with_turn(says("One")),
+        true,
+    );
+    let claude_path = claude.path().display().to_string();
+    let claude_home = home.root().join("claude-home");
+
+    home.configure(&format!(
+        r#"
+        [profiles.claude]
+        harness = "claude"
+        binary_path = "{claude_path}"
+        home = "{claude_home}"
+        "#,
+        claude_home = claude_home.display(),
+    ));
+
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+
+    // Turn 1: New session with Stead's instructions on -> snapshotted fp_on.
+    thread.send("First");
+    let after_1 = thread.wait_for_turns(1);
+    let first_launches: Vec<_> = claude
+        .launches()
+        .into_iter()
+        .filter(|entry| !entry.args.iter().any(|arg| arg == "--version"))
+        .collect();
+    assert_eq!(first_launches.len(), 1);
+    assert_eq!(first_launches[0].system_prompt_snapshot, None);
+
+    let session_id = first_launches[0]
+        .args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--session-id").then(|| pair[1].clone()))
+        .expect("Claude launch should include --session-id");
+    let u1 = after_1
+        .iter()
+        .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+        .and_then(|item| item.anchor.as_ref())
+        .expect("Turn 1 user anchor")
+        .as_str()
+        .to_owned();
+    let a1 = after_1
+        .iter()
+        .find(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }))
+        .and_then(|item| item.anchor.as_ref())
+        .expect("Turn 1 assistant anchor")
+        .as_str()
+        .to_owned();
+
+    // Simulate another program (`claude --resume <id>`) appending a Turn on disk.
+    let transcript = claude_home
+        .join("projects/-work")
+        .join(format!("{session_id}.jsonl"));
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let lines = [
+        json!({
+            "type": "user",
+            "uuid": u1,
+            "parentUuid": null,
+            "timestamp": "2026-12-24T10:00:01.000Z",
+            "sessionId": session_id,
+            "cwd": "/",
+            "isSidechain": false,
+            "version": "2.1.358",
+            "message": { "role": "user", "content": "First" },
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": a1,
+            "parentUuid": u1,
+            "timestamp": "2026-12-24T10:00:02.000Z",
+            "sessionId": session_id,
+            "cwd": "/",
+            "isSidechain": false,
+            "version": "2.1.358",
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{ "type": "text", "text": "One" }],
+                "stop_reason": "end_turn",
+            },
+        }),
+        json!({
+            "type": "user",
+            "uuid": "u-ext-1",
+            "parentUuid": a1,
+            "timestamp": "2026-12-24T10:00:10.000Z",
+            "sessionId": session_id,
+            "cwd": "/",
+            "isSidechain": false,
+            "version": "2.1.358",
+            "message": { "role": "user", "content": "From external terminal" },
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": "a-ext-1",
+            "parentUuid": "u-ext-1",
+            "timestamp": "2026-12-24T10:00:11.000Z",
+            "sessionId": session_id,
+            "cwd": "/",
+            "isSidechain": false,
+            "version": "2.1.358",
+            "message": {
+                "id": "msg_ext_1",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{ "type": "text", "text": "External reply" }],
+                "stop_reason": "end_turn",
+            },
+        }),
+    ];
+    fs::write(
+        &transcript,
+        lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )
+    .unwrap();
+
+    // Send Turn 2: Steady catches up the external Turn, clears `instructions_fingerprint`, replaces
+    // the stale process, and launches with `--system-prompt-snapshot off`.
+    claude.script(&Scenario::claude().with_turn(says("Two")));
+    thread.send("Second");
+    thread.wait_for_turns(3);
+
+    let launches: Vec<_> = claude
+        .launches()
+        .into_iter()
+        .filter(|entry| !entry.args.iter().any(|arg| arg == "--version"))
+        .collect();
+    assert_eq!(launches.len(), 2, "{launches:#?}");
+    assert_eq!(launches[0].system_prompt_snapshot, None);
+    assert_eq!(
+        launches[1].system_prompt_snapshot.as_deref(),
+        Some("off"),
+        "replacement launch after external catch-up must pass --system-prompt-snapshot off"
+    );
+}
+
+#[test]
 fn pi_passes_stead_instructions_flag_alongside_profile_append_system_prompt_and_respects_setting() {
     let home = Home::new();
     let one_turn = |reply: &str| {

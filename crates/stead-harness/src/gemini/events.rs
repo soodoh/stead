@@ -311,7 +311,8 @@ impl Mapper<'_> {
             self.turn_goes_on(source, None);
             return;
         }
-        let content = user_content(message);
+        let mut content = user_content(message);
+        instructions::strip_prompt_block(&mut content);
         if content.is_empty() {
             return;
         }
@@ -753,7 +754,7 @@ fn continues(message: &Value, prompt: Option<&Value>) -> bool {
 
 /// What the user sent, or nothing for a message that Gemini CLI wrote itself.
 fn user_content(message: &Value) -> Vec<ContentBlock> {
-    let mut content: Vec<ContentBlock> = parts(shown(message))
+    parts(shown(message))
         .into_iter()
         .filter_map(|part| {
             if let Some(text) = part["text"].as_str() {
@@ -768,19 +769,14 @@ fn user_content(message: &Value) -> Vec<ContentBlock> {
             };
             Some(ContentBlock::attachment(block))
         })
-        .collect();
-    instructions::strip_prompt_block(&mut content);
-    content
+        .collect()
 }
 
 /// The text of a session's first user message.
 fn prompt(chat: &Chat) -> Option<String> {
     chat.messages()
         .filter(|message| message["type"] == "user")
-        .map(|message| {
-            let raw = text(&message["content"]);
-            instructions::strip_prompt_block_str(&raw).to_owned()
-        })
+        .map(|message| text(&message["content"]))
         .find(|text| !text.is_empty())
 }
 

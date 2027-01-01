@@ -299,7 +299,7 @@ impl AskedSummary {
             stops_at: run_end_after_summary(&self.data),
         };
         read_asked_summary(before, v1_messages, &asked, ended_at, || {
-            v1_body(self.data, self.parts, false)
+            v1_body(self.data, self.parts, false, false)
         })
     }
 }
@@ -973,6 +973,7 @@ impl<'a> Database<'a> {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let strip_instructions = session.parent_id.is_none();
             let (seq, body) = match kind {
                 Some(kind) => {
                     let body = if kind == "assistant"
@@ -982,7 +983,7 @@ impl<'a> Database<'a> {
                         read_summary(row, summary, true, &messages)
                     } else {
                         let parts = parts.into_iter().map(|part| part.data).collect();
-                        v2_body(kind, data, parts, v1_row.as_ref())
+                        v2_body(kind, data, parts, v1_row.as_ref(), strip_instructions)
                     };
                     (seq, body)
                 }
@@ -1005,9 +1006,9 @@ impl<'a> Database<'a> {
                             Body::Quiet
                         }
                         Some((_, _, CompactionKind::Auto { overflow: false })) => {
-                            v1_body(data, parts, true)
+                            v1_body(data, parts, true, strip_instructions)
                         }
-                        _ => v1_body(data, parts, false),
+                        _ => v1_body(data, parts, false, strip_instructions),
                     };
                     v1_messages.push(message);
                     (i64::try_from(index).unwrap_or(i64::MAX), body)
@@ -1021,7 +1022,7 @@ impl<'a> Database<'a> {
                     {
                         Some((row, summary)) => read_summary(row, summary, false, &messages),
                         None => {
-                            let mut body = v1_body(data, parts, false);
+                            let mut body = v1_body(data, parts, false, strip_instructions);
                             if let Body::Assistant(step) = &mut body
                                 && let Some(row) = &v1_row
                             {
@@ -2403,9 +2404,13 @@ fn wire_type(value: &Value) -> Option<String> {
 }
 
 /// The blocks of a user message: its text, and its files as opencode keeps them.
-fn content(text: String, files: Vec<Value>) -> Body {
+fn content(text: String, files: Vec<Value>, strip_instructions: bool) -> Body {
     let mut content = Vec::new();
-    let stripped = instructions::strip_prompt_block_str(&text);
+    let stripped = if strip_instructions {
+        instructions::strip_prompt_block_str(&text)
+    } else {
+        text.as_str()
+    };
     if !stripped.is_empty() {
         content.push(ContentBlock::text(stripped));
     }
@@ -2513,7 +2518,13 @@ fn imported_summary_body(v1_row: &V1Row, summary: &V1Summary) -> Body {
     Body::Assistant(step)
 }
 
-fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_row: Option<&V1Row>) -> Body {
+fn v2_body(
+    kind: String,
+    data: Value,
+    parts: Vec<Value>,
+    v1_row: Option<&V1Row>,
+    strip_instructions: bool,
+) -> Body {
     #[derive(Deserialize)]
     struct User {
         text: String,
@@ -2568,7 +2579,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_row: Option<&V1Row>)
         Ok(match kind.as_str() {
             "user" => {
                 let user: User = decode(&kind, &data)?;
-                content(user.text, user.files)
+                content(user.text, user.files, strip_instructions)
             }
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
@@ -2737,7 +2748,12 @@ impl From<V1Error> for Failure {
     }
 }
 
-fn v1_body(data: Value, parts: Vec<PartRow<Value>>, non_overflow_auto: bool) -> Body {
+fn v1_body(
+    data: Value,
+    parts: Vec<PartRow<Value>>,
+    non_overflow_auto: bool,
+    strip_instructions: bool,
+) -> Body {
     #[derive(Deserialize)]
     struct Step {
         finish: Option<String>,
@@ -2771,7 +2787,7 @@ fn v1_body(data: Value, parts: Vec<PartRow<Value>>, non_overflow_auto: bool) -> 
                     _ => {}
                 }
             }
-            match content(texts.join("\n"), files) {
+            match content(texts.join("\n"), files, strip_instructions) {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
                 Body::Quiet if is_overflow => Body::OverflowCompaction,

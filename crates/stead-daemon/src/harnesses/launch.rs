@@ -608,11 +608,7 @@ fn prepare(
             SteadMcpState::Disabled
         };
         let resolved_profile = profiles.resolve(&profile)?;
-        let stead_instructions = profile
-            .settings
-            .instructions
-            .stead
-            .then(stead_harness::instructions::build);
+        let stead_instructions = profile.stead_instructions();
         let effective_instructions_fp = if protocol == Protocol::Claude {
             let effective = stead_harness::claude::effective_append_system_prompt(
                 &resolved_profile.extra_args,

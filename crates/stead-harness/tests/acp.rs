@@ -6638,3 +6638,153 @@ fn prompt_borne_instructions_are_not_double_sent_after_later_rewind_past_cursor_
         ])
     );
 }
+
+#[test]
+fn compaction_during_in_flight_prompt_instructions_rearms_v1_and_v2() {
+    let stead = stead_harness::instructions::build();
+    let wrapped = stead_harness::instructions::wrap_prompt_block(&stead);
+
+    // 1. ACP v1: compaction_update(completed) arrives before the first text/tool/usage update or
+    //    PromptResponse while <stead_instructions> is still in_flight.
+    {
+        let mut adapter = AcpAdapter::new("/work", new_session())
+            .unwrap()
+            .with_instructions(&stead);
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &v1_agent())]);
+        let open = written(&mut adapter);
+        feed(&mut adapter, &[result(&open, &json!({"sessionId": "s1"}))]);
+        let _ = events(&mut adapter);
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-1"), "First v1"));
+        let req = drain(&mut adapter).writes[0].1.clone();
+        assert_eq!(
+            req["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "First v1"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+
+        feed(
+            &mut adapter,
+            &[
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-v1",
+                        "status": "completed",
+                    }
+                }}),
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Compacted reply"},
+                    }
+                }}),
+                result(&req, &json!({"stopReason": "end_turn"})),
+            ],
+        );
+        let ev = events(&mut adapter);
+        let turn_pos = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::TurnStarted { .. }))
+            .expect("v1 TurnStarted emitted");
+        let user_pos = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::UserMessage { .. }))
+            .expect("v1 UserMessage emitted");
+        let compact_pos = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::Compacted))
+            .expect("v1 Compacted emitted");
+        assert!(turn_pos < user_pos && user_pos < compact_pos, "{ev:?}");
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::PromptInstructionsDelivered { .. })),
+            "v1 must not emit PromptInstructionsDelivered after in-flight compaction: {ev:?}"
+        );
+
+        // Next ordinary prompt MUST re-send <stead_instructions>.
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "Second v1"));
+        assert_eq!(
+            drain(&mut adapter).writes[0].1["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "Second v1"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+    }
+
+    // 2. ACP v2: compaction_update(completed) arrives before PromptResponse { messageId } while
+    //    <stead_instructions> is still in_flight.
+    {
+        let mut adapter = AcpAdapter::new("/work", new_session())
+            .unwrap()
+            .with_instructions(&stead);
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &v2_agent())]);
+        let open = written(&mut adapter);
+        feed(&mut adapter, &[result(&open, &json!({"sessionId": "s2"}))]);
+        let _ = events(&mut adapter);
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-1"), "First v2"));
+        let req = drain(&mut adapter).writes[0].1.clone();
+        assert_eq!(
+            req["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "First v2"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+
+        feed(
+            &mut adapter,
+            &[
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s2",
+                    "update": {"sessionUpdate": "state_update", "state": "running"}
+                }}),
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s2",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-v2",
+                        "status": "completed",
+                    }
+                }}),
+                result(&req, &json!({"messageId": "m-1"})),
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s2",
+                    "update": {
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                    }
+                }}),
+            ],
+        );
+        let ev = events(&mut adapter);
+        assert!(
+            ev.iter().any(|e| matches!(e.kind, EventKind::Compacted)),
+            "v2 Compacted emitted: {ev:?}"
+        );
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::PromptInstructionsDelivered { .. })),
+            "v2 must not emit PromptInstructionsDelivered after in-flight compaction: {ev:?}"
+        );
+
+        // Next ordinary prompt MUST re-send <stead_instructions>.
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "Second v2"));
+        assert_eq!(
+            drain(&mut adapter).writes[0].1["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "Second v2"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+    }
+}

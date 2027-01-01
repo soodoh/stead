@@ -57,10 +57,9 @@ pub struct RunsWith {
 impl RunsWith {
     /// What `thread` is to run with under `profile`, which is its profile.
     pub fn of(thread: &Thread, profile: &HarnessProfile) -> Self {
-        let instructions = profile.settings.instructions.stead.then(|| {
-            let text = stead_harness::instructions::build();
-            stead_harness::instructions::fingerprint(Some(&text))
-        });
+        let instructions = profile
+            .stead_instructions()
+            .map(|text| stead_harness::instructions::fingerprint(Some(&text)));
         Self {
             profile: profile.slug.clone(),
             settings: profile.fingerprint(),

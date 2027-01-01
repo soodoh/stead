@@ -525,7 +525,8 @@ fn record_events_with_checkpoints(
                 is_record_changed = true;
             }
             EventKind::Compacted if event.scope.is_none() => {
-                harness_sessions::on_compacted(tx, thread_id)?;
+                let compacted_at_seq = thread_log::last_seq(tx, thread_id)?.unwrap_or(0);
+                harness_sessions::on_compacted(tx, thread_id, compacted_at_seq)?;
             }
             EventKind::PromptInstructionsDelivered {
                 command_id,
