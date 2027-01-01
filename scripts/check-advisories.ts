@@ -10,8 +10,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const proto: unknown = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+};
 
 const isValidPin = (value: unknown): boolean =>
 	typeof value === "string"
@@ -20,9 +25,6 @@ const isValidPin = (value: unknown): boolean =>
 
 const deepEqual = (a: unknown, b: unknown): boolean => {
 	if (Object.is(a, b)) return true;
-	if (a instanceof Date && b instanceof Date) {
-		return a.getTime() === b.getTime();
-	}
 	if (Array.isArray(a) && Array.isArray(b)) {
 		return a.length === b.length && a.every((item, i) => deepEqual(item, b[i]));
 	}
@@ -52,7 +54,7 @@ const readCargoDenyPin = (toml: string): unknown => {
 	}
 };
 
-export const hasCargoDenyPinChanged = (
+const hasCargoDenyPinChanged = (
 	baseToml: string | null,
 	headToml: string | null,
 ): boolean => {
@@ -114,51 +116,73 @@ export type ParseResult =
 const isNonEmptyString = (value: unknown): value is string =>
 	typeof value === "string" && value !== "";
 
+type DiagnosticParseResult =
+	{ ok: true; diagnostic: AdvisoryDiagnostic } | { ok: false; reason: string };
+
 const parseErrorDiagnostic = (
 	fields: Record<string, unknown>,
-): AdvisoryDiagnostic | string => {
+): DiagnosticParseResult => {
 	const code = fields.code;
 	if (!isNonEmptyString(code)) {
-		return "error diagnostic is missing fields.code";
+		return { ok: false, reason: "error diagnostic is missing fields.code" };
 	}
 	const advisory = fields.advisory;
 	let advisoryId: string | null = null;
 	if (advisory !== undefined && advisory !== null) {
 		if (!isPlainObject(advisory)) {
-			return "error diagnostic has non-object fields.advisory";
+			return {
+				ok: false,
+				reason: "error diagnostic has non-object fields.advisory",
+			};
 		}
 		if (advisory.id !== undefined && advisory.id !== null) {
 			if (!isNonEmptyString(advisory.id)) {
-				return "error diagnostic has invalid fields.advisory.id";
+				return {
+					ok: false,
+					reason: "error diagnostic has invalid fields.advisory.id",
+				};
 			}
 			advisoryId = advisory.id;
 		}
 	}
 	const graphs = fields.graphs;
 	if (!Array.isArray(graphs) || graphs.length === 0) {
-		return "error diagnostic is missing fields.graphs[0]";
+		return {
+			ok: false,
+			reason: "error diagnostic is missing fields.graphs[0]",
+		};
 	}
 	const firstGraph: unknown = graphs[0];
 	if (!isPlainObject(firstGraph) || !isPlainObject(firstGraph.Krate)) {
-		return "error diagnostic is missing fields.graphs[0].Krate";
+		return {
+			ok: false,
+			reason: "error diagnostic is missing fields.graphs[0].Krate",
+		};
 	}
 	const crateName = firstGraph.Krate.name;
 	const crateVersion = firstGraph.Krate.version;
 	if (!isNonEmptyString(crateName) || !isNonEmptyString(crateVersion)) {
-		return "error diagnostic is missing fields.graphs[0].Krate.{name,version}";
+		return {
+			ok: false,
+			reason:
+				"error diagnostic is missing fields.graphs[0].Krate.{name,version}",
+		};
 	}
 	const message = typeof fields.message === "string" ? fields.message : "";
 	const notes = Array.isArray(fields.notes)
 		? fields.notes.filter((note): note is string => typeof note === "string")
 		: [];
 	return {
-		key: JSON.stringify([code, advisoryId, crateName, crateVersion]),
-		code,
-		advisoryId,
-		crateName,
-		crateVersion,
-		message,
-		notes,
+		ok: true,
+		diagnostic: {
+			key: JSON.stringify([code, advisoryId, crateName, crateVersion]),
+			code,
+			advisoryId,
+			crateName,
+			crateVersion,
+			message,
+			notes,
+		},
 	};
 };
 
@@ -214,10 +238,10 @@ export const parseCargoDenyOutput = (stderr: string): ParseResult => {
 		}
 		if (record.fields.severity !== "error") continue;
 		const parsed = parseErrorDiagnostic(record.fields);
-		if (typeof parsed === "string") {
-			return { ok: false, reason: parsed };
+		if (!parsed.ok) {
+			return parsed;
 		}
-		diagnostics.push(parsed);
+		diagnostics.push(parsed.diagnostic);
 	}
 	if (summaryCounts.length !== 1) {
 		return {
@@ -285,23 +309,38 @@ const exportBaseTree = (
 	return { ok: true, repoDir };
 };
 
-const runBaseCompared = (root: string, base: string): number => {
-	const head = Bun.spawnSync(
-		["cargo", "deny", "--format", "json", "check", "advisories"],
+const runCargoDenyJson = (
+	root: string,
+	label: string,
+	extraArgs: string[],
+): AdvisoryDiagnostic[] | null => {
+	const result = Bun.spawnSync(
+		["cargo", "deny", ...extraArgs, "--format", "json", "check", "advisories"],
 		{ cwd: root },
 	);
-	if (head.exitCode === null) {
-		return reportFailure("HEAD", "failed to spawn cargo deny", "", "");
+	if (result.exitCode === null) {
+		reportFailure(label, "failed to spawn cargo deny", "", "");
+		return null;
 	}
-	if (head.exitCode === 0) {
+	if (result.exitCode === 0) {
+		return [];
+	}
+	const stderr = result.stderr.toString();
+	const stdout = result.stdout.toString();
+	const parsed = parseCargoDenyOutput(stderr);
+	if (!parsed.ok) {
+		reportFailure(label, parsed.reason, stderr, stdout);
+		return null;
+	}
+	return parsed.diagnostics;
+};
+
+const runBaseCompared = (root: string, base: string): number => {
+	const headDiagnostics = runCargoDenyJson(root, "HEAD", []);
+	if (headDiagnostics === null) return 1;
+	if (headDiagnostics.length === 0) {
 		console.log("No advisories.");
 		return 0;
-	}
-	const headStderr = head.stderr.toString();
-	const headStdout = head.stdout.toString();
-	const headParsed = parseCargoDenyOutput(headStderr);
-	if (!headParsed.ok) {
-		return reportFailure("HEAD", headParsed.reason, headStderr, headStdout);
 	}
 
 	const tmpDir = mkdtempSync(join(tmpdir(), "check-advisories-"));
@@ -312,43 +351,20 @@ const runBaseCompared = (root: string, base: string): number => {
 			console.error(`check-advisories: ${exported.error}`);
 			return 1;
 		}
-		const baseResult = Bun.spawnSync(
-			[
-				"cargo",
-				"deny",
-				"--manifest-path",
-				join(exported.repoDir, "Cargo.toml"),
-				"--config",
-				join(exported.repoDir, "deny.toml"),
-				"--offline",
-				"--format",
-				"json",
-				"check",
-				"advisories",
-			],
-			{ cwd: root },
-		);
-		if (baseResult.exitCode === null) {
-			return reportFailure(base, "failed to spawn cargo deny", "", "");
-		}
-		if (baseResult.exitCode === 0) {
-			baseKeys = new Set();
-		} else {
-			const baseStderr = baseResult.stderr.toString();
-			const baseStdout = baseResult.stdout.toString();
-			const baseParsed = parseCargoDenyOutput(baseStderr);
-			if (!baseParsed.ok) {
-				return reportFailure(base, baseParsed.reason, baseStderr, baseStdout);
-			}
-			baseKeys = new Set(baseParsed.diagnostics.map((d) => d.key));
-		}
+		const baseDiagnostics = runCargoDenyJson(root, base, [
+			"--manifest-path",
+			join(exported.repoDir, "Cargo.toml"),
+			"--config",
+			join(exported.repoDir, "deny.toml"),
+			"--offline",
+		]);
+		if (baseDiagnostics === null) return 1;
+		baseKeys = new Set(baseDiagnostics.map((d) => d.key));
 	} finally {
 		rmSync(tmpDir, { recursive: true, force: true });
 	}
 
-	const newDiagnostics = headParsed.diagnostics.filter(
-		(d) => !baseKeys.has(d.key),
-	);
+	const newDiagnostics = headDiagnostics.filter((d) => !baseKeys.has(d.key));
 	if (newDiagnostics.length > 0) {
 		console.error(
 			`check-advisories: ${newDiagnostics.length} new advisory error(s) not failing on ${base}:`,
@@ -359,7 +375,7 @@ const runBaseCompared = (root: string, base: string): number => {
 		return 1;
 	}
 	const ids = [
-		...new Set(headParsed.diagnostics.map((d) => d.advisoryId ?? d.code)),
+		...new Set(headDiagnostics.map((d) => d.advisoryId ?? d.code)),
 	].sort();
 	console.error(
 		`warning: ignoring pre-existing advisory error(s) also failing on ${base}: ${ids.join(", ")}`,

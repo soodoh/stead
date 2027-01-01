@@ -68,11 +68,15 @@ const runInTempRepo = ({
 	headFiles = {},
 	stub = {},
 	baseRef = "HEAD^1",
+	setupOriginMain = false,
+	failTar = false,
 }: {
 	baseFiles?: Record<string, string>;
 	headFiles?: Record<string, string>;
 	stub?: StubConfig;
 	baseRef?: string | null;
+	setupOriginMain?: boolean;
+	failTar?: boolean;
 }): RepoRunResult => {
 	const root = mkdtempSync(join(tmpdir(), "check-advisories-test-"));
 	const binDir = join(root, ".bin");
@@ -102,6 +106,14 @@ process.exit(resp.exitCode);
 `,
 		);
 		chmodSync(stubPath, 0o755);
+		if (failTar) {
+			const tarStubPath = join(binDir, "tar");
+			writeFileSync(
+				tarStubPath,
+				"#!/bin/sh\necho 'simulated tar failure' >&2\nexit 1\n",
+			);
+			chmodSync(tarStubPath, 0o755);
+		}
 
 		const runGit = (args: string[]) => {
 			const res = Bun.spawnSync(["git", ...args], { cwd: root, env });
@@ -110,6 +122,24 @@ process.exit(resp.exitCode);
 					`git ${args.join(" ")} failed: ${res.stderr.toString()}`,
 				);
 			}
+		};
+		const commitFiles = (
+			files: Record<string, string>,
+			message: string,
+			allowEmpty = false,
+		) => {
+			for (const [file, content] of Object.entries(files)) {
+				mkdirSync(dirname(join(root, file)), { recursive: true });
+				writeFileSync(join(root, file), content);
+			}
+			runGit(["add", "--all"]);
+			runGit([
+				"commit",
+				"--quiet",
+				...(allowEmpty ? ["--allow-empty"] : []),
+				"-m",
+				message,
+			]);
 		};
 
 		const initial: Record<string, string> = {
@@ -120,19 +150,11 @@ process.exit(resp.exitCode);
 			...baseFiles,
 		};
 		runGit(["init", "--quiet"]);
-		for (const [file, content] of Object.entries(initial)) {
-			mkdirSync(dirname(join(root, file)), { recursive: true });
-			writeFileSync(join(root, file), content);
+		commitFiles(initial, "base");
+		commitFiles(headFiles, "head", true);
+		if (setupOriginMain) {
+			runGit(["update-ref", "refs/remotes/origin/main", "HEAD^1"]);
 		}
-		runGit(["add", "--all"]);
-		runGit(["commit", "--quiet", "-m", "base"]);
-
-		for (const [file, content] of Object.entries(headFiles)) {
-			mkdirSync(dirname(join(root, file)), { recursive: true });
-			writeFileSync(join(root, file), content);
-		}
-		runGit(["add", "--all"]);
-		runGit(["commit", "--quiet", "--allow-empty", "-m", "head"]);
 
 		const realRoot = realpathSync(root);
 		const result = Bun.spawnSync([process.execPath, SCRIPT, root], { env });
@@ -307,6 +329,48 @@ test("runs unfiltered cargo deny check advisories when no base ref exists", () =
 	expect(result.calls.map((c) => c.args)).toEqual([
 		["deny", "check", "advisories"],
 	]);
+});
+
+test("falls back to merge-base with origin/main when ADVISORIES_BASE is unset", () => {
+	const result = runInTempRepo({
+		baseRef: null,
+		setupOriginMain: true,
+		headFiles: {
+			"mise.toml": BASE_MISE_TOML.replace("Old description", "New description"),
+		},
+	});
+	expect(result.code).toBe(0);
+	expect(result.calls).toEqual([]);
+	expect(result.stdout).toContain("skipping advisories");
+});
+
+test("treats nested TOML Date and empty table in cargo-deny pin as changed", () => {
+	const result = runInTempRepo({
+		baseFiles: {
+			"mise.toml":
+				'[tools]\ncargo-deny = { version = "0.22.3", d = 2027-01-01 }\n',
+		},
+		headFiles: {
+			"mise.toml": '[tools]\ncargo-deny = { version = "0.22.3", d = {} }\n',
+		},
+		stub: { head: { exitCode: 0 } },
+	});
+	expect(result.code).toBe(0);
+	expect(result.calls.map((c) => c.args)).toEqual([
+		["deny", "check", "advisories"],
+	]);
+});
+
+test("fails closed when extracting the base archive fails", () => {
+	const validHead = `${advisoryDiagnostic({})}\n${advisorySummary(1)}\n`;
+	const result = runInTempRepo({
+		headFiles: { "Cargo.lock": "# lock v2\n" },
+		failTar: true,
+		stub: { head: { exitCode: 1, stderr: validHead } },
+	});
+	expect(result.code).toBe(1);
+	expect(result.calls).toHaveLength(1);
+	expect(result.stderr).toContain("tar extract failed");
 });
 
 test("Cargo.lock-only change exits 0 on clean head without exporting base", () => {
