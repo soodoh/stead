@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/thread_lifecycle.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"╭ Delete the Thread permanently? ──────────────────────────╮"
+"│ Fix the build                                            │"
+"│ This removes the Thread log permanently.                 │"
+"│ A Turn is running.                                       │"
+"│ 1 Subagent is running.                                   │"
+"│ 1 background shell is running.                           │"
+"│ 1 Terminal program is running.                           │"
+"│ [ ] Remove unused Worktree (/work/stead-wt-1)            │"
+"╰ Enter/y deletes · Space toggles Worktree · n/Esc keeps it╯"
+"                                │ attached: shot.png       │"
+"                                │ attached: /tmp/notes.txt │"
+"                                ╰──────────────────────────╯"
+"                                                            "
+"   Tests are added.                                         "
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+" connected · idle                                           "
+" stead  ● local  1/1   1 󰍪                          F1 keys "

@@ -620,32 +620,33 @@ impl App {
         }
     }
 
-    /// Closes the focused Pane, after a question if a program would end with it.
-    pub(super) fn close_pane(&mut self) -> Option<Effect> {
-        self.thread.as_ref()?;
+    /// Closes the focused Pane, after a question if a program would end with it. On the
+    /// conversation without a focused Terminal Pane, opens the Archive/Delete close dialog.
+    pub(super) fn close_pane(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
+            return Vec::new();
+        };
         let view = self.view();
         if view.is_on_unknown_tab() {
             self.inform(NEEDS_NEWER.to_owned());
-            return None;
+            return Vec::new();
         }
         let is_on_conversation = view.tab_id().is_none();
         let Some(terminal) = self.focused_terminal().cloned() else {
             if is_on_conversation {
-                // Its dialog is #237's.
-                self.not_yet("Closing the Thread");
-            } else {
-                // The sidebar may even cover the Pane.
-                self.inform("No Pane has the focus".to_owned());
+                return self.open_close_thread_dialog_for(thread_id);
             }
-            return None;
+            // The sidebar may even cover the Pane.
+            self.inform("No Pane has the focus".to_owned());
+            return Vec::new();
         };
         let record = self.index.terminal(&terminal);
         let runs = record.is_some_and(|record| record.is_running_program());
         if runs && self.loaded.config.confirm_destructive {
             self.open_popup(Popup::ClosePane(terminal));
-            return None;
+            return Vec::new();
         }
-        self.close_terminal(terminal)
+        self.close_terminal(terminal).into_iter().collect()
     }
 
     /// Closes a Terminal, which takes its Pane out of the layout.
