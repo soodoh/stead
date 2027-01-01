@@ -1040,27 +1040,28 @@ fn all_projects_sidebar_shows_sections_with_project_chips_and_unscoped_page_rout
     let routes = [
         (
             Page::Workflows,
+            "Workflows",
             stead_cli::app::pages::route::PageRoute::page(Page::Workflows),
         ),
         (
             Page::PullRequests,
+            "Pull requests",
             stead_cli::app::pages::route::PageRoute::page(Page::PullRequests),
         ),
         (
             Page::Issues,
+            "Issues",
             stead_cli::app::pages::route::PageRoute::page(Page::Issues),
         ),
         (
             Page::Usage,
+            "Usage",
             stead_cli::app::pages::route::PageRoute::page(Page::Usage),
         ),
     ];
-    for (page, route) in routes {
+    for (page, title, route) in routes {
         driver.open_page(route);
-        assert_open(
-            &driver,
-            &format!("All Projects / {}", View::of_page(page).title()),
-        );
+        assert_open(&driver, &format!("All Projects / {title}"));
         steady.wait_for_request(|body| {
             matches!(
                 body,
