@@ -6,9 +6,10 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use similar::{Algorithm, DiffOp, capture_diff_slices, group_diff_ops};
-use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, ToolKind};
+use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, ToolAttachment, ToolKind};
 use unicode_width::UnicodeWidthStr;
 
+use super::attachment;
 use super::folding::has_ended;
 use super::gutter;
 use super::motion::Pulse;
@@ -120,6 +121,7 @@ pub(super) enum Detail {
 pub(super) fn tool_call(
     call: Call<'_>,
     output: &str,
+    attachments: &[ToolAttachment],
     status: ItemStatus,
     detail: Detail,
     pulse: Pulse,
@@ -164,7 +166,11 @@ pub(super) fn tool_call(
             let shown = shown.chain(more(hidden, "more"));
             rows.extend(shown.map(beside_rail));
             let is_done = has_ended(status);
-            if output.trim_start().is_empty() && changes.is_empty() && is_done {
+            if output.trim_start().is_empty()
+                && changes.is_empty()
+                && attachments.is_empty()
+                && is_done
+            {
                 let nothing = cut("No output", Style::new().dim(), width.saturating_sub(2));
                 rows.push(beside_rail(nothing.label()));
             }
@@ -184,6 +190,14 @@ pub(super) fn tool_call(
             }
         });
         rows.extend(lines.map(beside_rail));
+    }
+    if output_lines > 0 && !attachments.is_empty() {
+        let room = width.saturating_sub(2);
+        let images = attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| attachment::tool_row(attachment, index + 1, room));
+        rows.extend(images.map(beside_rail));
     }
     marked(mark, rows)
 }
@@ -839,6 +853,7 @@ mod tests {
             let row = tool_call(
                 call,
                 "",
+                &[],
                 ItemStatus::Completed,
                 Detail::Row,
                 STILL_PULSE,
@@ -858,6 +873,7 @@ mod tests {
         let rows = tool_call(
             call,
             said,
+            &[],
             ItemStatus::Completed,
             Detail::Output(1),
             STILL_PULSE,

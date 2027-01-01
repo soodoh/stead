@@ -6,9 +6,12 @@ import {
 	type ClientEvent,
 	type ClientKind,
 	type Cursor,
+	createInMemoryTransport,
 	type DeviceSigner,
 	decodeFrame,
 	encodeFrame,
+	type InMemorySteadyEnd,
+	type InMemoryTransport,
 	PROTOCOL_MAJOR,
 	type RequestBody,
 	type SubscriptionId,
@@ -21,11 +24,6 @@ import {
 } from "../src/index.ts";
 import { fromHex, importTestKey } from "./ed25519.ts";
 import { ManualClock } from "./manual-clock.ts";
-import {
-	createInMemoryTransport,
-	type InMemorySteadyEnd,
-	type InMemoryTransport,
-} from "./memory-transport.ts";
 
 /** How a script's client authenticates. A `private_key` is a raw Ed25519 seed in hex. */
 type AuthSetup =

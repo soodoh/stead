@@ -235,6 +235,8 @@ jobs:
             crates/stead-holder
             crates/stead-notifier
             crates/stead-vt # native code
+            scripts/check-advisories.test.ts
+            scripts/check-advisories.ts
             scripts/check-stress.test.ts
             scripts/check-stress.ts
             scripts/dist-tsc.test.ts
@@ -385,6 +387,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Start systemd user manager
+        if: runner.os == 'Linux'
+        run: bash scripts/start-systemd-user.sh
+
       # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
       - name: Run tests
         run: mise run check:test
@@ -422,6 +428,9 @@ jobs:
           shared-key: test
           save-if: false
 
+      - name: Start systemd user manager
+        run: bash scripts/start-systemd-user.sh
+
       - name: Stress-run changed tests
         env:
           # The base to find the changed tests against: the merge commit's first parent, the
@@ -451,6 +460,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Start systemd user manager
+        run: bash scripts/start-systemd-user.sh
+
       # cargo nextest against musl, with Zig as the C compiler. See mise.toml.
       - name: Run tests
         run: mise run check:test-musl
@@ -474,8 +486,8 @@ jobs:
       - name: Run supply chain checks
         env:
           # The merge commit's first parent, so advisories gate the PRs that change Cargo.lock,
-          # deny.toml or mise.toml. New advisories on main are reported by the daily Advisories
-          # workflow instead, so a push to main compares HEAD with itself.
+          # deny.toml or the cargo-deny pin in mise.toml. New advisories on main are reported by
+          # the daily Advisories workflow instead, so a push to main compares HEAD with itself.
           ADVISORIES_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
         run: mise run check:deny
 

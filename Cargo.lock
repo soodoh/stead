@@ -3347,6 +3347,7 @@ dependencies = [
  "clap",
  "crossterm",
  "globset",
+ "imagesize",
  "insta",
  "jiff 1.1.1",
  "libc",
@@ -3484,10 +3485,12 @@ dependencies = [
 name = "stead-holder"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "libc",
  "serde",
  "serde_json",
  "stead-vt",
+ "zbus",
 ]
 
 [[package]]
