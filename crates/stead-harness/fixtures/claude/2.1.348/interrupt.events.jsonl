@@ -90,7 +90,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000131"},"type":"assistant_message_finished","message_id":"msg_0001"}
 {"type":"context_usage","used_tokens":1561}
 {"type":"context_usage","used_tokens":1561,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"model":"claude-haiku-5-5","cost":{"nanos":344325,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"model":"claude-haiku-5-5","cost":{"nanos":344325,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
@@ -110,5 +110,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"ok"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000170"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":2339,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1553,"cache_write_tokens":694,"output_tokens":88,"model":"claude-haiku-5-5","cost":{"nanos":146680,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1553,"cache_write_tokens":694,"output_tokens":88,"model":"claude-haiku-5-5","cost":{"nanos":146680,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

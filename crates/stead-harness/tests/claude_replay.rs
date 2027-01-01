@@ -50,6 +50,7 @@ scenarios!(
     background_several,
     background_stop,
     compact,
+    fast_mode,
     fresh_session,
     goal,
     interrupt,
@@ -671,6 +672,53 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                         .iter()
                         .any(|e| matches!(e.kind, EventKind::TurnStarted { .. })),
                     "{name}: expected no prompt or Turn"
+                );
+            }
+            "fast_mode" => {
+                use stead_harness::model_option::ModelOptionValue;
+                let models: Vec<&str> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ModelChanged { model, .. } => Some(model.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(models.len(), 3, "{name}: {models:?}");
+                assert_eq!(models[1], "claude-fable-5-2", "{name}");
+                assert_eq!(models[2], "claude-opus-4-8", "{name}");
+                let fast: Vec<Option<bool>> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ModelOptionsChanged { options } => Some(
+                            options
+                                .iter()
+                                .find(|opt| opt.option.id == "fast")
+                                .map(|opt| match opt.value {
+                                    ModelOptionValue::Switch(on) => on,
+                                    _ => panic!("{name}: expected switch, got {:?}", opt.value),
+                                }),
+                        ),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    fast,
+                    [None, Some(false), Some(true), Some(true), Some(false), None,],
+                    "{name}"
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::TurnStarted { .. })),
+                    "{name}: expected no prompt or Turn"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e.kind, EventKind::SessionStarted { .. }))
+                        .count(),
+                    1,
+                    "{name}: second initialize must not start a second session"
                 );
             }
             "attachments" => {

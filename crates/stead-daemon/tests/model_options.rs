@@ -208,7 +208,7 @@ const ALL_AT_FIRST: [&str; 4] = [
 /// What the Harness was sent, without what its adapter asks by itself.
 fn received(harness: &FakeClaude) -> Vec<String> {
     let mut received = harness.received();
-    received.retain(|what| what != "get_settings");
+    received.retain(|what| !matches!(what.as_str(), "get_settings" | "list_models"));
     received
 }
 
@@ -368,9 +368,10 @@ fn an_option_or_value_that_is_not_on_offer_is_refused_with_the_valid_ones() {
     }
     let refused = refused_new(on_profile("fake", [("style", text("fancy"))]));
     assert!(refused.contains(r#""plain", "true""#), "{refused}");
-    // Claude offers only `ultracode`.
-    let refused = refused_new(on_profile("claude", [("fast", on())]));
+    // Claude offers `ultracode` and `fast`.
+    let refused = refused_new(on_profile("claude", [("turbo", on())]));
     assert!(refused.contains("`ultracode` (true or false)"), "{refused}");
+    assert!(refused.contains("`fast` (true or false)"), "{refused}");
     // The effort has a field of its own, also where nobody knows the options.
     refused_new(on_profile("unknown", [("effort", text("high"))]));
     refused_new(on_profile("unknown", [("", on())]));
@@ -1648,4 +1649,82 @@ done
             "user",
         ]
     );
+}
+
+#[test]
+fn claude_unchosen_fast_mode_is_set_back_before_first_prompt() {
+    let home = Home::new();
+    let stdin_log = home.paths().state.join("claude-fast-stdin.jsonl");
+    fs::create_dir_all(home.paths().state).unwrap();
+    let script = format!(
+        r#"
+fast_state="on"
+model="claude-opus-5-5"
+effort="high"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{stdin_log}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"claude_code_version":"2.1.348","current_permission_mode":"bypassPermissions","commands":[],"fast_mode_state":"%s","models":[{{"value":"default","resolvedModel":"claude-opus-5-5","supportsEffort":true,"supportsFastMode":true}}]}}}}}}\n' "$id" "$fast_state"
+            ;;
+        *'"subtype":"apply_flag_settings"'*)
+            case "$line" in *'"fastMode":false'*) fast_state="off" ;; *'"fastMode":true'*) fast_state="on" ;; esac
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
+            ;;
+        *'"subtype":"get_settings"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"effective":{{"fastMode":true}},"applied":{{"model":"%s","effort":"%s","ultracode":false,"ultracodeRequested":false,"ultracodeAvailable":false}}}}}}}}\n' "$id" "$model" "$effort"
+            ;;
+        *'"subtype":"get_usage"'*)
+            printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"session":{{"total_cost_usd":0}}}}}}}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            printf '{{"type":"system","subtype":"init","session_id":"s-fast","claude_code_version":"2.1.348","fast_mode_state":"%s","user_message_uuids":["%s"]}}\n' "$fast_state" "$uuid"
+            printf '{{"type":"user","uuid":"%s","isReplay":true,"session_id":"s-fast","message":{{"role":"user","content":[{{"type":"text","text":"ok"}}]}}}}\n' "$uuid"
+            printf '{{"type":"assistant","uuid":"a-%s","session_id":"s-fast","message":{{"id":"m-%s","role":"assistant","model":"%s","usage":{{"speed":"standard"}},"content":[{{"type":"text","text":"ok"}}],"stop_reason":"end_turn"}}}}\n' "$uuid" "$uuid" "$model"
+            printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s-fast","fast_mode_state":"%s","usage":{{"input_tokens":1,"output_tokens":1,"speed":"standard"}},"total_cost_usd":0.001,"result":"ok"}}\n' "$fast_state"
+            ;;
+    esac
+done
+"#,
+        stdin_log = stdin_log.display(),
+    );
+    home.install(&script);
+    let _steady = home.start(options(&home));
+    // Thread did not choose `fast`, yet Claude starts with `fast_mode_state: "on"`.
+    let thread = new_thread(&home, on_profile("claude", []));
+    let record = Record::of(&home, &thread);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    record.wait_for(&["fast=false"]);
+    assert_eq!(chosen(&thread.thread()), json!({}));
+
+    let lines: Vec<Value> = fs::read_to_string(&stdin_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sent: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            line["request"]["subtype"]
+                .as_str()
+                .map_or_else(|| line["type"].as_str().unwrap().to_owned(), str::to_owned)
+        })
+        .collect();
+    // Steady must turn fast mode off and re-read `initialize` before sending the prompt.
+    assert_eq!(
+        sent,
+        [
+            "initialize",
+            "apply_flag_settings",
+            "get_usage",
+            "get_settings",
+            "apply_flag_settings",
+            "initialize",
+            "user",
+        ]
+    );
+    assert_eq!(lines[4]["request"]["settings"], json!({"fastMode": false}));
 }

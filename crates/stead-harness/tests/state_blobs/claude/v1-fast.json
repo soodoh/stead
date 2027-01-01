@@ -1,0 +1,145 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "claude",
+	"state_version": 1,
+	"payload": {
+		"session_id": "92f49b02-96ed-4b03-bedf-f4a0a01f89ec",
+		"session_started": true,
+		"turn_active": true,
+		"lines": {
+			"text": "",
+			"rest": []
+		},
+		"requests_sent": 9,
+		"pending_requests": {
+			"stead-7": "apply_fast_mode",
+			"stead-8": "list_models",
+			"stead-9": "refresh_fast_mode"
+		},
+		"pending_prompts": {},
+		"streams": [],
+		"open_calls": [],
+		"outputs": [],
+		"open_requests": [],
+		"unechoed_answers": [],
+		"modes": {
+			"reported": ["full_access", false],
+			"plan_mode": false,
+			"level": "full_access",
+			"asked": null,
+			"deferred": null
+		},
+		"marks_unanswered": false,
+		"unsorted_commands": null,
+		"skills": [],
+		"subagents": {},
+		"tasks": {
+			"items": [],
+			"complete": false,
+			"first_id": null
+		},
+		"usage": {
+			"model": "claude-opus-5-5",
+			"selected": "claude-opus-5-5",
+			"requested": "claude-opus-5-5",
+			"total_cost": 500000000,
+			"windows": {
+				"claude-opus-5-5": 1000000
+			},
+			"context": null,
+			"turn_speed": "fast"
+		},
+		"identity": {
+			"title": null,
+			"fresh_prompts": [],
+			"switching": null,
+			"fork_origin": null,
+			"pending_rewind": null,
+			"restart_for_held": false,
+			"exit_requested": false
+		},
+		"version_notice": {
+			"checked": true
+		},
+		"sent_messages": {},
+		"background": {
+			"entries": [],
+			"monitors": [],
+			"ended": [],
+			"wake_ups": [],
+			"next_cause": null,
+			"interrupted": []
+		},
+		"held_commands": [],
+		"held_messages": [],
+		"session_saved": true,
+		"settings": {
+			"gating_startup": true,
+			"init_answered": true,
+			"startup_settings_answered": true,
+			"startup_done": true,
+			"startup_clear_needed": false,
+			"reasons": {},
+			"last_model": ["claude-opus-5-5", "high"],
+			"model_reported": true,
+			"ultracode": false,
+			"ultracode_available": true,
+			"fast_models": [
+				{
+					"value": "default",
+					"resolved_model": "claude-opus-5-5"
+				},
+				{
+					"value": "fable",
+					"resolved_model": "claude-fable-5-2"
+				}
+			],
+			"fast_state": "cooldown",
+			"fast_disabled_reason": "preference",
+			"fast_out_of_credits": true,
+			"out_of_credits_this_turn": true,
+			"pending_switch": {
+				"kind": "model_clearing_fast",
+				"model": "fable"
+			},
+			"reported_options": [
+				{
+					"id": "fast",
+					"name": "Fast mode",
+					"description": "Faster replies that cost more per token. On a Claude subscription it's paid from usage credits, not from your plan. Turning it on during a Thread also pays again for the conversation so far.",
+					"category": "speed",
+					"value": false,
+					"held_back": "Rate limited. Replies run at standard speed until it resets."
+				}
+			],
+			"latest_options": [
+				{
+					"id": "fast",
+					"name": "Fast mode",
+					"description": "Faster replies that cost more per token. On a Claude subscription it's paid from usage credits, not from your plan. Turning it on during a Thread also pays again for the conversation so far.",
+					"category": "speed",
+					"value": false,
+					"held_back": "Rate limited. Replies run at standard speed until it resets."
+				}
+			]
+		},
+		"deferred_commands": [
+			{
+				"id": "c-deferred-fast",
+				"type": "set_model_option",
+				"option": "fast",
+				"value": true
+			},
+			{
+				"id": "c-deferred-prompt",
+				"type": "prompt",
+				"content": [
+					{
+						"type": "text",
+						"text": "hello"
+					}
+				]
+			}
+		]
+	}
+}

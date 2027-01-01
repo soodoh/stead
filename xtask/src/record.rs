@@ -444,6 +444,22 @@ const SCENARIOS: &[Scenario] = &[
         }]],
         ..BASIC
     },
+    // Switching models and toggling fast mode without a prompt (never spends fast-mode tokens),
+    // covering `initialize`, `list_models`, and the settings answers including Opus 4.8.
+    Scenario {
+        name: "fast_mode",
+        processes: &[&[Turn {
+            settings: &[
+                Setting::Model("opus"),
+                Setting::ModelOption("fast", true),
+                Setting::Model("fable"),
+                Setting::ModelOption("fast", false),
+                Setting::Model("claude-opus-4-8"),
+            ],
+            ..command(Control::None)
+        }]],
+        ..BASIC
+    },
     // An image and a PDF inside the prompt.
     Scenario {
         name: "attachments",

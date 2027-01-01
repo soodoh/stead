@@ -11,7 +11,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000026"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000026"},"type":"tool_call_finished","call_id":"toolu_0001","status":"failed","result":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}
 {"type":"context_usage","used_tokens":2490,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1794,"cache_write_tokens":613,"output_tokens":81,"model":"claude-haiku-5-5","cost":{"nanos":135265,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1794,"cache_write_tokens":613,"output_tokens":81,"model":"claude-haiku-5-5","cost":{"nanos":135265,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
@@ -19,5 +19,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"ok"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000037"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":2608,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2407,"cache_write_tokens":193,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":50595,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2407,"cache_write_tokens":193,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":50595,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

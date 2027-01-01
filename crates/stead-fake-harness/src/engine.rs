@@ -787,6 +787,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             Some(
                 subtype @ ("apply_flag_settings"
                 | "get_settings"
+                | "list_models"
                 | "get_usage"
                 | "set_permission_mode"),
             ) => {
@@ -805,6 +806,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         let model = self.effective_applied_model();
                         json!({"applied": {"model": model, "effort": self.effort}})
                     }
+                    "list_models" => json!({"models": self.scenario.initialize.models}),
                     "set_permission_mode" => {
                         if let Some(mode) = request["mode"].as_str() {
                             self.permission_mode = mode.to_owned();
@@ -836,8 +838,10 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         "response": response,
                     }
                 }))?;
-                // The adapter says which model it is once it has this answer.
-                if subtype == "get_settings" && self.settings_applied.pop_front() == Some(true) {
+                // The adapter says which model it is once it has `list_models` after a model switch.
+                if subtype == "get_settings" {
+                    let _ = self.settings_applied.pop_front();
+                } else if subtype == "list_models" {
                     self.report_model_options()?;
                 }
                 Ok(ControlOutcome::Handled)

@@ -15,7 +15,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000041"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":5244}
 {"type":"context_usage","used_tokens":5244,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":4761,"output_tokens":120,"model":"claude-haiku-5-5","cost":{"nanos":766260,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":4761,"output_tokens":120,"model":"claude-haiku-5-5","cost":{"nanos":766260,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000052"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 20","description":"Sleep for 20 seconds"},"title":"Sleep for 20 seconds"}
 {"type":"turn_started"}
@@ -24,7 +24,7 @@
 {"type":"assistant_text_delta","message_id":"msg_0004","delta":"ok"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000057"},"type":"assistant_message_finished","message_id":"msg_0004"}
 {"type":"context_usage","used_tokens":5282,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5234,"cache_write_tokens":40,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":327270,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5234,"cache_write_tokens":40,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":327270,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000065"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"(Bash completed with no output)"}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000065"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"(Bash completed with no output)"}
@@ -59,5 +59,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0006","delta":"done.\""}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000116"},"type":"assistant_message_finished","message_id":"msg_0006"}
 {"type":"context_usage","used_tokens":5953,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5274,"cache_write_tokens":550,"output_tokens":125,"model":"claude-haiku-5-5","cost":{"nanos":314075,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5274,"cache_write_tokens":550,"output_tokens":125,"model":"claude-haiku-5-5","cost":{"nanos":314075,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

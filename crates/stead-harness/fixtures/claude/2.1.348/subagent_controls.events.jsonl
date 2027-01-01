@@ -57,7 +57,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000119"},"type":"assistant_message_finished","message_id":"msg_0003"}
 {"type":"context_usage","used_tokens":5474}
 {"type":"context_usage","used_tokens":5474,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4763,"cache_write_tokens":5236,"output_tokens":356,"model":"claude-haiku-5-5","cost":{"nanos":1148560,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4763,"cache_write_tokens":5236,"output_tokens":356,"model":"claude-haiku-5-5","cost":{"nanos":1148560,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000127"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"(Bash completed with no output)"}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000127"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"(Bash completed with no output)"}
@@ -71,7 +71,7 @@
 {"type":"assistant_text_delta","message_id":"msg_0005","delta":"ok"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000137"},"type":"assistant_message_finished","message_id":"msg_0005"}
 {"type":"context_usage","used_tokens":6023,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5236,"cache_write_tokens":779,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":281860,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5236,"cache_write_tokens":779,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":281860,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Use the Agent tool once, in the foreground (run_in_background false), with the description 'slow wait'. Tell the subagent to run the bash command `sleep 25` and then reply with the word: done. When it returns, reply with the word: ok. If it was stopped, don't start another one."}]}
@@ -130,5 +130,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0008","delta":" another one."}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000268"},"type":"assistant_message_finished","message_id":"msg_0008"}
 {"type":"context_usage","used_tokens":6449,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":6,"cache_read_tokens":12129,"cache_write_tokens":280,"output_tokens":306,"model":"claude-haiku-5-5","cost":{"nanos":371740,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":12129,"cache_write_tokens":280,"output_tokens":306,"model":"claude-haiku-5-5","cost":{"nanos":371740,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

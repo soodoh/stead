@@ -36,5 +36,5 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":2833}
 {"type":"context_usage","used_tokens":2833,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":6,"cache_read_tokens":2416,"cache_write_tokens":2685,"output_tokens":225,"model":"claude-haiku-5-5","cost":{"nanos":472885,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":2416,"cache_write_tokens":2685,"output_tokens":225,"model":"claude-haiku-5-5","cost":{"nanos":472885,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

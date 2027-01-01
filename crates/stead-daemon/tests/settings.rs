@@ -494,7 +494,7 @@ fn an_option_that_the_default_models_harness_cannot_have_is_warned_of() {
         harness = "fake"
 
         [projects."/code/stead"]
-        threads.default_model = { profile = "claude", options = { effort = "high", fast = true } }
+        threads.default_model = { profile = "claude", options = { effort = "high", fast = true, turbo = true } }
 
         [projects."/code/other"]
         threads.default_access = "supervised"
@@ -519,9 +519,9 @@ fn an_option_that_the_default_models_harness_cannot_have_is_warned_of() {
             "`threads.default_model.options.turbo` is ignored, because Fake doesn't offer the \
              model option `turbo`; the valid ones are {valid}"
         ),
-        "`projects.\"/code/stead\".threads.default_model.options.fast` is ignored, because Claude \
-         Code doesn't offer the model option `fast`; the valid ones are `ultracode` \
-         (true or false)"
+        "`projects.\"/code/stead\".threads.default_model.options.turbo` is ignored, because Claude \
+         Code doesn't offer the model option `turbo`; the valid ones are `ultracode` \
+         (true or false), `fast` (true or false)"
             .to_owned(),
     ];
     assert_eq!(warnings(&settings), expected);
