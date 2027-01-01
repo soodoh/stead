@@ -287,7 +287,7 @@ pub enum ClientEvent {
     },
     /// The server answered a request made through [`ClientSession::request`], or the session
     /// refused it locally because its encoded frame would exceed
-    /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN).
+    /// [`MAX_FRAME_LEN`].
     Response {
         /// The request.
         request_id: RequestId,
