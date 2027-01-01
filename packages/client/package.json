@@ -5,6 +5,11 @@
 	"description": "Stead's protocol client for TypeScript, sharing its conformance fixtures with stead-client.",
 	"license": "MIT OR Apache-2.0",
 	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./browser": "./src/browser.ts",
+		"./browser-storage": "./src/browser-storage.ts"
+	},
 	"scripts": {
 		"typecheck": "tsc -p ."
 	},

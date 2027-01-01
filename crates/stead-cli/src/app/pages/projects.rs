@@ -15,13 +15,26 @@ pub struct ProjectEntry {
     pub missing: bool,
 }
 
-/// Orders Projects for the Project picker and `A-H`/`A-L`.
+/// What the All Projects pseudo-Project is called in the picker and shell.
+pub const ALL_PROJECTS_NAME: &str = "All Projects";
+
+/// One row of the Project picker and one stop of `A-H`/`A-L`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickerRow {
+    /// The pseudo-Project spanning every Project across connected Environments.
+    AllProjects,
+    /// A concrete Project.
+    Project(ProjectEntry),
+}
+
+/// Orders All Projects and concrete Projects for the Project picker and `A-H`/`A-L`.
 ///
-/// With a blank query, active Projects come before inactive ones, each part sorted
-/// alphabetically without regard to case (ties broken by id). With a non-empty query, every
-/// matching row is ranked by fuzzy match against its name regardless of active status, with ties
-/// broken alphabetically without regard to case (then by id).
-pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<ProjectEntry> {
+/// With a blank query, All Projects comes first, then active Projects, then inactive ones, each
+/// part sorted alphabetically without regard to case (ties broken by id). With a non-empty query,
+/// every matching row (including All Projects) is ranked by fuzzy match against its name
+/// regardless of active status, with ties broken alphabetically without regard to case, placing
+/// All Projects before a concrete Project of the same name (then by id).
+pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<PickerRow> {
     let query = one_line(query);
     let query = query.trim();
     if query.is_empty() {
@@ -33,22 +46,35 @@ pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<ProjectEntry> 
                 entry.id.clone(),
             )
         });
-        return rows;
+        return std::iter::once(PickerRow::AllProjects)
+            .chain(rows.into_iter().map(PickerRow::Project))
+            .collect();
     }
     let query_lower: Vec<char> = query.to_lowercase().chars().collect();
-    let mut ranked: Vec<_> = projects
-        .iter()
-        .filter_map(|entry| {
+    let all_name = ALL_PROJECTS_NAME.to_lowercase();
+    let mut ranked: Vec<_> = fuzzy_rank(&query_lower, &all_name)
+        .map(|score| {
+            (
+                score,
+                all_name.clone(),
+                None::<&str>,
+                PickerRow::AllProjects,
+            )
+        })
+        .into_iter()
+        .chain(projects.iter().filter_map(|entry| {
             let name_lower = one_line(&entry.name).to_lowercase();
             let score = fuzzy_rank(&query_lower, &name_lower)?;
-            Some((score, name_lower, entry.id.as_str(), entry))
-        })
+            Some((
+                score,
+                name_lower,
+                Some(entry.id.as_str()),
+                PickerRow::Project(entry.clone()),
+            ))
+        }))
         .collect();
     ranked.sort_by(|(sa, na, ia, _), (sb, nb, ib, _)| (sa, na, ia).cmp(&(sb, nb, ib)));
-    ranked
-        .into_iter()
-        .map(|(_, _, _, entry)| entry.clone())
-        .collect()
+    ranked.into_iter().map(|(_, _, _, row)| row).collect()
 }
 
 /// Ranks a case-insensitive match of `query` against `name_lower`: lower is better.
