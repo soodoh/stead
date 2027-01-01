@@ -1225,8 +1225,10 @@ fn all_projects_card_budgets_status_environment_and_project_at_33_columns() {
         rows[at + 1].clone()
     };
 
-    let mut state = ClientState::default();
-    state.last_project = Some(ProjectKey::All);
+    let mut state = ClientState {
+        last_project: Some(ProjectKey::All),
+        ..ClientState::default()
+    };
     state.last_views.insert(ProjectKey::All, View::NeedsYou);
     state.last_views.insert(one("stead"), View::NeedsYou);
     let mut driver = AppDriver::new(SteadTui::on_device("/tmp", state), steady.client());
