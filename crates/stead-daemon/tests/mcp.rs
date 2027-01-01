@@ -2279,9 +2279,9 @@ fn no_stead_tools_notice_and_state_trigger_on_rejection_and_missing_tools_list()
         .unwrap();
     assert!(
         state
-            .unavailable_reason()
+            .rejected_reason()
             .is_some_and(|r| r.contains("failed")),
-        "expected Unavailable reason, got {state:?}"
+        "expected Rejected reason, got {state:?}"
     );
 
     // (b) pi rejection.
@@ -2302,7 +2302,7 @@ fn no_stead_tools_notice_and_state_trigger_on_rejection_and_missing_tools_list()
             .database()
             .read(|c| harness_sessions::stead_mcp(c, &t2.thread_id))
             .unwrap()
-            .unavailable_reason()
+            .rejected_reason()
             .is_some_and(|r| r.contains("registerMcpServer"))
     );
 
@@ -2324,11 +2324,13 @@ fn no_stead_tools_notice_and_state_trigger_on_rejection_and_missing_tools_list()
             .database()
             .read(|c| harness_sessions::stead_mcp(c, &t3.thread_id))
             .unwrap()
-            .unavailable_reason()
+            .rejected_reason()
             .is_some_and(|r| r.contains("stdio MCP disabled by policy"))
     );
 
     // (d) Harness accepts the server silently but ends Turn 1 without ever calling tools/list.
+    //     Restarting/resuming the Harness process on the same session must preserve Unavailable
+    //     and never emit a duplicate notice on later Turns.
     let mut silent = Scenario::claude()
         .with_turn(says("Silent 1"))
         .with_turn(says("Silent 2"));
@@ -2350,12 +2352,43 @@ fn no_stead_tools_notice_and_state_trigger_on_rejection_and_missing_tools_list()
         .database()
         .read(|c| harness_sessions::stead_mcp(c, &t4.thread_id))
         .unwrap();
+    assert_eq!(state, harness_sessions::SteadMcpState::NeverListed);
     assert!(!state.is_available());
+    assert!(state.rejected_reason().is_none());
     assert!(
         state
             .unavailable_reason()
             .is_some_and(|r| r.contains("tool list")),
         "expected missing-tools-list reason, got {state:?}"
+    );
+
+    // Kill the Harness process and resume the same session: NeverListed persists, no 2nd notice.
+    let t4_socket = holder_socket(&steady, &t4.thread_id);
+    let holder = HolderClient::connect(&t4_socket).unwrap();
+    holder.signal(Signal::Kill).unwrap();
+    wait_for("t4 process settled", || {
+        steady
+            .database()
+            .read(|c| harness_sessions::current(c, &t4.thread_id))
+            .ok()
+            .and_then(|s| s.process.is_none().then_some(()))
+    });
+    let mut resumed_silent = Scenario::claude().with_turn(says("Silent 3"));
+    resumed_silent.skip_mcp_tools_list = true;
+    claude.script(&resumed_silent);
+    t4.send("Third silent after restart");
+    t4.wait_for_turns(3);
+    assert_eq!(
+        thread_notices(&steady, &t4.thread_id).len(),
+        1,
+        "resuming a NeverListed session must not emit a second notice"
+    );
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &t4.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::NeverListed
     );
 
     let _ = t1.stop_with(steady);

@@ -598,11 +598,7 @@ impl LinkClient {
     }
 
     /// Sends Steady a frame and waits up to `timeout` for the holder to confirm it is queued.
-    pub fn send_with_timeout(
-        &mut self,
-        frame: &[u8],
-        timeout: Duration,
-    ) -> Result<(), ClientError> {
+    fn send_with_timeout(&mut self, frame: &[u8], timeout: Duration) -> Result<(), ClientError> {
         if self.broken {
             return Err(ClientError::NotQueued);
         }
@@ -668,11 +664,6 @@ impl LinkClient {
         )
     }
 
-    /// Shuts down the underlying Unix socket connection cleanly.
-    pub fn close(self) {
-        self.writer.shutdown();
-    }
-
     fn fail_connection(&mut self) {
         self.broken = true;
         self.received.clear();
@@ -683,27 +674,25 @@ impl LinkClient {
 impl LinkReader {
     /// Blocks until the next message arrives from the holder, or returns `Ok(None)` on EOF.
     pub fn next_message(&mut self) -> Result<Option<LinkMessage>, ClientError> {
-        if let Some(frame) = self.received.pop_front() {
-            return Ok(Some(LinkMessage::Frame(frame)));
-        }
-        match self.reader.next_message()? {
-            Some(HolderMessage::LinkQueued) => Ok(Some(LinkMessage::Queued)),
-            Some(HolderMessage::LinkReply { bytes }) => Ok(Some(LinkMessage::Frame(bytes))),
-            Some(other) => Err(unexpected(&other, "LinkQueued or LinkReply")),
-            None => Ok(None),
-        }
+        self.read_until(None)
     }
 
-    /// Waits up to `timeout` for the next message from the holder, returning
-    /// [`ClientError::TimedOut`] if none arrives in time.
-    pub fn next_message_timeout(
+    #[cfg(test)]
+    fn next_message_timeout(
         &mut self,
         timeout: Duration,
+    ) -> Result<Option<LinkMessage>, ClientError> {
+        self.read_until(Some(Instant::now() + timeout))
+    }
+
+    fn read_until(
+        &mut self,
+        deadline: Option<Instant>,
     ) -> Result<Option<LinkMessage>, ClientError> {
         if let Some(frame) = self.received.pop_front() {
             return Ok(Some(LinkMessage::Frame(frame)));
         }
-        match self.reader.next_message_timeout(timeout)? {
+        match self.reader.read_until(deadline)? {
             Some(HolderMessage::LinkQueued) => Ok(Some(LinkMessage::Queued)),
             Some(HolderMessage::LinkReply { bytes }) => Ok(Some(LinkMessage::Frame(bytes))),
             Some(other) => Err(unexpected(&other, "LinkQueued or LinkReply")),

@@ -110,7 +110,13 @@ fn claim_slot(
         &claim.continuation_key,
         &claim.session_process,
     )?;
-    harness_sessions::set_stead_mcp(tx, thread_id, &claim.stead_mcp)?;
+    match (&claim.stead_mcp, &current.stead_mcp) {
+        (SteadMcpState::Disabled, _)
+        | (SteadMcpState::Pending, SteadMcpState::Unknown | SteadMcpState::Disabled) => {
+            harness_sessions::set_stead_mcp(tx, thread_id, &claim.stead_mcp)?;
+        }
+        _ => {}
+    }
     harness_sessions::update_mapping(tx, thread_id, |mapping| {
         mapping
             .options_mut()

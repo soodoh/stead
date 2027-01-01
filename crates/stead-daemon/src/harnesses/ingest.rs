@@ -460,7 +460,13 @@ fn record_events_with_checkpoints(
             now,
         )?;
         if let Some(reason) = mcp_rejected
-            && record_stead_mcp_unavailable(tx, thread_id, state.session_index(), reason, now)?
+            && record_stead_mcp_unavailable(
+                tx,
+                thread_id,
+                state.session_index(),
+                SteadMcpState::Rejected { reason },
+                now,
+            )?
         {
             entries_appended = true;
             is_record_changed = true;
@@ -471,8 +477,7 @@ fn record_events_with_checkpoints(
                 tx,
                 thread_id,
                 state.session_index(),
-                "The Harness finished its first Turn without requesting Stead's tool list."
-                    .to_owned(),
+                SteadMcpState::NeverListed,
                 now,
             )?
         {
@@ -573,18 +578,21 @@ fn record_stead_mcp_unavailable(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     session_index: u32,
-    reason: String,
+    next: SteadMcpState,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    let Some(reason) = next.unavailable_reason() else {
+        return Ok(false);
+    };
     let current = harness_sessions::stead_mcp(tx, thread_id)?;
     if matches!(
         current,
-        SteadMcpState::Disabled | SteadMcpState::Unavailable { .. }
+        SteadMcpState::Disabled | SteadMcpState::Rejected { .. } | SteadMcpState::NeverListed
     ) {
         return Ok(false);
     }
     let notice = format!("This Thread has no Stead tools: {reason}");
-    harness_sessions::set_stead_mcp(tx, thread_id, &SteadMcpState::Unavailable { reason })?;
+    harness_sessions::set_stead_mcp(tx, thread_id, &next)?;
     crate::threads::add_item(
         tx,
         thread_id,

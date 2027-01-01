@@ -4219,7 +4219,8 @@ fn pi_surfaces_mcp_rejection_from_extension_report_and_mcp_banner() {
         })]
     );
 
-    // 2. pi built-in MCP extension problem notification naming only stead.
+    // 2. pi built-in MCP extension problem notification naming only stead (including pi's
+    //    `Run /mcp to fix.` footer) emits only McpServerRejected without a duplicate raw notice.
     let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
     let _ = adapter.drain_outputs();
     feed(
@@ -4229,7 +4230,7 @@ fn pi_surfaces_mcp_rejection_from_extension_report_and_mcp_banner() {
             "id": "u2",
             "method": "notify",
             "notifyType": "warning",
-            "message": "MCP servers need attention:\n  stead: connection closed",
+            "message": "MCP servers need attention:\n  stead: connection closed\nRun /mcp to fix.",
         })],
     );
     assert_eq!(
@@ -4237,6 +4238,57 @@ fn pi_surfaces_mcp_rejection_from_extension_report_and_mcp_banner() {
         vec![Event::new(EventKind::McpServerRejected {
             server: "stead".to_owned(),
             reason: "pi could not start MCP server \"stead\": connection closed".to_owned(),
+        })]
+    );
+
+    // 3. Banner naming both stead and another server emits McpServerRejected AND keeps the raw
+    //    warning notice so the user still sees the other server's problem.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let multi = "MCP servers need attention:\n  other: needs auth\n  stead: failed to spawn\nRun /mcp to fix.";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u3",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": multi,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![
+            Event::new(EventKind::McpServerRejected {
+                server: "stead".to_owned(),
+                reason: "pi could not start MCP server \"stead\": failed to spawn".to_owned(),
+            }),
+            Event::new(EventKind::Notice {
+                level: NoticeLevel::Warning,
+                text: multi.to_owned(),
+            }),
+        ]
+    );
+
+    // 4. Non-fatal codemode demotion for stead is NOT treated as server rejection.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let demoted = "MCP servers need attention:\n  stead: foo only reachable from codemode (parameter names providers reject)\nRun /mcp to fix.";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u4",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": demoted,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: demoted.to_owned(),
         })]
     );
 }

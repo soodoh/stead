@@ -87,23 +87,40 @@ pub enum SteadMcpState {
     Pending,
     /// The Harness listed or called Stead's MCP tools.
     Available,
-    /// The Harness rejected Stead's MCP server or finished its first Turn without listing tools.
-    Unavailable {
-        /// Why Stead's tools are not available.
+    /// The Harness explicitly rejected Stead's MCP server (such as Claude `system/init` failure,
+    /// pi registration/startup failure, or ACP missing/rejected stdio MCP support).
+    Rejected {
+        /// Why the Harness rejected Stead's MCP server.
         reason: String,
     },
+    /// The Harness accepted startup without rejecting Stead's MCP server, then finished its first
+    /// Turn without ever requesting Stead's tool list.
+    NeverListed,
 }
 
 impl SteadMcpState {
+    /// Human-readable reason used when a Harness finishes its first Turn without listing tools.
+    pub const NEVER_LISTED_REASON: &str =
+        "The Harness finished its first Turn without requesting Stead's tool list.";
+
     /// Whether the Harness has confirmed access to Stead's MCP tools.
     pub fn is_available(&self) -> bool {
         matches!(self, Self::Available)
     }
 
-    /// Why Stead's MCP tools are unavailable, if they were rejected or never discovered.
+    /// Why the Harness explicitly rejected Stead's MCP server, if it did.
+    pub fn rejected_reason(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Why Stead's MCP tools are unavailable, whether explicitly rejected or never listed.
     pub fn unavailable_reason(&self) -> Option<&str> {
         match self {
-            Self::Unavailable { reason } => Some(reason.as_str()),
+            Self::Rejected { reason } => Some(reason.as_str()),
+            Self::NeverListed => Some(Self::NEVER_LISTED_REASON),
             _ => None,
         }
     }
