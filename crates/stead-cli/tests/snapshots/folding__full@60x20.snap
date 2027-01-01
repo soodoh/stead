@@ -13,9 +13,11 @@ source: crates/stead-cli/tests/folding.rs
 
                 ╭──────────────────────────────────────────╮
                 │ The archive test fails now and then. Fix │
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
                 │ it.                                      │
                 ╰──────────────────────────────────────────╯
-~~~ next page ~~~
 
    Thought for 7s ⌄
      The archive path removes the directory before the
@@ -26,11 +28,13 @@ source: crates/stead-cli/tests/folding.rs
      Let me read how it says that it has.
  ✓ Read crates/stead-daemon/src/archive.rs
  ✓ Read crates/stead-daemon/src/holder.rs
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  ✓ Search wait_for_exit
  ✗ $ cargo test archive
 
    The directory goes while the holder still writes to it.
-~~~ next page ~~~
 
    Thought for 3s ⌄
      Waiting for the exit event is better than a sleep.
@@ -39,15 +43,24 @@ source: crates/stead-cli/tests/folding.rs
 
    The test passes now.
 
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
    Worked for 38s · 1 failed
 
                ╭───────────────────────────────────────────╮
                │ Also have the change reviewed, and commit │
                │ it.                                       │
                ╰───────────────────────────────────────────╯
-~~~ next page ~~~
 
  ✓ Review the change  The change is …  claude-haiku-5-5 · 7s
+   ✓ Check the tests  They all pass.   claude-haiku-5-5 · 3s
+ ✓ $ cargo clippy
+
+ ╭─ Approval ─────────────────────────────── allowed once ─╮
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
    ✓ Check the tests  They all pass.   claude-haiku-5-5 · 3s
  ✓ $ cargo clippy
 
@@ -60,3 +73,5 @@ source: crates/stead-cli/tests/folding.rs
    The review found nothing, and the fix is committed.
 
    Worked for 15s · 1 Subagent · 53s in all
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

@@ -17,9 +17,11 @@ source: crates/stead-cli/tests/conversation.rs
  │ $ ls                                                                        │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  ╭─ Question ─────────────────────────────────────────────────────── answered ─╮
  │ Database  Which databases should the tests use?                             │
-~~~ next page ~~~
  │ → SQLite                                                                    │
  │ → Postgres                                                                  │
  │                                                                             │
@@ -34,13 +36,9 @@ source: crates/stead-cli/tests/conversation.rs
  │ What should the crate be called?                                            │
  │ skipped                                                                     │
  ╰─────────────────────────────────────────────────────────────────────────────╯
-
- ╭─ Question ────────────────────────────────────────────────────── dismissed ─╮
- │ Database  Which databases should the tests use?                             │
- │                                                                             │
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- │                                                                             │
- │ What should the crate be called?                                            │
  │ skipped                                                                     │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
@@ -57,3 +55,5 @@ source: crates/stead-cli/tests/conversation.rs
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
  ⠋ Working
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

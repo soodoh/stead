@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/needs_you.rs
 ---
-" All Projects ▾          ● local │ ≡ stead / Cut the first release                            details   terminal   diff "
+" All Projects ▾          ● local │ ≡  stead / Cut the first release                          details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │┃                                                                       ╭────────────╮"
 " + New thread                A-n │┃                                                                       │ Release it │"
@@ -32,12 +32,12 @@ source: crates/stead-cli/tests/needs_you.rs
 "                                 │┃                                                                                     "
 "                                 │┃                                                                                     "
 "                                 │┃                                                                                     "
-"                                 │┃                                                                                     "
-"                                 │┃                                                                                     "
-"─────────────────────────────────│── Question · Database ──────────────────────────────────────────────── C-g dismiss ──"
-" ▶ Workflows                     ││ Which databases should the tests use?                                               "
-" ⇅ Pull requests                 ││   1 ○ SQLite                                                                        "
-" ◎ Issues                        │── Choices only · 1 select · Enter submit ────────────────────────────────────────────"
-" ▤ Usage                         │ ›                                                                                    "
+"                                 │── Question · Database ──────────────────────────────────────────────── C-g dismiss ──"
+"                                 ││ Which databases should the tests use?                                               "
+"─────────────────────────────────││   1 ○ SQLite                                                                        "
+" ▶ Workflows                     │── Choices only · 1 select · Enter submit ────────────────────────────────────────────"
+" ⇅ Pull requests                 │ ›                                                                                    "
+" ◎ Issues                        │   claude                                                                            "
+" ▤ Usage                         │  local   checkout                                                                    "
 " ⚙ Settings                      │ connected · ⠋ working                                                   C-c interrupt"
 " All Projects  ● local  1/1   1 󰍪                                                                          ◆ 3  F1 keys "

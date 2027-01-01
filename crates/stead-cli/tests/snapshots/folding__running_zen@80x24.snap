@@ -17,11 +17,9 @@ source: crates/stead-cli/tests/folding.rs
 
                                ╭───────────────────────────────────────────────╮
                                │ Also have the change reviewed, and commit it. │
-                               ╰───────────────────────────────────────────────╯
-
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-                                           │ Where does the archive code live? │
-                                           ╰───────────────────────────────────╯
 
    Worked for 12s ›
 
@@ -38,3 +36,5 @@ source: crates/stead-cli/tests/folding.rs
                                ╰───────────────────────────────────────────────╯
 
  ⠋ Thinking · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

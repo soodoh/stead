@@ -708,7 +708,7 @@ pub fn rename_profile(
 }
 
 /// What a Harness can be set to.
-struct Supported {
+pub(crate) struct Supported {
     harness: &'static str,
     capabilities: Capabilities,
     model: bool,
@@ -719,7 +719,7 @@ struct Supported {
 impl Supported {
     /// What the Harness of `profile` can be set to: as the `running` session says, if that has
     /// started, and otherwise what Stead knows of the Harness.
-    fn by(profile: &HarnessProfile, running: Option<&HarnessSession>) -> Self {
+    pub(crate) fn by(profile: &HarnessProfile, running: Option<&HarnessSession>) -> Self {
         let (known, at_launch) = adapter::supported(profile.harness);
         let live = running.and_then(|session| session.capabilities.clone());
         let live = live.unwrap_or_else(|| known.clone());
@@ -738,6 +738,16 @@ impl Supported {
             model_options: takes(Capability::SetModelOption, at_launch.model_options),
             capabilities: live,
         }
+    }
+
+    /// Whether `model` is set at launch because the Harness has no live `set_model` capability.
+    pub(crate) fn model_at_launch(&self) -> bool {
+        self.model && !self.capabilities.supports(Capability::SetModel)
+    }
+
+    /// Whether `effort` is set at launch because the Harness has no live `set_effort` capability.
+    pub(crate) fn effort_at_launch(&self) -> bool {
+        self.effort && !self.capabilities.supports(Capability::SetEffort)
     }
 
     /// Changes `chosen` as a request says, or refuses it. `known` is what the Harness has, and the
@@ -809,5 +819,52 @@ fn unsupported(message: String) -> RequestError {
         code: ErrorCode::UnsupportedOption,
         message,
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stead_harness::catalogue;
+
+    fn session_with_caps(capabilities: Capabilities) -> HarnessSession {
+        HarnessSession {
+            index: 0,
+            start: None,
+            native_id: None,
+            resumable: false,
+            continuation_key: None,
+            capabilities: Some(capabilities),
+            commands: Vec::new(),
+            suggested_reply: None,
+            model_options: None,
+            background_work: stead_protocol::thread::BackgroundWorkReport::default(),
+            last_anchor: None,
+            pending_rewind: None,
+            fork_anchor_limit: None,
+            stead_mcp: crate::database::harness_sessions::SteadMcpState::Unknown,
+            process: None,
+        }
+    }
+
+    #[test]
+    fn supported_reports_launch_only_model_and_effort_for_pi_only() {
+        let caps = Capabilities::from_iter([Capability::Streaming]);
+        let session = session_with_caps(caps);
+
+        let pi = HarnessProfile::own(catalogue::harness("pi").unwrap());
+        let pi_supported = Supported::by(&pi, Some(&session));
+        assert!(pi_supported.model_at_launch());
+        assert!(pi_supported.effort_at_launch());
+
+        let claude = HarnessProfile::own(catalogue::harness("claude").unwrap());
+        let claude_supported = Supported::by(&claude, Some(&session));
+        assert!(!claude_supported.model_at_launch());
+        assert!(!claude_supported.effort_at_launch());
+
+        let acp = HarnessProfile::own(catalogue::harness("acp").unwrap());
+        let acp_supported = Supported::by(&acp, Some(&session));
+        assert!(!acp_supported.model_at_launch());
+        assert!(!acp_supported.effort_at_launch());
     }
 }

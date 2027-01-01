@@ -31,10 +31,12 @@ mod quick_select;
 mod rows;
 mod settings;
 mod sidebar;
+pub mod statusline;
 mod streaming;
 mod subagents;
 pub mod terminal;
 mod terminal_popup;
+mod thread_options;
 mod tool_calls;
 mod usage;
 
@@ -52,7 +54,7 @@ use crate::app::{
     CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
     ThreadStatus, ViewState,
 };
-use crate::config::View;
+use crate::config::{IndicatorPosition, View};
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
 use crate::keymap::{Action, Context};
 use crate::text::{one_line, truncate, truncate_start};
@@ -229,7 +231,22 @@ struct ThreadAreas {
     /// The composer's top border.
     border: Rect,
     composer: Rect,
+    /// Declarative `[statusline]` lines directly under the composer.
+    statusline: Rect,
     status: Rect,
+}
+
+fn thread_mode_indicator(
+    view: &ViewState<'_>,
+    position: IndicatorPosition,
+) -> Option<(String, Color)> {
+    let (_, record) = view.open_thread_record()?;
+    statusline::indicator_at(
+        &view.loaded.config.mode_indicator,
+        position,
+        record.access_level,
+        record.plan_mode,
+    )
 }
 
 impl ThreadAreas {
@@ -237,15 +254,22 @@ impl ThreadAreas {
         let [edge, inner] =
             Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         let chips = &view.loaded.config.chips;
-        let composer = composer::height(
+        let prefix_mode = thread_mode_indicator(view, IndicatorPosition::ComposerPrefix);
+        let prefix_ref = prefix_mode
+            .as_ref()
+            .map(|(text, color)| (text.as_str(), *color));
+        let composer = composer::height_with_prefix(
             view.composer,
             chips,
             view.suggestion,
+            prefix_ref,
             inner.width,
             area.height,
         );
-        // The status line has a row too.
-        let room = area.height.saturating_sub(composer + 1);
+        // The status line has a row too; the declarative statusline sits right under the composer.
+        let below_composer = area.height.saturating_sub(composer + 1);
+        let statusline = statusline::height(view, below_composer);
+        let room = below_composer.saturating_sub(statusline);
         let dock = dock::height(view, area.width, room);
         let above_dock = room.saturating_sub(dock);
         let pending = pending::height(view, above_dock);
@@ -257,6 +281,7 @@ impl ThreadAreas {
             dock,
             border,
             composer,
+            statusline,
             status,
         ] = Layout::vertical([
             Constraint::Fill(1),
@@ -265,6 +290,7 @@ impl ThreadAreas {
             Constraint::Length(dock),
             Constraint::Length(1),
             Constraint::Length(composer - 1),
+            Constraint::Length(statusline),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -287,6 +313,7 @@ impl ThreadAreas {
                 ..border
             },
             composer,
+            statusline,
             status,
         }
     }
@@ -296,7 +323,10 @@ impl ThreadAreas {
 pub(crate) fn composer_text_width(view: &ViewState<'_>, size: Size) -> usize {
     let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
     // Without the edge of the conversation, which goes on beside it.
-    composer::text_width(body.unwrap_or_default().width.saturating_sub(1))
+    let area_width = body.unwrap_or_default().width.saturating_sub(1);
+    let prefix = thread_mode_indicator(view, IndicatorPosition::ComposerPrefix);
+    let prefix_ref = prefix.as_ref().map(|(text, color)| (text.as_str(), *color));
+    composer::text_width_with_prefix(area_width, prefix_ref)
 }
 
 fn whole(size: Size) -> Rect {
@@ -570,6 +600,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 pending::message_at(view, areas.pending, at)
             } else if areas.dock.contains(at) {
                 dock::hit(view, areas.dock, at)
+            } else if areas.statusline.contains(at) {
+                statusline::hit(view, areas.statusline, at).map(Hit::Statusline)
             } else if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at) && view.shows_new_thread_chips() {
@@ -707,6 +739,8 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     dock::draw(frame, view, areas.dock);
     let has_focus = view.focus == Focus::Composer;
     let label = composer_label(view);
+    let border_mode = thread_mode_indicator(view, IndicatorPosition::ComposerBorder);
+    let prefix_mode = thread_mode_indicator(view, IndicatorPosition::ComposerPrefix);
     let widget = composer::ComposerWidget {
         composer: view.composer,
         chips: &view.loaded.config.chips,
@@ -714,6 +748,12 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         // Under a popup, the cursor is the popup's.
         has_cursor: has_focus && !view.is_overlaid(),
         label: label.as_deref(),
+        border_mode: border_mode
+            .as_ref()
+            .map(|(text, color)| (text.as_str(), *color)),
+        prefix_mode: prefix_mode
+            .as_ref()
+            .map(|(text, color)| (text.as_str(), *color)),
         suggestion: view.suggestion,
     };
     composer::draw_under(frame, areas.border, areas.composer, &widget);
@@ -726,6 +766,7 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
             &view.loaded.config.chips,
         );
     }
+    statusline::draw(frame, view, areas.statusline);
     draw_status(frame, view, areas.status);
 }
 

@@ -989,7 +989,7 @@ fn billing_identity(
     let billing_account = match &profile {
         Some(profile) => profiles.billing_account(profile),
         None => match session.as_ref().and_then(|s| s.continuation_key.as_ref()) {
-            Some(key) => format!("{}:{}", key.harness, key.home_dir.display()),
+            Some(key) => key.to_string(),
             None => format!("{harness}:"),
         },
     };

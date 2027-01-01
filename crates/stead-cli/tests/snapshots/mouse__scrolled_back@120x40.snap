@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/mouse.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build                                    details   terminal   diff "
+" stead ▾                 ● local │ ≡  stead / Fix the build                                  details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │                                                                                      "
 " + New thread                A-n │                                                                                      "
@@ -20,10 +20,10 @@ source: crates/stead-cli/tests/mouse.rs
 "                                 │                                                                                      "
 "                                 │                                                                                      "
 "                                 │                                                                                      "
-"                                 │                                                                                      "
-"                                 │                                                                                      "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 "                                 │ ›                                                                                    "
+"                                 │   claude                                                                            "
+"                                 │  local   checkout                                                                    "
 "                                 │ connected · idle                                                       C-Space d quit"
 "                                 │━━ scrolled up 3 lines ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 "                                 │line 14                                                                               "

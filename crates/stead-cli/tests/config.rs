@@ -104,7 +104,7 @@ agy = { icon = "\uF1A0", color = "#4285F4" }
 
 [statusline]
 style = "chips"
-lines = [["model", "effort", "mode", "usage", "context"], ["env", "workspace"]]
+lines = [["model", "effort", "options", "mode", "usage", "context"], ["env", "workspace"]]
 
 [mode_indicator]
 position = "composer_border"

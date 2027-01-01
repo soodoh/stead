@@ -13,9 +13,11 @@ source: crates/stead-cli/tests/folding.rs
                 │ The archive test fails now and then. Fix │
                 │ it.                                      │
                 ╰──────────────────────────────────────────╯
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
 
    Worked for 38s ›
-~~~ next page ~~~
 
    The test passes now.
 
@@ -26,13 +28,9 @@ source: crates/stead-cli/tests/folding.rs
 
    Worked for 15s · 53s in all ›
 
- ╭─ Approval ─────────────────────────────── allowed once ─╮
- │ $ git commit -am 'Wait for the holder'                  │
- ╰─────────────────────────────────────────────────────────╯
-
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-   The test passes now.
-
                ╭───────────────────────────────────────────╮
                │ Also have the change reviewed, and commit │
                │ it.                                       │
@@ -45,3 +43,5 @@ source: crates/stead-cli/tests/folding.rs
  ╰─────────────────────────────────────────────────────────╯
 
    The review found nothing, and the fix is committed.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

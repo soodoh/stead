@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/dock.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                                            "
-"                                                            "
 "                                                            "
 "                                                            "
 "                                                            "
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/dock.rs
 "│ [1] Retry   [2] Continue anyway   [3] Open setup Terminal "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  1/1  Opened stead, the Project of… F1 keys "

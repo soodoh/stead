@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/thread_lifecycle.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "─ t3/issue-238 ●3 ↑2 ↓1 #42 ────────────────────────────────"
-"                                │ Now add tests            │"
-"                                │ attached: shot.png       │"
 "                                │ attached: /tmp/notes.txt │"
 "                                ╰──────────────────────────╯"
 "                                                            "
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 " ╰─────────────────────────────────────────────────────────╯"
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

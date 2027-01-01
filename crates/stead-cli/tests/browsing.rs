@@ -627,7 +627,7 @@ fn enter_opens_the_subagent_view_and_h_leaves_it() {
     assert_shows(&driver, "Reading the change.");
     assert_shows(&driver, "Check the tests");
     assert_shows(&driver, "git push");
-    assert_shows(&driver, "── via parent ──");
+    assert_shows(&driver, "── via parent ");
     assert_hides(&driver, "I will have it reviewed.");
     assert!(status(&driver).starts_with("connected · running"));
     assert!(status(&driver).ends_with("  h back"), "{}", status(&driver));
@@ -659,7 +659,7 @@ fn enter_opens_the_subagent_view_and_h_leaves_it() {
     assert_shows(&driver, "I will have it reviewed.");
 
     click_on(&mut driver, "Review the change");
-    assert_shows(&driver, "── via parent ──");
+    assert_shows(&driver, "── via parent ");
 }
 
 /// `body` as something that the Subagent does.
@@ -778,7 +778,7 @@ fn the_subagent_view_offers_what_the_live_capabilities_include() {
     driver.key(KeyCode::Esc);
     log.stream(&mut driver, [set_status("start-s", "completed")]);
     assert!(status(&driver).ends_with("  h back"), "{}", status(&driver));
-    assert_shows(&driver, "── via parent ──");
+    assert_shows(&driver, "── via parent ");
     press(&mut driver, "x");
     assert_shows(&driver, "This Subagent can't be stopped");
 }
@@ -789,7 +789,7 @@ fn the_subagent_view_offers_only_what_is_included() {
     let mut log = Log::new(&steady);
     let mut driver = open_with(&steady, &mut log, &["stop_subagent"]);
     assert!(status(&driver).ends_with("x stop · h back"));
-    assert_shows(&driver, "── via parent ──");
+    assert_shows(&driver, "── via parent ");
     press(&mut driver, "bs");
     assert!(!asked(&steady).iter().any(|body| matches!(
         body,

@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/palette.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "╭ Command Palette ─────────────────────────────────────────╮"
 "│› …project:stead harness:pi kind:subagent origin:migrated │"
 "│ Proj:stead · Harn:pi · Kind:subage… · Orig:migrat…       │"
@@ -15,9 +15,9 @@ source: crates/stead-cli/tests/palette.rs
 "                                                            "
 "                                                            "
 "                                                            "
-"                                                            "
-"                                                            "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                           "
 " stead  ● local  1/1   1 󰍪                          F1 keys "

@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/copy_mode_view.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "━━ copy mode · ?error  3 matches ━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 "Compiling crate-16 v0.0.0                                   "

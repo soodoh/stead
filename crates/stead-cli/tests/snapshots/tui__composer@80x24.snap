@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │                                              "
 " + New thread                A-n │                                              "
@@ -16,12 +16,12 @@ source: crates/stead-cli/tests/tui.rs
 "                                 │                                              "
 "                                 │                                              "
 "                                 │                                              "
-"                                 │                                              "
-"                                 │                                              "
-"─────────────────────────────────│━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-" ▶ Workflows                     │ › Fix it                                     "
-" ⇅ Pull requests                 │   Now                                        "
-" ◎ Issues                        │   a                                          "
-" ▤ Usage                         │   b                                          "
+"                                 │━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+"                                 │ › Fix it                                     "
+"─────────────────────────────────│   Now                                        "
+" ▶ Workflows                     │   a                                          "
+" ⇅ Pull requests                 │   b                                          "
+" ◎ Issues                        │   claude                                    "
+" ▤ Usage                         │  local   checkout                            "
 " ⚙ Settings                      │ connected · idle               C-Space d quit"
 " stead  ● local  1/1   1 󰍪                                              F1 keys "

@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/shell.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palet╭ Tip ─────────────────────────────────────────────────────────╮"
 " + New thread   │ Your terminal typed `∆` for Option, so A-j didn't arrive.    │"
@@ -19,9 +19,9 @@ source: crates/stead-cli/tests/shell.rs
 "                                 │                                              "
 "        ↓ 3 more threads         │                                              "
 "─────────────────────────────────│                                              "
-" ▶ Workflows                     │                                              "
-" ⇅ Pull requests                 │                                              "
-" ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-" ▤ Usage                         │ › ∆ab                                        "
+" ▶ Workflows                     │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ⇅ Pull requests                 │ › ∆ab                                        "
+" ◎ Issues                        │   claude                                    "
+" ▤ Usage                         │  local   checkout                            "
 " ⚙ Settings                      │ connected · idle               C-Space d quit"
 " stead  ● local  3/5   1 󰍪                                         ◆ 2  F1 keys "

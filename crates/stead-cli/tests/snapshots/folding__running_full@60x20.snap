@@ -13,9 +13,11 @@ source: crates/stead-cli/tests/folding.rs
 
                 ╭──────────────────────────────────────────╮
                 │ The archive test fails now and then. Fix │
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
                 │ it.                                      │
                 ╰──────────────────────────────────────────╯
-~~~ next page ~~~
 
    Thought for 7s ⌄
      The archive path removes the directory before the
@@ -26,11 +28,13 @@ source: crates/stead-cli/tests/folding.rs
      Let me read how it says that it has.
  ✓ Read crates/stead-daemon/src/archive.rs
  ✓ Read crates/stead-daemon/src/holder.rs
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  ✓ Search wait_for_exit
  ✗ $ cargo test archive
 
    The directory goes while the holder still writes to it.
-~~~ next page ~~~
 
    Thought for 3s ⌄
      Waiting for the exit event is better than a sleep.
@@ -39,15 +43,9 @@ source: crates/stead-cli/tests/folding.rs
 
    The test passes now.
 
-               ╭───────────────────────────────────────────╮
-               │ Also have the change reviewed, and commit │
-               │ it.                                       │
-               ╰───────────────────────────────────────────╯
-
- ⠋ Review the change  Waiting for Check the tests     8m 21s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- ✓ $ cargo test archive
-
    The test passes now.
 
                ╭───────────────────────────────────────────╮
@@ -60,3 +58,5 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

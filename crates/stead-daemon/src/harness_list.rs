@@ -77,17 +77,22 @@ pub fn list(
                 signs_in: adapter::signs_in(harness),
                 profiles: its_profiles
                     .iter()
-                    .map(|(profile, lookup)| HarnessProfileInfo {
-                        slug: profile.slug.clone(),
-                        name: profile.settings.name.clone(),
-                        configured: profiles.is_configured(&profile.slug),
-                        enabled: profile.settings.enabled,
-                        binary: binary(lookup),
-                        instructions: profile
-                            .settings
-                            .instructions
-                            .stead
-                            .then(stead_harness::instructions::build),
+                    .map(|(profile, lookup)| {
+                        let key = profiles.continuation_key(profile);
+                        HarnessProfileInfo {
+                            slug: profile.slug.clone(),
+                            name: profile.settings.name.clone(),
+                            configured: profiles.is_configured(&profile.slug),
+                            enabled: profile.settings.enabled,
+                            binary: binary(lookup),
+                            instructions: profile
+                                .settings
+                                .instructions
+                                .stead
+                                .then(stead_harness::instructions::build),
+                            continuation_key: Some(key.to_string()),
+                            billing_account: Some(profiles.billing_account(profile)),
+                        }
                     })
                     .collect(),
             }

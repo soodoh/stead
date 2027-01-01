@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/dock.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "                                           ╭───────────────╮"
 "                                           │ Fix the build │"
@@ -12,12 +12,12 @@ source: crates/stead-cli/tests/dock.rs
 "                                                            "
 "                                                            "
 "                                                            "
-"                                                            "
-"                                                            "
 "── Turn interrupted ────────────────────────────────────────"
 "│ The last Turn was interrupted by you.                     "
 "│ [1] Continue                                              "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " › keep my draft                                            "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                             C-Space d quit"
 " stead  ● local  1/1   1 󰍪                          F1 keys "
