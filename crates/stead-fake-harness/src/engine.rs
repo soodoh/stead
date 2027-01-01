@@ -745,7 +745,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         body
                     }
                     "get_settings" => {
-                        let model = self.model.as_ref().unwrap_or(&self.scenario.model);
+                        let model = self.effective_applied_model();
                         json!({"applied": {"model": model, "effort": self.effort}})
                     }
                     "set_permission_mode" => {
@@ -798,6 +798,53 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             }
             None => Ok(ControlOutcome::Handled),
         }
+    }
+
+    /// Resolves the model Claude would report in `get_settings`'s `applied.model`, matching
+    /// Claude's precedence: runtime `apply_flag_settings`, then `--model`, then
+    /// `ANTHROPIC_MODEL`, then `$CLAUDE_CONFIG_DIR/settings.json`'s `model`, then
+    /// `scenario.model`, mapping aliases through `scenario.initialize.models`'s `resolvedModel`.
+    fn effective_applied_model(&self) -> String {
+        if let Some(model) = &self.model {
+            return model.clone();
+        }
+        let configured = self
+            .cli
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.env
+                    .get("ANTHROPIC_MODEL")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                let dir = self.env.get("CLAUDE_CONFIG_DIR")?;
+                let bytes = std::fs::read(Path::new(dir).join("settings.json")).ok()?;
+                let json: Value = serde_json::from_slice(&bytes).ok()?;
+                json.get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| self.scenario.model.clone());
+        self.scenario
+            .initialize
+            .models
+            .iter()
+            .find_map(|entry| {
+                (entry.get("value").and_then(Value::as_str) == Some(configured.as_str()))
+                    .then(|| entry.get("resolvedModel").and_then(Value::as_str))
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or(configured)
     }
 
     fn wait_or_poll_mid_turn(

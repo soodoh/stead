@@ -686,6 +686,9 @@ fn apply_updates(
     if let Some(commands) = &updates.commands {
         harness_sessions::set_commands(tx, thread_id, commands)?;
     }
+    if let Some(models_update) = &updates.models {
+        record_session_models(tx, thread_id, models_update, profiles, now)?;
+    }
     if let Some(background_work) = &updates.background_work {
         harness_sessions::set_background_work(tx, thread_id, background_work)?;
     }
@@ -762,6 +765,64 @@ fn apply_updates(
         threads::touch_activity(tx, thread_id, now)?;
     }
     Ok(())
+}
+
+/// Persists the models reported by a live generic ACP session into `model_lists` for the
+/// running process's Harness profile. Profiles whose Harness supports `ProbeKind::Models`
+/// (Claude, pi, agy) ignore live session model lists so partial session updates never overwrite
+/// probe results, and outdated processes whose settings no longer match the profile are skipped
+/// so they never stamp the new profile settings onto an old agent's models.
+fn record_session_models(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    update: &crate::mapper::ModelsUpdate,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(());
+    };
+    let session = harness_sessions::current_optional(tx, thread_id)?;
+    let runs_with = session
+        .as_ref()
+        .and_then(|s| s.process.as_ref())
+        .and_then(|p| p.runs_with.as_ref());
+    let profile_slug = runs_with
+        .map(|rw| rw.profile.as_str())
+        .unwrap_or(thread.profile.as_str());
+    let Ok(profile) = profiles.find(profile_slug) else {
+        return Ok(());
+    };
+    if session
+        .as_ref()
+        .and_then(|s| s.continuation_key.as_ref())
+        .is_some_and(|key| key.harness != profile.harness.id)
+    {
+        return Ok(());
+    }
+    if crate::harnesses::adapter::HarnessAdapter::supports_models_probe(profile.harness) {
+        return Ok(());
+    }
+    if runs_with.is_some_and(|rw| rw.settings != profile.fingerprint()) {
+        return Ok(());
+    }
+    let fingerprint = profiles
+        .resolve(&profile)
+        .ok()
+        .map(|launch| crate::model_list::probe_fingerprint(&profile, &launch));
+    crate::database::model_lists::record_session_models(
+        tx,
+        &crate::database::model_lists::ModelListSnapshot {
+            profile: &profile.slug,
+            harness: profile.harness.id,
+            fingerprint: fingerprint.as_deref(),
+            harness_version: None,
+            models: &update.models,
+            default_model: update.default_model.as_deref(),
+            read_at: now,
+            expected_generation: None,
+        },
+    )
 }
 
 /// Whether a late `SuggestedReply` from the current process still matches the Thread's latest
@@ -4884,5 +4945,162 @@ mod tests {
                 .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn session_models_attribute_to_running_process_profile_and_skip_outdated_settings() {
+        let fixture = Fixture::new();
+        let dir = std::env::temp_dir().join(format!(
+            "stead-ingest-acp-models-{}",
+            crate::random::uuid().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("steady.toml"),
+            "[profiles.acp-a]\nharness = \"acp\"\nbinary_path = \"/bin/sh\"\n\
+             [profiles.acp-b]\nharness = \"acp\"\nbinary_path = \"/bin/sh\"\n",
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|var| (var == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = source.current();
+
+        // Start a process running `acp-a`, while the Thread's profile has already been switched to `acp-b`.
+        let holder_id = HolderId::new(random::ulid(at(1_200)).unwrap().to_string()).unwrap();
+        let session_id = NativeSessionId::new("acp-sess-1");
+        let adapter_state =
+            HarnessAdapter::without_session(profiles.find("acp-a").unwrap().harness)
+                .save_state()
+                .unwrap();
+        let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = source.current();
+                move |tx| {
+                    let mut thread = threads::get(tx, &thread_id)?.unwrap();
+                    let profile_a = profiles.find("acp-a").unwrap();
+                    thread.profile = "acp-b".to_owned();
+                    threads::set_options(tx, &thread)?;
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            protocol_version: None,
+                            pid: None,
+                            cursor: 0,
+                            state: HolderState::Running,
+                        },
+                    )?;
+                    let mut runs_with =
+                        crate::harnesses::replacement::RunsWith::of(&thread, &profile_a);
+                    runs_with.profile = "acp-a".to_owned();
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state,
+                        runs_with: Some(runs_with),
+                        stale: false,
+                        replace_now: false,
+                    };
+                    let key = profiles.continuation_key(&profile_a);
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )
+                }
+            })
+            .unwrap();
+
+        let models_a = vec![stead_harness::HarnessModel {
+            id: "agent-a-model".to_owned(),
+            name: "Agent A Model".to_owned(),
+            description: None,
+            effort_levels: None,
+            default_effort: None,
+        }];
+        let event = Event::new(EventKind::ModelsChanged {
+            models: models_a.clone(),
+            default_model: Some("agent-a-model".to_owned()),
+        });
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = source.current();
+                move |tx| record_events(tx, &thread_id, &[event], false, &profiles, at(2_000))
+            })
+            .unwrap();
+
+        // Must attribute to `acp-a` (the running process's profile), NOT `acp-b` (the Thread's new profile).
+        let row_a = fixture
+            .database
+            .read(|conn| crate::database::model_lists::get(conn, "acp-a"))
+            .unwrap();
+        let row_b = fixture
+            .database
+            .read(|conn| crate::database::model_lists::get(conn, "acp-b"))
+            .unwrap();
+        assert_eq!(
+            row_a.as_ref().and_then(|r| r.models.as_ref()),
+            Some(&models_a)
+        );
+        assert!(
+            row_b.is_none(),
+            "old acp-a process must not overwrite acp-b's model list: {row_b:?}"
+        );
+
+        // If `runs_with.settings` no longer matches `acp-a`'s current settings (outdated process),
+        // late `ModelsChanged` must NOT overwrite `acp-a`'s cache with the new fingerprint.
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = source.current();
+                move |tx| {
+                    let session = harness_sessions::current(tx, &thread_id)?;
+                    let mut runs_with = session.process.unwrap().runs_with.unwrap();
+                    runs_with.settings = "outdated-fingerprint".to_owned();
+                    harness_sessions::set_runs_with(tx, &thread_id, &runs_with)?;
+                    let stale_event = Event::new(EventKind::ModelsChanged {
+                        models: vec![stead_harness::HarnessModel {
+                            id: "stale-model".to_owned(),
+                            name: "Stale".to_owned(),
+                            description: None,
+                            effort_levels: None,
+                            default_effort: None,
+                        }],
+                        default_model: Some("stale-model".to_owned()),
+                    });
+                    record_events(tx, &thread_id, &[stale_event], false, &profiles, at(2_500))
+                }
+            })
+            .unwrap();
+
+        let row_a_after = fixture
+            .database
+            .read(|conn| crate::database::model_lists::get(conn, "acp-a"))
+            .unwrap();
+        assert_eq!(
+            row_a_after.as_ref().and_then(|r| r.models.as_ref()),
+            Some(&models_a),
+            "outdated process must not overwrite acp-a's model list"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

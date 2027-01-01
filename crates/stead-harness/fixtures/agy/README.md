@@ -32,3 +32,6 @@ SSE server with no account or credentials. `1.6.4/<scenario>.events.jsonl` pins 
 
 `1.6.4/home/` holds the transcript that agy wrote for the session of `subagents`. Its ids are numbered
 on their own, because the scrubber numbers each file by itself.
+
+`1.6.4/models.txt` holds the piped stdout of `agy models` from `agy` 1.6.4, used by the model-list
+probe parser tests.

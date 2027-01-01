@@ -27,8 +27,8 @@ use stead_harness::{
     BackgroundWorkKind as HarnessBackgroundWorkKind,
     BackgroundWorkReport as HarnessBackgroundWorkReport, Capabilities, Capability, Command,
     CommandBody, CommandId, ContentBlock, Cost, Event, EventKind, HarnessCommand as LiveCommand,
-    HarnessCommandKind as LiveCommandKind, MessageId, NativeSessionId, NoticeLevel, PlanContent,
-    ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
+    HarnessCommandKind as LiveCommandKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel,
+    PlanContent, ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
     TodoItem as HarnessTodoItem, TodoStatus as HarnessTodoStatus, ToolCallId, ToolCallStatus,
     ToolKind, TurnCause as HarnessTurnCause, TurnOutcome, WithdrawalOutcome,
 };
@@ -598,6 +598,16 @@ pub struct Resent {
     pub item_id: Option<ItemId>,
 }
 
+/// A live model list update reported by a generic ACP session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelsUpdate {
+    /// Every model the session offers, in the Harness's order.
+    pub models: Vec<HarnessModel>,
+    /// The agent's default model id, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
 /// Non-log Thread and session state updates produced while mapping an event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StateUpdates {
@@ -616,6 +626,9 @@ pub struct StateUpdates {
     /// Live commands/skills advertised by the Harness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<HarnessCommand>>,
+    /// Live models list reported by a generic ACP session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<ModelsUpdate>,
     /// The model options that the Harness says it offers, and what that answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_options: Option<ModelOptionsUpdate>,
@@ -690,6 +703,7 @@ impl StateUpdates {
             && self.mode.is_none()
             && self.model.is_none()
             && self.commands.is_none()
+            && self.models.is_none()
             && self.model_options.is_none()
             && self.background_work.is_none()
             && self.usage_limit.is_none()
@@ -2057,6 +2071,17 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.updates.commands = Some(commands.iter().map(wire_command).collect());
                 }
             }
+            EventKind::ModelsChanged {
+                models,
+                default_model,
+            } => {
+                if self.event.scope.is_none() {
+                    self.updates.models = Some(ModelsUpdate {
+                        models: models.clone(),
+                        default_model: default_model.clone(),
+                    });
+                }
+            }
             EventKind::ModelOptionsChanged { options } => {
                 // Until the Harness has answered a change of model, nobody knows which model they are
                 // of. The report after the answer is the new one's.
@@ -2166,6 +2191,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             | EventKind::ModelChanged { .. }
             | EventKind::ModelOptionsChanged { .. }
             | EventKind::CommandsChanged { .. }
+            | EventKind::ModelsChanged { .. }
             | EventKind::BackgroundWorkChanged { .. }
             | EventKind::TitleChanged { .. }
             | EventKind::SuggestedReply { .. }

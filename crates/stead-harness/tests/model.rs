@@ -12,9 +12,10 @@ use stead_harness::capabilities::{
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
-    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
-    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
-    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId,
+    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
@@ -1521,7 +1522,11 @@ fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
         },
         json!({ "cwd": "/tmp", "model": "haiku", "prompt": "Write a title" }),
     );
-    for (probe, expected) in [(ProbeKind::Version, "version"), (ProbeKind::Usage, "usage")] {
+    for (probe, expected) in [
+        (ProbeKind::Version, "version"),
+        (ProbeKind::Usage, "usage"),
+        (ProbeKind::Models, "models"),
+    ] {
         assert_json_roundtrip(
             &ProbeLaunchRequest {
                 cwd: PathBuf::from("/tmp"),
@@ -1559,6 +1564,47 @@ fn probe_reports_roundtrip() {
         json!({
             "type": "usage",
             "windows": [{ "name": "Weekly", "used_percent": 40, "resets_at": 5 }]
+        }),
+    );
+    let model = HarnessModel {
+        id: "opus".to_owned(),
+        name: "Opus".to_owned(),
+        description: Some("Opus 5.5".to_owned()),
+        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+        default_effort: Some("high".to_owned()),
+    };
+    assert_json_roundtrip(
+        &ProbeReport::Models {
+            models: vec![model.clone()],
+            default_model: Some("opus".to_owned()),
+        },
+        json!({
+            "type": "models",
+            "models": [{
+                "id": "opus",
+                "name": "Opus",
+                "description": "Opus 5.5",
+                "effort_levels": ["low", "high"],
+                "default_effort": "high"
+            }],
+            "default_model": "opus"
+        }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::ModelsChanged {
+            models: vec![model],
+            default_model: Some("opus".to_owned()),
+        }),
+        json!({
+            "type": "models_changed",
+            "models": [{
+                "id": "opus",
+                "name": "Opus",
+                "description": "Opus 5.5",
+                "effort_levels": ["low", "high"],
+                "default_effort": "high"
+            }],
+            "default_model": "opus"
         }),
     );
 }

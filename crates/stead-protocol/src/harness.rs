@@ -1,6 +1,7 @@
 //! The Harnesses that Steady knows, in the answer to a
-//! [`harness_list`](crate::request::RequestBody::HarnessList): which are installed, and the
-//! Harness profiles of each.
+//! [`harness_list`](crate::request::RequestBody::HarnessList): which are installed, the
+//! Harness profiles of each, and the models of a profile in the answer to a
+//! [`model_list`](crate::request::RequestBody::ModelList).
 
 use serde::{Deserialize, Serialize};
 
@@ -71,4 +72,65 @@ pub enum HarnessBinary {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         looked_for: Option<String>,
     },
+}
+
+/// A model that a Harness profile offers, in the answer to a
+/// [`model_list`](crate::request::RequestBody::ModelList).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ModelInfo {
+    /// The Harness's id for the model, passed in `thread_create` and `thread_set_options`.
+    pub id: String,
+    /// What people call it.
+    pub name: String,
+    /// What the Harness says about it, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The effort levels the model takes, in order, if known. Empty means the model takes no
+    /// effort level; omitted means Steady doesn't know which levels it takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
+    /// The effort level the model uses by default, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    /// Whether the profile's `hidden_models` hides this model.
+    pub hidden: bool,
+    /// Whether the profile's `favorite_models` marks this model as a favourite.
+    pub favorite: bool,
+    /// Whether this model comes from the profile's `custom_models`.
+    pub custom: bool,
+}
+
+/// Why Steady has no model list for a profile, why the latest read failed, or why a generic ACP
+/// list predates the profile's current settings.
+///
+/// Later work may add reasons, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ModelListReason {
+    /// Generic ACP profiles only learn their models from an open session, and none has
+    /// reported a list yet.
+    NoSessionYet,
+    /// Generic ACP profiles cannot be probed without opening a session, so the stored list
+    /// predates a settings change or sign-in and stays in place until a new session opens.
+    Stale,
+    /// The profile can't be probed right now (for example its binary is missing or one of its
+    /// secrets isn't set).
+    ProfileUnavailable,
+    /// Reading the list from the Harness failed.
+    ReadFailed,
+    /// Reading the list from the Harness took too long and was stopped.
+    TimedOut,
+}
+
+/// Why Steady has no list, why the latest read failed, or why a generic ACP list is stale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ModelListError {
+    /// Machine-readable reason.
+    pub reason: ModelListReason,
+    /// Human-readable explanation, with no secrets or raw Harness output.
+    pub message: String,
 }

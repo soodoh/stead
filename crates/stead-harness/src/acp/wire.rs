@@ -105,9 +105,18 @@ pub(super) struct Opened {
     pub(super) options: Vec<ConfigOption>,
     /// The mode and all there are, where v1 has them apart from the options.
     pub(super) modes: Option<(String, Vec<String>)>,
-    /// The model, where a v1 agent has it apart from the options.
-    pub(super) model: Option<String>,
+    /// The current model and every available model, where a v1 agent has them apart from the
+    /// options.
+    pub(super) models: Option<(String, Vec<ConfigOptionValue>)>,
     pub(super) commands: Vec<HarnessCommand>,
+}
+
+/// One selectable value of a [`ConfigOption`] or legacy v1 model list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConfigOptionValue {
+    pub(super) value: String,
+    pub(super) name: Option<String>,
+    pub(super) description: Option<String>,
 }
 
 /// A config option for one of the settings that Stead knows.
@@ -115,7 +124,7 @@ pub(super) struct ConfigOption {
     pub(super) id: String,
     pub(super) setting: Setting,
     pub(super) current: String,
-    pub(super) values: Vec<String>,
+    pub(super) values: Vec<ConfigOptionValue>,
 }
 
 /// The answer to a prompt.
@@ -543,12 +552,29 @@ pub(super) fn config_options<T: Serialize>(
                 Some(group) => group.iter().collect(),
                 None => vec![value],
             });
-            let values = values.filter_map(|value| value["value"].as_str());
+            let values = values.filter_map(|value| {
+                let id = value["value"].as_str()?.to_owned();
+                let name = value["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let description = value["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(ConfigOptionValue {
+                    value: id,
+                    name,
+                    description,
+                })
+            });
             known.push(ConfigOption {
                 id,
                 setting,
                 current,
-                values: values.map(str::to_owned).collect(),
+                values: values.collect(),
             });
         }
     }

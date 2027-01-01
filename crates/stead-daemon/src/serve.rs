@@ -33,6 +33,7 @@ use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::mcp::McpServer;
+use crate::model_list::{self, ModelLists};
 use crate::notifications::clicks::ClickRouter;
 use crate::notifications::sink::{self, BackendStatus, MakeSinks, Sink};
 use crate::notifications::{self, FactListener};
@@ -138,6 +139,8 @@ pub struct Options {
     pub attachment_sweep_tick: Duration,
     /// Maximum runtime of one text-generation invocation.
     pub text_generation_timeout: Duration,
+    /// Maximum runtime of one `model_list` probe (including its version check).
+    pub model_list_timeout: Duration,
     /// Whether automatic Turn 1 title generation and refinement are enabled. Production
     /// (`Options::default()`) leaves this `true` so `steady.toml` decides; in-process tests that
     /// don't exercise titling set it to `false`.
@@ -166,6 +169,7 @@ impl Default for Options {
             worktree_cleanup_tick: worktrees::cleanup::DEFAULT_CLEANUP_TICK,
             attachment_sweep_tick: attachments::DEFAULT_SWEEP_TICK,
             text_generation_timeout: text_generation::DEFAULT_TIMEOUT,
+            model_list_timeout: model_list::DEFAULT_TIMEOUT,
             auto_titles: true,
         }
     }
@@ -995,6 +999,13 @@ impl Recovery for Steady {
             view_activity: Arc::clone(&self.view_activity),
             clicks: Arc::clone(&self.clicks),
             profiles: self.profiles(),
+            model_lists: Arc::new(ModelLists::new(
+                Arc::clone(database),
+                self.profiles(),
+                Arc::clone(&self.upgrader),
+                Arc::clone(&self.options.clock),
+                self.options.model_list_timeout,
+            )),
             diagnostics: Arc::new(Diagnostics {
                 build: self.options.build.clone(),
                 paths: self.paths.clone(),

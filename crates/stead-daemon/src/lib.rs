@@ -30,6 +30,7 @@
 //! - [`quota`]: multi-source quota collection and staleness tracking;
 //! - [`profile`]: the Harness profiles;
 //! - [`harness_list`]: which Harnesses are installed, and in which version;
+//! - [`model_list`]: cached models and effort levels per Harness profile;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`handoff`]: starting a Harness session where another can't go on;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
@@ -73,6 +74,7 @@ pub mod logging;
 pub mod mapper;
 pub mod mcp;
 pub mod migration;
+pub mod model_list;
 pub mod model_options;
 pub mod needs_you;
 pub mod notifications;

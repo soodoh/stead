@@ -154,7 +154,6 @@ impl CliOptions {
             let arg = &args[i];
             if arg == "--version" || arg == "-v" {
                 opts.show_version = true;
-                return Ok(opts);
             } else if arg == "-p" || arg == "--print" {
                 opts.print_mode = true;
             } else if arg == "--include-partial-messages" {

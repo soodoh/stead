@@ -11,8 +11,9 @@ use stead_harness::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, St
 use stead_harness::capabilities::{AccessLevel, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Anchor, Cost, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel,
+    ReasoningId, SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
@@ -242,6 +243,198 @@ fn the_version_probe_runs_pi_version_and_reads_its_answer() {
     assert!(matches!(
         adapter.probe_launch_spec(&probe(ProbeKind::Usage)),
         Err(LaunchError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn the_models_probe_uses_rpc_without_session_and_applies_pi_effort_rules() {
+    let adapter = PiAdapter::new(new_session());
+    let spec = adapter
+        .probe_launch_spec(&ProbeLaunchRequest {
+            cwd: "/tmp".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile {
+                binary: Some("/opt/pi".into()),
+                extra_args: vec!["--extension".to_owned(), "custom.ts".to_owned()],
+                env: [("FOO".to_owned(), "bar".to_owned())].into(),
+                home_dir: Some("/homes/pi".into()),
+                ..LaunchProfile::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(spec.binary, PathBuf::from("/opt/pi"));
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["PI_CODING_AGENT_DIR"], "/homes/pi");
+    assert!(spec.state_files.is_empty());
+    assert_eq!(
+        spec.args,
+        [
+            "--extension",
+            "custom.ts",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-tools",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+        ]
+    );
+
+    let stdin = String::from_utf8(adapter.probe_stdin(ProbeKind::Models)).unwrap();
+    let cmds: Vec<Value> = stdin
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(cmds[0]["type"], "get_available_models");
+    assert_eq!(cmds[1]["type"], "get_state");
+
+    let recorded = include_bytes!("../fixtures/pi/1.10.0/models.json");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter.parse_probe(ProbeKind::Models, recorded).unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model, None);
+    let by_id = |id: &str| -> &HarnessModel {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {models:?}"))
+    };
+    // reasoning: false -> only ["off"]
+    assert_eq!(
+        by_id("openai/gpt-4.1").effort_levels,
+        Some(vec!["off".to_owned()])
+    );
+    assert_eq!(
+        by_id("openai/gpt-4.1").default_effort.as_deref(),
+        Some("off")
+    );
+    // reasoning: true, no thinkingLevelMap -> off..=high (no xhigh/max)
+    assert_eq!(
+        by_id("anthropic/claude-haiku-4-5").effort_levels,
+        Some(vec![
+            "off".to_owned(),
+            "minimal".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+        ])
+    );
+    assert_eq!(
+        by_id("anthropic/claude-haiku-4-5")
+            .default_effort
+            .as_deref(),
+        Some("medium")
+    );
+    // off: null excluded; xhigh & max included via thinkingLevelMap
+    assert_eq!(
+        by_id("anthropic/claude-fable-5").effort_levels,
+        Some(vec![
+            "minimal".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+    // minimal: null excluded; xhigh & max included
+    assert_eq!(
+        by_id("anthropic/claude-haiku-5-5").effort_levels,
+        Some(vec![
+            "off".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+    // only max mapped -> includes max, excludes xhigh
+    assert_eq!(
+        by_id("anthropic/claude-opus-4-6").effort_levels,
+        Some(vec![
+            "off".to_owned(),
+            "minimal".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+    // both off: null and minimal: null excluded -> low..=max
+    assert_eq!(
+        by_id("anthropic/claude-opus-5-5").effort_levels,
+        Some(vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+
+    // Combined NDJSON with `get_state` supplies default_model and clamps configured thinkingLevel.
+    let compact: Value = serde_json::from_slice(recorded).unwrap();
+    let state = json!({
+        "id": "stead-state",
+        "type": "response",
+        "command": "get_state",
+        "success": true,
+        "data": {
+            "model": { "id": "claude-opus-5-5", "provider": "anthropic", "reasoning": true },
+            "thinkingLevel": "xhigh",
+        }
+    });
+    let combined = format!("{compact}\n{state}\n");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter
+        .parse_probe(ProbeKind::Models, combined.as_bytes())
+        .unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model.as_deref(), Some("anthropic/claude-opus-5-5"));
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "anthropic/claude-opus-5-5")
+            .unwrap()
+            .default_effort
+            .as_deref(),
+        Some("xhigh")
+    );
+    // Model without xhigh clamps xhigh -> max (if present) or down to high.
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "anthropic/claude-haiku-4-5")
+            .unwrap()
+            .default_effort
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "openai/gpt-4.1")
+            .unwrap()
+            .default_effort
+            .as_deref(),
+        Some("off")
+    );
+
+    let failed = br#"{"id":"stead-models","type":"response","command":"get_available_models","success":false,"error":"boom"}"#;
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Models, failed),
+        Err(OutputError::Failed(_))
     ));
 }
 

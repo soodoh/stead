@@ -7137,6 +7137,7 @@ impl Adapter for AgyAdapter {
                 })
                 .ok_or_else(|| OutputError::Malformed("it has no version".to_owned())),
             ProbeKind::Usage => launch::parse_usage(stdout),
+            ProbeKind::Models => launch::parse_models(stdout),
         }
     }
 
