@@ -421,13 +421,15 @@ fn record_events_with_checkpoints(
                 }
             )
         });
-        let turn_finished = mapped.entries.iter().any(|entry| {
+        let turn_completed = mapped.entries.iter().any(|entry| {
             matches!(
                 entry.body,
                 EntryBody::Create {
                     item: Item {
                         scope: None,
-                        kind: ItemKind::TurnFinished { .. },
+                        kind: ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Completed,
+                        },
                         ..
                     }
                 }
@@ -471,7 +473,7 @@ fn record_events_with_checkpoints(
             entries_appended = true;
             is_record_changed = true;
         }
-        if turn_finished
+        if turn_completed
             && harness_sessions::stead_mcp(tx, thread_id)? == SteadMcpState::Pending
             && record_stead_mcp_unavailable(
                 tx,

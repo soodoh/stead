@@ -939,12 +939,18 @@ mod tests {
 
     impl FakeHolder {
         fn bind() -> (Self, UnixListener) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            // Keep the directory and socket names short so `UnixListener::bind` stays under
+            // macOS's 104-byte `SUN_LEN` even when `TMPDIR` is a long `/var/folders/...` path.
             let dir = std::env::temp_dir().join(format!(
-                "stead-shim-test-{}",
-                crate::random::uuid().unwrap()
+                "sm-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let socket = dir.join("h.sock");
+            let socket = dir.join("s");
             let listener = UnixListener::bind(&socket).unwrap();
             (Self { socket, dir }, listener)
         }
