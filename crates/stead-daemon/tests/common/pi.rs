@@ -28,7 +28,8 @@ impl FakePi {
         write_script(
             &home.claude().with_file_name("pi"),
             &format!(
-                r#"echo "$PPID $*" >> "{dir}/launches"
+                r#"env > "{dir}/env"
+echo "$PPID $*" >> "{dir}/launches"
 exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
                 dir = dir.display(),
                 binary = binary.display(),
@@ -60,6 +61,15 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
                 (pid.parse().unwrap(), args.to_owned())
             })
             .collect()
+    }
+
+    /// A variable of the environment that the last launch had.
+    pub fn env(&self, name: &str) -> Option<String> {
+        let env = fs::read_to_string(self.dir.join("env")).unwrap();
+        let mut values = env
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+        values.next().map(str::to_owned)
     }
 
     /// Whether it has been sent anything with `text` in it, which can be asked while it is

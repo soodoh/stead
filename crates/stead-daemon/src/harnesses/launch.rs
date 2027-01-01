@@ -554,7 +554,12 @@ fn prepare(
             .current()
             .get::<crate::settings::sections::Harness>()
             .oom_score_adj;
-        let mut spawn = spawn_spec(launch, home_dir.as_deref())?;
+        let mut spawn = spawn_spec(
+            launch,
+            home_dir.as_deref(),
+            home_variable(profile.harness),
+            profiles.variables(),
+        )?;
         if oom_score_adj > 0 {
             spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
         }
@@ -679,7 +684,14 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
     };
     HarnessAdapter::without_session(profile.harness)
         .sign_in_launch_spec(&request)
-        .and_then(|launch| spawn_spec(launch, request.profile.home_dir.as_deref()))
+        .and_then(|launch| {
+            spawn_spec(
+                launch,
+                request.profile.home_dir.as_deref(),
+                home_variable(profile.harness),
+                profiles.variables(),
+            )
+        })
         .map_err(|error| {
             RequestError::new(
                 match error {
@@ -756,9 +768,21 @@ pub(crate) fn direct_command(
     Ok(command)
 }
 
+fn home_variable(harness: &Harness) -> Option<&'static str> {
+    harness.home.as_ref().and_then(|home| home.variable)
+}
+
 /// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
-/// `home_dir` before returning so the Harness starts with the settings it expects.
-fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, LaunchError> {
+/// `home_dir` before returning so the Harness starts with the settings it expects, forwards
+/// non-empty UTF-8 `HOME` (and `home_var`, when set) from `variables` unless `launch.env` already
+/// overrides it, and removes `home_var` when neither `launch.env` nor `variables` supplies a
+/// non-empty value so ambient runner env cannot diverge from `Profiles::home_dir`.
+fn spawn_spec(
+    launch: LaunchSpec,
+    home_dir: Option<&Path>,
+    home_var: Option<&str>,
+    variables: &Variables,
+) -> Result<SpawnSpec, LaunchError> {
     let LaunchSpec {
         binary,
         args,
@@ -775,6 +799,24 @@ fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, 
         .map(|&key| key.to_owned())
         .collect();
     spawn.env = env;
+    if let Some(home) = variables("HOME")
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.to_str().map(str::to_owned))
+    {
+        spawn.env.entry("HOME".to_owned()).or_insert(home);
+    }
+    if let Some(var) = home_var
+        && !spawn.env.contains_key(var)
+    {
+        match variables(var).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                if let Some(value) = value.to_str() {
+                    spawn.env.insert(var.to_owned(), value.to_owned());
+                }
+            }
+            None => spawn.env_remove.push(var.to_owned()),
+        }
+    }
     Ok(spawn)
 }
 
@@ -1685,6 +1727,10 @@ mod tests {
         );
     }
 
+    fn empty_variables() -> Variables {
+        std::sync::Arc::new(|_| None)
+    }
+
     #[test]
     fn a_holder_runs_what_the_adapter_asked_for_without_multiplexer_vars() {
         let mut launch = LaunchSpec::new("claude", "/repo");
@@ -1693,7 +1739,7 @@ mod tests {
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/home/claude".to_owned());
         assert_eq!(
-            spawn_spec(launch, None),
+            spawn_spec(launch, None, Some("CLAUDE_CONFIG_DIR"), &empty_variables()),
             Ok(SpawnSpec::new("claude", "/repo")
                 .args(["-p", "--verbose"])
                 .env_remove("TMUX")
@@ -1707,6 +1753,133 @@ mod tests {
                 .env_remove("STY")
                 .env("CLAUDE_CONFIG_DIR", "/home/claude"))
         );
+    }
+
+    #[test]
+    fn spawn_spec_isolates_home_and_removes_unset_home_var() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let vars: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("/scratch/user".into()),
+            "PATH" => Some("/scratch/bin".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("claude", "/repo"),
+            None,
+            Some("CLAUDE_CONFIG_DIR"),
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.env.get("HOME").map(String::as_str),
+            Some("/scratch/user")
+        );
+        assert!(!spec.env.contains_key("PATH"));
+        assert!(spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
+
+        // Explicit `launch.env` overrides keep both `HOME` and `home_var`.
+        let mut overridden = LaunchSpec::new("claude", "/repo");
+        overridden
+            .env
+            .insert("HOME".to_owned(), "/custom/home".to_owned());
+        overridden
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
+        let spec = spawn_spec(overridden, None, Some("CLAUDE_CONFIG_DIR"), &vars).unwrap();
+        assert_eq!(
+            spec.env.get("HOME").map(String::as_str),
+            Some("/custom/home")
+        );
+        assert_eq!(
+            spec.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/custom/claude")
+        );
+        assert!(!spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
+
+        // Explicit empty `home_var` in `launch.env` is passed through without removal.
+        let mut cleared = LaunchSpec::new("claude", "/repo");
+        cleared
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        let spec = spawn_spec(cleared, None, Some("CLAUDE_CONFIG_DIR"), &vars).unwrap();
+        assert_eq!(
+            spec.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("")
+        );
+        assert!(!spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
+
+        // Non-empty `home_var` in `variables` is forwarded (when UTF-8) instead of relying on
+        // process inheritance, and non-UTF-8 values are left to be inherited verbatim.
+        let host_vars: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("/host/user".into()),
+            "PI_CODING_AGENT_DIR" => Some("/host/pi".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &host_vars,
+        )
+        .unwrap();
+        assert_eq!(spec.env.get("HOME").map(String::as_str), Some("/host/user"));
+        assert_eq!(
+            spec.env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some("/host/pi")
+        );
+        assert!(
+            !spec
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        let non_utf8_home_var: Variables = std::sync::Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &non_utf8_home_var,
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("PI_CODING_AGENT_DIR"));
+        assert!(
+            !spec
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        // Empty `home_var` in `variables` is removed, and empty or non-UTF-8 `HOME` is skipped.
+        let empty_and_non_utf8: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            "PI_CODING_AGENT_DIR" => Some("".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &empty_and_non_utf8,
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("HOME"));
+        assert!(
+            spec.env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        let empty_home: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(LaunchSpec::new("pi", "/repo"), None, None, &empty_home).unwrap();
+        assert!(!spec.env.contains_key("HOME"));
     }
 
     #[test]
@@ -1741,7 +1914,8 @@ mod tests {
         missing_home
             .home_files
             .push(HomeFile::utf8("antigravity-cli/settings.json", "{}"));
-        assert!(spawn_spec(missing_home, None).is_err());
+        let empty_vars = empty_variables();
+        assert!(spawn_spec(missing_home, None, None, &empty_vars).is_err());
 
         for bad in [
             "../escape.json",
@@ -1752,7 +1926,7 @@ mod tests {
             let mut spec = LaunchSpec::new("agy", "/repo");
             spec.home_files.push(HomeFile::utf8(bad, "{}"));
             assert!(
-                spawn_spec(spec, Some(&home)).is_err(),
+                spawn_spec(spec, Some(&home), None, &empty_vars).is_err(),
                 "expected rejection for {bad:?}"
             );
         }
@@ -1779,7 +1953,8 @@ mod tests {
             )
             .with_mode(0o600),
         );
-        spawn_spec(spec.clone(), Some(&home)).unwrap();
+        let empty_vars = empty_variables();
+        spawn_spec(spec.clone(), Some(&home), None, &empty_vars).unwrap();
         let merged: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(
             merged,
@@ -1796,7 +1971,7 @@ mod tests {
 
         // Malformed existing JSON fails instead of clobbering user settings.
         fs::write(&target, "{not json").unwrap();
-        assert!(spawn_spec(spec, Some(&home)).is_err());
+        assert!(spawn_spec(spec, Some(&home), None, &empty_vars).is_err());
 
         // Switching auth mode with null merge-patch keys clears stale modelProvider and emptied gcp.
         fs::write(
@@ -1812,7 +1987,7 @@ mod tests {
             )
             .with_mode(0o600),
         );
-        spawn_spec(switched.clone(), Some(&home)).unwrap();
+        spawn_spec(switched.clone(), Some(&home), None, &empty_vars).unwrap();
         let cleared: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(
             cleared,
@@ -1825,7 +2000,7 @@ mod tests {
         // Creating a new file strips nulls cleanly.
         let fresh_home =
             std::env::temp_dir().join(format!("stead-home-fresh-{}", random::uuid().unwrap()));
-        spawn_spec(switched.clone(), Some(&fresh_home)).unwrap();
+        spawn_spec(switched.clone(), Some(&fresh_home), None, &empty_vars).unwrap();
         let fresh: Value = serde_json::from_str(
             &fs::read_to_string(fresh_home.join("antigravity-cli/settings.json")).unwrap(),
         )
@@ -1842,7 +2017,7 @@ mod tests {
         let real_target = linked_home.join("real/settings.json");
         fs::create_dir_all(link_path.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
-        spawn_spec(switched, Some(&linked_home)).unwrap();
+        spawn_spec(switched, Some(&linked_home), None, &empty_vars).unwrap();
         assert!(
             fs::symlink_metadata(&link_path)
                 .unwrap()

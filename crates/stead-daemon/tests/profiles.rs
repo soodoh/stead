@@ -12,6 +12,7 @@ use std::time::Duration;
 use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, says, session_after, shape, turns,
 };
+use common::pi::{FakePi, pi_scenario};
 use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
@@ -1742,4 +1743,130 @@ fn untested_harness_notice_is_shown_once_per_profile_and_harness_while_running_n
     let items = changed.wait_for_turns(1);
     assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
     assert_eq!(warnings(&items), [expected_gemini]);
+}
+
+/// Runs `test_name` in a child copy of this test binary with ambient harness home variables set,
+/// returning `true` when already inside that child.
+fn in_ambient_harness_env(test_name: &str) -> bool {
+    const SENTINEL: &str = "STEAD_TEST_AMBIENT_HARNESS_ENV";
+    if std::env::var_os(SENTINEL).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(SENTINEL, "1")
+        .env("CLAUDE_CONFIG_DIR", "/ambient/claude")
+        .env("PI_CODING_AGENT_DIR", "/ambient/pi")
+        .output()
+        .expect("re-exec test with ambient harness env vars");
+    assert!(
+        output.status.success(),
+        "ambient-env child for {test_name} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
+fn assert_harness_home_isolation(
+    test_name: &str,
+    slug: &str,
+    home_var: &str,
+    ambient_value: &str,
+    home: &Home,
+    env: impl Fn(&str) -> Option<String>,
+) {
+    let host_home = std::env::var("HOME").ok();
+    assert_eq!(std::env::var(home_var).as_deref(), Ok(ambient_value));
+
+    let expected_home = home.root().join("user");
+    let _steady = home.start(options(home));
+
+    // Default implicit profile isolates HOME to `<root>/user` and strips ambient `home_var`.
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile(slug)));
+    thread.send("Default");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(1)),
+        [TurnOutcome::Completed],
+        "{test_name}"
+    );
+    let observed_home = env("HOME");
+    assert_eq!(observed_home.as_deref(), expected_home.to_str());
+    assert_ne!(observed_home, host_home);
+    assert_eq!(env(home_var), None);
+
+    // Explicit `[profiles.<slug>.env] HOME` overrides HOME while ambient `home_var` stays
+    // stripped.
+    let custom_home = home.root().join("custom-home");
+    reconfigure(
+        home,
+        &format!(
+            "[profiles.{slug}.env]\nHOME = \"{}\"\n",
+            custom_home.display()
+        ),
+    );
+    home.wait_for_no_process();
+    thread.send("Override HOME");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(2)),
+        [TurnOutcome::Completed; 2]
+    );
+    assert_eq!(env("HOME").as_deref(), custom_home.to_str());
+    assert_eq!(env(home_var), None);
+
+    // Explicit `[profiles.<slug>] home` sets `home_var` while keeping explicit `HOME`.
+    let custom_harness_home = home.root().join(format!("custom-{slug}"));
+    reconfigure(
+        home,
+        &format!(
+            "[profiles.{slug}]\nhome = \"{}\"\n\n[profiles.{slug}.env]\nHOME = \"{}\"\n",
+            custom_harness_home.display(),
+            custom_home.display()
+        ),
+    );
+    home.wait_for_no_process();
+    thread.send("Override both");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(3)),
+        [TurnOutcome::Completed; 3]
+    );
+    assert_eq!(env("HOME").as_deref(), custom_home.to_str());
+    assert_eq!(env(home_var).as_deref(), custom_harness_home.to_str());
+}
+
+#[test]
+fn fake_claude_isolates_home_and_honors_profile_overrides() {
+    let test_name = "fake_claude_isolates_home_and_honors_profile_overrides";
+    if !in_ambient_harness_env(test_name) {
+        return;
+    }
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One", "Two", "Three"]));
+    assert_harness_home_isolation(
+        test_name,
+        "claude",
+        "CLAUDE_CONFIG_DIR",
+        "/ambient/claude",
+        &home,
+        |name| claude.env(name),
+    );
+}
+
+#[test]
+fn fake_pi_isolates_home_and_honors_profile_overrides() {
+    let test_name = "fake_pi_isolates_home_and_honors_profile_overrides";
+    if !in_ambient_harness_env(test_name) {
+        return;
+    }
+    let home = Home::new();
+    let pi = FakePi::install(&home, &pi_scenario(&["One", "Two", "Three"]));
+    assert_harness_home_isolation(
+        test_name,
+        "pi",
+        "PI_CODING_AGENT_DIR",
+        "/ambient/pi",
+        &home,
+        |name| pi.env(name),
+    );
 }
