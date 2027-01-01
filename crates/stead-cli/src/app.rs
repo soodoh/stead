@@ -2765,6 +2765,7 @@ impl App {
                 let known = self.popover.known.clone();
                 self.composer_mut().chipify_before_cursor(&known);
                 self.composer_mut().newline();
+                self.after_question_composer_edit();
             }
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext

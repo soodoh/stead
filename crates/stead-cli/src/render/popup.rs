@@ -32,7 +32,7 @@ const KEYS_WIDTH: usize = 24;
 
 /// The help for `of` over `area`: its lines, and where its popup goes.
 fn help_layout(view: &ViewState<'_>, of: Context, area: Rect) -> (Vec<Line<'static>>, Rect) {
-    let lines = help(view, of, area.width.min(WIDTH).saturating_sub(2));
+    let lines = help(view, of, area);
     let outer = frame_of(area, lines.len());
     (lines, outer)
 }
@@ -403,8 +403,9 @@ pub(super) fn help_max_scroll(view: &ViewState<'_>, of: Context, area: Rect) -> 
     lines.len().saturating_sub(inside(outer).height.into())
 }
 
-/// The keys that work in `of`, as lines `width` wide.
-fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
+/// The keys that work in `of`, formatted for a popup over `area`.
+fn help(view: &ViewState<'_>, of: Context, area: Rect) -> Vec<Line<'static>> {
+    let width = area.width.min(WIDTH).saturating_sub(2);
     // Steady can't restart an ephemeral Terminal, which a popup's is.
     let restart = view
         .terminal_popup
@@ -421,7 +422,22 @@ fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
             Mode::Copy(_) => ("copy mode".to_owned(), copy_mode::help()),
             Mode::QuickSelect(_) => ("quick select".to_owned(), quick_select::help()),
         })
-        .or_else(|| crate::app::dock_help_group(view));
+        .or_else(|| {
+            let focused_approval = (of == Context::Conversation
+                && view.tab_id().is_none()
+                && view.full_screen.is_none()
+                && view.terminal_popup.is_none()
+                && view.has_open_approval())
+            .then(|| {
+                let size =
+                    super::conversation_size(view, Size::new(area.width, view.screen_height));
+                let shown = super::conversation::window(view, size);
+                let cursor = super::conversation::cursor(view, &shown)?;
+                (cursor.level == super::folding::Level::Item).then(|| cursor.item.clone())
+            })
+            .flatten();
+            crate::app::dock_help_group(view, of, focused_approval.as_ref())
+        });
     let groups: Vec<_> = own.into_iter().chain(groups).collect();
     let entries = groups.iter().flat_map(|(_, entries)| entries);
     let keys_width = entries

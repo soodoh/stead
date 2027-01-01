@@ -10,6 +10,7 @@ use common::open_thread::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
+use stead_cli::app::{Launch, PopupPlace};
 use stead_client::ClientEvent;
 use stead_protocol::Timestamp;
 use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo};
@@ -20,6 +21,7 @@ use stead_protocol::request::{
     ErrorCode, FileSearchMatch, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::stream::Stream;
+use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread::{ThreadOptions, ThreadQueue, UsageLimitResume};
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, HarnessRequestId, ItemId, PromptAnswer, PromptId, ThreadId,
@@ -2009,4 +2011,507 @@ fn emacs_help_and_remapped_keys_follow_live_keymap_without_hijacking_copy_item()
             .any(|b| matches!(b, RequestBody::ApprovalAnswer { .. })),
         "remapped copy_item must not trigger ApprovalAnswer"
     );
+}
+
+#[test]
+fn conversation_shift_y_enhanced_key_triggers_always_allow() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let approval = json!({
+        "type": "approval_request",
+        "request_id": "apr-kitty-shift-y",
+        "tool_name": "Bash",
+        "tool_kind": "command",
+        "input": { "command": "cargo test" },
+        "title": "Run tests",
+        "can_always_allow": true,
+    });
+    log.stream(&mut driver, [create("a1", approval)]);
+
+    // Move focus to Conversation, then send Kitty/enhanced Shift+Y (`'y'` with SHIFT).
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SHIFT));
+    steady.wait_for_request(|b| matches!(b, RequestBody::ApprovalAnswer { .. }));
+    assert!(asked(&steady).contains(&RequestBody::ApprovalAnswer {
+        thread_id: ThreadId::new(THREAD),
+        request_id: HarnessRequestId::new("apr-kitty-shift-y"),
+        option_id: ApprovalOptionId::new("allow_always"),
+        message: None,
+    }));
+    assert!(
+        driver.app().copied.borrow().is_empty(),
+        "Shift+Y on open approval must not fall through to CopyThreadId"
+    );
+}
+
+#[test]
+fn help_respects_focus_overlays_pending_edit_and_visible_approval_cursor() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    put_queue(&steady, &[("q-msg-1", "follow up")]);
+
+    let mut open_items = OpenItemsRecord::empty(ProjectId::new("stead"));
+    let layout: ThreadLayout = serde_json::from_value(json!({
+        "version": 1,
+        "revision": 1,
+        "conversation_pane": { "terminal": "term-pane", "visible": true },
+        "tabs": [{
+            "id": "t-term",
+            "kind": "terminal",
+            "name": "shell",
+            "root": {
+                "split": "beside",
+                "children": [
+                    { "weight": 1.0, "node": { "pane": "term-1" } },
+                    { "weight": 1.0, "node": { "pane": "term-2" } },
+                ],
+            },
+        }],
+    }))
+    .unwrap();
+    open_items.layouts.insert(ThreadId::new(THREAD), layout);
+    steady.upsert_index_record(
+        "open_items",
+        "stead",
+        serde_json::to_value(open_items).unwrap(),
+    );
+
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let question = json!({
+        "type": "question",
+        "request_id": "req-help-ctx",
+        "prompts": [
+            {
+                "id": "p1",
+                "text": "First",
+                "choices": [
+                    { "id": "a", "label": "Alpha" },
+                    { "id": "b", "label": "Beta" },
+                ],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+            },
+            {
+                "id": "p2",
+                "text": "Second",
+                "choices": [{ "id": "c", "label": "Gamma" }],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+            },
+        ],
+    });
+    log.stream(&mut driver, [create("q1", question)]);
+
+    // 1. Composer shows `Browse choices and previews`; Conversation omits it.
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "question");
+    assert_shows(&driver, "Browse choices and previews");
+    driver.key(KeyCode::Esc);
+
+    driver.key(KeyCode::Esc); // NORMAL
+    driver.key(KeyCode::Esc); // Conversation
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "question");
+    assert_shows(&driver, "Select a choice");
+    assert_hides(&driver, "Browse choices and previews");
+    driver.key(KeyCode::Esc);
+
+    // 2. While editing a Pending message (A-Up), F1 hides the inactive `question` group.
+    driver.key(KeyCode::Char('i'));
+    driver.key(alt(KeyCode::Up));
+    assert_shows(&driver, "editing · Enter saves");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "composer.insert");
+    assert_hides(&driver, "Browse choices and previews");
+    assert_hides(&driver, "Confirm and next question");
+    assert_hides(&driver, "Select a choice");
+    driver.key(KeyCode::Esc); // close help
+    driver.key(alt(KeyCode::Down)); // back to Draft/question
+
+    // 3. Pending, Sidebar, Resize mode, Terminal Tab, Terminal Popup, and Full-screen Terminal
+    //    do not advertise inactive question/banner/approval groups.
+    driver.key(KeyCode::Esc); // NORMAL
+    driver.key(KeyCode::Char('Q')); // Focus::Pending
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "pending");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Confirm and next question");
+    driver.key(KeyCode::Esc);
+
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Conversation
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Sidebar
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "sidebar");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Confirm and next question");
+    driver.key(KeyCode::Esc);
+
+    // Conversation terminal Pane hides dock help.
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Terminal Pane
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "terminal");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Confirm and next question");
+    driver.key(KeyCode::Esc);
+
+    // Terminal Tab and Resize mode on that Tab hide dock help.
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('n')); // NextTab -> t-term
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "terminal");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Confirm and next question");
+    driver.key(KeyCode::Esc);
+
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('r')); // Resize mode on split terminal Tab
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "resize");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Confirm and next question");
+    driver.key(KeyCode::Esc); // close help
+    driver.key(KeyCode::Esc); // leave resize mode
+
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('p')); // back to conversation Tab
+    driver.key(control('\\'));
+    driver.key(control('n')); // leave terminal pane back to Composer
+
+    // Terminal Popup (while underlying focus is still Composer) hides dock help.
+    driver.open_terminal_popup(Launch::command("shell"), PopupPlace::Here);
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "terminal");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Browse choices and previews");
+    driver.key(KeyCode::Esc); // close help
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('x')); // close terminal popup
+
+    // Full-screen Terminal hides dock help.
+    driver.open_full_screen_terminal(&TerminalId::new("term-full"), "Shell");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "terminal");
+    assert_hides(&driver, "Select a choice");
+    assert_hides(&driver, "Browse choices and previews");
+    driver.key(KeyCode::Esc);
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('x')); // close full-screen terminal
+
+    // 4. Resolve question and stream two approvals with different `can_always_allow`:
+    //    `a1` (oldest, false) and `a2` (newest, true) separated by filler lines.
+    let spacer: String = (1..=35)
+        .map(|i| format!("spacer line {i}"))
+        .collect::<Vec<_>>()
+        .join("  \n");
+    log.stream(
+        &mut driver,
+        [
+            resolve_item(
+                "q1",
+                json!({ "type": "answered", "answers": [
+                    { "prompt_id": "p1", "choices": ["a"] },
+                    { "prompt_id": "p2", "choices": ["c"] },
+                ] }),
+            ),
+            create(
+                "a1",
+                json!({
+                    "type": "approval_request",
+                    "request_id": "apr-old-no-always",
+                    "tool_name": "Bash",
+                    "tool_kind": "command",
+                    "input": { "command": "echo old" },
+                    "title": "Old",
+                    "can_always_allow": false,
+                }),
+            ),
+            text("mid", "assistant_message", &spacer),
+            create(
+                "a2",
+                json!({
+                    "type": "approval_request",
+                    "request_id": "apr-new-always",
+                    "tool_name": "Bash",
+                    "tool_kind": "command",
+                    "input": { "command": "echo new" },
+                    "title": "New",
+                    "can_always_allow": true,
+                }),
+            ),
+        ],
+    );
+
+    // Focus Conversation on visible `a2` -> F1 includes Always allow.
+    driver.key(KeyCode::Esc); // NORMAL
+    driver.key(KeyCode::Esc); // Conversation
+    driver.key(KeyCode::Char('k'));
+    driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "echo new");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Always allow the open request");
+    driver.key(KeyCode::Esc);
+
+    // Scroll `a2` off-screen so `answer_approval` targets `a1` (`can_always_allow: false`):
+    // F1 must also omit Always allow rather than reading raw off-screen `folds.cursor`.
+    driver.key(KeyCode::PageUp);
+    driver.key(KeyCode::PageUp);
+    assert_shows(&driver, "echo old");
+    assert_hides(&driver, "echo new");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Approve the open request");
+    assert_shows(&driver, "Deny the open request");
+    assert_hides(&driver, "Always allow the open request");
+    driver.key(KeyCode::Esc);
+
+    // Active Find in Conversation with cursor off an approval card takes `n` for FindNext,
+    // so F1 omits `Deny` while keeping `Approve`.
+    driver.key(KeyCode::Char('/'));
+    type_text(&mut driver, "spacer line 1");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Approve the open request");
+    assert_hides(&driver, "Deny the open request");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc); // clear find
+
+    // 5. Banner (`setup_failed`) does not show in Sidebar or Pending F1 help, or while editing a
+    //    Pending message, and shows `banner (NORMAL or conversation)` in Vim Composer(Insert).
+    log.stream(
+        &mut driver,
+        [
+            resolve_item(
+                "a1",
+                json!({ "type": "answered", "decision": "allow_once" }),
+            ),
+            resolve_item(
+                "a2",
+                json!({ "type": "answered", "decision": "allow_once" }),
+            ),
+        ],
+    );
+    put_thread(&steady, json!({ "state": "setup_failed" }));
+    driver.wait_for(is_index_change);
+    driver.key(KeyCode::Char('i')); // Composer(Insert)
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "banner (NORMAL or conversation)");
+    driver.key(KeyCode::Esc);
+
+    driver.key(alt(KeyCode::Up)); // editing Pending message
+    assert_shows(&driver, "editing · Enter saves");
+    driver.key(KeyCode::F(1));
+    assert_hides(&driver, "banner");
+    assert_hides(&driver, "Continue anyway");
+    driver.key(KeyCode::Esc);
+    driver.key(alt(KeyCode::Down)); // back to Draft
+
+    driver.key(KeyCode::Esc); // NORMAL
+    driver.key(KeyCode::Char('Q')); // Focus::Pending
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "pending");
+    assert_hides(&driver, "banner");
+    assert_hides(&driver, "Continue anyway");
+    driver.key(KeyCode::Esc);
+
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Conversation
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Sidebar
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "sidebar");
+    assert_hides(&driver, "banner");
+    assert_hides(&driver, "Continue anyway");
+    driver.key(KeyCode::Esc);
+}
+
+#[test]
+fn approval_keys_and_help_respect_insert_emacs_global_and_conversation_remaps() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let approval = json!({
+        "type": "approval_request",
+        "request_id": "apr-key-matrix",
+        "tool_name": "Bash",
+        "tool_kind": "command",
+        "input": { "command": "cargo check" },
+        "title": "Check build",
+        "can_always_allow": false,
+    });
+    log.stream(&mut driver, [create("a1", approval)]);
+
+    // 1. Direct bindings in `[keys.composer.insert]` show in card footers and F1 without fallback
+    //    hint.
+    driver.save_config(
+        "[keys]\npreset = 'vim'\n\
+         [keys.composer.insert]\n'A-y' = 'approve'\n'A-d' = 'deny'\n",
+    );
+    assert_shows(&driver, "A-y Approve");
+    assert_shows(&driver, "A-d Deny");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "A-y");
+    assert_shows(&driver, "A-d");
+    assert_hides(&driver, "approval (NORMAL or conversation)");
+    assert_hides(&driver, "(NORMAL or conversation)");
+    driver.key(KeyCode::Esc);
+
+    // 2. Partial direct binding in `[keys.composer.emacs]` shows `A-y Approve` on card footer,
+    //    omits `(conversation)` from the group header and `Approve`, and keeps it on `Deny`.
+    driver.save_config(
+        "[keys]\npreset = 'emacs'\n\
+         [keys.composer.emacs]\n'A-y' = 'approve'\n",
+    );
+    assert_shows(&driver, "A-y Approve");
+    assert_shows(&driver, "n Deny");
+    driver.key(KeyCode::F(1));
+    assert_hides(&driver, "approval (conversation)");
+    assert_shows(&driver, "A-y");
+    assert_shows(&driver, "Deny the open request (conversation)");
+    driver.key(KeyCode::Esc);
+
+    // 3. Unbinding `y` in `[keys.composer.normal]` while keeping Conversation's default keeps
+    //    `y Approve` in Composer(Insert) by falling back to Conversation.
+    driver.save_config(
+        "[keys]\npreset = 'vim'\n\
+         [keys.composer.normal]\n'y' = 'none'\n",
+    );
+    assert_shows(&driver, "y Approve");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Approve the open request (conversation)");
+    assert_shows(&driver, "Deny the open request (NORMAL or conversation)");
+    driver.key(KeyCode::Esc);
+
+    // 4. Remapping `[keys.conversation] 'a' = 'approve'` updates visible approval cards even when
+    //    focus is in Sidebar, while Sidebar F1 hides `approval` unless bound there.
+    driver.save_config(
+        "[keys]\npreset = 'vim'\n\
+         [keys.conversation]\n'a' = 'approve'\n",
+    );
+    driver.key(KeyCode::Esc); // NORMAL
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Conversation
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Sidebar
+    assert_shows(&driver, "a Approve");
+    assert_hides(&driver, "y Approve");
+    driver.key(KeyCode::F(1));
+    assert_hides(&driver, "Approve the open request");
+    driver.key(KeyCode::Esc);
+
+    // 5. Explicitly binding `[keys.sidebar] 'a' = 'approve'` shows only `Approve` in Sidebar F1.
+    driver.save_config(
+        "[keys]\npreset = 'vim'\n\
+         [keys.sidebar]\n'a' = 'approve'\n",
+    );
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Approve the open request");
+    assert_hides(&driver, "Deny the open request");
+    driver.key(KeyCode::Esc);
+
+    // 6. Global bindings in `[keys.global]` apply directly in Sidebar and Composer(Insert)
+    //    without fallback hints.
+    driver.save_config(
+        "[keys]\npreset = 'vim'\n\
+         [keys.global]\n'A-y' = 'approve'\n'A-d' = 'deny'\n",
+    );
+    assert_shows(&driver, "A-y Approve");
+    assert_shows(&driver, "A-d Deny");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Approve the open request");
+    assert_shows(&driver, "Deny the open request");
+    assert_hides(&driver, "(conversation)");
+    driver.key(KeyCode::Esc);
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Composer(Insert)
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "Approve the open request");
+    assert_shows(&driver, "Deny the open request");
+    assert_hides(&driver, "(NORMAL or conversation)");
+    driver.key(KeyCode::Esc);
+}
+
+#[test]
+fn newline_clears_single_select_pending_edit_blocks_choice_click_and_alt_left_respects_keymap() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    put_queue(&steady, &[("q-msg-1", "queued note")]);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let question = json!({
+        "type": "question",
+        "request_id": "req-r2-advisories",
+        "prompts": [
+            {
+                "id": "p1",
+                "header": "Step1",
+                "text": "Pick or write",
+                "choices": [
+                    { "id": "a", "label": "Alpha" },
+                    { "id": "b", "label": "Beta" },
+                ],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+            },
+            {
+                "id": "p2",
+                "header": "Step2",
+                "text": "Second step",
+                "choices": [{ "id": "c", "label": "Gamma" }],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+            },
+        ],
+    });
+    log.stream(&mut driver, [create("q1", question)]);
+
+    // 1. Selecting choice 1 then pressing C-j (Action::Newline) clears the single-select choice.
+    driver.key(KeyCode::Char('1'));
+    assert_shows(&driver, "● Alpha");
+    driver.key(control('j'));
+    assert_shows(&driver, "○ Alpha");
+    assert_hides(&driver, "● Alpha");
+
+    // 2. While editing a Pending message (A-Up), clicking a docked choice does not mutate it.
+    driver.key(alt(KeyCode::Up));
+    click_on(&mut driver, "1 ○ Alpha");
+    assert_hides(&driver, "● Alpha");
+    driver.key(KeyCode::Esc);
+    driver.key(alt(KeyCode::Down)); // back to question composer
+
+    // Clear newline, pick choice 1, advance to step 2.
+    driver.key(KeyCode::Backspace);
+    driver.key(KeyCode::Char('1'));
+    assert_shows(&driver, "● Alpha");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Step2 · 2 of 2");
+
+    // 3. Explicit `[keys.global] 'A-Left' = 'toggle_sidebar'` is not shadowed by docked question
+    //    step-back and is omitted from F1 `Back to the previous question`.
+    driver.save_config("[keys.global]\n'A-Left' = 'toggle_sidebar'\n");
+    driver.key(KeyCode::F(1));
+    assert_shows(
+        &driver,
+        "Left, C-Space Backspace   Back to the previous question",
+    );
+    assert_hides(&driver, "Left, A-Left");
+    driver.key(KeyCode::Esc);
+
+    driver.key(alt(KeyCode::Left));
+    assert_shows(&driver, "Step2 · 2 of 2");
+
+    // 4. While typing a Find query in Conversation, `A-Left` does not step back the docked
+    //    question even under the default keymap.
+    driver.save_config("[keys]\npreset = 'vim'\n");
+    driver.key(KeyCode::Esc); // NORMAL
+    driver.key(KeyCode::Esc); // Conversation
+    driver.key(KeyCode::Char('/'));
+    driver.key(alt(KeyCode::Left));
+    assert_shows(&driver, "Step2 · 2 of 2");
 }

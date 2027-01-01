@@ -475,29 +475,151 @@ fn conversation_default_key_intact(
     )
 }
 
+/// Resolves an approval action's active key in Conversation: an explicit Conversation/Global
+/// binding first, else the default `y`/`Y`/`n` shortcut if still bound to its preset Conversation
+/// action.
+fn conversation_approval_key(
+    keymap: &crate::keymap::Keymap,
+    action: Action,
+    default_key: char,
+    default_conv: Action,
+) -> Option<String> {
+    keymap.key_for(Context::Conversation, action).or_else(|| {
+        let ev = KeyEvent::new(KeyCode::Char(default_key), KeyModifiers::NONE);
+        conversation_default_key_intact(keymap, ev, default_conv).then(|| default_key.to_string())
+    })
+}
+
+/// Where a fallback approval key works when it isn't active directly in the queried context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalFallback {
+    NormalOrConversation,
+    Normal,
+    Conversation,
+}
+
+impl ApprovalFallback {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NormalOrConversation => "NORMAL or conversation",
+            Self::Normal => "NORMAL",
+            Self::Conversation => "conversation",
+        }
+    }
+}
+
+/// One resolved approval key, together with whether it only works via fallback to another context.
+struct ResolvedApprovalKey {
+    key: String,
+    fallback: Option<ApprovalFallback>,
+}
+
+/// Resolves one approval action's key in `context`, recording whether it comes from a fallback
+/// context (NORMAL or Conversation) rather than a direct binding in `context` or Global.
+/// When `allow_other_fallback` is true (used for visible approval card footers), non-Thread
+/// contexts like Sidebar/Diff/Terminal fall back to Conversation; when false (used for `F1` help),
+/// those contexts only report approval actions directly bound in `context` or Global.
+fn resolve_approval_key(
+    keymap: &crate::keymap::Keymap,
+    context: Context,
+    action: Action,
+    default_key: char,
+    default_conv: Action,
+    allow_other_fallback: bool,
+) -> Option<ResolvedApprovalKey> {
+    match context {
+        Context::Composer(ComposerMode::Normal) | Context::Pending => keymap
+            .key_for(context, action)
+            .map(|key| ResolvedApprovalKey {
+                key,
+                fallback: None,
+            }),
+        Context::Conversation => {
+            conversation_approval_key(keymap, action, default_key, default_conv).map(|key| {
+                ResolvedApprovalKey {
+                    key,
+                    fallback: None,
+                }
+            })
+        }
+        Context::Composer(ComposerMode::Insert) => {
+            if let Some(key) = keymap.key_for(context, action) {
+                return Some(ResolvedApprovalKey {
+                    key,
+                    fallback: None,
+                });
+            }
+            let normal = keymap.key_for(Context::Composer(ComposerMode::Normal), action);
+            let conv = conversation_approval_key(keymap, action, default_key, default_conv);
+            if let Some(key) = normal {
+                let fallback = if conv.as_deref() == Some(key.as_str()) {
+                    ApprovalFallback::NormalOrConversation
+                } else {
+                    ApprovalFallback::Normal
+                };
+                Some(ResolvedApprovalKey {
+                    key,
+                    fallback: Some(fallback),
+                })
+            } else {
+                conv.map(|key| ResolvedApprovalKey {
+                    key,
+                    fallback: Some(ApprovalFallback::Conversation),
+                })
+            }
+        }
+        Context::Composer(ComposerMode::Emacs) => {
+            if let Some(key) = keymap.key_for(context, action) {
+                return Some(ResolvedApprovalKey {
+                    key,
+                    fallback: None,
+                });
+            }
+            conversation_approval_key(keymap, action, default_key, default_conv).map(|key| {
+                ResolvedApprovalKey {
+                    key,
+                    fallback: Some(ApprovalFallback::Conversation),
+                }
+            })
+        }
+        _ => {
+            if let Some(key) = keymap.key_for(context, action) {
+                return Some(ResolvedApprovalKey {
+                    key,
+                    fallback: None,
+                });
+            }
+            allow_other_fallback
+                .then(|| conversation_approval_key(keymap, action, default_key, default_conv))
+                .flatten()
+                .map(|key| ResolvedApprovalKey {
+                    key,
+                    fallback: Some(ApprovalFallback::Conversation),
+                })
+        }
+    }
+}
+
+/// Whether `A-Left` is unbound in `context` (so the docked question can use it to step back
+/// without shadowing a user's explicit keymap binding).
+fn is_alt_left_unbound(keymap: &crate::keymap::Keymap, context: Context) -> bool {
+    matches!(
+        keymap.resolve(
+            &mut crate::keymap::Pending::default(),
+            context,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+        ),
+        crate::keymap::Resolution::PassThrough { .. }
+    )
+}
+
 /// Resolves the live keys that trigger approval actions for `view`.
 pub(crate) fn approval_keys(view: &ViewState<'_>) -> ApprovalKeys {
     let keymap = &view.loaded.keymap;
     let context = thread_context(view);
-    let lookup = |action: Action, default_key: char, default_conv: Action| match context {
-        Context::Composer(ComposerMode::Normal) | Context::Pending => {
-            keymap.key_for(context, action)
-        }
-        Context::Composer(ComposerMode::Insert) => {
-            keymap.key_for(Context::Composer(ComposerMode::Normal), action)
-        }
-        Context::Conversation | Context::Composer(ComposerMode::Emacs) => {
-            keymap.key_for(Context::Conversation, action).or_else(|| {
-                let ev = KeyEvent::new(KeyCode::Char(default_key), KeyModifiers::NONE);
-                conversation_default_key_intact(keymap, ev, default_conv)
-                    .then(|| default_key.to_string())
-            })
-        }
-        _ => keymap.key_for(context, action).or_else(|| {
-            let ev = KeyEvent::new(KeyCode::Char(default_key), KeyModifiers::NONE);
-            conversation_default_key_intact(keymap, ev, default_conv)
-                .then(|| default_key.to_string())
-        }),
+    let lookup = |action: Action, default_key: char, default_conv: Action| {
+        resolve_approval_key(keymap, context, action, default_key, default_conv, true)
+            .map(|resolved| resolved.key)
     };
     ApprovalKeys {
         approve: lookup(Action::Approve, 'y', Action::CopyItem),
@@ -709,7 +831,7 @@ impl<'a> ViewState<'a> {
     /// Whether the docked question's composer is locked against editing (choices-only or
     /// submitting).
     pub(crate) fn is_question_locked(&self) -> bool {
-        self.is_answering_question()
+        !self.is_editing_pending()
             && self
                 .docked_question()
                 .is_some_and(|q| !q.prompt.free_text || q.submitting)
@@ -726,32 +848,6 @@ impl<'a> ViewState<'a> {
         let thread_id = self.open_thread()?;
         self.view_items()
             .find(|item| is_open_approval(item, self.dock, thread_id))
-    }
-
-    /// The open approval card targeted by `y` / `Y` / `n`: the focused approval card when the
-    /// conversation cursor is on one, else the oldest open approval in this View.
-    pub(crate) fn target_approval(&self) -> Option<&'a Item> {
-        let thread_id = self.open_thread()?;
-        if self.focus == Focus::Conversation {
-            if let Some(BlockId {
-                level: Level::Item,
-                item,
-            }) = &self.folds.cursor
-            {
-                if let Some(focused) = self.items.get(item)
-                    && is_open_approval(focused, self.dock, thread_id)
-                {
-                    return Some(focused);
-                }
-            } else if self.scroll == 0
-                && self.index.pull_requests(thread_id).is_empty()
-                && let Some(last) = self.view_items().last()
-                && is_open_approval(last, self.dock, thread_id)
-            {
-                return Some(last);
-            }
-        }
-        self.oldest_open_approval()
     }
 
     /// Whether an approval card is currently open in this View.
@@ -1051,18 +1147,20 @@ impl App {
             || self.is_covered()
             || self.copying.is_some()
             || self.resizing
-            || self.is_editing_pending()
+            || self.is_typing_find()
+            || self.page_state.is_searching
             || self.tab_id().is_some()
         {
             return None;
         }
+        let key = crate::keymap::canonical(key);
         // In Conversation focus (including Subagent Views), handle default `y`/`Y`/`n` approval
         // shortcuts directly when the user has not explicitly bound `Approve`/`AlwaysAllow`/`Deny`
         // in Conversation, avoiding hijacking remapped `CopyItem`/`CopyThreadId`/`FindNext`.
         if let Some(effects) = self.handle_conversation_approval_key(key) {
             return Some(effects);
         }
-        if self.subagent_views() > 0 {
+        if self.is_editing_pending() || self.subagent_views() > 0 {
             return None;
         }
         enum Kind {
@@ -1087,7 +1185,7 @@ impl App {
             (KeyCode::Char('y'), KeyModifiers::NONE) => {
                 (Action::Approve, Action::CopyItem, ApprovalChoice::Approve)
             }
-            (KeyCode::Char('Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => (
+            (KeyCode::Char('Y'), KeyModifiers::NONE) => (
                 Action::AlwaysAllow,
                 Action::CopyThreadId,
                 ApprovalChoice::AlwaysAllow,
@@ -1122,6 +1220,7 @@ impl App {
         let (thread_id, request_id, step, _, prompt) = self.active_question_step()?;
         let is_in_composer = self.focus == Focus::Composer;
         let preset = self.loaded.keymap.preset();
+        let context = self.context();
         let in_writing = is_in_composer && self.shown_composer().mode() != ComposerMode::Normal;
         let has_choices = !prompt.choices.is_empty();
 
@@ -1143,10 +1242,11 @@ impl App {
         let is_empty = pd.composer.text().is_empty();
 
         // 0. `A-Left` steps back only when `step > 0` (and never steals Meta-Left word movement in
-        //    Emacs composer or when no prior question step exists).
+        //    Emacs composer, explicit keymap bindings, or when no prior question step exists).
         if step > 0
             && (key.code, key.modifiers) == (KeyCode::Left, KeyModifiers::ALT)
             && !(is_in_composer && preset == Preset::Emacs)
+            && is_alt_left_unbound(&self.loaded.keymap, context)
         {
             pd.digit_pending = None;
             pd.multi_toggled_chain = false;
@@ -1504,6 +1604,9 @@ impl App {
 
     /// Selects or toggles choice `idx` in the docked question (used by mouse clicks).
     fn click_question_choice(&mut self, idx: usize) {
+        if !self.can_act_on_question() {
+            return;
+        }
         let Some((thread_id, request_id, step, _, prompt)) = self.active_question_step() else {
             return;
         };
@@ -1965,28 +2068,31 @@ fn validate_prompt_answer(prompt: &QuestionPrompt, answer: &PromptAnswer) -> Opt
     None
 }
 
-/// Help lines for the currently active dock/approval in `F1` help, read from the live keymap.
-pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::keymap::HelpEntry>)> {
+/// Help lines for the currently active dock/approval in `F1` help for `of`, read from the live
+/// keymap. `focused_approval` is the open approval currently under the visible conversation cursor
+/// (when `of == Context::Conversation`), falling back to the oldest open approval.
+pub(crate) fn help_group(
+    view: &ViewState<'_>,
+    of: Context,
+    focused_approval: Option<&ItemId>,
+) -> Option<(String, Vec<crate::keymap::HelpEntry>)> {
     use crate::keymap::HelpEntry;
+    if view.tab_id().is_some() || view.full_screen.is_some() || view.terminal_popup.is_some() {
+        return None;
+    }
     let keymap = &view.loaded.keymap;
-    let context = thread_context(view);
     let entry = |keys: Vec<String>, description: &str| HelpEntry {
         keys,
         description: description.to_owned(),
     };
-    let inactive_hint =
-        if view.focus == Focus::Composer && view.composer.mode() != ComposerMode::Normal {
-            match keymap.preset() {
-                Preset::Emacs => Some("conversation"),
-                Preset::Vim => Some("NORMAL or conversation"),
-            }
-        } else {
-            None
-        };
 
-    if let Some(docked) = view.dock() {
+    if !view.is_editing_pending()
+        && matches!(of, Context::Composer(_) | Context::Conversation)
+        && let Some(docked) = view.dock()
+    {
         match docked {
             Docked::Question(q) => {
+                let in_composer = matches!(of, Context::Composer(_));
                 let mut entries = Vec::new();
                 if !q.prompt.choices.is_empty() {
                     entries.push(entry(
@@ -1997,17 +2103,19 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
                             "Select a choice (empty composer)"
                         },
                     ));
-                    entries.push(entry(
-                        vec!["Up".to_owned(), "Down".to_owned()],
-                        "Browse choices and previews",
-                    ));
+                    if in_composer {
+                        entries.push(entry(
+                            vec!["Up".to_owned(), "Down".to_owned()],
+                            "Browse choices and previews",
+                        ));
+                    }
                 }
-                let submit_action = if view.focus == Focus::Conversation {
+                let submit_action = if of == Context::Conversation {
                     Action::Open
                 } else {
                     Action::Send
                 };
-                if let Some(key) = keymap.key_for(context, submit_action) {
+                if let Some(key) = keymap.key_for(of, submit_action) {
                     entries.push(entry(
                         vec![key],
                         if q.is_last() {
@@ -2019,15 +2127,15 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
                 }
                 if q.step > 0 {
                     let mut back_keys = Vec::new();
-                    if view.focus == Focus::Composer {
+                    if in_composer {
                         back_keys.push("Left".to_owned());
-                        if keymap.preset() != Preset::Emacs {
-                            back_keys.push("A-Left".to_owned());
-                        }
-                    } else if view.focus == Focus::Conversation {
+                    }
+                    if !(in_composer && keymap.preset() == Preset::Emacs)
+                        && is_alt_left_unbound(keymap, of)
+                    {
                         back_keys.push("A-Left".to_owned());
                     }
-                    if let Some(bound) = keymap.key_for(context, Action::PreviousQuestion)
+                    if let Some(bound) = keymap.key_for(of, Action::PreviousQuestion)
                         && !back_keys.contains(&bound)
                     {
                         back_keys.push(bound);
@@ -2037,17 +2145,19 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
                     }
                 }
                 if !q.prompt.required
-                    && let Some(key) = keymap.key_for(context, Action::SkipQuestion)
+                    && let Some(key) = keymap.key_for(of, Action::SkipQuestion)
                 {
                     entries.push(entry(vec![key], "Skip this optional question"));
                 }
-                if let Some(key) = keymap.key_for(context, Action::DismissQuestion) {
+                if let Some(key) = keymap.key_for(of, Action::DismissQuestion) {
                     entries.push(entry(
                         vec![key],
                         "Dismiss the question to reply in the Thread",
                     ));
                 }
-                return Some(("question".to_owned(), entries));
+                if !entries.is_empty() {
+                    return Some(("question".to_owned(), entries));
+                }
             }
             _ => {
                 let actions = docked.banner_actions();
@@ -2057,39 +2167,92 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
                         .enumerate()
                         .map(|(i, action)| entry(vec![(i + 1).to_string()], action.label()))
                         .collect();
-                    let label = match inactive_hint {
-                        Some(where_hint) => format!("banner ({where_hint})"),
-                        None => "banner".to_owned(),
+                    let label = match of {
+                        Context::Composer(ComposerMode::Insert) => {
+                            "banner (NORMAL or conversation)".to_owned()
+                        }
+                        Context::Composer(ComposerMode::Emacs) => {
+                            "banner (conversation)".to_owned()
+                        }
+                        _ => "banner".to_owned(),
                     };
                     return Some((label, entries));
                 }
             }
         }
     }
-    if let Some(item) = view.target_approval()
+
+    let cursor_on_open_approval = focused_approval
+        .and_then(|id| view.items.get(id))
+        .filter(|item| view.is_open_approval(item));
+    let target_approval = cursor_on_open_approval.or_else(|| view.oldest_open_approval());
+    if let Some(item) = target_approval
         && let ItemKind::ApprovalRequest {
             can_always_allow,
             options,
             ..
         } = &item.kind
     {
-        let keys = approval_keys(view);
-        let mut entries = Vec::new();
-        if let Some(k) = keys.approve {
-            entries.push(entry(vec![k], "Approve the open request"));
+        let mut resolved: Vec<(ResolvedApprovalKey, &'static str)> = Vec::new();
+        if let Some(key) =
+            resolve_approval_key(keymap, of, Action::Approve, 'y', Action::CopyItem, false)
+        {
+            resolved.push((key, "Approve the open request"));
         }
         if approval_offers_always(options, *can_always_allow)
-            && let Some(k) = keys.always_allow
+            && let Some(key) = resolve_approval_key(
+                keymap,
+                of,
+                Action::AlwaysAllow,
+                'Y',
+                Action::CopyThreadId,
+                false,
+            )
         {
-            entries.push(entry(vec![k], "Always allow the open request"));
+            resolved.push((key, "Always allow the open request"));
         }
-        if let Some(k) = keys.deny {
-            entries.push(entry(vec![k], "Deny the open request"));
+        // In Conversation with an active Find match off the approval card, default `n` runs
+        // `FindNext` instead of `Deny` unless `Deny` is explicitly bound in Conversation/Global.
+        let find_takes_default_deny = of == Context::Conversation
+            && view.find.is_some()
+            && cursor_on_open_approval.is_none()
+            && keymap
+                .key_for(Context::Conversation, Action::Deny)
+                .is_none();
+        if !find_takes_default_deny
+            && let Some(key) =
+                resolve_approval_key(keymap, of, Action::Deny, 'n', Action::FindNext, false)
+        {
+            resolved.push((key, "Deny the open request"));
         }
-        if !entries.is_empty() {
-            let label = match inactive_hint {
-                Some(where_hint) => format!("approval ({where_hint})"),
-                None => "approval".to_owned(),
+        if !resolved.is_empty() {
+            let first_fallback = resolved[0].0.fallback;
+            let uniform = resolved.iter().all(|(r, _)| r.fallback == first_fallback);
+            let (label, entries) = if uniform {
+                let label = match first_fallback {
+                    Some(fb) => format!("approval ({})", fb.label()),
+                    None => "approval".to_owned(),
+                };
+                let entries = resolved
+                    .into_iter()
+                    .map(|(r, desc)| entry(vec![r.key], desc))
+                    .collect();
+                (label, entries)
+            } else {
+                let entries = resolved
+                    .into_iter()
+                    .map(|(r, desc)| {
+                        let desc = match r.fallback {
+                            Some(fb) => format!("{desc} ({})", fb.label()),
+                            None => desc.to_owned(),
+                        };
+                        HelpEntry {
+                            keys: vec![r.key],
+                            description: desc,
+                        }
+                    })
+                    .collect();
+                ("approval".to_owned(), entries)
             };
             return Some((label, entries));
         }
