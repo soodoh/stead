@@ -13,11 +13,9 @@ source: crates/stead-cli/tests/folding.rs
                 │ The archive test fails now and then. Fix │
                 │ it.                                      │
                 ╰──────────────────────────────────────────╯
-
-   The test passes now.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-
-                ╭──────────────────────────────────────────╮
                 │ The archive test fails now and then. Fix │
                 │ it.                                      │
                 ╰──────────────────────────────────────────╯
@@ -30,3 +28,5 @@ source: crates/stead-cli/tests/folding.rs
                ╰───────────────────────────────────────────╯
 
  ⠋ Thinking · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

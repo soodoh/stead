@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/dock.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build                                    details   terminal   diff "
+" stead ▾                 ● local │ ≡  stead / Fix the build                                  details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │                                                                                      "
 " + New thread                A-n │                                                                                      "
@@ -32,12 +32,12 @@ source: crates/stead-cli/tests/dock.rs
 "                                 │                                                                                      "
 "                                 │                                                                                      "
 "                                 │                                                                                      "
-"                                 │                                                                                      "
-"                                 │                                                                                      "
-"─────────────────────────────────│── Worktree setup failed ─────────────────────────────────────────────────────────────"
-" ▶ Workflows                     ││ Setup command failed; messages wait until resolved.                                 "
-" ⇅ Pull requests                 ││ [1] Retry   [2] Continue anyway   [3] Open setup Terminal                           "
-" ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-" ▤ Usage                         │ ›                                                                                    "
+"                                 │── Worktree setup failed ─────────────────────────────────────────────────────────────"
+"                                 ││ Setup command failed; messages wait until resolved.                                 "
+"─────────────────────────────────││ [1] Retry   [2] Continue anyway   [3] Open setup Terminal                           "
+" ▶ Workflows                     │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ⇅ Pull requests                 │ ›                                                                                    "
+" ◎ Issues                        │   claude                                                                            "
+" ▤ Usage                         │  local   checkout                                                                    "
 " ⚙ Settings                      │ connected · idle                                                             C-d quit"
 " stead  ● local  1/1   1 󰍪  2 setup  3 setup   Opened stead, the Project of this directory                      F1 keys "

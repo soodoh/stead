@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "                                                      ╭────╮"
 "                                                      │ Go │"
@@ -15,9 +15,9 @@ source: crates/stead-cli/tests/tui.rs
 "                                                            "
 "                                                            "
 "                                                            "
-"                                                            "
-"                                                            "
-"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+"━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " stopped · idle                                     C-d quit"
 "○ Steady stopped on request · C-Space S starts it  …F1 keys "

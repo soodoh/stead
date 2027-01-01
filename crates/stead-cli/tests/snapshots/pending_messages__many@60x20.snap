@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/pending_messages.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "                                           ╭───────────────╮"
 "                                           │ Fix the build │"
@@ -11,13 +11,13 @@ source: crates/stead-cli/tests/pending_messages.rs
 "                                                            "
 "                                                            "
 "                                                            "
-"                                                            "
-"                                                            "
 " ◷ queued        q1                                         "
 " ◷ queued        q2                                         "
 " ◷ queued        q3                                A-Up edit"
 " … 6 more                                                   "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · ⠋ working                     C-c C-c interrupt"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

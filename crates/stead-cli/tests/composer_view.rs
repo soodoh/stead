@@ -1418,11 +1418,8 @@ fn popover_keys_navigate_accept_close_and_respect_normal_and_shift_tab() {
     // Shift-Tab still falls through to CycleMode instead of accepting the highlighted item.
     driver.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_shows(&driver, "Commands and skills");
-    assert_shows(
-        &driver,
-        "Cycle supervised, accept edits and plan: not built yet",
-    );
     assert_eq!(first_row(&driver), "/");
+    steady.wait_for_request(|body| matches!(body, RequestBody::ThreadSetOptions { .. }));
 
     // Esc closes the popover and stays in INSERT; leaving and retyping reopens it.
     driver.key(KeyCode::Esc);
@@ -1564,12 +1561,22 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     pi_driver.wait_for(is_response);
     type_text(&mut pi_driver, "/model ");
     pi_driver.key(KeyCode::Enter);
-    assert_shows(&pi_driver, "Thread options: not built yet");
+    assert_shows(&pi_driver, "Thread options");
+    pi_driver.key(KeyCode::Esc);
     type_text(&mut pi_driver, "/fork ");
     pi_driver.key(KeyCode::Enter);
     assert_shows(&pi_driver, "There is no completed reply to fork from yet");
+    let non_metadata: Vec<_> = asked(&steady_pi)
+        .into_iter()
+        .filter(|body| {
+            !matches!(
+                body,
+                RequestBody::HarnessList | RequestBody::ModelList { .. }
+            )
+        })
+        .collect();
     assert_eq!(
-        asked(&steady_pi),
+        non_metadata,
         [
             RequestBody::ThreadSend {
                 thread_id: ThreadId::new(THREAD),
@@ -1868,7 +1875,7 @@ fn normal_mode_recall_snaps_cursor_to_chip_start_and_x_deletes_whole_chip() {
     driver.key(KeyCode::Char('k'));
     assert_shows(&driver, " \u{f0eb} tdd ");
     let buffer = driver.buffer();
-    let composer_y = buffer.area.height - 3;
+    let composer_y = buffer.area.height - 5;
     let line: String = (0..buffer.area.width)
         .map(|x| buffer[(x, composer_y)].symbol())
         .collect();

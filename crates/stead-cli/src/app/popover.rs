@@ -17,7 +17,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::{App, Effect, Memory};
 use crate::composer::{Chip, ChipKind, KnownChips};
-use crate::keymap::{Action, ComposerMode, Context};
+use crate::keymap::{ComposerMode, Context};
 
 /// Capability name announced by a Harness that emits Suggested replies.
 const SUGGESTED_REPLIES: &str = "suggested_replies";
@@ -611,7 +611,7 @@ impl App {
     /// the Harness. Returns `None` for any other message.
     pub(super) fn send_stead_command(&mut self, text: &str) -> Option<Vec<Effect>> {
         match text.trim() {
-            "/model" => Some(self.act(Action::ThreadOptions, None)),
+            "/model" => Some(self.open_thread_options(super::ThreadOptionField::Model)),
             "/fork" => Some(self.fork_last_reply(text)),
             "/clear" => {
                 let thread_id = self.thread.as_ref()?.id.clone();

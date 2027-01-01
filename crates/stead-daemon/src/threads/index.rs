@@ -15,6 +15,7 @@ use stead_protocol::thread::{
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
+use super::options::Supported;
 use crate::database::{WriteTx, environment_index, harness_sessions, thread_log, threads};
 use crate::harnesses::replacement;
 use crate::model_options::{Chosen, ModelOptions};
@@ -69,6 +70,12 @@ pub struct ThreadIndexRecord {
     /// Live capabilities of the running Harness session (empty when no process runs), using the
     /// serde names of `stead_harness::Capability`.
     pub capabilities: Vec<String>,
+    /// Whether `model` can be changed at launch when live capabilities omit `set_model`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub model_at_launch: bool,
+    /// Whether `effort` can be changed at launch when live capabilities omit `set_effort`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub effort_at_launch: bool,
     /// The model the Thread is configured with, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -120,6 +127,13 @@ pub fn publish(
     let thread = meta.thread;
     let profile = profiles.find(&thread.profile).ok();
     let report = session.as_ref().and_then(|s| s.model_options.as_ref());
+    let (model_at_launch, effort_at_launch) = profile
+        .as_ref()
+        .map(|profile| {
+            let supported = Supported::by(profile, session.as_ref());
+            (supported.model_at_launch(), supported.effort_at_launch())
+        })
+        .unwrap_or((false, false));
     let offered_model_options = profile
         .as_ref()
         .map(|profile| ModelOptions::of(profile.harness, report).offered(&thread))
@@ -202,6 +216,8 @@ pub fn publish(
         read_seq: meta.read_seq,
         head_seq,
         capabilities,
+        model_at_launch,
+        effort_at_launch,
         model: thread.model,
         effort: thread.effort,
         model_options: thread.model_options,

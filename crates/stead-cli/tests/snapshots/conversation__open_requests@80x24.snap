@@ -13,13 +13,15 @@ source: crates/stead-cli/tests/conversation.rs
  │   a                                                                         │
  │ - b                                                                         │
  │ + c                                                                         │
- │ replace_all: true                                                           │
- ╰─ y Approve · Y Always allow · n Deny ───────────────────────────────────────╯
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases should the tests use? (multi-select)
 │   1 ☐ SQLite  In memory, so there is nothing to install
 │   2 ☐ Postgres
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
+ │ replace_all: true                                                           │
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────────────────────────╯
 
  ╭─ Approval ──────────────────────────────────────────────── waiting for you ─╮
  │ github · create_issue                                                       │
@@ -30,17 +32,13 @@ source: crates/stead-cli/tests/conversation.rs
  ╭─ Question ──────────────────────────────────────────────── waiting for you ─╮
  │ Database  Which databases should the tests use?                             │
  │ ☐ SQLite  In memory, so there is nothing to install                         │
- │ ☐ Postgres                                                                  │
- │                                                                             │
- │ What should the crate be called?                                            │
- │ ○ stead-store                                                               │
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases should the tests use? (multi-select)
 │   1 ☐ SQLite  In memory, so there is nothing to install
 │   2 ☐ Postgres
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- │ labels: ["bug"]                                                             │
- ╰─ y Approve · Y Always allow · n Deny ───────────────────────────────────────╯
 
  ╭─ Question ──────────────────────────────────────────────── waiting for you ─╮
  │ Database  Which databases should the tests use?                             │
@@ -57,3 +55,5 @@ source: crates/stead-cli/tests/conversation.rs
 │ Which databases should the tests use? (multi-select)
 │   1 ☐ SQLite  In memory, so there is nothing to install
 │   2 ☐ Postgres
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›

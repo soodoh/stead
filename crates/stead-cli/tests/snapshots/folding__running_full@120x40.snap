@@ -33,11 +33,9 @@ source: crates/stead-cli/tests/folding.rs
  ✓ $ cargo test archive
 
    The test passes now.
-
-                                                                       ╭───────────────────────────────────────────────╮
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-   Worked for 12s
-
                                                                         ╭──────────────────────────────────────────────╮
                                                                         │ The archive test fails now and then. Fix it. │
                                                                         ╰──────────────────────────────────────────────╯
@@ -70,3 +68,5 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

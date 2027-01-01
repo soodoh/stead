@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/browsing.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"┃                                                     ╭────╮"
-"┃                                                     │ Go │"
 "┃                                                     ╰────╯"
 "┃                                                           "
 "┃  Worked · 1 Subagent ⌄                                    "
@@ -17,7 +15,9 @@ source: crates/stead-cli/tests/browsing.rs
 "┃      Ran 1 command ›                                      "
 "┃                                                           "
 "┃  Found it.                                                "
-"────────────────────────────────────────────────────────────"
+"── ⚠ full access ───────────────────────────────────────────"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " /needle  1 of 3 · n N step · Esc close                     "
 " stead  ● local  1/1   1 󰍪                          F1 keys "

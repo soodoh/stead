@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/thread_lifecycle.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                           │ Fix the build │"
-"                                           ╰───────────────╯"
 "                                                            "
 "   The build is fixed.                                      "
 "                                                            "
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 " ── Fresh session: the agent knows nothing from before ─────"
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  1/1   1 󰍪                          F1 keys "

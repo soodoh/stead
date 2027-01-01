@@ -583,7 +583,7 @@ fn the_region_with_the_focus_has_a_heavy_coloured_edge() {
     // The sidebar's border, the conversation's gutter and the composer's border.
     let edges = |driver: &Driver| {
         let buffer = driver.buffer();
-        [(33, 10), (34, 10), (60, 36)].map(|at| {
+        [(33, 10), (34, 10), (60, 34)].map(|at| {
             let cell = &buffer[at];
             (cell.symbol().to_owned(), cell.fg == Color::Cyan)
         })

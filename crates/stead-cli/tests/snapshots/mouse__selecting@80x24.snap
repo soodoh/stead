@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/mouse.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │                                              "
 " + New thread                A-n │                                              "
@@ -11,10 +11,10 @@ source: crates/stead-cli/tests/mouse.rs
 "▌  ○ Idle · local                │                                              "
 "                                 │                                              "
 "                                 │                                              "
-"                                 │                                              "
-"                                 │                                              "
 "                                 │──────────────────────────────────────────────"
 "                                 │ ›                                            "
+"                                 │   claude                                    "
+"                                 │  local   checkout                            "
 "                                 │ connected · idle               C-Space d quit"
 "                                 │━━ copy mode ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 "                                 │line 21                                       "

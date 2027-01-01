@@ -2029,6 +2029,26 @@ impl App {
                     } else {
                         self.inform(format!("Switched model to {model}"));
                     }
+                } else if let Some(effort) = options.effort {
+                    if effort.is_empty() {
+                        self.inform("Reset effort to default".to_owned());
+                    } else {
+                        self.inform(format!("Set effort to {effort}"));
+                    }
+                } else if !options.model_options.is_empty() {
+                    self.inform("Updated model option".to_owned());
+                } else {
+                    let message = match (options.plan_mode, options.access_level) {
+                        (Some(true), _) => Some("Plan mode on".to_owned()),
+                        (Some(false), Some(level)) | (None, Some(level)) => {
+                            Some(format!("Mode: {}", super::access_level_label(level)))
+                        }
+                        (Some(false), None) => Some("Plan mode off".to_owned()),
+                        (None, None) => None,
+                    };
+                    if let Some(message) = message {
+                        self.inform(message);
+                    }
                 }
             }
             (RequestBody::ThreadSetOptions { .. }, Outcome::Error(error)) => {

@@ -17,11 +17,9 @@ source: crates/stead-cli/tests/conversation.rs
  ┆ External: from another program
  ┆   Ran 2 commands ›
 
-                                                                   ╭───────────╮
-                                                                   │ From here │
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- ┆                                                       ╭─────────────────────╮
- ┆                                                       │ From an old session │
  ┆                                                       ╰─────────────────────╯
  ┆
  ┆   One.
@@ -38,3 +36,5 @@ source: crates/stead-cli/tests/conversation.rs
                                                                    ╭───────────╮
                                                                    │ From here │
                                                                    ╰───────────╯
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

@@ -17,9 +17,11 @@ source: crates/stead-cli/tests/folding.rs
 
    Thought for 7s ⌄
      The archive path removes the directory before the holder has gone.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
      The holder then writes its spool, which makes the directory again.
      So I should wait for the holder to exit.
-~~~ next page ~~~
      Let me read how it says that it has.
  ✓ Read crates/stead-daemon/src/archive.rs
  ✓ Read crates/stead-daemon/src/holder.rs
@@ -34,13 +36,9 @@ source: crates/stead-cli/tests/folding.rs
  ✓ $ cargo test archive
 
    The test passes now.
-
-                               ╭───────────────────────────────────────────────╮
-                               │ Also have the change reviewed, and commit it. │
-                               ╰───────────────────────────────────────────────╯
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-   The directory goes while the holder still writes to it.
-
    Thought for 3s ⌄
      Waiting for the exit event is better than a sleep.
  ✓ Edit crates/stead-daemon/src/archive.rs +1
@@ -57,3 +55,5 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
