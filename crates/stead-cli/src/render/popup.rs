@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthStr;
 use super::sidebar::status;
 use super::{ACCENT, gutter, settings, spread};
 use crate::app::{
-    ArchiveConfirm, CLOSE_THREAD_CHOICES, Choice, CloseThreadDialog, DeleteConfirm, Hit, Mode,
+    ArchiveConfirm, Choice, CloseAction, CloseThreadDialog, DeleteConfirm, Hit, Mode,
     PaletteFilter, PickerKind, Popup, REWIND_MODES, Recalled, Rewinding, ViewState,
     WorkspaceChoice, WorkspaceInputKind, item_kind_label, origin_label, parse_file_query,
 };
@@ -99,9 +99,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 PickerKind::Workspaces => "Workspace".to_owned(),
                 PickerKind::Models => {
                     let profile = view
-                        .open_thread()
-                        .and_then(|id| view.index.thread(id))
-                        .map(|thread| thread.profile.as_str())
+                        .open_thread_record()
+                        .map(|(_, thread)| thread.profile.as_str())
                         .filter(|p| !p.is_empty())
                         .unwrap_or("default");
                     format!("Models ({profile})")
@@ -367,11 +366,12 @@ fn close_thread_lines(dialog: &CloseThreadDialog, area: Rect) -> Vec<Line<'stati
     for warning in dialog.warnings.lines() {
         lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
     }
-    for (at, name) in CLOSE_THREAD_CHOICES.iter().enumerate() {
-        let line = if at == dialog.at {
+    for action in CloseAction::ALL {
+        let name = action.label();
+        let line = if action == dialog.selected {
             Line::from(vec![gutter("›").fg(ACCENT), name.bold()])
         } else {
-            Line::from(vec![gutter(""), (*name).into()])
+            Line::from(vec![gutter(""), name.into()])
         };
         lines.push(line);
     }
@@ -540,10 +540,10 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             let lines = close_thread_lines(dialog, area).len();
             let outer = frame_of(area, lines);
             let choices = inside(outer);
-            let first = lines.saturating_sub(CLOSE_THREAD_CHOICES.len());
+            let first = lines.saturating_sub(CloseAction::ALL.len());
             let row = usize::from(at.y.saturating_sub(choices.y));
             if choices.contains(at) && row >= first && row < lines {
-                return Hit::CloseThread(row - first);
+                return Hit::CloseThread(CloseAction::ALL[row - first]);
             }
             outer
         }
@@ -690,11 +690,10 @@ impl Picker {
         let at = ViewState::chosen(&choices, selected);
         let model_warning = (kind == PickerKind::Models && !choices.is_empty())
             .then(|| {
-                let profile = view
-                    .open_thread()
-                    .and_then(|id| view.index.thread(id))
-                    .map(|thread| thread.profile.as_str())?;
-                view.model_list_state(profile)?.error.clone()
+                let (_, record) = view.open_thread_record()?;
+                view.model_list_state(record.profile.as_str())?
+                    .error
+                    .clone()
             })
             .flatten();
         let header_lines = if is_search || model_warning.is_some() {
@@ -951,9 +950,8 @@ fn status_lines(
         file_status(view)
     } else if kind == PickerKind::Models {
         let profile = view
-            .open_thread()
-            .and_then(|id| view.index.thread(id))
-            .map(|thread| thread.profile.as_str())
+            .open_thread_record()
+            .map(|(_, thread)| thread.profile.as_str())
             .unwrap_or_default();
         match view.model_list_state(profile) {
             Some(state) if state.loading => "Loading models…".to_owned(),
@@ -1223,9 +1221,8 @@ fn row(
         Choice::Workspace(workspace) => match workspace {
             WorkspaceChoice::Checkout => {
                 let path = view
-                    .open_thread()
-                    .and_then(|id| view.index.thread(id))
-                    .and_then(|t| view.index.project_id(t))
+                    .open_thread_record()
+                    .and_then(|(_, t)| view.index.project_id(t))
                     .and_then(|pid| view.index.project_path(pid))
                     .unwrap_or_default();
                 ("Checkout".to_owned(), path)
@@ -1244,9 +1241,8 @@ fn row(
         },
         Choice::Model(id) => {
             let current = view
-                .open_thread()
-                .and_then(|tid| view.index.thread(tid))
-                .and_then(|t| t.model.as_deref())
+                .open_thread_record()
+                .and_then(|(_, t)| t.model.as_deref())
                 .unwrap_or_default();
             if id.is_empty() {
                 let right = match (view.default_model_id(), current.is_empty()) {

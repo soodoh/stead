@@ -19,8 +19,8 @@ use super::open_thread::Sought;
 use super::outline::Move;
 use super::pages::{self, route::PageRoute};
 use super::{
-    App, ArchiveConfirm, CLOSE_THREAD_CHOICES, CloseThreadDialog, DeleteConfirm, Effect, Focus,
-    Form, REWIND_MODES, Rewinding, Sidebar, ViewState,
+    App, ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, Effect, Focus, Form,
+    REWIND_MODES, Rewinding, Sidebar, ViewState,
 };
 use crate::config::ProjectKey;
 use crate::connect::EnvironmentName;
@@ -205,6 +205,19 @@ pub(crate) enum Popup {
         kind: WorkspaceInputKind,
         value: String,
     },
+}
+
+impl Popup {
+    /// The Thread id targeted by a Thread lifecycle popup, if any.
+    pub(super) fn target_thread(&self) -> Option<&ThreadId> {
+        match self {
+            Self::CloseThread(dialog) => Some(&dialog.thread_id),
+            Self::ConfirmArchive(confirm) => Some(&confirm.thread_id),
+            Self::ConfirmDelete(confirm) => Some(&confirm.thread_id),
+            Self::RenameThread { thread_id, .. } => Some(thread_id),
+            _ => None,
+        }
+    }
 }
 
 /// What a picker lists.
@@ -978,8 +991,8 @@ impl App {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (_, Some('j')) => self.move_in_popup(1),
                 (_, Some('k')) => self.move_in_popup(-1),
-                (_, Some('a' | 'A')) => return self.confirm_close_thread(0),
-                (_, Some('d' | 'D')) => return self.confirm_close_thread(1),
+                (_, Some('a' | 'A')) => return self.confirm_close_thread(CloseAction::Archive),
+                (_, Some('d' | 'D')) => return self.confirm_close_thread(CloseAction::Delete),
                 _ => {}
             },
             Some(Popup::ConfirmArchive(_)) => match (key.code, typed) {
@@ -1139,8 +1152,7 @@ impl App {
             }
             Some(Popup::CloseThread(_)) => {
                 if let Some(Popup::CloseThread(dialog)) = &mut self.popup {
-                    let last = CLOSE_THREAD_CHOICES.len() - 1;
-                    dialog.at = moved(dialog.at, last);
+                    dialog.selected = dialog.selected.step(by);
                 }
             }
             Some(
@@ -1163,7 +1175,7 @@ impl App {
             return self.confirm_close();
         }
         if let Some(Popup::CloseThread(dialog)) = &self.popup {
-            return self.confirm_close_thread(dialog.at);
+            return self.confirm_close_thread(dialog.selected);
         }
         if let Some(Popup::ConfirmArchive(_)) = self.popup {
             return self.confirm_archive_thread();
@@ -1491,16 +1503,7 @@ impl App {
             self.inform("No Thread is open".to_owned());
             return Vec::new();
         };
-        let pinned = self
-            .index
-            .thread(&thread_id)
-            .is_some_and(|thread| thread.pinned);
-        let body = if pinned {
-            RequestBody::ThreadUnpin { thread_id }
-        } else {
-            RequestBody::ThreadPin { thread_id }
-        };
-        vec![Effect::Request(body)]
+        self.pin_or_unpin_for(thread_id)
     }
 
     /// Regenerates the open Thread's title from the Command Palette.
@@ -1509,9 +1512,7 @@ impl App {
             self.inform("No Thread is open".to_owned());
             return Vec::new();
         };
-        vec![Effect::Request(RequestBody::ThreadRegenerateTitle {
-            thread_id,
-        })]
+        self.regenerate_title_for(thread_id)
     }
 
     /// Opens the mandatory Delete confirmation for the open Thread from the Command Palette.

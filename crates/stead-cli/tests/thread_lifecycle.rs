@@ -1487,3 +1487,132 @@ fn new_thread_in_all_projects_without_hook_falls_back_to_project_picker() {
     driver.wait_for(|e| matches!(e, ClientEvent::ThreadLogSnapshot { .. }));
     assert_shows(&driver, "What should we work on in stead?");
 }
+
+#[test]
+fn alt_x_in_sidebar_targets_selected_thread_and_monitor_warns_as_background_task() {
+    let steady = a_steady();
+    steady.upsert_index_record(
+        "thread",
+        "second",
+        json!({
+            "cwd": CWD,
+            "title": "Background watcher",
+            "profile": "claude",
+            "project_id": "stead",
+            "background_work": {
+                "type": "reported",
+                "entries": [
+                    { "id": "m1", "kind": "monitor", "description": "ci watch" },
+                ],
+            },
+            "updated_at": "2026-12-24T10:00:00.000Z",
+        }),
+    );
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+
+    focus_sidebar(&mut driver);
+    // Select the second Thread while `Fix the build` remains open.
+    driver.key(KeyCode::Char('j'));
+    driver.key(alt('x'));
+    assert_shows(&driver, "Close the Thread?");
+    assert_shows(&driver, "Background watcher");
+    assert_shows(&driver, "1 background task is running.");
+    assert_hides(&driver, "background shell");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|body| {
+        *body
+            == RequestBody::ThreadArchive {
+                thread_id: ThreadId::new("second"),
+            }
+    });
+}
+
+#[test]
+fn model_chip_re_requests_model_list_on_reopen_keeping_prior_choices() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stead_protocol::harness::ModelInfo;
+
+    let steady = FakeSteady::new();
+    steady.upsert_index_record("project", "stead", json!({ "path": CWD, "title": "stead" }));
+    let draft = "01KCRT000000000000000000M1";
+    steady.append_thread_log(&ThreadId::new(draft), []);
+    steady.upsert_index_record(
+        "thread",
+        draft,
+        json!({
+            "cwd": CWD,
+            "profile": "claude",
+            "project_id": "stead",
+            "empty": true,
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ModelList { profile, .. } => {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            let models = if n == 0 {
+                vec![ModelInfo {
+                    id: "model-v1".to_owned(),
+                    name: "Model V1".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                    hidden: false,
+                    favorite: false,
+                    custom: false,
+                }]
+            } else {
+                vec![ModelInfo {
+                    id: "model-v2".to_owned(),
+                    name: "Model V2".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                    hidden: false,
+                    favorite: false,
+                    custom: false,
+                }]
+            };
+            Some(Outcome::Result(ResponseBody::ModelList {
+                profile: profile.clone(),
+                models,
+                default_model: None,
+                read_at: None,
+                error: None,
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open(&steady);
+    click_on(&mut driver, "model: default");
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ModelList { .. }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "Model V1");
+    driver.key(KeyCode::Esc);
+
+    click_on(&mut driver, "model: default");
+    assert_shows(&driver, "Model V1");
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ModelList { .. }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "Model V2");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

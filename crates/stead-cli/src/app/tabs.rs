@@ -621,7 +621,8 @@ impl App {
     }
 
     /// Closes the focused Pane, after a question if a program would end with it. On the
-    /// conversation without a focused Terminal Pane, opens the Archive/Delete close dialog.
+    /// conversation Tab without a focused Terminal Pane, opens the Archive/Delete close dialog
+    /// (for the selected sidebar Thread when the sidebar has focus, else the open Thread).
     pub(super) fn close_pane(&mut self) -> Vec<Effect> {
         let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
             return Vec::new();
@@ -631,10 +632,18 @@ impl App {
             self.inform(NEEDS_NEWER.to_owned());
             return Vec::new();
         }
-        let is_on_conversation = view.tab_id().is_none();
+        let is_on_conversation_tab = view.tab_id().is_none();
         let Some(terminal) = self.focused_terminal().cloned() else {
-            if is_on_conversation {
-                return self.open_close_thread_dialog_for(thread_id);
+            if is_on_conversation_tab {
+                if self.focus == Focus::Sidebar {
+                    return self.open_close_thread_dialog();
+                }
+                if matches!(
+                    self.focus,
+                    Focus::Conversation | Focus::Composer | Focus::Pending
+                ) {
+                    return self.open_close_thread_dialog_for(thread_id);
+                }
             }
             // The sidebar may even cover the Pane.
             self.inform("No Pane has the focus".to_owned());

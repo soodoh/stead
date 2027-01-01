@@ -22,8 +22,36 @@ use crate::keymap::{Action, Context};
 use crate::render::folding::is_done;
 use crate::text::{counted, one_line};
 
-/// The two choices shown in the Close Thread dialog (`Archive` is preselected).
-pub(crate) const CLOSE_THREAD_CHOICES: [&str; 2] = ["Archive", "Delete"];
+/// Choice inside the Close Thread dialog (`Archive` is preselected).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    #[default]
+    Archive,
+    Delete,
+}
+
+impl CloseAction {
+    /// Display order of choices in the Close Thread dialog.
+    pub(crate) const ALL: [Self; 2] = [Self::Archive, Self::Delete];
+
+    /// Label shown in the Close Thread dialog.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Archive => "Archive",
+            Self::Delete => "Delete",
+        }
+    }
+
+    /// Moves to the other choice, clamping at the ends.
+    pub(crate) fn step(self, by: isize) -> Self {
+        let at = Self::ALL
+            .iter()
+            .position(|choice| *choice == self)
+            .unwrap_or(0);
+        let next = at.saturating_add_signed(by).min(Self::ALL.len() - 1);
+        Self::ALL[next]
+    }
+}
 
 /// Live work that closing, archiving, or deleting a Thread would interrupt or stop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +60,7 @@ pub(crate) struct CloseWarnings {
     pub(crate) waiting_on_user: bool,
     pub(crate) subagents: usize,
     pub(crate) background_shells: usize,
+    pub(crate) background_tasks: usize,
     pub(crate) terminal_programs: usize,
 }
 
@@ -42,6 +71,7 @@ impl CloseWarnings {
             && !self.waiting_on_user
             && self.subagents == 0
             && self.background_shells == 0
+            && self.background_tasks == 0
             && self.terminal_programs == 0
     }
 
@@ -54,37 +84,23 @@ impl CloseWarnings {
         if self.waiting_on_user {
             lines.push("A request is waiting for your answer.".to_owned());
         }
-        if self.subagents > 0 {
-            let verb = if self.subagents == 1 { "is" } else { "are" };
-            lines.push(format!(
-                "{} {verb} running.",
-                counted(self.subagents, "Subagent")
-            ));
-        }
-        if self.background_shells > 0 {
-            let verb = if self.background_shells == 1 {
-                "is"
-            } else {
-                "are"
-            };
-            lines.push(format!(
-                "{} {verb} running.",
-                counted(self.background_shells, "background shell")
-            ));
-        }
-        if self.terminal_programs > 0 {
-            let verb = if self.terminal_programs == 1 {
-                "is"
-            } else {
-                "are"
-            };
-            lines.push(format!(
-                "{} {verb} running.",
-                counted(self.terminal_programs, "Terminal program")
-            ));
+        for (count, noun) in [
+            (self.subagents, "Subagent"),
+            (self.background_shells, "background shell"),
+            (self.background_tasks, "background task"),
+            (self.terminal_programs, "Terminal program"),
+        ] {
+            if count > 0 {
+                lines.push(running_warning(count, noun));
+            }
         }
         lines
     }
+}
+
+fn running_warning(count: usize, noun: &str) -> String {
+    let verb = if count == 1 { "is" } else { "are" };
+    format!("{} {verb} running.", counted(count, noun))
 }
 
 /// Dialog opened by `A-x` on the conversation Pane or `D` in the sidebar.
@@ -92,8 +108,7 @@ impl CloseWarnings {
 pub(crate) struct CloseThreadDialog {
     pub(crate) thread_id: ThreadId,
     pub(crate) title: String,
-    /// `0` = Archive (preselected), `1` = Delete.
-    pub(crate) at: usize,
+    pub(crate) selected: CloseAction,
     pub(crate) warnings: CloseWarnings,
 }
 
@@ -517,18 +532,19 @@ impl App {
         let Some(record) = self.index.thread(id) else {
             return CloseWarnings::default();
         };
-        let (reported_subagents, background_shells) = match &record.background_work {
-            BackgroundWorkReport::Reported { entries } => {
-                entries.iter().fold((0, 0), |acc, entry| {
-                    if entry.kind == BackgroundWorkKind::Subagent {
-                        (acc.0 + 1, acc.1)
-                    } else {
-                        (acc.0, acc.1 + 1)
-                    }
-                })
-            }
-            BackgroundWorkReport::NotReported => (0, 0),
-        };
+        let (reported_subagents, background_shells, background_tasks) =
+            match &record.background_work {
+                BackgroundWorkReport::Reported { entries } => {
+                    entries
+                        .iter()
+                        .fold((0, 0, 0), |(sub, shells, tasks), entry| match entry.kind {
+                            BackgroundWorkKind::Subagent => (sub + 1, shells, tasks),
+                            BackgroundWorkKind::Command => (sub, shells + 1, tasks),
+                            _ => (sub, shells, tasks + 1),
+                        })
+                }
+                BackgroundWorkReport::NotReported => (0, 0, 0),
+            };
         let mut turn_running = record.state == Activity::Working;
         let waiting_on_user = record.state == Activity::WaitingOnUser;
         let mut log_subagents = 0usize;
@@ -548,6 +564,7 @@ impl App {
             waiting_on_user,
             subagents: reported_subagents.max(log_subagents),
             background_shells,
+            background_tasks,
             terminal_programs: self.index.running_terminals_of(id),
         }
     }
@@ -558,6 +575,11 @@ impl App {
             self.inform("No Thread is selected".to_owned());
             return Vec::new();
         };
+        self.pin_or_unpin_for(thread_id)
+    }
+
+    /// Pins or unpins `thread_id`.
+    pub(super) fn pin_or_unpin_for(&mut self, thread_id: ThreadId) -> Vec<Effect> {
         let pinned = self
             .index
             .thread(&thread_id)
@@ -576,6 +598,11 @@ impl App {
             self.inform("No Thread is selected".to_owned());
             return Vec::new();
         };
+        self.regenerate_title_for(thread_id)
+    }
+
+    /// Requests regenerating the title of `thread_id`.
+    pub(super) fn regenerate_title_for(&mut self, thread_id: ThreadId) -> Vec<Effect> {
         vec![Effect::Request(RequestBody::ThreadRegenerateTitle {
             thread_id,
         })]
@@ -638,7 +665,7 @@ impl App {
         self.open_popup(Popup::CloseThread(CloseThreadDialog {
             thread_id,
             title,
-            at: 0,
+            selected: CloseAction::Archive,
             warnings,
         }));
         Vec::new()
@@ -661,21 +688,20 @@ impl App {
         }));
     }
 
-    /// Acts on row `at` (`0` = Archive, `1` = Delete) of the Close Thread dialog.
-    pub(super) fn confirm_close_thread(&mut self, at: usize) -> Vec<Effect> {
+    /// Acts on `action` (`Archive` or `Delete`) in the Close Thread dialog.
+    pub(super) fn confirm_close_thread(&mut self, action: CloseAction) -> Vec<Effect> {
         let Some(Popup::CloseThread(dialog)) = self.popup.take() else {
             return Vec::new();
         };
         self.close_popup();
-        match at {
-            0 => vec![Effect::Request(RequestBody::ThreadArchive {
+        match action {
+            CloseAction::Archive => vec![Effect::Request(RequestBody::ThreadArchive {
                 thread_id: dialog.thread_id,
             })],
-            1 => {
+            CloseAction::Delete => {
                 self.open_delete_confirm(dialog.thread_id);
                 Vec::new()
             }
-            _ => Vec::new(),
         }
     }
 

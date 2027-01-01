@@ -133,9 +133,8 @@ impl ViewState<'_> {
     /// The heading shown above the New thread chips.
     pub(crate) fn new_thread_heading(&self) -> String {
         let project = self
-            .open_thread()
-            .and_then(|id| self.index.thread(id))
-            .and_then(|thread| self.index.project_id(thread))
+            .open_thread_record()
+            .and_then(|(_, thread)| self.index.project_id(thread))
             .map(|id| self.index.project_name(id));
         match project.filter(|name| !name.trim().is_empty()) {
             Some(name) => format!("What should we work on in {name}?"),
@@ -145,10 +144,7 @@ impl ViewState<'_> {
 
     /// Current display value for one New thread setup chip.
     pub(crate) fn new_thread_chip_value(&self, chip: NewThreadChip) -> String {
-        let thread = self.open_thread().and_then(|id| {
-            let record = self.index.thread(id)?;
-            Some((id, record))
-        });
+        let thread = self.open_thread_record();
         match chip {
             NewThreadChip::Environment => self.environment.to_string(),
             NewThreadChip::Workspace => match thread {
@@ -198,9 +194,8 @@ impl ViewState<'_> {
             ),
         ];
         if let Some(project_id) = self
-            .open_thread()
-            .and_then(|id| self.index.thread(id))
-            .and_then(|thread| self.index.project_id(thread))
+            .open_thread_record()
+            .and_then(|(_, thread)| self.index.project_id(thread))
         {
             for path in self.index.project_worktrees(project_id) {
                 let label = format!("Worktree {} {path}", dir_label(&path));
@@ -229,9 +224,8 @@ impl ViewState<'_> {
     /// unlisted model id.
     pub(crate) fn model_choices(&self, query: &str) -> Vec<Choice> {
         let profile = self
-            .open_thread()
-            .and_then(|id| self.index.thread(id))
-            .map(|record| record.profile.as_str())
+            .open_thread_record()
+            .map(|(_, record)| record.profile.as_str())
             .unwrap_or_default();
         let trimmed = query.trim();
         let mut choices = Vec::new();
@@ -270,13 +264,10 @@ impl ViewState<'_> {
 
     /// Looks up a non-hidden `ModelInfo` by id for the open Thread's profile.
     pub(crate) fn model_info(&self, model_id: &str) -> Option<&ModelInfo> {
-        let profile = self
-            .open_thread()
-            .and_then(|id| self.index.thread(id))
-            .map(|record| record.profile.as_str())?;
+        let (_, record) = self.open_thread_record()?;
         self.new_thread
             .model_lists
-            .get(profile)?
+            .get(record.profile.as_str())?
             .models
             .iter()
             .find(|model| !model.hidden && model.id == model_id)
@@ -284,13 +275,10 @@ impl ViewState<'_> {
 
     /// The open Thread's Harness profile's default model id, if `model_list` reported one.
     pub(crate) fn default_model_id(&self) -> Option<&str> {
-        let profile = self
-            .open_thread()
-            .and_then(|id| self.index.thread(id))
-            .map(|record| record.profile.as_str())?;
+        let (_, record) = self.open_thread_record()?;
         self.new_thread
             .model_lists
-            .get(profile)?
+            .get(record.profile.as_str())?
             .default_model
             .as_deref()
     }
@@ -469,21 +457,16 @@ impl App {
         self.await_new_thread_with(cwd, options, Some(Box::new(strategy)))
     }
 
-    /// Requests `model_list` for `profile` unless one is already cached or in flight.
+    /// Requests `model_list` for `profile` (`refresh: false`, letting Steady serve its cached
+    /// list or re-read after sign-in/settings changes) while keeping any prior models visible.
+    /// Skips only when a request for `profile` is already queued or in flight.
     pub(super) fn request_model_list_if_needed(&mut self, profile: String) -> Option<Effect> {
         let entry = self
             .new_thread
             .model_lists
             .entry(profile.clone())
             .or_default();
-        if entry.loading || entry.queued || (!entry.models.is_empty() && entry.error.is_none()) {
-            return None;
-        }
-        if entry.error.is_none() && entry.request_id.is_some() {
-            return None;
-        }
-        // Only retry when empty/errored; a successfully loaded list with zero models doesn't loop.
-        if entry.default_model.is_some() && entry.error.is_none() {
+        if entry.loading || entry.queued || entry.request_id.is_some() {
             return None;
         }
         entry.queued = true;

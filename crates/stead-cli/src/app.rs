@@ -104,7 +104,7 @@ pub use launch::Launch;
 use layout::Layouts;
 use lifecycle::Lifecycle;
 pub(crate) use lifecycle::{
-    ArchiveConfirm, CLOSE_THREAD_CHOICES, CloseThreadDialog, DeleteConfirm, REWIND_MODES, Recalled,
+    ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, REWIND_MODES, Recalled,
     Rewinding,
 };
 pub(crate) use new_thread::{
@@ -583,6 +583,12 @@ impl ViewState<'_> {
             View::Thread { thread_id, .. } => Some(thread_id),
             _ => None,
         }
+    }
+
+    /// The open Thread's id and index record, if both exist.
+    pub(crate) fn open_thread_record(&self) -> Option<(&ThreadId, &ThreadRecord)> {
+        let id = self.open_thread()?;
+        Some((id, self.index.thread(id)?))
     }
 
     /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
@@ -1536,16 +1542,7 @@ impl App {
                     self.popover.forget_thread(&id);
                     self.dock.forget_thread(&id);
                     self.forget_new_thread(&id);
-                    if matches!(
-                        &self.popup,
-                        Some(Popup::CloseThread(d)) if d.thread_id == id
-                    ) || matches!(
-                        &self.popup,
-                        Some(Popup::ConfirmArchive(c)) if c.thread_id == id
-                    ) || matches!(
-                        &self.popup,
-                        Some(Popup::ConfirmDelete(c)) if c.thread_id == id
-                    ) {
+                    if self.popup.as_ref().and_then(Popup::target_thread) == Some(&id) {
                         self.close_popup();
                     }
                     if self.state.thread_panes.contains_key(&id)
