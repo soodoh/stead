@@ -2708,3 +2708,251 @@ fn claude_fails_when_stead_mcp_tools_list_probe_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("holder gone"), "stderr was: {stderr:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_fails_when_stead_mcp_tools_list_returns_jsonrpc_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("claude-mcp-list-err");
+    let server_bin = dir.path().join("erroring-stead-mcp");
+    std::fs::write(
+        &server_bin,
+        r#"#!/bin/sh
+echo 'list boom' >&2
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stead","version":"0.0.0"}}}\n'
+            ;;
+        *'"method":"tools/list"'*)
+            printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"list refused"}}\n'
+            ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&server_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&server_bin, perms).unwrap();
+
+    let mcp_config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config_path,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "stead": {
+                    "type": "stdio",
+                    "command": server_bin,
+                    "args": [],
+                    "env": { "STEAD_HOLDER_SOCKET": dir.path().join("holder.sock") }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = spawn_claude_m1(
+        "16161616-1616-4161-8161-161616161616",
+        &[
+            "--mcp-config",
+            mcp_config_path.to_str().unwrap(),
+            "--scenario-json",
+            "{}",
+        ],
+    );
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "req_init",
+                "request": { "subtype": "initialize" }
+            })
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "expected tools/list JSON-RPC error to fail the probe"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("MCP tools/list error") && stderr.contains("list refused"),
+        "stderr was: {stderr:?}"
+    );
+    assert!(stderr.contains("list boom"), "stderr was: {stderr:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_mcp_call_drains_large_stderr_without_sigpipe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("claude-mcp-large-stderr");
+    let server_bin = dir.path().join("noisy-mcp");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"noisy","version":"0.0.0"}}}\n'
+            ;;
+        *'"method":"tools/call"'*)
+            # Write 128 KiB to stderr (far above the 4 KiB cap and pipe buffer) before replying.
+            i=0
+            while [ "$i" -lt 128 ]; do
+                printf '%01023d\n' "$i" >&2 || exit 99
+                i=$((i + 1))
+            done
+            printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"survived-noise"}],"isError":false}}\n'
+            ;;
+    esac
+done
+"#;
+    std::fs::write(&server_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&server_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&server_bin, perms).unwrap();
+
+    let mcp_config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config_path,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "noisy": {
+                    "type": "stdio",
+                    "command": server_bin,
+                    "args": []
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "mcp_call",
+                        "server": "noisy",
+                        "tool": "ping",
+                        "call_id": "toolu_noisy",
+                        "arguments": {}
+                    },
+                    { "type": "text", "chunks": ["done"] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let mut child = spawn_claude_m1(
+        "17171717-1717-4171-8171-171717171717",
+        &[
+            "--mcp-config",
+            mcp_config_path.to_str().unwrap(),
+            "--scenario-json",
+            &scenario_json,
+        ],
+    );
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "user", "message": { "role": "user", "content": "Run noisy MCP" } })
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "noisy MCP call failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("survived-noise"),
+        "expected tool result in stdout: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_probe_keeps_partial_stderr_when_grandchild_holds_stderr_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("claude-mcp-grandchild-stderr");
+    let pid_file = dir.path().join("grandchild.pid");
+    let server_bin = dir.path().join("grandchild-stderr-mcp");
+    let script = format!(
+        r#"#!/bin/sh
+echo 'partial diag' >&2
+sleep 30 </dev/null >/dev/null &
+echo $! > '{}'
+exit 1
+"#,
+        pid_file.display()
+    );
+    std::fs::write(&server_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&server_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&server_bin, perms).unwrap();
+
+    let mcp_config_path = dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config_path,
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "stead": {
+                    "type": "stdio",
+                    "command": server_bin,
+                    "args": [],
+                    "env": { "STEAD_HOLDER_SOCKET": dir.path().join("holder.sock") }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = spawn_claude_m1(
+        "18181818-1818-4181-8181-181818181818",
+        &[
+            "--mcp-config",
+            mcp_config_path.to_str().unwrap(),
+            "--scenario-json",
+            "{}",
+        ],
+    );
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "type": "control_request",
+                "request_id": "req_init",
+                "request": { "subtype": "initialize" }
+            })
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(raw_pid.trim())
+            .status();
+    }
+    assert!(!output.status.success(), "expected probe failure to fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("partial diag"), "stderr was: {stderr:?}");
+}

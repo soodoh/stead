@@ -1140,7 +1140,7 @@ mod tests {
         }
     }
 
-    fn handshake_link_shim(stream: &mut UnixStream, cache: Option<&ServerMessage>) {
+    fn read_hello(stream: &mut UnixStream) {
         let mut dec = Decoder::<ClientMessage>::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -1158,6 +1158,9 @@ mod tests {
                 break;
             }
         }
+    }
+
+    fn send_welcome_and_cache(stream: &mut UnixStream, cache: Option<&ServerMessage>) {
         stream
             .write_all(
                 &protocol::encode(&HolderMessage::Welcome {
@@ -1172,6 +1175,20 @@ mod tests {
                 .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes }).unwrap())
                 .unwrap();
         }
+    }
+
+    fn handshake_link_shim(stream: &mut UnixStream, cache: Option<&ServerMessage>) {
+        read_hello(stream);
+        send_welcome_and_cache(stream, cache);
+    }
+
+    /// Accepts a connection, reads `Hello`, shuts down its read side before sending `Welcome` so
+    /// the shim's first flush write deterministically hits `EPIPE`, and drops the stream.
+    fn accept_and_epipe_after_hello(listener: &UnixListener) {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_hello(&mut stream);
+        stream.shutdown(std::net::Shutdown::Read).unwrap();
+        send_welcome_and_cache(&mut stream, None);
     }
 
     fn read_shim_frame(stream: &mut UnixStream, dec: &mut Decoder<ClientMessage>) -> ShimMessage {
@@ -1529,7 +1546,8 @@ mod tests {
                 .contains("exceeds the holder frame limit")
         );
 
-        // 2. tools/list ack must complete promptly (well under the 500 ms ack timeout).
+        // 2. tools/list ack must complete promptly (well under the 400 ms threshold and 10 s
+        //    TOOLS_LISTED_ACK_TIMEOUT).
         let started = Instant::now();
         send_line(
             &stdin_tx,
@@ -1607,34 +1625,7 @@ mod tests {
             //    accept conn2, read Hello, shut down its read side BEFORE sending Welcome so the
             //    very first flush write (`ToolsListed`) deterministically hits EPIPE, and drop it.
             allow_conn2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let (mut stream2, _) = listener.accept().unwrap();
-            let mut dec2 = Decoder::<ClientMessage>::new();
-            let mut buf2 = [0u8; 4096];
-            loop {
-                let n = stream2.read(&mut buf2).unwrap();
-                assert!(n > 0);
-                dec2.push(&buf2[..n]);
-                if let Some(msg) = dec2.next_message().unwrap() {
-                    assert!(matches!(
-                        msg,
-                        ClientMessage::Hello {
-                            protocol_version: PROTOCOL_VERSION,
-                            ..
-                        }
-                    ));
-                    break;
-                }
-            }
-            stream2.shutdown(std::net::Shutdown::Read).unwrap();
-            stream2
-                .write_all(
-                    &protocol::encode(&HolderMessage::Welcome {
-                        protocol_version: PROTOCOL_VERSION,
-                    })
-                    .unwrap(),
-                )
-                .unwrap();
-            drop(stream2);
+            accept_and_epipe_after_hello(&listener);
 
             // 3. Third connection must receive ToolsListed again and ack it so tools/list replies.
             let (mut stream3, _) = listener.accept().unwrap();
@@ -1654,34 +1645,7 @@ mod tests {
             //    conn4, shut down its read side before Welcome so flushing call 10 hits EPIPE, and
             //    drop it.
             allow_conn4_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let (mut stream4, _) = listener.accept().unwrap();
-            let mut dec4 = Decoder::<ClientMessage>::new();
-            let mut buf4 = [0u8; 4096];
-            loop {
-                let n = stream4.read(&mut buf4).unwrap();
-                assert!(n > 0);
-                dec4.push(&buf4[..n]);
-                if let Some(msg) = dec4.next_message().unwrap() {
-                    assert!(matches!(
-                        msg,
-                        ClientMessage::Hello {
-                            protocol_version: PROTOCOL_VERSION,
-                            ..
-                        }
-                    ));
-                    break;
-                }
-            }
-            stream4.shutdown(std::net::Shutdown::Read).unwrap();
-            stream4
-                .write_all(
-                    &protocol::encode(&HolderMessage::Welcome {
-                        protocol_version: PROTOCOL_VERSION,
-                    })
-                    .unwrap(),
-                )
-                .unwrap();
-            drop(stream4);
+            accept_and_epipe_after_hello(&listener);
 
             // 5. Fifth connection must NOT resend the already-acked ToolsListed, and must deliver
             //    both queued calls in exact FIFO order (id=10 then id=11).
@@ -1968,7 +1932,7 @@ mod tests {
         };
 
         let (init_done_tx, init_done_rx) = mpsc::channel();
-        let (conn1_dropped_tx, conn1_dropped_rx) = mpsc::channel();
+        let (conn2_hello_tx, conn2_hello_rx) = mpsc::channel();
         let (allow_conn2_tx, allow_conn2_rx) = mpsc::channel();
         let (listed_received_tx, listed_received_rx) = mpsc::channel();
         let (release_ack_tx, release_ack_rx) = mpsc::channel();
@@ -1978,13 +1942,15 @@ mod tests {
             handshake_link_shim(&mut stream1, Some(&cache_clone));
             init_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(stream1);
-            let _ = conn1_dropped_tx.send(());
 
-            // Hold conn2 back until tools/list has been sent while disconnected, then verify
-            // tools/list waits for both the reconnect and LinkQueued before replying.
-            allow_conn2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Wait until holder_loop tears down stream1, clears state.writer to None, and sends
+            // Hello on stream2; hold Welcome behind allow_conn2_rx so tools/list deterministically
+            // enters notify_tools_listed with state.writer == None.
             let (mut stream2, _) = listener.accept().unwrap();
-            handshake_link_shim(&mut stream2, Some(&cache_clone));
+            read_hello(&mut stream2);
+            let _ = conn2_hello_tx.send(());
+            allow_conn2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            send_welcome_and_cache(&mut stream2, Some(&cache_clone));
             let mut dec2 = Decoder::new();
             assert_eq!(
                 read_shim_frame_without_ack(&mut stream2, &mut dec2),
@@ -2016,9 +1982,7 @@ mod tests {
             0
         );
         let _ = init_done_tx.send(());
-        conn1_dropped_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
+        conn2_hello_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         send_line(
             &stdin_tx,

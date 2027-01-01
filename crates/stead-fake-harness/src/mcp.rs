@@ -1,10 +1,11 @@
 //! Minimal stdio MCP JSON-RPC 2.0 client used by `Action::McpCall`.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Maximum bytes captured from a failing MCP server's stderr.
-const MAX_STDERR_BYTES: u64 = 4 * 1024;
+const MAX_STDERR_BYTES: usize = 4 * 1024;
 
 /// Resolved launch configuration for a stdio MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +202,7 @@ pub(crate) fn probe_tools_list(
         }
     });
 
-    let stderr_rx = spawn_stderr_reader(stderr);
+    let stderr_capture = spawn_stderr_reader(stderr);
 
     let result = (|| -> Result<Value, String> {
         send_json(
@@ -240,12 +241,16 @@ pub(crate) fn probe_tools_list(
                 "params": {},
             }),
         )?;
-        read_response(&rx, 2, deadline, "stead")
+        let list_resp = read_response(&rx, 2, deadline, "stead")?;
+        if let Some(err) = list_resp.get("error") {
+            return Err(format!("MCP tools/list error: {err}"));
+        }
+        Ok(list_resp)
     })();
 
     drop(stdin);
     reap_child(&mut child);
-    attach_stderr(result, &stderr_rx)
+    attach_stderr(result, &stderr_capture)
 }
 
 /// Spawns `config`, runs the MCP stdio handshake, invokes `tools/call`, and stops the server.
@@ -300,7 +305,7 @@ pub(crate) fn call_tool(
         }
     });
 
-    let stderr_rx = spawn_stderr_reader(stderr);
+    let stderr_capture = spawn_stderr_reader(stderr);
 
     let result = (|| -> Result<McpCallOutcome, String> {
         send_json(
@@ -372,7 +377,7 @@ pub(crate) fn call_tool(
 
     drop(stdin);
     reap_child(&mut child);
-    attach_stderr(result, &stderr_rx)
+    attach_stderr(result, &stderr_capture)
 }
 
 fn load_mcp_config(raw: &str) -> Result<BTreeMap<String, McpServerConfig>, String> {
@@ -491,26 +496,78 @@ fn read_response(
     }
 }
 
-fn spawn_stderr_reader(stderr: impl Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = BufReader::new(stderr)
-            .take(MAX_STDERR_BYTES)
-            .read_to_end(&mut buf);
-        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-    });
-    rx
+#[derive(Default)]
+struct StderrState {
+    bytes: Vec<u8>,
+    eof: bool,
 }
 
-fn attach_stderr<T>(
-    result: Result<T, String>,
-    stderr_rx: &mpsc::Receiver<String>,
-) -> Result<T, String> {
+struct StderrCapture {
+    state: Arc<(Mutex<StderrState>, Condvar)>,
+}
+
+impl StderrCapture {
+    fn take_within(&self, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !st.eof && st.bytes.len() < MAX_STDERR_BYTES {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            st = guard;
+        }
+        String::from_utf8_lossy(&st.bytes).into_owned()
+    }
+}
+
+/// Captures up to [`MAX_STDERR_BYTES`] directly from `stderr` (publishing each chunk immediately
+/// so diagnostics survive a grandchild keeping stderr open), then drains remaining bytes to
+/// [`io::sink`] until EOF so the pipe stays open for the child's lifetime.
+fn spawn_stderr_reader(mut stderr: impl Read + Send + 'static) -> StderrCapture {
+    let state = Arc::new((Mutex::new(StderrState::default()), Condvar::new()));
+    let shared = Arc::clone(&state);
+    thread::spawn(move || {
+        let (lock, cvar) = &*shared;
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let full = {
+                        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let room = MAX_STDERR_BYTES.saturating_sub(st.bytes.len());
+                        if room > 0 {
+                            st.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                            cvar.notify_all();
+                        }
+                        st.bytes.len() >= MAX_STDERR_BYTES
+                    };
+                    if full {
+                        let _ = io::copy(&mut stderr, &mut io::sink());
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        st.eof = true;
+        cvar.notify_all();
+    });
+    StderrCapture { state }
+}
+
+fn attach_stderr<T>(result: Result<T, String>, capture: &StderrCapture) -> Result<T, String> {
     result.map_err(|err| {
-        let stderr_text = stderr_rx
-            .recv_timeout(STDERR_DRAIN_TIMEOUT)
-            .unwrap_or_default();
+        let stderr_text = capture.take_within(STDERR_DRAIN_TIMEOUT);
         let trimmed = stderr_text.trim();
         if trimmed.is_empty() {
             err
