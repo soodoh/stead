@@ -57,9 +57,7 @@ pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<ProjectEntry> 
 /// Picks the best occurrence across `name_lower` for both contiguous matches and subsequence
 /// spread.
 fn fuzzy_rank(query: &[char], name_lower: &str) -> Option<(u8, usize)> {
-    let Some((&first_char, rest)) = query.split_first() else {
-        return None;
-    };
+    let (&first_char, rest) = query.split_first()?;
     let name_chars: Vec<char> = name_lower.chars().collect();
     if let Some(best) = name_chars
         .windows(query.len())
