@@ -583,21 +583,15 @@ function oversizedRequestError(
 	clientRequestId: UuidV7 | undefined,
 	body: RequestBody,
 ): RequestError | undefined {
-	if (body.type === "attachment_upload") {
-		// JSON writes a UTF-16 code unit of the name in up to 6 bytes.
-		return body.bytes.length +
-			escapedUpperBound(body.name) +
-			REQUEST_ENVELOPE_BOUND >
-			MAX_FRAME_LEN
-			? {
-					code: "attachment_too_large",
-					message: "a file can't have more than 10485760 bytes",
-				}
-			: undefined;
+	if (!requestExceedsMaxFrame(wireId, clientRequestId, body)) {
+		return undefined;
 	}
-	return requestExceedsMaxFrame(wireId, clientRequestId, body)
-		? requestTooLargeError()
-		: undefined;
+	return body.type === "attachment_upload"
+		? {
+				code: "attachment_too_large",
+				message: "a file can't have more than 10485760 bytes",
+			}
+		: requestTooLargeError();
 }
 
 function requestExceedsMaxFrame(
@@ -605,14 +599,9 @@ function requestExceedsMaxFrame(
 	clientRequestId: UuidV7 | undefined,
 	body: RequestBody,
 ): boolean {
-	const bounds = requestSizeBounds(body);
-	if (bounds !== undefined) {
-		if (bounds.upper + REQUEST_ENVELOPE_BOUND <= MAX_FRAME_LEN) {
-			return false;
-		}
-		if (bounds.lower >= MAX_FRAME_LEN) {
-			return true;
-		}
+	const exceedsByBounds = requestBoundsCheck(body);
+	if (exceedsByBounds !== undefined) {
+		return exceedsByBounds;
 	}
 	const frame: ControlFrame =
 		clientRequestId !== undefined
@@ -627,50 +616,52 @@ function requestExceedsMaxFrame(
 	return textExceedsByteLen(JSON.stringify(frame), MAX_FRAME_LEN - 1);
 }
 
-/** Cheap lower/upper bounds on the variable-length JSON bytes of large request bodies. */
-function requestSizeBounds(
-	body: RequestBody,
-): { lower: number; upper: number } | undefined {
+/**
+ * Cheap bounds check for large request bodies: returns `true` when guaranteed over
+ * `MAX_FRAME_LEN`, `false` when guaranteed to fit, or `undefined` to measure exactly.
+ */
+function requestBoundsCheck(body: RequestBody): boolean | undefined {
+	let lower: number;
+	let upper: () => number;
 	switch (body.type) {
+		case "attachment_upload":
+			lower = body.bytes.length;
+			upper = () => escapedUpperBound(body.name) + base64UpperBound(body.bytes);
+			break;
 		case "thread_send":
 		case "thread_interrupt_and_send":
-			return {
-				lower: body.text.length,
-				upper:
-					escapedUpperBound(body.thread_id) +
-					escapedUpperBound(body.text) +
-					attachmentsUpperBound(body.attachments),
-			};
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
 		case "thread_queue_edit":
-			return {
-				lower: body.text.length,
-				upper:
-					escapedUpperBound(body.thread_id) +
-					escapedUpperBound(body.item_id) +
-					escapedUpperBound(body.text) +
-					attachmentsUpperBound(body.attachments),
-			};
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.item_id) +
+				escapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
 		case "thread_set_draft":
-			return {
-				lower: body.text?.length ?? 0,
-				upper:
-					escapedUpperBound(body.thread_id) +
-					optEscapedUpperBound(body.text) +
-					attachmentsUpperBound(body.attachments),
-			};
+			lower = body.text?.length ?? 0;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				optEscapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
 		case "subagent_steer":
-			return {
-				lower: body.text.length,
-				upper:
-					escapedUpperBound(body.thread_id) +
-					escapedUpperBound(body.subagent_id) +
-					escapedUpperBound(body.text),
-			};
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.subagent_id) +
+				escapedUpperBound(body.text);
+			break;
 		case "settings_replace":
-			return {
-				lower: body.text.length,
-				upper: escapedUpperBound(body.base) + escapedUpperBound(body.text),
-			};
+			lower = body.text.length;
+			upper = () => escapedUpperBound(body.base) + escapedUpperBound(body.text);
+			break;
 		case "terminal_open": {
 			let placementUpper = 0;
 			if (body.placement !== undefined && body.placement !== null) {
@@ -691,23 +682,46 @@ function requestSizeBounds(
 						return undefined;
 				}
 			}
-			const inputBytesLen = body.input_file?.bytes.length ?? 0;
-			return {
-				lower:
-					(body.cwd?.length ?? 0) + (body.command?.length ?? 0) + inputBytesLen,
-				upper:
-					optEscapedUpperBound(body.project_id) +
-					optEscapedUpperBound(body.thread_id) +
-					optEscapedUpperBound(body.cwd) +
-					optEscapedUpperBound(body.command) +
-					optEscapedUpperBound(body.input_file?.name) +
-					inputBytesLen +
-					placementUpper,
-			};
+			lower =
+				(body.cwd?.length ?? 0) +
+				(body.command?.length ?? 0) +
+				(body.input_file?.bytes.length ?? 0);
+			upper = () =>
+				optEscapedUpperBound(body.project_id) +
+				optEscapedUpperBound(body.thread_id) +
+				optEscapedUpperBound(body.cwd) +
+				optEscapedUpperBound(body.command) +
+				optEscapedUpperBound(body.input_file?.name) +
+				(body.input_file !== undefined && body.input_file !== null
+					? base64UpperBound(body.input_file.bytes)
+					: 0) +
+				placementUpper;
+			break;
 		}
 		default:
 			return undefined;
 	}
+	if (lower >= MAX_FRAME_LEN) {
+		return true;
+	}
+	if (upper() + REQUEST_ENVELOPE_BOUND <= MAX_FRAME_LEN) {
+		return false;
+	}
+	return undefined;
+}
+
+/**
+ * Returns `text.length` when every code unit is unescaped printable ASCII (such as canonical
+ * base64), or `escapedUpperBound(text)` when any character could expand under JSON/UTF-8.
+ */
+function base64UpperBound(text: string): number {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code >= 0x7f || code === 0x22 || code === 0x5c) {
+			return escapedUpperBound(text);
+		}
+	}
+	return text.length;
 }
 
 /** JSON writes every UTF-16 code unit in at most 6 UTF-8 bytes (control chars / lone surrogates). */
@@ -1060,17 +1074,7 @@ export class ClientSession {
 	request(body: RequestBody, clientRequestId?: UuidV7 | null): RequestId {
 		const requestId = this.nextRequestId++;
 		const normalizedClientRequestId = clientRequestId ?? undefined;
-		const oversizedError = oversizedRequestError(
-			this.nextWireId,
-			normalizedClientRequestId,
-			body,
-		);
-		if (oversizedError !== undefined) {
-			this.emitEvent({
-				type: "response",
-				request_id: requestId,
-				error: oversizedError,
-			});
+		if (this.rejectIfOversized(requestId, normalizedClientRequestId, body)) {
 			return requestId;
 		}
 		const tracked: TrackedRequest = {
@@ -1432,18 +1436,10 @@ export class ClientSession {
 			this.sendPageLoad(subscriptionId);
 		}
 		for (const [requestId, tracked] of this.requests) {
-			const oversizedError = oversizedRequestError(
-				this.nextWireId,
-				tracked.clientRequestId,
-				tracked.body,
-			);
-			if (oversizedError !== undefined) {
+			if (
+				this.rejectIfOversized(requestId, tracked.clientRequestId, tracked.body)
+			) {
 				this.requests.delete(requestId);
-				this.emitEvent({
-					type: "response",
-					request_id: requestId,
-					error: oversizedError,
-				});
 				continue;
 			}
 			this.sendRequest(requestId, tracked);
@@ -1820,6 +1816,27 @@ export class ClientSession {
 			tracked.clientRequestId,
 			tracked.body,
 		);
+	}
+
+	private rejectIfOversized(
+		requestId: RequestId,
+		clientRequestId: UuidV7 | undefined,
+		body: RequestBody,
+	): boolean {
+		const oversizedError = oversizedRequestError(
+			this.nextWireId,
+			clientRequestId,
+			body,
+		);
+		if (oversizedError === undefined) {
+			return false;
+		}
+		this.emitEvent({
+			type: "response",
+			request_id: requestId,
+			error: oversizedError,
+		});
+		return true;
 	}
 
 	private sendWire(

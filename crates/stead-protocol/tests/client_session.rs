@@ -244,6 +244,29 @@ fn request_frame_limit_counts_envelope_and_kind_byte_exactly() {
         })
         .collect();
     assert_eq!(refused_events.len(), 1, "{outputs:?}");
+
+    // A borderline AttachmentUpload that fails the loose 1024-byte heuristic yet fits in
+    // MAX_FRAME_LEN is still sent; one byte over MAX_FRAME_LEN returns AttachmentTooLarge.
+    let base_upload = frame_len_with_kind_byte(
+        1,
+        None,
+        RequestBody::AttachmentUpload {
+            name: "a".repeat(200),
+            bytes: Vec::new(),
+        },
+    );
+    let raw_bytes_len = (MAX_FRAME_LEN - base_upload) / 4 * 3;
+    let fitting_upload = RequestBody::AttachmentUpload {
+        name: "a".repeat(200),
+        bytes: vec![0; raw_bytes_len],
+    };
+    let mut session = open_session();
+    session.request(fitting_upload, None);
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(outputs.as_slice(), [Output::Send(_)]),
+        "borderline attachment_upload that fits should be sent"
+    );
 }
 
 #[test]

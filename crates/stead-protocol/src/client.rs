@@ -784,11 +784,7 @@ impl ClientSession {
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
-        if let Some(error) = oversized_request_error(self.next_wire_id, client_request_id, &body) {
-            self.event(ClientEvent::Response {
-                request_id,
-                outcome: Outcome::Error(error),
-            });
+        if self.reject_if_oversized(request_id, client_request_id, &body) {
             return request_id;
         }
         if is_connection_scoped_view_request(&body) && self.state != State::Open {
@@ -1014,13 +1010,7 @@ impl ClientSession {
         }
         let mut kept = BTreeMap::new();
         for (request_id, request) in std::mem::take(&mut self.requests) {
-            if let Some(error) =
-                oversized_request_error(self.next_wire_id, request.client_request_id, &request.body)
-            {
-                self.event(ClientEvent::Response {
-                    request_id,
-                    outcome: Outcome::Error(error),
-                });
+            if self.reject_if_oversized(request_id, request.client_request_id, &request.body) {
                 continue;
             }
             self.send_request(request_id, &request);
@@ -1393,6 +1383,23 @@ impl ClientSession {
         );
     }
 
+    fn reject_if_oversized(
+        &mut self,
+        request_id: RequestId,
+        client_request_id: Option<UuidV7>,
+        body: &RequestBody,
+    ) -> bool {
+        let Some(error) = oversized_request_error(self.next_wire_id, client_request_id, body)
+        else {
+            return false;
+        };
+        self.event(ClientEvent::Response {
+            request_id,
+            outcome: Outcome::Error(error),
+        });
+        true
+    }
+
     /// Sends a request on the current connection, and returns its wire id.
     fn send_wire(
         &mut self,
@@ -1430,6 +1437,8 @@ fn is_connection_scoped_view_request(body: &RequestBody) -> bool {
 }
 
 /// Borrowed mirror of `ControlFrame::Request(Request)` so size checks avoid cloning `body`.
+/// `client_session::request_frame_limit_counts_envelope_and_kind_byte_exactly` verifies exact
+/// byte parity with `length_prefixed::encode`.
 #[derive(Serialize)]
 struct RequestFrameRef<'a> {
     #[serde(rename = "type")]
@@ -1451,19 +1460,15 @@ fn oversized_request_error(
     client_request_id: Option<UuidV7>,
     body: &RequestBody,
 ) -> Option<RequestError> {
-    if let RequestBody::AttachmentUpload { name, bytes } = body {
-        let too_large = base64_len(bytes)
-            .saturating_add(escaped_upper_bound(name))
-            .saturating_add(REQUEST_ENVELOPE_BOUND)
-            > MAX_FRAME_LEN;
-        return too_large.then(|| {
-            RequestError::new(
-                ErrorCode::AttachmentTooLarge,
-                format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
-            )
-        });
+    if !request_exceeds_max_frame(wire_id, client_request_id, body) {
+        return None;
     }
-    request_exceeds_max_frame(wire_id, client_request_id, body).then(|| {
+    Some(if matches!(body, RequestBody::AttachmentUpload { .. }) {
+        RequestError::new(
+            ErrorCode::AttachmentTooLarge,
+            format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
+        )
+    } else {
         RequestError::new(
             ErrorCode::RequestTooLarge,
             format!("a request frame can't have more than {MAX_FRAME_LEN} bytes"),
@@ -1500,6 +1505,10 @@ fn request_exceeds_max_frame(
 /// Returning `None` falls through to exact JSON length counting.
 fn request_size_bounds(body: &RequestBody) -> Option<(usize, usize)> {
     match body {
+        RequestBody::AttachmentUpload { name, bytes } => {
+            let len = base64_len(bytes);
+            Some((len, escaped_upper_bound(name).saturating_add(len)))
+        }
         RequestBody::ThreadSend {
             thread_id,
             text,

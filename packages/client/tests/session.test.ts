@@ -289,6 +289,67 @@ describe("ClientSession (sans-IO core)", () => {
 					output.event.error.code === "request_too_large",
 			),
 		).toHaveLength(1);
+
+		// A borderline attachment_upload that fails the loose 1024-byte heuristic yet fits in
+		// MAX_FRAME_LEN is still sent.
+		const name = "a".repeat(200);
+		const uploadBaseLen =
+			1 +
+			new TextEncoder().encode(
+				JSON.stringify({
+					type: "request",
+					id: 1,
+					body: { type: "attachment_upload", name, bytes: "" },
+				} satisfies ControlFrame),
+			).byteLength;
+		const borderline = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(borderline);
+		borderline.request({
+			type: "attachment_upload",
+			name,
+			bytes: "A".repeat(MAX_FRAME_LEN - uploadBaseLen),
+		});
+		expect(borderline.drainOutputs().map((output) => output.kind)).toEqual([
+			"send",
+		]);
+
+		// Non-base64 bytes strings containing escapable characters are still caught in TS.
+		const escapedUpload = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(escapedUpload);
+		const escapedUploadId = escapedUpload.request({
+			type: "attachment_upload",
+			name: "bad.bin",
+			bytes: "\x00".repeat(3 * 1024 * 1024),
+		});
+		expect(escapedUpload.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: escapedUploadId,
+					error: { code: "attachment_too_large", message: expect.any(String) },
+				},
+			},
+		]);
+
+		const escapedInputFile = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(escapedInputFile);
+		const escapedInputFileId = escapedInputFile.request({
+			type: "terminal_open",
+			on_exit: "keep",
+			ephemeral: true,
+			input_file: { name: "bad.bin", bytes: "\x00".repeat(3 * 1024 * 1024) },
+		});
+		expect(escapedInputFile.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: escapedInputFileId,
+					error: { code: "request_too_large", message: expect.any(String) },
+				},
+			},
+		]);
 	});
 
 	test("skips JSON serialization when cheap bounds prove a request fits", () => {
