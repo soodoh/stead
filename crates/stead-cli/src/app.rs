@@ -12,6 +12,7 @@
 mod conversation;
 mod copy_mode;
 pub mod diff;
+mod dock;
 mod drafts;
 pub mod filter_bar;
 mod find;
@@ -21,10 +22,12 @@ mod layout;
 mod lifecycle;
 mod navigation;
 mod needs_you;
+mod new_thread;
 mod open_thread;
 pub mod outline;
 mod pace;
 pub mod pages;
+pub(crate) mod pending;
 mod pointer;
 mod popover;
 mod popup;
@@ -37,6 +40,7 @@ mod subagent_view;
 mod tabs;
 mod terminal;
 mod terminal_popup;
+mod thread_options;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -55,17 +59,19 @@ use stead_protocol::notification::NotificationClicked;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, ViewedObject,
+    ErrorCode, FollowUp, Outcome, RequestBody, RequestError, ResponseBody, ViewedObject,
 };
 use stead_protocol::settings::{SETTINGS_STATUS_KEY, SETTINGS_STATUS_KIND};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
     TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
 };
-use stead_protocol::thread::{RunId, THREAD_RECORD_KIND};
+use stead_protocol::thread::{
+    RunId, THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, ThreadOptions, WorkspaceStrategy,
+};
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, StoredAttachment,
-    ThreadId, TurnId,
+    ApprovalAnswer, ApprovalDecision, ContentRef, EntryBody, ItemId, ItemKind, Items,
+    StoredAttachment, ThreadId, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -85,13 +91,29 @@ use crate::text::one_line;
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
+use dock::DockState;
+pub(crate) use dock::{
+    ApprovalChoice, ApprovalKeys, BannerAction, DockHit, Docked, DockedQuestion, InterruptedBanner,
+    SetupFailedBanner, UsageLimitBanner, approval_keys, approval_offers_always, choice_label,
+    clean_inline, clean_multiline, help_group as dock_help_group,
+    thread_context as dock_thread_context,
+};
 use drafts::Saving;
 pub(crate) use find::Find;
-pub(crate) use index::{Activity, Index, PullRequestCard, PullRequestState, ThreadRecord};
+pub(crate) use index::{
+    Activity, GitStatusRecord, Index, PullRequestCard, PullRequestState, ThreadRecord,
+    is_same_or_descendant, trim_trailing_slash,
+};
 pub use launch::Launch;
 use layout::Layouts;
 use lifecycle::Lifecycle;
-pub(crate) use lifecycle::{REWIND_MODES, Recalled, Rewinding};
+pub(crate) use lifecycle::{
+    ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, REWIND_MODES, Recalled,
+    Rewinding,
+};
+pub(crate) use new_thread::{
+    NewThreadChip, NewThreadState, WorkspaceChoice, WorkspaceInputKind, dir_label,
+};
 pub(crate) use open_thread::TAIL;
 use open_thread::{OpenThread, Sought, is_text};
 use outline::{Group, Move};
@@ -99,6 +121,8 @@ use pace::Pace;
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 use pages::usage::Usage;
+pub(crate) use pending::{PendingMessage, PendingState};
+use pending::{PendingMessages, Way};
 pub(crate) use pointer::Hit;
 use pointer::{Click, ProgramPress, Selecting};
 pub(crate) use popover::{PopoverItem, PopoverKind, PopoverState, PopoverView};
@@ -120,6 +144,12 @@ use terminal::Terminals;
 pub(crate) use terminal::{FullScreen, PaneState};
 pub use terminal_popup::PopupPlace;
 pub(crate) use terminal_popup::TerminalPopup;
+pub(crate) use thread_options::{
+    CAP_PLAN_MODE, OptionEditor, ThreadOptionField, ThreadOptionHit, ThreadOptionsState,
+    access_level_label, default_effort, effort_choices, effort_levels, format_option_value,
+    profile_candidates, profile_switch_warnings, supported_access_levels, supports_capability,
+    thread_option_fields,
+};
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -389,6 +419,8 @@ pub(crate) enum Focus {
     Sidebar,
     Conversation,
     Composer,
+    /// The Pending messages above the composer.
+    Pending,
     /// A terminal Pane of the open Tab.
     Terminal,
     /// What stands in for the open Tab, whose kind this `stead` doesn't know.
@@ -436,6 +468,12 @@ struct Tip {
 /// Everything there is to draw, which [`render::draw`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct ViewState<'a> {
+    /// How many rows the screen has.
+    pub(crate) screen_height: u16,
+    pending_messages: &'a PendingMessages,
+    pub(crate) dock: &'a DockState,
+    /// The requests that Steady hasn't answered.
+    unanswered: &'a BTreeMap<RequestId, RequestBody>,
     /// The user's home directory, if it is known.
     home: Option<&'a str>,
     pub(crate) connection: ConnectionState,
@@ -477,7 +515,7 @@ pub struct ViewState<'a> {
     pub(crate) picker_environment: Option<&'a EnvironmentName>,
     pub(crate) palette_commands: &'a [PaletteCommand],
     pub(crate) command_palette: &'a PaletteState,
-    settings: &'a Settings,
+    pub(crate) settings: &'a Settings,
     /// The note that shows over the View, if one does.
     pub(crate) tip: Option<&'a str>,
     /// What the user is doing on the outline page.
@@ -516,6 +554,8 @@ pub struct ViewState<'a> {
     thread_composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
+    /// State for New thread empty-state chips and cached `model_list` results.
+    pub(crate) new_thread: &'a NewThreadState,
     /// How many messages Steady hasn't answered yet.
     pub(crate) sending: usize,
     pub(crate) notice: Option<&'a Notice>,
@@ -553,6 +593,12 @@ impl ViewState<'_> {
             View::Thread { thread_id, .. } => Some(thread_id),
             _ => None,
         }
+    }
+
+    /// The open Thread's id and index record, if both exist.
+    pub(crate) fn open_thread_record(&self) -> Option<(&ThreadId, &ThreadRecord)> {
+        let id = self.open_thread()?;
+        Some((id, self.index.thread(id)?))
     }
 
     /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
@@ -652,6 +698,11 @@ impl ViewState<'_> {
             ProjectKey::One { project_id, .. } => self.index.project_name(project_id),
         })
     }
+
+    /// The IANA time zone configured for this client.
+    pub(crate) fn time_zone(&self) -> &str {
+        &self.usage.time_zone
+    }
 }
 
 /// The TUI's state.
@@ -735,6 +786,10 @@ pub struct App {
     quit_asked: Option<(Action, Context)>,
     /// The Thread opened last, and the one opened before it.
     recent: [Option<ThreadId>; 2],
+    /// What the user does with the open Thread's Pending messages.
+    pending_messages: PendingMessages,
+    /// Docked questions, approval card state, and status banner state.
+    dock: DockState,
     /// What the user is doing on the outline page.
     page_state: PageState,
     /// What each page's tab lists.
@@ -775,6 +830,8 @@ pub struct App {
     kept: Composer,
     /// What waits for Steady's answer to a Fork or a Rewind, and the files of sent messages.
     lifecycle: Lifecycle,
+    /// State for New thread empty-state chips, workspace switching, and `model_list` choices.
+    new_thread: NewThreadState,
     notice: Option<Notice>,
     now: Option<Timestamp>,
     /// Whether what shows may have changed since it was last drawn.
@@ -839,6 +896,8 @@ impl App {
             tip: None,
             quit_asked: None,
             recent: [None, None],
+            pending_messages: PendingMessages::default(),
+            dock: DockState::default(),
             page_state: PageState::default(),
             lists: BTreeMap::new(),
             usage: Usage::default(),
@@ -861,6 +920,7 @@ impl App {
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
             lifecycle: Lifecycle::default(),
+            new_thread: NewThreadState::default(),
             notice: None,
             now: None,
             changed: true,
@@ -900,6 +960,10 @@ impl App {
     pub fn view(&self) -> ViewState<'_> {
         let thread = self.thread.as_ref();
         ViewState {
+            screen_height: self.size.height,
+            pending_messages: &self.pending_messages,
+            dock: &self.dock,
+            unanswered: &self.unanswered,
             home: self.home.as_deref(),
             connection: self.connection,
             environment: &self.environment,
@@ -951,6 +1015,7 @@ impl App {
             known_chips: &self.popover.known,
             thread_composer: &self.composer,
             composers: &self.composers,
+            new_thread: &self.new_thread,
             sending: self.sending(),
             notice: self.notice.as_ref(),
             after_prefix: self.pending.after_prefix(),
@@ -1065,9 +1130,11 @@ impl App {
                     app.loaded = *loaded;
                     // Any other gets it with the focus.
                     let subagents = app.subagent_composers.values_mut();
-                    for composer in subagents.chain([&mut app.composer]) {
+                    let edited = app.pending_messages.composer_mut();
+                    for composer in subagents.chain([&mut app.composer]).chain(edited) {
                         composer.set_preset(app.loaded.keymap.preset());
                     }
+                    app.dock.set_preset(app.loaded.keymap.preset());
                     if !app.view().pulse().is_smooth()
                         && let Some(thread) = &mut app.thread
                     {
@@ -1096,7 +1163,14 @@ impl App {
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
+        self.sync_dock();
+        effects.extend(self.sync_pending());
         effects.extend(self.sync_popover());
+        let quits = |it: &Effect| matches!(it, Effect::Exit(_));
+        if effects.iter().any(quits) {
+            self.put_edit_aside();
+            self.keep_unsent();
+        }
         self.save_drafts(was_writing, &mut effects);
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
@@ -1144,7 +1218,18 @@ impl App {
     fn ages_change(&self, now: Timestamp) -> bool {
         let is_same =
             |then| render::age(Some(then), self.now) == render::age(Some(then), Some(now));
-        !self.index.times().all(is_same)
+        if !self.index.times().all(is_same) {
+            return true;
+        }
+        let view = self.view();
+        if let Some(Docked::UsageLimit(banner)) = view.dock()
+            && let Some(ts) = banner.shown_timestamp()
+        {
+            let mut next = view;
+            next.now = Some(now);
+            return view.format_reset_time(ts) != next.format_reset_time(ts);
+        }
+        false
     }
 
     /// Lets time pass until `now`.
@@ -1173,6 +1258,10 @@ impl App {
             });
         }
         self.since_typed = self.since_typed.saturating_add(passed);
+        // Behind a Subagent's View its row can't be read, so its time waits.
+        if self.subagent_views() == 0 {
+            self.changed |= self.pending_messages.tick(passed);
+        }
         self.tick_drafts(passed);
         let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
@@ -1197,11 +1286,17 @@ impl App {
         if matches!(body, RequestBody::ThreadCreate { .. }) {
             self.awaited = Some(id);
         }
+        self.new_thread_requested(id, &body);
         self.diff_requested(id, &body);
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
         self.usage.requested(id, &body);
+        let is_about_pending = pending::is_request(&body);
         self.unanswered.insert(id, body);
+        if is_about_pending {
+            // The rows show at once what was asked.
+            self.follow_selected();
+        }
     }
 
     /// Records the id of the subscription that an [`Effect::Subscribe`] asked for.
@@ -1427,9 +1522,12 @@ impl App {
                 } else if let IndexChange::Upsert { record } = &change
                     && kind == THREAD_RECORD_KIND
                 {
-                    self.change_thread(&ThreadId::new(&record.key), |index| index.apply(&change));
-                } else if kind == THREAD_LINKS_RECORD_KIND {
-                    // Its cards are in the conversation.
+                    let id = ThreadId::new(&record.key);
+                    self.in_place(|app| app.change_thread(&id, |index| index.apply(&change)));
+                } else if [THREAD_LINKS_RECORD_KIND, THREAD_QUEUE_RECORD_KIND]
+                    .contains(&kind.as_str())
+                {
+                    // Its cards are in the conversation, or its rows leave that less room.
                     self.in_place(|app| app.index.apply(&change));
                 } else {
                     self.index.apply(&change);
@@ -1452,6 +1550,11 @@ impl App {
                     && let id = ThreadId::new(key)
                 {
                     self.popover.forget_thread(&id);
+                    self.dock.forget_thread(&id);
+                    self.forget_new_thread(&id);
+                    if self.popup.as_ref().and_then(Popup::target_thread) == Some(&id) {
+                        self.close_popup();
+                    }
                     if self.state.thread_panes.contains_key(&id)
                         || self.state.dismissed_suggestions.contains_key(&id)
                     {
@@ -1648,10 +1751,25 @@ impl App {
             }
         }
         if settings::is_request(&body) {
-            return self.settings_answered(body, outcome);
+            let is_text = matches!(body, RequestBody::SettingsText);
+            let mut effects = self.settings_answered(body, outcome);
+            if is_text {
+                effects.extend(self.send_undecided());
+            }
+            return effects;
+        }
+        if pending::is_request(&body) {
+            return self.pending_answered(body, outcome);
+        }
+        if dock::is_request(&body) {
+            return self.dock_answered(body, outcome);
         }
         if matches!(body, RequestBody::UsageReport(_)) {
             self.usage.answered(request_id, outcome);
+            return Vec::new();
+        }
+        if let RequestBody::ModelList { profile, .. } = body {
+            self.new_thread_model_list_answered(request_id, profile, outcome);
             return Vec::new();
         }
         match (body, outcome) {
@@ -1668,21 +1786,41 @@ impl App {
                 let project_id = self.index.project_at(&cwd).map(|(id, _)| id);
                 let project = self.project_with(project_id);
                 self.index.created(*thread, Some(&project));
+                let switch = self.take_workspace_switch(request_id);
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {
-                        add_before(self.composer_of(id), written);
+                        add_before(self.composer_of(id.clone()), written);
+                    }
+                    if let Some(switch) = switch {
+                        return self
+                            .finish_workspace_switch(switch, &id)
+                            .into_iter()
+                            .collect();
                     }
                     self.inform("The new Thread is in the sidebar".to_owned());
                     return Vec::new();
                 }
                 self.awaited = None;
                 let view = self.view().view_of(&id);
-                self.show(view)
+                let mut effects = self.show(view);
+                if let Some(switch) = switch {
+                    effects.extend(self.finish_workspace_switch(switch, &id));
+                }
+                effects
             }
-            (RequestBody::ThreadSend { thread_id, .. }, Outcome::Result(result)) => {
+            (
+                RequestBody::ThreadSend { thread_id, .. }
+                | RequestBody::ThreadInterruptAndSend { thread_id, .. },
+                Outcome::Result(result),
+            ) => {
                 self.index.sent(&thread_id);
-                if let ResponseBody::ThreadSent { queued: true, .. } = result {
+                if let ResponseBody::ThreadSent {
+                    queued: true,
+                    item_id,
+                } = result
+                {
+                    self.pending_messages.queued(item_id);
                     // It isn't in the conversation until it is sent.
                     self.inform("Queued until the Turn ends".to_owned());
                 }
@@ -1703,19 +1841,41 @@ impl App {
                 self.palette_answered(request_id, outcome);
                 Vec::new()
             }
+            (RequestBody::ThreadPin { .. }, Outcome::Result(ResponseBody::ThreadPinned)) => {
+                self.inform("Pinned the Thread".to_owned());
+                Vec::new()
+            }
+            (RequestBody::ThreadUnpin { .. }, Outcome::Result(ResponseBody::ThreadUnpinned)) => {
+                self.inform("Unpinned the Thread".to_owned());
+                Vec::new()
+            }
             (RequestBody::ThreadRename { .. }, Outcome::Result(ResponseBody::ThreadRenamed)) => {
                 self.inform("Renamed the Thread".to_owned());
                 Vec::new()
             }
-            (RequestBody::ThreadArchive { .. }, Outcome::Result(ResponseBody::ThreadArchived)) => {
-                self.inform("Archived the Thread".to_owned());
+            (
+                RequestBody::ThreadRegenerateTitle { .. },
+                Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested),
+            ) => {
+                self.inform("Regenerating the Thread title".to_owned());
                 Vec::new()
             }
+            (
+                RequestBody::ThreadArchive { thread_id },
+                Outcome::Result(ResponseBody::ThreadArchived),
+            ) => self.thread_archived(&thread_id),
             (
                 RequestBody::ThreadUnarchive { .. },
                 Outcome::Result(ResponseBody::ThreadUnarchived),
             ) => {
                 self.inform("Unarchived the Thread".to_owned());
+                Vec::new()
+            }
+            (
+                RequestBody::ThreadDelete { thread_id, .. },
+                Outcome::Result(ResponseBody::ThreadDeleted),
+            ) => {
+                self.thread_deleted(&thread_id);
                 Vec::new()
             }
             (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
@@ -1750,6 +1910,9 @@ impl App {
             (
                 RequestBody::ThreadSend {
                     thread_id, text, ..
+                }
+                | RequestBody::ThreadInterruptAndSend {
+                    thread_id, text, ..
                 },
                 Outcome::Error(error),
             ) => {
@@ -1783,6 +1946,7 @@ impl App {
                 }),
             ) => Vec::new(),
             (RequestBody::ThreadCreate { .. }, Outcome::Error(error)) => {
+                let _ = self.take_workspace_switch(request_id);
                 let (written, effects) = if self.awaited == Some(request_id) {
                     self.awaited = None;
                     let written = std::mem::take(&mut self.composer);
@@ -1873,6 +2037,7 @@ impl App {
         if self.view().open_thread().is_some_and(is_gone) {
             // What the user is writing belongs to no Thread now. It mustn't be sent to another by
             // the next Enter, so none gets the focus, and it waits for the one opened next.
+            self.leave_pending();
             let composer = std::mem::take(&mut self.composer);
             let effects = self.go_to(View::NeedsYou);
             let notice = if composer.text().is_empty() {
@@ -2188,12 +2353,7 @@ impl App {
         }
         if is_new {
             effects.extend(self.leave_thread());
-            if let Some(id) = self.awaited.take() {
-                let composer = std::mem::take(&mut self.composer);
-                if !composer.text().is_empty() {
-                    self.new_composers.insert(id, composer);
-                }
-            }
+            self.stash_awaited_composer();
             self.page_state = PageState::default();
             let active_diff_tab =
                 DiffTab::from_index(self.diff.active_tab).unwrap_or(DiffTab::Turn);
@@ -2222,6 +2382,7 @@ impl App {
                 }
             }
             self.view = Some(view);
+            self.reset_new_thread_chip();
             self.refresh_known_chips();
             if self.thread.is_some() {
                 let known = self.popover.known.clone();
@@ -2244,6 +2405,7 @@ impl App {
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
         self.give_up_forking();
+        self.leave_pending();
         let thread = self.thread.take()?;
         self.awaited_pane = None;
         self.resizing = false;
@@ -2292,6 +2454,7 @@ impl App {
                     // Its keys move borders, and no program gets what is typed.
                 } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
                     return self.paste_in_terminal(&text);
+                } else if self.paste_in_question(&text) {
                 } else if self.focus == Focus::Composer {
                     self.composer_mut().paste(&text);
                 }
@@ -2354,7 +2517,9 @@ impl App {
     /// which that opens.
     fn set_focus(&mut self, focus: Focus) {
         let tab = match focus {
-            Focus::Composer | Focus::Conversation | Focus::Page => OpenTab::default(),
+            Focus::Composer | Focus::Conversation | Focus::Pending | Focus::Page => {
+                OpenTab::default()
+            }
             Focus::Terminal | Focus::Placeholder | Focus::Sidebar | Focus::Panel => {
                 self.tab.clone()
             }
@@ -2470,6 +2635,7 @@ impl App {
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
+            Focus::Pending => Context::Pending,
             Focus::Composer => Context::Composer(match self.loaded.keymap.preset() {
                 // The one that shows where nothing was written yet has no preset.
                 Preset::Emacs => ComposerMode::Emacs,
@@ -2516,6 +2682,10 @@ impl App {
             && self.pending == Pending::default()
             && let Some(effects) = self.handle_popover_or_suggestion_key(key)
         {
+            self.quit_asked = None;
+            return effects;
+        }
+        if let Some(effects) = self.handle_dock_key(key) {
             self.quit_asked = None;
             return effects;
         }
@@ -2617,6 +2787,10 @@ impl App {
         match action {
             Action::FocusConversation if is_operating => {}
             Action::ToggleSidebar => return self.toggle_sidebar(),
+            Action::ThreadOptions => {
+                return self.open_thread_options(ThreadOptionField::Profile);
+            }
+            Action::CycleMode => return self.cycle_mode(),
             Action::NextRegion => self.next_region(),
             Action::NormalMode if self.focus == Focus::Composer => {
                 self.composer_mut().enter_normal();
@@ -2642,11 +2816,49 @@ impl App {
             Action::QuitIfEmpty => return self.quit_if_empty(asked),
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
-            Action::Send => return self.send(),
+            Action::Send => return self.send(Way::Usual),
+            Action::SendOtherWay => return self.send_other_way(),
+            Action::EditPending => return self.edit_older_pending(),
+            Action::EditNewerPending => return self.edit_newer_pending(),
+            Action::SelectPending => self.select_newest_pending(),
+            Action::EditMessage
+            | Action::CancelMessage
+            | Action::MoveMessageDown
+            | Action::MoveMessageUp
+            | Action::SendMessageNow => return self.act_on_pending(action),
+            Action::Approve => return self.answer_approval(ApprovalChoice::Approve),
+            Action::AlwaysAllow => return self.answer_approval(ApprovalChoice::AlwaysAllow),
+            Action::Deny => return self.answer_approval(ApprovalChoice::Deny),
+            Action::PreviousQuestion => {
+                if !self.is_answering_question()
+                    && self.focus == Focus::Conversation
+                    && self.view().shows_new_thread_chips()
+                {
+                    self.step_new_thread_chip(true);
+                } else {
+                    self.question_back();
+                }
+            }
+            Action::SkipQuestion => {
+                if !self.is_answering_question()
+                    && self.popover.shown.is_none()
+                    && self.active_suggestion().is_none()
+                    && self.view().shows_new_thread_chips()
+                {
+                    self.step_new_thread_chip(false);
+                } else {
+                    return self.skip_question();
+                }
+            }
+            Action::DismissQuestion => return self.dismiss_question(),
             Action::Newline => {
+                if self.is_question_composer_locked() {
+                    return Vec::new();
+                }
                 let known = self.popover.known.clone();
                 self.composer_mut().chipify_before_cursor(&known);
                 self.composer_mut().newline();
+                self.after_question_composer_edit();
             }
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
@@ -2656,6 +2868,12 @@ impl App {
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
             Action::Open if self.focus == Focus::Conversation => {
+                if self.is_answering_question() && self.cursor_confirms_question() {
+                    return self.confirm_question();
+                }
+                if self.view().shows_new_thread_chips() {
+                    return self.activate_new_thread_chip(self.view().new_thread_chip());
+                }
                 return self.open_or_fold_block().into_iter().collect();
             }
             Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
@@ -2690,7 +2908,16 @@ impl App {
             Action::Peek => self.peek(),
             Action::MoreOutputLines => return self.step_output_lines(true).into_iter().collect(),
             Action::FewerOutputLines => return self.step_output_lines(false).into_iter().collect(),
-            Action::LeaveSubagent => self.leave_subagent(),
+            Action::LeaveSubagent => {
+                if self.subagent_views() == 0
+                    && self.focus == Focus::Conversation
+                    && self.view().shows_new_thread_chips()
+                {
+                    self.step_new_thread_chip(true);
+                } else {
+                    self.leave_subagent();
+                }
+            }
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
             }
@@ -2717,7 +2944,7 @@ impl App {
             Action::FocusPaneUp => self.move_focus(Direction::Up),
             Action::FocusPaneRight => self.move_focus(Direction::Right),
             Action::ZoomPane => return self.toggle_zoom().into_iter().collect(),
-            Action::ClosePane => return self.close_pane().into_iter().collect(),
+            Action::ClosePane => return self.close_pane(),
             Action::RenameTab | Action::CloseTab if self.view().is_on_unknown_tab() => {
                 self.inform(NEEDS_NEWER.to_owned());
             }
@@ -2753,7 +2980,12 @@ impl App {
             Action::QuickSelect => self.start_quick_select(),
             Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
-            Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
+            Action::CopyThreadId => return self.copy_target_thread_id().into_iter().collect(),
+            Action::PinThread => return self.pin_or_unpin_thread(),
+            Action::RenameThread => return self.ask_thread_rename_selected(),
+            Action::RegenerateThreadTitle => return self.regenerate_thread_title(),
+            Action::ArchiveThread => return self.archive_or_unarchive_selected(),
+            Action::ArchiveOrDeleteThread => return self.open_close_thread_dialog(),
             Action::ForkThread => return self.fork_at_cursor(),
             Action::RewindThread => self.ask_rewind(),
             Action::EditFromHere => self.edit_from_here(),
@@ -2796,6 +3028,11 @@ impl App {
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
             KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
+            KeyCode::Right | KeyCode::Char('l')
+                if self.focus == Focus::Conversation && self.view().shows_new_thread_chips() =>
+            {
+                return self.step_new_thread_chip(false);
+            }
             _ => {}
         }
         if self.focus == Focus::Composer {
@@ -2833,11 +3070,20 @@ impl App {
                 };
                 self.selection = entries.get(to).cloned();
             }
+            (Focus::Conversation, Action::SelectNext) if self.view().shows_new_thread_chips() => {
+                self.step_new_thread_chip(false);
+            }
+            (Focus::Conversation, Action::SelectPrevious)
+                if self.view().shows_new_thread_chips() =>
+            {
+                self.step_new_thread_chip(true);
+            }
             (Focus::Conversation, Action::SelectNext) => self.next_block(),
             (Focus::Conversation, Action::SelectPrevious) => self.previous_block(),
             (Focus::Conversation, Action::SelectFirst) => self.first_block(),
             (Focus::Conversation, Action::SelectLast) => self.last_block(),
             (Focus::Panel, action) => self.move_in_diff(action),
+            (Focus::Pending, action) => self.step_pending(action),
             _ => {}
         }
     }
@@ -2895,30 +3141,33 @@ impl App {
         })]
     }
 
-    /// Creates a new Draft in the open Project, which opens once Steady has answered.
-    fn new_thread(&mut self) -> Vec<Effect> {
-        // One that is being created comes first.
-        if self.view.is_none() {
-            return Vec::new();
-        }
-        let path = match &self.project {
-            None => return Vec::new(),
-            Some(ProjectKey::All) => None,
-            Some(ProjectKey::One { project_id, .. }) => self.index.project_path(project_id),
-        };
-        match path {
-            Some(path) => self.await_new_thread(path),
-            None => {
-                self.not_yet("A new Thread in All Projects");
-                Vec::new()
+    /// Asks for a new Thread in `directory`, and leaves the open View for it. What is typed from
+    /// here on is for that Thread.
+    fn await_new_thread(&mut self, directory: String) -> Vec<Effect> {
+        self.await_new_thread_with(directory, None, None)
+    }
+
+    /// Stashes the draft text or attachments typed for an in-flight `ThreadCreate` before leaving
+    /// it for another View or new Draft.
+    fn stash_awaited_composer(&mut self) {
+        if let Some(id) = self.awaited.take() {
+            let composer = std::mem::take(&mut self.composer);
+            if !composer.text().is_empty() || !composer.attachments().is_empty() {
+                self.new_composers.insert(id, composer);
             }
         }
     }
 
-    /// Asks for a new Thread in `directory`, and leaves the open View for it. What is typed from
-    /// here on is for that Thread.
-    fn await_new_thread(&mut self, directory: String) -> Vec<Effect> {
+    /// Asks for a new Thread in `directory` with optional `options` and `workspace` strategy,
+    /// leaving the open View for it so anything typed from here on goes to the new Thread.
+    pub(super) fn await_new_thread_with(
+        &mut self,
+        directory: String,
+        options: Option<Box<ThreadOptions>>,
+        workspace: Option<Box<WorkspaceStrategy>>,
+    ) -> Vec<Effect> {
         let left = self.leave_thread();
+        self.stash_awaited_composer();
         add_before(&mut self.composer, std::mem::take(&mut self.kept));
         self.left_for_new_thread = self.view.take();
         self.selection = None;
@@ -2927,14 +3176,46 @@ impl App {
         let create = Effect::Request(RequestBody::ThreadCreate {
             cwd: directory,
             title: None,
-            options: None,
-            workspace: None,
+            options,
+            workspace,
         });
         left.into_iter().chain([create]).collect()
     }
 
-    /// Sends the message, unless it is blank or there is no Thread to send it to yet.
-    fn send(&mut self) -> Vec<Effect> {
+    /// Queues the message where it would steer the Turn, and the other way around. With nothing
+    /// written, that sends the oldest queued message now.
+    fn send_other_way(&mut self) -> Vec<Effect> {
+        if self.is_question_submitting() {
+            return Vec::new();
+        }
+        if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
+            return self.send_thread_message(Way::Usual);
+        }
+        if self.shown_composer().text().trim().is_empty()
+            && self.shown_composer().attachments().is_empty()
+        {
+            return self.send_oldest_queued();
+        }
+        self.send_thread_message(self.other_way())
+    }
+
+    /// Sends the message this way, unless it is blank or there is no Thread to send it to yet. The
+    /// edit of a Pending message is saved instead, and a docked question confirms/submits its
+    /// answer.
+    fn send(&mut self, way: Way) -> Vec<Effect> {
+        if self.is_editing_pending() {
+            return self.save_edit();
+        }
+        if self.is_answering_question() {
+            return self.confirm_question();
+        }
+        self.send_thread_message(way)
+    }
+
+    fn send_thread_message(&mut self, way: Way) -> Vec<Effect> {
+        if self.is_editing_pending() {
+            return self.save_edit();
+        }
         if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
             if !self.shown_composer().attachments().is_empty() {
                 self.inform("Write a message to send the attachments with".to_owned());
@@ -2954,34 +3235,80 @@ impl App {
         if let Some(thread) = &mut self.thread {
             thread.note_sent(&text);
         }
-        let attachments = self.composer.take_attachments();
-        self.send_message(text, attachments)
+        let attachments = self.composer_mut().take_attachments();
+        match way {
+            Way::Queue => self.send_message(text, attachments, Some(FollowUp::Queue)),
+            Way::Interrupt => self.send_in_view(attachments, |thread_id, attachments| {
+                RequestBody::ThreadInterruptAndSend {
+                    thread_id,
+                    text,
+                    attachments,
+                }
+            }),
+            Way::Opposite => {
+                let effect = self.send_opposite(text, attachments);
+                effect.into_iter().collect()
+            }
+            Way::Usual => self.send_message(text, attachments, None),
+        }
     }
 
     /// Sends the open Thread a message with these files, and goes to the end of the conversation.
-    fn send_message(&mut self, text: String, attachments: Vec<StoredAttachment>) -> Vec<Effect> {
+    fn send_message(
+        &mut self,
+        text: String,
+        attachments: Vec<StoredAttachment>,
+        follow_up: Option<FollowUp>,
+    ) -> Vec<Effect> {
+        self.send_in_view(attachments, |thread_id, attachments| {
+            RequestBody::ThreadSend {
+                thread_id,
+                text,
+                follow_up,
+                attachments,
+            }
+        })
+    }
+
+    /// Sends the open Thread the message that `body` makes with these files, and goes to the end of
+    /// the conversation.
+    fn send_in_view(
+        &mut self,
+        attachments: Vec<StoredAttachment>,
+        body: impl FnOnce(ThreadId, Vec<ContentRef>) -> RequestBody,
+    ) -> Vec<Effect> {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
         thread.main.scroll = 0;
-        let refs = attachments.iter().map(|it| it.content_ref.clone());
-        let body = RequestBody::ThreadSend {
-            thread_id: thread.id.clone(),
-            text,
-            follow_up: None,
-            attachments: refs.collect(),
-        };
+        let body = body(thread.id.clone(), drafts::refs(&attachments));
         self.lifecycle.sending(&body, attachments);
         vec![Effect::Request(body)]
     }
 
-    /// Has the agent carry out the plan it proposed. What is in the composer stays there.
+    /// Has the agent carry out the plan it proposed, turning plan mode off first when the live
+    /// capabilities include it. What is in the composer stays there.
     fn implement_plan(&mut self) -> Vec<Effect> {
         if self.view().proposed_plan().is_none() {
             self.inform("There is no plan to implement".to_owned());
             return Vec::new();
         }
-        self.send_message(IMPLEMENT.to_owned(), Vec::new())
+        let mut effects = Vec::new();
+        if let Some((thread_id, record)) = self.view().open_thread_record()
+            && record.plan_mode
+            && supports_capability(record, CAP_PLAN_MODE)
+        {
+            effects.push(Effect::Request(RequestBody::ThreadSetOptions {
+                thread_id: thread_id.clone(),
+                options: ThreadOptions {
+                    plan_mode: Some(false),
+                    ..ThreadOptions::default()
+                },
+                on_background_work: None,
+            }));
+        }
+        effects.extend(self.send_message(IMPLEMENT.to_owned(), Vec::new(), None));
+        effects
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
@@ -3013,8 +3340,16 @@ impl App {
         let Some(thread) = &self.thread else {
             return 0;
         };
-        let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
-        self.unanswered.values().filter(is_send).count()
+        let is_send = |body: &&RequestBody| {
+            matches!(
+                body,
+                RequestBody::ThreadSend { thread_id, .. }
+                | RequestBody::ThreadInterruptAndSend { thread_id, .. }
+                    if *thread_id == thread.id
+            )
+        };
+        let undecided = self.pending_messages.undecided(&thread.id);
+        self.unanswered.values().filter(is_send).count() + undecided
     }
 }
 

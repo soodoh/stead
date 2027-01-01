@@ -101,6 +101,44 @@ pub(super) fn landing(
     view.unwrap_or(View::NeedsYou)
 }
 
+/// The View that switching to a Project returns to: its last View (any page or non-archived Thread,
+/// including a blank Draft), else its newest active Thread (or a blank Draft if that is all it
+/// has), else Needs you.
+pub(super) fn project_landing(
+    index: &Index,
+    environment_id: Ulid,
+    project: &ProjectKey,
+    state: &ClientState,
+    settings: &config::Sidebar,
+) -> View {
+    let last_view = state.last_views.get(project).filter(|view| match view {
+        View::Thread {
+            environment_id: on,
+            thread_id,
+        } => {
+            let mut threads = index.threads_of(project).into_iter();
+            let is_usable = |(id, it): (_, &ThreadRecord)| id == thread_id && !it.archived;
+            *on == environment_id && threads.any(is_usable)
+        }
+        View::NeedsYou
+        | View::Workflows
+        | View::PullRequests
+        | View::Issues
+        | View::Usage
+        | View::Settings => true,
+    });
+    let fallback = || {
+        let threads = active(index, project, settings);
+        newest(&threads)
+            .or(threads.first().copied())
+            .map(|it| view_of(environment_id, it))
+    };
+    last_view
+        .cloned()
+        .or_else(fallback)
+        .unwrap_or(View::NeedsYou)
+}
+
 fn view_of(environment_id: Ulid, (thread_id, _): (&ThreadId, &ThreadRecord)) -> View {
     View::Thread {
         environment_id,

@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/pending_messages.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                           ╭───────────────╮"
+"                                           │ Fix the build │"
+"                                           ╰───────────────╯"
+"                                                            "
+" ⠋ Working                                                  "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"┃◷ queued        one                                        "
+"┃◷ queued        two                                        "
+"█◷ queued        three                                      "
+"────────────────────────────────────────────────────────────"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · ⠋ working        e edit · d cancel · ! send now"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

@@ -27,6 +27,15 @@ getrandom = { version = "0.4.4", features = ["std"] }
 globset = { version = "0.4.22", default-features = false }
 # Local time zones, DST rules and bundled IANA data for `usage_report` bucketing.
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
+# Decodes, orients, shrinks and converts attached images before sending them to a Harness.
+image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "gif",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+] }
 # Tells what sort of image an Attachment is, and how large, from its first bytes.
 imagesize = { version = "0.15.0", default-features = false, features = [
     "bmp",
@@ -73,7 +82,7 @@ uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 # Shows notifications on the desktop, over D-Bus. Its commands and its signals are both streams.
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-zbus = { version = "6.11.1", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6.12.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Queries `SessionGetInfo` (`sessionHasGraphicAccess`) to detect an Aqua GUI session.
@@ -97,4 +106,4 @@ vt100 = "0.18.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Plays the desktop's notification server, on a socket of the tests' own.
-zbus = { version = "6.11.1", default-features = false, features = ["p2p", "service"] }
+zbus = { version = "6.12.0", default-features = false, features = ["p2p", "service"] }

@@ -33,11 +33,9 @@ source: crates/stead-cli/tests/folding.rs
  ✓ $ cargo test archive
 
    The test passes now.
-
-   Worked for 38s · 1 failed
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-     Let me read how it says that it has.
- ✓ Read crates/stead-daemon/src/archive.rs
  ✓ Read crates/stead-daemon/src/holder.rs
  ✓ Search wait_for_exit
  ✗ $ cargo test archive
@@ -70,3 +68,5 @@ source: crates/stead-cli/tests/folding.rs
    The review found nothing, and the fix is committed.
 
    Worked for 15s · 1 Subagent · 53s in all
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

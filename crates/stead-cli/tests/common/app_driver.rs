@@ -395,6 +395,11 @@ impl AppDriver<SteadTui> {
         self.app.app.register_palette_command(command);
     }
 
+    /// Registers #132's picker hook invoked when New thread runs in All Projects.
+    pub fn set_new_thread_picker(&mut self, picker: fn(&mut App) -> Vec<Effect>) {
+        self.app.app.set_new_thread_picker(picker);
+    }
+
     /// Opens a popup, as a page does.
     pub fn open_terminal_popup(&mut self, launch: Launch, place: PopupPlace) {
         let effects = self.app.app.open_terminal_popup(launch, place);

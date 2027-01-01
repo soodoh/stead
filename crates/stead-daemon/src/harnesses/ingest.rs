@@ -23,12 +23,12 @@ use stead_protocol::thread_log::{
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, adapter, recovery};
-use crate::attachments;
+use crate::attachments::{self, ToolImages};
 use crate::checkpoints::git::{self as checkpoint_git, RefOp};
 use crate::database::checkpoints::{
     self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
 };
-use crate::database::harness_sessions::SessionStart;
+use crate::database::harness_sessions::{PromptInstructions, SessionStart, SteadMcpState};
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
@@ -125,10 +125,15 @@ pub struct Batch {
     pub saves_session: bool,
     /// What the Harness did.
     pub events: Vec<Event>,
+    /// What became of the images that the `events` had, which are no longer in them.
+    pub tool_images: ToolImages,
     /// What the adapter wants written.
     pub inputs: Vec<Input>,
     /// Link-shim frames spooled in this batch, dispatched to Steady's MCP server after commit.
     pub link_frames: Vec<(LinkId, Vec<u8>)>,
+    /// Whether this batch contained a `ToolsListed` or `ToolsCall` link frame proving the Harness
+    /// connected to Stead's MCP server.
+    pub mcp_tools_listed: bool,
     /// The adapter's state after all of it.
     pub adapter_state: StateBlob,
     /// Change to a Claude pending Rewind cut during this batch.
@@ -200,6 +205,11 @@ pub fn apply_with_auto_titles(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    if batch.mcp_tools_listed
+        && harness_sessions::stead_mcp(tx, thread_id)? != SteadMcpState::Disabled
+    {
+        harness_sessions::set_stead_mcp(tx, thread_id, &SteadMcpState::Available)?;
+    }
     if let Some(pending) = &batch.checkpoints.pending_start {
         db_checkpoints::set_pending_start(tx, thread_id, pending)?;
     }
@@ -220,6 +230,7 @@ pub fn apply_with_auto_titles(
         tx,
         thread_id,
         &batch.events,
+        &batch.tool_images,
         batch.saves_session,
         batch.end.is_some(),
         auto_titles,
@@ -299,7 +310,8 @@ fn apply_fork_anchor_translation(
 
 /// Appends what a batch's `events` map to, and records what they change on the current Harness
 /// session, open requests, Thread metadata, and Environment index. `saves_session` tells
-/// whether a `TurnStarted` means the Harness has a session to resume.
+/// whether a `TurnStarted` means the Harness has a session to resume. None of the `events` may be
+/// a tool's result, whose images would have to be stored first.
 pub fn record_events(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -313,6 +325,7 @@ pub fn record_events(
         tx,
         thread_id,
         events,
+        &ToolImages::default(),
         saves_session,
         false,
         true,
@@ -332,6 +345,7 @@ fn record_events_with_checkpoints(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     events: &[Event],
+    tool_images: &ToolImages,
     saves_session: bool,
     process_ending: bool,
     auto_titles: bool,
@@ -349,11 +363,12 @@ fn record_events_with_checkpoints(
     let mut entries_appended = false;
     let mut interrupt_cancelled_probe = false;
     let mut ids = Ids::new(now);
-    for event in events {
+    for (at, event) in events.iter().enumerate() {
         let turn_was_owner = state.is_owner_turn();
         let work_before = turns::Work::of(&state);
         let had_work = state.has_reported_background_work();
-        let mapped = mapper::map_event(state, event, || ids.next());
+        let images = tool_images.of(at);
+        let mapped = mapper::map_event_with_images(state, event, images, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
         let mut has_failed = false;
@@ -406,6 +421,20 @@ fn record_events_with_checkpoints(
                 }
             )
         });
+        let turn_completed = mapped.entries.iter().any(|entry| {
+            matches!(
+                entry.body,
+                EntryBody::Create {
+                    item: Item {
+                        scope: None,
+                        kind: ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Completed,
+                        },
+                        ..
+                    }
+                }
+            )
+        });
         append_with_checkpoints(
             tx,
             thread_id,
@@ -422,6 +451,7 @@ fn record_events_with_checkpoints(
         let mut updates = mapped.updates;
         interrupt_cancelled_probe |= updates.interrupt_cancelled_probe;
         let model_options = updates.model_options.take();
+        let mcp_rejected = updates.mcp_rejected.take();
         apply_updates(
             tx,
             thread_id,
@@ -431,6 +461,31 @@ fn record_events_with_checkpoints(
             profiles,
             now,
         )?;
+        if let Some(reason) = mcp_rejected
+            && record_stead_mcp_unavailable(
+                tx,
+                thread_id,
+                state.session_index(),
+                SteadMcpState::Rejected { reason },
+                now,
+            )?
+        {
+            entries_appended = true;
+            is_record_changed = true;
+        }
+        if turn_completed
+            && harness_sessions::stead_mcp(tx, thread_id)? == SteadMcpState::Pending
+            && record_stead_mcp_unavailable(
+                tx,
+                thread_id,
+                state.session_index(),
+                SteadMcpState::NeverListed,
+                now,
+            )?
+        {
+            entries_appended = true;
+            is_record_changed = true;
+        }
         if auto_titles && has_completed && event.scope.is_none() && turn_was_owner {
             let titles_settings = profiles
                 .settings()
@@ -468,6 +523,21 @@ fn record_events_with_checkpoints(
                 };
                 harness_sessions::follow_as(tx, thread_id, start, to, state.is_in_turn())?;
                 is_record_changed = true;
+            }
+            EventKind::Compacted if event.scope.is_none() => {
+                let compacted_at_seq = thread_log::last_seq(tx, thread_id)?.unwrap_or(0);
+                harness_sessions::on_compacted(tx, thread_id, compacted_at_seq)?;
+            }
+            EventKind::PromptInstructionsDelivered {
+                command_id,
+                fingerprint,
+            } if event.scope.is_none() => {
+                let delivered = PromptInstructions {
+                    fingerprint: fingerprint.clone(),
+                    item_id: state.accepted_item(command_id).cloned(),
+                    anchor: event.anchor.clone(),
+                };
+                harness_sessions::set_prompt_instructions(tx, thread_id, Some(&delivered))?;
             }
             _ => {}
         }
@@ -517,6 +587,40 @@ fn record_events_with_checkpoints(
     }
     queue::advance(tx, thread_id, &state, profiles, now)?;
     Ok(published)
+}
+
+/// Records that Stead's MCP server is unavailable for `thread_id`'s current session and emits a
+/// Warning notice once. Returns `true` if a new notice was appended.
+fn record_stead_mcp_unavailable(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    session_index: u32,
+    next: SteadMcpState,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let Some(reason) = next.unavailable_reason() else {
+        return Ok(false);
+    };
+    let current = harness_sessions::stead_mcp(tx, thread_id)?;
+    if matches!(
+        current,
+        SteadMcpState::Disabled | SteadMcpState::Rejected { .. } | SteadMcpState::NeverListed
+    ) {
+        return Ok(false);
+    }
+    let notice = format!("This Thread has no Stead tools: {reason}");
+    harness_sessions::set_stead_mcp(tx, thread_id, &next)?;
+    crate::threads::add_item(
+        tx,
+        thread_id,
+        session_index,
+        ItemKind::Notice {
+            level: LogNoticeLevel::Warning,
+            text: notice,
+        },
+        now,
+    )?;
+    Ok(true)
 }
 
 /// Settles a Thread that the user stopped before its Harness had a process.
@@ -686,6 +790,9 @@ fn apply_updates(
     if let Some(commands) = &updates.commands {
         harness_sessions::set_commands(tx, thread_id, commands)?;
     }
+    if let Some(models_update) = &updates.models {
+        record_session_models(tx, thread_id, models_update, profiles, now)?;
+    }
     if let Some(background_work) = &updates.background_work {
         harness_sessions::set_background_work(tx, thread_id, background_work)?;
     }
@@ -764,6 +871,64 @@ fn apply_updates(
     Ok(())
 }
 
+/// Persists the models reported by a live generic ACP session into `model_lists` for the
+/// running process's Harness profile. Profiles whose Harness supports `ProbeKind::Models`
+/// (Claude, pi, agy) ignore live session model lists so partial session updates never overwrite
+/// probe results, and outdated processes whose settings no longer match the profile are skipped
+/// so they never stamp the new profile settings onto an old agent's models.
+fn record_session_models(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    update: &crate::mapper::ModelsUpdate,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let Some(thread) = threads::get(tx, thread_id)? else {
+        return Ok(());
+    };
+    let session = harness_sessions::current_optional(tx, thread_id)?;
+    let runs_with = session
+        .as_ref()
+        .and_then(|s| s.process.as_ref())
+        .and_then(|p| p.runs_with.as_ref());
+    let profile_slug = runs_with
+        .map(|rw| rw.profile.as_str())
+        .unwrap_or(thread.profile.as_str());
+    let Ok(profile) = profiles.find(profile_slug) else {
+        return Ok(());
+    };
+    if session
+        .as_ref()
+        .and_then(|s| s.continuation_key.as_ref())
+        .is_some_and(|key| key.harness != profile.harness.id)
+    {
+        return Ok(());
+    }
+    if crate::harnesses::adapter::HarnessAdapter::supports_models_probe(profile.harness) {
+        return Ok(());
+    }
+    if runs_with.is_some_and(|rw| rw.settings != profile.fingerprint()) {
+        return Ok(());
+    }
+    let fingerprint = profiles
+        .resolve(&profile)
+        .ok()
+        .map(|launch| crate::model_list::probe_fingerprint(&profile, &launch));
+    crate::database::model_lists::record_session_models(
+        tx,
+        &crate::database::model_lists::ModelListSnapshot {
+            profile: &profile.slug,
+            harness: profile.harness.id,
+            fingerprint: fingerprint.as_deref(),
+            harness_version: None,
+            models: &update.models,
+            default_model: update.default_model.as_deref(),
+            read_at: now,
+            expected_generation: None,
+        },
+    )
+}
+
 /// Whether a late `SuggestedReply` from the current process still matches the Thread's latest
 /// conversation state and may populate `harness_sessions.suggested_reply`.
 fn can_accept_suggested_reply(
@@ -825,7 +990,7 @@ fn billing_identity(
     let billing_account = match &profile {
         Some(profile) => profiles.billing_account(profile),
         None => match session.as_ref().and_then(|s| s.continuation_key.as_ref()) {
-            Some(key) => format!("{}:{}", key.harness, key.home_dir.display()),
+            Some(key) => key.to_string(),
             None => format!("{harness}:"),
         },
     };
@@ -3617,8 +3782,10 @@ mod tests {
             held: vec![],
             saves_session: false,
             events: vec![],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: Some(ForkAnchorTranslation { limit, map }),
@@ -3715,8 +3882,10 @@ mod tests {
                 wire_type: Some("noop".to_owned()),
                 raw: serde_json::json!({"type": "noop"}),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: Some(ForkAnchorTranslation { limit, map }),
@@ -4058,8 +4227,10 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-from-stale".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4088,8 +4259,10 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-from-stale-exit".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4130,8 +4303,10 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-pre-rewind".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4167,8 +4342,10 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-mismatched-rewind".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Cleared(Anchor::claude_uuid("a0")),
             fork_translation: None,
@@ -4220,8 +4397,10 @@ mod tests {
                     text: "fresh-after-rewind".to_owned(),
                 }),
             ],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Cleared(anchor),
             fork_translation: None,
@@ -4508,8 +4687,10 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-on-profile-switch-exit".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4884,5 +5065,162 @@ mod tests {
                 .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn session_models_attribute_to_running_process_profile_and_skip_outdated_settings() {
+        let fixture = Fixture::new();
+        let dir = std::env::temp_dir().join(format!(
+            "stead-ingest-acp-models-{}",
+            crate::random::uuid().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("steady.toml"),
+            "[profiles.acp-a]\nharness = \"acp\"\nbinary_path = \"/bin/sh\"\n\
+             [profiles.acp-b]\nharness = \"acp\"\nbinary_path = \"/bin/sh\"\n",
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            dir.join("steady.toml"),
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|var| (var == "HOME").then(|| "/home/dev".into())),
+        };
+        let profiles = source.current();
+
+        // Start a process running `acp-a`, while the Thread's profile has already been switched to `acp-b`.
+        let holder_id = HolderId::new(random::ulid(at(1_200)).unwrap().to_string()).unwrap();
+        let session_id = NativeSessionId::new("acp-sess-1");
+        let adapter_state =
+            HarnessAdapter::without_session(profiles.find("acp-a").unwrap().harness)
+                .save_state()
+                .unwrap();
+        let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = source.current();
+                move |tx| {
+                    let mut thread = threads::get(tx, &thread_id)?.unwrap();
+                    let profile_a = profiles.find("acp-a").unwrap();
+                    thread.profile = "acp-b".to_owned();
+                    threads::set_options(tx, &thread)?;
+                    holders::insert(
+                        tx,
+                        &Holder {
+                            id: holder_id.clone(),
+                            kind: HolderKind::Pipe,
+                            owner: HolderOwner::Thread(thread_id.clone()),
+                            paths,
+                            protocol_version: None,
+                            pid: None,
+                            cursor: 0,
+                            state: HolderState::Running,
+                        },
+                    )?;
+                    let mut runs_with =
+                        crate::harnesses::replacement::RunsWith::of(&thread, &profile_a);
+                    runs_with.profile = "acp-a".to_owned();
+                    let process = SessionProcess {
+                        holder_id,
+                        adapter_state,
+                        runs_with: Some(runs_with),
+                        stale: false,
+                        replace_now: false,
+                    };
+                    let key = profiles.continuation_key(&profile_a);
+                    harness_sessions::start_process(
+                        tx,
+                        &thread_id,
+                        Some(&session_id),
+                        &key,
+                        &process,
+                    )
+                }
+            })
+            .unwrap();
+
+        let models_a = vec![stead_harness::HarnessModel {
+            id: "agent-a-model".to_owned(),
+            name: "Agent A Model".to_owned(),
+            description: None,
+            effort_levels: None,
+            default_effort: None,
+        }];
+        let event = Event::new(EventKind::ModelsChanged {
+            models: models_a.clone(),
+            default_model: Some("agent-a-model".to_owned()),
+        });
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = source.current();
+                move |tx| record_events(tx, &thread_id, &[event], false, &profiles, at(2_000))
+            })
+            .unwrap();
+
+        // Must attribute to `acp-a` (the running process's profile), NOT `acp-b` (the Thread's new profile).
+        let row_a = fixture
+            .database
+            .read(|conn| crate::database::model_lists::get(conn, "acp-a"))
+            .unwrap();
+        let row_b = fixture
+            .database
+            .read(|conn| crate::database::model_lists::get(conn, "acp-b"))
+            .unwrap();
+        assert_eq!(
+            row_a.as_ref().and_then(|r| r.models.as_ref()),
+            Some(&models_a)
+        );
+        assert!(
+            row_b.is_none(),
+            "old acp-a process must not overwrite acp-b's model list: {row_b:?}"
+        );
+
+        // If `runs_with.settings` no longer matches `acp-a`'s current settings (outdated process),
+        // late `ModelsChanged` must NOT overwrite `acp-a`'s cache with the new fingerprint.
+        fixture
+            .database
+            .write({
+                let thread_id = fixture.thread_id.clone();
+                let profiles = source.current();
+                move |tx| {
+                    let session = harness_sessions::current(tx, &thread_id)?;
+                    let mut runs_with = session.process.unwrap().runs_with.unwrap();
+                    runs_with.settings = "outdated-fingerprint".to_owned();
+                    harness_sessions::set_runs_with(tx, &thread_id, &runs_with)?;
+                    let stale_event = Event::new(EventKind::ModelsChanged {
+                        models: vec![stead_harness::HarnessModel {
+                            id: "stale-model".to_owned(),
+                            name: "Stale".to_owned(),
+                            description: None,
+                            effort_levels: None,
+                            default_effort: None,
+                        }],
+                        default_model: Some("stale-model".to_owned()),
+                    });
+                    record_events(tx, &thread_id, &[stale_event], false, &profiles, at(2_500))
+                }
+            })
+            .unwrap();
+
+        let row_a_after = fixture
+            .database
+            .read(|conn| crate::database::model_lists::get(conn, "acp-a"))
+            .unwrap();
+        assert_eq!(
+            row_a_after.as_ref().and_then(|r| r.models.as_ref()),
+            Some(&models_a),
+            "outdated process must not overwrite acp-a's model list"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"   workspace.                                               "
-"                                                            "
 "   • then I'll fix it                                       "
 "                                                            "
 "   Ran 2 commands · 1 failed ›                              "
@@ -17,7 +15,9 @@ source: crates/stead-cli/tests/tui.rs
 "   │ line 6                                                 "
 "                                                            "
 " ⠋ Working                                                  "
-"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+"━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · ⠋ working                     C-c C-c interrupt"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

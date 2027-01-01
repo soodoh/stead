@@ -678,8 +678,10 @@ fn on_the_conversation_the_key_closes_no_pane_but_in_its_pane_it_does() {
     let mut driver = open_on(&steady, ClientState::default(), "");
     attach(&mut driver, 1);
     driver.key(alt('x'));
-    assert_shows(&driver, "Closing the Thread: not built yet");
+    assert_shows(&driver, "Close the Thread?");
+    assert_shows(&driver, "› Archive");
     assert_eq!(asked(&steady), []);
+    driver.key(KeyCode::Esc);
     click_on(&mut driver, "$ pane");
     driver.key(alt('x'));
     assert_eq!(asked_until(&steady, 1), [close(PANE)]);
@@ -1246,9 +1248,13 @@ fn a_long_title_of_the_open_tab_is_cut_before_a_message_takes_its_place() {
     let mut driver = open_on(&steady, ClientState::default(), config);
     driver.resize(Size::new(90, 24));
     driver.key(alt('x'));
+    assert_shows(&driver, "Close the Thread?");
+    driver.key(KeyCode::Esc);
+    prefixed(&mut driver, KeyCode::Char('\''));
+    driver.key(KeyCode::Char('9'));
     let bar = bar(&driver);
     assert!(bar.contains(" 1 a title of forty"), "{bar}");
-    assert!(bar.contains("Closing the Thread: not built yet"), "{bar}");
+    assert!(bar.contains("There is no Thread 9"), "{bar}");
 }
 
 #[test]

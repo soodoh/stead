@@ -20,6 +20,10 @@ F1, C-Space ?           Show the keys
 C-Space C-Space         Send the prefix key itself
 C-Space d               Quit; Steady keeps running
 C-Space S               Start Steady after it stopped on request
+C-Space q               Send the other way, queue or steer
+C-Space u               Edit a Pending message, the newest first
+C-Space U               Edit a newer Pending message, or the Draft
+C-Space Backspace       Back to the previous question
 C-Space t               Show or hide the conversation's terminal Pane
 A-v, C-Space %          Split, or open the conversation's Pane, beside
 A-s, C-Space "          Split, or open the conversation's Pane, below
@@ -72,13 +76,24 @@ j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
 z                       Fold, or unfold a group
+p                       Pin or unpin the Thread
+r                       Rename the Thread
+R                       Regenerate the Thread title
+a                       Archive or unarchive the Thread
 D                       Archive or delete the Thread
+Y                       Copy the Thread id
 
 [conversation]
 C-o                     Thread options
 C-w w                   Focus the next region
 Space a                 What the conversation shows
 i                       Write in the composer
+A-Enter, C-Enter        Send the other way, queue or steer
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
+Left                    Back to the previous question
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
@@ -104,6 +119,26 @@ h                       Leave the Subagent View
 x                       Stop the Subagent
 b                       Move the Subagent to the background
 s                       Steer the Subagent
+
+[pending]
+C-w w                   Focus the next region
+i, Esc                  Write in the composer
+A-Enter, C-Enter        Send the other way, queue or steer
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
+e, Enter                Edit the selected Pending message
+d                       Cancel the Pending message
+J                       Move the queued message down
+K                       Move the queued message up
+!                       Send the Pending message now
+y                       Approve the open request
+Y                       Always allow the open request
+n                       Deny the open request
+C-c                     Leave INSERT, stop, clear or quit
+j, Down                 Down
+k, Up                   Up
+g g                     To the top
+G                       To the bottom
 
 [page]
 C-w w                   Focus the next region
@@ -177,6 +212,11 @@ C-o                     Thread options
 Enter                   Send the message
 C-j, S-Enter            New line
 Esc                     NORMAL mode
+A-Enter, C-Enter        Send the other way, queue or steer
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit
@@ -186,6 +226,15 @@ C-o                     Thread options
 C-w w                   Focus the next region
 Enter                   Send the message
 Esc                     Focus the conversation
+A-Enter, C-Enter        Send the other way, queue or steer
+A-Up                    Edit a Pending message, the newest first
+A-Down                  Edit a newer Pending message, or the Draft
+Q                       Select a Pending message
+y                       Approve the open request
+Y                       Always allow the open request
+n                       Deny the open request
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit

@@ -13,9 +13,11 @@ source: crates/stead-cli/tests/conversation.rs
                │ attached: screenshot.png                  │
                ╰───────────────────────────────────────────╯
 
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
    Worked ›
 
-~~~ next page ~~~
    The build
 
    It fails in stead-cli, see the run:
@@ -26,12 +28,9 @@ source: crates/stead-cli/tests/conversation.rs
    1. Fix the type
    2. Run it again
       • with --locked
-
-   Crate     │ State
-   ──────────┼───────
-   stead-cli │ fails
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-      • with --locked
 
    Crate     │ State
    ──────────┼───────
@@ -44,4 +43,20 @@ source: crates/stead-cli/tests/conversation.rs
                                                   │ Thanks │
                                                   ╰────────╯
 
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
+   Crate     │ State
+   ──────────┼───────
+   stead-cli │ fails
+   stead-vt  │ builds
+
+   ▎ Nothing else is wrong.
+
+                                                  ╭────────╮
+                                                  │ Thanks │
+                                                  ╰────────╯
+
  ⠋ Working
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

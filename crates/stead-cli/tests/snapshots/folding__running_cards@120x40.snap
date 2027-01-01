@@ -33,11 +33,9 @@ source: crates/stead-cli/tests/folding.rs
  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
    ⠋ Check the tests  $ cargo test archive                                                     claude-haiku-5-5 · 8m 19s
- ⠋ $ cargo clippy
-
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-                                                                                   │ Where does the archive code live? │
-                                                                                   ╰───────────────────────────────────╯
 
    Worked for 12s ›
 
@@ -70,3 +68,5 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

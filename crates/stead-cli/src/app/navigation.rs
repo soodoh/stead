@@ -3,8 +3,8 @@
 
 use stead_protocol::thread_log::ThreadId;
 
-use super::{Activity, App, Effect, Memory, Sidebar, startup};
-use crate::config::ProjectKey;
+use super::{Activity, App, Effect, Memory, Sidebar, pages, startup};
+use crate::config::{ProjectKey, View};
 
 impl App {
     /// The Threads of `project` that aren't archived, in the sidebar's order, which `A-1..9`
@@ -133,9 +133,14 @@ impl App {
         }
     }
 
-    /// Goes to the next Project in the alphabet, or with `back` the one before, around the ends.
+    /// Goes to the next Project in the project picker's order, or with `back` the one before,
+    /// around the ends.
     pub(super) fn step_project(&mut self, back: bool) -> Vec<Effect> {
-        let projects = self.index.projects();
+        let entries = self.index.project_entries(&self.loaded.config.sidebar);
+        let projects: Vec<String> = pages::projects::picker_rows(&entries, "")
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
         let at = match &self.project {
             None => return Vec::new(),
             Some(ProjectKey::All) => None,
@@ -149,7 +154,8 @@ impl App {
         }
     }
 
-    /// Opens a Project on the View last used in it, or else its newest active Thread.
+    /// Opens a Project on the View last used in it, or else its newest active Thread. An inactive
+    /// Project opens a new Draft in it (unless its directory is missing, which lands in Needs you).
     pub(super) fn switch_project(&mut self, project_id: &str) -> Vec<Effect> {
         let Some(environment_id) = self.environment_id else {
             return Vec::new();
@@ -162,7 +168,23 @@ impl App {
             return Vec::new();
         }
         self.project = Some(project.clone());
-        let view = startup::landing(
+        if !self
+            .index
+            .has_active_threads(project_id, &self.loaded.config.sidebar)
+            && !self.index.is_project_missing(project_id)
+            && let Some(path) = self
+                .index
+                .project_path(project_id)
+                .filter(|path| !path.is_empty())
+        {
+            let effects = self.await_new_thread(path);
+            // If creating the Draft fails, stay on this Project's Needs you instead of returning
+            // to the previous Project's View.
+            self.left_for_new_thread = Some(View::NeedsYou);
+            self.announce_project();
+            return effects;
+        }
+        let view = startup::project_landing(
             &self.index,
             environment_id,
             &project,
@@ -173,6 +195,26 @@ impl App {
         // Remembered even where the View is the same page, since the Project isn't.
         effects.push(self.remember(Memory::Opened { project, view }));
         self.announce_project();
+        effects
+    }
+
+    /// Navigates to All Projects on the View last used there, or else the newest active Thread or
+    /// Needs you.
+    pub(super) fn switch_to_all_projects(&mut self) -> Vec<Effect> {
+        let Some(environment_id) = self.environment_id else {
+            return Vec::new();
+        };
+        let project = ProjectKey::All;
+        self.project = Some(project.clone());
+        let view = startup::landing(
+            &self.index,
+            environment_id,
+            &project,
+            &self.state,
+            &self.loaded.config.sidebar,
+        );
+        let mut effects = self.go_to(view.clone());
+        effects.push(self.remember(Memory::Opened { project, view }));
         effects
     }
 }

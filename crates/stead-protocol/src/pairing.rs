@@ -301,6 +301,9 @@ pub struct Device {
     /// asked for. It is for people, and has no fixed form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_route: Option<String>,
+    /// Whether this Device has an active Web Push subscription.
+    #[serde(default)]
+    pub push_enabled: bool,
 }
 
 /// A pairing code that a new Device can still pair with. The code itself isn't in it: Steady tells

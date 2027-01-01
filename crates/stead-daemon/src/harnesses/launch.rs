@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 use stead_harness::agy::AgyReader;
-use stead_harness::catalogue::Harness;
+use stead_harness::catalogue::{Harness, Protocol};
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, SignInLaunchRequest, StateFile,
 };
@@ -29,7 +29,9 @@ use super::adapter::{self, HarnessAdapter};
 use super::replacement::RunsWith;
 use super::runner::{Error, Process};
 use super::{Context, ingest};
-use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
+use crate::database::harness_sessions::{
+    self, HarnessSession, PromptInstructions, SessionProcess, SessionStart, SteadMcpState,
+};
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
@@ -62,6 +64,9 @@ struct PendingClaim {
     opening_inputs: Vec<outbox::Input>,
     opening_events: Vec<stead_harness::Event>,
     opening_saves_session: bool,
+    stead_mcp: SteadMcpState,
+    session_instructions_fingerprint: Option<String>,
+    process_instructions_fingerprint: String,
 }
 
 /// Whether `thread_id` still exists, is active (not archived), and wants a Harness process.
@@ -96,6 +101,8 @@ fn claim_slot(
         || current.native_id != claim.expected_session.native_id
         || current.last_anchor != claim.expected_session.last_anchor
         || current.pending_rewind != claim.expected_session.pending_rewind
+        || current.instructions_fingerprint != claim.expected_session.instructions_fingerprint
+        || current.prompt_instructions != claim.expected_session.prompt_instructions
     {
         return Ok(Claim::Retry);
     }
@@ -107,6 +114,21 @@ fn claim_slot(
         &claim.continuation_key,
         &claim.session_process,
     )?;
+    if let Some(fingerprint) = &claim.session_instructions_fingerprint {
+        harness_sessions::set_instructions_fingerprint(tx, thread_id, Some(fingerprint))?;
+    }
+    harness_sessions::set_process_instructions_fingerprint(
+        tx,
+        thread_id,
+        &claim.process_instructions_fingerprint,
+    )?;
+    match (&claim.stead_mcp, &current.stead_mcp) {
+        (SteadMcpState::Disabled, _)
+        | (SteadMcpState::Pending, SteadMcpState::Unknown | SteadMcpState::Disabled) => {
+            harness_sessions::set_stead_mcp(tx, thread_id, &claim.stead_mcp)?;
+        }
+        _ => {}
+    }
     harness_sessions::update_mapping(tx, thread_id, |mapping| {
         mapping
             .options_mut()
@@ -158,6 +180,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     spawn,
                     opening: bodies,
                     launched_with,
+                    stead_mcp,
+                    session_instructions_fingerprint,
+                    process_instructions_fingerprint,
                 },
             native_id,
             continuation_key,
@@ -166,7 +191,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             profile_slug,
             harness,
             expected_session,
-        } = match prepare(context, thread_id, &holder_id)? {
+        } = match prepare(context, thread_id, &holder_id, &paths.socket)? {
             Ok(prepared) => prepared,
             Err(problem) => {
                 if !database.read(|connection| should_launch(connection, thread_id))? {
@@ -216,6 +241,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             opening_inputs: opening.inputs,
             opening_events: opening.events,
             opening_saves_session: opening.saves_session,
+            stead_mcp,
+            session_instructions_fingerprint,
+            process_instructions_fingerprint,
         };
         let claimed = database.write({
             let thread_id = thread_id.clone();
@@ -298,6 +326,8 @@ struct ExpectedSession {
     native_id: Option<NativeSessionId>,
     last_anchor: Option<Anchor>,
     pending_rewind: Option<Anchor>,
+    instructions_fingerprint: Option<String>,
+    prompt_instructions: Option<PromptInstructions>,
 }
 
 /// What a launch needs.
@@ -323,6 +353,12 @@ struct Built {
     opening: Vec<CommandBody>,
     /// The model options that are given at launch.
     launched_with: BTreeMap<String, ModelOptionValue>,
+    /// Initial Stead MCP availability tracking state for this process launch.
+    stead_mcp: SteadMcpState,
+    /// Instructions fingerprint to persist on the session row when starting a new session.
+    session_instructions_fingerprint: Option<String>,
+    /// Effective instructions fingerprint the running process is launched with.
+    process_instructions_fingerprint: String,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -330,6 +366,7 @@ fn prepare(
     context: &Context,
     thread_id: &ThreadId,
     holder_id: &HolderId,
+    holder_socket: &Path,
 ) -> Result<Result<Prepared, Error>, Error> {
     let profiles = context.profiles.current();
     let (thread, mut session) = context.database.read(|connection| {
@@ -387,7 +424,11 @@ fn prepare(
         native_id: session.native_id.clone(),
         last_anchor: session.last_anchor.clone(),
         pending_rewind: session.pending_rewind.clone(),
+        instructions_fingerprint: session.instructions_fingerprint.clone(),
+        prompt_instructions: session.prompt_instructions.clone(),
     };
+    let stored_instructions_fp = session.instructions_fingerprint.clone();
+    let stored_prompt_instructions = session.prompt_instructions.clone();
     let pending_rewind = match (&session.native_id, session.resumable) {
         (Some(_), true) => session.pending_rewind.clone(),
         _ => None,
@@ -533,6 +574,73 @@ fn prepare(
         if thread.plan_mode {
             opening.push(CommandBody::SetPlanMode { enabled: true });
         }
+        let mcp_server = if profile.settings.mcp.stead && adapter.supports_mcp_injection() {
+            let socket_utf8 = holder_socket.to_str().ok_or_else(|| {
+                LaunchError::InvalidRequest(format!(
+                    "holder socket {holder_socket:?} is not valid UTF-8"
+                ))
+            })?;
+            let mut env = BTreeMap::new();
+            env.insert(
+                stead_holder::paths::SOCKET_ENV.to_owned(),
+                socket_utf8.to_owned(),
+            );
+            Some(stead_harness::McpServerSpec {
+                name: crate::mcp::SERVER_NAME.to_owned(),
+                command: context.steady_binary.clone(),
+                args: vec!["mcp".to_owned()],
+                env,
+                pre_approved_tools: context
+                    .mcp
+                    .registry()
+                    .pre_approved_tool_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        } else {
+            None
+        };
+        let stead_mcp = if let Some(spec) = &mcp_server {
+            adapter = adapter.with_mcp_server(spec.clone());
+            SteadMcpState::Pending
+        } else {
+            SteadMcpState::Disabled
+        };
+        let resolved_profile = profiles.resolve(&profile)?;
+        let stead_instructions = profile.stead_instructions();
+        let effective_instructions_fp = if protocol == Protocol::Claude {
+            let effective = stead_harness::claude::effective_append_system_prompt(
+                &resolved_profile.extra_args,
+                stead_instructions.as_deref(),
+            );
+            stead_harness::instructions::fingerprint(effective.as_deref())
+        } else {
+            stead_harness::instructions::fingerprint(stead_instructions.as_deref())
+        };
+        if let Some(instructions) = &stead_instructions {
+            adapter = adapter.with_instructions(instructions.clone());
+        }
+        let is_existing = matches!(
+            session,
+            HeadlessSession::Resume { .. } | HeadlessSession::Fork { .. }
+        );
+        if is_existing {
+            if protocol == Protocol::Claude
+                && stored_instructions_fp.as_deref() != Some(effective_instructions_fp.as_str())
+            {
+                adapter = adapter.without_system_prompt_snapshot();
+            }
+            if let Some(delivered) = &stored_prompt_instructions {
+                adapter = adapter.with_prompt_instructions_delivered(
+                    delivered.fingerprint.clone(),
+                    delivered.anchor.clone(),
+                );
+            }
+        }
+        let session_instructions_fingerprint =
+            (!is_existing).then(|| effective_instructions_fp.clone());
+        let process_instructions_fingerprint = effective_instructions_fp;
         let request = HeadlessLaunchRequest {
             session: session.clone(),
             access_level,
@@ -540,7 +648,9 @@ fn prepare(
             effort,
             model_options: launched_with.clone(),
             state_dir: Some(context.paths.state.clone()),
-            profile: profiles.resolve(&profile)?,
+            mcp_server,
+            instructions: stead_instructions,
+            profile: resolved_profile,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
         let home_dir = request.profile.home_dir.clone();
@@ -554,7 +664,12 @@ fn prepare(
             .current()
             .get::<crate::settings::sections::Harness>()
             .oom_score_adj;
-        let mut spawn = spawn_spec(launch, home_dir.as_deref())?;
+        let mut spawn = spawn_spec(
+            launch,
+            home_dir.as_deref(),
+            home_variable(profile.harness),
+            profiles.variables(),
+        )?;
         if oom_score_adj > 0 {
             spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
         }
@@ -563,6 +678,9 @@ fn prepare(
             spawn,
             opening,
             launched_with,
+            stead_mcp,
+            session_instructions_fingerprint,
+            process_instructions_fingerprint,
         })
     };
     Ok(build().map(|built| Prepared {
@@ -679,7 +797,14 @@ pub fn sign_in(profiles: &Profiles, slug: &str) -> Result<SpawnSpec, RequestErro
     };
     HarnessAdapter::without_session(profile.harness)
         .sign_in_launch_spec(&request)
-        .and_then(|launch| spawn_spec(launch, request.profile.home_dir.as_deref()))
+        .and_then(|launch| {
+            spawn_spec(
+                launch,
+                request.profile.home_dir.as_deref(),
+                home_variable(profile.harness),
+                profiles.variables(),
+            )
+        })
         .map_err(|error| {
             RequestError::new(
                 match error {
@@ -756,9 +881,21 @@ pub(crate) fn direct_command(
     Ok(command)
 }
 
+fn home_variable(harness: &Harness) -> Option<&'static str> {
+    harness.home.as_ref().and_then(|home| home.variable)
+}
+
 /// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
-/// `home_dir` before returning so the Harness starts with the settings it expects.
-fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, LaunchError> {
+/// `home_dir` before returning so the Harness starts with the settings it expects, forwards
+/// non-empty UTF-8 `HOME` (and `home_var`, when set) from `variables` unless `launch.env` already
+/// overrides it, and removes `home_var` when neither `launch.env` nor `variables` supplies a
+/// non-empty value so ambient runner env cannot diverge from `Profiles::home_dir`.
+fn spawn_spec(
+    launch: LaunchSpec,
+    home_dir: Option<&Path>,
+    home_var: Option<&str>,
+    variables: &Variables,
+) -> Result<SpawnSpec, LaunchError> {
     let LaunchSpec {
         binary,
         args,
@@ -775,6 +912,24 @@ fn spawn_spec(launch: LaunchSpec, home_dir: Option<&Path>) -> Result<SpawnSpec, 
         .map(|&key| key.to_owned())
         .collect();
     spawn.env = env;
+    if let Some(home) = variables("HOME")
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.to_str().map(str::to_owned))
+    {
+        spawn.env.entry("HOME".to_owned()).or_insert(home);
+    }
+    if let Some(var) = home_var
+        && !spawn.env.contains_key(var)
+    {
+        match variables(var).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                if let Some(value) = value.to_str() {
+                    spawn.env.insert(var.to_owned(), value.to_owned());
+                }
+            }
+            None => spawn.env_remove.push(var.to_owned()),
+        }
+    }
     Ok(spawn)
 }
 
@@ -1685,6 +1840,10 @@ mod tests {
         );
     }
 
+    fn empty_variables() -> Variables {
+        std::sync::Arc::new(|_| None)
+    }
+
     #[test]
     fn a_holder_runs_what_the_adapter_asked_for_without_multiplexer_vars() {
         let mut launch = LaunchSpec::new("claude", "/repo");
@@ -1693,7 +1852,7 @@ mod tests {
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/home/claude".to_owned());
         assert_eq!(
-            spawn_spec(launch, None),
+            spawn_spec(launch, None, Some("CLAUDE_CONFIG_DIR"), &empty_variables()),
             Ok(SpawnSpec::new("claude", "/repo")
                 .args(["-p", "--verbose"])
                 .env_remove("TMUX")
@@ -1707,6 +1866,133 @@ mod tests {
                 .env_remove("STY")
                 .env("CLAUDE_CONFIG_DIR", "/home/claude"))
         );
+    }
+
+    #[test]
+    fn spawn_spec_isolates_home_and_removes_unset_home_var() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let vars: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("/scratch/user".into()),
+            "PATH" => Some("/scratch/bin".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("claude", "/repo"),
+            None,
+            Some("CLAUDE_CONFIG_DIR"),
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.env.get("HOME").map(String::as_str),
+            Some("/scratch/user")
+        );
+        assert!(!spec.env.contains_key("PATH"));
+        assert!(spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
+
+        // Explicit `launch.env` overrides keep both `HOME` and `home_var`.
+        let mut overridden = LaunchSpec::new("claude", "/repo");
+        overridden
+            .env
+            .insert("HOME".to_owned(), "/custom/home".to_owned());
+        overridden
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
+        let spec = spawn_spec(overridden, None, Some("CLAUDE_CONFIG_DIR"), &vars).unwrap();
+        assert_eq!(
+            spec.env.get("HOME").map(String::as_str),
+            Some("/custom/home")
+        );
+        assert_eq!(
+            spec.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/custom/claude")
+        );
+        assert!(!spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
+
+        // Explicit empty `home_var` in `launch.env` is passed through without removal.
+        let mut cleared = LaunchSpec::new("claude", "/repo");
+        cleared
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        let spec = spawn_spec(cleared, None, Some("CLAUDE_CONFIG_DIR"), &vars).unwrap();
+        assert_eq!(
+            spec.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("")
+        );
+        assert!(!spec.env_remove.iter().any(|key| key == "CLAUDE_CONFIG_DIR"));
+
+        // Non-empty `home_var` in `variables` is forwarded (when UTF-8) instead of relying on
+        // process inheritance, and non-UTF-8 values are left to be inherited verbatim.
+        let host_vars: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("/host/user".into()),
+            "PI_CODING_AGENT_DIR" => Some("/host/pi".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &host_vars,
+        )
+        .unwrap();
+        assert_eq!(spec.env.get("HOME").map(String::as_str), Some("/host/user"));
+        assert_eq!(
+            spec.env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+            Some("/host/pi")
+        );
+        assert!(
+            !spec
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        let non_utf8_home_var: Variables = std::sync::Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &non_utf8_home_var,
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("PI_CODING_AGENT_DIR"));
+        assert!(
+            !spec
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        // Empty `home_var` in `variables` is removed, and empty or non-UTF-8 `HOME` is skipped.
+        let empty_and_non_utf8: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            "PI_CODING_AGENT_DIR" => Some("".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(
+            LaunchSpec::new("pi", "/repo"),
+            None,
+            Some("PI_CODING_AGENT_DIR"),
+            &empty_and_non_utf8,
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("HOME"));
+        assert!(
+            spec.env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        let empty_home: Variables = std::sync::Arc::new(|name| match name {
+            "HOME" => Some("".into()),
+            _ => None,
+        });
+        let spec = spawn_spec(LaunchSpec::new("pi", "/repo"), None, None, &empty_home).unwrap();
+        assert!(!spec.env.contains_key("HOME"));
     }
 
     #[test]
@@ -1741,7 +2027,8 @@ mod tests {
         missing_home
             .home_files
             .push(HomeFile::utf8("antigravity-cli/settings.json", "{}"));
-        assert!(spawn_spec(missing_home, None).is_err());
+        let empty_vars = empty_variables();
+        assert!(spawn_spec(missing_home, None, None, &empty_vars).is_err());
 
         for bad in [
             "../escape.json",
@@ -1752,7 +2039,7 @@ mod tests {
             let mut spec = LaunchSpec::new("agy", "/repo");
             spec.home_files.push(HomeFile::utf8(bad, "{}"));
             assert!(
-                spawn_spec(spec, Some(&home)).is_err(),
+                spawn_spec(spec, Some(&home), None, &empty_vars).is_err(),
                 "expected rejection for {bad:?}"
             );
         }
@@ -1779,7 +2066,8 @@ mod tests {
             )
             .with_mode(0o600),
         );
-        spawn_spec(spec.clone(), Some(&home)).unwrap();
+        let empty_vars = empty_variables();
+        spawn_spec(spec.clone(), Some(&home), None, &empty_vars).unwrap();
         let merged: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(
             merged,
@@ -1796,7 +2084,7 @@ mod tests {
 
         // Malformed existing JSON fails instead of clobbering user settings.
         fs::write(&target, "{not json").unwrap();
-        assert!(spawn_spec(spec, Some(&home)).is_err());
+        assert!(spawn_spec(spec, Some(&home), None, &empty_vars).is_err());
 
         // Switching auth mode with null merge-patch keys clears stale modelProvider and emptied gcp.
         fs::write(
@@ -1812,7 +2100,7 @@ mod tests {
             )
             .with_mode(0o600),
         );
-        spawn_spec(switched.clone(), Some(&home)).unwrap();
+        spawn_spec(switched.clone(), Some(&home), None, &empty_vars).unwrap();
         let cleared: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(
             cleared,
@@ -1825,7 +2113,7 @@ mod tests {
         // Creating a new file strips nulls cleanly.
         let fresh_home =
             std::env::temp_dir().join(format!("stead-home-fresh-{}", random::uuid().unwrap()));
-        spawn_spec(switched.clone(), Some(&fresh_home)).unwrap();
+        spawn_spec(switched.clone(), Some(&fresh_home), None, &empty_vars).unwrap();
         let fresh: Value = serde_json::from_str(
             &fs::read_to_string(fresh_home.join("antigravity-cli/settings.json")).unwrap(),
         )
@@ -1842,7 +2130,7 @@ mod tests {
         let real_target = linked_home.join("real/settings.json");
         fs::create_dir_all(link_path.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
-        spawn_spec(switched, Some(&linked_home)).unwrap();
+        spawn_spec(switched, Some(&linked_home), None, &empty_vars).unwrap();
         assert!(
             fs::symlink_metadata(&link_path)
                 .unwrap()
@@ -1983,7 +2271,11 @@ mod tests {
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let holder_socket =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+            .unwrap()
+            .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
@@ -2291,7 +2583,11 @@ mod tests {
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let holder_socket =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+            .unwrap()
+            .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
@@ -2749,7 +3045,11 @@ mod tests {
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let holder_socket =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+            .unwrap()
+            .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
@@ -3521,7 +3821,9 @@ mod tests {
 
         // 1. Resumable native Fork whose home changed must get a Recovery Handoff from session 0.
         let holder_1 = HolderId::new("01JFQ0000000000000000000R1").unwrap();
-        let _ = prepare(&context, &resumable_fork_id, &holder_1).unwrap();
+        let socket_1 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
+        let _ = prepare(&context, &resumable_fork_id, &holder_1, &socket_1).unwrap();
         let (session_r, items_r) = context
             .database
             .read(|conn| {
@@ -3550,7 +3852,9 @@ mod tests {
 
         // 2. Unresumable native Fork whose home changed still gets a Fork fallback Handoff.
         let holder_2 = HolderId::new("01JFQ0000000000000000000R2").unwrap();
-        let _ = prepare(&context, &unresumable_fork_id, &holder_2).unwrap();
+        let socket_2 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
+        let _ = prepare(&context, &unresumable_fork_id, &holder_2, &socket_2).unwrap();
         let (session_u, items_u) = context
             .database
             .read(|conn| {
@@ -3699,6 +4003,9 @@ mod tests {
                         adapter,
                         opening: bodies,
                         launched_with,
+                        stead_mcp,
+                        session_instructions_fingerprint,
+                        process_instructions_fingerprint,
                         ..
                     },
                 native_id,
@@ -3743,12 +4050,17 @@ mod tests {
                 opening_inputs: opening.inputs,
                 opening_events: opening.events,
                 opening_saves_session: opening.saves_session,
+                stead_mcp,
+                session_instructions_fingerprint,
+                process_instructions_fingerprint,
             }
         };
 
         // 1. Prepare succeeds while the Thread is active and has a Prompt in outbox.
         let holder_1 = HolderId::new("01JFQ0000000000000000000A1").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_1)
+        let socket_1 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
+        let prepared = prepare(&context, &thread_id, &holder_1, &socket_1)
             .unwrap()
             .expect("prepare succeeds on active Thread");
 
@@ -3834,7 +4146,9 @@ mod tests {
             "wants_process must return false on an archived Thread even with outbox rows"
         );
         let holder_2 = HolderId::new("01JFQ0000000000000000000A2").unwrap();
-        let prepared_2 = prepare(&context, &thread_id, &holder_2)
+        let socket_2 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
+        let prepared_2 = prepare(&context, &thread_id, &holder_2, &socket_2)
             .unwrap()
             .expect("prepare builds spec");
         let claim_2 = build_pending_claim(prepared_2, holder_2);
@@ -3876,7 +4190,9 @@ mod tests {
                 .unwrap()
         );
         let holder_3 = HolderId::new("01JFQ0000000000000000000A3").unwrap();
-        let prepared_3 = prepare(&context, &thread_id, &holder_3)
+        let socket_3 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_3).socket;
+        let prepared_3 = prepare(&context, &thread_id, &holder_3, &socket_3)
             .unwrap()
             .expect("prepare builds spec");
         let claim_3 = build_pending_claim(prepared_3, holder_3);

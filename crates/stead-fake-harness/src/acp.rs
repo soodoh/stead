@@ -79,6 +79,7 @@ struct AcpContext<'a, W, E> {
     seq: u64,
     turn_usage: Option<TurnUsageSpec>,
     queued_prompts: VecDeque<(Value, String)>,
+    probed_stead_mcp: bool,
 }
 
 impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
@@ -181,19 +182,32 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 if self.scenario.acp.supports_fork {
                     session_caps["fork"] = json!({});
                 }
+                if self.scenario.acp.supports_system_prompt {
+                    session_caps["systemPrompt"] = json!({});
+                }
+                let mut agent_caps = json!({
+                    "loadSession": self.scenario.acp.supports_load,
+                    "promptCapabilities": {
+                        "image": self.scenario.acp.supports_image,
+                        "audio": self.scenario.acp.supports_audio,
+                        "embeddedContext": self.scenario.acp.supports_embedded_context,
+                    },
+                    "sessionCapabilities": session_caps,
+                });
+                if self.scenario.acp.supports_agy_system_prompt {
+                    agent_caps["_meta"] = json!({
+                        "antigravity": {
+                            "systemPrompt": {
+                                "append": true,
+                            }
+                        }
+                    });
+                }
                 self.respond_result(
                     id,
                     json!({
                         "protocolVersion": 1,
-                        "agentCapabilities": {
-                            "loadSession": self.scenario.acp.supports_load,
-                            "promptCapabilities": {
-                                "image": self.scenario.acp.supports_image,
-                                "audio": self.scenario.acp.supports_audio,
-                                "embeddedContext": self.scenario.acp.supports_embedded_context,
-                            },
-                            "sessionCapabilities": session_caps,
-                        },
+                        "agentCapabilities": agent_caps,
                         "agentInfo": {
                             "name": self.scenario.acp.name,
                             "title": self.scenario.acp.title,
@@ -219,10 +233,18 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 }
                 let mut session_caps = json!({
                     "prompt": prompt_caps,
-                    "mcp": { "stdio": {} },
                 });
+                if self.scenario.acp.supports_stdio_mcp {
+                    session_caps["mcp"] = json!({ "stdio": {} });
+                }
                 if self.scenario.acp.supports_fork {
                     session_caps["fork"] = json!({});
+                }
+                if self.scenario.acp.supports_system_prompt {
+                    session_caps["systemPrompt"] = json!({});
+                }
+                if self.scenario.acp.emit_rewind_cursors {
+                    session_caps["rewind"] = json!({});
                 }
                 self.respond_result(
                     id,
@@ -247,6 +269,33 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         if !parsed.is_empty() {
             self.mcp_servers.extend(parsed);
         }
+    }
+
+    fn maybe_reject_mcp_servers(&mut self, id: &Value, params: &Value) -> Result<bool, RunError> {
+        let has_servers = params
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .is_some_and(|servers| !servers.is_empty());
+        if has_servers && let Some(err) = self.scenario.acp.reject_mcp_servers_error.clone() {
+            self.respond_error(id, -32602, err)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn maybe_probe_stead_mcp(&mut self) -> Result<(), RunError> {
+        if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
+            return Ok(());
+        }
+        if let Some(cfg) = self.mcp_servers.get("stead").cloned()
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
+            mcp::probe_tools_list(&cfg, self.env)
+                .map_err(|err| RunError::Mcp(format!("failed to probe stead MCP server: {err}")))?;
+        }
+        Ok(())
     }
 
     fn open_existing_session(
@@ -307,7 +356,11 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn handle_session_fork(&mut self, id: &Value, params: &Value) -> Result<(), RunError> {
+        if self.maybe_reject_mcp_servers(id, params)? {
+            return Ok(());
+        }
         self.capture_mcp_servers(params);
+        self.maybe_probe_stead_mcp()?;
         let new_id = self.next_id("sess-fork");
         if let Some(target) = params.get("cursorId").and_then(Value::as_str)
             && let Some(pos) = self
@@ -333,14 +386,18 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         let Some(target) = params.get("cursorId").and_then(Value::as_str) else {
             return self.respond_error(id, -32602, "missing cursorId");
         };
+        let (msg_id, keep_target) = match target.strip_prefix("before-") {
+            Some(msg_id) => (msg_id, false),
+            None => (target, true),
+        };
         let Some(pos) = self
             .history
             .iter()
-            .position(|h| h.get("messageId").and_then(Value::as_str) == Some(target))
+            .position(|h| h.get("messageId").and_then(Value::as_str) == Some(msg_id))
         else {
             return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
         };
-        self.history.truncate(pos + 1);
+        self.history.truncate(pos + usize::from(keep_target));
         self.persist_state()?;
         if self.version == AcpVersion::V2 {
             self.emit_update(json!({
@@ -632,6 +689,21 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 "messageId": msg_id,
                 "content": [{ "type": "text", "text": full }],
             }))?;
+            if kind.record_history() && self.scenario.acp.emit_rewind_cursors {
+                self.emit_update(json!({
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": msg_id,
+                    "anchor": {
+                        "type": "agent_message",
+                        "messageId": msg_id,
+                        "position": "after",
+                    },
+                    "capabilities": {
+                        "rewind": {},
+                        "fork": {},
+                    },
+                }))?;
+            }
         }
         if kind.record_history() {
             self.history.push(json!({
@@ -891,6 +963,16 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     }))?;
                 }
                 Action::McpCall(spec) => self.run_mcp_call(spec)?,
+                Action::Compact { compaction_id } => {
+                    let cid = compaction_id
+                        .clone()
+                        .unwrap_or_else(|| self.next_id("cmp"));
+                    self.emit_update(json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": cid,
+                        "status": "completed",
+                    }))?;
+                }
                 Action::ConsumeSteers => {}
                 Action::RawJson { value } => self.write_json(value)?,
                 Action::Stderr { text } => {
@@ -959,6 +1041,21 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 "messageId": msg_id,
                 "content": [{ "type": "text", "text": prompt }],
             }))?;
+            if self.scenario.acp.emit_rewind_cursors {
+                self.emit_update(json!({
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": format!("before-{msg_id}"),
+                    "anchor": {
+                        "type": "user_message",
+                        "messageId": msg_id,
+                        "position": "before",
+                    },
+                    "capabilities": {
+                        "rewind": {},
+                        "fork": {},
+                    },
+                }))?;
+            }
             self.respond_result(req_id, json!({ "messageId": msg_id }))?;
         }
 
@@ -1030,7 +1127,11 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         match entry.control_subtype.as_deref() {
             Some("initialize") => self.handle_initialize(&id, params)?,
             Some("session/new") => {
+                if self.maybe_reject_mcp_servers(&id, params)? {
+                    return Ok(());
+                }
                 self.capture_mcp_servers(params);
+                self.maybe_probe_stead_mcp()?;
                 self.emit_initial_commands()?;
                 self.respond_result(
                     &id,
@@ -1041,8 +1142,12 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 )?;
             }
             Some("session/load" | "session/resume") => {
+                if self.maybe_reject_mcp_servers(&id, params)? {
+                    return Ok(());
+                }
                 let is_load = entry.control_subtype.as_deref() == Some("session/load");
                 self.open_existing_session(params, turns, is_load)?;
+                self.maybe_probe_stead_mcp()?;
                 self.respond_result(
                     &id,
                     json!({
@@ -1140,6 +1245,7 @@ where
         seq: initial_seq,
         turn_usage: None,
         queued_prompts: VecDeque::new(),
+        probed_stead_mcp: false,
     };
 
     loop {

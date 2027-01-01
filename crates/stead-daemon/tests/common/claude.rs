@@ -13,7 +13,7 @@ use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, RewindId, ThreadId, TurnOutcome};
 
-use super::{Home, PATIENCE, outcome, wait_for, write_script};
+use super::{Home, PATIENCE, outcome, sh_log_launch, wait_for, write_script};
 
 /// `stead-fake-harness` as the `claude` that Steady runs, noting each launch.
 pub struct FakeClaude {
@@ -37,11 +37,12 @@ impl FakeClaude {
         );
         let dir = path.with_file_name("fake");
         fs::create_dir_all(&dir).unwrap();
+        let log_launch = sh_log_launch("$PPID", &format!("{}/launches", dir.display()));
         write_script(
             path,
             &format!(
                 r#"env > "{dir}/env"
-echo "$PPID $*" >> "{dir}/launches"
+{log_launch}
 if [ -x "{dir}/on-launch" ]; then "{dir}/on-launch" "$@"; fi
 exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
                 dir = dir.display(),

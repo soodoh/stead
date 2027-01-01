@@ -25,6 +25,7 @@ use crate::event::{
     Anchor, Event, EventKind, MessageId, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
     ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
 };
+use crate::instructions;
 use crate::reader::SessionEvent;
 use crate::tool_output::output_text;
 
@@ -205,7 +206,20 @@ impl Mapper {
             }
             "user_message" => {
                 let urls = |key: &str| event[key].as_array().into_iter().flatten();
-                let mut content = vec![ContentBlock::text(text("message"))];
+                let raw = text("message");
+                let stripped = if record.of_subagent {
+                    raw.as_str()
+                } else {
+                    instructions::strip_prompt_block_str(&raw)
+                };
+                let has_images = event["images"].as_array().is_some_and(|a| !a.is_empty())
+                    || event["local_images"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty());
+                let mut content = Vec::new();
+                if !stripped.is_empty() || !has_images {
+                    content.push(ContentBlock::text(stripped));
+                }
                 content.extend(urls("images").map(|url| image(json!({"image_url": url}))));
                 content.extend(
                     urls("local_images")
@@ -237,7 +251,10 @@ impl Mapper {
         match item["type"].as_str().unwrap_or_default() {
             "UserMessage" => {
                 let blocks = item["content"].as_array().into_iter().flatten();
-                let content = blocks.filter_map(user_block).collect();
+                let mut content: Vec<ContentBlock> = blocks.filter_map(user_block).collect();
+                if !record.of_subagent {
+                    instructions::strip_prompt_block(&mut content);
+                }
                 self.user_message(index, record, content);
             }
             "AgentMessage" => {
@@ -484,6 +501,7 @@ impl Mapper {
                 call_id,
                 status,
                 result,
+                images: Vec::new(),
             },
         );
     }

@@ -73,6 +73,23 @@ declare module "@earendil-works/pi-coding-agent" {
 		}>;
 	}
 
+	export interface McpServerConfig {
+		command?: string;
+		args?: string[];
+		env?: Record<string, string>;
+		exposure?: "direct" | "codemode" | "deferred" | "hidden";
+		timeout?: number;
+	}
+
+	export interface BeforeAgentStartEvent {
+		type: "before_agent_start";
+		prompt: string;
+		systemPrompt: string;
+		systemPromptOptions?: {
+			sections: Record<string, string>;
+		};
+	}
+
 	export interface ExtensionAPI {
 		on(
 			event: string,
@@ -86,13 +103,20 @@ declare module "@earendil-works/pi-coding-agent" {
 			},
 		): void;
 		registerTool<Input>(tool: ToolDefinition<Input>): void;
+		registerMcpServer?(name: string, config: McpServerConfig): void;
 		registerFlag(
 			name: string,
-			options: {
-				description?: string;
-				type: "boolean";
-				default?: boolean;
-			},
+			options:
+				| {
+						description?: string;
+						type: "boolean";
+						default?: boolean;
+				  }
+				| {
+						description?: string;
+						type: "string";
+						default?: string;
+				  },
 		): void;
 		getFlag(name: string): boolean | string | undefined;
 		getActiveTools(): string[];

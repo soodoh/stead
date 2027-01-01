@@ -73,17 +73,18 @@ impl<'a> Log<'a> {
     }
 
     /// Appends an entry with this body for each of `bodies`. All but the user's messages are
-    /// in the same Turn: a message is sent before its Turn is known.
+    /// in the same Turn: a message is sent before its Turn is known, unless it is [`read`].
     pub fn append(&mut self, bodies: impl IntoIterator<Item = Value>) {
         let entries: Vec<Entry> = bodies
             .into_iter()
             .map(|body| {
                 self.seq += 1;
                 let is_message = body["item"]["type"] == "user_message";
+                let is_unread = is_message && body["item"]["turn_id"].is_null();
                 serde_json::from_value(json!({
                     "seq": self.seq,
                     "timestamp": "2026-12-22T10:00:00.000Z",
-                    "turn_id": (!is_message).then_some(TURN),
+                    "turn_id": (!is_unread).then_some(TURN),
                     "body": body,
                 }))
                 .unwrap()
@@ -123,6 +124,12 @@ pub fn patch(id: &str, patch: Value) -> Value {
 pub fn user(id: &str, text: &str) -> Value {
     let kind = json!({ "type": "user_message", "text": text, "attachments": [] });
     create(id, kind)
+}
+
+/// A message that the agent has read, so that it is a part of the conversation wherever it is.
+pub fn read(mut message: Value) -> Value {
+    message["item"]["turn_id"] = TURN.into();
+    message
 }
 
 /// The Turn takes the message.
@@ -302,6 +309,16 @@ pub fn click_on(driver: &mut AppDriver<SteadTui>, text: &str) {
         row: at.y,
         modifiers: KeyModifiers::NONE,
     });
+}
+
+/// The text of the conversation block marked by the `█` cursor gutter.
+pub fn at_cursor(driver: &AppDriver<SteadTui>) -> String {
+    driver
+        .screen()
+        .lines()
+        .filter_map(|line| line.split_once('█').map(|(_, rest)| rest))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The bodies of the requests received, without subscriptions and view activity reports.

@@ -56,15 +56,15 @@ use crate::event::{
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
-    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
-    ProbeLaunchRequest, SignInLaunchRequest,
+    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
+    ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use crate::model_option::{
     DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption,
 };
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
-use crate::tool_output::output_text;
+use crate::tool_output::{output_text, take_images};
 use crate::version_notice::SessionVersionNotice;
 
 use background::Background;
@@ -75,6 +75,7 @@ use subagents::Subagents;
 use todos::{Tasks, TodoCall};
 use usage::Usage;
 
+pub use launch::effective_append_system_prompt;
 pub use reader::ClaudeReader;
 
 /// Drives one Claude Code process.
@@ -151,6 +152,16 @@ pub struct ClaudeAdapter {
     /// Commands waiting for launch handshake or an in-flight settings round trip.
     #[serde(default)]
     deferred_commands: VecDeque<Command>,
+    /// Name of the injected MCP server whose status `system/init` is checked for, if any.
+    #[serde(default)]
+    mcp_server_name: Option<String>,
+    /// Whether `EventKind::McpServerRejected` has already been emitted for this process.
+    #[serde(default)]
+    mcp_rejected_reported: bool,
+    /// Whether a Resume or Fork launch passes `--system-prompt-snapshot off` so Claude uses this
+    /// launch's `--append-system-prompt` instead of the session's recorded snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disable_system_prompt_snapshot: bool,
 }
 
 const ULTRACODE_ID: &str = "ultracode";
@@ -343,6 +354,9 @@ impl ClaudeAdapter {
                 ..Settings::default()
             },
             deferred_commands: VecDeque::new(),
+            mcp_server_name: None,
+            mcp_rejected_reported: false,
+            disable_system_prompt_snapshot: false,
         };
         // Without this, an interrupt would end the background Subagents along with the Turn.
         let initialize = json!({"perTaskStopAffordance": true});
@@ -383,6 +397,22 @@ impl ClaudeAdapter {
     /// to Claude's transcript.
     pub fn pending_rewind(&self) -> Option<&Anchor> {
         self.identity.pending_rewind()
+    }
+
+    /// Records the name of Stead's injected MCP server so the adapter emits
+    /// [`EventKind::McpServerRejected`] if Claude reports it as failed or disabled on `init`.
+    #[must_use]
+    pub fn with_mcp_server(mut self, server_name: impl Into<String>) -> Self {
+        self.mcp_server_name = Some(server_name.into());
+        self
+    }
+
+    /// Passes `--system-prompt-snapshot off` when launching a resumed or forked session, so Claude
+    /// uses the current launch's `--append-system-prompt` instead of its stored snapshot.
+    #[must_use]
+    pub fn without_system_prompt_snapshot(mut self) -> Self {
+        self.disable_system_prompt_snapshot = true;
+        self
     }
 
     /// Registers a control request with these `fields` and returns its id and bytes.
@@ -615,6 +645,7 @@ impl ClaudeAdapter {
                 if let Some(tokens) = compact_metadata.and_then(|metadata| metadata.post_tokens) {
                     self.report_context(tokens);
                 }
+                self.emit(None, None, EventKind::Compacted);
             }
             wire::Message::System(wire::System::ApiRetry(retry)) => self.handle_api_retry(retry),
             wire::Message::ConversationReset { user_message_uuid } => {
@@ -1005,6 +1036,26 @@ impl ClaudeAdapter {
             if marked != unsorted {
                 self.emit(None, None, EventKind::CommandsChanged { commands: marked });
             }
+        }
+        if !self.mcp_rejected_reported
+            && let Some(expected) = self.mcp_server_name.clone()
+            && let Some(server) = init.mcp_servers.iter().find(|s| s.name == expected)
+            && !server.status.is_empty()
+            && !matches!(server.status.as_str(), "connected" | "pending")
+        {
+            self.mcp_rejected_reported = true;
+            let reason = format!(
+                "Claude reported MCP server \"{expected}\" as {}",
+                server.status
+            );
+            self.emit(
+                None,
+                None,
+                EventKind::McpServerRejected {
+                    server: expected,
+                    reason,
+                },
+            );
         }
     }
 
@@ -1505,7 +1556,7 @@ impl ClaudeAdapter {
         &mut self,
         call_id: ToolCallId,
         status: ToolCallStatus,
-        result: Option<Value>,
+        mut result: Option<Value>,
         scope: Option<&SubagentScope>,
         anchor: Option<&Anchor>,
     ) -> (Option<TodoCall>, String) {
@@ -1525,10 +1576,12 @@ impl ClaudeAdapter {
             let delta = delta.clone();
             self.emit(scope, anchor, EventKind::ToolOutputDelta { call_id, delta });
         }
+        let images = result.as_mut().map(take_images).unwrap_or_default();
         let finished = EventKind::ToolCallFinished {
             call_id,
             status,
             result,
+            images,
         };
         self.emit(scope, anchor, finished);
         (todo, delta)
@@ -1821,6 +1874,7 @@ impl Adapter for ClaudeAdapter {
             &self.session_id,
             self.identity.fork_origin(),
             self.identity.pending_rewind(),
+            self.disable_system_prompt_snapshot,
             request,
         )
     }
@@ -1845,6 +1899,14 @@ impl Adapter for ClaudeAdapter {
 
     fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
         launch::probe(request)
+    }
+
+    fn probe_stdin(&self, probe: ProbeKind) -> Vec<u8> {
+        launch::probe_stdin(probe)
+    }
+
+    fn parse_probe(&self, probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+        launch::parse_probe(probe, stdout)
     }
 
     fn open_requests(&self) -> Vec<Event> {

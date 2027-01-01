@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/thread_lifecycle.rs
 ---
-" stead ▾                 ● local │ ≡ stead / The fork                i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / The fork              i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │ ⇠ Forked from Fix the build                  "
 " + New thread                A-n │                                              "
@@ -19,9 +19,9 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 "                                 │                                              "
 "                                 │                                              "
 "─────────────────────────────────│                                              "
-" ▶ Workflows                     │                                              "
-" ⇅ Pull requests                 │                                              "
-" ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-" ▤ Usage                         │ ›                                            "
+" ▶ Workflows                     │━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ⇅ Pull requests                 │ ›                                            "
+" ◎ Issues                        │   claude                                    "
+" ▤ Usage                         │  local   checkout                            "
 " ⚙ Settings                      │ connected · idle                     C-d quit"
 " stead  ● local  2/2   1 󰍪                                              F1 keys "

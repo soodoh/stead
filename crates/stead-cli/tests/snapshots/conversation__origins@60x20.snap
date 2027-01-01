@@ -13,8 +13,8 @@ source: crates/stead-cli/tests/conversation.rs
  ┆   Ran 1 command ›
 
  ── Another program wrote to the Harness session ───────────
-
- ┆ External: from another program
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
  ┆   Two.
  ┆
@@ -28,5 +28,5 @@ source: crates/stead-cli/tests/conversation.rs
                                                ╭───────────╮
                                                │ From here │
                                                ╰───────────╯
-
- ⠋ Working
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

@@ -287,9 +287,7 @@ fn a_project_can_say_that_its_threads_go_on() {
 #[test]
 fn a_turn_that_the_user_interrupted_does_not_go_on() {
     let home = Home::new();
-    // It ignores the interrupt.
-    let busy = says("Working").with_action(Action::delay(30_000));
-    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(busy));
+    let claude = FakeClaude::install(&home, &works("Working"));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
@@ -435,8 +433,16 @@ impl Deaf {
         let program = home.claude();
         let script = fs::read_to_string(&program).unwrap();
         let deaf = Self { program, script };
+        let log_launch = common::sh_log_launch(
+            "$PPID",
+            &deaf
+                .program
+                .with_file_name("fake/launches")
+                .display()
+                .to_string(),
+        );
         deaf.replace(&format!(
-            r#"echo "$PPID $*" >> "{}"
+            r#"{log_launch}
             while IFS= read -r line; do
                 printf '%s\n' "$line" >> "{}"
                 id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -447,7 +453,6 @@ impl Deaf {
                         printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$id";;
                 esac
             done"#,
-            deaf.program.with_file_name("fake/launches").display(),
             deaf.heard().display(),
         ));
         deaf

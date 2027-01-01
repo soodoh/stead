@@ -438,9 +438,10 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
         text("a1", "assistant_message", &lines.join("  \n")),
     ]);
     let mut driver = open(&steady);
-    driver.resize(Size::new(41, 16));
+    driver.resize(Size::new(41, 18));
     // The header and its rule, ten lines of conversation (eight lines of text above the blank row
-    // and Working footer), then the composer with its border, the status and the bottom bar.
+    // and Working footer), then the composer with its border, the statusline, the status and the
+    // bottom bar.
     assert_shows(&driver, "line 50.");
     assert_shows(&driver, "line 43.");
     assert_hides(&driver, "line 42.");

@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use stead_daemon::attachments::ToolImages;
 use stead_daemon::mapper::{
     AskedOption, MappedEntry, MappingState, ModeUpdate, ModelUpdate, Resent, StateUpdates,
-    map_event, map_external_events, process_ended,
+    map_event, map_event_with_images, map_external_events, process_ended,
 };
 use stead_harness::{
     AccessLevel, Anchor, Capabilities, Capability, Command, CommandBody, CommandId, ContentBlock,
@@ -26,8 +27,9 @@ use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::thread::{self as wire, BackgroundWorkReport, ThreadState};
 use stead_protocol::thread_log::limit::CUT_MARKER;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items,
-    MessageSender, Origin, Patch, TurnCause as LogTurnCause, TurnOutcome, fold,
+    ContentRef, Entry, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind,
+    ItemStatus, Items, MessageSender, Origin, Patch, StoredAttachment, ToolAttachment,
+    TurnCause as LogTurnCause, TurnOutcome, fold,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -967,14 +969,26 @@ fn what_another_program_wrote_does_not_end_the_subagents_that_run() {
         wire_type: None,
         raw: Value::Null,
     };
-    let mapped = map_external_events(state, &[event(unknown)], now, &mut new_id);
+    let mapped = map_external_events(
+        state,
+        &[event(unknown)],
+        &ToolImages::default(),
+        now,
+        &mut new_id,
+    );
     assert_eq!(mapped.entries, []);
 
     let hello = EventKind::UserMessage {
         command_id: None,
         content: vec![ContentBlock::text("Hello")],
     };
-    let mapped = map_external_events(mapped.state, &[event(hello)], now, &mut new_id);
+    let mapped = map_external_events(
+        mapped.state,
+        &[event(hello)],
+        &ToolImages::default(),
+        now,
+        &mut new_id,
+    );
     let is_status = |entry: &stead_daemon::mapper::ExternalEntry| {
         matches!(
             entry.body,
@@ -1307,6 +1321,94 @@ fn fold_tool_call(events: Vec<EventKind>) -> Item {
     items.into_iter().next().unwrap()
 }
 
+/// The patches that the end of a running call maps to.
+fn patches_of_finished_call(
+    status: ToolCallStatus,
+    result: Value,
+    images: &[ToolAttachment],
+) -> Vec<Patch> {
+    let call_id = ToolCallId::new("call-1");
+    let mut new_id = sequential_ids();
+    let started = EventKind::ToolCallStarted {
+        call_id: call_id.clone(),
+        tool_name: "screenshot".to_owned(),
+        tool_kind: ToolKind::Other,
+        input: json!({}),
+        title: "screenshot".to_owned(),
+    };
+    let state = map_event(MappingState::new(0), &Event::new(started), &mut new_id).state;
+    let finished = Event::new(EventKind::ToolCallFinished {
+        call_id,
+        status,
+        result: Some(result),
+        images: Vec::new(),
+    });
+    let mapped = map_event_with_images(state, &finished, images, &mut new_id);
+    let patches = mapped.entries.into_iter().map(|entry| match entry.body {
+        EntryBody::Patch { patch, .. } => patch,
+        other => panic!("not a patch: {other:?}"),
+    });
+    patches.collect()
+}
+
+#[test]
+fn a_tools_images_are_added_before_the_call_is_over_and_are_no_output() {
+    let images = [
+        ToolAttachment::Content(StoredAttachment {
+            content_ref: ContentRef::new("blob-1"),
+            name: "image.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            size: 4,
+            dimensions: None,
+        }),
+        ToolAttachment::LeftOut {
+            media_type: "image/png".to_owned(),
+            size: 11_534_336,
+        },
+    ];
+    // The blocks that are left of them say nothing to the user.
+    let result = json!([{ "type": "image" }, { "type": "image" }]);
+    assert_eq!(
+        patches_of_finished_call(ToolCallStatus::Completed, result, &images),
+        [
+            Patch::AddAttachments {
+                attachments: images.to_vec()
+            },
+            Patch::SetStatus {
+                status: ItemStatus::Completed
+            },
+        ]
+    );
+}
+
+/// Some adapters don't take images out of a result yet.
+#[test]
+fn an_image_left_in_a_result_never_reaches_the_log() {
+    let result = json!([
+        { "type": "content", "content": {
+            "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=",
+        } },
+        { "inlineData": { "mimeType": "image/jpeg", "data": "iVBORw0KGgo=" } },
+        { "type": "resource", "resource": { "mimeType": "image/png", "blob": "iVBORw0KGgo=" } },
+        { "type": "image", "file": { "type": "image/png", "base64": "iVBORw0KGgo=" } },
+        { "type": "diff", "data": "kept" },
+    ]);
+    let patches = patches_of_finished_call(ToolCallStatus::Failed, result, &[]);
+    let Patch::AppendOutput { output } = &patches[0] else {
+        panic!("no output: {patches:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(output).unwrap(),
+        json!([
+            { "type": "content", "content": { "type": "image", "mimeType": "image/png" } },
+            { "inlineData": { "mimeType": "image/jpeg" } },
+            { "type": "resource", "resource": { "mimeType": "image/png" } },
+            { "type": "image", "file": { "type": "image/png" } },
+            { "type": "diff", "data": "kept" },
+        ])
+    );
+}
+
 #[test]
 fn a_tool_call_too_long_to_send_is_cut_short_where_it_is_too_long() {
     let call_id = ToolCallId::new("call-1");
@@ -1325,6 +1427,7 @@ fn a_tool_call_too_long_to_send_is_cut_short_where_it_is_too_long() {
         call_id: call_id.clone(),
         status: ToolCallStatus::Completed,
         result,
+        images: Vec::new(),
     };
     // Each is over the limit only once JSON has escaped it.
     let long = "\u{1b}".repeat(3 * 1024 * 1024);
@@ -1613,7 +1716,13 @@ fn external_events_prepend_a_catch_up_divider_and_mark_items_external() {
     ];
 
     let mut new_id = sequential_ids();
-    let mapped = map_external_events(MappingState::new(1), &events, fallback, &mut new_id);
+    let mapped = map_external_events(
+        MappingState::new(1),
+        &events,
+        &ToolImages::default(),
+        fallback,
+        &mut new_id,
+    );
     assert_eq!(mapped.state.session_index(), 1);
     assert!(!mapped.state.is_working());
     assert_eq!(mapped.last_anchor, Some(Anchor::claude_uuid("a-ext")));
@@ -1677,6 +1786,7 @@ fn external_catch_up_handles_pi_edge_cases_open_turns_and_preserves_waiting_stat
                 call_id: ToolCallId::new("old-call"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             })
             .with_anchor(Anchor::pi_entry_id("e-stray-res")),
         ),
@@ -1729,7 +1839,13 @@ fn external_catch_up_handles_pi_edge_cases_open_turns_and_preserves_waiting_stat
     ];
 
     let mut new_id = sequential_ids();
-    let mapped = map_external_events(state, &events, fallback, &mut new_id);
+    let mapped = map_external_events(
+        state,
+        &events,
+        &ToolImages::default(),
+        fallback,
+        &mut new_id,
+    );
     assert_eq!(mapped.state.session_index(), 0);
     assert_eq!(mapped.last_anchor, Some(Anchor::pi_entry_id("e-a1")));
     // Pending accepted message and interrupt_requested are untouched.
@@ -1822,7 +1938,13 @@ fn external_events_that_produce_no_items_emit_no_catch_up_divider_but_advance_la
     ];
 
     let mut new_id = sequential_ids();
-    let mapped = map_external_events(MappingState::new(0), &events, fallback, &mut new_id);
+    let mapped = map_external_events(
+        MappingState::new(0),
+        &events,
+        &ToolImages::default(),
+        fallback,
+        &mut new_id,
+    );
     assert!(mapped.entries.is_empty());
     assert_eq!(mapped.state.unrecognized_count(), 1);
     assert_eq!(mapped.last_anchor, Some(Anchor::pi_entry_id("e-done")));
@@ -1856,7 +1978,13 @@ fn overlapping_external_turn_started_closes_previous_turn_without_stamping_new_a
     ];
 
     let mut new_id = sequential_ids();
-    let mapped = map_external_events(MappingState::new(0), &events, fallback, &mut new_id);
+    let mapped = map_external_events(
+        MappingState::new(0),
+        &events,
+        &ToolImages::default(),
+        fallback,
+        &mut new_id,
+    );
     let items = fold_external(&mapped.entries);
     let list = items.as_slice();
     assert_eq!(list[0].kind, ItemKind::ExternalCatchUp);
@@ -2040,7 +2168,13 @@ fn a_message_from_stead_that_is_only_in_the_harness_session_is_still_not_the_use
         message("Is this [Stead] of yours any good?"),
     ];
     let now = Timestamp::from_unix_millis(0).unwrap();
-    let mapped = map_external_events(MappingState::new(0), &events, now, sequential_ids());
+    let mapped = map_external_events(
+        MappingState::new(0),
+        &events,
+        &ToolImages::default(),
+        now,
+        sequential_ids(),
+    );
     let senders: Vec<Option<MessageSender>> = fold_external(&mapped.entries)
         .into_iter()
         .filter_map(|item| match item.kind {
@@ -3241,6 +3375,7 @@ fn suggested_reply_updates_only_unscoped_non_blank_and_is_ignored_on_external_ca
                 text: "External suggestion".to_owned(),
             }),
         }],
+        &ToolImages::default(),
         Timestamp::from_unix_millis(1_000).unwrap(),
         &mut new_id,
     );

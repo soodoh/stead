@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/dock.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"█│ Push branch                                             │"
+"█│ $ git push                                              │"
+"█│ Publish the fix to origin                               │"
+"█╰─ y Approve · Y Always allow · n Deny ───────────────────╯"
+"┃                                                           "
+"┃╭─ Approval ──────────────────────────── waiting for you ─╮"
+"┃│ Clean target                                            │"
+"┃│ $ rm -rf target                                         │"
+"┃╰─ y Approve · n Deny ────────────────────────────────────╯"
+"┃                                                           "
+"┃⠋ Working                                                  "
+" ◷ queued        follow up                         A-Up edit"
+"────────────────────────────────────────────────────────────"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · ⠋ working                         C-c interrupt"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

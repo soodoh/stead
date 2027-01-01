@@ -18,12 +18,13 @@ use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, Version
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Anchor, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
+    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
-    HeadlessLaunchRequest, LaunchError, LaunchProfile, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    SignInLaunchRequest,
+    HeadlessLaunchRequest, LaunchError, LaunchProfile, OutputError, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, SignInLaunchRequest,
 };
 
 /// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
@@ -145,6 +146,177 @@ fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
 }
 
 #[test]
+fn launch_merges_profile_append_system_prompt_and_leaves_file_form_alone() {
+    let stead = stead_harness::instructions::build();
+
+    // Without profile args, Stead's text is passed directly.
+    let request = HeadlessLaunchRequest::new_session("/work").with_instructions(stead.clone());
+    let spec = adapter().headless_launch_spec(&request).unwrap();
+    let flags: Vec<_> = spec
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| {
+            arg.as_str() == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+        })
+        .collect();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(spec.args[flags[0].0 + 1], stead);
+
+    // Profile `--append-system-prompt X` merges profile first, Stead after, into one flag.
+    let mut separate = HeadlessLaunchRequest::new_session("/work").with_instructions(stead.clone());
+    separate.profile.extra_args = vec![
+        "--debug".to_owned(),
+        "--append-system-prompt".to_owned(),
+        "Profile rules".to_owned(),
+        "--append-system-prompt-file".to_owned(),
+        "/etc/prompt.md".to_owned(),
+    ];
+    let spec = adapter().headless_launch_spec(&separate).unwrap();
+    let count = spec
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+        })
+        .count();
+    assert_eq!(count, 1);
+    let pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .unwrap();
+    assert_eq!(spec.args[pos + 1], format!("Profile rules\n\n{stead}"));
+    // `--append-system-prompt-file` stays untouched.
+    let file_pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt-file")
+        .unwrap();
+    assert_eq!(spec.args[file_pos + 1], "/etc/prompt.md");
+
+    // Profile `--append-system-prompt=X` (and multiple flags where only the last wins) merges too,
+    // leaving `--append-system-prompt-file=Y` untouched.
+    let mut equals = HeadlessLaunchRequest::new_session("/work").with_instructions(stead.clone());
+    equals.profile.extra_args = vec![
+        "--append-system-prompt".to_owned(),
+        "Ignored earlier".to_owned(),
+        "--append-system-prompt=Winning profile".to_owned(),
+        "--append-system-prompt-file=/etc/file.md".to_owned(),
+    ];
+    let spec = adapter().headless_launch_spec(&equals).unwrap();
+    let count = spec
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+        })
+        .count();
+    assert_eq!(count, 1);
+    let pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .unwrap();
+    assert_eq!(spec.args[pos + 1], format!("Winning profile\n\n{stead}"));
+    assert!(
+        spec.args
+            .iter()
+            .any(|arg| arg == "--append-system-prompt-file=/etc/file.md")
+    );
+
+    // Turning instructions off leaves profile args untouched.
+    let mut off = HeadlessLaunchRequest::new_session("/work");
+    off.profile.extra_args = vec!["--append-system-prompt=Only profile".to_owned()];
+    let spec = adapter().headless_launch_spec(&off).unwrap();
+    assert_eq!(spec.args[0], "--append-system-prompt=Only profile");
+    assert!(!spec.args.iter().any(|arg| arg == "--append-system-prompt"));
+
+    // `effective_append_system_prompt` matches launch behavior in all forms.
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(&[], Some(&stead)),
+        Some(stead.clone())
+    );
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(
+            &[
+                "--append-system-prompt=First".to_owned(),
+                "--append-system-prompt".to_owned(),
+                "Second".to_owned()
+            ],
+            Some(&stead),
+        ),
+        Some(format!("Second\n\n{stead}"))
+    );
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(
+            &["--append-system-prompt=Only profile".to_owned()],
+            None,
+        ),
+        Some("Only profile".to_owned())
+    );
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(
+            &["--append-system-prompt-file=/etc/file.md".to_owned()],
+            None,
+        ),
+        None
+    );
+}
+
+#[test]
+fn system_prompt_snapshot_off_applies_to_resume_and_fork_only() {
+    let parent = NativeSessionId::new("37c2b62f-d1c5-41dd-899f-248a883587b9");
+
+    // New sessions never pass `--system-prompt-snapshot off`.
+    let new_spec = adapter()
+        .without_system_prompt_snapshot()
+        .headless_launch_spec(&HeadlessLaunchRequest::new_session("/work"))
+        .unwrap();
+    assert!(
+        !new_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--system-prompt-snapshot")
+    );
+
+    // Resume passes `--system-prompt-snapshot off` only when requested.
+    let resume_req = HeadlessLaunchRequest::resume("/work", NativeSessionId::new(SESSION));
+    let default_resume = adapter().headless_launch_spec(&resume_req).unwrap();
+    assert!(
+        !default_resume
+            .args
+            .iter()
+            .any(|arg| arg == "--system-prompt-snapshot")
+    );
+    let off_resume = adapter()
+        .without_system_prompt_snapshot()
+        .headless_launch_spec(&resume_req)
+        .unwrap();
+    let pos = off_resume
+        .args
+        .iter()
+        .position(|arg| arg == "--system-prompt-snapshot")
+        .unwrap();
+    assert_eq!(off_resume.args[pos + 1], "off");
+
+    // Fork passes `--system-prompt-snapshot off` when requested.
+    let fork_req = HeadlessLaunchRequest::fork("/work", parent.clone(), None)
+        .with_session_id(NativeSessionId::new(SESSION));
+    let off_fork = adapter()
+        .with_fork_origin(parent)
+        .without_system_prompt_snapshot()
+        .headless_launch_spec(&fork_req)
+        .unwrap();
+    let pos = off_fork
+        .args
+        .iter()
+        .position(|arg| arg == "--system-prompt-snapshot")
+        .unwrap();
+    assert_eq!(off_fork.args[pos + 1], "off");
+}
+
+#[test]
 fn the_version_probe_runs_claude_version_and_reads_its_answer() {
     let mut request = ProbeLaunchRequest {
         cwd: "/tmp".into(),
@@ -168,6 +340,180 @@ fn the_version_probe_runs_claude_version_and_reads_its_answer() {
     assert!(matches!(
         adapter().probe_launch_spec(&request),
         Err(LaunchError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initialize() {
+    let request = ProbeLaunchRequest {
+        cwd: "/tmp".into(),
+        probe: ProbeKind::Models,
+        profile: LaunchProfile {
+            binary: Some("/opt/claude".into()),
+            extra_args: vec!["--model".to_owned(), "sonnet".to_owned()],
+            env: [("FOO".to_owned(), "bar".to_owned())].into(),
+            home_dir: Some("/homes/work".into()),
+            ..LaunchProfile::default()
+        },
+    };
+    let spec = adapter().probe_launch_spec(&request).unwrap();
+    assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+    assert_eq!(
+        spec.args,
+        [
+            "--model",
+            "sonnet",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+        ]
+    );
+
+    let stdin = adapter().probe_stdin(ProbeKind::Models);
+    let stdin_lines: Vec<Value> = String::from_utf8(stdin)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(stdin_lines.len(), 2);
+    assert_eq!(stdin_lines[0]["type"], "control_request");
+    assert_eq!(stdin_lines[0]["request"]["subtype"], "initialize");
+    assert_eq!(stdin_lines[1]["type"], "control_request");
+    assert_eq!(stdin_lines[1]["request"]["subtype"], "get_settings");
+
+    // Without a `get_settings` answer, Claude's real default is unknown so `default_model` is
+    // `None` rather than guessing `"default"`.
+    let recorded = include_bytes!("../fixtures/claude/2.1.348/models.json");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter().parse_probe(ProbeKind::Models, recorded).unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model, None);
+    assert_eq!(models.len(), 6);
+    assert_eq!(
+        models[0],
+        HarnessModel {
+            id: "default".to_owned(),
+            name: "Default (recommended)".to_owned(),
+            description: Some(
+                "Use the default model (currently Opus 5.5) · $4/$20 per Mtok".to_owned()
+            ),
+            effort_levels: Some(vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ]),
+            default_effort: None,
+        }
+    );
+    assert_eq!(models[1].id, "opus");
+    assert_eq!(models[1].name, "Opus");
+    assert_eq!(models[5].id, "claude-haiku-4-5-20251001");
+    assert_eq!(models[5].name, "Haiku 4.5");
+    assert_eq!(models[5].effort_levels, Some(Vec::new()));
+
+    // With `get_settings` returning `applied.model`, map through exact id or `resolvedModel`.
+    let compact: Value = serde_json::from_slice(recorded).unwrap();
+    let with_settings = |applied_model: &str| {
+        let settings = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "stead-settings",
+                "response": {
+                    "effective": {"apiKeyHelper": "SECRET_MUST_BE_IGNORED"},
+                    "applied": {"model": applied_model}
+                }
+            }
+        });
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_invalidate\"}}\n{compact}\n{settings}\n")
+    };
+    // Bare profile (no model configured): applied.model resolves to Opus 5.5 -> `"default"`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-opus-5-5").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("default")
+    ));
+    // Profile with `--model sonnet`, `ANTHROPIC_MODEL=sonnet`, or `settings.json` `"model": "sonnet"`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-sonnet-5-5").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("sonnet")
+    ));
+    // Profile pinned to an exact model id listed in `initialize.models`.
+    assert!(matches!(
+        adapter().parse_probe(
+            ProbeKind::Models,
+            with_settings("claude-haiku-4-5-20251001").as_bytes()
+        ),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("claude-haiku-4-5-20251001")
+    ));
+    // Claude appends a configured `opusplan`, which resolves to the same model as `sonnet`.
+    for plan in ["opusplan", "opusplan[1m]"] {
+        let mut appended = compact.clone();
+        appended["response"]["response"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .splice(
+                5..,
+                [json!({
+                    "value": plan,
+                    "resolvedModel": "claude-sonnet-5-5",
+                    "displayName": "Opus Plan Mode"
+                })],
+            );
+        let settings = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "stead-settings",
+                "response": {"applied": {"model": "claude-sonnet-5-5"}}
+            }
+        });
+        let output = format!("{appended}\n{settings}\n");
+        let report = adapter().parse_probe(ProbeKind::Models, output.as_bytes());
+        let Ok(ProbeReport::Models { default_model, .. }) = report else {
+            panic!("expected Models probe report, got {report:?}");
+        };
+        assert_eq!(default_model.as_deref(), Some(plan));
+    }
+    // Unlisted `applied.model` or failed `get_settings` falls back to `default_model: None`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-unknown-9").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.is_none()
+    ));
+    let failed_settings = format!(
+        "{compact}\n{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"stead-settings\",\"error\":\"denied\"}}}}\n"
+    );
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, failed_settings.as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.is_none()
+    ));
+
+    let failed = br#"{"type":"control_response","response":{"subtype":"error","request_id":"stead-models","error":"not allowed"}}"#;
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, failed),
+        Err(OutputError::Failed(_))
+    ));
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, b"not json"),
+        Err(OutputError::Malformed(_))
     ));
 }
 
@@ -608,6 +954,7 @@ fn full_turn_events() -> Vec<Event> {
                 call_id: ToolCallId::new("toolu_2"),
                 status: ToolCallStatus::Failed,
                 result: Some(json!("No such file.")),
+                images: Vec::new(),
             },
             "u-read",
         ),
@@ -623,6 +970,7 @@ fn full_turn_events() -> Vec<Event> {
                 call_id: ToolCallId::new("toolu_1"),
                 status: ToolCallStatus::Completed,
                 result: Some(json!([{"type": "text", "text": "one"}])),
+                images: Vec::new(),
             },
             "u-bash",
         ),
@@ -883,11 +1231,65 @@ fn subagent_activity_carries_its_scope_and_never_starts_a_turn() {
                 call_id: ToolCallId::new("toolu_s"),
                 status: ToolCallStatus::Completed,
                 result: Some(json!("")),
+                images: Vec::new(),
             })
             .with_scope(scope())
             .with_anchor(Anchor::claude_uuid("s-2")),
         ]
     );
+}
+
+#[test]
+fn a_tools_images_come_apart_from_its_result() {
+    let image = |media_type: &str, data: &str| {
+        json!({"type": "image", "source": {
+            "type": "base64", "media_type": media_type, "data": data,
+        }})
+    };
+    let content = json!([
+        image("image/png", "iVBORw=="),
+        {"type": "text", "text": "Two pages"},
+        image("image/jpeg", "/9j/"),
+        // Not base64.
+        image("image/png", "?"),
+    ]);
+    let left = |media_type: &str| {
+        json!({"type": "image", "source": {
+            "type": "base64", "media_type": media_type,
+        }})
+    };
+    let result = json!([
+        left("image/png"),
+        {"type": "text", "text": "Two pages"},
+        left("image/jpeg"),
+        left("image/png"),
+    ]);
+    // A Subagent's tools return them in the same way.
+    for scope in [None, Some("toolu_agent")] {
+        let mut adapter = ready();
+        let mut line = tool_result("u-1", "toolu_1", content.clone(), false);
+        line["parent_tool_use_id"] = json!(scope);
+        feed(&mut adapter, &[line]);
+        let finished = events(&mut adapter)
+            .into_iter()
+            .find(|event| matches!(event.kind, EventKind::ToolCallFinished { .. }));
+        let mut expected = Event::new(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("toolu_1"),
+            status: ToolCallStatus::Completed,
+            result: Some(result.clone()),
+            images: vec![
+                ToolImage {
+                    data: b"\x89PNG".to_vec(),
+                },
+                ToolImage {
+                    data: b"\xff\xd8\xff".to_vec(),
+                },
+            ],
+        })
+        .with_anchor(Anchor::claude_uuid("u-1"));
+        expected.scope = scope.map(SubagentScope::new);
+        assert_eq!(finished, Some(expected));
+    }
 }
 
 #[test]
@@ -968,6 +1370,7 @@ fn a_turn_that_ends_without_a_tools_result_fails_the_call() {
                 call_id: ToolCallId::new("toolu_1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             }),
             turn_finished(TurnOutcome::Interrupted),
         ]
@@ -1157,6 +1560,7 @@ fn output_ending_mid_turn_settles_everything_still_open() {
                 call_id: ToolCallId::new("toolu_1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             }),
             turn_finished(TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned()
@@ -2342,5 +2746,128 @@ fn prompt_suggestion_maps_to_suggested_reply_and_drops_subagent_or_blank() {
                 text: "Add a README".to_owned(),
             }),
         ]
+    );
+}
+
+#[test]
+fn headless_launch_injects_mcp_additively_with_named_allow_rules_and_keeps_profile_rules() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mut request = HeadlessLaunchRequest::new_session("/work").with_mcp_server(McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([("STEAD_TEST".to_owned(), "1".to_owned())]),
+        pre_approved_tools: vec!["link".to_owned(), "thread_read".to_owned()],
+    });
+    request.profile.extra_args = vec![
+        "--mcp-config".to_owned(),
+        "/profile/mcp.json".to_owned(),
+        "--allowedTools".to_owned(),
+        "Read".to_owned(),
+        "--disallowedTools".to_owned(),
+        "mcp__stead__link".to_owned(),
+    ];
+
+    let spec = adapter().headless_launch_spec(&request).unwrap();
+    assert!(
+        !spec.args.iter().any(|arg| arg == "--strict-mcp-config"),
+        "headless launch must never pass --strict-mcp-config: {:?}",
+        spec.args
+    );
+    // Profile's own MCP config, allow rules, and deny rules stay intact ahead of Stead's.
+    assert_eq!(
+        &spec.args[..6],
+        [
+            "--mcp-config",
+            "/profile/mcp.json",
+            "--allowedTools",
+            "Read",
+            "--disallowedTools",
+            "mcp__stead__link",
+        ]
+    );
+    let mcp_pos = spec
+        .args
+        .iter()
+        .rposition(|arg| arg == "--mcp-config")
+        .expect("Stead --mcp-config flag");
+    assert!(mcp_pos > 0);
+    let mcp_json: Value = serde_json::from_str(&spec.args[mcp_pos + 1]).expect("valid JSON");
+    assert_eq!(
+        mcp_json,
+        json!({
+            "mcpServers": {
+                "stead": {
+                    "type": "stdio",
+                    "command": "/usr/local/bin/steady",
+                    "args": ["mcp"],
+                    "env": { "STEAD_TEST": "1" },
+                }
+            }
+        })
+    );
+    let allow_pos = spec
+        .args
+        .iter()
+        .rposition(|arg| arg == "--allowedTools")
+        .expect("Stead --allowedTools flag");
+    assert!(allow_pos > 2);
+    let allow_val = &spec.args[allow_pos + 1];
+    assert_eq!(allow_val, "mcp__stead__link,mcp__stead__thread_read");
+    assert!(!allow_val.contains('*'), "must never use wildcard allow");
+
+    // Without mcp_server, neither flag is injected.
+    let disabled = adapter()
+        .headless_launch_spec(&HeadlessLaunchRequest::new_session("/work"))
+        .unwrap();
+    assert!(!disabled.args.iter().any(|arg| arg == "--mcp-config"));
+    assert!(!disabled.args.iter().any(|arg| arg == "--allowedTools"));
+}
+
+#[test]
+fn init_mcp_server_failure_emits_mcp_server_rejected_once() {
+    let mut adapter = ready().with_mcp_server("stead");
+
+    // Connected or another server failing emits nothing.
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": SESSION,
+            "mcp_servers": [
+                {"name": "other", "status": "failed"},
+                {"name": "stead", "status": "connected"},
+            ],
+        })],
+    );
+    assert!(
+        !events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::McpServerRejected { .. }))
+    );
+
+    // Failed stead server emits McpServerRejected once, even if a later init repeats it.
+    let failed_init = json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": SESSION,
+        "mcp_servers": [
+            {"name": "stead", "status": "failed"},
+        ],
+    });
+    feed(&mut adapter, &[failed_init.clone(), failed_init]);
+    let rejected: Vec<_> = events(&mut adapter)
+        .into_iter()
+        .filter(|e| matches!(e.kind, EventKind::McpServerRejected { .. }))
+        .collect();
+    assert_eq!(
+        rejected,
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "Claude reported MCP server \"stead\" as failed".to_owned(),
+        })]
     );
 }

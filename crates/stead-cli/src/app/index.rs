@@ -21,17 +21,27 @@ use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
+use stead_protocol::quota::{QUOTA_RECORD_KIND, QuotaRecord};
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
-use stead_protocol::thread::{HarnessCommand, RunId, Thread, ThreadState};
+use stead_protocol::thread::{
+    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, ModelOptionValue, RunId,
+    THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue, ThreadState, UsageLimitResume,
+};
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
-use crate::config::ProjectKey;
+use super::pages::projects::ProjectEntry;
+use super::sidebar::is_hidden;
+use crate::config::{self, ProjectKey};
 use crate::text::created_at;
 
+fn default_access_level() -> AccessLevel {
+    AccessLevel::Supervised
+}
+
 /// A `thread` record, whose key is the Thread's id.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(crate) struct ThreadRecord {
     /// The directory its Harness runs in.
@@ -41,7 +51,22 @@ pub(crate) struct ThreadRecord {
     pub(crate) profile: String,
     /// The name of its Harness.
     pub(crate) harness: Option<String>,
+    /// The model it is configured with, if any.
+    pub(crate) model: Option<String>,
+    /// The effort level it is configured with, if any.
+    pub(crate) effort: Option<String>,
+    /// The model options chosen for this Thread, by option id.
+    pub(crate) model_options: BTreeMap<String, ModelOptionValue>,
+    /// The model options currently on offer for this Thread's model.
+    pub(crate) offered_model_options: Vec<ModelOption>,
+    /// What its agent may do without asking.
+    #[serde(default = "default_access_level")]
+    pub(crate) access_level: AccessLevel,
+    /// Whether plan mode is enabled.
+    pub(crate) plan_mode: bool,
     pub(crate) state: Activity,
+    /// Its live Background work report, beside its state.
+    pub(crate) background_work: BackgroundWorkReport,
     /// The key of its `project` record.
     pub(crate) project_id: Option<String>,
     /// The Thread that started it, or that it was forked from.
@@ -58,12 +83,55 @@ pub(crate) struct ThreadRecord {
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
     pub(crate) capabilities: Vec<String>,
+    /// Whether `model` can be changed at launch when live capabilities omit `set_model`.
+    pub(crate) model_at_launch: bool,
+    /// Whether `effort` can be changed at launch when live capabilities omit `set_effort`.
+    pub(crate) effort_at_launch: bool,
     /// Slash commands and skills advertised by the running Harness.
     pub(crate) commands: Vec<HarnessCommand>,
     /// The latest Suggested reply offered by the Harness, if any.
     pub(crate) suggested_reply: Option<String>,
+    /// When a usage limit resets, while `state == WaitingForReset`.
+    pub(crate) resets_at: Option<Timestamp>,
+    /// Scheduled resume or refusal state, while `state == WaitingForReset`.
+    pub(crate) usage_limit_resume: Option<UsageLimitResume>,
     /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
+}
+
+impl Default for ThreadRecord {
+    fn default() -> Self {
+        Self {
+            cwd: String::new(),
+            title: None,
+            profile: String::new(),
+            harness: None,
+            model: None,
+            effort: None,
+            model_options: BTreeMap::new(),
+            offered_model_options: Vec::new(),
+            access_level: AccessLevel::Supervised,
+            plan_mode: false,
+            state: Activity::default(),
+            background_work: BackgroundWorkReport::default(),
+            project_id: None,
+            parent_id: None,
+            pinned: false,
+            archived: false,
+            empty: false,
+            draft: None,
+            draft_attachments: Vec::new(),
+            tags: Vec::new(),
+            capabilities: Vec::new(),
+            model_at_launch: false,
+            effort_at_launch: false,
+            commands: Vec::new(),
+            suggested_reply: None,
+            resets_at: None,
+            usage_limit_resume: None,
+            updated_at: None,
+        }
+    }
 }
 
 impl ThreadRecord {
@@ -121,6 +189,8 @@ struct ProjectRecord {
     /// Its repository's directory.
     path: String,
     title: Option<String>,
+    /// Whether the repository's directory is currently missing from disk.
+    missing: bool,
 }
 
 /// A `needs_you` record.
@@ -290,6 +360,8 @@ fn readable_layouts<'de, D: Deserializer<'de>>(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Index {
     threads: BTreeMap<ThreadId, ThreadRecord>,
+    /// The messages that Steady holds for the Threads.
+    queues: BTreeMap<ThreadId, ThreadQueue>,
     projects: BTreeMap<String, ProjectRecord>,
     needs_you: BTreeMap<String, NeedsYouRecord>,
     git_status: BTreeMap<String, GitStatusRecord>,
@@ -297,6 +369,8 @@ pub(crate) struct Index {
     terminals: BTreeMap<TerminalId, TerminalRecord>,
     /// By the ids of their Projects.
     open_items: BTreeMap<String, OpenItemsRecord>,
+    /// Per-billing-account quota records keyed by billing account id.
+    quotas: BTreeMap<String, QuotaRecord>,
     /// Whether the Environment index has said anything of Threads or Projects.
     is_live: bool,
 }
@@ -316,12 +390,14 @@ impl Index {
                 .collect()
         }
         let threads = all(records, "thread", |id| ThreadId::new(id));
+        self.queues = all(records, THREAD_QUEUE_RECORD_KIND, |id| ThreadId::new(id));
         self.projects = all(records, "project", str::to_owned);
         self.needs_you = all(records, "needs_you", str::to_owned);
         self.git_status = all(records, "git_status", str::to_owned);
         self.thread_links = all(records, THREAD_LINKS_RECORD_KIND, str::to_owned);
         self.terminals = all(records, TERMINAL_RECORD_KIND, |id| TerminalId::new(id));
         self.open_items = all(records, OPEN_ITEMS_RECORD_KIND, str::to_owned);
+        self.quotas = all(records, QUOTA_RECORD_KIND, str::to_owned);
         self.is_live = !threads.is_empty() || !self.projects.is_empty();
         if self.is_live {
             self.threads = threads;
@@ -359,12 +435,14 @@ impl Index {
         self.is_live |= matches!(kind.as_str(), "thread" | "project");
         match kind.as_str() {
             "thread" => set(&mut self.threads, ThreadId::new(key), value),
+            THREAD_QUEUE_RECORD_KIND => set(&mut self.queues, ThreadId::new(key), value),
             "project" => set(&mut self.projects, key.clone(), value),
             "needs_you" => set(&mut self.needs_you, key.clone(), value),
             "git_status" => set(&mut self.git_status, key.clone(), value),
             THREAD_LINKS_RECORD_KIND => set(&mut self.thread_links, key.clone(), value),
             TERMINAL_RECORD_KIND => set(&mut self.terminals, TerminalId::new(key), value),
             OPEN_ITEMS_RECORD_KIND => set(&mut self.open_items, key.clone(), value),
+            QUOTA_RECORD_KIND => set(&mut self.quotas, key.clone(), value),
             _ => {}
         }
     }
@@ -404,6 +482,11 @@ impl Index {
             cwd: thread.cwd,
             title: thread.title,
             profile: thread.profile,
+            model: thread.model,
+            effort: thread.effort,
+            model_options: thread.model_options,
+            access_level: thread.access_level,
+            plan_mode: thread.plan_mode,
             state: match thread.state {
                 ThreadState::Idle => Activity::Idle,
                 ThreadState::Working => Activity::Working,
@@ -428,6 +511,107 @@ impl Index {
         }
     }
 
+    /// Records that a Thread was archived, before its updated index record arrives.
+    pub(crate) fn mark_archived(&mut self, id: &ThreadId) {
+        if let Some(thread) = self.threads.get_mut(id) {
+            thread.archived = true;
+            thread.pinned = false;
+        }
+    }
+
+    /// Applies updated profile, model, effort, model options, access level, and plan mode from
+    /// a `ThreadOptionsSet` response.
+    pub(crate) fn apply_options(&mut self, thread: &Thread) {
+        if let Some(record) = self.threads.get_mut(&thread.id) {
+            record.profile.clone_from(&thread.profile);
+            record.model.clone_from(&thread.model);
+            record.effort.clone_from(&thread.effort);
+            record.model_options.clone_from(&thread.model_options);
+            record.access_level = thread.access_level;
+            record.plan_mode = thread.plan_mode;
+        }
+    }
+
+    /// The quota record for a specific billing account id, if published.
+    pub(crate) fn quota_for_account(&self, account: &str) -> Option<&QuotaRecord> {
+        self.quotas.get(account)
+    }
+
+    /// The quota record whose enabled `profiles` list includes `profile`, if published.
+    pub(crate) fn quota_for_profile(&self, profile: &str) -> Option<&QuotaRecord> {
+        self.quotas
+            .values()
+            .find(|quota| quota.profiles.iter().any(|slug| slug == profile))
+    }
+
+    /// Whether `project_id` still has any non-archived, non-hidden Thread.
+    pub(crate) fn has_active_threads(&self, project_id: &str, settings: &config::Sidebar) -> bool {
+        self.threads.values().any(|thread| {
+            self.project_id(thread) == Some(project_id)
+                && !thread.archived
+                && !is_hidden(thread, settings)
+        })
+    }
+
+    /// Known Worktree directories used by Threads in `project_id` (excluding the Project's own
+    /// checkout and subdirectories inside it), sorted and deduplicated.
+    pub(crate) fn project_worktrees(&self, project_id: &str) -> Vec<String> {
+        let Some(project_path) = self.project_path(project_id) else {
+            return Vec::new();
+        };
+        if trim_trailing_slash(&project_path).is_empty() {
+            return Vec::new();
+        }
+        let mut worktrees: Vec<String> = self
+            .threads
+            .values()
+            .filter(|thread| self.project_id(thread) == Some(project_id))
+            .map(|thread| trim_trailing_slash(&thread.cwd))
+            .filter(|cwd| !cwd.is_empty() && !is_same_or_descendant(cwd, &project_path))
+            .map(str::to_owned)
+            .collect();
+        worktrees.sort();
+        worktrees.dedup();
+        worktrees
+    }
+
+    /// Returns the Thread's Worktree directory when it lies outside its Project's checkout and no
+    /// other Thread (active or archived) shares that directory or a subdirectory/parent of it.
+    pub(crate) fn unshared_worktree(&self, id: &ThreadId) -> Option<&str> {
+        let thread = self.threads.get(id)?;
+        let cwd = trim_trailing_slash(&thread.cwd);
+        if cwd.is_empty() {
+            return None;
+        }
+        let project_id = self.project_id(thread)?;
+        let project_path = self.project_path(project_id)?;
+        if trim_trailing_slash(&project_path).is_empty()
+            || is_same_or_descendant(cwd, &project_path)
+        {
+            return None;
+        }
+        let shared = self
+            .threads
+            .iter()
+            .any(|(other_id, other)| other_id != id && paths_overlap(&other.cwd, cwd));
+        (!shared).then_some(thread.cwd.as_str())
+    }
+
+    /// Counts Terminals in `id`'s persisted layout that are running a foreground program.
+    pub(crate) fn running_terminals_of(&self, id: &ThreadId) -> usize {
+        let Some((_, layout)) = self.layout(id) else {
+            return 0;
+        };
+        layout
+            .terminals()
+            .into_iter()
+            .filter(|tid| {
+                self.terminal(tid)
+                    .is_some_and(TerminalRecord::is_running_program)
+            })
+            .count()
+    }
+
     /// The unsent text that Steady has of this Thread, if there is such a Thread.
     pub(crate) fn draft(&self, id: &ThreadId) -> Option<&str> {
         let thread = self.threads.get(id)?;
@@ -438,6 +622,16 @@ impl Index {
     pub(crate) fn draft_attachments(&self, id: &ThreadId) -> &[StoredAttachment] {
         let thread = self.threads.get(id);
         thread.map_or(&[], |thread| &thread.draft_attachments)
+    }
+
+    /// The messages that Steady holds for this Thread, if there are any.
+    pub(crate) fn queue(&self, id: &ThreadId) -> Option<&ThreadQueue> {
+        self.queues.get(id)
+    }
+
+    /// The same, to make a change that Steady has made before its record comes.
+    pub(crate) fn queue_mut(&mut self, id: &ThreadId) -> Option<&mut ThreadQueue> {
+        self.queues.get_mut(id)
     }
 
     /// The `needs_you` record with this key.
@@ -546,6 +740,31 @@ impl Index {
         }
     }
 
+    /// Whether the Project with this id is missing from disk.
+    pub(crate) fn is_project_missing(&self, project_id: &str) -> bool {
+        self.projects
+            .get(project_id)
+            .is_some_and(|project| project.missing)
+    }
+
+    /// The Projects as inputs to [`pages::projects`](super::pages::projects).
+    pub(crate) fn project_entries(&self, settings: &config::Sidebar) -> Vec<ProjectEntry> {
+        self.projects()
+            .into_iter()
+            .map(|id| {
+                let name = self.project_name(&id);
+                let active = self.has_active_threads(&id, settings);
+                let missing = self.is_project_missing(&id);
+                ProjectEntry {
+                    id,
+                    name,
+                    active,
+                    missing,
+                }
+            })
+            .collect()
+    }
+
     /// The id of the Project that `directory` is in, and where its Threads run there: in the
     /// Project's own directory, or in a Worktree that one of its Threads has.
     pub(crate) fn project_at(&self, directory: &str) -> Option<(String, String)> {
@@ -605,6 +824,27 @@ impl Index {
         let links = self.thread_links.get(id.as_str());
         links.map_or(&[], |links| &links.pull_requests)
     }
+}
+
+pub(crate) fn trim_trailing_slash(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && !path.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// Whether `path` equals `root` or lies inside it (component-wise).
+pub(crate) fn is_same_or_descendant(path: &str, root: &str) -> bool {
+    let path = trim_trailing_slash(path);
+    let root = trim_trailing_slash(root);
+    !path.is_empty() && !root.is_empty() && Path::new(path).starts_with(Path::new(root))
+}
+
+/// Whether two directories are equal or one lies inside the other (component-wise).
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
+    is_same_or_descendant(a, b) || is_same_or_descendant(b, a)
 }
 
 fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {

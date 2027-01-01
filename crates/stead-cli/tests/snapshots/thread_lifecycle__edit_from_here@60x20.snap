@@ -1,9 +1,8 @@
 ---
 source: crates/stead-cli/tests/thread_lifecycle.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                           ╭───────────────╮"
 "                                           │ Fix the build │"
 "                                           ╰───────────────╯"
 "                                                            "
@@ -16,8 +15,9 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 "                                ╰──────────────────────────╯"
 "                                                            "
 "   Tests are added.                                         "
-"                                                            "
 "━━ attached: shot.png ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " › Now add tests                                            "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                             C-Space d quit"
 " stead  ● local  1/1   1 󰍪   1 attachment not put … F1 keys "

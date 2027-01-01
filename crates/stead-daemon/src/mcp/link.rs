@@ -6,6 +6,7 @@
 //! - From `steady mcp` to Steady ([`ShimMessage`]):
 //!   - `tools_call`: carries a `deadline` ([`Timestamp`]) and the MCP JSON-RPC `tools/call`
 //!     `request` unchanged.
+//!   - `tools_listed`: reports that the Harness requested `tools/list` from `steady mcp`.
 //! - From Steady to `steady mcp` ([`ServerMessage`]):
 //!   - `tools_cache`: carries the MCP `initialize` and `tools/list` results for the Thread.
 //!   - `tools_call_response`: carries the MCP JSON-RPC `tools/call` `response` unchanged.
@@ -30,6 +31,8 @@ pub enum ShimMessage {
         /// The raw MCP JSON-RPC 2.0 `tools/call` request, unchanged.
         request: Value,
     },
+    /// Notification that the Harness requested `tools/list` from `steady mcp`.
+    ToolsListed,
 }
 
 /// A frame sent from Steady to `steady mcp` through the holder link relay.

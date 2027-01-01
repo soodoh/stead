@@ -21,6 +21,7 @@ use crate::event::{
     Cost, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel, PlanContent,
     SubagentScope, ToolCallId, ToolKind, TurnOutcome,
 };
+use crate::launch::McpServerSpec;
 use crate::request::{ApprovalOption, ApprovalOptionKind, OptionId};
 
 /// The version of ACP a process is driven with.
@@ -47,7 +48,7 @@ impl Outgoing {
 }
 
 /// What the agent says about itself in its answer to `initialize`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Agent {
     /// The name to show for it.
     pub(super) name: Option<String>,
@@ -67,6 +68,30 @@ pub(super) struct Agent {
     /// Whether an Antigravity session advertises `_meta.antigravity.systemPrompt.append`.
     #[serde(default)]
     pub(super) takes_agy_instructions: bool,
+    /// Whether the agent accepts stdio MCP servers on session open (implied in v1, explicit via
+    /// `capabilities.session.mcp.stdio` in v2).
+    #[serde(default = "default_true")]
+    pub(super) supports_stdio_mcp: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            name: None,
+            version: None,
+            reopens: None,
+            takes: PromptContent::default(),
+            forks: false,
+            renames: false,
+            takes_instructions: false,
+            takes_agy_instructions: false,
+            supports_stdio_mcp: true,
+        }
+    }
 }
 
 /// How an agent opens an existing session.
@@ -97,6 +122,15 @@ pub(super) enum Setup<'a> {
     Fork(&'a NativeSessionId, Option<&'a str>),
 }
 
+/// Native system-prompt append instructions to include on a session open request.
+#[derive(Clone, Copy)]
+pub(super) enum OpenInstructions<'a> {
+    /// Standard ACP `systemPrompt` (`mode: "append"`).
+    Acp(&'a str),
+    /// Antigravity `_meta.antigravity.systemPrompt.append`.
+    Agy(&'a str),
+}
+
 /// The answer to the request that opened the session.
 #[derive(Default)]
 pub(super) struct Opened {
@@ -105,9 +139,18 @@ pub(super) struct Opened {
     pub(super) options: Vec<ConfigOption>,
     /// The mode and all there are, where v1 has them apart from the options.
     pub(super) modes: Option<(String, Vec<String>)>,
-    /// The model, where a v1 agent has it apart from the options.
-    pub(super) model: Option<String>,
+    /// The current model and every available model, where a v1 agent has them apart from the
+    /// options.
+    pub(super) models: Option<(String, Vec<ConfigOptionValue>)>,
     pub(super) commands: Vec<HarnessCommand>,
+}
+
+/// One selectable value of a [`ConfigOption`] or legacy v1 model list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConfigOptionValue {
+    pub(super) value: String,
+    pub(super) name: Option<String>,
+    pub(super) description: Option<String>,
 }
 
 /// A config option for one of the settings that Stead knows.
@@ -115,7 +158,7 @@ pub(super) struct ConfigOption {
     pub(super) id: String,
     pub(super) setting: Setting,
     pub(super) current: String,
-    pub(super) values: Vec<String>,
+    pub(super) values: Vec<ConfigOptionValue>,
 }
 
 /// The answer to a prompt.
@@ -198,6 +241,10 @@ pub(super) enum Update {
     /// The session went back to a cursor.
     Rewound {
         cursor_id: String,
+    },
+    /// A compaction completed on the session.
+    Compacted {
+        id: String,
     },
     Subagent(SubagentPatch),
     Notice {
@@ -399,17 +446,23 @@ pub(super) fn agent(answer: &Value) -> Result<(Protocol, Agent), String> {
 }
 
 impl Protocol {
-    pub(super) fn initialize(self) -> Outgoing {
+    pub(super) fn initialize(self, request_compaction: bool) -> Outgoing {
         match self {
-            Self::V1 => v1::initialize(),
+            Self::V1 => v1::initialize(request_compaction),
             Self::V2 => v2::initialize(),
         }
     }
 
-    pub(super) fn open(self, cwd: &Path, setup: &Setup<'_>) -> Outgoing {
+    pub(super) fn open(
+        self,
+        cwd: &Path,
+        setup: &Setup<'_>,
+        mcp_server: Option<&McpServerSpec>,
+        instructions: Option<OpenInstructions<'_>>,
+    ) -> Outgoing {
         match self {
-            Self::V1 => v1::open(cwd, setup),
-            Self::V2 => v2::open(cwd, setup),
+            Self::V1 => v1::open(cwd, setup, mcp_server, instructions),
+            Self::V2 => v2::open(cwd, setup, mcp_server, instructions),
         }
     }
 
@@ -543,12 +596,29 @@ pub(super) fn config_options<T: Serialize>(
                 Some(group) => group.iter().collect(),
                 None => vec![value],
             });
-            let values = values.filter_map(|value| value["value"].as_str());
+            let values = values.filter_map(|value| {
+                let id = value["value"].as_str()?.to_owned();
+                let name = value["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let description = value["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(ConfigOptionValue {
+                    value: id,
+                    name,
+                    description,
+                })
+            });
             known.push(ConfigOption {
                 id,
                 setting,
                 current,
-                values: values.map(str::to_owned).collect(),
+                values: values.collect(),
             });
         }
     }

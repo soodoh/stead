@@ -21,6 +21,7 @@ use stead_protocol::thread_log::{
 use super::discovery::{Discovery, Unit, left_out};
 use super::events::{fill_times, insert_subagent, scope_of, within};
 use super::sources::Source;
+use crate::attachments::{AttachmentFiles, ToolImages};
 use crate::database::harness_sessions::{self, ReadSession, SessionStart};
 use crate::database::links::{self, LinkedBy};
 use crate::database::migration::{self as db_migration, Attached, SessionKey, Subagent};
@@ -46,6 +47,7 @@ const CHANGED_MEANWHILE: &str = "its Thread changed in the meantime";
 /// One run.
 pub(super) struct Migrator<'a> {
     ctx: &'a ProjectContext,
+    attachment_files: &'a AttachmentFiles,
     sources: Vec<Source>,
     overlay: Option<Overlay>,
     discovery: Discovery,
@@ -101,6 +103,7 @@ impl<'a> Migrator<'a> {
     )]
     pub(super) fn new(
         ctx: &'a ProjectContext,
+        attachment_files: &'a AttachmentFiles,
         sources: Vec<Source>,
         overlay: Option<Overlay>,
         discovery: Discovery,
@@ -111,6 +114,7 @@ impl<'a> Migrator<'a> {
     ) -> Self {
         Self {
             ctx,
+            attachment_files,
             sources,
             overlay,
             discovery,
@@ -472,8 +476,15 @@ impl<'a> Migrator<'a> {
         fill_times(&mut events, start);
         let end = events.last().and_then(|event| event.timestamp);
         let end = end.and_then(on_the_wire).unwrap_or(self.now);
+        let images = if self.dry_run {
+            ToolImages::default()
+        } else {
+            let with_images = events.iter_mut().map(|event| &mut event.event);
+            self.attachment_files
+                .store_tool_images(with_images, self.now)?
+        };
         let mut ids = Ids::new(self.now);
-        let mapped = mapper::map_migrated_events(mapping, &events, end, || ids.next());
+        let mapped = mapper::map_migrated_events(mapping, &events, &images, end, || ids.next());
         ids.check()?;
         Ok(Batch {
             entries: mapped.entries,

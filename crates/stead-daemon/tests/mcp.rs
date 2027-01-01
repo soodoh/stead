@@ -27,7 +27,7 @@ use stead_daemon::mcp::tools::v1_registry;
 use stead_daemon::mcp::{MCP_PROTOCOL_VERSION, McpServer, SERVER_NAME};
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
+use stead_fake_harness::{Action, HoldSpec, McpCallSpec, Scenario, TurnSpec};
 use stead_holder::client::{HolderClient, LinkClient};
 use stead_holder::protocol::{
     self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Signal,
@@ -1464,4 +1464,988 @@ fn mid_turn_widening_exiting_holder_signals_stopping_and_never_escalates() {
         0,
         "exiting mid-Turn widened holder must never run escalated worktree delegate_task"
     );
+}
+
+/// Thin stdio handle for driving the real `steady mcp` binary in integration tests.
+struct RealShim {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: std::sync::mpsc::Receiver<io::Result<String>>,
+}
+
+impl RealShim {
+    fn spawn(socket: &std::path::Path, extra_env: &[(&str, &str)]) -> Self {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_steady"));
+        cmd.arg("mcp")
+            .env("STEAD_HOLDER_SOCKET", socket)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn steady mcp");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead as _;
+            let reader = io::BufReader::new(stdout);
+            for line in reader.lines() {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+        }
+    }
+
+    fn send(&mut self, value: &Value) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        serde_json::to_writer(&mut *stdin, value).expect("serialize request");
+        stdin.write_all(b"\n").expect("write newline");
+        stdin.flush().expect("flush stdin");
+    }
+
+    fn recv(&self) -> Value {
+        let line = self
+            .rx
+            .recv_timeout(PATIENCE)
+            .expect("steady mcp stdout line")
+            .expect("read line");
+        serde_json::from_str(&line).expect("valid JSON-RPC line")
+    }
+
+    fn recv_id(&self, expected: Value) -> Value {
+        loop {
+            let msg = self.recv();
+            if msg.get("id") == Some(&expected) {
+                return msg;
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.child.try_wait().expect("try_wait").is_none()
+    }
+
+    fn close_and_wait(mut self) -> std::process::ExitStatus {
+        self.stdin.take();
+        self.child.wait().expect("wait for steady mcp")
+    }
+}
+
+impl Drop for RealShim {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn steady_mcp_shim_serves_cache_holds_calls_across_restart_and_never_exits_on_disconnect() {
+    let mut registry = v1_registry();
+    registry.set_handler(
+        "thread_read",
+        fn_handler(|ctx, args| {
+            ToolResult::text(
+                json!({
+                    "caller": ctx.thread_id.as_str(),
+                    "view": args["view"],
+                })
+                .to_string(),
+            )
+        }),
+    );
+
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("Ready")));
+    let claude_path = home.claude();
+    home.configure(&format!(
+        r#"
+        [profiles.work]
+        harness = "claude"
+        binary_path = "{}"
+        "#,
+        claude_path.display()
+    ));
+
+    let steady = home.start(options(
+        &home,
+        Arc::new(McpServer::with_registry(registry.clone())),
+    ));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Start");
+    thread.wait_for_turns(1);
+    let socket = holder_socket(&steady, &thread.thread_id);
+
+    let mut shim = RealShim::spawn(&socket, &[]);
+
+    // 1. Cached initialize and tools/list while Steady is running.
+    shim.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1.0" },
+        }
+    }));
+    let init = shim.recv_id(json!(1));
+    assert_eq!(init["result"]["serverInfo"]["name"], SERVER_NAME);
+    assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+    shim.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    shim.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }));
+    let list = shim.recv_id(json!(2));
+    assert!(tool_names(&list["result"]).contains("thread_read"));
+    assert!(delegate_description(&list["result"]).contains("- work (claude)"));
+
+    // 2. Stop Steady: shim must NOT exit, continues serving initialize & tools/list from cache,
+    //    and holds tools/call until Steady reconnects.
+    let thread_id = thread.stop_with(steady);
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        shim.is_alive(),
+        "steady mcp must not exit when Steady stops"
+    );
+
+    shim.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }));
+    let cached_list = shim.recv_id(json!(3));
+    assert!(tool_names(&cached_list["result"]).contains("thread_read"));
+
+    shim.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "held-1",
+        "method": "tools/call",
+        "params": { "name": "thread_read", "arguments": { "view": "after-restart" } }
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(shim.is_alive());
+
+    // Restart Steady: the held call is delivered and answered unchanged.
+    let _steady2 = home.start(options(&home, Arc::new(McpServer::with_registry(registry))));
+    let resp = shim.recv_id(json!("held-1"));
+    assert_eq!(resp["result"]["isError"], false);
+    let body: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["caller"], thread_id.as_str());
+    assert_eq!(body["view"], "after-restart");
+
+    // 3. Updating profiles pushes a new tools_cache and triggers notifications/tools/list_changed.
+    home.configure(&format!(
+        r#"
+        [profiles.review]
+        harness = "claude"
+        binary_path = "{}"
+        "#,
+        claude_path.display()
+    ));
+    loop {
+        let msg = shim.recv();
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            break;
+        }
+    }
+    shim.send(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }));
+    let refreshed = shim.recv_id(json!(4));
+    assert!(delegate_description(&refreshed["result"]).contains("- review (claude)"));
+
+    let status = shim.close_and_wait();
+    assert!(
+        status.success(),
+        "expected clean exit on stdin EOF: {status}"
+    );
+    assert_eq!(claude.launches().len(), 1);
+}
+
+#[test]
+fn steady_mcp_shim_hold_timeout_returns_steady_unavailable_and_carries_deadline() {
+    let home = Home::new();
+    let socket = home.root().join("fake-holder.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<ShimMessage>();
+    let cache_frame = stead_daemon::mcp::link::encode_server_frame(
+        &McpServer::v1().tools_cache(stead_daemon::mcp::policy::ThreadOrigin::User, &[]),
+    )
+    .unwrap();
+
+    let server_thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = set_read_timeout(&stream, Some(PATIENCE));
+        let mut decoder = Decoder::<ClientMessage>::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    decoder.push(&buf[..n]);
+                    while let Ok(Some(msg)) = decoder.next_message() {
+                        match msg {
+                            ClientMessage::Hello { .. } => {
+                                let welcome = HolderMessage::Welcome {
+                                    protocol_version: PROTOCOL_VERSION,
+                                };
+                                let _ = stream.write_all(&protocol::encode(&welcome).unwrap());
+                                let reply = HolderMessage::LinkReply {
+                                    bytes: cache_frame.clone(),
+                                };
+                                let _ = stream.write_all(&protocol::encode(&reply).unwrap());
+                            }
+                            ClientMessage::LinkFrame { bytes } => {
+                                let _ = stream.write_all(
+                                    &protocol::encode(&HolderMessage::LinkQueued).unwrap(),
+                                );
+                                if let Ok(decoded) =
+                                    stead_daemon::mcp::link::decode_shim_frame(&bytes)
+                                {
+                                    let _ = frame_tx.send(decoded);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let before_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let mut shim = RealShim::spawn(&socket, &[("STEAD_MCP_HOLD_TIMEOUT_MS", "250")]);
+
+    shim.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {} }
+    }));
+    let init = shim.recv_id(json!(1));
+    assert_eq!(init["result"]["serverInfo"]["name"], SERVER_NAME);
+
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "thread_read", "arguments": { "view": "summary" } }
+    });
+    shim.send(&call_req);
+
+    // Verify the link frame carries the exact request and a ~250 ms deadline.
+    let sent_frame = frame_rx
+        .recv_timeout(PATIENCE)
+        .expect("holder received ToolsCall link frame");
+    let ShimMessage::ToolsCall { deadline, request } = sent_frame else {
+        panic!("expected ToolsCall, got {sent_frame:?}");
+    };
+    assert_eq!(request, call_req);
+    let delta_ms = deadline.unix_millis() - before_ms;
+    assert!(
+        (200..=5_000).contains(&delta_ms),
+        "deadline should be ~250 ms from send, got delta {delta_ms} ms"
+    );
+
+    // Without a Steady reply, hold timeout returns "Steady unavailable" and keeps the shim alive.
+    let resp = shim.recv_id(json!(7));
+    assert_eq!(resp["result"]["isError"], true);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Steady unavailable"), "got: {text}");
+    assert!(
+        text.contains("will not run later unless Steady had already started it"),
+        "got: {text}"
+    );
+    assert!(shim.is_alive(), "shim stays alive after hold timeout");
+
+    // Still answers tools/list locally after the timeout.
+    shim.send(&json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {} }));
+    let list = shim.recv_id(json!(8));
+    assert!(tool_names(&list["result"]).contains("thread_read"));
+
+    let status = shim.close_and_wait();
+    assert!(status.success());
+    let _ = server_thread.join();
+}
+
+/// Installs a tiny standalone stdio MCP server script (`other`) that returns `"from-other"` for
+/// any `tools/call`.
+fn install_other_mcp_server(home: &Home) -> PathBuf {
+    let path = home.root().join("other-mcp.sh");
+    common::write_script(
+        &path,
+        r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"other","version":"1.0"}}}\n'
+      ;;
+    *'"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"from-other"}],"isError":false}}\n'
+      ;;
+  esac
+done
+"#,
+    );
+    path
+}
+
+fn thread_notices(steady: &RunningSteady, thread_id: &ThreadId) -> Vec<String> {
+    let (_, items) = steady
+        .database()
+        .read(|c| stead_daemon::database::thread_log::snapshot(c, thread_id))
+        .unwrap()
+        .expect("thread exists");
+    items
+        .as_slice()
+        .iter()
+        .filter_map(|item| match &item.kind {
+            stead_protocol::thread_log::ItemKind::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stead_tools_notices(steady: &RunningSteady, thread_id: &ThreadId) -> Vec<String> {
+    thread_notices(steady, thread_id)
+        .into_iter()
+        .filter(|text| text.contains("Stead tools"))
+        .collect()
+}
+
+fn fake_harness_bin() -> PathBuf {
+    let binary =
+        std::path::Path::new(env!("CARGO_BIN_EXE_steady")).with_file_name("stead-fake-harness");
+    assert!(
+        binary.is_file(),
+        "`stead-fake-harness` is not built; run with \
+         `mise run test -- -p stead-daemon [--test <name>]`"
+    );
+    binary
+}
+
+fn mcp_call(server: &str, tool: &str, arguments: Value) -> Action {
+    Action::McpCall(McpCallSpec {
+        server: server.to_owned(),
+        tool: tool.to_owned(),
+        arguments,
+        call_id: None,
+        command: None,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        timeout_ms: None,
+        emit_tool_events: true,
+    })
+}
+
+fn thread_tool_results(
+    steady: &RunningSteady,
+    thread_id: &ThreadId,
+) -> Vec<(String, bool, String)> {
+    let (_, items) = steady
+        .database()
+        .read(|c| stead_daemon::database::thread_log::snapshot(c, thread_id))
+        .unwrap()
+        .expect("thread exists");
+    items
+        .as_slice()
+        .iter()
+        .filter_map(|item| match &item.kind {
+            stead_protocol::thread_log::ItemKind::ToolCall {
+                tool_name,
+                status,
+                output,
+                ..
+            } => Some((
+                tool_name.clone(),
+                *status == stead_protocol::thread_log::ItemStatus::Failed,
+                output.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn additive_mcp_injection_profile_deny_and_disable_work_across_claude_pi_and_acp() {
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let link_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = v1_registry();
+    {
+        let read_calls = Arc::clone(&read_calls);
+        registry.set_handler(
+            "thread_read",
+            fn_handler(move |ctx, _| {
+                read_calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::text(format!("stead-ok:{}", ctx.thread_id))
+            }),
+        );
+    }
+    {
+        let link_calls = Arc::clone(&link_calls);
+        registry.set_handler(
+            "link",
+            fn_handler(move |_, _| {
+                link_calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::text("linked")
+            }),
+        );
+    }
+
+    let home = Home::new();
+    let other_script = install_other_mcp_server(&home);
+    let other_mcp_json = home.root().join("other-mcp.json");
+    fs::write(
+        &other_mcp_json,
+        json!({
+            "mcpServers": {
+                "other": { "command": other_script.to_str().unwrap(), "args": [] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Claude: additive --mcp-config, keeps profile --allowedTools, profile deny rule wins,
+    //    and mcp.stead = false turns injection off cleanly.
+    let claude_scenario = Scenario::claude().with_turn(
+        TurnSpec::new()
+            .with_action(mcp_call("other", "ping", json!({})))
+            .with_action(mcp_call(
+                "stead",
+                "thread_read",
+                json!({ "view": "summary" }),
+            ))
+            .with_action(mcp_call(
+                "stead",
+                "link",
+                json!({ "url": "https://github.com/soodoh/stead/issues/171" }),
+            ))
+            .with_action(Action::text(["claude-done"])),
+    );
+    let claude = FakeClaude::install(&home, &claude_scenario);
+
+    // 2. pi: additive over $PI_CODING_AGENT_DIR/mcp.json + --stead-mcp flag + mcp.stead = false.
+    let pi_home = home.root().join("pi-home");
+    fs::create_dir_all(&pi_home).unwrap();
+    fs::write(
+        pi_home.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "other": { "command": other_script.to_str().unwrap(), "args": [] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let pi_scenario = Scenario::pi().with_turn(
+        TurnSpec::new()
+            .with_action(mcp_call("other", "ping", json!({})))
+            .with_action(mcp_call(
+                "stead",
+                "thread_read",
+                json!({ "view": "summary" }),
+            ))
+            .with_action(Action::text(["pi-done"])),
+    );
+    let pi_bin = common::pi::FakePi::install(&home, &pi_scenario);
+
+    // 3. ACP v2: injects via session/new.mcpServers + mcp.stead = false.
+    let acp_scenario_path = home.root().join("acp-scenario.json");
+    let acp_scenario = Scenario::acp_v2().with_turn(
+        TurnSpec::new()
+            .with_action(mcp_call(
+                "stead",
+                "thread_read",
+                json!({ "view": "summary" }),
+            ))
+            .with_action(Action::text(["acp-done"])),
+    );
+    fs::write(
+        &acp_scenario_path,
+        serde_json::to_vec(&acp_scenario).unwrap(),
+    )
+    .unwrap();
+    let acp_bin = home.root().join("fake-acp");
+    let acp_args_log = home.root().join("acp-launches.log");
+    let acp_stdin_log = home.root().join("acp-stdin.jsonl");
+    // Unset inherited STEAD_HOLDER_SOCKET to simulate @modelcontextprotocol/sdk's
+    // StdioClientTransport env allowlist and prove `steady mcp` gets it via mcpServers[].env.
+    common::write_script(
+        &acp_bin,
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nunset STEAD_HOLDER_SOCKET\nexec '{}' --scenario '{}' --stdin-log '{}' \"$@\"",
+            acp_args_log.display(),
+            fake_harness_bin().display(),
+            acp_scenario_path.display(),
+            acp_stdin_log.display(),
+        ),
+    );
+
+    home.configure(&format!(
+        r#"
+        [profiles.claude-on]
+        harness = "claude"
+        binary_path = "{claude}"
+        args = ["--mcp-config", "{other_cfg}", "--allowedTools", "Read", "--disallowedTools", "mcp__stead__link"]
+
+        [profiles.claude-off]
+        harness = "claude"
+        binary_path = "{claude}"
+        mcp.stead = false
+
+        [profiles.pi-on]
+        harness = "pi"
+        binary_path = "{pi}"
+        home = "{pi_home}"
+
+        [profiles.pi-off]
+        harness = "pi"
+        binary_path = "{pi}"
+        home = "{pi_home}"
+        mcp.stead = false
+
+        [profiles.acp-on]
+        harness = "acp"
+        binary_path = "{acp}"
+
+        [profiles.acp-off]
+        harness = "acp"
+        binary_path = "{acp}"
+        mcp.stead = false
+        "#,
+        claude = home.claude().display(),
+        other_cfg = other_mcp_json.display(),
+        pi = home.root().join("pi").display(),
+        pi_home = pi_home.display(),
+        acp = acp_bin.display(),
+    ));
+
+    let steady = home.start(options(&home, Arc::new(McpServer::with_registry(registry))));
+
+    // --- Claude enabled ---
+    let claude_on = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("claude-on".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    claude_on.send("Go Claude");
+    claude_on.wait_for_turns(1);
+    let results = thread_tool_results(&steady, &claude_on.thread_id);
+    assert!(
+        results
+            .iter()
+            .any(|(name, failed, _)| name == "mcp__other__ping" && !*failed),
+        "profile MCP server must still run: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|(name, failed, _)| name == "mcp__stead__thread_read" && !*failed),
+        "Stead MCP server must run: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|(name, failed, _)| name == "mcp__stead__link" && *failed),
+        "profile deny rule must beat Stead's allow rule: {results:?}"
+    );
+    assert_eq!(link_calls.load(Ordering::SeqCst), 0);
+    assert!(thread_notices(&steady, &claude_on.thread_id).is_empty());
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &claude_on.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::Available
+    );
+    let launches = claude.launches();
+    assert!(!launches[0].1.contains("--strict-mcp-config"));
+    assert!(launches[0].1.contains("--allowedTools Read"));
+    assert!(launches[0].1.contains("mcp__stead__thread_read"));
+    assert!(!launches[0].1.contains("mcp__stead__*"));
+    let claude_socket = holder_socket(&steady, &claude_on.thread_id);
+    assert!(
+        launches[0].1.contains("STEAD_HOLDER_SOCKET")
+            && launches[0].1.contains(claude_socket.to_str().unwrap()),
+        "Claude --mcp-config must pass STEAD_HOLDER_SOCKET in env: {}",
+        launches[0].1
+    );
+
+    // --- Claude disabled (mcp.stead = false) ---
+    claude.script(&Scenario::claude().with_turn(says("No MCP")));
+    let claude_off = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("claude-off".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    claude_off.send("Go off");
+    claude_off.wait_for_turns(1);
+    let launches = claude.launches();
+    assert!(!launches[1].1.contains("--mcp-config"));
+    assert!(!launches[1].1.contains("--allowedTools"));
+    assert!(thread_notices(&steady, &claude_off.thread_id).is_empty());
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &claude_off.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::Disabled
+    );
+
+    // --- pi enabled ---
+    let pi_on = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("pi-on".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    pi_on.send("Go pi");
+    pi_on.wait_for_turns(1);
+    let pi_results = thread_tool_results(&steady, &pi_on.thread_id);
+    assert!(
+        pi_results
+            .iter()
+            .any(|(name, failed, _)| name == "mcp__other__ping" && !*failed),
+        "pi profile mcp.json server must still run: {pi_results:?}"
+    );
+    assert!(
+        pi_results
+            .iter()
+            .any(|(name, failed, _)| name == "mcp__stead__thread_read" && !*failed),
+        "pi Stead MCP server must run: {pi_results:?}"
+    );
+    assert!(thread_notices(&steady, &pi_on.thread_id).is_empty());
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &pi_on.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::Available
+    );
+    assert!(pi_bin.launches()[0].1.contains("--stead-mcp"));
+    let pi_socket = holder_socket(&steady, &pi_on.thread_id);
+    assert!(
+        pi_bin.launches()[0].1.contains("STEAD_HOLDER_SOCKET")
+            && pi_bin.launches()[0].1.contains(pi_socket.to_str().unwrap()),
+        "pi --stead-mcp must pass STEAD_HOLDER_SOCKET in env: {}",
+        pi_bin.launches()[0].1
+    );
+
+    // --- pi disabled (mcp.stead = false) ---
+    pi_bin.script(&Scenario::pi().with_turn(TurnSpec::new().with_action(Action::text(["pi-off"]))));
+    let pi_off = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("pi-off".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    pi_off.send("Go pi off");
+    pi_off.wait_for_turns(1);
+    assert!(!pi_bin.launches()[1].1.contains("--stead-mcp"));
+    assert!(thread_notices(&steady, &pi_off.thread_id).is_empty());
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &pi_off.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::Disabled
+    );
+
+    // --- ACP enabled ---
+    let acp_on = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("acp-on".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    acp_on.send("Go ACP");
+    acp_on.wait_for_turns(1);
+    let acp_results = thread_tool_results(&steady, &acp_on.thread_id);
+    assert!(
+        acp_results
+            .iter()
+            .any(|(name, failed, _)| name == "thread_read" && !*failed),
+        "ACP Stead MCP server must run: {acp_results:?}"
+    );
+    assert!(stead_tools_notices(&steady, &acp_on.thread_id).is_empty());
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &acp_on.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::Available
+    );
+    let acp_socket = holder_socket(&steady, &acp_on.thread_id);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+
+    // --- ACP disabled (mcp.stead = false) ---
+    let acp_off_scenario =
+        Scenario::acp_v2().with_turn(TurnSpec::new().with_action(Action::text(["acp-off"])));
+    fs::write(
+        &acp_scenario_path,
+        serde_json::to_vec(&acp_off_scenario).unwrap(),
+    )
+    .unwrap();
+    let acp_off = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("acp-off".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    acp_off.send("Go ACP off");
+    acp_off.wait_for_turns(1);
+    assert!(stead_tools_notices(&steady, &acp_off.thread_id).is_empty());
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &acp_off.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::Disabled
+    );
+
+    // Verify on the ACP wire that `acp-on` sent `stead` with STEAD_HOLDER_SOCKET in
+    // `session/new.mcpServers[].env`, while `acp-off` omitted `mcpServers` entirely.
+    let acp_stdin = fs::read_to_string(&acp_stdin_log).unwrap();
+    let session_news: Vec<Value> = acp_stdin
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("raw").cloned())
+        .filter(|raw| raw.get("method").and_then(Value::as_str) == Some("session/new"))
+        .collect();
+    assert_eq!(
+        session_news.len(),
+        2,
+        "expected 2 session/new calls: {session_news:?}"
+    );
+    let on_servers = session_news[0]["params"]["mcpServers"]
+        .as_array()
+        .expect("acp-on mcpServers array");
+    assert_eq!(on_servers.len(), 1, "{on_servers:?}");
+    assert_eq!(on_servers[0]["name"], "stead");
+    let on_env = on_servers[0]["env"]
+        .as_array()
+        .expect("mcpServers[0].env array");
+    assert!(
+        on_env.iter().any(|var| {
+            var["name"] == "STEAD_HOLDER_SOCKET" && var["value"] == acp_socket.to_str().unwrap()
+        }),
+        "ACP session/new must carry STEAD_HOLDER_SOCKET in mcpServers[].env: {on_env:?}"
+    );
+    let off_servers = session_news[1]["params"]
+        .get("mcpServers")
+        .and_then(Value::as_array);
+    assert!(
+        off_servers.is_none_or(Vec::is_empty),
+        "acp-off (mcp.stead = false) must omit Stead from session/new.mcpServers: {:?}",
+        session_news[1]["params"]
+    );
+
+    let _ = claude_on.stop_with(steady);
+}
+
+#[test]
+fn no_stead_tools_notice_and_state_trigger_on_rejection_and_missing_tools_list() {
+    let home = Home::new();
+
+    // 1. Claude rejects stead in system/init.
+    let mut claude_rejected = Scenario::claude()
+        .with_turn(says("Turn 1"))
+        .with_turn(says("Turn 2"));
+    claude_rejected.claude_mcp_servers = Some(vec![json!({ "name": "stead", "status": "failed" })]);
+    let claude = FakeClaude::install(&home, &claude_rejected);
+
+    // 2. pi extension reports mcp_rejected.
+    let mut pi_rejected =
+        Scenario::pi().with_turn(TurnSpec::new().with_action(Action::text(["ok"])));
+    pi_rejected.pi.mcp_rejected = Some("registerMcpServer unavailable".to_owned());
+    let _pi = common::pi::FakePi::install(&home, &pi_rejected);
+
+    // 3. ACP v2 rejects session/new with mcpServers, retries without them, and still runs.
+    let acp_scenario_path = home.root().join("acp-reject.json");
+    let mut acp_rejected =
+        Scenario::acp_v2().with_turn(TurnSpec::new().with_action(Action::text(["acp-ok"])));
+    acp_rejected.acp.reject_mcp_servers_error = Some("stdio MCP disabled by policy".to_owned());
+    fs::write(
+        &acp_scenario_path,
+        serde_json::to_vec(&acp_rejected).unwrap(),
+    )
+    .unwrap();
+    let acp_bin = home.root().join("fake-acp-reject");
+    common::write_script(
+        &acp_bin,
+        &format!(
+            "exec '{}' --scenario '{}' \"$@\"",
+            fake_harness_bin().display(),
+            acp_scenario_path.display()
+        ),
+    );
+
+    home.configure(&format!(
+        r#"
+        [profiles.claude]
+        harness = "claude"
+        binary_path = "{}"
+
+        [profiles.pi]
+        harness = "pi"
+        binary_path = "{}"
+
+        [profiles.acp-reject]
+        harness = "acp"
+        binary_path = "{}"
+        "#,
+        home.claude().display(),
+        home.root().join("pi").display(),
+        acp_bin.display(),
+    ));
+
+    let steady = home.start(options(&home, Arc::new(McpServer::v1())));
+
+    // (a) Claude explicit rejection: notice once across 2 Turns, Steady reads Unavailable.
+    let t1 = Follower::of_a_new_thread(&home);
+    t1.send("First");
+    t1.wait_for_turns(1);
+    t1.send("Second");
+    t1.wait_for_turns(2);
+    let notices = thread_notices(&steady, &t1.thread_id);
+    assert_eq!(notices.len(), 1, "expected exactly one notice: {notices:?}");
+    assert!(notices[0].contains("no Stead tools"), "{notices:?}");
+    let state = steady
+        .database()
+        .read(|c| harness_sessions::stead_mcp(c, &t1.thread_id))
+        .unwrap();
+    assert!(
+        state
+            .rejected_reason()
+            .is_some_and(|r| r.contains("failed")),
+        "expected Rejected reason, got {state:?}"
+    );
+
+    // (b) pi rejection.
+    let t2 = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("pi".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    t2.send("Hi pi");
+    t2.wait_for_turns(1);
+    let notices = thread_notices(&steady, &t2.thread_id);
+    assert_eq!(notices.len(), 1, "expected one pi notice: {notices:?}");
+    assert!(notices[0].contains("no Stead tools"), "{notices:?}");
+    assert!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &t2.thread_id))
+            .unwrap()
+            .rejected_reason()
+            .is_some_and(|r| r.contains("registerMcpServer"))
+    );
+
+    // (c) ACP rejection + retry without mcpServers.
+    let t3 = Follower::of_a_new_thread_with(
+        home.connect().0,
+        Some(ThreadOptions {
+            profile: Some("acp-reject".to_owned()),
+            ..ThreadOptions::default()
+        }),
+    );
+    t3.send("Hi ACP");
+    t3.wait_for_turns(1);
+    let notices = stead_tools_notices(&steady, &t3.thread_id);
+    assert_eq!(notices.len(), 1, "expected one ACP notice: {notices:?}");
+    assert!(notices[0].contains("no Stead tools"), "{notices:?}");
+    assert!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &t3.thread_id))
+            .unwrap()
+            .rejected_reason()
+            .is_some_and(|r| r.contains("stdio MCP disabled by policy"))
+    );
+
+    // (d) Harness accepts the server silently but ends Turn 1 without ever calling tools/list.
+    //     Restarting/resuming the Harness process on the same session must preserve Unavailable
+    //     and never emit a duplicate notice on later Turns.
+    let mut silent = Scenario::claude()
+        .with_turn(says("Silent 1"))
+        .with_turn(says("Silent 2"));
+    silent.skip_mcp_tools_list = true;
+    claude.script(&silent);
+    let t4 = Follower::of_a_new_thread(&home);
+    t4.send("First silent");
+    t4.wait_for_turns(1);
+    t4.send("Second silent");
+    t4.wait_for_turns(2);
+    let notices = thread_notices(&steady, &t4.thread_id);
+    assert_eq!(
+        notices.len(),
+        1,
+        "expected exactly one Turn-1 notice (not repeated on Turn 2): {notices:?}"
+    );
+    assert!(notices[0].contains("no Stead tools"), "{notices:?}");
+    let state = steady
+        .database()
+        .read(|c| harness_sessions::stead_mcp(c, &t4.thread_id))
+        .unwrap();
+    assert_eq!(state, harness_sessions::SteadMcpState::NeverListed);
+    assert!(!state.is_available());
+    assert!(state.rejected_reason().is_none());
+    assert!(
+        state
+            .unavailable_reason()
+            .is_some_and(|r| r.contains("tool list")),
+        "expected missing-tools-list reason, got {state:?}"
+    );
+
+    // Kill the Harness process and resume the same session: NeverListed persists, no 2nd notice.
+    let t4_socket = holder_socket(&steady, &t4.thread_id);
+    let holder = HolderClient::connect(&t4_socket).unwrap();
+    holder.signal(Signal::Kill).unwrap();
+    wait_for("t4 process settled", || {
+        steady
+            .database()
+            .read(|c| harness_sessions::current(c, &t4.thread_id))
+            .ok()
+            .and_then(|s| s.process.is_none().then_some(()))
+    });
+    let mut resumed_silent = Scenario::claude().with_turn(says("Silent 3"));
+    resumed_silent.skip_mcp_tools_list = true;
+    claude.script(&resumed_silent);
+    t4.send("Third silent after restart");
+    t4.wait_for_turns(3);
+    assert_eq!(
+        thread_notices(&steady, &t4.thread_id).len(),
+        1,
+        "resuming a NeverListed session must not emit a second notice"
+    );
+    assert_eq!(
+        steady
+            .database()
+            .read(|c| harness_sessions::stead_mcp(c, &t4.thread_id))
+            .unwrap(),
+        harness_sessions::SteadMcpState::NeverListed
+    );
+
+    let _ = t1.stop_with(steady);
 }

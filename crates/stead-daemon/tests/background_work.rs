@@ -214,11 +214,19 @@ impl ScriptedBgClaude {
         let stdin_file = dir.join("stdin.jsonl");
         let env_file = dir.join("env");
         fs::write(&tasks_file, initial_tasks_json).unwrap();
+        let log_launch = common::sh_log_launch("$PPID $$", &launches_file.display().to_string());
         let script = format!(
             r#"
 trap 'exit 143' TERM
 env > "{env}"
-echo "$PPID $$ $*" >> "{launches}"
+{log_launch}
+case " $* " in
+    *" --mcp-config "*)
+        if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then
+            printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{steady}" mcp >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 session_id="s-init"
 prev=""
 for arg in "$@"; do
@@ -287,11 +295,11 @@ while IFS= read -r line; do
 done
 "#,
             env = env_file.display(),
-            launches = launches_file.display(),
             finish_bg = finish_bg.display(),
             crash_flag = crash_flag.display(),
             stdin = stdin_file.display(),
             tasks = tasks_file.display(),
+            steady = env!("CARGO_BIN_EXE_steady"),
         );
         write_script(path, &script);
         Self {

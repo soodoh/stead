@@ -15,8 +15,9 @@ use unicode_width::UnicodeWidthStr;
 use super::sidebar::status;
 use super::{ACCENT, gutter, settings, spread};
 use crate::app::{
-    Choice, Hit, Mode, PaletteFilter, PickerKind, Popup, REWIND_MODES, Recalled, Rewinding,
-    ViewState, item_kind_label, origin_label, parse_file_query,
+    ArchiveConfirm, Choice, CloseAction, CloseThreadDialog, DeleteConfirm, Hit, Mode,
+    PaletteFilter, PickerKind, Popup, REWIND_MODES, Recalled, Rewinding, ViewState,
+    WorkspaceChoice, WorkspaceInputKind, item_kind_label, origin_label, parse_file_query,
 };
 use crate::config::ProjectKey;
 use crate::copy_mode;
@@ -32,7 +33,7 @@ const KEYS_WIDTH: usize = 24;
 
 /// The help for `of` over `area`: its lines, and where its popup goes.
 fn help_layout(view: &ViewState<'_>, of: Context, area: Rect) -> (Vec<Line<'static>>, Rect) {
-    let lines = help(view, of, area.width.min(WIDTH).saturating_sub(2));
+    let lines = help(view, of, area);
     let outer = frame_of(area, lines.len());
     (lines, outer)
 }
@@ -93,12 +94,29 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                     Some(env) => format!("Threads ({env})"),
                     None => "Threads".to_owned(),
                 },
-                PickerKind::Projects => "Projects".to_owned(),
+                PickerKind::Projects | PickerKind::NewThreadProjects => "Projects".to_owned(),
+                PickerKind::Environments => "Environment".to_owned(),
+                PickerKind::Workspaces => "Workspace".to_owned(),
+                PickerKind::Models => {
+                    let profile = view
+                        .open_thread_record()
+                        .map(|(_, thread)| thread.profile.as_str())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or("default");
+                    format!("Models ({profile})")
+                }
                 PickerKind::Commands => "Command Palette".to_owned(),
                 PickerKind::Files => "Files".to_owned(),
+                PickerKind::Profiles => "Switch profile".to_owned(),
             };
             let footer_text = if *kind == PickerKind::Files {
                 "Enter edits · file:line · Esc closes"
+            } else if *kind == PickerKind::Profiles {
+                "Enter switches · Esc closes"
+            } else if *kind == PickerKind::Models {
+                "Enter picks · type any model · Esc closes"
+            } else if *kind == PickerKind::Workspaces {
+                "Enter chooses · Esc closes"
             } else if picker.is_search {
                 "Enter opens · Tab filters · Esc closes"
             } else {
@@ -115,6 +133,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             ])];
             if picker.is_search {
                 lines.push(filter_bar(view, query, inner.width).line);
+            } else if let Some((status, is_warning)) = &picker.model_status {
+                let text = truncate(status, usize::from(inner.width).saturating_sub(2));
+                let line = Line::from(format!(" {text}"));
+                lines.push(if *is_warning {
+                    line.yellow()
+                } else {
+                    line.dim()
+                });
             }
             lines.push(Line::default());
             if picker.choices.is_empty() {
@@ -181,6 +207,46 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         Popup::RenameThread { title, .. } => {
             draw_rename(frame, view, area, "Rename the Thread", "renames it", title);
         }
+        Popup::WorkspaceInput { kind, value } => {
+            let (title, hint, confirm) = match kind {
+                WorkspaceInputKind::NewWorktreeBase => (
+                    "New worktree base ref",
+                    "Leave empty for default branch",
+                    "creates it",
+                ),
+                WorkspaceInputKind::ExistingWorktreePath => (
+                    "Existing worktree path",
+                    "Absolute path on the Environment",
+                    "uses it",
+                ),
+            };
+            draw_prompt_input(frame, view, area, title, hint, confirm, value);
+        }
+        Popup::CloseThread(dialog) => {
+            let lines = close_thread_lines(dialog, area);
+            let outer = frame_of(area, lines.len());
+            let footer = "Enter chooses · a archives · d deletes · Esc keeps it";
+            draw_frame(frame, outer, "Close the Thread?", footer);
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
+        Popup::ConfirmArchive(confirm) => {
+            let lines = archive_confirm_lines(confirm, area);
+            let outer = frame_of(area, lines.len());
+            let footer = "Enter/y archives · n/Esc keeps it";
+            draw_frame(frame, outer, "Archive the Thread?", footer);
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
+        Popup::ConfirmDelete(confirm) => {
+            let lines = delete_confirm_lines(confirm, area);
+            let outer = frame_of(area, lines.len());
+            let footer = if confirm.worktree_path.is_some() {
+                "Enter/y deletes · Space Worktree · n/Esc keeps it"
+            } else {
+                "Enter/y deletes · n/Esc keeps it"
+            };
+            draw_frame(frame, outer, "Delete the Thread permanently?", footer);
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
         Popup::Rewind(rewinding) => {
             let outer = frame_of(area, rewind_lines(rewinding, area).len());
             let title = if rewinding.edit.is_some() {
@@ -193,6 +259,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             let lines = rewind_lines(rewinding, area);
             frame.render_widget(Paragraph::new(lines), inside(outer));
         }
+        Popup::ThreadOptions(state) => super::thread_options::draw(frame, view, state, area),
     }
 }
 
@@ -253,6 +320,102 @@ fn draw_rename(
             y: inner.y,
         });
     }
+}
+
+/// Draws a single-line input prompt with a dim helper line above the input field.
+fn draw_prompt_input(
+    frame: &mut Frame<'_>,
+    view: &ViewState<'_>,
+    area: Rect,
+    title: &str,
+    hint: &str,
+    confirm: &str,
+    value: &str,
+) {
+    let outer = frame_of(area, 2);
+    let footer = footer(view, confirm, "cancels");
+    draw_frame(frame, outer, title, &footer);
+    let inner = inside(outer);
+    let room = usize::from(inner.width).saturating_sub(3);
+    let value = truncate_start(value, room);
+    let lines = vec![
+        Line::from(format!(
+            " {}",
+            truncate(hint, usize::from(inner.width).saturating_sub(1))
+        ))
+        .dim(),
+        Line::from(vec![gutter("›").fg(ACCENT), value.clone().into()]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+    if inner.height >= 2 {
+        let column = u16::try_from(value.width()).unwrap_or(u16::MAX);
+        frame.set_cursor_position(Position {
+            x: inner.x.saturating_add(2).saturating_add(column),
+            y: inner.y.saturating_add(1),
+        });
+    }
+}
+
+fn wrapped_styled(text: &str, room: usize, style: Style) -> Vec<Line<'static>> {
+    wrap(&one_line(text), room)
+        .into_iter()
+        .map(|row| Line::from(vec![" ".into(), Span::styled(row, style)]))
+        .collect()
+}
+
+fn close_thread_lines(dialog: &CloseThreadDialog, area: Rect) -> Vec<Line<'static>> {
+    let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
+    let mut lines = wrapped_styled(&dialog.title, room, Style::new().bold());
+    for warning in dialog.warnings.lines() {
+        lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
+    }
+    for action in CloseAction::ALL {
+        let name = action.label();
+        let line = if action == dialog.selected {
+            Line::from(vec![gutter("›").fg(ACCENT), name.bold()])
+        } else {
+            Line::from(vec![gutter(""), name.into()])
+        };
+        lines.push(line);
+    }
+    lines
+}
+
+fn archive_confirm_lines(confirm: &ArchiveConfirm, area: Rect) -> Vec<Line<'static>> {
+    let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
+    let mut lines = wrapped_styled(&confirm.title, room, Style::new().bold());
+    for warning in confirm.warnings.lines() {
+        lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
+    }
+    lines.extend(wrapped_styled(
+        "Archiving stops its Terminals and running work.",
+        room,
+        Style::new(),
+    ));
+    lines
+}
+
+fn delete_confirm_lines(confirm: &DeleteConfirm, area: Rect) -> Vec<Line<'static>> {
+    let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
+    let mut lines = wrapped_styled(&confirm.title, room, Style::new().bold());
+    lines.extend(wrapped_styled(
+        "This removes the Thread log permanently.",
+        room,
+        Style::new().red(),
+    ));
+    for warning in confirm.warnings.lines() {
+        lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
+    }
+    if let Some(path) = &confirm.worktree_path {
+        let check = if confirm.remove_worktree {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let label = format!("{check} Remove unused Worktree ({})", one_line(path));
+        lines.extend(wrapped_styled(&label, room, Style::new()));
+    }
+    lines
 }
 
 /// Draws a question that is answered with yes or no.
@@ -375,6 +538,37 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
         Popup::ClosePane(terminal) => frame_of(area, close_question(view, terminal).len()),
         Popup::CloseTab(tab) => frame_of(area, close_tab_question(view, tab).len()),
         Popup::RenameTab { .. } | Popup::RenameThread { .. } => frame_of(area, 1),
+        Popup::WorkspaceInput { .. } => frame_of(area, 2),
+        Popup::CloseThread(dialog) => {
+            let lines = close_thread_lines(dialog, area).len();
+            let outer = frame_of(area, lines);
+            let choices = inside(outer);
+            let first = lines.saturating_sub(CloseAction::ALL.len());
+            let row = usize::from(at.y.saturating_sub(choices.y));
+            if choices.contains(at) && row >= first && row < lines {
+                return Hit::CloseThread(CloseAction::ALL[row - first]);
+            }
+            outer
+        }
+        Popup::ConfirmArchive(confirm) => {
+            frame_of(area, archive_confirm_lines(confirm, area).len())
+        }
+        Popup::ConfirmDelete(confirm) => {
+            let lines = delete_confirm_lines(confirm, area).len();
+            let outer = frame_of(area, lines);
+            if confirm.worktree_path.is_some() {
+                let inner = inside(outer);
+                // The worktree checkbox is the last wrapped block; compute its start row directly.
+                let mut before = confirm.clone();
+                before.worktree_path = None;
+                let first = delete_confirm_lines(&before, area).len();
+                let row = usize::from(at.y.saturating_sub(inner.y));
+                if inner.contains(at) && row >= first && row < lines {
+                    return Hit::DeleteWorktreeToggle;
+                }
+            }
+            outer
+        }
         Popup::Rewind(rewinding) => {
             let lines = rewind_lines(rewinding, area).len();
             let outer = frame_of(area, lines);
@@ -383,6 +577,13 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             let row = usize::from(at.y.saturating_sub(choices.y));
             if choices.contains(at) && row >= first && row < lines {
                 return Hit::Rewind(row - first);
+            }
+            outer
+        }
+        Popup::ThreadOptions(state) => {
+            let (outer, hit) = super::thread_options::hit(view, state, area, at);
+            if let Some(hit) = hit {
+                return Hit::ThreadOption(hit);
             }
             outer
         }
@@ -400,8 +601,9 @@ pub(super) fn help_max_scroll(view: &ViewState<'_>, of: Context, area: Rect) -> 
     lines.len().saturating_sub(inside(outer).height.into())
 }
 
-/// The keys that work in `of`, as lines `width` wide.
-fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
+/// The keys that work in `of`, formatted for a popup over `area`.
+fn help(view: &ViewState<'_>, of: Context, area: Rect) -> Vec<Line<'static>> {
+    let width = area.width.min(WIDTH).saturating_sub(2);
     // Steady can't restart an ephemeral Terminal, which a popup's is.
     let restart = view
         .terminal_popup
@@ -412,10 +614,28 @@ fn help(view: &ViewState<'_>, of: Context, width: u16) -> Vec<Line<'static>> {
         entries.retain(|entry| Some(&entry.description) != restart.as_ref());
         (group.context.to_string(), group.entries)
     });
-    let own = view.line_mode().map(|mode| match mode {
-        Mode::Copy(_) => ("copy mode".to_owned(), copy_mode::help()),
-        Mode::QuickSelect(_) => ("quick select".to_owned(), quick_select::help()),
-    });
+    let own = view
+        .line_mode()
+        .map(|mode| match mode {
+            Mode::Copy(_) => ("copy mode".to_owned(), copy_mode::help()),
+            Mode::QuickSelect(_) => ("quick select".to_owned(), quick_select::help()),
+        })
+        .or_else(|| {
+            let focused_approval = (of == Context::Conversation
+                && view.tab_id().is_none()
+                && view.full_screen.is_none()
+                && view.terminal_popup.is_none()
+                && view.has_open_approval())
+            .then(|| {
+                let size =
+                    super::conversation_size(view, Size::new(area.width, view.screen_height));
+                let shown = super::conversation::window(view, size);
+                let cursor = super::conversation::cursor(view, &shown)?;
+                (cursor.level == super::folding::Level::Item).then(|| cursor.item.clone())
+            })
+            .flatten();
+            crate::app::dock_help_group(view, of, focused_approval.as_ref())
+        });
     let groups: Vec<_> = own.into_iter().chain(groups).collect();
     let entries = groups.iter().flat_map(|(_, entries)| entries);
     let keys_width = entries
@@ -455,6 +675,8 @@ struct Picker {
     header_lines: usize,
     /// Height in lines of one item (2 for Thread search hits, 1 otherwise).
     item_height: usize,
+    /// Optional status banner above model choices (`(text, is_warning)`).
+    model_status: Option<(String, bool)>,
     /// The selected one.
     at: usize,
     /// The first one that shows.
@@ -476,7 +698,14 @@ impl Picker {
         let is_search = view.command_palette.is_thread_search(kind, query);
         let choices = view.choices(kind, query);
         let at = ViewState::chosen(&choices, selected);
-        let header_lines = if is_search { 3 } else { 2 };
+        let model_status = (kind == PickerKind::Models)
+            .then(|| model_status(view))
+            .flatten();
+        let header_lines = if is_search || model_status.is_some() {
+            3
+        } else {
+            2
+        };
         let item_height = if is_search { 2 } else { 1 };
         let inner_width = area.width.min(WIDTH).saturating_sub(2);
         let empty_lines = if choices.is_empty() {
@@ -504,6 +733,7 @@ impl Picker {
             is_search,
             header_lines,
             item_height,
+            model_status,
             at,
             first,
             visible_items,
@@ -714,6 +944,19 @@ fn filter_bar(view: &ViewState<'_>, query: &str, width: u16) -> FilterBar {
     }
 }
 
+fn model_status(view: &ViewState<'_>) -> Option<(String, bool)> {
+    let profile = view
+        .open_thread_record()
+        .map(|(_, thread)| thread.profile.as_str())
+        .unwrap_or_default();
+    match view.model_list_state(profile) {
+        Some(state) if state.loading => Some(("Loading models…".to_owned(), false)),
+        Some(state) if let Some(error) = &state.error => Some((one_line(error), true)),
+        Some(state) if state.models.iter().any(|model| !model.hidden) => None,
+        _ => Some(("No models listed; type a model id".to_owned(), false)),
+    }
+}
+
 fn status_lines(
     view: &ViewState<'_>,
     kind: PickerKind,
@@ -723,6 +966,14 @@ fn status_lines(
 ) -> Vec<Line<'static>> {
     let status = if kind == PickerKind::Files {
         file_status(view)
+    } else if kind == PickerKind::Profiles {
+        if view.settings.is_loading_harnesses() {
+            "Loading profiles…".to_owned()
+        } else if view.settings.has_no_enabled_profiles() {
+            "No Harness profiles available".to_owned()
+        } else {
+            "No matching profiles".to_owned()
+        }
     } else if is_search {
         search_status(view, query)
     } else {
@@ -945,6 +1196,37 @@ fn row(
         );
         return if is_selected { line.reversed() } else { line };
     }
+    if let Choice::Project(id) = choice {
+        let active = view
+            .index
+            .has_active_threads(id, &view.loaded.config.sidebar);
+        let missing = view.index.is_project_missing(id);
+        let path = view.index.project_path(id).unwrap_or_default();
+        let right = truncate(&one_line(&path), usize::from(width) / 2);
+        let right = Span::raw(format!(" {right} ")).dim();
+        let mark_span = mark(is_selected);
+        let badge = missing.then_some(" [missing]");
+        let badge_width = badge.map_or(0, str::len);
+        let name_room =
+            usize::from(width).saturating_sub(right.width() + mark_span.width() + badge_width);
+        let name = truncate(&one_line(&view.index.project_name(id)), name_room);
+        let name_style = if active {
+            Style::new()
+        } else {
+            Style::new().dim()
+        };
+        let mut left = vec![mark_span, Span::styled(name, name_style)];
+        if let Some(badge) = badge {
+            let badge_style = if active {
+                Style::new().yellow()
+            } else {
+                Style::new().yellow().dim()
+            };
+            left.push(Span::styled(badge, badge_style));
+        }
+        let line = spread(left, vec![right], width);
+        return if is_selected { line.reversed() } else { line };
+    }
     let (name, right) = match choice {
         Choice::Thread(id) => {
             let thread = view.index.thread(id);
@@ -963,10 +1245,74 @@ fn row(
             });
             (name, right)
         }
-        Choice::Project(id) => (
+        Choice::NewThreadProject(id) => (
             view.index.project_name(id),
             view.index.project_path(id).unwrap_or_default(),
         ),
+        Choice::Environment(env) => {
+            let right = if env == view.environment {
+                "current"
+            } else {
+                ""
+            };
+            (env.to_string(), right.to_owned())
+        }
+        Choice::Workspace(workspace) => match workspace {
+            WorkspaceChoice::Checkout => {
+                let path = view
+                    .open_thread_record()
+                    .and_then(|(_, t)| view.index.project_id(t))
+                    .and_then(|pid| view.index.project_path(pid))
+                    .unwrap_or_default();
+                ("Checkout".to_owned(), path)
+            }
+            WorkspaceChoice::NewWorktree => {
+                ("New worktree…".to_owned(), "from base ref".to_owned())
+            }
+            WorkspaceChoice::ExistingWorktree(path) => (
+                format!("Worktree ({})", crate::app::dir_label(path)),
+                path.clone(),
+            ),
+            WorkspaceChoice::ExistingWorktreePrompt => (
+                "Existing worktree path…".to_owned(),
+                "enter path".to_owned(),
+            ),
+        },
+        Choice::Model(id) => {
+            let current = view
+                .open_thread_record()
+                .and_then(|(_, t)| t.model.as_deref())
+                .unwrap_or_default();
+            if id.is_empty() {
+                let right = match (view.default_model_id(), current.is_empty()) {
+                    (Some(def), true) => format!("{def} · current"),
+                    (Some(def), false) => def.to_owned(),
+                    (None, true) => "current".to_owned(),
+                    (None, false) => "harness default".to_owned(),
+                };
+                ("Default".to_owned(), right)
+            } else {
+                let info = view.model_info(id);
+                let mut name = info.map_or_else(|| id.clone(), |info| info.name.clone());
+                if info.is_some_and(|info| info.favorite) {
+                    name = format!("★ {name}");
+                }
+                let mut tags = Vec::new();
+                if info.is_some_and(|info| info.custom) {
+                    tags.push("custom");
+                }
+                if id == current {
+                    tags.push("current");
+                }
+                let right = if tags.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{id} · {}", tags.join(" · "))
+                };
+                (name, right)
+            }
+        }
+        Choice::ModelCustom(id) => (format!("Use \"{id}\""), "custom".to_owned()),
         Choice::Page(route) => (route.title(), "page".to_owned()),
         Choice::Command(id) => match view.palette_commands.iter().find(|cmd| cmd.id == *id) {
             Some(cmd) => (
@@ -975,7 +1321,30 @@ fn row(
             ),
             None => ((*id).to_owned(), "command".to_owned()),
         },
-        Choice::SearchHit(_) | Choice::File(_) => (String::new(), String::new()),
+        Choice::Profile(slug) => {
+            let current = view
+                .open_thread()
+                .and_then(|id| view.index.thread(id))
+                .is_some_and(|t| t.profile == *slug);
+            let info = view.settings.profile_info(slug);
+            let title = match info
+                .and_then(|(_, name)| name)
+                .filter(|n| !n.trim().is_empty())
+            {
+                Some(name) => format!("{slug} · {name}"),
+                None => slug.clone(),
+            };
+            let harness = info.map_or("", |(h, _)| h);
+            let right = match (harness, current) {
+                ("", true) => "current".to_owned(),
+                (h, true) => format!("{h} · current"),
+                (h, false) => h.to_owned(),
+            };
+            (title, right)
+        }
+        Choice::SearchHit(_) | Choice::File(_) | Choice::Project(_) => {
+            (String::new(), String::new())
+        }
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);
     let right = Span::raw(format!(" {right} ")).dim();

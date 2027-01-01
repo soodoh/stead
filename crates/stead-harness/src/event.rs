@@ -6,6 +6,8 @@
 //! catch-up, Fork, and Rewind without coupling `stead-harness` to `stead-protocol`
 //! (ADR 0014).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -261,6 +263,21 @@ pub enum ToolCallStatus {
     Failed,
 }
 
+/// An image that a tool returned. Its `Debug` output leaves the bytes out, so that they never get
+/// into a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImage {
+    /// The image file's content. It is base64 when this is serialized.
+    #[serde(with = "base64_data")]
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ToolImage({} bytes)", self.data.len())
+    }
+}
+
 /// How a Subagent ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -376,6 +393,25 @@ pub enum HarnessCommandKind {
     Command,
     /// A skill.
     Skill,
+}
+
+/// One model a Harness offers, with its effort levels when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModel {
+    /// The Harness's own identifier for the model.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Short description of the model, if the Harness reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Effort levels this model accepts, in display order. `Some(vec![])` means the model takes
+    /// no effort levels; `None` means the effort levels are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
+    /// The model's default effort level, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// An amount of money, kept as an integer so that it adds up and compares exactly.
@@ -569,9 +605,12 @@ pub enum EventKind {
         call_id: ToolCallId,
         /// Completion status.
         status: ToolCallStatus,
-        /// Optional structured or text result payload.
+        /// Optional structured or text result payload, without the data of the `images`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
+        /// The images in the result, in its order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolImage>,
     },
     /// The Harness waits for the user to allow or deny an action.
     ApprovalRequested {
@@ -781,12 +820,47 @@ pub enum EventKind {
         /// All of them, which replaces the previous list.
         commands: Vec<HarnessCommand>,
     },
+    /// The models a Harness session offers changed, such as from an ACP session's config options.
+    ModelsChanged {
+        /// Every model the session offers, in the Harness's order.
+        models: Vec<HarnessModel>,
+        /// The profile's default model, when the session opened without a chosen model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
+    },
     /// Something the user should know about how the Harness runs, such as an untested version.
     Notice {
         /// How serious it is.
         level: NoticeLevel,
         /// The text to show.
         text: String,
+    },
+    /// The Harness rejected an injected MCP server or could not start it (for example an ACP v2
+    /// agent without stdio MCP support, or Claude reporting the server as failed or disabled).
+    McpServerRejected {
+        /// The MCP server name (for example `"stead"`).
+        server: String,
+        /// Why the server is unavailable.
+        reason: String,
+    },
+    /// The Harness compacted the conversation context.
+    ///
+    /// For Claude this updates the session's recorded instructions fingerprint to the running
+    /// process's text so later launches can drop `--system-prompt-snapshot off`. For ACP agents
+    /// without native system-prompt support, the next ordinary prompt carries Stead's instructions
+    /// again.
+    Compacted,
+    /// Prompt-borne Stead instructions were accepted by an ACP agent without native system-prompt
+    /// support, on the user message sent by `command_id`.
+    ///
+    /// Emitted immediately before the corresponding [`UserMessage`](Self::UserMessage) echo so
+    /// Steady can persist the delivered fingerprint, Thread log item id, and optional native
+    /// anchor across restarts and Rewinds.
+    PromptInstructionsDelivered {
+        /// The [`Command`] that carried the instructions block.
+        command_id: CommandId,
+        /// Fingerprint of the instructions text that was delivered.
+        fingerprint: String,
     },
     /// What a Turn used, reported once per Turn.
     ///
@@ -819,6 +893,23 @@ pub enum EventKind {
         /// The raw unrecognized wire payload.
         raw: Value,
     },
+}
+
+mod base64_data {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use serde::de::{Deserialize, Deserializer, Error as _};
+    use serde::ser::Serializer;
+
+    pub(super) fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(data))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        BASE64_STANDARD.decode(text).map_err(D::Error::custom)
+    }
 }
 
 fn blocks_by_default() -> bool {

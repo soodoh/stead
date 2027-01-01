@@ -55,21 +55,10 @@ struct Steady {
     harnesses: Arc<Mutex<Value>>,
 }
 
-/// The schema of the real Steady, with the setting for Stead's instructions, which it gets with
-/// #498.
+/// The schema of the real Steady.
 fn schema() -> Value {
     let golden = include_str!("../../stead-daemon/tests/golden/settings/schema.json");
-    let mut schema: Value = serde_json::from_str(golden).unwrap();
-    schema["properties"]["profiles"]["additionalProperties"]["properties"]["instructions"] = json!({
-        "type": "object",
-        "description": "What Stead tells the agent.",
-        "properties": { "stead": {
-            "type": "boolean",
-            "description": "Tell the agent that it runs in Stead, and how to use it.",
-            "default": true,
-        } },
-    });
-    schema
+    serde_json::from_str(golden).unwrap()
 }
 
 /// Claude with a profile of its own and one for work, and Gemini CLI, which isn't there.

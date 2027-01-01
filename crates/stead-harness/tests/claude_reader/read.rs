@@ -2,7 +2,9 @@
 
 use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
-use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind, TurnCause};
+use stead_harness::event::{
+    Anchor, EventKind, NativeSessionId, PlanContent, ToolImage, ToolKind, TurnCause,
+};
 use stead_harness::reader::{FlagReason, GrowthCheck, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
@@ -294,6 +296,41 @@ fn an_unknown_record_of_the_conversation_is_unrecognized() {
         &events[0].event.kind,
         EventKind::Unrecognized { wire_type: Some(kind), .. } if kind == "hologram"
     ));
+}
+
+#[test]
+fn a_stored_result_keeps_its_images_also_in_a_subagent() {
+    let home = Home::new();
+    let image = json!({"type": "base64", "media_type": "image/png", "data": "iVBORw=="});
+    let calls = |agent: bool| {
+        let mut result = tool_result("r1", 2, "toolu_1", "");
+        result["message"]["content"][0]["content"] = json!([{"type": "image", "source": image}]);
+        let records = [
+            prompt("u1", 0, "Look"),
+            tool_use("a1", 1, "toolu_1", "Read", json!({"file_path": "a.png"})),
+            result,
+        ];
+        records.map(|record| match agent {
+            true => subagent_record("abc", record),
+            false => record,
+        })
+    };
+    home.session(SESSION, &calls(false));
+    home.subagent(None, "abc", &json!({"toolUseId": "toolu_0"}), &calls(true));
+    for session in [SESSION.to_owned(), agent_session("abc")] {
+        let events = home.read_of(&session, None);
+        let finished = events.iter().find_map(|event| match &event.event.kind {
+            EventKind::ToolCallFinished { result, images, .. } => Some((result.clone(), images)),
+            _ => None,
+        });
+        let (result, images) = finished.expect("the call is over");
+        let left = json!([{"type": "image", "source": {
+            "type": "base64", "media_type": "image/png",
+        }}]);
+        assert_eq!(result, Some(left));
+        let data = b"\x89PNG".to_vec();
+        assert_eq!(*images, [ToolImage { data }]);
+    }
 }
 
 #[test]

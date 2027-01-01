@@ -103,6 +103,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             name = "Work"
             enabled = false
             binary_path = "{}"
+            instructions.stead = false
 
             [profiles.gone]
             harness = "pi"
@@ -143,6 +144,12 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
         serde_json::to_value(harness.unwrap()).unwrap()
     };
 
+    let stead_instructions = stead_harness::instructions::build();
+    let user_home = (home.variables())("HOME").map(PathBuf::from).unwrap();
+    let claude_key = format!("claude:{}", user_home.join(".claude").display());
+    let pi_key = format!("pi:{}", user_home.join(".pi/agent").display());
+    let gemini_key = format!("gemini:{}", user_home.display());
+    let acp_key = format!("acp:{}", user_home.display());
     let tested = json!({ "type": "found", "path": claude, "version": "2.1.348", "tested": true });
     assert_eq!(
         json("claude"),
@@ -153,7 +160,15 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             "tested_versions": "2.1.348",
             "signs_in": true,
             "profiles": [
-                { "slug": "claude", "configured": false, "enabled": true, "binary": tested },
+                {
+                    "slug": "claude",
+                    "configured": false,
+                    "enabled": true,
+                    "binary": tested,
+                    "instructions": stead_instructions,
+                    "continuation_key": claude_key,
+                    "billing_account": claude_key,
+                },
                 {
                     "slug": "work",
                     "name": "Work",
@@ -161,6 +176,8 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                     "enabled": false,
                     "binary":
                         { "type": "found", "path": work, "version": "2.0.0", "tested": false },
+                    "continuation_key": claude_key,
+                    "billing_account": claude_key,
                 },
             ],
         })
@@ -179,12 +196,18 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                     "configured": false,
                     "enabled": true,
                     "binary": { "type": "missing", "looked_for": "pi" },
+                    "instructions": stead_instructions,
+                    "continuation_key": pi_key,
+                    "billing_account": pi_key,
                 },
                 {
                     "slug": "gone",
                     "configured": true,
                     "enabled": true,
                     "binary": { "type": "missing", "looked_for": "/nowhere/pi" },
+                    "instructions": stead_instructions,
+                    "continuation_key": pi_key,
+                    "billing_account": pi_key,
                 },
             ],
         })
@@ -198,8 +221,15 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             "name": "Gemini CLI",
             "binary": untested,
             "signs_in": false,
-            "profiles":
-                [{ "slug": "gemini", "configured": false, "enabled": true, "binary": untested }],
+            "profiles": [{
+                "slug": "gemini",
+                "configured": false,
+                "enabled": true,
+                "binary": untested,
+                "instructions": stead_instructions,
+                "continuation_key": gemini_key,
+                "billing_account": gemini_key,
+            }],
         })
     );
     // Only the profile says where it is, and its own arguments are needed to run it.
@@ -214,8 +244,19 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                 "configured": false,
                 "enabled": true,
                 "binary": { "type": "missing" },
+                "instructions": stead_instructions,
+                "continuation_key": acp_key,
+                "billing_account": acp_key,
             },
-            { "slug": "agent", "configured": true, "enabled": true, "binary": at_binary_path },
+            {
+                "slug": "agent",
+                "configured": true,
+                "enabled": true,
+                "binary": at_binary_path,
+                "instructions": stead_instructions,
+                "continuation_key": acp_key,
+                "billing_account": acp_key,
+            },
         ])
     );
     assert_eq!(
@@ -248,6 +289,9 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
     assert_eq!(claude["binary"]["version"], "2.1.348");
     assert_eq!(claude["profiles"], json!([]));
     let binary = json!({ "type": "found", "path": pi, "version": "1.10.0", "tested": true });
+    let stead_instructions = stead_harness::instructions::build();
+    let user_home = (home.variables())("HOME").map(PathBuf::from).unwrap();
+    let pi_key = format!("pi:{}", user_home.join(".pi/agent").display());
     assert_eq!(
         listed(&client, "pi")["profiles"],
         json!([
@@ -257,10 +301,63 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
                 "configured": true,
                 "enabled": true,
                 "binary": binary,
+                "instructions": stead_instructions,
+                "continuation_key": pi_key,
+                "billing_account": pi_key,
             },
-            { "slug": "claude", "configured": true, "enabled": true, "binary": binary },
+            {
+                "slug": "claude",
+                "configured": true,
+                "enabled": true,
+                "binary": binary,
+                "instructions": stead_instructions,
+                "continuation_key": pi_key,
+                "billing_account": pi_key,
+            },
         ])
     );
+}
+
+#[test]
+fn profiles_report_custom_home_continuation_key_and_billing_account() {
+    let home = Home::new();
+    let custom = home.paths().data.join("custom-claude");
+    fs::create_dir_all(&custom).unwrap();
+    let custom_slash = home.paths().data.join("custom-slash");
+    fs::create_dir_all(&custom_slash).unwrap();
+    install(&home, "claude", "echo 2.1.348");
+    set_up(
+        &home,
+        &format!(
+            r#"
+            [profiles.alt]
+            harness = "claude"
+            home = "{}"
+            [profiles.alt.usage]
+            account = "team-acct"
+            [profiles.slash]
+            harness = "claude"
+            home = "{}/"
+            "#,
+            custom.display(),
+            custom_slash.display(),
+        ),
+    );
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+
+    let claude = listed(&client, "claude");
+    let profiles = claude["profiles"].as_array().unwrap();
+    let alt = profiles.iter().find(|p| p["slug"] == "alt").unwrap();
+    assert_eq!(
+        alt["continuation_key"],
+        format!("claude:{}", custom.display())
+    );
+    assert_eq!(alt["billing_account"], "team-acct");
+    let slash = profiles.iter().find(|p| p["slug"] == "slash").unwrap();
+    let normalized = format!("claude:{}", custom_slash.display());
+    assert_eq!(slash["continuation_key"], normalized);
+    assert_eq!(slash["billing_account"], normalized);
 }
 
 #[test]

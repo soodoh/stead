@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/thread_lifecycle.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"╭ Close the Thread? ───────────────────────────────────────╮"
+"│ Fix the build                                            │"
+"│ A Turn is running.                                       │"
+"│ 1 Subagent is running.                                   │"
+"│ 1 background shell is running.                           │"
+"│ 1 Terminal program is running.                           │"
+"│› Archive                                                 │"
+"│  Delete                                                  │"
+"╰ Enter chooses · a archives · d deletes · Esc keeps it ───╯"
+"                                              │ Run checks │"
+"                                              ╰────────────╯"
+"                                                            "
+" ⠋ Working                                                  "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   worktree (stead-wt-1)                             "
+" connected · ⠋ working                                      "
+" stead  ● local  1/1   1 󰍪                          F1 keys "

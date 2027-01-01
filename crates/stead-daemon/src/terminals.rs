@@ -25,7 +25,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -164,13 +164,27 @@ pub struct SpawnWorktreeSetup {
     pub on_ended: Option<OnEnded>,
 }
 
+/// Shared, rename-aware profile slug for an open or pending-removal sign-in Terminal.
+pub(super) type SignInProfile = Arc<Mutex<String>>;
+
+/// Map of open or pending-removal sign-in Terminals to their live profile slug.
+pub(super) type SignInProfiles = Arc<Mutex<BTreeMap<TerminalId, SignInProfile>>>;
+
+pub(super) fn current_sign_in_profile(profile: &SignInProfile) -> String {
+    profile
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The request that a Terminal is spawned for.
-#[derive(Clone, Copy)]
 struct SpawnRequest {
     key: DedupeKey,
     now: Timestamp,
     /// Its answer once the Terminal with this id runs.
     answer: fn(TerminalId) -> ResponseBody,
+    /// The Harness profile being signed in, when this Terminal is a sign-in Terminal.
+    sign_in_profile: Option<SignInProfile>,
 }
 
 /// Events delivered asynchronously to the Terminals supervisor.
@@ -342,8 +356,51 @@ struct Inner {
     /// Runner threads spawned while Steady runs, joined when their runner ends or on shutdown.
     runner_threads: Mutex<BTreeMap<u64, JoinHandle<()>>>,
     next_runner_id: Mutex<u64>,
+    /// Open or pending-removal sign-in Terminals mapped to their shared profile slug, so
+    /// `SettingsEdit::RenameProfile` updates them synchronously under the SQLite write lock.
+    sign_in_profiles: SignInProfiles,
+    /// Sign-in profile slugs allocated in [`Terminals::sign_in`] before their `TerminalId` is
+    /// registered in `sign_in_profiles`, closing the rename window during launch setup.
+    starting_sign_ins: Mutex<Vec<Weak<Mutex<String>>>>,
     /// Set once Steady shuts down, so that it doesn't wait for a re-probe.
     stopping: AtomicBool,
+}
+
+struct SignInRegistration<'a> {
+    profiles: &'a SignInProfiles,
+    terminal_id: Option<TerminalId>,
+}
+
+impl<'a> SignInRegistration<'a> {
+    fn register(
+        profiles: &'a SignInProfiles,
+        terminal_id: TerminalId,
+        profile: SignInProfile,
+    ) -> Self {
+        profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(terminal_id.clone(), profile);
+        Self {
+            profiles,
+            terminal_id: Some(terminal_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.terminal_id = None;
+    }
+}
+
+impl Drop for SignInRegistration<'_> {
+    fn drop(&mut self) {
+        if let Some(terminal_id) = self.terminal_id.take() {
+            self.profiles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&terminal_id);
+        }
+    }
 }
 
 struct InFlightRequest<'a> {
@@ -576,14 +633,20 @@ impl TerminalsRuntime {
             ending_holders: Mutex::new(HashSet::new()),
             runner_threads: Mutex::new(BTreeMap::new()),
             next_runner_id: Mutex::new(0),
+            sign_in_profiles: Arc::new(Mutex::new(BTreeMap::new())),
+            starting_sign_ins: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
         });
 
-        // Clean up any leftover ephemeral Terminal records from before a crash.
+        // Clean up any leftover ephemeral Terminal records from before a crash, and invalidate
+        // any Harness profile whose sign-in Terminal was still open when Steady crashed.
         let now = (context.clock)();
         context
             .database
-            .write(move |tx| db_terminals::delete_stale_index_records(tx, now))
+            .write(move |tx| {
+                db_terminals::delete_stale_index_records(tx, now)?;
+                crate::database::model_lists::invalidate_active_sign_ins(tx)
+            })
             .map_err(io::Error::other)?;
 
         let (stored_terminals, abandoned) = context
@@ -744,14 +807,30 @@ fn retry_due_removals(
         };
         let record = entry.item.record.clone();
         let holder_id = entry.item.holder_id.clone();
+        let sign_in_profiles = Arc::clone(&inner.sign_in_profiles);
         let clock_now = (inner.context.clock)();
         let write_holder_id = holder_id.clone();
-        match inner
-            .context
-            .database
-            .write(move |tx| remove_terminal_if_present(tx, &record, &write_holder_id, clock_now))
-        {
+        let tid = terminal_id.clone();
+        match inner.context.database.write(move |tx| {
+            let applied = remove_terminal_if_present(tx, &record, &write_holder_id, clock_now)?;
+            if applied
+                && let Some(profile) = sign_in_profiles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&tid)
+                    .cloned()
+            {
+                let slug = current_sign_in_profile(&profile);
+                crate::database::model_lists::sign_in_ended(tx, &slug)?;
+            }
+            Ok(applied)
+        }) {
             Ok(applied) => {
+                inner
+                    .sign_in_profiles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&terminal_id);
                 let Some(entry) = pending.remove(&terminal_id) else {
                     continue;
                 };
@@ -1062,6 +1141,7 @@ fn recover_one_terminal(
                 input_file,
                 initial_views: Vec::new(),
                 detached_since: None,
+                sign_in_profiles: Arc::clone(&inner.sign_in_profiles),
                 on_ended: None,
                 on_finish,
             })?;
@@ -1224,6 +1304,43 @@ impl Terminals {
         self.spawn_for(request, worktree_id)
     }
 
+    /// Updates every starting, open, or pending-removal sign-in Terminal tracking `from` to track
+    /// `to`. Must be called inside the SQLite write transaction that renames `model_lists` so a
+    /// concurrent Terminal start or exit cannot target the old slug after the row has moved.
+    pub fn rename_sign_in_profile(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let rename = |profile: &SignInProfile| {
+            let mut slug = profile.lock().unwrap_or_else(PoisonError::into_inner);
+            if slug.as_str() == from {
+                *slug = to.to_owned();
+            }
+        };
+        {
+            let map = self
+                .inner
+                .sign_in_profiles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for profile in map.values() {
+                rename(profile);
+            }
+        }
+        let mut starting = self
+            .inner
+            .starting_sign_ins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        starting.retain(|weak| match weak.upgrade() {
+            Some(profile) => {
+                rename(&profile);
+                true
+            }
+            None => false,
+        });
+    }
+
     /// Handles `RequestBody::ProfileSignIn` with mutating request deduplication: starts the TUI of
     /// the profile's Harness in an ephemeral Terminal, outside any Project or Thread and never in
     /// Open items. When the TUI exits or after 10 minutes with no View attached (whichever comes
@@ -1244,11 +1361,22 @@ impl Terminals {
         {
             return Ok(recorded);
         }
+        let sign_in_profile: SignInProfile = Arc::new(Mutex::new(profile.clone()));
+        {
+            let mut starting = self
+                .inner
+                .starting_sign_ins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            starting.retain(|weak| weak.strong_count() > 0);
+            starting.push(Arc::downgrade(&sign_in_profile));
+        }
         let launch = match harnesses::sign_in(&self.inner.context.profiles.current(), &profile) {
             Ok(launch) => launch,
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
         let events = self.inner.events.clone();
+        let reprobe_profile = Arc::clone(&sign_in_profile);
         let request = SpawnTerminal {
             project_id: None,
             thread_id: None,
@@ -1264,11 +1392,21 @@ impl Terminals {
             size: None,
             placement: None,
             on_ended: Some(Box::new(move |_| {
-                let _ = events.send(SupervisorEvent::ReprobeProfile(profile));
+                let slug = current_sign_in_profile(&reprobe_profile);
+                let _ = events.send(SupervisorEvent::ReprobeProfile(slug));
             })),
         };
         let answer = |terminal_id| ResponseBody::ProfileSignInStarted { terminal_id };
-        self.spawn_for_request(request, None, SpawnRequest { key, now, answer })
+        self.spawn_for_request(
+            request,
+            None,
+            SpawnRequest {
+                key,
+                now,
+                answer,
+                sign_in_profile: Some(sign_in_profile),
+            },
+        )
     }
 
     /// Handles `RequestBody::TerminalOpen` with mutating request deduplication, `cwd` defaults
@@ -1299,7 +1437,16 @@ impl Terminals {
             Err(error) => return self.record_outcome(key, now, Outcome::Error(error)),
         };
         let answer = |terminal_id| ResponseBody::TerminalOpened { terminal_id };
-        self.spawn_for_request(spawn_req, input_file, SpawnRequest { key, now, answer })
+        self.spawn_for_request(
+            spawn_req,
+            input_file,
+            SpawnRequest {
+                key,
+                now,
+                answer,
+                sign_in_profile: None,
+            },
+        )
     }
 
     /// Spawns the Terminal that `for_request` asks for, and answers it.
@@ -1309,9 +1456,10 @@ impl Terminals {
         input_file: Option<TerminalInputFile>,
         for_request: SpawnRequest,
     ) -> rusqlite::Result<Outcome> {
+        let answer = for_request.answer;
         let spawned = self.spawn_inner(request, input_file, Some(for_request), None)?;
         Ok(match spawned {
-            Ok(record) => Outcome::Result((for_request.answer)(record.id)),
+            Ok(record) => Outcome::Result(answer(record.id)),
             Err(error) => Outcome::Error(error),
         })
     }
@@ -1364,10 +1512,15 @@ impl Terminals {
         &self,
         mut request: SpawnTerminal,
         input_file: Option<TerminalInputFile>,
-        for_request: Option<SpawnRequest>,
+        mut for_request: Option<SpawnRequest>,
         worktree_id: Option<i64>,
     ) -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
-        let dedupe = for_request.map(|request| (request.key, request.now));
+        let sign_in_profile = for_request
+            .as_mut()
+            .and_then(|req| req.sign_in_profile.take());
+        let dedupe = for_request
+            .as_ref()
+            .map(|request| (request.key, request.now));
         let now = dedupe.map_or_else(|| (self.inner.context.clock)(), |(_, ts)| ts);
         let record_err =
             |error: RequestError| -> rusqlite::Result<Result<TerminalRecord, RequestError>> {
@@ -1385,6 +1538,13 @@ impl Terminals {
                 )));
             }
         };
+        let mut sign_in_reg = sign_in_profile.as_ref().map(|profile| {
+            SignInRegistration::register(
+                &self.inner.sign_in_profiles,
+                terminal_id.clone(),
+                Arc::clone(profile),
+            )
+        });
         let holder_id = match random::ulid(now).map(|u| HolderId::new(u.to_string())) {
             Ok(Ok(id)) => id,
             Ok(Err(error)) => {
@@ -1567,6 +1727,7 @@ impl Terminals {
         let commit_cwd =
             std::fs::canonicalize(&request.cwd).unwrap_or_else(|_| request.cwd.clone());
         let opened_id = terminal_id.clone();
+        let commit_sign_in_profile = sign_in_profile.clone();
         let committed = self.inner.context.database.write(
             move |tx| -> rusqlite::Result<Result<(), RequestError>> {
                 if let Some(worktree) = db_worktrees::containing(tx, &commit_cwd)?
@@ -1608,9 +1769,16 @@ impl Terminals {
                         }
                     }
                 }
+                if let Some(profile) = &commit_sign_in_profile {
+                    let slug = current_sign_in_profile(profile);
+                    crate::database::model_lists::sign_in_started(tx, &slug)?;
+                }
                 holders::started(tx, &id, spawned.pid)?;
                 holders::answered(tx, &id, version)?;
-                if let Some(SpawnRequest { key, now, answer }) = for_request {
+                if let Some(SpawnRequest {
+                    key, now, answer, ..
+                }) = for_request
+                {
                     dedupe::record(tx, &key, now, &Outcome::Result(answer(opened_id)))?;
                 }
                 Ok(Ok(()))
@@ -1622,6 +1790,9 @@ impl Terminals {
             drop(input_file_guard);
             self.abandon_holder(holder_id);
             return committed.map(|refused| refused.map(|()| record));
+        }
+        if let Some(reg) = &mut sign_in_reg {
+            reg.disarm();
         }
 
         let runner_input_file = input_file_guard.as_mut().and_then(InputFileGuard::disarm);
@@ -1639,6 +1810,7 @@ impl Terminals {
                     input_file: runner_input_file.clone(),
                     initial_views,
                     detached_since: request.ephemeral.then_some(now),
+                    sign_in_profiles: Arc::clone(&self.inner.sign_in_profiles),
                     on_ended: request.on_ended,
                     on_finish,
                 })
@@ -1650,12 +1822,24 @@ impl Terminals {
             let err = spawn_failed(format!("cannot start Terminal runner: {error}"));
             let id = terminal_id.clone();
             let err_outcome = Outcome::Error(err.clone());
+            let rollback_sign_in = sign_in_profile.clone();
             let removed = self.inner.context.database.write(move |tx| {
                 if !db_terminals::delete(tx, &id, now)? {
                     db_terminals::delete_index_record(tx, &id, now)?;
                 }
+                if let Some(profile) = &rollback_sign_in {
+                    let slug = current_sign_in_profile(profile);
+                    crate::database::model_lists::sign_in_ended(tx, &slug)?;
+                }
                 record_answer(tx, dedupe, &err_outcome)
             });
+            if removed.is_ok() {
+                self.inner
+                    .sign_in_profiles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&terminal_id);
+            }
             self.abandon_holder(holder_id);
             return removed.map(|()| Err(err));
         }
@@ -1735,14 +1919,31 @@ impl Terminals {
     ) -> rusqlite::Result<bool> {
         let now = (self.inner.context.clock)();
         let id = terminal_id.clone();
+        let sign_in_profiles = Arc::clone(&self.inner.sign_in_profiles);
         let closed = self.inner.context.database.write(move |tx| {
             // An ephemeral one has only its index record.
             let stored = db_terminals::delete(tx, &id, now)?;
-            let closed = stored || db_terminals::delete_ephemeral(tx, &id, now)? || known;
+            let ephemeral = db_terminals::delete_ephemeral(tx, &id, now)?;
+            if ephemeral
+                && let Some(profile) = sign_in_profiles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&id)
+                    .cloned()
+            {
+                let slug = current_sign_in_profile(&profile);
+                crate::database::model_lists::sign_in_ended(tx, &slug)?;
+            }
+            let closed = stored || ephemeral || known;
             record_answer(tx, request, &close_outcome(closed))?;
             Ok(closed)
         })?;
         if closed {
+            self.inner
+                .sign_in_profiles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(terminal_id);
             remove_input_files_for_terminal(
                 &self.inner.context.paths.terminal_inputs(),
                 terminal_id,
@@ -1983,6 +2184,7 @@ impl Terminals {
                     input_file: None,
                     initial_views,
                     detached_since: None,
+                    sign_in_profiles: Arc::clone(&self.inner.sign_in_profiles),
                     on_ended: None,
                     on_finish,
                 });

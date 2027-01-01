@@ -12,9 +12,10 @@ use stead_harness::capabilities::{
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
-    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
-    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
-    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId,
+    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
@@ -345,6 +346,7 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
             call_id: call_id.clone(),
             status: ToolCallStatus::Completed,
             result: Some(json!({ "exit_code": 0 })),
+            images: Vec::new(),
         }),
         json!({
             "type": "tool_call_finished",
@@ -358,11 +360,31 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
             call_id,
             status: ToolCallStatus::Failed,
             result: None,
+            images: Vec::new(),
         }),
         json!({
             "type": "tool_call_finished",
             "call_id": "toolu_123",
             "status": "failed"
+        }),
+    );
+
+    let screenshot = ToolImage {
+        data: b"\x89PNG".to_vec(),
+    };
+    assert_eq!(format!("{screenshot:?}"), "ToolImage(4 bytes)");
+    assert_json_roundtrip(
+        &Event::new(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("toolu_124"),
+            status: ToolCallStatus::Completed,
+            result: None,
+            images: vec![screenshot],
+        }),
+        json!({
+            "type": "tool_call_finished",
+            "call_id": "toolu_124",
+            "status": "completed",
+            "images": [{ "data": "iVBORw==" }]
         }),
     );
 
@@ -1521,7 +1543,11 @@ fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
         },
         json!({ "cwd": "/tmp", "model": "haiku", "prompt": "Write a title" }),
     );
-    for (probe, expected) in [(ProbeKind::Version, "version"), (ProbeKind::Usage, "usage")] {
+    for (probe, expected) in [
+        (ProbeKind::Version, "version"),
+        (ProbeKind::Usage, "usage"),
+        (ProbeKind::Models, "models"),
+    ] {
         assert_json_roundtrip(
             &ProbeLaunchRequest {
                 cwd: PathBuf::from("/tmp"),
@@ -1559,6 +1585,47 @@ fn probe_reports_roundtrip() {
         json!({
             "type": "usage",
             "windows": [{ "name": "Weekly", "used_percent": 40, "resets_at": 5 }]
+        }),
+    );
+    let model = HarnessModel {
+        id: "opus".to_owned(),
+        name: "Opus".to_owned(),
+        description: Some("Opus 5.5".to_owned()),
+        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+        default_effort: Some("high".to_owned()),
+    };
+    assert_json_roundtrip(
+        &ProbeReport::Models {
+            models: vec![model.clone()],
+            default_model: Some("opus".to_owned()),
+        },
+        json!({
+            "type": "models",
+            "models": [{
+                "id": "opus",
+                "name": "Opus",
+                "description": "Opus 5.5",
+                "effort_levels": ["low", "high"],
+                "default_effort": "high"
+            }],
+            "default_model": "opus"
+        }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::ModelsChanged {
+            models: vec![model],
+            default_model: Some("opus".to_owned()),
+        }),
+        json!({
+            "type": "models_changed",
+            "models": [{
+                "id": "opus",
+                "name": "Opus",
+                "description": "Opus 5.5",
+                "effort_levels": ["low", "high"],
+                "default_effort": "high"
+            }],
+            "default_model": "opus"
         }),
     );
 }
@@ -1735,6 +1802,40 @@ fn suggested_reply_event_and_capability_roundtrip() {
         json!({
             "type": "suggested_reply",
             "text": "Write tests for hello.txt"
+        }),
+    );
+}
+
+#[test]
+fn instructions_launch_field_and_events_roundtrip() {
+    let req = HeadlessLaunchRequest::new_session("/workspace/repo")
+        .with_instructions("# Stead\n\nHello.");
+    assert_json_roundtrip(
+        &req,
+        json!({
+            "cwd": "/workspace/repo",
+            "session": { "type": "new" },
+            "access_level": "full_access",
+            "instructions": "# Stead\n\nHello."
+        }),
+    );
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::Compacted),
+        json!({ "type": "compacted" }),
+    );
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::PromptInstructionsDelivered {
+            command_id: CommandId::new("cmd-9"),
+            fingerprint: "abc123".to_owned(),
+        })
+        .with_anchor(Anchor::acp_message_id("msg-9")),
+        json!({
+            "anchor": { "kind": "acp_message_id", "value": "msg-9" },
+            "type": "prompt_instructions_delivered",
+            "command_id": "cmd-9",
+            "fingerprint": "abc123"
         }),
     );
 }

@@ -12,6 +12,7 @@ use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, TurnCause, TurnOutcome,
 };
+use crate::instructions;
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
@@ -310,7 +311,8 @@ impl Mapper<'_> {
             self.turn_goes_on(source, None);
             return;
         }
-        let content = user_content(message);
+        let mut content = user_content(message);
+        instructions::strip_prompt_block(&mut content);
         if content.is_empty() {
             return;
         }
@@ -451,6 +453,7 @@ impl Mapper<'_> {
             call_id: ToolCallId::new(call_id),
             status,
             result,
+            images: Vec::new(),
         };
         self.emit(source, finished);
     }

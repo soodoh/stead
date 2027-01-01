@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::diagnostics::{describe_holder_socket, describe_pid};
 use common::{Home, PATIENCE, build, next_event, outcome, wait_for, write_script};
 use serde_json::json;
 use stead_client::{Client, ClientEvent};
@@ -3259,51 +3260,6 @@ fn captured_runner_logs_since(mark: u64) -> (u64, Vec<String>) {
     (evicted, lines)
 }
 
-fn describe_holder_pid(pid: Option<u32>) -> String {
-    let Some(pid) = pid else {
-        return "none".to_owned();
-    };
-    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-        return format!("pid={pid} (out of pid_t range)");
-    };
-    // SAFETY: `kill` takes no pointers, and signal 0 only checks whether the process exists.
-    let rc = unsafe { libc::kill(pid_t, 0) };
-    if rc == 0 {
-        let ps = Command::new("ps")
-            .args(["-o", "pid=,ppid=,stat=,comm=", "-p", &pid.to_string()])
-            .output()
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| "unavailable".to_owned());
-        format!("pid={pid} exists=true (kill(0)=0, ps={ps:?})")
-    } else {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            format!("pid={pid} exists=false (ESRCH)")
-        } else {
-            format!(
-                "pid={pid} exists=unknown (kill(0) failed: {err}, raw_os_error={:?})",
-                err.raw_os_error()
-            )
-        }
-    }
-}
-
-fn describe_holder_socket(socket: &Path) -> String {
-    match fs::symlink_metadata(socket) {
-        Ok(_) => format!("path={} exists=true", socket.display()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            format!("path={} exists=false", socket.display())
-        }
-        Err(err) => format!(
-            "path={} exists=unknown ({err}, raw_os_error={:?})",
-            socket.display(),
-            err.raw_os_error()
-        ),
-    }
-}
-
 struct KillResult {
     rc: libc::c_int,
     error: Option<io::Error>,
@@ -3426,7 +3382,7 @@ fn format_holder_loss_timeout(
             let _ = writeln!(out, "  db read failed: {error}");
         }
     }
-    let _ = writeln!(out, "  holder pid: {}", describe_holder_pid(ctx.holder.pid));
+    let _ = writeln!(out, "  holder pid: {}", describe_pid(ctx.holder.pid));
     let _ = writeln!(
         out,
         "  holder socket: {} (home_sockets={:?}, home_spools={:?})",
@@ -3595,9 +3551,9 @@ fn holder_loss_timeout_report_captures_loop_case_state_pid_socket_and_reconnect_
     let dead_pid = exited.id();
     let _ = exited.wait();
     assert!(
-        describe_holder_pid(Some(dead_pid)).contains("exists=false"),
+        describe_pid(Some(dead_pid)).contains("exists=false"),
         "dead pid should report exists=false: {}",
-        describe_holder_pid(Some(dead_pid))
+        describe_pid(Some(dead_pid))
     );
     let missing_socket = home.paths().runtime.join("missing.sock");
     assert!(

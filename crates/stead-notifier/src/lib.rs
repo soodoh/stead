@@ -470,7 +470,7 @@ fn run_runtime_with_connector<F>(
     let mut queued_clicks: VecDeque<QueuedClick> = VecDeque::new();
     let mut auth_state = AuthState::default();
     let mut base_target: Option<PathBuf> = None;
-    let mut base_deadline: Option<Instant> = None;
+    let mut base_window: Option<ReconnectWindow> = None;
 
     match resolve_initial_connection(
         &config,
@@ -481,7 +481,7 @@ fn run_runtime_with_connector<F>(
     ) {
         InitialTarget::Socket(path) => {
             base_target = Some(path);
-            base_deadline = Some(Instant::now() + config.reconnect_window);
+            base_window = Some(ReconnectWindow::after(config.reconnect_window));
         }
         InitialTarget::FromClicks => {}
         InitialTarget::IdleTimeout => {
@@ -499,7 +499,7 @@ fn run_runtime_with_connector<F>(
     loop {
         let Some((connected_socket, stream)) = connect_next_target(
             &mut base_target,
-            &mut base_deadline,
+            &mut base_window,
             &mut next_attempt,
             &config,
             &inbox.receiver,
@@ -530,7 +530,7 @@ fn run_runtime_with_connector<F>(
                 // Steady stopped cleanly, so only a click brings the Notifier back to this socket.
                 // `connect_next_target` ends the runtime once no click is left.
                 base_target = Some(connected_socket.clone());
-                base_deadline = None;
+                base_window = None;
                 next_attempt.insert(connected_socket, Instant::now() + config.reconnect_interval);
             }
             ConnectionEnd::Disconnected { handshook } => {
@@ -539,7 +539,7 @@ fn run_runtime_with_connector<F>(
                     // start a fresh short reconnect window for this socket and allow an immediate
                     // reconnect attempt.
                     base_target = Some(connected_socket.clone());
-                    base_deadline = Some(Instant::now() + config.reconnect_window);
+                    base_window = Some(ReconnectWindow::after(config.reconnect_window));
                     next_attempt.remove(&connected_socket);
                 } else {
                     // Immediate disconnect before Welcome (e.g. peer rejected or version mismatch):
@@ -548,6 +548,23 @@ fn run_runtime_with_connector<F>(
                         .insert(connected_socket, Instant::now() + config.reconnect_interval);
                 }
             }
+        }
+    }
+}
+
+/// Reconnect window for `base_target`, ensuring at least one connection attempt before expiry
+/// even if the thread is stalled past `deadline` before the first sweep runs.
+#[derive(Clone, Copy)]
+struct ReconnectWindow {
+    deadline: Instant,
+    attempted: bool,
+}
+
+impl ReconnectWindow {
+    fn after(duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+            attempted: false,
         }
     }
 }
@@ -667,7 +684,7 @@ fn resolve_initial_connection(
 )]
 fn connect_next_target<F>(
     base_target: &mut Option<PathBuf>,
-    base_deadline: &mut Option<Instant>,
+    base_window: &mut Option<ReconnectWindow>,
     next_attempt: &mut HashMap<PathBuf, Instant>,
     config: &RuntimeConfig,
     events: &Receiver<RuntimeEvent>,
@@ -701,14 +718,14 @@ where
         }
 
         let now = Instant::now();
-        if base_deadline.is_some_and(|deadline| now >= deadline) {
-            *base_deadline = None;
+        if base_window.is_some_and(|window| window.attempted && now >= window.deadline) {
+            *base_window = None;
         }
         expire_clicks(queued_clicks, now);
 
         // Build the deduplicated list of distinct active target sockets.
         let mut targets: Vec<PathBuf> = Vec::new();
-        if base_deadline.is_some()
+        if base_window.is_some()
             && let Some(path) = base_target.as_ref()
         {
             targets.push(path.clone());
@@ -727,6 +744,11 @@ where
         for target in &targets {
             if next_attempt.get(target).is_some_and(|&at| now < at) {
                 continue;
+            }
+            if base_target.as_deref() == Some(target.as_path())
+                && let Some(window) = base_window.as_mut()
+            {
+                window.attempted = true;
             }
             match connect(target) {
                 Ok(stream) => {
@@ -748,8 +770,8 @@ where
                 None => at,
             });
         };
-        if let Some(deadline) = *base_deadline {
-            consider(deadline);
+        if let Some(window) = *base_window {
+            consider(window.deadline);
         }
         for click in queued_clicks.iter() {
             consider(click.deadline);
@@ -1644,6 +1666,88 @@ mod tests {
         assert!(backend.quit_called.load(Ordering::SeqCst));
     }
 
+    fn spawn_zero_window_runtime<F>(
+        socket_path: PathBuf,
+        mut connect: F,
+    ) -> (Arc<FakeBackend>, Arc<AtomicUsize>, thread::JoinHandle<()>)
+    where
+        F: FnMut(&Path) -> io::Result<UnixStream> + Send + 'static,
+    {
+        let backend = FakeBackend::ready();
+        let (_clicks, inbox) = click_channel(PATIENCE);
+        let mut config = fast_config(Some(socket_path));
+        // Zero reconnect_window guarantees `now >= deadline` before the first sweep with no sleep.
+        config.reconnect_window = Duration::ZERO;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let runtime_backend = Arc::clone(&backend);
+        let worker = thread::spawn(move || {
+            run_runtime_with_connector(config, runtime_backend, inbox, move |path| {
+                attempts_ref.fetch_add(1, Ordering::SeqCst);
+                connect(path)
+            });
+        });
+        (backend, attempts, worker)
+    }
+
+    #[test]
+    fn expired_initial_reconnect_window_still_attempts_once_and_connects_if_listening() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("immediate.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(socket_path, |path| UnixStream::connect(path));
+
+        let mut stream = accept_session(&listener);
+        write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn expired_initial_reconnect_window_expires_after_one_failed_or_rejected_attempt() {
+        // Connect error on the guaranteed first attempt expires without retrying.
+        let dir = TempDir::new().unwrap();
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(dir.path().join("missing.sock"), |_| {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            });
+        worker.join().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+
+        // Immediate EOF before `Welcome` on that first attempt also expires without retrying.
+        let rejected = dir.path().join("rejected.sock");
+        let listener = UnixListener::bind(&rejected).unwrap();
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(rejected, |path| UnixStream::connect(path));
+        drop(accept(&listener));
+        worker.join().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn expired_post_handshake_reconnect_window_still_attempts_once() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("post-handshake.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(socket_path, |path| UnixStream::connect(path));
+
+        let stream1 = accept_session(&listener);
+        // Closing after `Welcome` re-arms `base_window` with `reconnect_window = Duration::ZERO`.
+        drop(stream1);
+        let mut stream2 = accept_session(&listener);
+        write_message(&mut stream2, &DaemonMessage::Shutdown).unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(backend.quit_called.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn immediate_eof_from_rejected_peer_stops_at_reconnect_window_without_spinning() {
         let dir = TempDir::new().unwrap();
@@ -1912,7 +2016,7 @@ mod tests {
         let runtime_backend = Arc::clone(&backend);
         let worker = thread::spawn(move || run_runtime(config, runtime_backend, inbox));
 
-        let (mut stream_a, _) = listener_a.accept().unwrap();
+        let mut stream_a = accept(&listener_a);
         assert!(matches!(
             read_message::<_, NotifierMessage>(&mut stream_a).unwrap(),
             Some(NotifierMessage::Hello { .. })
@@ -1958,7 +2062,7 @@ mod tests {
         );
 
         let listener_b = UnixListener::bind(&sock_b).unwrap();
-        let (mut stream_b, _) = listener_b.accept().unwrap();
+        let mut stream_b = accept(&listener_b);
         assert_eq!(
             read_message::<_, NotifierMessage>(&mut stream_b).unwrap(),
             Some(NotifierMessage::Clicked {

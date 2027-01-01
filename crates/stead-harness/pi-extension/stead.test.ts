@@ -3,6 +3,7 @@ import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
+	McpServerConfig,
 	ModelInfo,
 	SessionEntry,
 	ToolDefinition,
@@ -60,16 +61,24 @@ interface Dialog {
 
 type Handler = Parameters<ExtensionAPI["on"]>[1];
 
-interface FlagSpec {
-	description?: string;
-	type: "boolean";
-	default?: boolean;
-}
+type FlagSpec =
+	| {
+			description?: string;
+			type: "boolean";
+			default?: boolean;
+	  }
+	| {
+			description?: string;
+			type: "string";
+			default?: string;
+	  };
 
 interface StartOptions {
 	active?: string[];
 	model?: ModelInfo;
 	flags?: Record<string, boolean | string | undefined>;
+	supportsMcp?: boolean;
+	registerMcpError?: Error;
 }
 
 /**
@@ -91,6 +100,7 @@ function start(
 		Object.entries(options.flags ?? {}),
 	);
 	const tools = new Map<string, ToolDefinition<never>>();
+	const mcpServers: { name: string; config: McpServerConfig }[] = [];
 	let toolsAtTarget: string[] | undefined;
 	/** The dialogs that wait for an answer. */
 	const dialogs: Dialog[] = [];
@@ -120,7 +130,7 @@ function start(
 			return { cancelled: false };
 		},
 	};
-	stead({
+	const api: ExtensionAPI = {
 		on(event, handler) {
 			const list = handlers.get(event) ?? [];
 			list.push(handler);
@@ -137,7 +147,16 @@ function start(
 		setActiveTools(names) {
 			active = names;
 		},
-	});
+	};
+	if (options.supportsMcp !== false) {
+		api.registerMcpServer = (name, config) => {
+			if (options.registerMcpError) {
+				throw options.registerMcpError;
+			}
+			mcpServers.push({ name, config });
+		};
+	}
+	stead(api);
 	const emit = async (event: string, payload: unknown = {}) => {
 		for (const handler of handlers.get(event) ?? []) {
 			await handler(payload, ctx);
@@ -186,6 +205,7 @@ function start(
 		},
 		ask,
 		tools,
+		mcpServers,
 		activeTools: () => active,
 		rewind: (args: string) => rewind(args, ctx),
 	};
@@ -795,4 +815,217 @@ test("other modes leave fast mode reporting and requests alone", async () => {
 			await pi.emit("message_end", { message: { role: "assistant" } }),
 		).toEqual([]);
 	}
+});
+
+// --- Stead MCP server injection -----------------------------------------------------------
+
+test("registers Stead MCP server with direct exposure and 3-minute timeout in RPC mode", async () => {
+	const pi = start(new Session("s1"), "rpc", {
+		flags: {
+			"stead-mcp": JSON.stringify({
+				name: "stead",
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+				env: { EXTRA: "1" },
+			}),
+		},
+	});
+	expect(pi.flags.get("stead-mcp")).toEqual({
+		description: "Inject Stead MCP server JSON (used by Stead)",
+		type: "string",
+	});
+	expect(pi.mcpServers).toEqual([]);
+	expect(await pi.emit("session_start")).toEqual([
+		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: false, enabled: false },
+	]);
+	expect(pi.mcpServers).toEqual([
+		{
+			name: "stead",
+			config: {
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+				env: { EXTRA: "1" },
+				exposure: "direct",
+				timeout: 180,
+			},
+		},
+	]);
+});
+
+test("escapes literal $ and leading ! in Stead MCP env values for pi config resolution", async () => {
+	const pi = start(new Session("s1"), "rpc", {
+		flags: {
+			"stead-mcp": JSON.stringify({
+				name: "stead",
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+				env: {
+					STEAD_HOLDER_SOCKET: `/tmp/$USER/\${STEAD_HOME}/h.sock`,
+					LEADING_BANG: "!rm -rf /",
+					BANG_AND_DOLLAR: `!$HOME/\${X}`,
+					DOLLAR_BANG: "$!literal",
+					PLAIN: "/var/run/stead/h.sock",
+				},
+			}),
+		},
+	});
+	await pi.emit("session_start");
+	expect(pi.mcpServers).toEqual([
+		{
+			name: "stead",
+			config: {
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+				env: {
+					STEAD_HOLDER_SOCKET: `/tmp/$$USER/$\${STEAD_HOME}/h.sock`,
+					LEADING_BANG: "$!rm -rf /",
+					BANG_AND_DOLLAR: `$!$$HOME/$\${X}`,
+					DOLLAR_BANG: "$$!literal",
+					PLAIN: "/var/run/stead/h.sock",
+				},
+				exposure: "direct",
+				timeout: 180,
+			},
+		},
+	]);
+});
+
+test("skips MCP registration when flag is absent or outside RPC mode", async () => {
+	const noFlag = start(new Session("s1"), "rpc");
+	await noFlag.emit("session_start");
+	expect(noFlag.mcpServers).toEqual([]);
+
+	for (const mode of ["tui", "json", "print"] as const) {
+		const pi = start(new Session("s1"), mode, {
+			flags: {
+				"stead-mcp": JSON.stringify({
+					name: "stead",
+					command: "/usr/local/bin/steady",
+					args: ["mcp"],
+				}),
+			},
+		});
+		expect(await pi.emit("session_start")).toEqual([]);
+		expect(pi.mcpServers).toEqual([]);
+	}
+});
+
+test("reports mcp_rejected when registerMcpServer is missing or throws", async () => {
+	const missing = start(new Session("s1"), "rpc", {
+		supportsMcp: false,
+		flags: {
+			"stead-mcp": JSON.stringify({
+				name: "stead",
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+			}),
+		},
+	});
+	expect(await missing.emit("session_start")).toEqual([
+		{
+			type: "mcp_rejected",
+			server: "stead",
+			reason: "This version of pi does not support registerMcpServer.",
+		},
+		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: false, enabled: false },
+	]);
+
+	const failing = start(new Session("s1"), "rpc", {
+		registerMcpError: new Error("server disabled by policy"),
+		flags: {
+			"stead-mcp": JSON.stringify({
+				name: "stead",
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+			}),
+		},
+	});
+	expect(await failing.emit("session_start")).toEqual([
+		{
+			type: "mcp_rejected",
+			server: "stead",
+			reason: "server disabled by policy",
+		},
+		{ type: "session", id: "s1", version: "1.10.0" },
+		{ type: "fast_mode", available: false, enabled: false },
+	]);
+});
+
+// --- Stead instructions section -----------------------------------------------------------
+
+test("adds stead section via systemPromptOptions.sections without returning systemPrompt", async () => {
+	const text = "# Stead\n\nYou are running in Stead.";
+	const pi = start(new Session("s1"), "rpc", {
+		flags: { "stead-instructions": text },
+	});
+	expect(pi.flags.get("stead-instructions")).toEqual({
+		description: "Stead's instructions section text (used by Stead)",
+		type: "string",
+	});
+	await pi.emit("session_start");
+
+	const event = {
+		type: "before_agent_start",
+		prompt: "hello",
+		systemPrompt: "base prompt",
+		systemPromptOptions: {
+			sections: { addendum: "Profile --append-system-prompt text" } as Record<
+				string,
+				string
+			>,
+		},
+	};
+	const returned = await pi.emitResult("before_agent_start", event);
+	expect(returned).toBeUndefined();
+	expect(event.systemPrompt).toBe("base prompt");
+	expect(event.systemPromptOptions.sections).toEqual({
+		addendum: "Profile --append-system-prompt text",
+		stead: text,
+	});
+
+	// Turning the flag off stops adding the section on the next session_start.
+	pi.setFlag("stead-instructions", "");
+	await pi.emit("session_start");
+	const second = {
+		type: "before_agent_start",
+		prompt: "hi",
+		systemPrompt: "base prompt",
+		systemPromptOptions: {
+			sections: { addendum: "Profile text" } as Record<string, string>,
+		},
+	};
+	expect(await pi.emitResult("before_agent_start", second)).toBeUndefined();
+	expect(second.systemPromptOptions.sections).toEqual({
+		addendum: "Profile text",
+	});
+});
+
+test("other modes and unset flag leave before_agent_start untouched", async () => {
+	for (const mode of ["tui", "json", "print"] as const) {
+		const pi = start(new Session("s1"), mode, {
+			flags: { "stead-instructions": "# Stead" },
+		});
+		await pi.emit("session_start");
+		const event = {
+			type: "before_agent_start",
+			prompt: "hi",
+			systemPrompt: "base",
+			systemPromptOptions: { sections: {} as Record<string, string> },
+		};
+		expect(await pi.emitResult("before_agent_start", event)).toBeUndefined();
+		expect(event.systemPromptOptions.sections).toEqual({});
+	}
+
+	const unset = start(new Session("s1"), "rpc");
+	await unset.emit("session_start");
+	const event = {
+		type: "before_agent_start",
+		prompt: "hi",
+		systemPrompt: "base",
+		systemPromptOptions: { sections: {} as Record<string, string> },
+	};
+	expect(await unset.emitResult("before_agent_start", event)).toBeUndefined();
+	expect(event.systemPromptOptions.sections).toEqual({});
 });

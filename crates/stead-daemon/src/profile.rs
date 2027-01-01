@@ -110,6 +110,17 @@ pub struct ContinuationKey {
     pub home_dir: PathBuf,
 }
 
+impl fmt::Display for ContinuationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.harness,
+            self.home_dir.components().collect::<PathBuf>().display()
+        )
+    }
+}
+
 impl Profiles {
     /// All the settings.
     pub fn settings(&self) -> &Settings {
@@ -224,10 +235,7 @@ impl Profiles {
     pub fn billing_account(&self, profile: &HarnessProfile) -> String {
         match &profile.settings.usage.account {
             Some(account) => account.clone(),
-            None => {
-                let key = self.continuation_key(profile);
-                format!("{}:{}", key.harness, key.home_dir.display())
-            }
+            None => self.continuation_key(profile).to_string(),
         }
     }
 
@@ -372,6 +380,11 @@ impl Profiles {
         }
     }
 
+    /// Steady's environment variables.
+    pub(crate) fn variables(&self) -> &Variables {
+        &self.variables
+    }
+
     /// A variable of the environment that a profile's Harness gets. One whose secret can't be
     /// found counts as Steady's own: nothing is launched without the secret.
     pub(crate) fn variable(&self, profile: &HarnessProfile, name: &str) -> Option<OsString> {
@@ -440,6 +453,15 @@ impl HarnessProfile {
             harness,
             settings: Profile::default(),
         }
+    }
+
+    /// Stead's fixed instructions text for this profile, or `None` when `instructions.stead` is
+    /// turned off.
+    pub fn stead_instructions(&self) -> Option<String> {
+        self.settings
+            .instructions
+            .stead
+            .then(stead_harness::instructions::build)
     }
 
     /// A fingerprint of the settings that a running process has to be replaced for when they
@@ -792,7 +814,7 @@ mod tests {
         for same in [
             "",
             "name = \"Mine\"\ncolor = \"blue\"",
-            "enabled = true\nharness = \"claude\"\nargs = []",
+            "enabled = true\nharness = \"claude\"\nargs = []\nmcp.stead = true\ninstructions.stead = true",
         ] {
             assert_eq!(fingerprint(same), plain, "{same}");
         }
@@ -804,6 +826,8 @@ mod tests {
             "env.TOKEN = { secret = \"a\" }",
             "favorite_models = [\"opus\"]",
             "usage.account = \"work\"",
+            "mcp.stead = false",
+            "instructions.stead = false",
             "harness = \"pi\"",
         ] {
             let other = fingerprint(other);

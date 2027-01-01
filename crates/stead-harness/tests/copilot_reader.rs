@@ -1665,3 +1665,46 @@ fn recorded_events_match() {
         }
     }
 }
+
+#[test]
+fn strips_trailing_stead_instructions_from_user_messages() {
+    let wrapped =
+        stead_harness::instructions::wrap_prompt_block(&stead_harness::instructions::build());
+    let home = TempHome::new();
+    let events_jsonl = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "session.start",
+            "id": "e1",
+            "timestamp": "2026-12-23T10:00:00Z",
+            "data": { "sessionId": SESSION, "context": { "cwd": "/work" } }
+        }),
+        serde_json::json!({
+            "type": "user.message",
+            "id": "e2",
+            "timestamp": "2026-12-23T10:00:01Z",
+            "data": {
+                "content": format!("Hello Copilot\n\n{wrapped}"),
+                "attachments": [{ "type": "file", "path": "/work/a.rs" }]
+            }
+        })
+    );
+    home.write(SESSION, "events.jsonl", &events_jsonl);
+    let messages: Vec<_> = home
+        .reader()
+        .read(&id(SESSION), None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![vec![
+            stead_harness::ContentBlock::text("Hello Copilot"),
+            stead_harness::ContentBlock::attachment(stead_harness::Attachment::path("/work/a.rs")),
+        ]]
+    );
+}

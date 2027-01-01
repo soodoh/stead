@@ -87,6 +87,10 @@ const GLOBAL: &[(&str, Action)] = &[
     ("prefix Enter", Action::CopyMode),
     ("prefix f", Action::QuickSelect),
     ("prefix E", Action::EditScrollback),
+    ("prefix u", Action::EditPending),
+    ("prefix U", Action::EditNewerPending),
+    ("prefix q", Action::SendOtherWay),
+    ("prefix Backspace", Action::PreviousQuestion),
 ];
 
 /// What emacs has instead of some of [`GLOBAL`]: emacs's own window keys. They take the keys of
@@ -126,6 +130,16 @@ const PAGES: Contexts = &[
 const COMPOSER: Contexts = &[INSERT, NORMAL, EMACS];
 const WRITING: Contexts = &[INSERT, EMACS];
 const THREAD: Contexts = &[Context::Conversation, INSERT, NORMAL, EMACS];
+/// Where the Alt chords for Pending messages are. A program in a Terminal gets them, since many use
+/// `A-Enter`.
+const MESSAGES: Contexts = &[
+    Context::Conversation,
+    INSERT,
+    NORMAL,
+    EMACS,
+    Context::Pending,
+];
+const PENDING: Contexts = &[Context::Pending];
 const TERMINALS: Contexts = &[Context::Terminal, Context::EndedTerminal];
 const RESIZE: Contexts = &[Context::Resize];
 const VIM_REGIONS: Contexts = &[
@@ -133,6 +147,7 @@ const VIM_REGIONS: Contexts = &[
     Context::Conversation,
     INSERT,
     NORMAL,
+    Context::Pending,
     Context::Page,
     Context::Diff,
 ];
@@ -140,6 +155,7 @@ const EMACS_REGIONS: Contexts = &[
     Context::Sidebar,
     Context::Conversation,
     EMACS,
+    Context::Pending,
     Context::Page,
     Context::Diff,
 ];
@@ -184,6 +200,11 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Diff], "Left", Action::PreviousPageTab),
     (&[Context::Diff], "P", Action::OpenDiffInPager),
     (&[Context::Diff], "Esc", Action::Close),
+    (&[Context::Sidebar], "p", Action::PinThread),
+    (&[Context::Sidebar], "r", Action::RenameThread),
+    (&[Context::Sidebar], "R", Action::RegenerateThreadTitle),
+    (&[Context::Sidebar], "a", Action::ArchiveThread),
+    (&[Context::Sidebar], "Y", Action::CopyThreadId),
     (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
@@ -204,7 +225,32 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Conversation], "f", Action::ForkThread),
     (&[Context::Conversation], "r", Action::RewindThread),
     (&[Context::Conversation], "e", Action::EditFromHere),
+    (&[Context::Conversation], "Left", Action::PreviousQuestion),
+    (&[NORMAL, Context::Pending], "y", Action::Approve),
+    (&[NORMAL, Context::Pending], "Y", Action::AlwaysAllow),
+    (&[NORMAL, Context::Pending], "n", Action::Deny),
+    (THREAD, "Tab", Action::SkipQuestion),
+    (THREAD, "C-g", Action::DismissQuestion),
     (COMPOSER, "Enter", Action::Send),
+    (MESSAGES, "A-Enter", Action::SendOtherWay),
+    (MESSAGES, "C-Enter", Action::SendOtherWay),
+    (MESSAGES, "A-Up", Action::EditPending),
+    (MESSAGES, "A-Down", Action::EditNewerPending),
+    (&[NORMAL], "Q", Action::SelectPending),
+    (PENDING, "j", Action::SelectNext),
+    (PENDING, "k", Action::SelectPrevious),
+    (PENDING, "Down", Action::SelectNext),
+    (PENDING, "Up", Action::SelectPrevious),
+    (PENDING, "g g", Action::SelectFirst),
+    (PENDING, "G", Action::SelectLast),
+    (PENDING, "e", Action::EditMessage),
+    (PENDING, "Enter", Action::EditMessage),
+    (PENDING, "d", Action::CancelMessage),
+    (PENDING, "J", Action::MoveMessageDown),
+    (PENDING, "K", Action::MoveMessageUp),
+    (PENDING, "!", Action::SendMessageNow),
+    (PENDING, "i", Action::FocusComposer),
+    (PENDING, "Esc", Action::FocusComposer),
     (WRITING, "C-j", Action::Newline),
     (WRITING, "S-Enter", Action::Newline),
     (THREAD, "C-o", Action::ThreadOptions),
@@ -247,6 +293,7 @@ const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
             Context::Sidebar,
             Context::Conversation,
             NORMAL,
+            Context::Pending,
             Context::Page,
             Context::Diff,
         ],

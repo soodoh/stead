@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/diff.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Polish greeting                                  details   terminal   diff "
+" stead ▾                 ● local │ ≡  stead / Polish greeting                                details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │━━ sized by another View ━━━━━━━━━━━━━━━━━━━━━━│ Diff  2 files +2 -2                  "
 " + New thread                A-n │diff --git a/src/lib.rs b/src/lib.rs           │  Turn   Thread   Uncomm.   Branch    "

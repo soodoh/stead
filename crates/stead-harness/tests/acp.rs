@@ -12,9 +12,9 @@ use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, Version
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, Cost,
-    Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId, NoticeLevel,
-    PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem, TodoStatus,
-    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId, NativeSessionId,
+    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
+    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OutputError, ProbeKind,
@@ -182,6 +182,15 @@ fn the_version_probe_asks_the_profiles_binary_and_takes_dates_too() {
         adapter.probe_launch_spec(&request),
         Err(LaunchError::Unsupported(_))
     ));
+    request.probe = ProbeKind::Models;
+    assert!(matches!(
+        adapter.probe_launch_spec(&request),
+        Err(LaunchError::Unsupported(_))
+    ));
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Models, b""),
+        Err(OutputError::Unsupported(_))
+    ));
 
     for (output, version) in [
         ("0.74.1\n", "0.74.1"),
@@ -347,8 +356,8 @@ fn an_agent_that_refuses_the_v2_offer_is_offered_v1_without_fs_or_terminal() {
     assert!(client["elicitation"]["url"].is_null());
     assert_eq!(client["plan"], json!({}));
     assert_eq!(client["subagents"], json!({}));
-    // Neither is of use in v1.
-    assert_eq!(client["session"], Value::Null, "cursors and rewinds");
+    // Compaction updates are requested in v1; cursors and rewinds are v2-only.
+    assert_eq!(client["session"], json!({"compaction": {}}));
 
     feed(&mut adapter, &[result(&second, &v1_agent())]);
     assert_eq!(written(&mut adapter)["method"], "session/new");
@@ -1433,6 +1442,7 @@ fn call_finished(id: &str, status: ToolCallStatus, result: Option<Value>) -> Eve
         call_id: ToolCallId::new(id),
         status,
         result,
+        images: Vec::new(),
     })
 }
 
@@ -3577,6 +3587,25 @@ fn config_options_drive_live_capabilities_plan_mode_model_and_effort() {
                 model: "fast-1".to_owned(),
                 effort: Some("low".to_owned()),
             }),
+            Event::new(EventKind::ModelsChanged {
+                models: vec![
+                    HarnessModel {
+                        id: "fast-1".to_owned(),
+                        name: "Fast".to_owned(),
+                        description: None,
+                        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        default_effort: Some("low".to_owned()),
+                    },
+                    HarnessModel {
+                        id: "pro-1".to_owned(),
+                        name: "Pro".to_owned(),
+                        description: None,
+                        effort_levels: None,
+                        default_effort: None,
+                    },
+                ],
+                default_model: Some("fast-1".to_owned()),
+            }),
         ]
     );
 
@@ -3693,10 +3722,31 @@ fn config_options_drive_live_capabilities_plan_mode_model_and_effort() {
     );
     assert_eq!(
         events(&mut adapter),
-        [Event::new(EventKind::ModelChanged {
-            model: "pro-1".to_owned(),
-            effort: Some("low".to_owned()),
-        })]
+        [
+            Event::new(EventKind::ModelChanged {
+                model: "pro-1".to_owned(),
+                effort: Some("low".to_owned()),
+            }),
+            Event::new(EventKind::ModelsChanged {
+                models: vec![
+                    HarnessModel {
+                        id: "fast-1".to_owned(),
+                        name: "Fast".to_owned(),
+                        description: None,
+                        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        default_effort: Some("low".to_owned()),
+                    },
+                    HarnessModel {
+                        id: "pro-1".to_owned(),
+                        name: "Pro".to_owned(),
+                        description: None,
+                        effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        default_effort: None,
+                    },
+                ],
+                default_model: Some("fast-1".to_owned()),
+            }),
+        ]
     );
 
     let set_effort = send(
@@ -3859,6 +3909,16 @@ fn v1_legacy_modes_models_and_session_load_metadata_work() {
             Event::new(EventKind::ModelChanged {
                 model: "large-1".to_owned(),
                 effort: None,
+            }),
+            Event::new(EventKind::ModelsChanged {
+                models: vec![HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                }],
+                default_model: None,
             }),
             Event::new(EventKind::CommandsChanged {
                 commands: vec![HarnessCommand {
@@ -4776,6 +4836,7 @@ fn child_sessions_scope_events_gate_stop_subagent_and_survive_restarts() {
                 call_id: ToolCallId::new("cc-1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             })
             .with_scope(scope1.clone()),
             Event::new(EventKind::SubagentFinished {
@@ -5427,4 +5488,1303 @@ fn failed_acp_fork_persists_exit_requested_across_restart() {
     assert_eq!(drained.exits.len(), 1);
     assert!(adapter.exit_requested());
     assert!(round_trip(&adapter).exit_requested());
+}
+
+#[test]
+fn generic_acp_sessions_report_models_and_learn_efforts_per_model() {
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "configOptions": [
+                    {
+                        "configId": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "big-2",
+                        "options": [
+                            {"value": "big-2", "name": "Big 2", "description": "Deep reasoning"},
+                            {"value": "fast-2", "name": "Fast 2"},
+                        ],
+                    },
+                    {
+                        "configId": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "low",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    },
+                ],
+            }),
+        )],
+    );
+    let evs = events(&mut adapter);
+    assert!(
+        evs.contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "big-2".to_owned(),
+                    name: "Big 2".to_owned(),
+                    description: Some("Deep reasoning".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("low".to_owned()),
+                },
+                HarnessModel {
+                    id: "fast-2".to_owned(),
+                    name: "Fast 2".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("big-2".to_owned()),
+        })),
+        "expected ModelsChanged in {evs:?}"
+    );
+
+    // Switching models learns effort levels for the newly selected model while keeping the
+    // session's initial default_model and earlier model's effort levels.
+    let set_model = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-model"),
+            CommandBody::SetModel {
+                model: "fast-2".to_owned(),
+            },
+        ),
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &set_model,
+            &json!({
+                "configOptions": [
+                    {
+                        "configId": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "fast-2",
+                        "options": [
+                            {"value": "big-2", "name": "Big 2", "description": "Deep reasoning"},
+                            {"value": "fast-2", "name": "Fast 2"},
+                        ],
+                    },
+                    {
+                        "configId": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "minimal", "name": "Minimal"},
+                            {"value": "medium", "name": "Medium"},
+                        ],
+                    },
+                ],
+            }),
+        )],
+    );
+    let after_switch = events(&mut adapter);
+    assert!(
+        after_switch.contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "big-2".to_owned(),
+                    name: "Big 2".to_owned(),
+                    description: Some("Deep reasoning".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("low".to_owned()),
+                },
+                HarnessModel {
+                    id: "fast-2".to_owned(),
+                    name: "Fast 2".to_owned(),
+                    description: None,
+                    effort_levels: Some(vec!["minimal".to_owned(), "medium".to_owned()]),
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("big-2".to_owned()),
+        })),
+        "expected updated ModelsChanged in {after_switch:?}"
+    );
+
+    // State round-trips without emitting duplicate ModelsChanged on unchanged config update.
+    let mut restored = round_trip(&adapter);
+    feed(
+        &mut restored,
+        &[update(&json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "configId": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "fast-2",
+                    "options": [
+                        {"value": "big-2", "name": "Big 2", "description": "Deep reasoning"},
+                        {"value": "fast-2", "name": "Fast 2"},
+                    ],
+                },
+                {
+                    "configId": "effort",
+                    "name": "Effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "minimal",
+                    "options": [
+                        {"value": "minimal", "name": "Minimal"},
+                        {"value": "medium", "name": "Medium"},
+                    ],
+                },
+            ],
+        }))],
+    );
+    let after_effort = events(&mut restored);
+    assert!(
+        !after_effort
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelsChanged { .. })),
+        "unchanged models must not emit duplicate ModelsChanged: {after_effort:?}"
+    );
+
+    // Resumed sessions report available models and current model's efforts, but do not guess
+    // default_model or default_effort.
+    let mut resumed_adapter = self::adapter(resumed("sess-1"));
+    let init = written(&mut resumed_adapter);
+    feed(&mut resumed_adapter, &[result(&init, &v2_agent())]);
+    let resume = written(&mut resumed_adapter);
+    feed(
+        &mut resumed_adapter,
+        &[result(
+            &resume,
+            &json!({
+                "configOptions": [
+                    {
+                        "configId": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "fast-2",
+                        "options": [
+                            {"value": "big-2", "name": "Big 2"},
+                            {"value": "fast-2", "name": "Fast 2"},
+                        ],
+                    },
+                    {
+                        "configId": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [{"value": "high", "name": "High"}],
+                    },
+                ],
+            }),
+        )],
+    );
+    assert!(
+        events(&mut resumed_adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "big-2".to_owned(),
+                    name: "Big 2".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+                HarnessModel {
+                    id: "fast-2".to_owned(),
+                    name: "Fast 2".to_owned(),
+                    description: None,
+                    effort_levels: Some(vec!["high".to_owned()]),
+                    default_effort: None,
+                },
+            ],
+            default_model: None,
+        }))
+    );
+}
+
+#[test]
+fn v1_legacy_available_models_emit_models_changed() {
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "models": {
+                    "currentModelId": "small-1",
+                    "availableModels": [
+                        {"modelId": "small-1", "name": "Small", "description": "Quick"},
+                        {"modelId": "large-1", "name": "Large"},
+                    ],
+                },
+            }),
+        )],
+    );
+    assert!(
+        events(&mut adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "small-1".to_owned(),
+                    name: "Small".to_owned(),
+                    description: Some("Quick".to_owned()),
+                    effort_levels: None,
+                    default_effort: None,
+                },
+                HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+}
+
+#[test]
+fn v1_legacy_models_with_thought_level_config_option_records_efforts() {
+    // 1. Both legacy `models` and `configOptions` (`thought_level`) in the session/new result.
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "configOptions": [
+                    {
+                        "id": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    },
+                ],
+                "models": {
+                    "currentModelId": "small-1",
+                    "availableModels": [
+                        {"modelId": "small-1", "name": "Small", "description": "Quick"},
+                        {"modelId": "large-1", "name": "Large"},
+                    ],
+                },
+            }),
+        )],
+    );
+    assert!(
+        events(&mut adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "small-1".to_owned(),
+                    name: "Small".to_owned(),
+                    description: Some("Quick".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("high".to_owned()),
+                },
+                HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+
+    // 2. Early `config_option_update` with `thought_level` before session/new answers with
+    //    legacy `models` and no `configOptions`.
+    let mut early_adapter = self::adapter(new_session());
+    let init = written(&mut early_adapter);
+    feed(&mut early_adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut early_adapter);
+    feed(
+        &mut early_adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                        ],
+                    },
+                ],
+            })),
+            result(
+                &open,
+                &json!({
+                    "sessionId": "sess-1",
+                    "models": {
+                        "currentModelId": "small-1",
+                        "availableModels": [
+                            {"modelId": "small-1", "name": "Small"},
+                        ],
+                    },
+                }),
+            ),
+        ],
+    );
+    assert!(
+        events(&mut early_adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![HarnessModel {
+                id: "small-1".to_owned(),
+                name: "Small".to_owned(),
+                description: None,
+                effort_levels: Some(vec!["low".to_owned(), "medium".to_owned()]),
+                default_effort: Some("medium".to_owned()),
+            }],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+}
+
+#[test]
+fn acp_passes_stdio_mcp_servers_on_every_open_and_survives_restart() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([("STEAD_TAG".to_owned(), "ok".to_owned())]),
+        pre_approved_tools: vec!["link".to_owned()],
+    };
+
+    // v2 with session.mcp.stdio advertised, saved and restored before initialize answers.
+    let mut v2 = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp.clone());
+    let init = written(&mut v2);
+    let saved = v2.save_state().unwrap();
+    let mut v2 = AcpAdapter::restore_state(&saved).unwrap();
+    feed(
+        &mut v2,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "a", "title": "Agent", "version": "1.0.0"},
+                "capabilities": {"session": {"mcp": {"stdio": {}}, "fork": {}}},
+            }),
+        )],
+    );
+    let open = written(&mut v2);
+    assert_eq!(open["method"], "session/new");
+    assert_eq!(
+        open["params"]["mcpServers"],
+        json!([{
+            "type": "stdio",
+            "name": "stead",
+            "command": "/usr/local/bin/steady",
+            "args": ["mcp"],
+            "env": [{"name": "STEAD_TAG", "value": "ok"}],
+        }])
+    );
+
+    // v1 implies stdio MCP support and passes mcpServers on session/load too.
+    let mut v1 = AcpAdapter::new("/work", resumed("s-1"))
+        .unwrap()
+        .with_mcp_server(mcp);
+    let init_v2 = written(&mut v1);
+    feed(&mut v1, &[error(&init_v2, -32602, "v1 only")]);
+    let init_v1 = written(&mut v1);
+    feed(&mut v1, &[result(&init_v1, &v1_agent())]);
+    let load = written(&mut v1);
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["params"]["mcpServers"][0]["name"], "stead");
+    assert_eq!(
+        load["params"]["mcpServers"][0]["command"],
+        "/usr/local/bin/steady"
+    );
+}
+
+#[test]
+fn acp_v2_without_stdio_mcp_and_rejected_open_both_emit_mcp_server_rejected() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::new(),
+        pre_approved_tools: vec!["link".to_owned()],
+    };
+
+    // 1. v2 agent without `capabilities.session.mcp.stdio`: omits mcpServers and emits notice.
+    let mut no_stdio = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp.clone());
+    let init = written(&mut no_stdio);
+    feed(&mut no_stdio, &[result(&init, &v2_agent())]);
+    let open = written(&mut no_stdio);
+    assert_eq!(open["method"], "session/new");
+    assert!(
+        open["params"].get("mcpServers").is_none() || open["params"]["mcpServers"] == json!([]),
+        "must not send stdio mcpServers when unsupported: {open}"
+    );
+    feed(&mut no_stdio, &[result(&open, &json!({"sessionId": "s1"}))]);
+    let emitted = events(&mut no_stdio);
+    assert!(
+        emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::McpServerRejected { server, reason }
+                if server == "stead" && reason.contains("stdio MCP")
+        )),
+        "expected McpServerRejected, got {emitted:?}"
+    );
+
+    // 2. Agent rejects session/new with mcpServers -> retries without them and emits rejection.
+    let mut rejecting = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp);
+    let init = written(&mut rejecting);
+    feed(
+        &mut rejecting,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "a", "title": "Copilot", "version": "1.0.0"},
+                "capabilities": {"session": {"mcp": {"stdio": {}}}},
+            }),
+        )],
+    );
+    let first_open = written(&mut rejecting);
+    assert_eq!(first_open["params"]["mcpServers"][0]["name"], "stead");
+    feed(
+        &mut rejecting,
+        &[error(&first_open, -32602, "stdio MCP servers disabled")],
+    );
+    let retry_open = written(&mut rejecting);
+    assert_eq!(retry_open["method"], "session/new");
+    assert!(
+        retry_open["params"].get("mcpServers").is_none()
+            || retry_open["params"]["mcpServers"] == json!([]),
+        "retry must omit mcpServers: {retry_open}"
+    );
+    feed(
+        &mut rejecting,
+        &[result(&retry_open, &json!({"sessionId": "s2"}))],
+    );
+    let emitted = events(&mut rejecting);
+    assert!(
+        emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::McpServerRejected { server, reason }
+                if server == "stead" && reason.contains("stdio MCP servers disabled")
+        )),
+        "expected McpServerRejected after retry, got {emitted:?}"
+    );
+}
+
+#[test]
+fn generic_acp_never_auto_approves_mcp_permission_requests() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::new(),
+        pre_approved_tools: vec!["link".to_owned()],
+    };
+    let mut adapter = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp);
+    let init = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "a", "title": "Generic", "version": "1.0.0"},
+                "capabilities": {"session": {"mcp": {"stdio": {}}}},
+            }),
+        )],
+    );
+    let open = written(&mut adapter);
+    feed(&mut adapter, &[result(&open, &json!({"sessionId": "s1"}))]);
+    let _ = events(&mut adapter);
+
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "title": "Run mcp_stead_link",
+                "subject": {
+                    "type": "tool_call",
+                    "toolCall": {
+                        "toolCallId": "c1",
+                        "name": "mcp_stead_link",
+                        "title": "Run mcp_stead_link",
+                        "rawInput": {"url": "https://example.com"},
+                    }
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })],
+    );
+    let drained = drain(&mut adapter);
+    assert!(
+        drained.writes.is_empty(),
+        "generic ACP must ask the user instead of auto-approving: {:?}",
+        drained.writes
+    );
+    assert!(
+        drained
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ApprovalRequested { .. })),
+        "expected ApprovalRequested: {:?}",
+        drained.events
+    );
+}
+
+// --- Stead instructions -------------------------------------------------------------------
+
+#[test]
+fn native_system_prompt_append_is_sent_on_v1_and_v2_open_methods_when_advertised() {
+    let stead = stead_harness::instructions::build();
+    let expected_sp = json!({
+        "mode": "append",
+        "content": [{"type": "text", "text": stead}],
+    });
+
+    // ACP v1: new, resume, load, fork.
+    let v1_caps = |resume: bool, load: bool, sp: bool| {
+        let mut session = json!({"fork": {}});
+        if resume {
+            session["resume"] = json!({});
+        }
+        if sp {
+            session["systemPrompt"] = json!({});
+        }
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": load, "sessionCapabilities": session},
+            "agentInfo": {"name": "a", "version": "1.0.0"},
+        })
+    };
+    let v1_cases = [
+        (
+            new_session(),
+            v1_caps(true, false, true),
+            "session/new",
+            true,
+        ),
+        (
+            resumed("s1"),
+            v1_caps(true, false, true),
+            "session/resume",
+            true,
+        ),
+        (
+            resumed("s1"),
+            v1_caps(false, true, true),
+            "session/load",
+            true,
+        ),
+        (
+            HeadlessSession::Fork {
+                parent_session_id: NativeSessionId::new("s1"),
+                at: None,
+                session_id: None,
+            },
+            v1_caps(true, false, true),
+            "session/fork",
+            true,
+        ),
+        // Without capability advertised, `systemPrompt` is omitted.
+        (
+            new_session(),
+            v1_caps(true, false, false),
+            "session/new",
+            false,
+        ),
+    ];
+    for (session, init_result, method, expect_sp) in v1_cases {
+        let mut adapter = AcpAdapter::new("/work", session)
+            .unwrap()
+            .with_instructions(&stead);
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &init_result)]);
+        let open = written(&mut adapter);
+        assert_eq!(open["method"], method);
+        if expect_sp {
+            assert_eq!(open["params"]["systemPrompt"], expected_sp, "{method}");
+        } else {
+            assert!(open["params"].get("systemPrompt").is_none(), "{method}");
+        }
+    }
+
+    // ACP v2: new, resume, fork (with and without capability, and when disabled).
+    let v2_caps = |sp: bool| {
+        let mut session = json!({"fork": {}});
+        if sp {
+            session["systemPrompt"] = json!({});
+        }
+        json!({
+            "protocolVersion": 2,
+            "info": {"name": "a", "version": "2.0.0"},
+            "capabilities": {"session": session},
+        })
+    };
+    for (session, with_inst, sp_cap, method) in [
+        (new_session(), true, true, "session/new"),
+        (resumed("s1"), true, true, "session/resume"),
+        (
+            HeadlessSession::Fork {
+                parent_session_id: NativeSessionId::new("s1"),
+                at: None,
+                session_id: None,
+            },
+            true,
+            true,
+            "session/fork",
+        ),
+        (new_session(), false, true, "session/new"),
+        (new_session(), true, false, "session/new"),
+    ] {
+        let mut adapter = AcpAdapter::new("/work", session).unwrap();
+        if with_inst {
+            adapter = adapter.with_instructions(&stead);
+        }
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &v2_caps(sp_cap))]);
+        let open = written(&mut adapter);
+        assert_eq!(open["method"], method);
+        if with_inst && sp_cap {
+            assert_eq!(open["params"]["systemPrompt"], expected_sp, "{method}");
+        } else {
+            assert!(open["params"].get("systemPrompt").is_none(), "{method}");
+        }
+    }
+}
+
+#[test]
+fn prompt_borne_instructions_follow_slash_once_compaction_rewind_and_strip_rules() {
+    let stead = stead_harness::instructions::build();
+    let wrapped = stead_harness::instructions::wrap_prompt_block(&stead);
+    let fp = stead_harness::instructions::fingerprint(Some(&stead));
+
+    let mut adapter = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_instructions(&stead);
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let open = written(&mut adapter);
+    feed(&mut adapter, &[result(&open, &json!({"sessionId": "s1"}))]);
+    let _ = events(&mut adapter);
+
+    // 1. Slash command never carries the block.
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-slash"), "/help"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([{"type": "text", "text": "/help"}])
+    );
+    feed(
+        &mut adapter,
+        &[
+            result(&drained.writes[0].1, &json!({"messageId": "m-slash"})),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": cursor("cur-after-slash", "after", "user_message", "m-slash", &json!({"rewind": {}}))
+            }}),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}
+            }}),
+        ],
+    );
+    let slash_events = events(&mut adapter);
+    assert!(
+        !slash_events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::PromptInstructionsDelivered { .. }))
+    );
+
+    // 2. First ordinary message carries it AFTER user's blocks, while echoed UserMessage stays clean.
+    adapter.handle_command(Command::prompt(
+        CommandId::new("c-1"),
+        vec![
+            ContentBlock::text("Fix bug"),
+            ContentBlock::attachment(Attachment::path("/work/a.rs")),
+        ],
+    ));
+    let drained = drain(&mut adapter);
+    let prompt_blocks = drained.writes[0].1["params"]["prompt"].as_array().unwrap();
+    assert_eq!(prompt_blocks.len(), 3);
+    assert_eq!(prompt_blocks[0], json!({"type": "text", "text": "Fix bug"}));
+    assert_eq!(prompt_blocks[1]["type"], "resource_link");
+    assert_eq!(prompt_blocks[2], json!({"type": "text", "text": wrapped}));
+    feed(
+        &mut adapter,
+        &[
+            result(&drained.writes[0].1, &json!({"messageId": "m-1"})),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": cursor("cur-after-m1", "after", "user_message", "m-1", &json!({"rewind": {}}))
+            }}),
+        ],
+    );
+    let ev = events(&mut adapter);
+    let delivered_pos = ev
+        .iter()
+        .position(|e| {
+            e.anchor == Some(Anchor::acp_message_id("m-1"))
+                && matches!(
+                    &e.kind,
+                    EventKind::PromptInstructionsDelivered { command_id, fingerprint }
+                        if command_id.as_str() == "c-1" && fingerprint == &fp
+                )
+        })
+        .expect("PromptInstructionsDelivered emitted");
+    let echo_pos = ev
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.kind,
+                EventKind::UserMessage { command_id: Some(id), content }
+                    if id.as_str() == "c-1" && content.len() == 2
+            )
+        })
+        .expect("clean UserMessage echo");
+    assert!(delivered_pos < echo_pos);
+
+    // 3. Second ordinary message does NOT send it again.
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "Second"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([{"type": "text", "text": "Second"}])
+    );
+    feed(
+        &mut adapter,
+        &[result(&drained.writes[0].1, &json!({"messageId": "m-2"}))],
+    );
+    let _ = events(&mut adapter);
+
+    // 4. Rewind to AFTER m-1 keeps instructions delivered (next message omits block).
+    feed(
+        &mut adapter,
+        &[
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "session_rewound", "cursorId": "cur-after-m1"}
+            }}),
+        ],
+    );
+    let _ = events(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-3"), "After m1"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([{"type": "text", "text": "After m1"}])
+    );
+    feed(
+        &mut adapter,
+        &[result(&drained.writes[0].1, &json!({"messageId": "m-3"}))],
+    );
+    let _ = events(&mut adapter);
+
+    // 5. Rewind to BEFORE m-1 (after slash) clears delivery -> next ordinary message carries it again.
+    feed(
+        &mut adapter,
+        &[
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "session_rewound", "cursorId": "cur-after-slash"}
+            }}),
+        ],
+    );
+    let _ = events(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-4"), "After rewind"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "After rewind"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+    feed(
+        &mut adapter,
+        &[result(&drained.writes[0].1, &json!({"messageId": "m-4"}))],
+    );
+    let _ = events(&mut adapter);
+
+    // 6. Compaction (completed, deduped by id) emits Compacted once and re-arms delivery.
+    for status in ["in_progress", "completed", "completed"] {
+        feed(
+            &mut adapter,
+            &[
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-1",
+                        "status": status,
+                    }
+                }}),
+            ],
+        );
+    }
+    let cmp_events = events(&mut adapter);
+    assert_eq!(
+        cmp_events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Compacted))
+            .count(),
+        1
+    );
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-5"), "Post compact"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "Post compact"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+    feed(
+        &mut adapter,
+        &[result(&drained.writes[0].1, &json!({"messageId": "m-5"}))],
+    );
+    let _ = events(&mut adapter);
+
+    // 7. Unmatched / replayed user message strips trailing block, preserving user's text.
+    feed(
+        &mut adapter,
+        &[
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "user_message",
+                    "messageId": "m-ext",
+                    "content": [
+                        {"type": "text", "text": "External"},
+                        {"type": "text", "text": wrapped},
+                    ]
+                }
+            }}),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "state_update", "state": "running"}
+            }}),
+        ],
+    );
+    let ext = events(&mut adapter);
+    assert!(ext.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::UserMessage { command_id: None, content }
+            if content == &[ContentBlock::text("External")]
+    )));
+
+    // 8. Resuming a new process seeded with the same fingerprint does NOT resend; changed text DOES.
+    let mut resumed_same = AcpAdapter::new("/work", resumed("s1"))
+        .unwrap()
+        .with_instructions(&stead)
+        .with_prompt_instructions_delivered(&fp, Some("m-5".to_owned()));
+    let init = written(&mut resumed_same);
+    feed(&mut resumed_same, &[result(&init, &v2_agent())]);
+    let open = written(&mut resumed_same);
+    feed(&mut resumed_same, &[result(&open, &json!({}))]);
+    let _ = events(&mut resumed_same);
+    resumed_same.handle_command(Command::prompt_text(CommandId::new("c-6"), "Same text"));
+    assert_eq!(
+        drain(&mut resumed_same).writes[0].1["params"]["prompt"],
+        json!([{"type": "text", "text": "Same text"}])
+    );
+
+    let mut resumed_changed = AcpAdapter::new("/work", resumed("s1"))
+        .unwrap()
+        .with_instructions("# Stead v2")
+        .with_prompt_instructions_delivered(&fp, Some("m-5".to_owned()));
+    let init = written(&mut resumed_changed);
+    feed(&mut resumed_changed, &[result(&init, &v2_agent())]);
+    let open = written(&mut resumed_changed);
+    feed(&mut resumed_changed, &[result(&open, &json!({}))]);
+    let _ = events(&mut resumed_changed);
+    resumed_changed.handle_command(Command::prompt_text(CommandId::new("c-7"), "New text"));
+    assert_eq!(
+        drain(&mut resumed_changed).writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "New text"},
+            {"type": "text", "text": stead_harness::instructions::wrap_prompt_block("# Stead v2")},
+        ])
+    );
+}
+
+#[test]
+fn prompt_borne_instructions_roll_back_on_refusal_and_rearm_on_v1_compaction() {
+    let stead = stead_harness::instructions::build();
+    let wrapped = stead_harness::instructions::wrap_prompt_block(&stead);
+
+    let mut adapter = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_instructions(&stead);
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut adapter);
+    feed(&mut adapter, &[result(&open, &json!({"sessionId": "s1"}))]);
+    let _ = events(&mut adapter);
+
+    // Refused prompt rolls back delivery so the next prompt carries it again.
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-fail"), "First"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "First"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+    feed(&mut adapter, &[error(&drained.writes[0].1, -32603, "busy")]);
+    let _ = events(&mut adapter);
+
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-ok"), "Retry"));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "Retry"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &drained.writes[0].1,
+            &json!({"stopReason": "end_turn"}),
+        )],
+    );
+    let ev = events(&mut adapter);
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e.kind, EventKind::PromptInstructionsDelivered { .. }))
+    );
+
+    // v1 compaction_update re-arms delivery.
+    feed(
+        &mut adapter,
+        &[
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c1",
+                    "status": "completed",
+                }
+            }}),
+        ],
+    );
+    assert!(
+        events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Compacted))
+    );
+
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-after"), "Again"));
+    assert_eq!(
+        drain(&mut adapter).writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "Again"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+}
+
+#[test]
+fn prompt_borne_instructions_are_not_double_sent_after_later_rewind_past_cursor_window() {
+    let stead = stead_harness::instructions::build();
+    let wrapped = stead_harness::instructions::wrap_prompt_block(&stead);
+
+    let mut adapter = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_instructions(&stead);
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(&open, &json!({"sessionId": "sess-1"}))],
+    );
+    let _ = events(&mut adapter);
+
+    // Deliver instructions on message m-0.
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-0"), "Initial"));
+    let req = drain(&mut adapter).writes[0].1.clone();
+    assert_eq!(
+        req["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "Initial"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+    feed(
+        &mut adapter,
+        &[
+            result(&req, &json!({"messageId": "m-0"})),
+            update(&json!({"sessionUpdate": "state_update", "state": "running"})),
+            update(&json!({
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+            })),
+        ],
+    );
+    let _ = events(&mut adapter);
+
+    // Push >512 agent messages so m-0 ages off the front of Cursors::timeline.
+    let mut updates = Vec::new();
+    for i in 1..=520 {
+        let id = format!("a-{i}");
+        updates.push(update(&json!({
+            "sessionUpdate": "agent_message",
+            "messageId": id,
+            "content": [{"type": "text", "text": "ok"}],
+        })));
+    }
+    updates.push(update(&json!({
+        "sessionUpdate": "cursor_update",
+        "cursorId": "cur-519",
+        "anchor": {"type": "agent_message", "messageId": "a-519", "position": "after"},
+        "capabilities": {"rewind": {}},
+    })));
+    feed(&mut adapter, &updates);
+    let _ = events(&mut adapter);
+
+    // Rewinding to a known recent cursor (after m-0) keeps delivery and must NOT resend.
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "session_rewound",
+            "cursorId": "cur-519",
+        }))],
+    );
+    let _ = events(&mut adapter);
+
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-1"), "Later"));
+    assert_eq!(
+        drain(&mut adapter).writes[0].1["params"]["prompt"],
+        json!([{"type": "text", "text": "Later"}])
+    );
+
+    // Rewinding to an unknown older cursor (before the 512-entry window) clears delivery so the
+    // next prompt resends.
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "session_rewound",
+            "cursorId": "cur-ancient",
+        }))],
+    );
+    let _ = events(&mut adapter);
+
+    adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "After ancient"));
+    assert_eq!(
+        drain(&mut adapter).writes[0].1["params"]["prompt"],
+        json!([
+            {"type": "text", "text": "After ancient"},
+            {"type": "text", "text": wrapped},
+        ])
+    );
+}
+
+#[test]
+fn compaction_during_in_flight_prompt_instructions_rearms_v1_and_v2() {
+    let stead = stead_harness::instructions::build();
+    let wrapped = stead_harness::instructions::wrap_prompt_block(&stead);
+
+    // 1. ACP v1: compaction_update(completed) arrives before the first text/tool/usage update or
+    //    PromptResponse while <stead_instructions> is still in_flight.
+    {
+        let mut adapter = AcpAdapter::new("/work", new_session())
+            .unwrap()
+            .with_instructions(&stead);
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &v1_agent())]);
+        let open = written(&mut adapter);
+        feed(&mut adapter, &[result(&open, &json!({"sessionId": "s1"}))]);
+        let _ = events(&mut adapter);
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-1"), "First v1"));
+        let req = drain(&mut adapter).writes[0].1.clone();
+        assert_eq!(
+            req["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "First v1"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+
+        feed(
+            &mut adapter,
+            &[
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-v1",
+                        "status": "completed",
+                    }
+                }}),
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Compacted reply"},
+                    }
+                }}),
+                result(&req, &json!({"stopReason": "end_turn"})),
+            ],
+        );
+        let ev = events(&mut adapter);
+        let turn_pos = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::TurnStarted { .. }))
+            .expect("v1 TurnStarted emitted");
+        let user_pos = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::UserMessage { .. }))
+            .expect("v1 UserMessage emitted");
+        let compact_pos = ev
+            .iter()
+            .position(|e| matches!(e.kind, EventKind::Compacted))
+            .expect("v1 Compacted emitted");
+        assert!(turn_pos < user_pos && user_pos < compact_pos, "{ev:?}");
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::PromptInstructionsDelivered { .. })),
+            "v1 must not emit PromptInstructionsDelivered after in-flight compaction: {ev:?}"
+        );
+
+        // Next ordinary prompt MUST re-send <stead_instructions>.
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "Second v1"));
+        assert_eq!(
+            drain(&mut adapter).writes[0].1["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "Second v1"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+    }
+
+    // 2. ACP v2: compaction_update(completed) arrives before PromptResponse { messageId } while
+    //    <stead_instructions> is still in_flight.
+    {
+        let mut adapter = AcpAdapter::new("/work", new_session())
+            .unwrap()
+            .with_instructions(&stead);
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &v2_agent())]);
+        let open = written(&mut adapter);
+        feed(&mut adapter, &[result(&open, &json!({"sessionId": "s2"}))]);
+        let _ = events(&mut adapter);
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-1"), "First v2"));
+        let req = drain(&mut adapter).writes[0].1.clone();
+        assert_eq!(
+            req["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "First v2"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+
+        feed(
+            &mut adapter,
+            &[
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s2",
+                    "update": {"sessionUpdate": "state_update", "state": "running"}
+                }}),
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s2",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-v2",
+                        "status": "completed",
+                    }
+                }}),
+                result(&req, &json!({"messageId": "m-1"})),
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "s2",
+                    "update": {
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                    }
+                }}),
+            ],
+        );
+        let ev = events(&mut adapter);
+        assert!(
+            ev.iter().any(|e| matches!(e.kind, EventKind::Compacted)),
+            "v2 Compacted emitted: {ev:?}"
+        );
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e.kind, EventKind::PromptInstructionsDelivered { .. })),
+            "v2 must not emit PromptInstructionsDelivered after in-flight compaction: {ev:?}"
+        );
+
+        // Next ordinary prompt MUST re-send <stead_instructions>.
+        adapter.handle_command(Command::prompt_text(CommandId::new("c-2"), "Second v2"));
+        assert_eq!(
+            drain(&mut adapter).writes[0].1["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "Second v2"},
+                {"type": "text", "text": wrapped},
+            ])
+        );
+    }
 }

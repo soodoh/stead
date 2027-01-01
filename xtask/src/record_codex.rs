@@ -4,6 +4,7 @@
 //! environment, so that nothing set up on this machine is recorded. It signs in with the
 //! `auth.json` of the user's Codex home, or with `OPENAI_API_KEY`. `CODEX_RECORD_CONFIG`
 //! names a `config.toml` to use instead of the default one, for another model or provider.
+//! By default it runs the `codex` on `PATH`; pass `--bin <path>` to use another executable.
 //!
 //! The model runs without a sandbox, which not every machine has, so Codex asks before it runs
 //! a command. Only the commands that the scenario lists are allowed, and every other request is
@@ -64,7 +65,7 @@ model_reasoning_summary = "detailed"
 /// names is added to these.
 const KEPT_VARIABLES: &[&str] = &["LANG", "OPENAI_API_KEY", "PATH", "TERM", "TMPDIR"];
 
-pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
+pub fn run(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
     let scenario = SCENARIOS
         .iter()
         .find(|known| known.name == scenario)
@@ -72,7 +73,8 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
             let known: Vec<&str> = SCENARIOS.iter().map(|known| known.name).collect();
             format!("unknown scenario {scenario:?}; known: {}", known.join(", "))
         })?;
-    let version = codex_version()?;
+    let binary = bin.unwrap_or_else(|| Path::new("codex"));
+    let version = codex_version(binary)?;
     let config = match std::env::var_os(CONFIG_VARIABLE) {
         Some(path) => {
             std::fs::read_to_string(&path).map_err(|err| format!("{CONFIG_VARIABLE}: {err}"))?
@@ -81,7 +83,7 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     };
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record(scenario, &scratch, &config);
+    let recorded = record(scenario, &scratch, &config, binary);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
 
@@ -112,18 +114,18 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
 }
 
 /// The version `codex --version` reports, such as `0.180.0`.
-fn codex_version() -> Result<String, String> {
-    let output = Process::new("codex")
+fn codex_version(binary: &Path) -> Result<String, String> {
+    let output = Process::new(binary)
         .arg("--version")
         .output()
-        .map_err(|err| format!("codex --version: {err}"))?;
+        .map_err(|err| format!("{} --version: {err}", binary.display()))?;
     let printed = String::from_utf8_lossy(&output.stdout);
     printed
         .split_whitespace()
         .next_back()
         .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
-        .ok_or_else(|| format!("codex --version printed {printed:?}"))
+        .ok_or_else(|| format!("{} --version printed {printed:?}", binary.display()))
 }
 
 /// The session files of a Codex home, as their path inside it and their text: the session
@@ -161,6 +163,7 @@ fn record(
     scenario: &Scenario,
     scratch: &Path,
     config: &str,
+    binary: &Path,
 ) -> Result<Vec<(String, String)>, String> {
     let io = |err: std::io::Error| format!("{}: {err}", scratch.display());
     std::fs::create_dir_all(scratch).map_err(io)?;
@@ -183,7 +186,7 @@ fn record(
         std::os::unix::fs::symlink(auth, home.join("auth.json")).map_err(io)?;
     }
 
-    let mut server = Server::start(&work, &home, &user, config, scenario.allowed)?;
+    let mut server = Server::start(&work, &home, &user, config, scenario.allowed, binary)?;
     drive(&mut server, scenario, &work)?;
     server.finish()?;
 
@@ -261,6 +264,7 @@ impl Server {
         user: &Path,
         config: &str,
         allowed: &[&str],
+        binary: &Path,
     ) -> Result<Self, String> {
         let provider_keys: Vec<&str> = config
             .lines()
@@ -270,7 +274,7 @@ impl Server {
         let kept = environment().filter(|(name, _)| {
             KEPT_VARIABLES.contains(&name.as_str()) || provider_keys.contains(&name.as_str())
         });
-        let mut child = Process::new("codex")
+        let mut child = Process::new(binary)
             .arg("app-server")
             .current_dir(work)
             .env_clear()
@@ -280,7 +284,7 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|err| format!("codex app-server: {err}"))?;
+            .map_err(|err| format!("{} app-server: {err}", binary.display()))?;
         let stdin = child.stdin.take();
         let output = child.stdout.take().expect("stdout is piped");
         let (sender, stdout) = channel();

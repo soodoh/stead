@@ -7,16 +7,134 @@
 use std::collections::{HashSet, VecDeque};
 
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
+use stead_protocol::thread::{BackgroundWorkKind, BackgroundWorkReport};
 use stead_protocol::thread_log::{
     Attachment, Item, ItemId, ItemKind, StoredAttachment, ThreadId, TurnOutcome,
 };
 
 use super::conversation::BlockItems;
+use super::index::Activity;
 use super::subagent_view::RELAY;
-use super::{App, Effect, Focus, Popup};
+use super::{App, Effect, Entry, Focus, Popup};
 use crate::composer::Composer;
+use crate::config::{ProjectKey, View};
 use crate::keymap::{Action, Context};
-use crate::text::counted;
+use crate::render::folding::is_done;
+use crate::text::{counted, one_line};
+
+/// Choice inside the Close Thread dialog (`Archive` is preselected).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    #[default]
+    Archive,
+    Delete,
+}
+
+impl CloseAction {
+    /// Display order of choices in the Close Thread dialog.
+    pub(crate) const ALL: [Self; 2] = [Self::Archive, Self::Delete];
+
+    /// Label shown in the Close Thread dialog.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Archive => "Archive",
+            Self::Delete => "Delete",
+        }
+    }
+
+    /// Moves to the other choice, clamping at the ends.
+    pub(crate) fn step(self, by: isize) -> Self {
+        let at = Self::ALL
+            .iter()
+            .position(|choice| *choice == self)
+            .unwrap_or(0);
+        let next = at.saturating_add_signed(by).min(Self::ALL.len() - 1);
+        Self::ALL[next]
+    }
+}
+
+/// Live work that closing, archiving, or deleting a Thread would interrupt or stop.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloseWarnings {
+    pub(crate) turn_running: bool,
+    pub(crate) waiting_on_user: bool,
+    pub(crate) subagents: usize,
+    pub(crate) background_shells: usize,
+    pub(crate) background_monitors: usize,
+    pub(crate) background_work_items: usize,
+    pub(crate) terminal_programs: usize,
+}
+
+impl CloseWarnings {
+    /// Whether nothing is currently running in the Thread.
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.turn_running
+            && !self.waiting_on_user
+            && self.subagents == 0
+            && self.background_shells == 0
+            && self.background_monitors == 0
+            && self.background_work_items == 0
+            && self.terminal_programs == 0
+    }
+
+    /// Human-readable warning lines shown in the close/archive/delete dialogs.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.turn_running {
+            lines.push("A Turn is running.".to_owned());
+        }
+        if self.waiting_on_user {
+            lines.push("A request is waiting for your answer.".to_owned());
+        }
+        for (count, noun) in [
+            (self.subagents, "Subagent"),
+            (self.background_shells, "background shell"),
+            (self.background_monitors, "background monitor"),
+            (self.background_work_items, "Background work item"),
+            (self.terminal_programs, "Terminal program"),
+        ] {
+            if count > 0 {
+                lines.push(running_warning(count, noun));
+            }
+        }
+        lines
+    }
+}
+
+fn running_warning(count: usize, noun: &str) -> String {
+    let verb = if count == 1 { "is" } else { "are" };
+    format!("{} {verb} running.", counted(count, noun))
+}
+
+/// Dialog opened by `A-x` on the conversation Pane or `D` in the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloseThreadDialog {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) title: String,
+    pub(crate) selected: CloseAction,
+    pub(crate) warnings: CloseWarnings,
+}
+
+/// Plain confirmation popup when archiving a Thread with running work and
+/// `confirm_destructive = true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveConfirm {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) title: String,
+    pub(crate) warnings: CloseWarnings,
+}
+
+/// Mandatory second confirmation before permanently deleting a Thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeleteConfirm {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) title: String,
+    pub(crate) warnings: CloseWarnings,
+    /// Directory of an unshared Worktree, when no other Thread uses it.
+    pub(crate) worktree_path: Option<String>,
+    /// Whether to also remove the unused Worktree on delete (defaults to `false`).
+    pub(crate) remove_worktree: bool,
+}
 
 /// What a Rewind can take back, as the popup lists it.
 pub(crate) const REWIND_MODES: [(RewindMode, &str); 2] = [
@@ -294,7 +412,8 @@ impl App {
         outcome: Outcome,
     ) -> Option<Outcome> {
         match body {
-            RequestBody::ThreadSend { thread_id, .. } => {
+            RequestBody::ThreadSend { thread_id, .. }
+            | RequestBody::ThreadInterruptAndSend { thread_id, .. } => {
                 if let Some(attachments) = take(&mut self.lifecycle.sent, body)
                     && matches!(outcome, Outcome::Error(_))
                 {
@@ -396,6 +515,282 @@ impl App {
         }
         if is_open && self.popup.is_none() {
             self.set_focus(Focus::Composer);
+        }
+    }
+
+    /// The Thread acted on by lifecycle commands: the selected Thread row while the sidebar has
+    /// the focus, otherwise the open Thread.
+    pub(super) fn target_thread(&self) -> Option<ThreadId> {
+        if self.focus == Focus::Sidebar {
+            return match self.selected()? {
+                Entry::View(View::Thread { thread_id, .. }) => Some(thread_id),
+                _ => None,
+            };
+        }
+        self.view().open_thread().cloned()
+    }
+
+    /// Computes live-work warnings for closing, archiving, or deleting `id`.
+    pub(super) fn close_warnings(&self, id: &ThreadId) -> CloseWarnings {
+        let Some(record) = self.index.thread(id) else {
+            return CloseWarnings::default();
+        };
+        let (reported_subagents, background_shells, background_monitors, background_work_items) =
+            match &record.background_work {
+                BackgroundWorkReport::Reported { entries } => {
+                    entries
+                        .iter()
+                        .fold(
+                            (0, 0, 0, 0),
+                            |(sub, shells, monitors, other), entry| match entry.kind {
+                                BackgroundWorkKind::Subagent => (sub + 1, shells, monitors, other),
+                                BackgroundWorkKind::Command => (sub, shells + 1, monitors, other),
+                                BackgroundWorkKind::Monitor => (sub, shells, monitors + 1, other),
+                                _ => (sub, shells, monitors, other + 1),
+                            },
+                        )
+                }
+                BackgroundWorkReport::NotReported => (0, 0, 0, 0),
+            };
+        let turn_running = self.view().activity(id, record) == Activity::Working;
+        let waiting_on_user = record.state == Activity::WaitingOnUser;
+        let log_subagents = self
+            .thread
+            .as_ref()
+            .filter(|thread| thread.id == *id)
+            .map_or(0, |open| {
+                open.items
+                    .as_slice()
+                    .iter()
+                    .filter(|item| {
+                        matches!(item.kind, ItemKind::SubagentStarted { .. }) && !is_done(item)
+                    })
+                    .count()
+            });
+        CloseWarnings {
+            turn_running,
+            waiting_on_user,
+            subagents: reported_subagents.max(log_subagents),
+            background_shells,
+            background_monitors,
+            background_work_items,
+            terminal_programs: self.index.running_terminals_of(id),
+        }
+    }
+
+    /// Returns the open Thread's id, or informs the user when none is open.
+    pub(super) fn require_open_thread(&mut self) -> Option<ThreadId> {
+        let id = self.view().open_thread().cloned();
+        if id.is_none() {
+            self.inform("No Thread is open".to_owned());
+        }
+        id
+    }
+
+    /// Returns the target Thread's id, or informs the user when none is selected.
+    pub(super) fn require_target_thread(&mut self) -> Option<ThreadId> {
+        let id = self.target_thread();
+        if id.is_none() {
+            self.inform("No Thread is selected".to_owned());
+        }
+        id
+    }
+
+    /// Pins or unpins the target Thread.
+    pub(super) fn pin_or_unpin_thread(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_target_thread() else {
+            return Vec::new();
+        };
+        self.pin_or_unpin_for(thread_id)
+    }
+
+    /// Pins or unpins `thread_id`.
+    pub(super) fn pin_or_unpin_for(&mut self, thread_id: ThreadId) -> Vec<Effect> {
+        let pinned = self
+            .index
+            .thread(&thread_id)
+            .is_some_and(|thread| thread.pinned);
+        let body = if pinned {
+            RequestBody::ThreadUnpin { thread_id }
+        } else {
+            RequestBody::ThreadPin { thread_id }
+        };
+        vec![Effect::Request(body)]
+    }
+
+    /// Requests regenerating the title of the target Thread.
+    pub(super) fn regenerate_thread_title(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_target_thread() else {
+            return Vec::new();
+        };
+        self.regenerate_title_for(thread_id)
+    }
+
+    /// Requests regenerating the title of `thread_id`.
+    pub(super) fn regenerate_title_for(&mut self, thread_id: ThreadId) -> Vec<Effect> {
+        vec![Effect::Request(RequestBody::ThreadRegenerateTitle {
+            thread_id,
+        })]
+    }
+
+    /// Copies the target Thread's id to the clipboard.
+    pub(super) fn copy_target_thread_id(&mut self) -> Option<Effect> {
+        let id = self.target_thread()?.to_string();
+        self.inform("Copied the Thread id".to_owned());
+        Some(Effect::Copy(id))
+    }
+
+    /// Archives or unarchives the target Thread (from sidebar `a`).
+    pub(super) fn archive_or_unarchive_selected(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_target_thread() else {
+            return Vec::new();
+        };
+        self.archive_or_unarchive_target(thread_id)
+    }
+
+    /// Archives `thread_id` (asking first when work is running and `confirm_destructive` is on),
+    /// or unarchives it if already archived.
+    pub(super) fn archive_or_unarchive_target(&mut self, thread_id: ThreadId) -> Vec<Effect> {
+        let Some(thread) = self.index.thread(&thread_id) else {
+            return Vec::new();
+        };
+        if thread.archived {
+            return vec![Effect::Request(RequestBody::ThreadUnarchive { thread_id })];
+        }
+        let warnings = self.close_warnings(&thread_id);
+        if !warnings.is_empty() && self.loaded.config.confirm_destructive {
+            let title = one_line(thread.name());
+            self.open_popup(Popup::ConfirmArchive(ArchiveConfirm {
+                thread_id,
+                title,
+                warnings,
+            }));
+            return Vec::new();
+        }
+        vec![Effect::Request(RequestBody::ThreadArchive { thread_id })]
+    }
+
+    /// Opens the Archive/Delete close dialog for the target Thread (`D` in sidebar).
+    pub(super) fn open_close_thread_dialog(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_target_thread() else {
+            return Vec::new();
+        };
+        self.open_close_thread_dialog_for(thread_id)
+    }
+
+    /// Opens the Archive/Delete close dialog for `thread_id` (`Archive` preselected).
+    pub(super) fn open_close_thread_dialog_for(&mut self, thread_id: ThreadId) -> Vec<Effect> {
+        let Some(thread) = self.index.thread(&thread_id) else {
+            return Vec::new();
+        };
+        let title = one_line(thread.name());
+        let warnings = self.close_warnings(&thread_id);
+        self.open_popup(Popup::CloseThread(CloseThreadDialog {
+            thread_id,
+            title,
+            selected: CloseAction::Archive,
+            warnings,
+        }));
+        Vec::new()
+    }
+
+    /// Opens the mandatory second confirmation before permanently deleting `thread_id`.
+    pub(super) fn open_delete_confirm(&mut self, thread_id: ThreadId) {
+        let Some(thread) = self.index.thread(&thread_id) else {
+            return;
+        };
+        let title = one_line(thread.name());
+        let warnings = self.close_warnings(&thread_id);
+        let worktree_path = self.index.unshared_worktree(&thread_id).map(str::to_owned);
+        self.open_popup(Popup::ConfirmDelete(DeleteConfirm {
+            thread_id,
+            title,
+            warnings,
+            worktree_path,
+            remove_worktree: false,
+        }));
+    }
+
+    /// Acts on `action` (`Archive` or `Delete`) in the Close Thread dialog.
+    pub(super) fn confirm_close_thread(&mut self, action: CloseAction) -> Vec<Effect> {
+        let Some(Popup::CloseThread(dialog)) = self.popup.take() else {
+            return Vec::new();
+        };
+        self.close_popup();
+        match action {
+            CloseAction::Archive => vec![Effect::Request(RequestBody::ThreadArchive {
+                thread_id: dialog.thread_id,
+            })],
+            CloseAction::Delete => {
+                self.open_delete_confirm(dialog.thread_id);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Confirms archiving from `Popup::ConfirmArchive`.
+    pub(super) fn confirm_archive_thread(&mut self) -> Vec<Effect> {
+        let Some(Popup::ConfirmArchive(confirm)) = self.popup.take() else {
+            return Vec::new();
+        };
+        self.close_popup();
+        vec![Effect::Request(RequestBody::ThreadArchive {
+            thread_id: confirm.thread_id,
+        })]
+    }
+
+    /// Confirms permanent deletion from `Popup::ConfirmDelete`.
+    pub(super) fn confirm_delete_thread(&mut self) -> Vec<Effect> {
+        let Some(Popup::ConfirmDelete(confirm)) = self.popup.take() else {
+            return Vec::new();
+        };
+        self.close_popup();
+        vec![Effect::Request(RequestBody::ThreadDelete {
+            thread_id: confirm.thread_id,
+            remove_worktree: confirm.worktree_path.is_some() && confirm.remove_worktree,
+        })]
+    }
+
+    /// Toggles the optional unused-Worktree removal checkbox inside `Popup::ConfirmDelete`.
+    pub(super) fn toggle_delete_worktree(&mut self) {
+        if let Some(Popup::ConfirmDelete(confirm)) = &mut self.popup
+            && confirm.worktree_path.is_some()
+        {
+            confirm.remove_worktree = !confirm.remove_worktree;
+            self.changed = true;
+        }
+    }
+
+    /// Handles `ResponseBody::ThreadArchived`, navigating to All Projects when it was the open
+    /// Project's last active Thread.
+    pub(super) fn thread_archived(&mut self, thread_id: &ThreadId) -> Vec<Effect> {
+        let project_id = self
+            .index
+            .thread(thread_id)
+            .and_then(|thread| self.index.project_id(thread).map(str::to_owned));
+        self.index.mark_archived(thread_id);
+        if let Some(ProjectKey::One {
+            project_id: open_project,
+            ..
+        }) = &self.project
+            && project_id.as_deref() == Some(open_project.as_str())
+            && !self
+                .index
+                .has_active_threads(open_project, &self.loaded.config.sidebar)
+        {
+            let effects = self.switch_to_all_projects();
+            self.inform("Archived the Thread; switched to All Projects".to_owned());
+            return effects;
+        }
+        self.inform("Archived the Thread".to_owned());
+        Vec::new()
+    }
+
+    /// Handles `ResponseBody::ThreadDeleted`, suppressing the notice for silent workspace-switch
+    /// Draft cleanups.
+    pub(super) fn thread_deleted(&mut self, thread_id: &ThreadId) {
+        if !self.take_replaced_draft(thread_id) {
+            self.inform("Deleted the Thread".to_owned());
         }
     }
 }

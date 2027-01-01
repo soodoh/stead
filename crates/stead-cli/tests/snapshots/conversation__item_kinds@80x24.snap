@@ -5,12 +5,21 @@ source: crates/stead-cli/tests/conversation.rs
 
  ╭─ Approval ──────────────────────────────────────────────── waiting for you ─╮
  │ $ cargo test                                                                │
- ╰─────────────────────────────────────────────────────────────────────────────╯
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────────────────────────╯
 
  ╭─ Question ──────────────────────────────────────────────── waiting for you ─╮
  │ Database  Which databases?                                                  │
  │ ☐ SQLite  In memory                                                         │
  │ ☐ Postgres                                                                  │
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  │                                                                             │
  │ Which name?                                                                 │
  │ Answer in your own words                                                    │
@@ -19,9 +28,17 @@ source: crates/stead-cli/tests/conversation.rs
  ╭─ Plan ──────────────────────────────────────────────────────────────────────╮
  │ 1. Fix it                                                                   │
  ╰─────────────────────────────────────────────────────────────────────────────╯
-~~~ next page ~~~
 
  ╭─ Todos ─────────────────────────────────────────────────────── 1 of 2 done ─╮
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  │ ✓ Read the error                                                            │
  │ ○ Fix it                                                                    │
  ╰─────────────────────────────────────────────────────────────────────────────╯
@@ -32,14 +49,15 @@ source: crates/stead-cli/tests/conversation.rs
  ⇢ Delegated to Review the diff
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
-
- ── Another program wrote to the Harness session ───────────────────────────────
-
- ┆ External: from another program
- ┆                                                  ╭──────────────────────────╮
- ┆                                                  │ From another program     │
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- ! Couldn't fetch origin/main.
 
  ── Another program wrote to the Harness session ───────────────────────────────
 
@@ -50,6 +68,17 @@ source: crates/stead-cli/tests/conversation.rs
  ┆                                                  │ attached: report.pdf     │
  ┆                                                  ╰──────────────────────────╯
 
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
+ ┆                                                  ╰──────────────────────────╯
+
  ── Harness profile: claude → pi, with a Handoff ───────────────────────────────
 
  ── Handoff to the new Harness profile ─────────────────────────────────────────
@@ -57,3 +86,12 @@ source: crates/stead-cli/tests/conversation.rs
  ── Fresh session: the agent knows nothing from before ─────────────────────────
 
  ? Unknown item: recipe
+   Called 1 MCP tool ›
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›

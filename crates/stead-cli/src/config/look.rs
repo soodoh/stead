@@ -112,12 +112,12 @@ pub struct Statusline {
 
 impl Default for Statusline {
     fn default() -> Self {
-        use SegmentName::{Context, Effort, Env, Mode, Model, Usage, Workspace};
+        use SegmentName::{Context, Effort, Env, Mode, Model, Options, Usage, Workspace};
         Self {
             style: StatuslineStyle::default(),
             separator: None,
             lines: vec![
-                [Model, Effort, Mode, Usage, Context]
+                [Model, Effort, Options, Mode, Usage, Context]
                     .map(Segment::from)
                     .into(),
                 [Env, Workspace].map(Segment::from).into(),
@@ -158,6 +158,8 @@ pub enum SegmentName {
     Model,
     /// The reasoning effort.
     Effort,
+    /// Model options that are on or non-default.
+    Options,
     /// The Thread's mode, when it isn't supervised.
     Mode,
     /// What is left of the account's quota, or used of it.

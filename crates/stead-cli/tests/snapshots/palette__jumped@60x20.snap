@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/palette.rs
 ---
-" ≡ docs / Docs retry investigation               i   >_   ± "
+" ≡  docs / Docs retry investigation             i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"┃                                         ╰────────────────╯"
-"┃                                                           "
 "┃  Worked ⌄                                                 "
 "┃    Ran 1 command ⌄                                        "
 "█    ✓ $ rg backoff                                         "
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/palette.rs
 "┃  Final reply.                                             "
 "────────────────────────────────────────────────────────────"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-c quit"
 " docs  ● local  1/1   1 󰍪   Switched to docs        F1 keys "

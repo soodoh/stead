@@ -15,13 +15,16 @@ use base64::prelude::BASE64_STANDARD;
 use common::process::{Scratch, restart, restarted};
 use common::{Home, PATIENCE, build, next_event, wait_for};
 use sha2::{Digest, Sha256};
-use stead_client::{Backoff, Client, ClientConfig, ClientEvent, WebSocketRoute};
+use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Ed25519SigningKey, WebSocketRoute};
 use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::session::SteadyRequests;
 use stead_protocol::ControlFrame;
 use stead_protocol::codec::{Frame, websocket};
 use stead_protocol::handshake::{
     Auth, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason,
 };
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::terminal::{TerminalOnExit, TerminalOpen, TerminalSize};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
@@ -688,4 +691,126 @@ fn a_restart_in_place_listens_on_the_same_address_again() {
     });
     assert_eq!(addresses(), [address; 3]);
     assert_eq!(get(address, "/pair").0, 200);
+}
+
+#[test]
+fn paired_device_over_ws_subscribes_and_exchanges_stream_frames() {
+    let home = Home::new();
+    home.configure(&format!("{ANY_PORT}[terminal]\nshell = \"/bin/sh\"\n"));
+    let steady = home.start(Options {
+        requests: std::sync::Arc::new(SteadyRequests),
+        ..home.options()
+    });
+    let address = address(&steady);
+    let (local, env_id) = home.connect();
+
+    // Mint a code locally and pair a Device over `/ws`.
+    let mint_req = local.request(RequestBody::PairMint);
+    let Outcome::Result(ResponseBody::PairMinted { code, .. }) = common::outcome(&local, mint_req)
+    else {
+        panic!("expected PairMinted");
+    };
+    let key = Ed25519SigningKey::from_seed([0x77; 32]);
+    let route = WebSocketRoute::new(format!("ws://{address}"));
+    let pair_config = ClientConfig::pair(
+        build(),
+        ClientKind::Stead,
+        code,
+        "ws-stream-test".parse().unwrap(),
+        key.clone(),
+    )
+    .with_pinned_environment_id(env_id);
+    let pairing = Client::with_dialer(pair_config, Backoff::default(), {
+        let route = route.clone();
+        move || Ok(route.connect())
+    });
+    let ClientEvent::Paired { device_id } = next_event(&pairing) else {
+        panic!("expected Paired");
+    };
+    assert_eq!(
+        next_event(&pairing),
+        ClientEvent::Connected {
+            environment_id: env_id
+        }
+    );
+    drop(pairing);
+
+    // Open a real `/ws` session with `device` auth, subscribe to the Environment index, and
+    // exchange binary Terminal stream frames in both directions over `/ws`.
+    let device_config = ClientConfig::device(build(), ClientKind::Stead, device_id, key)
+        .with_pinned_environment_id(env_id);
+    let ws_client = Client::with_dialer(device_config, Backoff::default(), move || {
+        Ok(route.connect())
+    });
+    assert_eq!(
+        next_event(&ws_client),
+        ClientEvent::Connected {
+            environment_id: env_id
+        }
+    );
+
+    let index_sub = ws_client.subscribe_environment_index();
+    assert_eq!(
+        next_event(&ws_client),
+        ClientEvent::Subscribed {
+            subscription_id: index_sub,
+        }
+    );
+    assert!(matches!(
+        next_event(&ws_client),
+        ClientEvent::EnvironmentIndexSnapshot {
+            subscription_id,
+            ..
+        } if subscription_id == index_sub
+    ));
+
+    let open = ws_client.request(RequestBody::TerminalOpen(Box::new(TerminalOpen {
+        cwd: Some(home.root().to_string_lossy().into_owned()),
+        command: Some(
+            "while IFS= read -r line; do printf 'ws-echo:%s\\n' \"$line\"; done".to_owned(),
+        ),
+        on_exit: TerminalOnExit::Close,
+        ephemeral: true,
+        ..TerminalOpen::default()
+    })));
+    let Outcome::Result(ResponseBody::TerminalOpened { terminal_id }) =
+        common::outcome(&ws_client, open)
+    else {
+        panic!("expected TerminalOpened");
+    };
+
+    let term_sub =
+        ws_client.attach_terminal(terminal_id.clone(), TerminalSize::new(80, 24).unwrap());
+    loop {
+        if let ClientEvent::TerminalAttached {
+            subscription_id, ..
+        } = next_event(&ws_client)
+            && subscription_id == term_sub
+        {
+            break;
+        }
+    }
+
+    // Send binary stream input over `/ws` and verify binary stream output comes back over `/ws`.
+    ws_client.terminal_input(term_sub, b"ping-over-ws\n");
+    let mut output = Vec::new();
+    loop {
+        if let ClientEvent::TerminalOutput {
+            subscription_id,
+            bytes,
+        } = next_event(&ws_client)
+            && subscription_id == term_sub
+        {
+            output.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&output).contains("ws-echo:ping-over-ws") {
+                break;
+            }
+        }
+    }
+
+    let close = ws_client.request(RequestBody::TerminalClose { terminal_id });
+    assert_eq!(
+        common::outcome(&ws_client, close),
+        Outcome::Result(ResponseBody::TerminalClosed)
+    );
 }

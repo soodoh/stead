@@ -146,6 +146,13 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
             so_far.push_str(output);
         }
         (
+            Patch::AddAttachments { attachments },
+            ItemKind::ToolCall {
+                attachments: so_far,
+                ..
+            },
+        ) => so_far.extend_from_slice(attachments),
+        (
             Patch::SetStatus { status },
             ItemKind::ToolCall {
                 status: current, ..
@@ -197,6 +204,7 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
         (
             Patch::AppendText { .. }
             | Patch::AppendOutput { .. }
+            | Patch::AddAttachments { .. }
             | Patch::SetStatus { .. }
             | Patch::SetPlan { .. }
             | Patch::SetTodos { .. }

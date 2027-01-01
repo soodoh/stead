@@ -600,6 +600,19 @@ pub struct PiConfigSpec {
     /// Optional delay in milliseconds before acknowledging an incoming `prompt`.
     #[serde(default)]
     pub prompt_ack_delay_ms: u64,
+    /// Optional models list returned by `get_available_models`. When `None`, returns a single
+    /// entry for the scenario's configured `provider`/`model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<Vec<Value>>,
+    /// Optional delay in milliseconds before answering `get_available_models`.
+    #[serde(default)]
+    pub models_delay_ms: u64,
+    /// When set, `get_available_models` fails with this error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_error: Option<String>,
+    /// When set, emits a Stead extension `mcp_rejected` report for `"stead"` with this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_rejected: Option<String>,
 }
 
 impl Default for PiConfigSpec {
@@ -622,6 +635,10 @@ impl Default for PiConfigSpec {
             compact_error: None,
             extension_compaction: None,
             prompt_ack_delay_ms: 0,
+            available_models: None,
+            models_delay_ms: 0,
+            models_error: None,
+            mcp_rejected: None,
         }
     }
 }
@@ -684,6 +701,24 @@ pub struct AcpConfigSpec {
     /// `session/cancel` to cancel unaccepted prompts with `-32800`).
     #[serde(default)]
     pub prompt_ack_delay_ms: u64,
+    /// Advertise v2 `capabilities.session.mcp.stdio` (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub supports_stdio_mcp: bool,
+    /// When set, rejects any session open that carries non-empty `mcpServers` with `-32602` and
+    /// this error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_mcp_servers_error: Option<String>,
+    /// Advertise ACP `systemPrompt` capability (`sessionCapabilities.systemPrompt` in v1 or
+    /// `capabilities.session.systemPrompt` in v2).
+    #[serde(default)]
+    pub supports_system_prompt: bool,
+    /// Advertise agy `_meta.antigravity.systemPrompt.append: true` in v1 `agentCapabilities`.
+    #[serde(default)]
+    pub supports_agy_system_prompt: bool,
+    /// Emit ACP v2 `cursor_update` notifications on user and agent messages and advertise
+    /// `capabilities.session.rewind` so native ACP v2 Rewind works.
+    #[serde(default)]
+    pub emit_rewind_cursors: bool,
 }
 
 impl Default for AcpConfigSpec {
@@ -707,6 +742,11 @@ impl Default for AcpConfigSpec {
             replay_messages: Vec::new(),
             auth_methods: Vec::new(),
             prompt_ack_delay_ms: 0,
+            supports_stdio_mcp: true,
+            reject_mcp_servers_error: None,
+            supports_system_prompt: false,
+            supports_agy_system_prompt: false,
+            emit_rewind_cursors: false,
         }
     }
 }
@@ -909,6 +949,13 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level: Option<String>,
     },
+    /// Emits a compaction boundary (`system/compact_boundary` on Claude, completed
+    /// `compaction_update` on ACP).
+    Compact {
+        /// Optional ACP compaction id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_id: Option<String>,
+    },
     /// Spawns and invokes a tool on the injected stdio MCP server.
     McpCall(McpCallSpec),
     /// Writes an arbitrary JSON object verbatim as one NDJSON line on stdout.
@@ -1039,6 +1086,13 @@ impl Action {
     /// Creates a [`Action::Exit`] action with controlled exit status `code`.
     pub fn exit(code: i32) -> Self {
         Self::Exit { code }
+    }
+
+    /// Creates a [`Action::Compact`] action emitting a completed compaction boundary.
+    pub fn compact() -> Self {
+        Self::Compact {
+            compaction_id: None,
+        }
     }
 
     /// Creates a [`Action::UsageLimit`] action emitting a Claude usage-limit refusal.
@@ -1220,6 +1274,13 @@ pub struct Scenario {
     /// Optional `rate_limits` object returned by Claude's `get_usage` control response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_rate_limits: Option<Value>,
+    /// Optional `mcp_servers` array emitted in Claude's `system/init` frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mcp_servers: Option<Vec<Value>>,
+    /// When `true`, skips probing Stead's injected MCP server (`tools/list`) on startup so tests
+    /// can exercise the "no Stead tools" Turn-1 notice.
+    #[serde(default)]
+    pub skip_mcp_tools_list: bool,
     /// Whether to emit Claude's `system` `subtype: "init"` frame at Turn start.
     #[serde(default = "default_true")]
     pub emit_system_init: bool,
@@ -1258,6 +1319,9 @@ pub struct Scenario {
     /// Optional path where received stdin lines are appended as NDJSON records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_log: Option<PathBuf>,
+    /// Optional path where each process launch's parsed arguments are appended as NDJSON records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_log: Option<PathBuf>,
     /// When `true`, exits immediately with [`Scenario::exit_code`] after the final scripted Turn.
     #[serde(default)]
     pub exit_after_turns: bool,
@@ -1276,6 +1340,8 @@ impl Default for Scenario {
             initialize: InitializeSpec::default(),
             model_options: BTreeMap::new(),
             claude_rate_limits: None,
+            claude_mcp_servers: None,
+            skip_mcp_tools_list: false,
             emit_system_init: true,
             include_partial_messages: None,
             replay_user_messages: None,
@@ -1288,6 +1354,7 @@ impl Default for Scenario {
             acp: AcpConfigSpec::default(),
             sign_in: SignInSpec::default(),
             stdin_log: None,
+            launch_log: None,
             exit_after_turns: false,
             exit_code: 0,
         }
@@ -1361,6 +1428,13 @@ impl Scenario {
     #[must_use]
     pub fn with_stdin_log(mut self, path: impl Into<PathBuf>) -> Self {
         self.stdin_log = Some(path.into());
+        self
+    }
+
+    /// Configures the on-disk NDJSON launch log file path.
+    #[must_use]
+    pub fn with_launch_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.launch_log = Some(path.into());
         self
     }
 

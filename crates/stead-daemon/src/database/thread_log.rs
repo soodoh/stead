@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    Attachment, ContentRef, Entry, EntryBody, Item, ItemId, ItemKind, Items, ThreadId, TurnId, fold,
+    Attachment, ContentRef, Entry, EntryBody, Item, ItemId, ItemKind, Items, Patch, ThreadId,
+    ToolAttachment, TurnId, fold,
 };
 
 use super::{WriteTx, attachments, json, search};
@@ -43,20 +44,31 @@ pub fn append(
             json::encode(&entry)?
         ])?;
     search::index_entry(tx, thread_id, &entry)?;
-    if let EntryBody::Create { item } = &entry.body {
-        attachments::add_to_log(tx, thread_id, &stored_in(item))?;
-    }
+    attachments::add_to_log(tx, thread_id, &stored_in(&entry.body))?;
     tx.changes.logs.insert(thread_id.clone());
     Ok(entry)
 }
 
-/// The files that Steady stores for `item`.
-fn stored_in(item: &Item) -> Vec<&ContentRef> {
-    let ItemKind::UserMessage { attachments, .. } = &item.kind else {
-        return Vec::new();
+/// The files that Steady stores and `body` adds to an item.
+fn stored_in(body: &EntryBody) -> Vec<&ContentRef> {
+    let (sent, returned): (&[Attachment], &[ToolAttachment]) = match body {
+        EntryBody::Create { item } => match &item.kind {
+            ItemKind::UserMessage { attachments, .. } => (attachments, &[]),
+            // A Fork's copy of a call has them from the start.
+            ItemKind::ToolCall { attachments, .. } => (&[], attachments),
+            _ => (&[], &[]),
+        },
+        EntryBody::Patch {
+            patch: Patch::AddAttachments { attachments },
+            ..
+        } => (&[], attachments),
+        EntryBody::Patch { .. } => (&[], &[]),
     };
-    let stored = attachments.iter().filter_map(Attachment::stored);
-    stored.map(|stored| &stored.content_ref).collect()
+    let sent = sent.iter().filter_map(Attachment::stored);
+    let returned = returned.iter().filter_map(ToolAttachment::stored);
+    sent.chain(returned)
+        .map(|stored| &stored.content_ref)
+        .collect()
 }
 
 /// Has the item `item_id` of a Thread's log, which has no Turn yet, belong to the Harness session
@@ -286,6 +298,23 @@ pub fn created_seq(
         .query_row([thread_id.as_str(), item_id.as_str()], |row| {
             row.get::<_, Option<i64>>(0).map(|seq| seq.map(from_sql))
         })
+}
+
+/// The ids of items created at or before `max_seq` in a Thread's log.
+pub fn created_item_ids_up_to(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    max_seq: u64,
+) -> rusqlite::Result<BTreeSet<ItemId>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT entry ->> '$.body.item.id' FROM thread_log
+         WHERE thread_id = ?1 AND seq <= ?2 AND entry ->> '$.body.item.id' IS NOT NULL",
+    )?;
+    statement
+        .query_map(params![thread_id.as_str(), to_sql(max_seq)], |row| {
+            Ok(ItemId::new(row.get::<_, String>(0)?))
+        })?
+        .collect()
 }
 
 /// The item `item_id` of a Thread's log as it is now, if there is one.

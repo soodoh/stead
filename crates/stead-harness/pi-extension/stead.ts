@@ -29,12 +29,19 @@ type Report =
 	| { type: "session"; id: string; version: string }
 	| { type: "fast_mode"; available: boolean; enabled: boolean }
 	| { type: "speed"; speed: Speed }
-	| { type: "entry"; id: string; role: string; timestamp: number };
+	| { type: "entry"; id: string; role: string; timestamp: number }
+	| { type: "mcp_rejected"; server: string; reason: string };
 
 /** The status key and custom entry type that are Stead's. */
 const KEY = "stead";
 /** The CLI flag Steady passes at launch when fast mode is on. */
 const FAST_FLAG = "stead-fast";
+/** The CLI flag Steady passes at launch with JSON describing Stead's stdio MCP server. */
+const MCP_FLAG = "stead-mcp";
+/** The CLI flag Steady passes at launch with Stead's instructions text. */
+const INSTRUCTIONS_FLAG = "stead-instructions";
+/** Tool call timeout in seconds for Stead's MCP server (3 minutes; pi defaults to 60 s). */
+const MCP_TIMEOUT_SECONDS = 180;
 /** Anthropic models that support fast mode directly through the Messages API. */
 const FAST_MODELS: ReadonlySet<string> = new Set([
 	"claude-fable-5-2",
@@ -70,11 +77,20 @@ export default function stead(pi: ExtensionAPI): void {
 	const known = new Set<string>();
 	let fastEnabled = false;
 	let replySpeed: Speed | undefined;
+	let steadInstructions: string | undefined;
 
 	pi.registerFlag(FAST_FLAG, {
 		description: "Enable Anthropic fast mode (used by Stead)",
 		type: "boolean",
 		default: false,
+	});
+	pi.registerFlag(MCP_FLAG, {
+		description: "Inject Stead MCP server JSON (used by Stead)",
+		type: "string",
+	});
+	pi.registerFlag(INSTRUCTIONS_FLAG, {
+		description: "Stead's instructions section text (used by Stead)",
+		type: "string",
 	});
 
 	pi.on("session_start", (_event, ctx) => {
@@ -84,6 +100,15 @@ export default function stead(pi: ExtensionAPI): void {
 		if (ctx.mode === "rpc") {
 			fastEnabled = pi.getFlag(FAST_FLAG) === true;
 			replySpeed = undefined;
+			const rawInstructions = pi.getFlag(INSTRUCTIONS_FLAG);
+			steadInstructions =
+				typeof rawInstructions === "string" && rawInstructions.length > 0
+					? rawInstructions
+					: undefined;
+			const rawMcp = pi.getFlag(MCP_FLAG);
+			if (typeof rawMcp === "string" && rawMcp.length > 0) {
+				registerSteadMcp(pi, ctx, rawMcp);
+			}
 			const id = ctx.sessionManager.getSessionId();
 			report(ctx, { type: "session", id, version: VERSION });
 			report(ctx, {
@@ -98,6 +123,20 @@ export default function stead(pi: ExtensionAPI): void {
 			pi.registerTool(QUESTION_TOOL);
 			activateQuestionTool(pi);
 		}
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		if (ctx.mode !== "rpc" || steadInstructions === undefined) {
+			return undefined;
+		}
+		if (isRecord(event) && isRecord(event.systemPromptOptions)) {
+			const sections = isRecord(event.systemPromptOptions.sections)
+				? event.systemPromptOptions.sections
+				: {};
+			event.systemPromptOptions.sections = sections;
+			sections[KEY] = steadInstructions;
+		}
+		return undefined;
 	});
 
 	pi.on("model_select", (event, ctx) => {
@@ -196,6 +235,88 @@ export default function stead(pi: ExtensionAPI): void {
 
 function report(ctx: ExtensionContext, line: Report): void {
 	ctx.ui.setStatus(KEY, JSON.stringify(line));
+}
+
+function registerSteadMcp(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	raw: string,
+): void {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		report(ctx, {
+			type: "mcp_rejected",
+			server: "stead",
+			reason: `Invalid --${MCP_FLAG} JSON: ${error instanceof Error ? error.message : String(error)}`,
+		});
+		return;
+	}
+	if (
+		!isRecord(parsed) ||
+		typeof parsed.name !== "string" ||
+		parsed.name.length === 0 ||
+		typeof parsed.command !== "string" ||
+		parsed.command.length === 0
+	) {
+		report(ctx, {
+			type: "mcp_rejected",
+			server: "stead",
+			reason: `Invalid --${MCP_FLAG} server configuration.`,
+		});
+		return;
+	}
+	const server = parsed.name;
+	const args = Array.isArray(parsed.args)
+		? parsed.args.filter((item): item is string => typeof item === "string")
+		: [];
+	let env: Record<string, string> | undefined;
+	if (isRecord(parsed.env)) {
+		const entries = Object.entries(parsed.env)
+			.filter(
+				(entry): entry is [string, string] => typeof entry[1] === "string",
+			)
+			.map(([key, value]): [string, string] => [
+				key,
+				escapePiConfigValue(value),
+			]);
+		if (entries.length > 0) {
+			env = Object.fromEntries(entries);
+		}
+	}
+	if (typeof pi.registerMcpServer !== "function") {
+		report(ctx, {
+			type: "mcp_rejected",
+			server,
+			reason: "This version of pi does not support registerMcpServer.",
+		});
+		return;
+	}
+	try {
+		pi.registerMcpServer(server, {
+			command: parsed.command,
+			args,
+			...(env ? { env } : {}),
+			exposure: "direct",
+			timeout: MCP_TIMEOUT_SECONDS,
+		});
+	} catch (error) {
+		report(ctx, {
+			type: "mcp_rejected",
+			server,
+			reason: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/**
+ * Escapes a literal string for pi's `resolveConfigValue`, which executes a leading `!` as a shell
+ * command and expands `$VAR` / `${VAR}` templates (`$$` -> `$`, `$!` -> `!`).
+ */
+function escapePiConfigValue(value: string): string {
+	const escaped = value.replaceAll("$", () => "$$");
+	return escaped.startsWith("!") ? `$${escaped}` : escaped;
 }
 
 function hasFastMode(model: ModelInfo | undefined): boolean {

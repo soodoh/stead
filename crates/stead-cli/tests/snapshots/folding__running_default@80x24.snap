@@ -17,11 +17,9 @@ source: crates/stead-cli/tests/folding.rs
    Read 2 files, searched once, ran 1 command · 1 failed ›
  ✗ $ cargo test archive
 
-   The directory goes while the holder still writes to it.
-
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- ✗ $ cargo test archive
-
    The directory goes while the holder still writes to it.
 
    Thought for 3s ›
@@ -38,3 +36,5 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

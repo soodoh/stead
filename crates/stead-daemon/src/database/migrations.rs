@@ -1013,6 +1013,108 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX migrated_subagents_by_thread ON migrated_subagents (thread_id);
 ",
+    "
+    -- Paired Devices and single-use pairing codes (#211), with Web Push fields for #140.
+    CREATE TABLE devices (
+        -- Counts up in the order the Devices paired in, which ULIDs don't within a millisecond or
+        -- after the clock steps back.
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        -- `stead`, `web`, or `other`, as JSON on the wire.
+        client_kind TEXT NOT NULL,
+        -- 64 lowercase hex digits (32-byte Ed25519 public key).
+        public_key TEXT NOT NULL,
+        -- `full` in v1, as JSON on the wire.
+        role TEXT NOT NULL,
+        -- Unix time in milliseconds.
+        paired_at INTEGER NOT NULL,
+        last_seen_at INTEGER,
+        -- The Route it was last connected through, as Steady saw it (such as the `/ws` `Host`).
+        last_route TEXT,
+        -- Unix time in milliseconds when revoked, or NULL while paired.
+        revoked_at INTEGER,
+        -- Web Push subscription (#140): endpoint, keys, origin, per-kind switches (JSON object),
+        -- and last delivery error. Cleared when the Device is revoked.
+        push_endpoint TEXT,
+        push_p256dh TEXT,
+        push_auth TEXT,
+        push_origin TEXT,
+        push_kinds TEXT,
+        push_last_error TEXT
+    ) STRICT;
+
+    -- Single-use pairing codes (#211), stored only as SHA-256 hashes.
+    CREATE TABLE pairing_codes (
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        -- Lowercase hex SHA-256 of the domain-separated canonical pairing code.
+        code_hash TEXT NOT NULL UNIQUE,
+        -- Unix time in milliseconds.
+        minted_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        -- Device id of the principal that minted it, or NULL when minted by a local client.
+        minted_by TEXT REFERENCES devices (id),
+        wrong_attempts INTEGER NOT NULL DEFAULT 0,
+        -- Unix time in milliseconds when used to pair a Device, or NULL.
+        used_at INTEGER,
+        -- Unix time in milliseconds when revoked, or NULL.
+        revoked_at INTEGER
+    ) STRICT;
+    CREATE INDEX pairing_codes_by_minter
+        ON pairing_codes (minted_by)
+        WHERE minted_by IS NOT NULL;
+",
+    "
+    -- Cached model lists and effort levels per Harness profile (#767).
+    CREATE TABLE model_lists (
+        profile TEXT PRIMARY KEY,
+        -- The Harness id the cached list belongs to, or empty when only sign-in state exists.
+        harness TEXT NOT NULL DEFAULT '',
+        -- SHA-256 fingerprint of launch-affecting profile settings when `models` was read.
+        fingerprint TEXT,
+        -- Harness version string reported when `models` was read, if known.
+        harness_version TEXT,
+        -- JSON array of `stead_harness::HarnessModel`, or NULL if no list has been read yet.
+        models TEXT,
+        -- The Harness's default model id, if known.
+        default_model TEXT,
+        -- Unix time in milliseconds when `models` was read, or NULL if none yet.
+        read_at INTEGER,
+        -- Sanitized `ModelListError` JSON from the latest failed read, if any.
+        last_error TEXT,
+        -- Monotonically increasing counter incremented each time a sign-in invalidates this
+        -- profile, so an in-flight read cannot erase a sign-in that completed while it ran.
+        sign_in_generation INTEGER NOT NULL DEFAULT 0,
+        -- Number of sign-in Terminals currently open for this profile; non-zero on startup means
+        -- Steady crashed mid-sign-in and the profile must be invalidated during recovery.
+        active_sign_ins INTEGER NOT NULL DEFAULT 0,
+        -- Set to 1 after a sign-in so the next `model_list` re-reads from the Harness while
+        -- keeping the previous list if that read fails.
+        invalidated INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+",
+    "
+    -- Whether Stead's injected MCP server is available to this Harness session (`SteadMcpState`
+    -- as JSON), readable by Steady and workflow steps (#171).
+    ALTER TABLE harness_sessions ADD COLUMN stead_mcp TEXT;
+",
+    "
+    -- Stead's instructions tracking per Harness session (#498):
+    -- `instructions_fingerprint` holds the fingerprint of the text Claude snapshotted
+    -- for this session (`NULL` when unknown, such as migrated or pre-migration sessions).
+    -- `instructions_compacted_at_seq` holds the Thread log seq at which a compaction last changed
+    -- or established `instructions_fingerprint`, so a Claude Rewind or Fork cutting at or before
+    -- that seq invalidates the stored fingerprint.
+    -- `process_instructions_fingerprint` holds the effective fingerprint of the currently running
+    -- process, so compaction and live session switches can update `instructions_fingerprint`.
+    -- `prompt_instructions` holds JSON `PromptInstructions` for ACP sessions without native
+    -- `Capability::SystemPrompt` so prompt-borne delivery is not repeated across restarts.
+    ALTER TABLE harness_sessions ADD COLUMN instructions_fingerprint TEXT;
+    ALTER TABLE harness_sessions ADD COLUMN instructions_compacted_at_seq INTEGER;
+    ALTER TABLE harness_sessions ADD COLUMN process_instructions_fingerprint TEXT;
+    ALTER TABLE harness_sessions ADD COLUMN prompt_instructions TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

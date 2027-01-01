@@ -160,6 +160,17 @@ export function fold(items: readonly Item[], entry: Entry): Item[] {
 			next[at] = { ...target, output: target.output + patch.output };
 			return next;
 		}
+		case "add_attachments": {
+			if (target.type !== "tool_call" || patch.attachments.length === 0) {
+				return [...items];
+			}
+			const next = [...items];
+			next[at] = {
+				...target,
+				attachments: [...(target.attachments ?? []), ...patch.attachments],
+			};
+			return next;
+		}
 		case "set_status": {
 			if (target.type !== "tool_call" && target.type !== "subagent_started") {
 				return [...items];

@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/terminal_tabs.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "╭ Close the Tab? ──────────────────────────────────────────╮"
 "│ 2 programs are running in it.                            │"
 "│ Closing the Tab ends them.                               │"

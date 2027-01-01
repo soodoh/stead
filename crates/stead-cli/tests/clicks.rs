@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use common::app_driver::{AppDriver, SteadTui};
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady};
-use common::open_thread::{create, started, text, user};
+use common::open_thread::{at_cursor, create, started, text, user};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use stead_cli::app::{Launch, PopupPlace};
@@ -145,11 +145,6 @@ fn answered_nothing(steady: &FakeSteady) -> bool {
                 | RequestBody::SettingsText
         )
     })
-}
-
-fn at_cursor(driver: &mut Driver) -> String {
-    driver.key(KeyCode::Char('y'));
-    driver.app().copied.borrow().last().unwrap().clone()
 }
 
 #[test]
@@ -292,7 +287,7 @@ fn live_clicks_focus_threads_needs_you_runs_and_remote_picker_without_answering(
     driver.wait_for(|event| matches!(event, ClientEvent::NotificationClicked { .. }));
     driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
     assert!(driver.screen().contains("Target thread"));
-    assert!(at_cursor(&mut driver).contains("git push --tags"));
+    assert!(at_cursor(&driver).contains("git push --tags"));
     assert_eq!(driver.raised(), vec![Some("tok-thread".to_owned())]);
     assert!(answered_nothing(&steady));
 
@@ -354,7 +349,7 @@ fn pending_click_opens_target_view_ahead_of_normal_startup_rules() {
     let mut driver = start(&steady);
     driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogSnapshot { .. }));
     assert!(driver.screen().contains("Target thread"));
-    assert!(at_cursor(&mut driver).contains("git push --tags"));
+    assert!(at_cursor(&driver).contains("git push --tags"));
     assert_eq!(driver.raised(), vec![Some("tok-startup".to_owned())]);
     assert!(answered_nothing(&steady));
 }
@@ -624,7 +619,7 @@ fn live_click_behind_popup_terminal_keeps_popup_informs_and_preserves_sought() {
     driver.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
     driver.key(KeyCode::Char('x'));
     assert!(driver.screen().contains("Target thread"));
-    assert!(at_cursor(&mut driver).contains("git push --tags"));
+    assert!(at_cursor(&driver).contains("git push --tags"));
     assert!(steady.requests().iter().all(|req| {
         matches!(
             req.body,

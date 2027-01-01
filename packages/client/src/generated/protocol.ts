@@ -247,7 +247,11 @@ last_seen_at?: Timestamp | null,
  * The Route it was last connected through, as Steady saw it, such as the host and port it
  * asked for. It is for people, and has no fixed form.
  */
-last_route?: string | null, };
+last_route?: string | null, 
+/**
+ * Whether this Device has an active Web Push subscription.
+ */
+push_enabled: boolean, };
 
 /**
  * A paired Device's id.
@@ -541,7 +545,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range" | "unknown_holder" | "holder_kill_failed" | "unknown_device" | "unknown_pairing_code";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "request_too_large" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "attachment_too_large" | "invalid_attachment" | "unknown_attachment" | "attachment_store_failed" | "thread_not_working" | "question_pending" | "queue_full" | "unknown_queued_message" | "unknown_message" | "thread_working" | "profile_unavailable" | "sign_in_unsupported" | "unsupported_option" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "unknown_harness" | "migration_stopped" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "unknown_project" | "project_exists" | "invalid_project_path" | "not_a_git_repository" | "project_has_threads" | "confirmation_required" | "invalid_clone_source" | "clone_failed" | "invalid_steady_path" | "restart_failed" | "unknown_request_id" | "already_answered" | "invalid_answer" | "unsupported_capability" | "unknown_subagent" | "unknown_background_work" | "background_work_running" | "invalid_workspace" | "worktree_failed" | "setup_not_failed" | "not_waiting_for_reset" | "no_reset_time" | "terminal_not_attachable" | "terminal_running" | "terminal_spawn_failed" | "invalid_palette" | "invalid_command" | "invalid_input_file" | "invalid_placement" | "invalid_layout" | "non_terminal_tab_edit" | "layout_too_large" | "thread_not_open" | "no_messages" | "invalid_link" | "workspace_shared" | "checkpoint_unavailable" | "rewind_failed" | "unknown_turn" | "diff_failed" | "invalid_time_zone" | "invalid_time_range" | "unknown_holder" | "holder_kill_failed" | "unknown_device" | "unknown_pairing_code" | "device_revoked";
 
 /**
  * Structured details attached to a [`RequestError`] for error codes that carry them.
@@ -741,7 +745,17 @@ binary: HarnessBinary,
  * The text that Stead adds to the Harness's own prompt in the Threads that run under it, for
  * people to read. It is left out when Stead adds none.
  */
-instructions?: string | null, };
+instructions?: string | null, 
+/**
+ * Opaque key identifying the Harness and home directory whose sessions this profile shares.
+ * Switching between profiles with different keys continues by Handoff.
+ */
+continuation_key?: string | null, 
+/**
+ * The billing account id whose quota this profile draws from, matching
+ * [`QuotaRecord::account`](crate::quota::QuotaRecord::account).
+ */
+billing_account?: string | null, };
 
 /**
  * The id the Harness gave an approval request or a question. It stays the same when the
@@ -1027,6 +1041,11 @@ title: string,
  * The output so far.
  */
 output: string, 
+/**
+ * The images it returned, such as screenshots, in the Harness's order. Omitted on the wire
+ * when there are none, as in every older entry.
+ */
+attachments?: Array<ToolAttachment> | null, 
 /**
  * Where the call has got to.
  */
@@ -1372,6 +1391,66 @@ thread_id: string,
 title: string, };
 
 /**
+ * A model that a Harness profile offers, in the answer to a
+ * [`model_list`](crate::request::RequestBody::ModelList).
+ */
+export type ModelInfo = { 
+/**
+ * The Harness's id for the model, passed in `thread_create` and `thread_set_options`.
+ */
+id: string, 
+/**
+ * What people call it.
+ */
+name: string, 
+/**
+ * What the Harness says about it, if anything.
+ */
+description?: string | null, 
+/**
+ * The effort levels the model takes, in order, if known. Empty means the model takes no
+ * effort level; omitted means Steady doesn't know which levels it takes.
+ */
+effort_levels?: Array<string> | null, 
+/**
+ * The effort level the model uses by default, if known.
+ */
+default_effort?: string | null, 
+/**
+ * Whether the profile's `hidden_models` hides this model.
+ */
+hidden: boolean, 
+/**
+ * Whether the profile's `favorite_models` marks this model as a favourite.
+ */
+favorite: boolean, 
+/**
+ * Whether this model comes from the profile's `custom_models`.
+ */
+custom: boolean, };
+
+/**
+ * Why Steady has no list, why the latest read failed, or why a generic ACP list is stale.
+ */
+export type ModelListError = { 
+/**
+ * Machine-readable reason.
+ */
+reason: ModelListReason, 
+/**
+ * Human-readable explanation, with no secrets or raw Harness output.
+ */
+message: string, };
+
+/**
+ * Why Steady has no model list for a profile, why the latest read failed, or why a generic ACP
+ * list predates the profile's current settings.
+ *
+ * Later work may add reasons, so matches outside this crate need a wildcard arm.
+ */
+export type ModelListReason = "no_session_yet" | "stale" | "profile_unavailable" | "read_failed" | "timed_out";
+
+/**
  * A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
  * Environment index record lists the ones on offer.
  */
@@ -1638,7 +1717,11 @@ text: string, } | { "type": "append_output",
 /**
  * The output to append.
  */
-output: string, } | { "type": "set_status", 
+output: string, } | { "type": "add_attachments", 
+/**
+ * The images to add.
+ */
+attachments: Array<ToolAttachment>, } | { "type": "set_status", 
 /**
  * The new status.
  */
@@ -2599,7 +2682,20 @@ value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove",
 /**
  * Its name.
  */
-name: string, } | { "type": "harness_list" } | { "type": "doctor" } | { "type": "holders_list" } | { "type": "holder_kill", 
+name: string, } | { "type": "harness_list" } | { "type": "model_list", 
+/**
+ * The Harness profile's slug.
+ */
+profile: string, 
+/**
+ * Read the list from the Harness again, instead of returning the stored one.
+ */
+refresh?: boolean | null, 
+/**
+ * A Thread whose current model should be included with unknown effort levels if the
+ * Harness doesn't list it.
+ */
+thread_id?: ThreadId | null, } | { "type": "doctor" } | { "type": "holders_list" } | { "type": "holder_kill", 
 /**
  * The holder, as a [`HolderInfo::id`] names it.
  */
@@ -2927,7 +3023,31 @@ names: Array<string>, } | { "type": "secret_removed" } | { "type": "harness_list
  * Every Harness: the ones with an adapter of their own first, then the others that speak
  * ACP, and last the plain `acp` one.
  */
-harnesses: Array<HarnessInfo>, } | { "type": "doctor", 
+harnesses: Array<HarnessInfo>, } | { "type": "model_list", 
+/**
+ * The Harness profile's slug.
+ */
+profile: string, 
+/**
+ * The models: `model_order` first, then the Harness's own order, plus `custom_models` and
+ * any Thread's current model. Hidden models stay in the list with `hidden: true`.
+ */
+models: Array<ModelInfo>, 
+/**
+ * The id of the profile's default model, if known.
+ */
+default_model?: string | null, 
+/**
+ * When the Harness's model list was last read, or omitted when Steady has none.
+ */
+read_at?: Timestamp | null, 
+/**
+ * Set when Steady has no list (with `read_at` omitted), when the latest read failed
+ * (with `read_at` and `models` keeping the last list), or when a generic ACP list
+ * predates a settings change or sign-in (with `read_at` and `models` keeping the last
+ * session's list).
+ */
+error?: ModelListError | null, } | { "type": "doctor", 
 /**
  * What Steady found.
  */
@@ -3204,8 +3324,8 @@ threads?: Array<ThreadId> | null, };
 export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | "usage_limit_reset" | string;
 
 /**
- * An Attachment that Steady stores, for a message or a Draft. It says enough to show the file
- * without having it.
+ * An Attachment that Steady stores, for a message, a Draft or a tool call. It says enough to show
+ * the file without having it.
  */
 export type StoredAttachment = { 
 /**
@@ -3914,6 +4034,19 @@ status: TodoStatus, };
  * Where a [`Todo`] has got to.
  */
 export type TodoStatus = "pending" | "in_progress" | "completed";
+
+/**
+ * An image that a tool returned.
+ */
+export type ToolAttachment = { "type": "content" } & StoredAttachment | { "type": "left_out", 
+/**
+ * What the image is, as in [`StoredAttachment::media_type`].
+ */
+media_type: string, 
+/**
+ * Its size in bytes.
+ */
+size: number, };
 
 /**
  * The id the Harness gave a tool call, which ties its later updates together.
