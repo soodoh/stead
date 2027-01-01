@@ -1,14 +1,187 @@
-//! Opens web addresses in the user's browser and raises the terminal app after a notification
-//! click, with the platform's own command.
+//! Opens web addresses in the user's browser, opens local files in the system's viewer, and raises
+//! the terminal app after a notification click, with the platform's own command.
 
-use std::ffi::OsString;
-use std::io::{self, ErrorKind};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, BufReader, ErrorKind, Read, Seek};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use imagesize::{Compression, ImageType};
+use stead_protocol::thread_log::ImageDimensions;
+
 use crate::text::is_url;
+
+/// What `stead` found when inspecting a local markdown image path without copying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalImage {
+    /// A readable regular file at `path`.
+    Found {
+        /// The resolved path on disk.
+        path: PathBuf,
+        /// What the file appears to be, such as `image/png`.
+        media_type: String,
+        /// How large the image is, when `imagesize` can read its header.
+        dimensions: Option<ImageDimensions>,
+        /// The file's size in bytes.
+        size: u64,
+    },
+    /// No regular file exists at the path.
+    Missing,
+    /// The file could not be read.
+    Unreadable(String),
+}
+
+/// Resolves a markdown image target against `cwd`, returning `None` for web addresses,
+/// protocol-relative URLs, and other RFC 3986 URL schemes so Stead never downloads or opens them
+/// as paths.
+pub fn resolve_local_image_path(cwd: &str, dest: &str) -> Option<PathBuf> {
+    let dest = dest.trim();
+    if dest.is_empty()
+        || dest.starts_with('#')
+        || dest.starts_with("//")
+        || is_url(dest)
+        || dest.contains("://")
+    {
+        return None;
+    }
+    if let Some((scheme, _)) = dest.split_once(':')
+        && scheme.len() > 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && !scheme.contains('/')
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let path = Path::new(dest);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(cwd).join(path)
+    })
+}
+
+/// Reads metadata and image header bytes from `path` in place without copying the file.
+pub fn probe_local_image(path: &Path) -> LocalImage {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return LocalImage::Missing,
+        Err(error) => return LocalImage::Unreadable(error.to_string()),
+    };
+    if !metadata.is_file() {
+        return LocalImage::Missing;
+    }
+    let size = metadata.len();
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return LocalImage::Missing,
+        Err(error) => return LocalImage::Unreadable(error.to_string()),
+    };
+    let mut head = Vec::with_capacity(64);
+    if let Err(error) = file.by_ref().take(64).read_to_end(&mut head) {
+        return LocalImage::Unreadable(error.to_string());
+    }
+    let media_type = sniff_media_type(&head, path);
+    let dimensions = if media_type.starts_with("image/") && media_type != "image/svg+xml" {
+        file.rewind().ok().and_then(|()| {
+            let mut reader = BufReader::new(file);
+            imagesize::reader_size(&mut reader).ok().and_then(|dims| {
+                Some(ImageDimensions {
+                    width: dims.width.try_into().ok()?,
+                    height: dims.height.try_into().ok()?,
+                })
+            })
+        })
+    } else {
+        None
+    };
+    LocalImage::Found {
+        path: path.to_path_buf(),
+        media_type,
+        dimensions,
+        size,
+    }
+}
+
+fn sniff_media_type(head: &[u8], path: &Path) -> String {
+    let sniffed = match imagesize::image_type(head) {
+        Ok(ImageType::Png) => Some("image/png"),
+        Ok(ImageType::Jpeg) => Some("image/jpeg"),
+        Ok(ImageType::Gif) => Some("image/gif"),
+        Ok(ImageType::Webp) => Some("image/webp"),
+        Ok(ImageType::Tiff) => Some("image/tiff"),
+        Ok(ImageType::Heif(Compression::Av1)) => Some("image/avif"),
+        Ok(ImageType::Heif(Compression::Hevc)) => Some("image/heic"),
+        Ok(ImageType::Bmp) if is_bmp(head) => Some("image/bmp"),
+        _ if head.starts_with(b"%PDF-") => Some("application/pdf"),
+        _ => None,
+    };
+    if let Some(media_type) = sniffed {
+        return media_type.to_owned();
+    }
+    let extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    let from_extension = match extension.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("tiff" | "tif") => Some("image/tiff"),
+        Some("avif") => Some("image/avif"),
+        Some("heic") => Some("image/heic"),
+        Some("bmp") => Some("image/bmp"),
+        Some("svg") => Some("image/svg+xml"),
+        Some("pdf") => Some("application/pdf"),
+        _ => None,
+    };
+    from_extension
+        .unwrap_or("application/octet-stream")
+        .to_owned()
+}
+
+fn is_bmp(bytes: &[u8]) -> bool {
+    let header = bytes.get(14..18).and_then(|len| len.try_into().ok());
+    matches!(
+        header.map(u32::from_le_bytes),
+        Some(12 | 40 | 52 | 56 | 108 | 124)
+    )
+}
+
+/// What an [`Opener`] launch was asked to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenKind {
+    /// A web address in the user's browser.
+    Url,
+    /// A local file path in the system's viewer.
+    Path,
+}
+
+/// Whether `stead` appears to be running inside an SSH session from explicit environment values.
+pub fn is_ssh_env(
+    ssh_tty: Option<&OsStr>,
+    ssh_connection: Option<&OsStr>,
+    ssh_client: Option<&OsStr>,
+) -> bool {
+    [ssh_tty, ssh_connection, ssh_client]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty())
+}
+
+/// Whether `stead` appears to be running inside an SSH session.
+pub fn is_ssh() -> bool {
+    let tty = std::env::var_os("SSH_TTY");
+    let connection = std::env::var_os("SSH_CONNECTION");
+    let client = std::env::var_os("SSH_CLIENT");
+    is_ssh_env(tty.as_deref(), connection.as_deref(), client.as_deref())
+}
 
 /// The command that opens an address in the default browser.
 const PLATFORM_COMMAND: &str = if cfg!(target_os = "macos") {
@@ -61,13 +234,14 @@ pub fn plan_raise(
     })
 }
 
-/// Opens addresses and raises the terminal app with commands, without waiting for them.
+/// Opens addresses, opens local files, and raises the terminal app with commands, without waiting
+/// for them.
 #[derive(Debug)]
 pub struct Opener {
     command: OsString,
     raise_command: Option<Vec<OsString>>,
-    failed: Sender<String>,
-    failures: Receiver<String>,
+    failed: Sender<(OpenKind, String)>,
+    failures: Receiver<(OpenKind, String)>,
 }
 
 impl Default for Opener {
@@ -98,7 +272,8 @@ impl Opener {
         self
     }
 
-    /// Starts opening `url`. If the command fails later, [`failure`](Self::failure) says so.
+    /// Starts opening `url`. If the command fails later, [`failure`](Self::failure) or
+    /// [`take_failure`](Self::take_failure) says so.
     pub fn open(&self, url: &str) -> io::Result<()> {
         // The command would open files and start programs as well, and pages show what others
         // have written.
@@ -106,18 +281,44 @@ impl Opener {
             let refusal = format!("{url:?} is no web address");
             return Err(io::Error::new(ErrorKind::InvalidInput, refusal));
         }
+        self.spawn_open(OpenKind::Url, OsStr::new(url))
+    }
+
+    /// Starts opening local file `path` in the system's viewer. If the command fails later,
+    /// [`failure`](Self::failure) or [`take_failure`](Self::take_failure) says so.
+    pub fn open_path(&self, path: &Path) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "the path is empty"));
+        }
+        // Prefix `./` on relative paths so leading `-` is never parsed as an option and any `:`
+        // before `/` is never dispatched as a URL scheme by `open` or `xdg-open`.
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if path.is_relative()
+            && bytes != b"."
+            && bytes != b".."
+            && !bytes.starts_with(b"./")
+            && !bytes.starts_with(b"../")
+        {
+            let mut prefixed = OsString::from("./");
+            prefixed.push(path.as_os_str());
+            return self.spawn_open(OpenKind::Path, &prefixed);
+        }
+        self.spawn_open(OpenKind::Path, path.as_os_str())
+    }
+
+    fn spawn_open(&self, kind: OpenKind, arg: &OsStr) -> io::Result<()> {
         let name = self.command.to_string_lossy().into_owned();
         let mut child = Command::new(&self.command)
-            .arg(url)
+            .arg(arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // In the background of the terminal, a text browser can't take it from the TUI.
+            // In the background of the terminal, a text viewer can't take it from the TUI.
             .process_group(0)
             .spawn()
             .map_err(|error| io::Error::new(error.kind(), format!("{name}: {error}")))?;
         let failed = self.failed.clone();
-        // Some browsers only return once they are closed.
+        // Some viewers only return once they are closed.
         thread::spawn(move || {
             let failure = match child.wait() {
                 Ok(status) if status.success() => return,
@@ -125,7 +326,7 @@ impl Opener {
                 Err(error) => format!("{name}: {error}"),
             };
             // It fails only once `stead` is done.
-            let _ = failed.send(failure);
+            let _ = failed.send((kind, failure));
         });
         Ok(())
     }
@@ -218,8 +419,14 @@ impl Opener {
         Ok(())
     }
 
+    /// Why a command that was started has failed, and what it tried to open, if one has since the
+    /// last call.
+    pub fn take_failure(&self) -> Option<(OpenKind, String)> {
+        self.failures.try_recv().ok()
+    }
+
     /// Why a command that was started has failed, if one has since the last call.
     pub fn failure(&self) -> Option<String> {
-        self.failures.try_recv().ok()
+        self.take_failure().map(|(_, failure)| failure)
     }
 }

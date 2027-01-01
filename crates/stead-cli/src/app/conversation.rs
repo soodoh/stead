@@ -5,15 +5,17 @@
 
 use ratatui::layout::Size;
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{ItemId, ItemKind, Items};
+use stead_protocol::thread_log::{Entry, EntryBody, ItemId, ItemKind, Items, Patch};
 
 use super::open_thread::Sought;
 use super::pointer::WHEEL_LINES;
 use super::{App, Effect, Focus};
 use crate::config::Edit;
+use crate::opener::resolve_local_image_path;
 use crate::render;
 use crate::render::conversation::{self, Placed};
 use crate::render::folding::{BlockId, Level};
+use crate::render::markdown;
 use crate::text::{counted, printable};
 
 /// The items of the block under the cursor.
@@ -323,18 +325,125 @@ impl App {
     }
 
     /// Opens the block that has the cursor by one level, or folds it. A Subagent opens in its own
-    /// View, and a pull request's card in the browser.
+    /// View, a pull request's card in the browser, and a message or open tool call with openable
+    /// files opens the file (or asks which one when there are several).
     pub(super) fn open_or_fold_block(&mut self) -> Option<Effect> {
+        self.toggle_or_open(true)
+    }
+
+    /// Toggles the open/folded state of the block at the cursor (or opens a Subagent View or PR
+    /// URL), without intercepting openable files. Used for clicking a block's toggle header and
+    /// reverting a toggle on drag.
+    pub(super) fn toggle_block(&mut self) -> Option<Effect> {
+        self.toggle_or_open(false)
+    }
+
+    fn toggle_or_open(&mut self, open_files: bool) -> Option<Effect> {
         let block = self.block_at_cursor()?;
         if block.id.level == Level::PullRequest {
             return Some(Effect::OpenUrl(block.id.item.as_str().to_owned()));
         }
         if self.is_subagent(&block.id) {
             self.open_subagent(block.id);
-        } else if let Some(open) = block.open {
+            return None;
+        }
+        if open_files && block.open != Some(false) {
+            let files = conversation::openable_files(&self.view(), &block.id);
+            match files.as_slice() {
+                [] => {}
+                [file] => return Some(self.open_file(file.target.clone())),
+                _ => {
+                    self.open_files_picker(files);
+                    return None;
+                }
+            }
+        }
+        if let Some(open) = block.open {
             self.set_open(block.id, !open);
         }
         None
+    }
+
+    /// Resolves the working directory used for relative paths in the given Thread.
+    pub(super) fn thread_image_cwd(
+        &self,
+        thread_id: &stead_protocol::thread_log::ThreadId,
+    ) -> String {
+        self.index
+            .thread(thread_id)
+            .map(|record| record.cwd.clone())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// Asks to inspect any uncached local markdown image paths in the open Thread.
+    pub(super) fn refresh_local_images(&mut self) -> Vec<Effect> {
+        self.inspect_images_for(ImageScope::All, false)
+    }
+
+    /// Asks to inspect local markdown image paths introduced or finalized by a live `entry`,
+    /// re-probing cached entries so newly created or updated files refresh without reopening.
+    pub(super) fn inspect_entry_images(&mut self, entry: &Entry) -> Vec<Effect> {
+        match &entry.body {
+            EntryBody::Create { item } if matches!(item.kind, ItemKind::TurnFinished { .. }) => {
+                match entry.turn_id.as_ref() {
+                    Some(turn_id) => self.inspect_images_for(ImageScope::Turn(turn_id), true),
+                    None => self.inspect_images_for(ImageScope::All, true),
+                }
+            }
+            EntryBody::Create { item }
+                if assistant_text(item).is_some_and(|t| t.contains("![")) =>
+            {
+                self.inspect_images_for(ImageScope::Item(&item.id), true)
+            }
+            EntryBody::Patch {
+                patch: Patch::AppendText { text },
+                ..
+            } if text.contains(')') || text.contains('\n') => {
+                let item_id = stead_protocol::thread_log::changed_item(entry);
+                self.inspect_images_for(ImageScope::Item(&item_id), true)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn inspect_images_for(&mut self, scope: ImageScope<'_>, reprobe: bool) -> Vec<Effect> {
+        let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
+            return Vec::new();
+        };
+        let cwd = self.thread_image_cwd(&thread_id);
+        let Some(thread) = &mut self.thread else {
+            return Vec::new();
+        };
+        if thread.image_cwd != cwd {
+            thread.local_images.clear();
+            thread.image_cwd = cwd;
+        }
+        let mut effects = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let items: Vec<&stead_protocol::thread_log::Item> = match scope {
+            ImageScope::Item(id) => thread.items.get(id).into_iter().collect(),
+            ImageScope::Turn(turn_id) => thread
+                .items
+                .as_slice()
+                .iter()
+                .filter(|item| item.turn_id.as_ref() == Some(turn_id))
+                .collect(),
+            ImageScope::All => thread.items.as_slice().iter().collect(),
+        };
+        for item in items {
+            if let Some(text) = assistant_text(item) {
+                collect_image_effects(
+                    text,
+                    &thread.image_cwd,
+                    &thread.local_images,
+                    reprobe,
+                    &mut seen,
+                    &mut effects,
+                );
+            }
+        }
+        effects
     }
 
     /// Scrolls so that the row with this many rows from it on is on the screen, about halfway
@@ -546,6 +655,40 @@ impl App {
             }
             folds.held.get_or_insert_default().extend(items);
             folds.held_turns.extend(turns);
+        }
+    }
+}
+
+enum ImageScope<'a> {
+    Item(&'a ItemId),
+    Turn(&'a stead_protocol::thread_log::TurnId),
+    All,
+}
+
+fn assistant_text(item: &stead_protocol::thread_log::Item) -> Option<&str> {
+    match &item.kind {
+        ItemKind::AssistantMessage { text } => Some(text),
+        _ => None,
+    }
+}
+
+fn collect_image_effects(
+    text: &str,
+    cwd: &str,
+    cached: &std::collections::BTreeMap<std::path::PathBuf, crate::opener::LocalImage>,
+    reprobe: bool,
+    seen: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    effects: &mut Vec<Effect>,
+) {
+    if !text.contains("![") {
+        return;
+    }
+    for image in markdown::local_images(text) {
+        if let Some(path) = resolve_local_image_path(cwd, &image.dest)
+            && (reprobe || !cached.contains_key(&path))
+            && seen.insert(path.clone())
+        {
+            effects.push(Effect::InspectImage(path));
         }
     }
 }

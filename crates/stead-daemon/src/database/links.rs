@@ -13,7 +13,7 @@
 //! Thread's own is only context, like one that an agent, a workflow or T3 Code linked.
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::forge::{
@@ -90,6 +90,60 @@ pub fn link(
         is_owned.then(|| now.unix_millis()),
     ])?;
     publish(tx, thread_id, now)
+}
+
+/// Outcome of calling [`unlink`] on a Thread's link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlinkOutcome {
+    /// The link was removed and the Environment index updated.
+    Unlinked,
+    /// No matching link existed on the Thread.
+    NotLinked,
+    /// Refused because the pull request comes from the Thread's current branch.
+    OnBranch,
+    /// Refused because the Thread owns the pull request.
+    Owned,
+}
+
+/// Removes a context-only link from a Thread.
+///
+/// Refuses pull requests from the Thread's current branch (`is_on_branch`) and pull requests
+/// owned by the Thread (`owned_since IS NOT NULL`) without mutating them.
+pub fn unlink(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    reference: &Reference,
+    now: Timestamp,
+) -> rusqlite::Result<UnlinkOutcome> {
+    let found: Option<(i64, bool, bool)> = tx
+        .prepare_cached(
+            "SELECT id, is_on_branch, owned_since IS NOT NULL
+             FROM thread_links
+             WHERE thread_id = ?1 AND repository = ?2 AND kind = ?3 AND number = ?4",
+        )?
+        .query_row(
+            params![
+                thread_id.as_str(),
+                reference.repository.to_string(),
+                json::encode(&reference.kind)?,
+                to_sql(reference.number),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, is_on_branch, is_owned)) = found else {
+        return Ok(UnlinkOutcome::NotLinked);
+    };
+    if is_on_branch {
+        return Ok(UnlinkOutcome::OnBranch);
+    }
+    if is_owned {
+        return Ok(UnlinkOutcome::Owned);
+    }
+    tx.prepare_cached("DELETE FROM thread_links WHERE id = ?1")?
+        .execute([id])?;
+    publish(tx, thread_id, now)?;
+    Ok(UnlinkOutcome::Unlinked)
 }
 
 /// A Thread's links, in the order they were made in.
