@@ -1,0 +1,29 @@
+{"type":"session_started","session_id":"01a2d1e0-74d3-7355-b670-0a97d01e073e","harness_version":"0.0.36","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","set_model","set_effort"]}
+{"type":"mode_changed","plan_mode":false}
+{"type":"model_changed","model":"scripted/small","effort":"medium"}
+{"type":"models_changed","models":[{"id":"scripted/small","name":"small (scripted)","effort_levels":["off","minimal","low","medium","high"],"default_effort":"medium"}],"default_model":"scripted/small"}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Remember heron"}]}
+{"type":"assistant_message_started","message_id":"message-1"}
+{"type":"assistant_text_delta","message_id":"message-1","delta":"pi v1.10.0\n---\n"}
+{"type":"context_usage","used_tokens":1476,"window_tokens":200000}
+{"type":"commands_changed","commands":[{"name":"compact","kind":"command","description":"Manually compact the session context","argument_hint":"optional custom instructions"},{"name":"autocompact","kind":"command","description":"Toggle automatic context compaction","argument_hint":"on|off|toggle"},{"name":"export","kind":"command","description":"Export session to an HTML file in the session cwd"},{"name":"session","kind":"command","description":"Show session stats (messages, tokens, cost, session file)"},{"name":"name","kind":"command","description":"Set session display name","argument_hint":"<name>"},{"name":"steering","kind":"command","description":"Get/set pi steering message delivery mode (how queued steering messages are delivered)","argument_hint":"(no args to show) all | one-at-a-time"},{"name":"follow-up","kind":"command","description":"Get/set pi follow-up message delivery mode (how queued follow-up messages are delivered)","argument_hint":"(no args to show) all | one-at-a-time"},{"name":"changelog","kind":"command","description":"Show pi changelog"},{"name":"llama","kind":"command","description":"Manage llama.cpp router models","argument_hint":"optional arguments"},{"name":"mcp","kind":"command","description":"Manage MCP servers: sign in, reconnect, enable or disable, and change exposure","argument_hint":"optional arguments"}]}
+{"type":"title_changed","title":"Remember heron"}
+{"type":"assistant_text_delta","message_id":"message-1","delta":"ok"}
+{"type":"context_usage","used_tokens":105,"window_tokens":200000}
+{"type":"assistant_message_finished","message_id":"message-1"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"session_started","session_id":"01a2d1e0-74d3-7355-b670-0a97d01e073e","harness_version":"0.0.36","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","set_model","set_effort"]}
+{"type":"mode_changed","plan_mode":false}
+{"type":"model_changed","model":"scripted/small","effort":"medium"}
+{"type":"models_changed","models":[{"id":"scripted/small","name":"small (scripted)","effort_levels":["off","minimal","low","medium","high"]}]}
+{"type":"title_changed","title":"Remember heron"}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Which word?"}]}
+{"type":"context_usage","used_tokens":108,"window_tokens":200000}
+{"type":"commands_changed","commands":[{"name":"compact","kind":"command","description":"Manually compact the session context","argument_hint":"optional custom instructions"},{"name":"autocompact","kind":"command","description":"Toggle automatic context compaction","argument_hint":"on|off|toggle"},{"name":"export","kind":"command","description":"Export session to an HTML file in the session cwd"},{"name":"session","kind":"command","description":"Show session stats (messages, tokens, cost, session file)"},{"name":"name","kind":"command","description":"Set session display name","argument_hint":"<name>"},{"name":"steering","kind":"command","description":"Get/set pi steering message delivery mode (how queued steering messages are delivered)","argument_hint":"(no args to show) all | one-at-a-time"},{"name":"follow-up","kind":"command","description":"Get/set pi follow-up message delivery mode (how queued follow-up messages are delivered)","argument_hint":"(no args to show) all | one-at-a-time"},{"name":"changelog","kind":"command","description":"Show pi changelog"},{"name":"llama","kind":"command","description":"Manage llama.cpp router models","argument_hint":"optional arguments"},{"name":"mcp","kind":"command","description":"Manage MCP servers: sign in, reconnect, enable or disable, and change exposure","argument_hint":"optional arguments"}]}
+{"type":"assistant_message_started","message_id":"message-1"}
+{"type":"assistant_text_delta","message_id":"message-1","delta":"heron"}
+{"type":"context_usage","used_tokens":205,"window_tokens":200000}
+{"type":"assistant_message_finished","message_id":"message-1"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

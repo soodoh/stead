@@ -5,6 +5,7 @@
 //! border, the conversation's or the page's gutter, the composer's top border, a terminal Pane's
 //! borders or the right panel's edge. That line is heavy and coloured, so it also shows without colours.
 
+mod attachment;
 mod bars;
 mod cards;
 pub mod composer;
@@ -18,7 +19,7 @@ mod full_screen;
 mod highlight;
 mod hyperlink;
 pub(crate) mod item_text;
-mod markdown;
+pub(crate) mod markdown;
 pub(crate) mod motion;
 mod new_thread;
 pub mod outline;

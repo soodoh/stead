@@ -241,6 +241,8 @@ pub(crate) enum PickerKind {
     Files,
     /// Harness profile picker opened from the usage-limit banner's Switch profile action.
     Profiles,
+    /// File picker opened when pressing Enter on a block with multiple openable files.
+    OpenableFiles,
 }
 
 /// A row of a picker.
@@ -269,6 +271,8 @@ pub(crate) enum Choice {
     File(usize),
     /// A Harness profile slug.
     Profile(String),
+    /// An openable file at this index in [`App::picked_files`].
+    OpenableFile(usize),
 }
 
 /// Which filter chip of the Command Palette's Thread search is selected or clicked.
@@ -776,6 +780,12 @@ impl ViewState<'_> {
                     (Choice::Profile(profile.slug.clone()), label)
                 })
                 .collect(),
+            PickerKind::OpenableFiles => self
+                .picked_files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| (Choice::OpenableFile(index), file.label.clone()))
+                .collect(),
         };
         matching(choices, query)
     }
@@ -801,6 +811,7 @@ impl App {
             PickerKind::Commands
             | PickerKind::Files
             | PickerKind::Profiles
+            | PickerKind::OpenableFiles
             | PickerKind::NewThreadProjects
             | PickerKind::Environments
             | PickerKind::Workspaces
@@ -811,6 +822,12 @@ impl App {
             query: String::new(),
             selected,
         });
+    }
+
+    /// Opens a picker listing the openable files of the block at the cursor.
+    pub(super) fn open_files_picker(&mut self, files: Vec<super::OpenableFile>) {
+        self.picked_files = files;
+        self.open_picker(PickerKind::OpenableFiles);
     }
 
     /// Opens the fuzzy file picker for the open Thread's Project directory or Worktree.
@@ -852,6 +869,7 @@ impl App {
     pub(super) fn close_popup(&mut self) {
         self.command_palette.reset();
         self.picker_environment = None;
+        self.picked_files.clear();
         self.popup = None;
         self.pending = Default::default();
     }
@@ -1253,6 +1271,13 @@ impl App {
                 .map(|m| m.path.clone()),
             _ => None,
         };
+        let openable_file = match &choice {
+            Choice::OpenableFile(index) => self
+                .picked_files
+                .get(*index)
+                .map(|file| file.target.clone()),
+            _ => None,
+        };
         let line = match &self.popup {
             Some(Popup::Picker {
                 kind: PickerKind::Files,
@@ -1295,6 +1320,10 @@ impl App {
             Choice::SearchHit(_) => hit.map_or_else(Vec::new, |hit| self.open_search_hit(hit)),
             Choice::File(_) => file.map_or_else(Vec::new, |path| self.open_picked_file(path, line)),
             Choice::Profile(slug) => self.switch_profile(slug),
+            Choice::OpenableFile(_) => openable_file
+                .map(|target| self.open_file(target))
+                .into_iter()
+                .collect(),
         }
     }
 

@@ -1,0 +1,32 @@
+{"type":"session_started","session_id":"0003070e-46b6-4954-af36-beb1ce0b96f9","harness_version":"1.6.4","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","plan_mode","set_model","set_effort","stop_ends_background_work","fork","system_prompt"]}
+{"type":"mode_changed","access_level":"supervised","plan_mode":false}
+{"type":"model_changed","model":"gemini-4-neon","effort":"high"}
+{"type":"commands_changed","commands":[{"name":"goal","kind":"command","description":"Run until the specified goal is completely finished."},{"name":"compact","kind":"command","description":"Compact the conversation now (summarize history to free up the context window)."},{"name":"schedule","kind":"command","description":"Run an instruction on a recurring schedule or as a one-time timer."},{"name":"browser","kind":"command","description":"Invoke a browser agent for web tasks."},{"name":"plan","kind":"command","description":"Plan carefully before executing a task."},{"name":"grill-me","kind":"command","description":"Interview me to align on a plan."},{"name":"learn","kind":"command","description":"Reflect on recent successes or corrections to capture reusable skills or rules."},{"name":"agy-customizations","kind":"command","description":"Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers."},{"name":"antigravity-guide","kind":"command","description":"Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, releases, or customizations—including short names (\"Neon\", \"Helium\", \"Carbon\", \"Hydrogen\", \"Argon\", \"Orchestrator\") when asking about models or plans, not unrelated products like Neon Postgres."},{"name":"run-workflow","kind":"command","description":"How to write and run a dynamic workflow script with the `run_workflow` tool: a Python script that orchestrates many agents with `agent`, `parallel`, `pipeline`, and `phase`. Use when a task splits into many independent or staged pieces of agent work (fan out over files, modules, bugs, or review angles, then aggregate), or when the user asks for a workflow. Don't use for a single delegated task (use a subagent) or for legacy workflow files (see migrate-workflows)."},{"name":"swarm","kind":"command","description":"(Preview & Quota Heavy) Run a swarm: several agents working in parallel on one task, each in its own conversation, collaborating through a shared message board. Use when the work splits into pieces that can be done at the same time, or when a second pair of eyes should check the first pair's work."},{"name":"usage","kind":"command","description":"Show session token usage and account quota"}]}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run echo hi and reply"}]}
+{"type":"context_usage","used_tokens":0,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"reasoning_started","reasoning_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"reasoning_delta","reasoning_id":"step-1","delta":"Let me run echo hi."}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"reasoning_finished","reasoning_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_message_started","message_id":"step-1"}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_text_delta","message_id":"step-1","delta":"Running."}
+{"type":"context_usage","used_tokens":105,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"1"},"type":"assistant_message_finished","message_id":"step-1"}
+{"type":"tool_call_started","call_id":"00000000-0000-4000-8000-000000000001","tool_name":"run_command","tool_kind":"command","input":{"CommandLine":"echo hi","WaitMsBeforeAsync":5000,"toolSummary":"Echo greeting"},"title":"echo hi"}
+{"type":"approval_requested","request_id":"cmd-1-1","call_id":"00000000-0000-4000-8000-000000000001","title":"echo hi","input":{"CommandLine":"echo hi","WaitMsBeforeAsync":5000,"toolSummary":"Echo greeting"},"options":[{"id":"allow","kind":"allow_once","label":"Allow"},{"id":"deny","kind":"deny_once","label":"Deny"}]}
+{"type":"tool_output_delta","call_id":"00000000-0000-4000-8000-000000000001","delta":"Command exited with code 0.\n\nCommand output:\nhi\r\n"}
+{"type":"tool_call_finished","call_id":"00000000-0000-4000-8000-000000000001","status":"completed","result":{"output":"Command exited with code 0.\n\nCommand output:\nhi\r\n","exit_code":0}}
+{"anchor":{"kind":"agy_step_index","value":"3"},"type":"assistant_message_started","message_id":"step-3"}
+{"anchor":{"kind":"agy_step_index","value":"3"},"type":"assistant_text_delta","message_id":"step-3","delta":"\n\nFirst done."}
+{"type":"context_usage","used_tokens":205,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"3"},"type":"assistant_message_finished","message_id":"step-3"}
+{"type":"turn_usage","input_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":10,"model":"gemini-4-neon"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with ok"}]}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"assistant_message_started","message_id":"step-5"}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"assistant_text_delta","message_id":"step-5","delta":"ok"}
+{"type":"context_usage","used_tokens":305,"window_tokens":1048576}
+{"anchor":{"kind":"agy_step_index","value":"5"},"type":"assistant_message_finished","message_id":"step-5"}
+{"type":"turn_usage","input_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":5,"model":"gemini-4-neon"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

@@ -39,6 +39,11 @@ export {
 export { fold, foldEntries, itemsFromSnapshot } from "./fold.ts";
 export * from "./generated/protocol.ts";
 export {
+	createInMemoryTransport,
+	InMemorySteadyEnd,
+	type InMemoryTransport,
+} from "./memory-transport.ts";
+export {
 	type BackoffConfig,
 	type ClientAuth,
 	type ClientConfig,
