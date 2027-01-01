@@ -1,5 +1,5 @@
-//! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what it
-//! recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `cargo xtask record-harness [--bin <path>] <harness> <scenario>`: runs a real Harness and commits
+//! what it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
 //! Claude's `session` scenario commits what it stored instead, for the session reader, under
 //! `fixtures/claude-sessions/<version>/home/`.
@@ -12,7 +12,9 @@
 //! - `gemini` has no adapter of its own, only a session reader, so the session files it leaves
 //!   are kept (see [`gemini`]).
 //! - `opencode` is recorded from its database, in `record_opencode.rs`.
+//! - `pi` is driven through its adapter against a scripted model, in `record_pi.rs`.
 //!
+//! Pass `--bin <path>` to run an explicit executable instead of looking the Harness up on `PATH`.
 //! Recording Claude spends real tokens, on a cheap model, with the user's own login. Its
 //! version must be in `ClaudeAdapter::tested_versions`; any other is refused before anything
 //! is recorded. Recording Gemini CLI's `session` scenario spends them too, with the user's API key.
@@ -42,6 +44,7 @@ use uuid::Uuid;
 use crate::record_codex;
 use crate::record_copilot;
 use crate::record_opencode;
+use crate::record_pi;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -172,7 +175,7 @@ const fn turn(prompt: &'static str) -> Turn {
 }
 
 /// A red square of 32 by 32 pixels.
-const RED_PNG: &[u8] =
+pub(crate) const RED_PNG: &[u8] =
     b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00 \x00\x00\x00 \x08\x02\x00\
     \x00\x00\xfc\x18\xed\xa3\x00\x00\x00'IDATx\xda\xed\xcd\xb1\x09\x00\x00\x08\xc0\xb0\
     \xfe\xff\xb4^\xe1 \x04\xb2\xa7\xa9S\x09\x04\x02\x81@ \x10\x08\x04\x82/\xc1\x022\xc3\
@@ -767,29 +770,42 @@ pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 /// How long Claude must be silent between Turns to show that it starts none by itself.
 const IDLE_LIMIT: Duration = Duration::from_secs(8);
 
-pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
+pub fn run(root: &Path, harness: &str, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
+    let bin = bin.map(resolve_bin).transpose()?;
+    let bin = bin.as_deref();
     match harness {
-        "claude" => run_claude(root, scenario),
-        "codex" => record_codex::run(root, scenario),
-        "copilot" => record_copilot::run(root, scenario),
-        "gemini" => gemini::run(root, scenario),
-        "opencode" => record_opencode::run(root, scenario),
+        "claude" => run_claude(root, scenario, bin),
+        "codex" => record_codex::run(root, scenario, bin),
+        "copilot" => record_copilot::run(root, scenario, bin),
+        "gemini" => gemini::run(root, scenario, bin),
+        "opencode" => record_opencode::run(root, scenario, bin),
+        "pi" => record_pi::run(root, scenario, bin),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, codex, copilot, gemini, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, gemini, opencode, pi"
         )),
     }
 }
 
+/// Resolves a relative path that contains a directory separator against the caller's working
+/// directory so launches that run under a scratch `cwd` still find it. Bare names keep `PATH`
+/// lookup semantics.
+fn resolve_bin(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() || path.components().count() <= 1 {
+        return Ok(path.to_owned());
+    }
+    std::path::absolute(path).map_err(|err| format!("{}: {err}", path.display()))
+}
+
 /// A new directory for one recording, resolved because Harnesses report resolved paths, which
 /// differ where the temporary directory is a link.
-fn scratch_dir() -> Result<PathBuf, String> {
+pub(crate) fn scratch_dir() -> Result<PathBuf, String> {
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&scratch)
         .and_then(|()| scratch.canonicalize())
         .map_err(|err| format!("{}: {err}", scratch.display()))
 }
 
-fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
+fn run_claude(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
         .iter()
@@ -798,7 +814,7 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
             let known: Vec<&str> = known().collect();
             format!("unknown scenario {scenario:?}; known: {}", known.join(", "))
         })?;
-    let version = harness_version("claude")?;
+    let version = harness_version(bin.unwrap_or_else(|| Path::new("claude")))?;
     let tested = ClaudeAdapter::new(NativeSessionId::new("unused")).tested_versions();
     check_claude_version(&version, &tested, scenario.name)?;
 
@@ -809,7 +825,7 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
     for (name, contents) in scenario.files {
         std::fs::write(work.join(name), contents).map_err(io)?;
     }
-    let recorded = record(scenario, &work);
+    let recorded = record(scenario, &work, bin);
     let session = scenario.keeps_session.then(|| session_files(&work));
     forget_sessions(&work);
     // Best effort: a leftover temporary directory is harmless.
@@ -925,18 +941,18 @@ fn pin_session(root: &Path, version: &str, files: &[(String, String)]) -> Result
 }
 
 /// The version `<binary> --version` reports, such as `2.1.348`.
-fn harness_version(binary: &str) -> Result<String, String> {
+pub(crate) fn harness_version(binary: &Path) -> Result<String, String> {
     let output = Process::new(binary)
         .arg("--version")
         .output()
-        .map_err(|err| format!("{binary} --version: {err}"))?;
+        .map_err(|err| format!("{} --version: {err}", binary.display()))?;
     let printed = String::from_utf8_lossy(&output.stdout);
     printed
         .split_whitespace()
         .next()
         .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
-        .ok_or_else(|| format!("{binary} --version printed {printed:?}"))
+        .ok_or_else(|| format!("{} --version printed {printed:?}", binary.display()))
 }
 
 /// Refuses to record with a Claude version outside `ClaudeAdapter`'s tested range.
@@ -954,8 +970,9 @@ fn check_claude_version(
         let target = max.as_ref().unwrap_or(min);
         message.push_str(&format!(
             "\nRun with a tested version: \
-             PATH=\"$(mise where aqua:anthropics/claude-code@{target}):$PATH\" \
-             cargo xtask record-harness claude {scenario}\
+             cargo xtask record-harness \
+             --bin \"$(mise where aqua:anthropics/claude-code@{target})/claude\" \
+             claude {scenario}\
              \nIf it is missing, install it with: \
              mise install aqua:anthropics/claude-code@{target}"
         ));
@@ -968,13 +985,14 @@ fn check_claude_version(
 }
 
 /// Runs the scenario's processes and returns the unscrubbed transcript.
-fn record(scenario: &Scenario, work: &Path) -> Result<String, String> {
+fn record(scenario: &Scenario, work: &Path, bin: Option<&Path>) -> Result<String, String> {
     let mut session_id = NativeSessionId::new(Uuid::new_v4().to_string());
     let mut transcript = String::new();
     let mut commands = 0;
     for (number, turns) in scenario.processes.iter().enumerate() {
         let resume = number > 0;
-        let mut process = Recording::start(scenario, work, &session_id, resume, &mut transcript)?;
+        let mut process =
+            Recording::start(scenario, work, bin, &session_id, resume, &mut transcript)?;
         for turn in *turns {
             process.turn(turn, &mut commands)?;
         }
@@ -1007,6 +1025,7 @@ impl<'a> Recording<'a> {
     fn start(
         scenario: &Scenario,
         work: &Path,
+        bin: Option<&Path>,
         session_id: &NativeSessionId,
         resume: bool,
         transcript: &'a mut String,
@@ -1035,7 +1054,8 @@ impl<'a> Recording<'a> {
             .headless_launch_spec(&request)
             .map_err(|err| err.to_string())?;
 
-        let mut command = Process::new(&spec.binary);
+        let binary = bin.unwrap_or(&spec.binary);
+        let mut command = Process::new(binary);
         // A Claude session this runs inside of must not leak into the recorded one. This comes
         // first, because the launch sets such variables too.
         for (name, _) in std::env::vars_os() {
@@ -1051,7 +1071,7 @@ impl<'a> Recording<'a> {
             .stdout(Stdio::piped());
         let mut child = command
             .spawn()
-            .map_err(|err| format!("{}: {err}", spec.binary.display()))?;
+            .map_err(|err| format!("{}: {err}", binary.display()))?;
         let stdin = child.stdin.take();
         let output = child.stdout.take().expect("stdout is piped");
         let (sender, stdout) = channel();
@@ -1519,7 +1539,7 @@ impl Answer {
     }
 }
 
-fn push(transcript: &mut String, kind: &str, value: &str) {
+pub(crate) fn push(transcript: &mut String, kind: &str, value: &str) {
     transcript.push_str(&format!("{{\"{kind}\":{value}}}\n"));
 }
 
@@ -1699,11 +1719,13 @@ mod tests {
             assert!(err.contains("1.0.1 to 1.0.3"), "{err}");
             assert!(
                 err.contains(
-                    "PATH=\"$(mise where aqua:anthropics/claude-code@1.0.3):$PATH\" \
-                     cargo xtask record-harness claude streaming"
+                    "cargo xtask record-harness \
+                     --bin \"$(mise where aqua:anthropics/claude-code@1.0.3)/claude\" \
+                     claude streaming"
                 ),
                 "{err}"
             );
+            assert!(!err.contains("PATH="), "{err}");
             assert!(
                 err.contains("mise install aqua:anthropics/claude-code@1.0.3"),
                 "{err}"
@@ -1711,5 +1733,49 @@ mod tests {
             assert!(err.contains("tested_versions"), "{err}");
             assert!(err.contains("re-record every scenario"), "{err}");
         }
+    }
+
+    #[test]
+    fn harness_version_invokes_an_explicit_path_even_when_path_holds_another_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("stead-xtask-ver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `sh` is already on PATH and does not report 2.1.348 for `--version`.
+        let fake_sh = dir.join("sh");
+        std::fs::write(
+            &fake_sh,
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"2.1.348 (Claude Code)\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let version = super::harness_version(&fake_sh);
+        let missing = dir.join("missing");
+        let missing_err = super::harness_version(&missing).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(version, Ok("2.1.348".to_owned()));
+        assert!(
+            missing_err.contains(&missing.display().to_string()),
+            "{missing_err}"
+        );
+    }
+
+    #[test]
+    fn resolve_bin_anchors_relative_paths_with_separators_only() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            super::resolve_bin(Path::new("claude")).unwrap(),
+            Path::new("claude")
+        );
+        assert_eq!(
+            super::resolve_bin(Path::new("/opt/claude/bin/claude")).unwrap(),
+            Path::new("/opt/claude/bin/claude")
+        );
+        assert_eq!(
+            super::resolve_bin(Path::new("./bin/claude")).unwrap(),
+            cwd.join("bin/claude")
+        );
     }
 }

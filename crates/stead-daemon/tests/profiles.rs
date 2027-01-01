@@ -13,6 +13,7 @@ use std::time::Duration;
 use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, says, session_after, shape, turns,
 };
+use common::diagnostics::{WaitForNoProcess, describe_pid};
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};
@@ -792,8 +793,9 @@ impl Scripted {
 
     /// Changes `answers` for every process launched from here on.
     fn script(&self, answers: &str) {
+        let log_launch = common::sh_log_launch("", "$0.launches");
         let script = format!(
-            r#"echo "$*" >> "$0.launches"
+            r#"{log_launch}
             say() {{ printf '%s\n' "$1"; }}
             while IFS= read -r line; do
                 printf '%s\n' "$line" >> "$0.stdin"
@@ -1446,34 +1448,6 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     assert_eq!(agent.sent("session/new").len(), 1);
 }
 
-/// Describes a holder pid's liveness (and Linux `/proc/<pid>/stat` state) for timeout diagnostics.
-fn describe_pid(pid: Option<u32>) -> String {
-    let Some(pid) = pid else {
-        return "none".to_owned();
-    };
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return format!("{pid} (out of range)");
-    };
-    // SAFETY: `kill(pid, 0)` only probes liveness and delivers no signal.
-    let probe = if unsafe { libc::kill(raw_pid, 0) } == 0 {
-        "alive".to_owned()
-    } else {
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EPERM) => "alive (eperm)".to_owned(),
-            Some(libc::ESRCH) => "dead".to_owned(),
-            other => format!("kill_errno={other:?}"),
-        }
-    };
-    #[cfg(target_os = "linux")]
-    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-        && let Some(rparen) = stat.rfind(')')
-        && let Some(state) = stat[rparen + 1..].trim_start().chars().next()
-    {
-        return format!("{pid} ({probe}, stat={state})");
-    }
-    format!("{pid} ({probe})")
-}
-
 /// Captures cheap Steady, Thread, holder, and fake-harness state when waiting for a scripted `pi`
 /// process to exit times out.
 fn pi_switch_timeout_details(
@@ -1490,7 +1464,7 @@ fn pi_switch_timeout_details(
         for holder in all_holders {
             let _ = writeln!(
                 db_out,
-                "    id={} owner={:?} state={:?} pid={} protocol={:?} cursor={} socket_exists={} spool_exists={}",
+                "    id={} owner={:?} state={:?} {} protocol={:?} cursor={} socket_exists={} spool_exists={}",
                 holder.id,
                 holder.owner,
                 holder.state,

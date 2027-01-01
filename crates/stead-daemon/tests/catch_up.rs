@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
+use common::diagnostics::WaitForNoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, PATIENCE, wait_for};
 use serde_json::{Value, json};
@@ -208,12 +209,6 @@ fn pi_tool_result(id: &str, parent: &str, call_id: &str, text: &str) -> Value {
     })
 }
 
-fn wait_for_no_process(home: &Home) {
-    wait_for("the stale process to exit", || {
-        home.holder_sockets().is_empty().then_some(())
-    });
-}
-
 fn anchor_of(items: &[Item], predicate: impl Fn(&ItemKind) -> bool) -> String {
     items
         .iter()
@@ -412,7 +407,7 @@ fn external_turns_are_detected_on_view_open_and_replace_a_stale_headless_process
     }
 
     // The stale headless process is replaced immediately even before another Turn is sent.
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
 
     // Opening another View with no further external writes does not duplicate anything.
     let (second_viewer, _) = home.connect();
@@ -503,7 +498,7 @@ fn a_session_moved_by_another_program_is_not_followed() {
     let claude_thread = Follower::of_a_new_thread(&home);
     claude_thread.send("First");
     let c1 = claude_thread.wait_for_turns(1);
-    wait_for_no_process(&home);
+    home.wait_for_no_process();
     let c_session = session_after(&claude.launches()[0].1, "--session-id").unwrap();
     let u1 = anchor_of(&c1, |k| matches!(k, ItemKind::UserMessage { .. }));
     let a1 = anchor_of(&c1, |k| matches!(k, ItemKind::AssistantMessage { .. }));
@@ -627,7 +622,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         let after_1 = thread.wait_for_turns(1);
         thread.send("Second");
         let after_2 = thread.wait_for_turns(2);
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
 
         let session_id = session_after(&claude.launches()[0].1, "--session-id").unwrap();
         let u1 = anchor_of(&after_1, |k| matches!(k, ItemKind::UserMessage { .. }));
@@ -651,7 +646,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         claude.script(&after_cut);
         thread.send("From a1");
         let after_3 = thread.wait_for_turns(3);
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
 
         let launches = claude.launches();
         assert_eq!(
@@ -782,7 +777,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         let after_1 = thread.wait_for_turns(1);
         thread.send("Second");
         let after_2 = thread.wait_for_turns(2);
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
 
         let session_id = session_after(&claude.launches()[0].1, "--session-id").unwrap();
         let u1 = anchor_of(&after_1, |k| matches!(k, ItemKind::UserMessage { .. }));
@@ -856,7 +851,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
         let after_1 = thread.wait_for_turns(1);
         thread.send("Second");
         let after_2 = thread.wait_for_turns(2);
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
 
         let session_id = session_after(&claude.launches()[0].1, "--session-id").unwrap();
         let u1 = anchor_of(&after_1, |k| matches!(k, ItemKind::UserMessage { .. }));
@@ -942,7 +937,7 @@ fn external_turns_added_while_a_claude_rewind_cut_is_pending_are_imported_and_ne
                 "completed",
             ]
         );
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
 
         // The next Turn must launch WITHOUT `--resume-session-at`: the dying adapter must not have
         // re-armed the pending Rewind cut.
@@ -1063,9 +1058,10 @@ fn a_live_harness_self_started_turn_records_live_and_updates_last_anchor() {
     let transcript_dir = user_home(&home).join(".claude/projects/-work");
     // A minimal scripted Claude process that completes Turn 1, then starts Turn 2 on its own
     // (simulating finished Background work) and writes both Turns to Claude's JSONL transcript.
+    let log_launch = common::sh_log_launch("", &launches_log.display().to_string());
     let script = format!(
         r#"
-echo "$*" >> "{launches}"
+{log_launch}
 case " $* " in
     *" --mcp-config "*)
         if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then
@@ -1116,7 +1112,6 @@ while IFS= read -r line; do
     esac
 done
 "#,
-        launches = launches_log.display(),
         dir = transcript_dir.display(),
         steady = env!("CARGO_BIN_EXE_steady"),
     );
@@ -1295,7 +1290,7 @@ fn truncated_session_and_migrated_database_catch_up_cleanly() {
         let after_1 = thread.wait_for_turns(1);
         thread.send("Second");
         thread.wait_for_turns(2);
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
 
         let session_id = session_after(&claude.launches()[0].1, "--session-id").unwrap();
         let u1 = anchor_of(&after_1, |k| matches!(k, ItemKind::UserMessage { .. }));
@@ -1456,10 +1451,11 @@ fn lose_background_work_to_an_external_writer(is_found_by_message: bool) {
         r#"[{"task_id":"bg-1","task_type":"local_bash","description":"cargo watch"}]"#,
     )
     .unwrap();
+    let log_launch = common::sh_log_launch("$PPID", &launches_file.display().to_string());
     let script = format!(
         r#"
 trap 'exit 143' TERM
-echo "$PPID $*" >> "{launches}"
+{log_launch}
 session_id="s-ext"
 prev=""
 for arg in "$@"; do
@@ -1496,7 +1492,6 @@ while IFS= read -r line; do
     esac
 done
 "#,
-        launches = launches_file.display(),
         stdin = stdin_file.display(),
         tasks = tasks_file.display(),
     );
@@ -1536,7 +1531,7 @@ done
     } else {
         let (viewer, _) = home.connect();
         let _viewed = Follower::follow(viewer, thread.thread_id.clone()).wait_for_turns(2);
-        wait_for_no_process(&home);
+        home.wait_for_no_process();
     }
 
     let items = thread.wait_until("lost-work notice after external catch-up", |items| {

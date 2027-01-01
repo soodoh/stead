@@ -1172,6 +1172,11 @@ fn the_context_is_counted_after_each_response_and_after_compacting() {
         "compact_metadata": {"trigger": "manual", "pre_tokens": 1557, "post_tokens": 784}});
     let events = after(&mut restart(&adapter), &[boundary]);
     assert_eq!(contexts(&events), [(784, Some(200_000))]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Compacted))
+    );
 }
 
 #[test]

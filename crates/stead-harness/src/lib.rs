@@ -6,6 +6,7 @@
 //! - [`event`]: Normalized Harness events, Subagent scopes, and Harness-native anchors.
 //! - [`command`]: Steady-assigned commands and content blocks.
 //! - [`request`]: Approval requests and questions, and their answers.
+//! - [`instructions`]: Stead's fixed instructions text and prompt-block helpers.
 //! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, sign-in
 //!   TUIs, one-shot text generation and probes.
 //! - [`model_option`]: The switches and choices that a Harness offers for some of its models.
@@ -49,6 +50,7 @@ pub mod event;
 pub mod fake;
 pub mod gemini;
 mod id;
+pub mod instructions;
 mod jsonl;
 pub mod launch;
 pub mod model_option;

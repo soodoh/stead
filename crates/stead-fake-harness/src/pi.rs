@@ -139,20 +139,22 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         }))
     }
 
-    fn maybe_probe_stead_mcp(&mut self) {
+    fn maybe_probe_stead_mcp(&mut self) -> Result<(), RunError> {
         if self.probed_stead_mcp
             || self.scenario.skip_mcp_tools_list
             || self.scenario.pi.mcp_rejected.is_some()
         {
-            return;
+            return Ok(());
         }
         if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
             && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
                 || self.env.contains_key("STEAD_HOLDER_SOCKET"))
         {
             self.probed_stead_mcp = true;
-            let _ = mcp::probe_tools_list(&cfg, self.env);
+            mcp::probe_tools_list(&cfg, self.env)
+                .map_err(|err| RunError::Mcp(format!("failed to probe stead MCP server: {err}")))?;
         }
+        Ok(())
     }
 
     fn record_message_entry(
@@ -298,7 +300,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     }
 
     fn handle_get_state(&mut self, id: &str) -> Result<(), RunError> {
-        self.maybe_probe_stead_mcp();
+        self.maybe_probe_stead_mcp()?;
         // The Stead pi extension reports the session and version before get_state returns.
         self.emit_session_report()?;
         let pending = self.steering_queue.len() + self.follow_up_queue.len();
@@ -1032,6 +1034,15 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 }
                 Action::McpCall(spec) => {
                     self.run_mcp_call(spec, turn)?;
+                }
+                Action::Compact { .. } => {
+                    self.write_json(&json!({ "type": "compaction_start", "reason": "manual" }))?;
+                    self.write_json(&json!({
+                        "type": "compaction_end",
+                        "reason": "manual",
+                        "aborted": false,
+                        "willRetry": false,
+                    }))?;
                 }
                 Action::RawJson { value } => self.write_json(value)?,
                 Action::Stderr { text } => {

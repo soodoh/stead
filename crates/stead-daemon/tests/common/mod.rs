@@ -2,11 +2,11 @@
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 pub mod claude;
+pub mod diagnostics;
 pub mod pi;
 pub mod process;
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -132,63 +132,6 @@ impl Home {
         files_in(&self.holder_sockets_dir())
     }
 
-    /// Waits until no Harness runs on this home.
-    #[track_caller]
-    pub fn wait_for_no_process(&self) {
-        self.wait_for_no_process_inner(None, String::new);
-    }
-
-    /// Waits until no Harness runs on this home, reporting `context`, remaining holder sockets
-    /// and spools, and `details` if the wait times out.
-    #[track_caller]
-    pub fn wait_for_no_process_with(&self, context: &str, details: impl FnOnce() -> String) {
-        self.wait_for_no_process_inner(Some(context), details);
-    }
-
-    #[track_caller]
-    fn wait_for_no_process_inner(&self, context: Option<&str>, details: impl FnOnce() -> String) {
-        let start = Instant::now();
-        wait_for_or(
-            || self.holder_sockets().is_empty().then_some(()),
-            || self.no_process_timeout_message(context, start.elapsed(), &details()),
-        );
-    }
-
-    fn no_process_timeout_message(
-        &self,
-        context: Option<&str>,
-        elapsed: Duration,
-        details: &str,
-    ) -> String {
-        let mut out =
-            format!("the end of the process never came (elapsed={elapsed:?}, timeout={PATIENCE:?}");
-        if let Some(context) = context {
-            let _ = write!(out, ", context={context}");
-        }
-        let _ = writeln!(out, ")");
-        write_diagnostic_dir(
-            &mut out,
-            "holder sockets",
-            &self.holder_sockets_dir(),
-            self.holder_sockets(),
-            describe_socket,
-        );
-        write_diagnostic_dir(
-            &mut out,
-            "holder spools",
-            &self.spools_dir(),
-            self.spools(),
-            describe_spool,
-        );
-        if !details.is_empty() {
-            let _ = write!(out, "{details}");
-            if !details.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out
-    }
-
     /// The spools of the holders on this home.
     pub fn spools(&self) -> Vec<PathBuf> {
         files_in(&self.spools_dir())
@@ -279,45 +222,31 @@ pub fn write_script(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Pure POSIX `sh` snippet that appends one newline-flattened launch line (`prefix` + args) to
+/// `target`, so multi-line arguments such as `--append-system-prompt` stay on a single line.
+pub fn sh_log_launch(prefix: &str, target: &str) -> String {
+    format!(
+        r#"_nl="
+"
+_s="{prefix}"
+for _a in "$@"; do
+    while :; do
+        case "$_a" in
+            *"$_nl"*) _a="${{_a%%"$_nl"*}} ${{_a#*"$_nl"}}" ;;
+            *) break ;;
+        esac
+    done
+    _s="${{_s:+$_s }}$_a"
+done
+printf '%s\n' "$_s" >> "{target}""#
+    )
+}
+
 fn files_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     entries.map(|entry| entry.unwrap().path()).collect()
-}
-
-fn write_diagnostic_dir(
-    out: &mut String,
-    label: &str,
-    dir: &Path,
-    mut entries: Vec<PathBuf>,
-    describe: impl Fn(&Path) -> String,
-) {
-    entries.sort();
-    let _ = write!(out, "  {label} {}:", dir.display());
-    if entries.is_empty() {
-        let _ = writeln!(out, " []");
-        return;
-    }
-    let _ = writeln!(out);
-    for entry in &entries {
-        let _ = writeln!(out, "    {}", describe(entry));
-    }
-}
-
-fn describe_socket(path: &Path) -> String {
-    let probe = match UnixStream::connect(path) {
-        Ok(_) => "accepting".to_owned(),
-        Err(err) => format!("connect_err={:?}", err.kind()),
-    };
-    format!("{} ({probe})", path.display())
-}
-
-fn describe_spool(path: &Path) -> String {
-    match fs::metadata(path) {
-        Ok(meta) => format!("{} ({} bytes)", path.display(), meta.len()),
-        Err(err) => format!("{} (metadata_err={:?})", path.display(), err.kind()),
-    }
 }
 
 /// Kills a holder's child and acknowledges its exit, and returns once that has ended the

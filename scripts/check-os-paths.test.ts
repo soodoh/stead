@@ -116,13 +116,32 @@ test("a file without markers passes", () => {
 	expect(check({ sources: { "crates/a/src/lib.rs": source } })).toEqual([]);
 });
 
-test("only Rust files under crates/ need listing", () => {
+test("only Rust files under crates/ and xtask/ need listing", () => {
 	expect(
 		check({
 			sources: {
-				"xtask/src/main.rs": "use std::process::Command;",
+				"other/src/main.rs": "use std::process::Command;",
 				"crates/a/README.md": "libc::kill",
+				"xtask/README.md": "libc::kill",
 			},
+		}),
+	).toEqual([]);
+});
+
+test("Rust files under xtask/ follow the same listing and exemption rules", () => {
+	const sources = {
+		"xtask/src/record.rs": "use std::process::Command;",
+		"xtask/src/main.rs": "use std::process::Command;",
+	};
+	expect(check({ sources })).toEqual([
+		expect.stringContaining("xtask/src/record.rs: uses std::process::Command"),
+		expect.stringContaining("xtask/src/main.rs: uses std::process::Command"),
+	]);
+	expect(
+		check({
+			listed: ["xtask/src/record.rs"],
+			sources,
+			exemptions: { "xtask/src/main.rs": "runs cargo metadata" },
 		}),
 	).toEqual([]);
 });

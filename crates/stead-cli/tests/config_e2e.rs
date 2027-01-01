@@ -382,4 +382,15 @@ fn the_settings_view_edits_and_follows_the_file_of_a_real_steady() {
     );
     let names = stdout(&run(stead(&e2e, &["secret", "list"]), 0));
     assert_eq!(names, "profiles.agy.api_key\n");
+
+    // Stead's instructions show beside their toggle and turn off cleanly against a real Steady.
+    go_to(&mut driver, "instructions.stead");
+    wait_until_shown(&mut driver, "You are running in Stead");
+    driver.key(KeyCode::Enter);
+    wait_until_shown(&mut driver, "Nothing is sent.");
+    assert!(
+        file().contains("[profiles.agy.instructions]\nstead = false"),
+        "{}",
+        file()
+    );
 }

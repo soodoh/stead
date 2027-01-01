@@ -191,9 +191,17 @@ impl Cursors {
             .map(|(_, cursor)| cursor.id.as_str())
     }
 
-    /// Takes note that the session was rewound to a cursor. If its place isn't known, neither is
-    /// what is left, and only what the agent reports from now on counts.
-    pub(super) fn rewound_to(&mut self, cursor_id: &str) {
+    /// Whether `message_id` is still present in the kept conversation timeline.
+    pub(super) fn contains_user_message(&self, message_id: &str) -> bool {
+        self.timeline
+            .iter()
+            .any(|entity| matches!(entity, Entity::UserMessage(id) if id == message_id))
+    }
+
+    /// Takes note that the session was rewound to a cursor, returning whether the cursor's place
+    /// in the timeline was known. If its place isn't known, neither is what is left, and only what
+    /// the agent reports from now on counts.
+    pub(super) fn rewound_to(&mut self, cursor_id: &str) -> bool {
         let cursor = self.cursors.iter().find(|cursor| cursor.id == cursor_id);
         let kept = cursor.and_then(|cursor| self.kept(cursor));
         self.timeline.truncate(kept.unwrap_or(0));
@@ -202,6 +210,7 @@ impl Cursors {
             let is_kept = |place: &Place| timeline.contains(&place.entity);
             cursor.id != cursor_id && cursor.place.as_ref().is_some_and(is_kept)
         });
+        kept.is_some()
     }
 
     /// How much of the timeline comes before a cursor, or `None` when its place isn't known.

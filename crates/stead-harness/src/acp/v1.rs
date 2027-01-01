@@ -12,8 +12,8 @@ use super::modes::{ConfigChange, Setting};
 use super::usage::TokenUsage;
 use super::v2;
 use super::wire::{
-    self, Agent, Change, ConfigOption, ConfigOptionValue, Opened, Outgoing, Permission,
-    PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
+    self, Agent, Change, ConfigOption, ConfigOptionValue, OpenInstructions, Opened, Outgoing,
+    Permission, PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
     ToolCallPatch, ToolCallProgress, Update,
 };
 use crate::blocks::BlockKind;
@@ -23,16 +23,23 @@ use crate::launch::McpServerSpec;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
-pub(super) fn initialize() -> Outgoing {
+pub(super) fn initialize(request_compaction: bool) -> Outgoing {
     let info = acp::Implementation::new("stead", env!("CARGO_PKG_VERSION")).title("Stead");
     // The default capabilities have neither `fs` nor `terminal`, so that agents use their own
     // tools. Cursors are of no use here: a rewind needs v2, and a fork at one needs message ids
-    // that stay the same.
+    // that stay the same. Generic ACP v1 advertises `session.compaction` so prompt-borne
+    // instructions can be re-sent after a compaction; agy uses `_meta` natively and does not
+    // implement ACP compaction updates.
     let forms = acp::ElicitationFormCapabilities::new();
-    let capabilities = acp::ClientCapabilities::new()
+    let mut capabilities = acp::ClientCapabilities::new()
         .elicitation(acp::ElicitationCapabilities::new().form(forms))
         .plan(acp::PlanCapabilities::new())
         .subagents(acp::SubagentCapabilities::new());
+    if request_compaction {
+        capabilities = capabilities.session(
+            acp::ClientSessionCapabilities::new().compaction(acp::CompactionCapabilities::new()),
+        );
+    }
     let request = acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_info(info)
         .client_capabilities(capabilities);
@@ -90,21 +97,62 @@ fn to_mcp_server(spec: &McpServerSpec) -> acp::McpServer {
     )
 }
 
-pub(super) fn open(cwd: &Path, setup: &Setup<'_>, mcp_server: Option<&McpServerSpec>) -> Outgoing {
+fn open_system_prompt(instructions: Option<OpenInstructions<'_>>) -> Option<acp::SystemPrompt> {
+    match instructions {
+        Some(OpenInstructions::Acp(text)) => {
+            Some(acp::SystemPrompt::new(vec![acp::ContentBlock::from(
+                text.to_owned(),
+            )]))
+        }
+        _ => None,
+    }
+}
+
+fn open_agy_meta(instructions: Option<OpenInstructions<'_>>) -> Option<acp::Meta> {
+    match instructions {
+        Some(OpenInstructions::Agy(text)) => {
+            let mut meta = acp::Meta::new();
+            meta.insert(
+                "antigravity".to_owned(),
+                json!({ "systemPrompt": { "append": text } }),
+            );
+            Some(meta)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn open(
+    cwd: &Path,
+    setup: &Setup<'_>,
+    mcp_server: Option<&McpServerSpec>,
+    instructions: Option<OpenInstructions<'_>>,
+) -> Outgoing {
     let mcp_servers: Vec<acp::McpServer> = mcp_server.map(to_mcp_server).into_iter().collect();
+    let system_prompt = open_system_prompt(instructions);
+    let meta = open_agy_meta(instructions);
     match setup {
         Setup::New => Outgoing::new(
             METHODS.session_new,
-            acp::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+            acp::NewSessionRequest::new(cwd)
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt)
+                .meta(meta),
         ),
         Setup::Existing(id, Reopen::Resume) => Outgoing::new(
             METHODS.session_resume,
-            acp::ResumeSessionRequest::new(id.to_string(), cwd).mcp_servers(mcp_servers),
+            acp::ResumeSessionRequest::new(id.to_string(), cwd)
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt)
+                .meta(meta),
         ),
         // Loading always replays the session.
         Setup::Existing(id, Reopen::Load) => Outgoing::new(
             METHODS.session_load,
-            acp::LoadSessionRequest::new(id.to_string(), cwd).mcp_servers(mcp_servers),
+            acp::LoadSessionRequest::new(id.to_string(), cwd)
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt)
+                .meta(meta),
         ),
         Setup::Replayed(id) => Outgoing::new(
             METHODS.session_load,
@@ -114,7 +162,9 @@ pub(super) fn open(cwd: &Path, setup: &Setup<'_>, mcp_server: Option<&McpServerS
             METHODS.session_fork,
             acp::ForkSessionRequest::new(id.to_string(), cwd)
                 .cursor_id(cursor_id.map(|id| acp::CursorId::new(id.to_owned())))
-                .mcp_servers(mcp_servers),
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt)
+                .meta(meta),
         ),
     }
 }
@@ -321,12 +371,20 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
                 .cost
                 .map(|cost| wire::cost(cost.amount, &cost.currency)),
         },
+        acp::SessionUpdate::CompactionUpdate(update) => {
+            if update.status == acp::CompactionStatus::Completed {
+                Update::Compacted {
+                    id: update.compaction_id.to_string(),
+                }
+            } else {
+                Update::Ignored
+            }
+        }
         // Messages between an agent and its Subagents, which have no Harness event.
         acp::SessionUpdate::SessionMessage(_)
         | acp::SessionUpdate::SessionMessageChunk(_)
         // Only for clients that ask for it, which Stead doesn't.
         | acp::SessionUpdate::Notice(_)
-        | acp::SessionUpdate::CompactionUpdate(_)
         | acp::SessionUpdate::CompactionSummaryChunk(_)
         | acp::SessionUpdate::CursorUpdate(_)
         | acp::SessionUpdate::SessionRewound(_) => Update::Ignored,

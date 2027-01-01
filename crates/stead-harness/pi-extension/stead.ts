@@ -38,6 +38,8 @@ const KEY = "stead";
 const FAST_FLAG = "stead-fast";
 /** The CLI flag Steady passes at launch with JSON describing Stead's stdio MCP server. */
 const MCP_FLAG = "stead-mcp";
+/** The CLI flag Steady passes at launch with Stead's instructions text. */
+const INSTRUCTIONS_FLAG = "stead-instructions";
 /** Tool call timeout in seconds for Stead's MCP server (3 minutes; pi defaults to 60 s). */
 const MCP_TIMEOUT_SECONDS = 180;
 /** Anthropic models that support fast mode directly through the Messages API. */
@@ -75,6 +77,7 @@ export default function stead(pi: ExtensionAPI): void {
 	const known = new Set<string>();
 	let fastEnabled = false;
 	let replySpeed: Speed | undefined;
+	let steadInstructions: string | undefined;
 
 	pi.registerFlag(FAST_FLAG, {
 		description: "Enable Anthropic fast mode (used by Stead)",
@@ -85,6 +88,10 @@ export default function stead(pi: ExtensionAPI): void {
 		description: "Inject Stead MCP server JSON (used by Stead)",
 		type: "string",
 	});
+	pi.registerFlag(INSTRUCTIONS_FLAG, {
+		description: "Stead's instructions section text (used by Stead)",
+		type: "string",
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		for (const entry of ctx.sessionManager.getEntries()) {
@@ -93,6 +100,11 @@ export default function stead(pi: ExtensionAPI): void {
 		if (ctx.mode === "rpc") {
 			fastEnabled = pi.getFlag(FAST_FLAG) === true;
 			replySpeed = undefined;
+			const rawInstructions = pi.getFlag(INSTRUCTIONS_FLAG);
+			steadInstructions =
+				typeof rawInstructions === "string" && rawInstructions.length > 0
+					? rawInstructions
+					: undefined;
 			const rawMcp = pi.getFlag(MCP_FLAG);
 			if (typeof rawMcp === "string" && rawMcp.length > 0) {
 				registerSteadMcp(pi, ctx, rawMcp);
@@ -111,6 +123,20 @@ export default function stead(pi: ExtensionAPI): void {
 			pi.registerTool(QUESTION_TOOL);
 			activateQuestionTool(pi);
 		}
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		if (ctx.mode !== "rpc" || steadInstructions === undefined) {
+			return undefined;
+		}
+		if (isRecord(event) && isRecord(event.systemPromptOptions)) {
+			const sections = isRecord(event.systemPromptOptions.sections)
+				? event.systemPromptOptions.sections
+				: {};
+			event.systemPromptOptions.sections = sections;
+			sections[KEY] = steadInstructions;
+		}
+		return undefined;
 	});
 
 	pi.on("model_select", (event, ctx) => {

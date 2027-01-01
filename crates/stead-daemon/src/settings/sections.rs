@@ -725,6 +725,8 @@ pub struct Profile {
     pub usage: ProfileUsage,
     /// MCP servers Stead provides to this profile.
     pub mcp: ProfileMcp,
+    /// What Stead tells the agent.
+    pub instructions: ProfileInstructions,
 }
 
 impl Default for Profile {
@@ -749,6 +751,7 @@ impl Default for Profile {
             auth_method_id: None,
             usage: ProfileUsage::default(),
             mcp: ProfileMcp::default(),
+            instructions: ProfileInstructions::default(),
         }
     }
 }
@@ -770,6 +773,20 @@ pub struct ProfileMcp {
 }
 
 impl Default for ProfileMcp {
+    fn default() -> Self {
+        Self { stead: true }
+    }
+}
+
+/// `[profiles.<slug>.instructions]`: what Stead tells the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProfileInstructions {
+    /// Tell the agent that it runs in Stead, and how to use it.
+    pub stead: bool,
+}
+
+impl Default for ProfileInstructions {
     fn default() -> Self {
         Self { stead: true }
     }

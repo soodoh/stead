@@ -715,15 +715,13 @@ impl ViewState<'_> {
                         .collect()
                 }
             }
-            PickerKind::Projects => self
-                .index
-                .projects()
-                .into_iter()
-                .map(|id| {
-                    let name = self.index.project_name(&id);
-                    (Choice::Project(id), name)
-                })
-                .collect(),
+            PickerKind::Projects => {
+                let entries = self.index.project_entries(&self.loaded.config.sidebar);
+                return pages::projects::picker_rows(&entries, query)
+                    .into_iter()
+                    .map(|entry| Choice::Project(entry.id))
+                    .collect();
+            }
             PickerKind::NewThreadProjects => self
                 .index
                 .projects()

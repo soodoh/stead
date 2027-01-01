@@ -2476,12 +2476,7 @@ impl App {
         }
         if is_new {
             effects.extend(self.leave_thread());
-            if let Some(id) = self.awaited.take() {
-                let composer = std::mem::take(&mut self.composer);
-                if !composer.text().is_empty() {
-                    self.new_composers.insert(id, composer);
-                }
-            }
+            self.stash_awaited_composer();
             self.page_state = PageState::default();
             let active_diff_tab =
                 DiffTab::from_index(self.diff.active_tab).unwrap_or(DiffTab::Turn);
@@ -3275,6 +3270,17 @@ impl App {
         self.await_new_thread_with(directory, None, None)
     }
 
+    /// Stashes the draft text or attachments typed for an in-flight `ThreadCreate` before leaving
+    /// it for another View or new Draft.
+    fn stash_awaited_composer(&mut self) {
+        if let Some(id) = self.awaited.take() {
+            let composer = std::mem::take(&mut self.composer);
+            if !composer.text().is_empty() || !composer.attachments().is_empty() {
+                self.new_composers.insert(id, composer);
+            }
+        }
+    }
+
     /// Asks for a new Thread in `directory` with optional `options` and `workspace` strategy,
     /// leaving the open View for it so anything typed from here on goes to the new Thread.
     pub(super) fn await_new_thread_with(
@@ -3284,6 +3290,7 @@ impl App {
         workspace: Option<Box<WorkspaceStrategy>>,
     ) -> Vec<Effect> {
         let left = self.leave_thread();
+        self.stash_awaited_composer();
         add_before(&mut self.composer, std::mem::take(&mut self.kept));
         self.left_for_new_thread = self.view.take();
         self.selection = None;

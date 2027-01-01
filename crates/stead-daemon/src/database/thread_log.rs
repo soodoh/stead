@@ -300,6 +300,23 @@ pub fn created_seq(
         })
 }
 
+/// The ids of items created at or before `max_seq` in a Thread's log.
+pub fn created_item_ids_up_to(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    max_seq: u64,
+) -> rusqlite::Result<BTreeSet<ItemId>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT entry ->> '$.body.item.id' FROM thread_log
+         WHERE thread_id = ?1 AND seq <= ?2 AND entry ->> '$.body.item.id' IS NOT NULL",
+    )?;
+    statement
+        .query_map(params![thread_id.as_str(), to_sql(max_seq)], |row| {
+            Ok(ItemId::new(row.get::<_, String>(0)?))
+        })?
+        .collect()
+}
+
 /// The item `item_id` of a Thread's log as it is now, if there is one.
 pub fn item(
     connection: &Connection,
