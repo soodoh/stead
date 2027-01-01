@@ -823,18 +823,28 @@ const targets = [daemonLib, steady, holderLib, clientLib, sizeEcho];
 const inlineTests =
 	"fn run() {}\n#[cfg(test)]\nmod tests {\n\t#[test]\n\tfn runs() {}\n}\n";
 
+// The crate roots, whose `mod` declarations give each file its module path.
+const crateRoots: Record<string, string> = {
+	"crates/daemon/src/lib.rs":
+		"mod mcp;\nmod projects;\nmod pure;\nmod plain;\n",
+	"crates/daemon/src/mcp.rs": "pub mod shim;\n",
+	"crates/holder/src/lib.rs": "mod state;\n",
+};
+
 const unitTests = (
 	files: Record<string, string>,
 	osPaths = ["crates/daemon", "crates/holder", "crates/client", "crates/fake"],
 	changed = Object.keys(files),
-) =>
-	selectUnitTests(
+) => {
+	const all: Record<string, string> = { ...crateRoots, ...files };
+	return selectUnitTests(
 		targets,
 		osPaths,
 		changed,
-		(file) => files[file] ?? "",
-		(file) => file in files,
+		(file) => all[file] ?? "",
+		(file) => file in all,
 	);
+};
 
 const lib = (crate: string, module: string) => ({
 	package: crate,
@@ -886,6 +896,27 @@ test("a crate root with a test outside any module selects its whole target", () 
 			"crates/client/src/lib.rs": `#[test]\nfn loose() {}\n${inlineTests}`,
 		}),
 	).toEqual([lib("client", "")]);
+});
+
+test("a module is filtered by the path it is declared at, not its file's", () => {
+	const files = {
+		"crates/holder/src/lib.rs": "mod pty;\n",
+		"crates/holder/src/pty.rs": '#[path = "pty_cases.rs"]\nmod cases;\n',
+		"crates/holder/src/pty_cases.rs": inlineTests,
+	};
+	expect(
+		unitTests(files, undefined, ["crates/holder/src/pty_cases.rs"]),
+	).toEqual([lib("holder", "pty::cases")]);
+});
+
+test("a module that only main.rs declares is in the bin", () => {
+	const files = {
+		"crates/daemon/src/main.rs": "mod cli;\n",
+		"crates/daemon/src/cli.rs": inlineTests,
+	};
+	expect(unitTests(files, undefined, ["crates/daemon/src/cli.rs"])).toEqual([
+		{ package: "daemon", kind: "bin", name: "steady", module: "cli" },
+	]);
 });
 
 test("src files outside os_paths or without tests select nothing", () => {
@@ -1017,6 +1048,14 @@ const ciFiles = {
 	"crates/holder/src/pty.rs":
 		'#[cfg(test)]\n#[path = "pty_cases.rs"]\nmod tests;\n',
 	"crates/holder/src/pty_cases.rs": "#[test]\nfn runs() {}\n",
+	"crates/holder/src/pipe.rs":
+		"#[cfg(all(test, unix))]\n// Real pipes; Unix only.\n#[allow(unused)]\nmod cases;\n",
+	"crates/holder/src/pipe/cases.rs": "#[test]\nfn runs() {}\n",
+	"crates/holder/src/client.rs":
+		'#[cfg(feature = "test-support")]\nmod fixtures;\n',
+	"crates/holder/src/client/fixtures.rs": "#[test]\nfn runs() {}\n",
+	"crates/daemon/src/bin/tool/run.rs": "#[cfg(test)]\nmod tests;\n",
+	"crates/daemon/src/bin/tool/run/tests.rs": "#[test]\nfn runs() {}\n",
 	"crates/pure/src/lib.rs": inlineTests,
 };
 
@@ -1027,6 +1066,8 @@ test("ci.yml runs the stress jobs for an os_paths src file with tests", () => {
 		"crates/holder/src/state.rs",
 		"crates/holder/src/state/tests.rs",
 		"crates/holder/src/pty.rs",
+		"crates/holder/src/pipe.rs",
+		"crates/daemon/src/bin/tool/run.rs",
 		"crates/daemon/tests/hold.rs",
 	]) {
 		expect([file, ciStresses(ciFiles, [file])]).toEqual([file, true]);
@@ -1037,6 +1078,7 @@ test("ci.yml skips the stress jobs for other changes", () => {
 	for (const file of [
 		"crates/daemon/src/plain.rs",
 		"crates/holder/src/lib.rs",
+		"crates/holder/src/client.rs",
 		"crates/pure/src/lib.rs",
 	]) {
 		expect([file, ciStresses(ciFiles, [file])]).toEqual([file, false]);

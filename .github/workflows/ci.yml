@@ -234,6 +234,8 @@ jobs:
             crates/stead-holder
             crates/stead-notifier
             crates/stead-vt # native code
+            scripts/check-stress.test.ts
+            scripts/check-stress.ts
             scripts/dist-tsc.test.ts
             scripts/dist-tsc.ts
             scripts/ghostty-src.test.ts
@@ -285,8 +287,11 @@ jobs:
           # Where a file's out-of-line #[cfg(test)] modules can be.
           test_modules() {
             local dir=${1%/*} base=${1%.rs} modules name
-            case $1 in */lib.rs | */main.rs | */mod.rs | */src/bin/*) base=$dir ;; esac
-            modules=$(grep -A2 -E '^[[:space:]]*#\[cfg\(test\)\]' "$1")
+            if [[ $dir == */src/bin || $1 == */lib.rs || $1 == */main.rs || $1 == */mod.rs ]]; then
+              base=$dir
+            fi
+            # From each #[cfg] that names `test` to the end of the item it is on.
+            modules=$(sed -nE '/^[[:space:]]*#\[cfg\((.*[^[:alnum:]_"-])?test[),]/,/^[^/]*;/p' "$1")
             for name in $(sed -nE 's/^(pub(\([a-z]+\))? )?mod ([A-Za-z0-9_]+);.*/\3/p' <<< "$modules"); do
               echo "$base/$name.rs $base/$name/mod.rs"
             done

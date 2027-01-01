@@ -12,7 +12,7 @@ import { runWithSurvivorCheck } from "./with-macos-tmpdir.ts";
 
 const DEFAULT_ITERATIONS = 20;
 const TEST_SOURCES = ":(glob)crates/*/tests/**/*.rs";
-const UNIT_SOURCES = ":(glob)crates/*/src/**/*.rs";
+const SRC_SOURCES = ":(glob)crates/*/src/**/*.rs";
 // The scope job in ci.yml looks for the same attributes.
 const TEST_ATTRIBUTE = /^[ \t]*#\[(?:tokio::)?test(?=[\](])/m;
 
@@ -33,10 +33,8 @@ export interface SourceTarget {
 }
 
 /** The unit tests under one module path of a lib or bin target. */
-export interface UnitTests {
-	package: string;
-	name: string;
-	kind: SourceTarget["kind"];
+export interface UnitTests
+	extends Pick<SourceTarget, "package" | "name" | "kind"> {
 	/** Such as `mcp::shim`, or empty for every test in the target. */
 	module: string;
 }
@@ -992,25 +990,36 @@ export function selectTestBinaries(
 	return binaries.filter((b) => isAffected(b.root));
 }
 
-/** The target that compiles a src/ file, going by Cargo's default layout. */
-function targetOf(
-	targets: SourceTarget[],
-	file: string,
-): SourceTarget | undefined {
-	const isIn = (root: string) => file.startsWith(`${dirname(root)}/`);
-	const bin = targets.find(
-		(t) =>
-			t.kind === "bin" &&
-			(t.root === file ||
-				(t.root.endsWith(`/src/bin/${t.name}/main.rs`) && isIn(t.root))),
-	);
-	if (bin) return bin;
-	if (file.includes("/src/bin/")) return undefined;
-	return (
-		targets.find((t) => t.kind === "lib" && isIn(t.root)) ??
-		// A crate with no lib.
-		targets.find((t) => t.root.endsWith("/src/main.rs") && isIn(t.root))
-	);
+/**
+ * The module path of every file that a target compiles, found by following the `mod` declarations
+ * from its root, whose own path is empty.
+ */
+function moduleTree(
+	root: string,
+	strip: (file: string) => StrippedSource,
+	fileExists: (file: string) => boolean,
+): Map<string, string> {
+	const modules = new Map([[root, ""]]);
+	const queue = [{ file: root, isDirOwning: true }];
+	// The loop also visits what it appends.
+	for (const { file, isDirOwning } of queue) {
+		const parent = modules.get(file);
+		for (const decl of parseModDecls(
+			file,
+			strip(file),
+			isDirOwning,
+			fileExists,
+		)) {
+			const child = decl.target;
+			if (child === null || !fileExists(child) || modules.has(child)) continue;
+			modules.set(child, parent ? `${parent}::${decl.name}` : decl.name);
+			queue.push({
+				file: child,
+				isDirOwning: decl.hasPathAttr || child.endsWith("/mod.rs"),
+			});
+		}
+	}
+	return modules;
 }
 
 /**
@@ -1039,7 +1048,8 @@ function inlineTestModules(code: string): { names: string[]; rest: string } {
 /**
  * The unit tests to stress-run for the `changed` files: those of each src/ file that `osPaths`
  * covers and that has tests, in itself or in an out-of-line `#[cfg(test)]` module it declares.
- * They are picked by the file's module path, and a crate root's by the test modules it holds.
+ * They are picked by the module path each of `targets` compiles the file at, and a crate root's by
+ * the test modules it holds.
  */
 export function selectUnitTests(
 	targets: SourceTarget[],
@@ -1049,12 +1059,19 @@ export function selectUnitTests(
 	fileExists: (file: string) => boolean = existsSync,
 ): UnitTests[] {
 	const strip = (file: string) => stripRustComments(readText(file));
+	const trees = new Map<SourceTarget, Map<string, string>>();
+	const treeOf = (target: SourceTarget): Map<string, string> => {
+		const tree =
+			trees.get(target) ?? moduleTree(target.root, strip, fileExists);
+		trees.set(target, tree);
+		return tree;
+	};
 	return changed.flatMap((file) => {
-		if (!/^crates\/[^/]+\/src\/.*\.rs$/.test(file)) return [];
+		const crateDir = /^(crates\/[^/]+\/)src\/.*\.rs$/.exec(file)?.[1];
+		if (!crateDir || !fileExists(file)) return [];
 		if (!osPaths.some((path) => isAtOrUnder(file, path))) return [];
-		const target = targetOf(targets, file);
-		if (!target || !fileExists(file)) return [];
-		const isRoot = file === target.root;
+		const ofCrate = targets.filter((t) => t.root.startsWith(crateDir));
+		const isRoot = ofCrate.some((t) => t.root === file);
 		const stripped = strip(file);
 		const code = stripped.withoutStrings;
 		const testModules = parseModDecls(
@@ -1073,21 +1090,20 @@ export function selectUnitTests(
 			.map((decl) => decl.name);
 		if (!TEST_ATTRIBUTE.test(code) && testModules.length === 0) return [];
 
-		let modules: string[];
-		if (isRoot) {
-			const inline = inlineTestModules(code);
-			// A test outside every module has no path to pick it by.
-			modules = TEST_ATTRIBUTE.test(inline.rest)
-				? [""]
-				: [...inline.names, ...testModules];
-		} else {
-			const path = relative(dirname(target.root), file)
-				.replace(/(\/mod)?\.rs$/, "")
-				.replaceAll("/", "::");
-			modules = [path];
-		}
-		const { package: crate, name, kind } = target;
-		return modules.map((module) => ({ package: crate, name, kind, module }));
+		return ofCrate.flatMap((target) => {
+			const path = treeOf(target).get(file);
+			if (path === undefined) return [];
+			let modules = [path];
+			if (path === "") {
+				const inline = inlineTestModules(code);
+				// A test outside every module has no path to pick it by.
+				modules = TEST_ATTRIBUTE.test(inline.rest)
+					? [""]
+					: [...inline.names, ...testModules];
+			}
+			const { package: crate, name, kind } = target;
+			return modules.map((module) => ({ package: crate, name, kind, module }));
+		});
 	});
 }
 
@@ -1277,7 +1293,7 @@ export function loadTestSources(
 /** The binaries and unit tests that the changes since the base call for. */
 function changedTests(): { binaries: TestBinary[]; unitTests: UnitTests[] } {
 	const changedTestFiles = changedSources(TEST_SOURCES);
-	const changedUnitFiles = changedSources(UNIT_SOURCES);
+	const changedUnitFiles = changedSources(SRC_SOURCES);
 	if (changedTestFiles.length === 0 && changedUnitFiles.length === 0) {
 		return { binaries: [], unitTests: [] };
 	}
