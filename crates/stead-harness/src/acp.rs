@@ -797,6 +797,8 @@ impl AcpAdapter {
                 } else if ![
                     CLIENT_METHOD_NAMES.auth_status_update,
                     CLIENT_METHOD_NAMES.elicitation_complete,
+                    // claude-agent-acp sends this extension notification alongside auth/status_update.
+                    "_auth/status_update",
                 ]
                 .contains(&method.as_str())
                 {

@@ -283,17 +283,19 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         Ok(false)
     }
 
-    fn maybe_probe_stead_mcp(&mut self) {
+    fn maybe_probe_stead_mcp(&mut self) -> Result<(), RunError> {
         if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
-            return;
+            return Ok(());
         }
         if let Some(cfg) = self.mcp_servers.get("stead").cloned()
             && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
                 || self.env.contains_key("STEAD_HOLDER_SOCKET"))
         {
             self.probed_stead_mcp = true;
-            let _ = mcp::probe_tools_list(&cfg, self.env);
+            mcp::probe_tools_list(&cfg, self.env)
+                .map_err(|err| RunError::Mcp(format!("failed to probe stead MCP server: {err}")))?;
         }
+        Ok(())
     }
 
     fn open_existing_session(
@@ -358,7 +360,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
             return Ok(());
         }
         self.capture_mcp_servers(params);
-        self.maybe_probe_stead_mcp();
+        self.maybe_probe_stead_mcp()?;
         let new_id = self.next_id("sess-fork");
         if let Some(target) = params.get("cursorId").and_then(Value::as_str)
             && let Some(pos) = self
@@ -1129,7 +1131,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     return Ok(());
                 }
                 self.capture_mcp_servers(params);
-                self.maybe_probe_stead_mcp();
+                self.maybe_probe_stead_mcp()?;
                 self.emit_initial_commands()?;
                 self.respond_result(
                     &id,
@@ -1145,7 +1147,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 }
                 let is_load = entry.control_subtype.as_deref() == Some("session/load");
                 self.open_existing_session(params, turns, is_load)?;
-                self.maybe_probe_stead_mcp();
+                self.maybe_probe_stead_mcp()?;
                 self.respond_result(
                     &id,
                     json!({

@@ -62,7 +62,9 @@ fn transcripts() -> Vec<Transcript> {
                 .strip_suffix(".jsonl")
                 .unwrap()
                 .to_owned();
-            let text = fs::read_to_string(&path).unwrap();
+            let text = fs::read_to_string(&path)
+                .unwrap()
+                .replace("$VERSION", env!("CARGO_PKG_VERSION"));
             transcripts.push(Transcript::new(version, &scenario, path, &text));
         }
     }
@@ -108,6 +110,74 @@ fn the_adapter_recognizes_everything_in_the_transcripts() {
                 "{}: {event:?}",
                 transcript.name
             );
+        }
+    }
+}
+
+#[test]
+fn recorded_streaming_and_approvals_verify_usage_and_permissions() {
+    use stead_harness::event::{ToolCallStatus, TurnOutcome};
+
+    for transcript in transcripts() {
+        if transcript.version != "1.6.4" {
+            continue;
+        }
+        let name = &transcript.name;
+        let events = replay::replayed_events(&transcript, launch, Writes::MayBeSilent);
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::SessionStarted { harness_version, .. }
+                    if harness_version.as_deref() == Some("1.6.4")
+            )),
+            "{name}: missing SessionStarted 1.6.4"
+        );
+        match transcript.scenario.as_str() {
+            "streaming" => {
+                assert_eq!(
+                    replay::outcomes(&events),
+                    [TurnOutcome::Completed, TurnOutcome::Completed],
+                    "{name}"
+                );
+                let usages: Vec<(u64, u64)> = events
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        EventKind::TurnUsage {
+                            input_tokens,
+                            output_tokens,
+                            ..
+                        } => Some((input_tokens, output_tokens)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(usages, [(300, 10), (300, 5)], "{name}");
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::ApprovalRequested { .. })),
+                    "{name}"
+                );
+            }
+            "approvals" => {
+                let asked = events
+                    .iter()
+                    .filter(|e| matches!(e.kind, EventKind::ApprovalRequested { .. }))
+                    .count();
+                assert_eq!(asked, 2, "{name}");
+                let statuses: Vec<ToolCallStatus> = events
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        EventKind::ToolCallFinished { status, .. } => Some(status),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    statuses,
+                    [ToolCallStatus::Completed, ToolCallStatus::Failed],
+                    "{name}"
+                );
+            }
+            _ => {}
         }
     }
 }

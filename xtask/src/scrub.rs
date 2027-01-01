@@ -372,24 +372,45 @@ impl<'a> Scrubber<'a> {
         let mut blocks = Vec::new();
         for (number, record) in records.enumerate() {
             let message = &record["stdout"];
-            if message["type"] != "stream_event" {
-                continue;
-            }
-            let event = &message["event"];
-            let key = (
-                message["parent_tool_use_id"].to_string(),
-                event["index"].as_u64().unwrap_or_default(),
-            );
-            if event["type"] == "content_block_start" {
-                blocks.extend(open.remove(&key));
-                continue;
-            }
-            let fragment = FRAGMENT_FIELDS
-                .iter()
-                .find_map(|field| event["delta"][field].as_str());
-            if let Some(fragment) = fragment {
-                let fragment = (number, fragment.to_owned());
-                open.entry(key).or_default().push(fragment);
+            if message["type"] == "stream_event" {
+                let event = &message["event"];
+                let key = (
+                    message["parent_tool_use_id"].to_string(),
+                    event["index"].as_u64().unwrap_or_default(),
+                );
+                if event["type"] == "content_block_start" {
+                    blocks.extend(open.remove(&key));
+                    continue;
+                }
+                let fragment = FRAGMENT_FIELDS
+                    .iter()
+                    .find_map(|field| event["delta"][field].as_str());
+                if let Some(fragment) = fragment {
+                    let fragment = (number, fragment.to_owned());
+                    open.entry(key).or_default().push(fragment);
+                }
+            } else if message["type"] == "message_update" {
+                let event = &message["assistantMessageEvent"];
+                let kind = event["type"].as_str().unwrap_or_default();
+                let (family, phase) = kind
+                    .strip_suffix("_start")
+                    .map(|family| (family, "start"))
+                    .or_else(|| kind.strip_suffix("_delta").map(|family| (family, "delta")))
+                    .or_else(|| kind.strip_suffix("_end").map(|family| (family, "end")))
+                    .unwrap_or_default();
+                if matches!(family, "thinking" | "text" | "toolcall") {
+                    let key = (
+                        format!("pi:{family}"),
+                        event["contentIndex"].as_u64().unwrap_or_default(),
+                    );
+                    if matches!(phase, "start" | "end") {
+                        blocks.extend(open.remove(&key));
+                    } else if let Some(fragment) = event["delta"].as_str() {
+                        open.entry(key)
+                            .or_default()
+                            .push((number, fragment.to_owned()));
+                    }
+                }
             }
         }
         blocks.extend(open.into_values());
@@ -454,6 +475,13 @@ impl<'a> Scrubber<'a> {
                             && event == "event"
                             && delta == "delta"
                             && FRAGMENT_FIELDS.contains(&field.as_str()) =>
+                    {
+                        self.fragments.get(&number).cloned()
+                    }
+                    [stdout, event, field]
+                        if stdout == "stdout"
+                            && event == "assistantMessageEvent"
+                            && field == "delta" =>
                     {
                         self.fragments.get(&number).cloned()
                     }
@@ -641,7 +669,9 @@ fn blanked(
         "data" if kind == "redacted_thinking" => "\"redacted\"",
         // What opencode keeps of a provider's encrypted reasoning.
         "reasoningDetails" => "[]",
-        "timestamp" | "written_at" if clocks == Clocks::Blanked && value.starts_with('"') => {
+        "timestamp" | "updatedAt" | "written_at"
+            if clocks == Clocks::Blanked && value.starts_with('"') =>
+        {
             "\"1970-01-01T00:00:00.000Z\""
         }
         _ if (key.ends_with("_ms") || key.ends_with("Ms")) && is_number => "0",
@@ -1031,6 +1061,68 @@ mod tests {
                 delta(1, "text", " now"),
             ]
         );
+    }
+
+    #[test]
+    fn a_value_split_across_pi_message_updates_is_redacted_and_keeps_its_records() {
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let delta = |index: u32, kind: &str, text: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"message_update","assistantMessageEvent":{{"type":"{kind}","contentIndex":{index},"delta":"{text}"}}}}}}"#
+            )
+        };
+        let lines = [
+            delta(0, "thinking_delta", "key sk-ant-api03-"),
+            delta(0, "thinking_delta", "abcdefgh12345678 ok"),
+            delta(1, "text_delta", "see /tm"),
+            delta(1, "text_delta", "p/rec-1/work/a.txt"),
+            delta(2, "toolcall_delta", r#"{\"path\":\"/tm"#),
+            delta(2, "toolcall_delta", r#"p/rec-1/work/b.txt\"}"#),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            scrubbed(&lines, &literals),
+            [
+                delta(0, "thinking_delta", "key <secret>"),
+                delta(0, "thinking_delta", " ok"),
+                delta(1, "text_delta", "see /work"),
+                delta(1, "text_delta", "/a.txt"),
+                delta(2, "toolcall_delta", r#"{\"path\":\"/work"#),
+                delta(2, "toolcall_delta", r#"/b.txt\"}"#),
+            ]
+        );
+    }
+
+    #[test]
+    fn pi_message_updates_flush_at_block_boundaries_so_adjacent_messages_stay_separate() {
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let event = |index: u32, kind: &str, extra: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"message_update","assistantMessageEvent":{{"type":"{kind}","contentIndex":{index}{extra}}}}}}}"#
+            )
+        };
+        let delta = |index: u32, kind: &str, text: &str| {
+            event(index, kind, &format!(r#","delta":"{text}""#))
+        };
+        // Each message ends with "/tm" and the next begins with "p/rec-1/work"; flushing on
+        // *_end and *_start must keep them from merging into a false path match across turns.
+        let lines = [
+            event(0, "thinking_start", ""),
+            delta(0, "thinking_delta", "prefix /tm"),
+            event(0, "thinking_end", ""),
+            event(0, "thinking_start", ""),
+            delta(0, "thinking_delta", "p/rec-1/work"),
+            event(0, "thinking_end", ""),
+            delta(0, "text_delta", "prefix /tm"),
+            event(0, "text_end", ""),
+            delta(0, "text_delta", "p/rec-1/work"),
+            delta(0, "toolcall_delta", "prefix /tm"),
+            event(0, "toolcall_start", ""),
+            delta(0, "toolcall_delta", "p/rec-1/work"),
+            event(0, "toolcall_end", ""),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(scrubbed(&lines, &literals), lines);
     }
 
     #[test]

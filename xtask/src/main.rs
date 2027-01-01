@@ -2,8 +2,11 @@
 
 mod deps;
 mod gen_ts;
+mod harness_contract;
 mod notifier_app;
 mod record;
+mod record_acp;
+mod record_agy;
 mod record_codex;
 mod record_copilot;
 mod record_opencode;
@@ -15,7 +18,7 @@ mod update_prices;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check-deps | gen-ts [--check] | notifier-app [...] | record-harness [--bin <path>] <harness> <scenario> | update-prices>";
+const USAGE: &str = "usage: cargo xtask <check-deps | gen-ts [--check] | harness-contract [--harness <name>] | notifier-app [...] | record-harness [--bin <path>] <harness> <scenario> | update-prices>";
 
 #[derive(Debug, PartialEq, Eq)]
 struct RecordArgs<'a> {
@@ -63,6 +66,7 @@ fn main() -> ExitCode {
         ["check-deps"] => check_deps(),
         ["gen-ts"] => gen_ts::write(&root().join(gen_ts::OUTPUT)),
         ["gen-ts", "--check"] => gen_ts::check(&root().join(gen_ts::OUTPUT)),
+        ["harness-contract", rest @ ..] => harness_contract::run(rest),
         ["notifier-app", rest @ ..] => notifier_app::run(&root(), rest),
         ["record-harness", rest @ ..] => parse_record_args(rest)
             .and_then(|args| record::run(&root(), args.harness, args.scenario, args.bin)),
