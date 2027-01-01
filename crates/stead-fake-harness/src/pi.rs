@@ -68,6 +68,7 @@ struct PiContext<'a, W, E> {
     streaming: bool,
     compacting: bool,
     pending_aborts: Vec<String>,
+    probed_stead_mcp: bool,
 }
 
 impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
@@ -118,6 +119,13 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     }
 
     fn emit_session_report(&mut self) -> Result<(), RunError> {
+        if let Some(reason) = self.scenario.pi.mcp_rejected.clone() {
+            self.emit_stead_status(json!({
+                "type": "mcp_rejected",
+                "server": "stead",
+                "reason": reason,
+            }))?;
+        }
         self.emit_stead_status(json!({
             "type": "session",
             "id": self.session_id,
@@ -129,6 +137,22 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
             "available": false,
             "enabled": false,
         }))
+    }
+
+    fn maybe_probe_stead_mcp(&mut self) {
+        if self.probed_stead_mcp
+            || self.scenario.skip_mcp_tools_list
+            || self.scenario.pi.mcp_rejected.is_some()
+        {
+            return;
+        }
+        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
+            let _ = mcp::probe_tools_list(&cfg, self.env);
+        }
     }
 
     fn record_message_entry(
@@ -274,6 +298,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     }
 
     fn handle_get_state(&mut self, id: &str) -> Result<(), RunError> {
+        self.maybe_probe_stead_mcp();
         // The Stead pi extension reports the session and version before get_state returns.
         self.emit_session_report()?;
         let pending = self.steering_queue.len() + self.follow_up_queue.len();
@@ -1469,6 +1494,7 @@ where
         streaming: false,
         compacting: false,
         pending_aborts: Vec::new(),
+        probed_stead_mcp: false,
     };
 
     let scripted = turns.len();

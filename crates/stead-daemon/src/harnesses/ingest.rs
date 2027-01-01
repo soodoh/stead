@@ -28,7 +28,7 @@ use crate::checkpoints::git::{self as checkpoint_git, RefOp};
 use crate::database::checkpoints::{
     self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
 };
-use crate::database::harness_sessions::SessionStart;
+use crate::database::harness_sessions::{SessionStart, SteadMcpState};
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
@@ -131,6 +131,9 @@ pub struct Batch {
     pub inputs: Vec<Input>,
     /// Link-shim frames spooled in this batch, dispatched to Steady's MCP server after commit.
     pub link_frames: Vec<(LinkId, Vec<u8>)>,
+    /// Whether this batch contained a `ToolsListed` or `ToolsCall` link frame proving the Harness
+    /// connected to Stead's MCP server.
+    pub mcp_tools_listed: bool,
     /// The adapter's state after all of it.
     pub adapter_state: StateBlob,
     /// Change to a Claude pending Rewind cut during this batch.
@@ -202,6 +205,11 @@ pub fn apply_with_auto_titles(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+    if batch.mcp_tools_listed
+        && harness_sessions::stead_mcp(tx, thread_id)? != SteadMcpState::Disabled
+    {
+        harness_sessions::set_stead_mcp(tx, thread_id, &SteadMcpState::Available)?;
+    }
     if let Some(pending) = &batch.checkpoints.pending_start {
         db_checkpoints::set_pending_start(tx, thread_id, pending)?;
     }
@@ -413,6 +421,20 @@ fn record_events_with_checkpoints(
                 }
             )
         });
+        let turn_completed = mapped.entries.iter().any(|entry| {
+            matches!(
+                entry.body,
+                EntryBody::Create {
+                    item: Item {
+                        scope: None,
+                        kind: ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Completed,
+                        },
+                        ..
+                    }
+                }
+            )
+        });
         append_with_checkpoints(
             tx,
             thread_id,
@@ -429,6 +451,7 @@ fn record_events_with_checkpoints(
         let mut updates = mapped.updates;
         interrupt_cancelled_probe |= updates.interrupt_cancelled_probe;
         let model_options = updates.model_options.take();
+        let mcp_rejected = updates.mcp_rejected.take();
         apply_updates(
             tx,
             thread_id,
@@ -438,6 +461,31 @@ fn record_events_with_checkpoints(
             profiles,
             now,
         )?;
+        if let Some(reason) = mcp_rejected
+            && record_stead_mcp_unavailable(
+                tx,
+                thread_id,
+                state.session_index(),
+                SteadMcpState::Rejected { reason },
+                now,
+            )?
+        {
+            entries_appended = true;
+            is_record_changed = true;
+        }
+        if turn_completed
+            && harness_sessions::stead_mcp(tx, thread_id)? == SteadMcpState::Pending
+            && record_stead_mcp_unavailable(
+                tx,
+                thread_id,
+                state.session_index(),
+                SteadMcpState::NeverListed,
+                now,
+            )?
+        {
+            entries_appended = true;
+            is_record_changed = true;
+        }
         if auto_titles && has_completed && event.scope.is_none() && turn_was_owner {
             let titles_settings = profiles
                 .settings()
@@ -524,6 +572,40 @@ fn record_events_with_checkpoints(
     }
     queue::advance(tx, thread_id, &state, profiles, now)?;
     Ok(published)
+}
+
+/// Records that Stead's MCP server is unavailable for `thread_id`'s current session and emits a
+/// Warning notice once. Returns `true` if a new notice was appended.
+fn record_stead_mcp_unavailable(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    session_index: u32,
+    next: SteadMcpState,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let Some(reason) = next.unavailable_reason() else {
+        return Ok(false);
+    };
+    let current = harness_sessions::stead_mcp(tx, thread_id)?;
+    if matches!(
+        current,
+        SteadMcpState::Disabled | SteadMcpState::Rejected { .. } | SteadMcpState::NeverListed
+    ) {
+        return Ok(false);
+    }
+    let notice = format!("This Thread has no Stead tools: {reason}");
+    harness_sessions::set_stead_mcp(tx, thread_id, &next)?;
+    crate::threads::add_item(
+        tx,
+        thread_id,
+        session_index,
+        ItemKind::Notice {
+            level: LogNoticeLevel::Warning,
+            text: notice,
+        },
+        now,
+    )?;
+    Ok(true)
 }
 
 /// Settles a Thread that the user stopped before its Harness had a process.
@@ -3688,6 +3770,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: Some(ForkAnchorTranslation { limit, map }),
@@ -3787,6 +3870,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: Some(ForkAnchorTranslation { limit, map }),
@@ -4131,6 +4215,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4162,6 +4247,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4205,6 +4291,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,
@@ -4243,6 +4330,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Cleared(Anchor::claude_uuid("a0")),
             fork_translation: None,
@@ -4297,6 +4385,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Cleared(anchor),
             fork_translation: None,
@@ -4586,6 +4675,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
+            mcp_tools_listed: false,
             adapter_state,
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,

@@ -1039,6 +1039,7 @@ mod tests {
                 last_anchor: None,
                 pending_rewind: None,
                 fork_anchor_limit: None,
+                stead_mcp: crate::database::harness_sessions::SteadMcpState::Unknown,
                 process: None,
             }
         };

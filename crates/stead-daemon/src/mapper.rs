@@ -696,6 +696,9 @@ pub struct StateUpdates {
     /// Turns).
     #[serde(skip_serializing_if = "is_false")]
     pub owner_activity: bool,
+    /// Reason the Harness rejected Stead's injected MCP server, if reported by this event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_rejected: Option<String>,
 }
 
 impl MappedEntry {
@@ -738,6 +741,7 @@ impl StateUpdates {
             && !self.withdrawal_settled
             && self.requests.is_empty()
             && !self.owner_activity
+            && self.mcp_rejected.is_none()
     }
 }
 
@@ -2177,6 +2181,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     text: text.clone(),
                 });
             }
+            EventKind::McpServerRejected { reason, .. } => {
+                if self.event.scope.is_none() && !self.suppresses_current_event() {
+                    self.updates.mcp_rejected = Some(reason.clone());
+                }
+            }
             // The session a Fork starts in is the one the Thread has already.
             EventKind::SessionSwitched {
                 cause: SwitchCause::Fork,
@@ -2263,7 +2272,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             | EventKind::SuggestedReply { .. }
             | EventKind::UsageLimit { .. }
             | EventKind::RateLimits { .. }
-            | EventKind::TurnUsage { .. } => {}
+            | EventKind::TurnUsage { .. }
+            | EventKind::McpServerRejected { .. } => {}
             EventKind::TurnStarted { cause } => {
                 if self.state.turn_id.is_some() {
                     self.close_open_items();

@@ -11,7 +11,7 @@ use crate::capabilities::HarnessVersion;
 use crate::event::HarnessModel;
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, McpServerSpec,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     SignInLaunchRequest, StateFile,
 };
@@ -23,6 +23,8 @@ const EXTENSION: &str = include_str!("../../pi-extension/stead.ts");
 const EXTENSION_PATH: &str = "pi/stead.ts";
 /// The extension flag that enables Anthropic fast mode.
 const FAST_FLAG: &str = "--stead-fast";
+/// The extension flag carrying Stead's injected MCP server configuration JSON.
+const MCP_FLAG: &str = "--stead-mcp";
 
 /// Flags that keep a one-shot to answering its prompt. The profile's extensions stay on, because
 /// they can provide the model.
@@ -65,6 +67,9 @@ pub(super) fn headless(
                 )));
             }
         }
+    }
+    if let Some(mcp) = &request.mcp_server {
+        append_mcp_flag(&mut spec.args, mcp)?;
     }
     let session_flags = match own {
         HeadlessSession::New { session_id } => vec![("--session-id", session_id.as_ref())],
@@ -475,6 +480,22 @@ fn base(cwd: &Path, profile: &LaunchProfile) -> Result<LaunchSpec, LaunchError> 
             .insert("PI_CODING_AGENT_DIR".to_owned(), utf8(home)?.to_owned());
     }
     Ok(spec)
+}
+
+fn append_mcp_flag(args: &mut Vec<String>, mcp: &McpServerSpec) -> Result<(), LaunchError> {
+    let command = utf8(&mcp.command)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".to_owned(), Value::String(mcp.name.clone()));
+    obj.insert("command".to_owned(), Value::String(command.to_owned()));
+    obj.insert("args".to_owned(), json!(mcp.args));
+    if !mcp.env.is_empty() {
+        obj.insert(
+            "env".to_owned(),
+            serde_json::to_value(&mcp.env).expect("MCP env map serializes"),
+        );
+    }
+    args.extend([MCP_FLAG.to_owned(), Value::Object(obj).to_string()]);
+    Ok(())
 }
 
 fn utf8(path: &PathBuf) -> Result<&str, LaunchError> {

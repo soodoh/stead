@@ -19,6 +19,7 @@ use super::wire::{
 use crate::blocks::BlockKind;
 use crate::command::ContentBlock;
 use crate::event::{NativeSessionId, ToolCallId, TurnOutcome};
+use crate::launch::McpServerSpec;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
@@ -72,25 +73,48 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Agent> {
         renames: session.title.is_some(),
         takes_instructions: session.system_prompt.is_some(),
         takes_agy_instructions,
+        supports_stdio_mcp: true,
     })
 }
 
-pub(super) fn open(cwd: &Path, setup: &Setup<'_>) -> Outgoing {
+fn to_mcp_server(spec: &McpServerSpec) -> acp::McpServer {
+    let env = spec
+        .env
+        .iter()
+        .map(|(name, value)| acp::EnvVariable::new(name.clone(), value.clone()))
+        .collect();
+    acp::McpServer::Stdio(
+        acp::McpServerStdio::new(spec.name.clone(), spec.command.clone())
+            .args(spec.args.clone())
+            .env(env),
+    )
+}
+
+pub(super) fn open(cwd: &Path, setup: &Setup<'_>, mcp_server: Option<&McpServerSpec>) -> Outgoing {
+    let mcp_servers: Vec<acp::McpServer> = mcp_server.map(to_mcp_server).into_iter().collect();
     match setup {
-        Setup::New => Outgoing::new(METHODS.session_new, acp::NewSessionRequest::new(cwd)),
+        Setup::New => Outgoing::new(
+            METHODS.session_new,
+            acp::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+        ),
         Setup::Existing(id, Reopen::Resume) => Outgoing::new(
             METHODS.session_resume,
-            acp::ResumeSessionRequest::new(id.to_string(), cwd),
+            acp::ResumeSessionRequest::new(id.to_string(), cwd).mcp_servers(mcp_servers),
         ),
         // Loading always replays the session.
-        Setup::Existing(id, Reopen::Load) | Setup::Replayed(id) => Outgoing::new(
+        Setup::Existing(id, Reopen::Load) => Outgoing::new(
+            METHODS.session_load,
+            acp::LoadSessionRequest::new(id.to_string(), cwd).mcp_servers(mcp_servers),
+        ),
+        Setup::Replayed(id) => Outgoing::new(
             METHODS.session_load,
             acp::LoadSessionRequest::new(id.to_string(), cwd),
         ),
         Setup::Fork(id, cursor_id) => Outgoing::new(
             METHODS.session_fork,
             acp::ForkSessionRequest::new(id.to_string(), cwd)
-                .cursor_id(cursor_id.map(|id| acp::CursorId::new(id.to_owned()))),
+                .cursor_id(cursor_id.map(|id| acp::CursorId::new(id.to_owned())))
+                .mcp_servers(mcp_servers),
         ),
     }
 }

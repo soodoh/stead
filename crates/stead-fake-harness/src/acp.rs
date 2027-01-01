@@ -79,6 +79,7 @@ struct AcpContext<'a, W, E> {
     seq: u64,
     turn_usage: Option<TurnUsageSpec>,
     queued_prompts: VecDeque<(Value, String)>,
+    probed_stead_mcp: bool,
 }
 
 impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
@@ -219,8 +220,10 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 }
                 let mut session_caps = json!({
                     "prompt": prompt_caps,
-                    "mcp": { "stdio": {} },
                 });
+                if self.scenario.acp.supports_stdio_mcp {
+                    session_caps["mcp"] = json!({ "stdio": {} });
+                }
                 if self.scenario.acp.supports_fork {
                     session_caps["fork"] = json!({});
                 }
@@ -246,6 +249,31 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         let parsed = mcp::parse_acp_servers(params);
         if !parsed.is_empty() {
             self.mcp_servers.extend(parsed);
+        }
+    }
+
+    fn maybe_reject_mcp_servers(&mut self, id: &Value, params: &Value) -> Result<bool, RunError> {
+        let has_servers = params
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .is_some_and(|servers| !servers.is_empty());
+        if has_servers && let Some(err) = self.scenario.acp.reject_mcp_servers_error.clone() {
+            self.respond_error(id, -32602, err)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn maybe_probe_stead_mcp(&mut self) {
+        if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
+            return;
+        }
+        if let Some(cfg) = self.mcp_servers.get("stead").cloned()
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
+            let _ = mcp::probe_tools_list(&cfg, self.env);
         }
     }
 
@@ -307,7 +335,11 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn handle_session_fork(&mut self, id: &Value, params: &Value) -> Result<(), RunError> {
+        if self.maybe_reject_mcp_servers(id, params)? {
+            return Ok(());
+        }
         self.capture_mcp_servers(params);
+        self.maybe_probe_stead_mcp();
         let new_id = self.next_id("sess-fork");
         if let Some(target) = params.get("cursorId").and_then(Value::as_str)
             && let Some(pos) = self
@@ -1030,7 +1062,11 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         match entry.control_subtype.as_deref() {
             Some("initialize") => self.handle_initialize(&id, params)?,
             Some("session/new") => {
+                if self.maybe_reject_mcp_servers(&id, params)? {
+                    return Ok(());
+                }
                 self.capture_mcp_servers(params);
+                self.maybe_probe_stead_mcp();
                 self.emit_initial_commands()?;
                 self.respond_result(
                     &id,
@@ -1041,8 +1077,12 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 )?;
             }
             Some("session/load" | "session/resume") => {
+                if self.maybe_reject_mcp_servers(&id, params)? {
+                    return Ok(());
+                }
                 let is_load = entry.control_subtype.as_deref() == Some("session/load");
                 self.open_existing_session(params, turns, is_load)?;
+                self.maybe_probe_stead_mcp();
                 self.respond_result(
                     &id,
                     json!({
@@ -1140,6 +1180,7 @@ where
         seq: initial_seq,
         turn_usage: None,
         queued_prompts: VecDeque::new(),
+        probed_stead_mcp: false,
     };
 
     loop {

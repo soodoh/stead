@@ -1,11 +1,12 @@
 //! Steady's caller-bound MCP server (`stead`), served over each Thread's holder link relay
 //! (ADR 0012).
 //!
-//! - [`link`]: versioned link-frame envelope for `tools/call` and `tools_cache`;
+//! - [`link`]: versioned link-frame envelope for `tools/call`, `tools_listed`, and `tools_cache`;
 //! - [`policy`]: pure call-policy rules (tool kinds, caller liveness, Thread origin, approval
 //!   capping, plan mode and delegation depth);
 //! - [`registry`]: tool definitions, annotations, `_meta` always-load marks and size limits;
 //! - [`result`]: shared 8 KB UTF-8 result cap and `offset` paging helper;
+//! - [`shim`]: the `steady mcp` stdio MCP shim backed by the holder's link relay;
 //! - [`tools`]: the ten v1 tool declarations and profile summary formatting.
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub mod link;
 pub mod policy;
 pub mod registry;
 pub mod result;
+pub mod shim;
 pub mod tools;
 
 use link::ServerMessage;

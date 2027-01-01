@@ -88,8 +88,8 @@ pub use event::{
 pub use gemini::GeminiReader;
 pub use launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile,
-    LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    SignInLaunchRequest, StateFile, UsageWindow,
+    LaunchSpec, McpServerSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, SignInLaunchRequest, StateFile, UsageWindow,
 };
 pub use model_option::{
     DeclaredModelOptions, ModelOption, ModelOptionChoice, ModelOptionValue, ReportedModelOption,

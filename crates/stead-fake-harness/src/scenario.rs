@@ -610,6 +610,9 @@ pub struct PiConfigSpec {
     /// When set, `get_available_models` fails with this error message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_error: Option<String>,
+    /// When set, emits a Stead extension `mcp_rejected` report for `"stead"` with this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_rejected: Option<String>,
 }
 
 impl Default for PiConfigSpec {
@@ -635,6 +638,7 @@ impl Default for PiConfigSpec {
             available_models: None,
             models_delay_ms: 0,
             models_error: None,
+            mcp_rejected: None,
         }
     }
 }
@@ -697,6 +701,13 @@ pub struct AcpConfigSpec {
     /// `session/cancel` to cancel unaccepted prompts with `-32800`).
     #[serde(default)]
     pub prompt_ack_delay_ms: u64,
+    /// Advertise v2 `capabilities.session.mcp.stdio` (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub supports_stdio_mcp: bool,
+    /// When set, rejects any session open that carries non-empty `mcpServers` with `-32602` and
+    /// this error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_mcp_servers_error: Option<String>,
 }
 
 impl Default for AcpConfigSpec {
@@ -720,6 +731,8 @@ impl Default for AcpConfigSpec {
             replay_messages: Vec::new(),
             auth_methods: Vec::new(),
             prompt_ack_delay_ms: 0,
+            supports_stdio_mcp: true,
+            reject_mcp_servers_error: None,
         }
     }
 }
@@ -1233,6 +1246,13 @@ pub struct Scenario {
     /// Optional `rate_limits` object returned by Claude's `get_usage` control response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_rate_limits: Option<Value>,
+    /// Optional `mcp_servers` array emitted in Claude's `system/init` frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mcp_servers: Option<Vec<Value>>,
+    /// When `true`, skips probing Stead's injected MCP server (`tools/list`) on startup so tests
+    /// can exercise the "no Stead tools" Turn-1 notice.
+    #[serde(default)]
+    pub skip_mcp_tools_list: bool,
     /// Whether to emit Claude's `system` `subtype: "init"` frame at Turn start.
     #[serde(default = "default_true")]
     pub emit_system_init: bool,
@@ -1289,6 +1309,8 @@ impl Default for Scenario {
             initialize: InitializeSpec::default(),
             model_options: BTreeMap::new(),
             claude_rate_limits: None,
+            claude_mcp_servers: None,
+            skip_mcp_tools_list: false,
             emit_system_init: true,
             include_partial_messages: None,
             replay_user_messages: None,

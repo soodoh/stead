@@ -778,6 +778,7 @@ impl Runner {
             && batch.events.is_empty()
             && batch.inputs.is_empty()
             && batch.link_frames.is_empty()
+            && !batch.mcp_tools_listed
             && batch.end.is_none()
             && batch.exit_request.is_none()
             && batch.adapter_state == before
@@ -1263,7 +1264,9 @@ impl Runner {
                 return;
             }
         };
-        let ShimMessage::ToolsCall { deadline, request } = message;
+        let ShimMessage::ToolsCall { deadline, request } = message else {
+            return;
+        };
         let Some(slot) = workers.try_acquire_slot() else {
             send_tool_error_reply(
                 writer,
@@ -1962,6 +1965,7 @@ impl Process {
         let mut events = Vec::new();
         let mut inputs = Vec::new();
         let mut link_frames = Vec::new();
+        let mut mcp_tools_listed = false;
         let mut exit_request = None;
         let mut polled_agy = false;
         for SpooledRecord { seq, record } in records {
@@ -1993,9 +1997,18 @@ impl Process {
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stderr);
                 }
-                Record::LinkFrame { link, bytes } => {
-                    link_frames.push((link, bytes));
-                }
+                Record::LinkFrame { link, bytes } => match decode_shim_frame(&bytes) {
+                    Ok(ShimMessage::ToolsListed) => {
+                        mcp_tools_listed = true;
+                    }
+                    Ok(ShimMessage::ToolsCall { .. }) => {
+                        mcp_tools_listed = true;
+                        link_frames.push((link, bytes));
+                    }
+                    Err(_) => {
+                        link_frames.push((link, bytes));
+                    }
+                },
                 Record::Unknown { kind, .. } => {
                     tracing::warn!(kind, "a spool record of an unknown kind");
                 }
@@ -2035,6 +2048,7 @@ impl Process {
             tool_images: ToolImages::default(),
             inputs,
             link_frames,
+            mcp_tools_listed,
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
             fork_translation: None,
@@ -3360,6 +3374,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: Vec::new(),
             link_frames: Vec::new(),
+            mcp_tools_listed: false,
             adapter_state: saved_adapter.clone(),
             pending_rewind: PendingRewindChange::Cleared(anchor),
             fork_translation: None,
@@ -3421,6 +3436,7 @@ mod tests {
                     tool_images: ToolImages::default(),
                     inputs: Vec::new(),
                     link_frames: Vec::new(),
+                    mcp_tools_listed: false,
                     adapter_state: saved_adapter.clone(),
                     pending_rewind: PendingRewindChange::Unchanged,
                     fork_translation: None,
@@ -4506,6 +4522,7 @@ mod tests {
             tool_images: ToolImages::default(),
             inputs: Vec::new(),
             link_frames: Vec::new(),
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,

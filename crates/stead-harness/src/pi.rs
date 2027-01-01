@@ -209,6 +209,13 @@ pub struct PiAdapter {
     /// Whether the session's model takes images, once pi has said so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     takes_images: bool,
+    /// Name of Stead's injected MCP server, so problem notifications from pi's MCP extension
+    /// surface as [`EventKind::McpServerRejected`].
+    #[serde(default)]
+    mcp_server_name: Option<String>,
+    /// Whether `EventKind::McpServerRejected` has already been emitted for this process.
+    #[serde(default)]
+    mcp_rejected_reported: bool,
 }
 
 const FAST_NAME: &str = "Fast mode";
@@ -620,6 +627,8 @@ impl PiAdapter {
             fast_held_back: None,
             pending_reply_speed: None,
             takes_images: false,
+            mcp_server_name: None,
+            mcp_rejected_reported: false,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -636,6 +645,15 @@ impl PiAdapter {
         self.entry_requests
             .insert(command_id.to_string(), after.cloned());
         self.write(command_id, &record);
+    }
+
+    /// Records the name of Stead's injected MCP server so the adapter emits
+    /// [`EventKind::McpServerRejected`] when the Stead pi extension or pi's MCP extension reports
+    /// that it could not start or register the server.
+    #[must_use]
+    pub fn with_mcp_server(mut self, server_name: impl Into<String>) -> Self {
+        self.mcp_server_name = Some(server_name.into());
+        self
     }
 
     fn emit(&mut self, anchor: Option<Anchor>, kind: EventKind) {
@@ -810,8 +828,9 @@ impl PiAdapter {
             }
             WireEvent::ExtensionError {
                 extension_path,
+                event,
                 error,
-            } => self.handle_extension_error(&extension_path, error),
+            } => self.handle_extension_error(&extension_path, event.as_deref(), error),
             WireEvent::ExtensionUiRequest { id } => self.handle_ui_request(id, raw),
             // The entry of a message that ends one of these was named before.
             WireEvent::TurnEnd => {
@@ -1181,10 +1200,21 @@ impl PiAdapter {
                     self.release_held(Some(&anchor));
                 }
             }
+            wire::Report::McpRejected { server, reason } => {
+                if !self.mcp_rejected_reported {
+                    self.mcp_rejected_reported = true;
+                    self.emit(None, EventKind::McpServerRejected { server, reason });
+                }
+            }
         }
     }
 
-    fn handle_extension_error(&mut self, extension_path: &str, message: String) {
+    fn handle_extension_error(
+        &mut self,
+        extension_path: &str,
+        event: Option<&str>,
+        message: String,
+    ) {
         if wire::is_rewind_error(extension_path)
             && let Some(Exclusive::Rewind { error } | Exclusive::CutFork { error }) =
                 &mut self.exclusive
@@ -1192,8 +1222,75 @@ impl PiAdapter {
             *error = Some(message);
             return;
         }
+        if event == Some("register_mcp_server")
+            && let Some(server) = self.mcp_server_name.clone()
+            && (message.contains(&format!("\"{server}\""))
+                || extension_path == "pi/stead.ts"
+                || extension_path.ends_with("/pi/stead.ts"))
+        {
+            if !self.mcp_rejected_reported {
+                self.mcp_rejected_reported = true;
+                self.emit(
+                    None,
+                    EventKind::McpServerRejected {
+                        server,
+                        reason: message,
+                    },
+                );
+            }
+            return;
+        }
         let text = format!("A pi extension failed ({extension_path}): {message}");
         self.notice(NoticeLevel::Warning, text);
+    }
+
+    /// Recognizes pi's built-in MCP extension problem notifications:
+    /// - `"MCP failed to load: <error>"` when pi's MCP runtime fails to load, and
+    /// - `"MCP servers need attention:\n  <server>: ...\nRun /mcp to fix."` when it reports a
+    ///   connection/auth failure for Stead's injected MCP server. Non-fatal codemode demotion
+    ///   lines are left as ordinary warnings.
+    fn extract_mcp_problem(&self, message: &str) -> Option<McpProblem> {
+        let server = self.mcp_server_name.as_deref()?;
+        if let Some(detail) = message.strip_prefix("MCP failed to load:") {
+            let detail = detail.trim();
+            let reason = if detail.is_empty() {
+                "pi MCP runtime failed to load".to_owned()
+            } else {
+                format!("pi MCP runtime failed to load: {detail}")
+            };
+            return Some(McpProblem {
+                server: server.to_owned(),
+                reason,
+                only_ours: true,
+            });
+        }
+        let rest = message.strip_prefix("MCP servers need attention:\n")?;
+        let prefix = format!("  {server}: ");
+        let mut matched_reason = None;
+        let mut other_lines = false;
+        for line in rest.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "Run /mcp to fix." {
+                continue;
+            }
+            if let Some(detail) = line.strip_prefix(&prefix) {
+                if detail.contains("only reachable from codemode") {
+                    other_lines = true;
+                } else {
+                    matched_reason = Some(format!(
+                        "pi could not start MCP server \"{server}\": {}",
+                        detail.trim()
+                    ));
+                }
+            } else {
+                other_lines = true;
+            }
+        }
+        matched_reason.map(|reason| McpProblem {
+            server: server.to_owned(),
+            reason,
+            only_ours: !other_lines,
+        })
     }
 
     fn handle_ui_request(&mut self, id: String, raw: Value) {
@@ -1205,6 +1302,21 @@ impl PiAdapter {
                 message,
                 notify_type,
             }) => {
+                if let Some(problem) = self.extract_mcp_problem(&message) {
+                    if !self.mcp_rejected_reported {
+                        self.mcp_rejected_reported = true;
+                        self.emit(
+                            None,
+                            EventKind::McpServerRejected {
+                                server: problem.server,
+                                reason: problem.reason,
+                            },
+                        );
+                    }
+                    if problem.only_ours {
+                        return;
+                    }
+                }
                 let level = match notify_type {
                     Some(wire::NotifyType::Error) => NoticeLevel::Error,
                     Some(wire::NotifyType::Warning) => NoticeLevel::Warning,
@@ -2258,4 +2370,11 @@ impl Adapter for PiAdapter {
     fn restore_state(blob: &StateBlob) -> Result<Self, StateError> {
         blob.decode(Self::ID, Self::STATE_VERSION)
     }
+}
+
+/// A problem line for Stead's injected MCP server parsed from pi's built-in MCP extension banner.
+struct McpProblem {
+    server: String,
+    reason: String,
+    only_ours: bool,
 }

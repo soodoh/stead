@@ -219,6 +219,13 @@ impl ScriptedBgClaude {
 trap 'exit 143' TERM
 env > "{env}"
 echo "$PPID $$ $*" >> "{launches}"
+case " $* " in
+    *" --mcp-config "*)
+        if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then
+            printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{steady}" mcp >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 session_id="s-init"
 prev=""
 for arg in "$@"; do
@@ -292,6 +299,7 @@ done
             crash_flag = crash_flag.display(),
             stdin = stdin_file.display(),
             tasks = tasks_file.display(),
+            steady = env!("CARGO_BIN_EXE_steady"),
         );
         write_script(path, &script);
         Self {

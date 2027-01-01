@@ -11,7 +11,7 @@ source: crates/stead-cli/tests/settings.rs
 "│› ‹ gemini ›  Gemini CLI                                  │"
 "╰ Enter saves · Esc cancels ───────────────────────────────╯"
 "┃                                                           "
-"┃   ▸ odd · Stead knows no Harness nobody               20  "
+"┃   ▸ odd · Stead knows no Harness nobody               21  "
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
