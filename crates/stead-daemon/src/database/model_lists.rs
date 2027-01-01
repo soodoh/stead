@@ -43,20 +43,28 @@ pub fn get(connection: &Connection, profile: &str) -> rusqlite::Result<Option<St
         .optional()
 }
 
-/// Stores a successfully read model list for `profile`, clearing any prior error and invalidation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single atomic upsert of all columns of model_lists"
-)]
+/// A freshly read model list to store in `model_lists`.
+pub struct ModelListSnapshot<'a> {
+    /// The profile's slug.
+    pub profile: &'a str,
+    /// The Harness id the list belongs to.
+    pub harness: &'a str,
+    /// SHA-256 fingerprint of launch-affecting profile settings when `models` was read.
+    pub fingerprint: Option<&'a str>,
+    /// Harness version reported when `models` was read, if known.
+    pub harness_version: Option<&'a str>,
+    /// The models reported by the Harness.
+    pub models: &'a [HarnessModel],
+    /// The Harness's default model id, if known.
+    pub default_model: Option<&'a str>,
+    /// When `models` was read.
+    pub read_at: Timestamp,
+}
+
+/// Stores a successfully read model list, clearing any prior error and invalidation.
 pub fn record_success(
     tx: &mut WriteTx<'_>,
-    profile: &str,
-    harness: &str,
-    fingerprint: Option<&str>,
-    harness_version: Option<&str>,
-    models: &[HarnessModel],
-    default_model: Option<&str>,
-    read_at: Timestamp,
+    snapshot: &ModelListSnapshot<'_>,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO model_lists
@@ -74,13 +82,13 @@ pub fn record_success(
             invalidated = 0",
     )?
     .execute(params![
-        profile,
-        harness,
-        fingerprint,
-        harness_version,
-        json::encode(&models)?,
-        default_model,
-        read_at.unix_millis(),
+        snapshot.profile,
+        snapshot.harness,
+        snapshot.fingerprint,
+        snapshot.harness_version,
+        json::encode(&snapshot.models)?,
+        snapshot.default_model,
+        snapshot.read_at.unix_millis(),
     ])?;
     Ok(())
 }
@@ -88,19 +96,28 @@ pub fn record_success(
 /// Records a failed model-list read for `profile`.
 ///
 /// If a list was already cached for the same `harness`, the cached `models`, `default_model`,
-/// `read_at`, `fingerprint`, `harness_version`, and `invalidated` flag are preserved. If no row
-/// exists or the profile switched to another Harness, an empty row with `last_error` is written.
+/// `read_at`, `fingerprint`, `harness_version`, and `invalidated` flag are preserved. When
+/// `same_context` is `false` and the existing row already holds a cached list (for example, a read
+/// failed after switching settings to a different fingerprint), the existing row's `last_error` is
+/// left untouched so reverting to the cached settings does not surface the other context's error.
+/// If no row exists or the profile switched to another Harness, an empty row with `last_error` is
+/// written.
 pub fn record_failure(
     tx: &mut WriteTx<'_>,
     profile: &str,
     harness: &str,
+    same_context: bool,
     error: &ModelListError,
 ) -> rusqlite::Result<()> {
     let encoded_error = json::encode(error)?;
     let existing = get(tx, profile)?;
-    if existing.is_some_and(|row| row.harness == harness) {
-        tx.prepare_cached("UPDATE model_lists SET last_error = ?2 WHERE profile = ?1")?
-            .execute(params![profile, encoded_error])?;
+    if let Some(row) = existing
+        && row.harness == harness
+    {
+        if row.read_at.is_none() || same_context {
+            tx.prepare_cached("UPDATE model_lists SET last_error = ?2 WHERE profile = ?1")?
+                .execute(params![profile, encoded_error])?;
+        }
     } else {
         tx.prepare_cached(
             "INSERT INTO model_lists
@@ -122,42 +139,35 @@ pub fn record_failure(
     Ok(())
 }
 
-/// Stores the latest model list reported by a live generic ACP session for `profile`.
+/// Stores the latest model list reported by a live generic ACP session for `snapshot.profile`.
 ///
-/// When `default_model` is `None` (for example from a resumed session that cannot tell the
-/// agent's default), an earlier `default_model` for the same Harness and settings fingerprint is
-/// retained if it still appears in `models`.
+/// When `snapshot.default_model` is `None` (for example from a resumed session that cannot tell
+/// the agent's default), an earlier `default_model` for the same Harness and settings fingerprint
+/// is retained if it still appears in `snapshot.models`.
 pub fn record_session_models(
     tx: &mut WriteTx<'_>,
-    profile: &str,
-    harness: &str,
-    fingerprint: Option<&str>,
-    models: &[HarnessModel],
-    default_model: Option<&str>,
-    read_at: Timestamp,
+    snapshot: &ModelListSnapshot<'_>,
 ) -> rusqlite::Result<()> {
-    let preserved_default = if default_model.is_some() {
+    let preserved_default = if snapshot.default_model.is_some() {
         None
     } else {
-        get(tx, profile)?.and_then(|existing| {
-            let same_context =
-                existing.harness == harness && existing.fingerprint.as_deref() == fingerprint;
+        get(tx, snapshot.profile)?.and_then(|existing| {
+            let same_context = existing.harness == snapshot.harness
+                && existing.fingerprint.as_deref() == snapshot.fingerprint;
             same_context
                 .then_some(existing.default_model)
                 .flatten()
-                .filter(|id| models.iter().any(|model| model.id == *id))
+                .filter(|id| snapshot.models.iter().any(|model| model.id == *id))
         })
     };
-    let effective_default = default_model.or(preserved_default.as_deref());
+    let effective_default = snapshot.default_model.or(preserved_default.as_deref());
     record_success(
         tx,
-        profile,
-        harness,
-        fingerprint,
-        None,
-        models,
-        effective_default,
-        read_at,
+        &ModelListSnapshot {
+            default_model: effective_default,
+            harness_version: None,
+            ..*snapshot
+        },
     )
 }
 

@@ -456,28 +456,15 @@ pub(super) fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
 }
 
 fn split_model_columns(line: &str) -> Option<(&str, &str)> {
-    if let Some((id, name)) = line.split_once('\t') {
+    if let Some((id, name)) = line.split_once('\t').or_else(|| line.split_once("  ")) {
         let id = id.trim();
         let name = name.trim();
         if id.is_empty() || id.chars().any(char::is_whitespace) {
             return None;
         }
-        let name = if name.is_empty() { id } else { name };
-        return Some((id, name));
+        return Some((id, if name.is_empty() { id } else { name }));
     }
-    if let Some((id, name)) = line.split_once("  ") {
-        let id = id.trim();
-        let name = name.trim();
-        if id.is_empty() || id.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let name = if name.is_empty() { id } else { name };
-        return Some((id, name));
-    }
-    if !line.chars().any(char::is_whitespace) {
-        return Some((line, line));
-    }
-    None
+    (!line.chars().any(char::is_whitespace)).then_some((line, line))
 }
 
 fn split_effort_variant<'a>(

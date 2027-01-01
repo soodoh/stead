@@ -30,12 +30,12 @@ use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::Clock;
 use crate::database::Database;
-use crate::database::model_lists::{self as db_model_lists, StoredModelList};
+use crate::database::model_lists::{self as db_model_lists, ModelListSnapshot, StoredModelList};
 use crate::database::threads as db_threads;
 use crate::harnesses::adapter::HarnessAdapter;
 use crate::harnesses::direct_command;
 use crate::profile::{HarnessProfile, ProfileError, ProfileSource, Profiles};
-use crate::projects::git::{self, CancellableError};
+use crate::projects::git::{self, CancellableError, ProcessOptions};
 use crate::upgrade::Upgrader;
 
 /// Default wall-clock budget for reading a Harness profile's models (including its version check).
@@ -132,7 +132,8 @@ impl ModelLists {
     }
 
     /// Generic ACP profiles never open a session just to list models; return whatever the last
-    /// live session reported, or `no_session_yet` before any session has opened.
+    /// live session reported for the profile's current launch settings, or `no_session_yet`
+    /// before any matching session has opened.
     fn list_from_session(
         &self,
         profiles: &Profiles,
@@ -144,46 +145,49 @@ impl ModelLists {
             .read(|conn| db_model_lists::get(conn, &profile.slug))?
             .filter(|row| row.harness == profile.harness.id);
 
-        if let Some(error) = availability_error(profiles, profile) {
-            let (base_models, default_model, read_at) = cached_fields(cached.as_ref());
-            let models = apply_profile_settings(base_models, profile, thread_model);
-            return Ok(Outcome::Result(ResponseBody::ModelList {
-                profile: profile.slug.clone(),
-                models,
-                default_model,
-                read_at,
-                error: Some(Box::new(error)),
-            }));
-        }
+        let launch = match resolve_profile_launch(profiles, profile) {
+            Ok(launch) => launch,
+            Err(error) => {
+                return Ok(cached_response(
+                    profile,
+                    cached.as_ref(),
+                    thread_model,
+                    Some(error),
+                ));
+            }
+        };
 
+        let fingerprint = probe_fingerprint(profile, &launch);
         if let Some(row) = cached
             && let Some(read_at) = row.read_at
+            && !row.invalidated
+            && row.fingerprint.as_deref() == Some(fingerprint.as_str())
         {
             let base = row.models.as_deref().unwrap_or(&[]);
-            let models = apply_profile_settings(base, profile, thread_model);
-            return Ok(Outcome::Result(ResponseBody::ModelList {
-                profile: profile.slug.clone(),
-                models,
-                default_model: row.default_model,
-                read_at: Some(read_at),
-                error: None,
-            }));
+            return Ok(model_list_response(
+                profile,
+                base,
+                row.default_model,
+                Some(read_at),
+                thread_model,
+                None,
+            ));
         }
 
-        let models = apply_profile_settings(&[], profile, thread_model);
-        Ok(Outcome::Result(ResponseBody::ModelList {
-            profile: profile.slug.clone(),
-            models,
-            default_model: None,
-            read_at: None,
-            error: Some(Box::new(ModelListError {
+        Ok(model_list_response(
+            profile,
+            &[],
+            None,
+            None,
+            thread_model,
+            Some(ModelListError {
                 reason: ModelListReason::NoSessionYet,
                 message: format!(
                     "no session has opened for `{}` yet; start a Thread to read its models",
                     profile.slug
                 ),
-            })),
-        }))
+            }),
+        ))
     }
 
     /// Probeable Harnesses (Claude, pi, agy): check version + settings fingerprint + sign-in
@@ -201,27 +205,15 @@ impl ModelLists {
             .read(|conn| db_model_lists::get(conn, &profile.slug))?
             .filter(|row| row.harness == profile.harness.id);
 
-        if !profile.settings.enabled {
-            let error = ModelListError {
-                reason: ModelListReason::ProfileUnavailable,
-                message: ProfileError::TurnedOff(profile.slug.clone()).to_string(),
-            };
-            return self.record_and_return_failure(profile, cached.as_ref(), thread_model, error);
-        }
-
-        let launch = match profiles.resolve(profile) {
+        let launch = match resolve_profile_launch(profiles, profile) {
             Ok(launch) => launch,
-            Err(profile_error) => {
-                let error = ModelListError {
-                    reason: ModelListReason::ProfileUnavailable,
-                    message: profile_error.to_string(),
-                };
-                return self.record_and_return_failure(
+            Err(error) => {
+                return Ok(cached_response(
                     profile,
                     cached.as_ref(),
                     thread_model,
-                    error,
-                );
+                    Some(error),
+                ));
             }
         };
 
@@ -234,44 +226,46 @@ impl ModelLists {
             match self.probe_version(&adapter, profile, &launch, &cwd, deadline, is_stopping) {
                 VersionCheckResult::Version(version) => version,
                 VersionCheckResult::TimedOut => {
-                    let error = timed_out_error();
+                    let same_context = cached.as_ref().is_some_and(|row| {
+                        row.fingerprint.as_deref() == Some(fingerprint.as_str())
+                    });
                     return self.record_and_return_failure(
                         profile,
                         cached.as_ref(),
+                        same_context,
                         thread_model,
-                        error,
+                        timed_out_error(),
                     );
                 }
                 VersionCheckResult::Stopping => {
-                    let (base_models, default_model, read_at) = cached_fields(cached.as_ref());
-                    let models = apply_profile_settings(base_models, profile, thread_model);
-                    return Ok(Outcome::Result(ResponseBody::ModelList {
-                        profile: profile.slug.clone(),
-                        models,
-                        default_model,
-                        read_at,
-                        error: Some(Box::new(stopping_error())),
-                    }));
+                    return Ok(cached_response(
+                        profile,
+                        cached.as_ref(),
+                        thread_model,
+                        Some(stopping_error()),
+                    ));
                 }
             };
 
+        let same_context = cached.as_ref().is_some_and(|row| {
+            row.fingerprint.as_deref() == Some(fingerprint.as_str())
+                && row.harness_version == current_version
+        });
         let cache_fresh = !refresh
-            && cached.as_ref().is_some_and(|row| {
-                row.read_at.is_some()
-                    && !row.invalidated
-                    && row.fingerprint.as_deref() == Some(fingerprint.as_str())
-                    && row.harness_version == current_version
-            });
+            && same_context
+            && cached
+                .as_ref()
+                .is_some_and(|row| row.read_at.is_some() && !row.invalidated);
         if cache_fresh && let Some(row) = cached {
             let base = row.models.as_deref().unwrap_or(&[]);
-            let models = apply_profile_settings(base, profile, thread_model);
-            return Ok(Outcome::Result(ResponseBody::ModelList {
-                profile: profile.slug.clone(),
-                models,
-                default_model: row.default_model,
-                read_at: row.read_at,
-                error: None,
-            }));
+            return Ok(model_list_response(
+                profile,
+                base,
+                row.default_model,
+                row.read_at,
+                thread_model,
+                row.last_error,
+            ));
         }
 
         match self.probe_models(&adapter, profile, &launch, &cwd, deadline, is_stopping) {
@@ -286,13 +280,15 @@ impl ModelLists {
                 self.database.write(move |tx| {
                     db_model_lists::record_success(
                         tx,
-                        &slug,
-                        &harness_id,
-                        Some(&stored_fp),
-                        stored_ver.as_deref(),
-                        &stored_models,
-                        stored_default.as_deref(),
-                        read_at,
+                        &ModelListSnapshot {
+                            profile: &slug,
+                            harness: &harness_id,
+                            fingerprint: Some(&stored_fp),
+                            harness_version: stored_ver.as_deref(),
+                            models: &stored_models,
+                            default_model: stored_default.as_deref(),
+                            read_at,
+                        },
                     )
                 })?;
                 tracing::debug!(
@@ -301,26 +297,21 @@ impl ModelLists {
                     count = harness_models.len(),
                     "read Harness model list"
                 );
-                let models = apply_profile_settings(&harness_models, profile, thread_model);
-                Ok(Outcome::Result(ResponseBody::ModelList {
-                    profile: profile.slug.clone(),
-                    models,
+                Ok(model_list_response(
+                    profile,
+                    &harness_models,
                     default_model,
-                    read_at: Some(read_at),
-                    error: None,
-                }))
+                    Some(read_at),
+                    thread_model,
+                    None,
+                ))
             }
-            Err(ProbeFailure::Stopping) => {
-                let (base_models, default_model, read_at) = cached_fields(cached.as_ref());
-                let models = apply_profile_settings(base_models, profile, thread_model);
-                Ok(Outcome::Result(ResponseBody::ModelList {
-                    profile: profile.slug.clone(),
-                    models,
-                    default_model,
-                    read_at,
-                    error: Some(Box::new(stopping_error())),
-                }))
-            }
+            Err(ProbeFailure::Stopping) => Ok(cached_response(
+                profile,
+                cached.as_ref(),
+                thread_model,
+                Some(stopping_error()),
+            )),
             Err(ProbeFailure::Error(error)) => {
                 tracing::warn!(
                     profile = %profile.slug,
@@ -328,7 +319,13 @@ impl ModelLists {
                     reason = ?error.reason,
                     "failed to read Harness model list"
                 );
-                self.record_and_return_failure(profile, cached.as_ref(), thread_model, error)
+                self.record_and_return_failure(
+                    profile,
+                    cached.as_ref(),
+                    same_context,
+                    thread_model,
+                    error,
+                )
             }
         }
     }
@@ -337,6 +334,7 @@ impl ModelLists {
         &self,
         profile: &HarnessProfile,
         cached: Option<&StoredModelList>,
+        same_context: bool,
         thread_model: Option<&str>,
         error: ModelListError,
     ) -> rusqlite::Result<Outcome> {
@@ -344,17 +342,9 @@ impl ModelLists {
         let harness_id = profile.harness.id.to_owned();
         let stored_error = error.clone();
         self.database.write(move |tx| {
-            db_model_lists::record_failure(tx, &slug, &harness_id, &stored_error)
+            db_model_lists::record_failure(tx, &slug, &harness_id, same_context, &stored_error)
         })?;
-        let (base_models, default_model, read_at) = cached_fields(cached);
-        let models = apply_profile_settings(base_models, profile, thread_model);
-        Ok(Outcome::Result(ResponseBody::ModelList {
-            profile: profile.slug.clone(),
-            models,
-            default_model,
-            read_at,
-            error: Some(Box::new(error)),
-        }))
+        Ok(cached_response(profile, cached, thread_model, Some(error)))
     }
 
     fn probe_version(
@@ -383,16 +373,15 @@ impl ModelLists {
         else {
             return VersionCheckResult::Version(None);
         };
-        match git::output_cancellable_with_stdin(
-            command,
-            None,
-            Some(deadline),
-            true,
-            false,
-            Some(MAX_PROBE_STDOUT_BYTES),
-            Some(&self.upgrader),
-            is_stopping,
-        ) {
+        let options = ProcessOptions {
+            stdin: None,
+            deadline: Some(deadline),
+            capture_stdout: true,
+            capture_stderr: false,
+            max_stdout_bytes: Some(MAX_PROBE_STDOUT_BYTES),
+            upgrader: Some(&self.upgrader),
+        };
+        match git::output_cancellable_with_stdin(command, options, is_stopping) {
             Ok(output) if output.status.success() => {
                 let version = match adapter.parse_probe(ProbeKind::Version, &output.stdout) {
                     Ok(ProbeReport::Version { version }) => Some(version),
@@ -437,25 +426,25 @@ impl ModelLists {
                 })
             })?;
         let stdin_bytes = adapter.probe_stdin(ProbeKind::Models);
-        let stdin = (!stdin_bytes.is_empty()).then_some(stdin_bytes);
-        let output = git::output_cancellable_with_stdin(
-            command,
-            stdin,
-            Some(deadline),
-            true,
-            false,
-            Some(MAX_PROBE_STDOUT_BYTES),
-            Some(&self.upgrader),
-            is_stopping,
-        )
-        .map_err(|error| match error {
-            CancellableError::TimedOut => ProbeFailure::Error(timed_out_error()),
-            CancellableError::Stopping => ProbeFailure::Stopping,
-            CancellableError::Io(_) => ProbeFailure::Error(ModelListError {
-                reason: ModelListReason::ReadFailed,
-                message: "cannot launch the Harness to read its models".to_owned(),
-            }),
-        })?;
+        let options = ProcessOptions {
+            stdin: (!stdin_bytes.is_empty()).then_some(stdin_bytes),
+            deadline: Some(deadline),
+            capture_stdout: true,
+            capture_stderr: false,
+            max_stdout_bytes: Some(MAX_PROBE_STDOUT_BYTES),
+            upgrader: Some(&self.upgrader),
+        };
+        let output =
+            git::output_cancellable_with_stdin(command, options, is_stopping).map_err(|error| {
+                match error {
+                    CancellableError::TimedOut => ProbeFailure::Error(timed_out_error()),
+                    CancellableError::Stopping => ProbeFailure::Stopping,
+                    CancellableError::Io(_) => ProbeFailure::Error(ModelListError {
+                        reason: ModelListReason::ReadFailed,
+                        message: "cannot launch the Harness to read its models".to_owned(),
+                    }),
+                }
+            })?;
 
         if !output.status.success() {
             let message = match output.status.code() {
@@ -502,37 +491,62 @@ enum ProbeFailure {
     Error(ModelListError),
 }
 
-fn availability_error(profiles: &Profiles, profile: &HarnessProfile) -> Option<ModelListError> {
+fn resolve_profile_launch(
+    profiles: &Profiles,
+    profile: &HarnessProfile,
+) -> Result<LaunchProfile, ModelListError> {
     if !profile.settings.enabled {
-        return Some(ModelListError {
+        return Err(ModelListError {
             reason: ModelListReason::ProfileUnavailable,
             message: ProfileError::TurnedOff(profile.slug.clone()).to_string(),
         });
     }
-    if let Err(error) = profiles.resolve(profile) {
-        return Some(ModelListError {
-            reason: ModelListReason::ProfileUnavailable,
-            message: error.to_string(),
-        });
-    }
-    None
+    profiles.resolve(profile).map_err(|error| ModelListError {
+        reason: ModelListReason::ProfileUnavailable,
+        message: error.to_string(),
+    })
 }
 
-fn cached_fields(
+fn model_list_response(
+    profile: &HarnessProfile,
+    base_models: &[HarnessModel],
+    default_model: Option<String>,
+    read_at: Option<stead_protocol::Timestamp>,
+    thread_model: Option<&str>,
+    error: Option<ModelListError>,
+) -> Outcome {
+    let models = apply_profile_settings(base_models, profile, thread_model);
+    Outcome::Result(ResponseBody::ModelList {
+        profile: profile.slug.clone(),
+        models,
+        default_model,
+        read_at,
+        error: error.map(Box::new),
+    })
+}
+
+fn cached_response(
+    profile: &HarnessProfile,
     cached: Option<&StoredModelList>,
-) -> (
-    &[HarnessModel],
-    Option<String>,
-    Option<stead_protocol::Timestamp>,
-) {
-    match cached {
+    thread_model: Option<&str>,
+    error: Option<ModelListError>,
+) -> Outcome {
+    let (base_models, default_model, read_at) = match cached {
         Some(row) if row.read_at.is_some() => (
             row.models.as_deref().unwrap_or(&[]),
             row.default_model.clone(),
             row.read_at,
         ),
-        _ => (&[], None, None),
-    }
+        _ => (&[][..], None, None),
+    };
+    model_list_response(
+        profile,
+        base_models,
+        default_model,
+        read_at,
+        thread_model,
+        error,
+    )
 }
 
 fn timed_out_error() -> ModelListError {

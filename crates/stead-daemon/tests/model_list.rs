@@ -529,6 +529,56 @@ binary_path = "{}"
         launches_before,
         "reading cached ACP session models must not launch a new process"
     );
+
+    // Overlay-only settings edits (favorite_models) keep the session list without re-launching.
+    edit_settings(
+        &client,
+        vec![set_profile_key(
+            "custom-acp",
+            &["favorite_models"],
+            json!(["beta"]),
+        )],
+    );
+    let overlaid = model_list(&client, "custom-acp", false, None);
+    assert_eq!(overlaid.error, None);
+    assert_eq!(overlaid.models.len(), 2);
+    assert!(!overlaid.models[0].favorite);
+    assert!(overlaid.models[1].favorite);
+    assert_eq!(count_lines(&acp_launches), launches_before);
+
+    // Repointing binary_path to another ACP agent invalidates the cached session list back to
+    // no_session_yet without spawning the new binary.
+    let other_launches = home.root().join("acp-other-launches.log");
+    let other_agent = install_script(
+        &home,
+        "fake-acp-other",
+        &format!(
+            r#"echo "$*" >> "{log}"
+exit 0"#,
+            log = other_launches.display(),
+        ),
+    );
+    edit_settings(
+        &client,
+        vec![set_profile_key(
+            "custom-acp",
+            &["binary_path"],
+            json!(other_agent.to_string_lossy()),
+        )],
+    );
+    let after_repoint = model_list(&client, "custom-acp", false, None);
+    assert_eq!(after_repoint.read_at, None);
+    assert!(after_repoint.models.is_empty());
+    assert_eq!(after_repoint.default_model, None);
+    assert_eq!(
+        after_repoint.error.as_ref().map(|e| e.reason),
+        Some(ModelListReason::NoSessionYet)
+    );
+    assert_eq!(
+        count_lines(&other_launches),
+        0,
+        "repointing a generic ACP binary must not spawn it to read models"
+    );
 }
 
 #[test]
@@ -623,6 +673,17 @@ esac"#,
         Some(ModelListReason::ReadFailed)
     );
 
+    // 3b. A later cached read (refresh: false) keeps surfacing the persisted failure alongside the
+    // last list instead of silently clearing the error.
+    let cached_after_fail = model_list(&client, "claude", false, None);
+    assert_eq!(cached_after_fail.read_at, Some(t1));
+    assert_eq!(cached_after_fail.models.len(), 1);
+    assert_eq!(cached_after_fail.models[0].id, "default");
+    assert_eq!(
+        cached_after_fail.error.as_ref().map(|e| e.reason),
+        Some(ModelListReason::ReadFailed)
+    );
+
     // 4. Slow probe times out while keeping the last list AND never blocks concurrent requests.
     fs::write(&mode_file, "slow").unwrap();
     let slow_req = client.request(RequestBody::ModelList {
@@ -671,6 +732,33 @@ esac"#,
         error.as_ref().map(|e| e.reason),
         Some(ModelListReason::TimedOut)
     );
+
+    // 4b. Cached read right after timeout returns the kept list + TimedOut immediately without
+    // re-blocking on the slow Harness.
+    let cached_timeout_started = Instant::now();
+    let cached_after_timeout = model_list(&client, "claude", false, None);
+    assert!(
+        cached_timeout_started.elapsed() < Duration::from_millis(300),
+        "cached read after timeout re-probed slowly: {:?}",
+        cached_timeout_started.elapsed()
+    );
+    assert_eq!(cached_after_timeout.read_at, Some(t1));
+    assert_eq!(cached_after_timeout.models.len(), 1);
+    assert_eq!(
+        cached_after_timeout.error.as_ref().map(|e| e.reason),
+        Some(ModelListReason::TimedOut)
+    );
+
+    // 5. A succeeding refresh clears the persisted failure on both that reply and later cached reads.
+    fs::write(&mode_file, "ok").unwrap();
+    home.advance_clock(Duration::from_secs(10));
+    let t2 = home.now();
+    let recovered = model_list(&client, "claude", true, None);
+    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.read_at, Some(t2));
+    let cached_recovered = model_list(&client, "claude", false, None);
+    assert_eq!(cached_recovered.error, None);
+    assert_eq!(cached_recovered.read_at, Some(t2));
 }
 
 #[test]
@@ -819,6 +907,27 @@ binary_path = "/no/such/pi"
         1,
         "overlay-only settings edit must not trigger a Harness re-probe"
     );
+
+    // Disabling a cached profile reports ProfileUnavailable while keeping its last list, and
+    // re-enabling it clears the transient unavailability without poisoning last_error or re-probing.
+    edit_settings(
+        &client,
+        vec![set_profile_key("claude", &["enabled"], json!(false))],
+    );
+    let disabled = model_list(&client, "claude", false, None);
+    assert_eq!(
+        disabled.error.as_ref().map(|e| e.reason),
+        Some(ModelListReason::ProfileUnavailable)
+    );
+    assert_eq!(disabled.models.len(), 4);
+    edit_settings(
+        &client,
+        vec![set_profile_key("claude", &["enabled"], json!(true))],
+    );
+    let re_enabled = model_list(&client, "claude", false, None);
+    assert_eq!(re_enabled.error, None);
+    assert_eq!(re_enabled.models.len(), 4);
+    assert_eq!(count_lines(&probe_count), 1);
 
     // Unavailable profiles return ProfileUnavailable in ModelList; unknown profile / thread return
     // RequestError.
@@ -969,6 +1078,10 @@ harness = "claude"
     wait_for_terminal_record(&client, index, &terminal_id, false);
     let r6 = model_list(&client, "work", false, None);
     assert_eq!(r6.models[0].id, "m-signed-in");
+    assert_eq!(count_lines(&probe_count), 5);
+    // A second read right after sign-in must hit cache rather than racing a second invalidation.
+    let r6_cached = model_list(&client, "work", false, None);
+    assert_eq!(r6_cached.models[0].id, "m-signed-in");
     assert_eq!(count_lines(&probe_count), 5);
 
     // 7. Renaming the profile preserves its cached list without re-probing.

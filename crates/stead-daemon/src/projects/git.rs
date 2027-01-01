@@ -750,28 +750,43 @@ pub(crate) enum CancellableError {
     Io(io::Error),
 }
 
-/// Runs `command` in a process group of its own, optionally writing `stdin_bytes` to its stdin
-/// before closing it. Kills the whole process group if `deadline` elapses or `is_stopping`
-/// becomes `true`. Holds `upgrader` off while spawning.
+/// Options controlling how [`output_cancellable_with_stdin`] runs and captures a child process.
+pub(crate) struct ProcessOptions<'a> {
+    /// Optional bytes written to the child's stdin before closing it.
+    pub stdin: Option<Vec<u8>>,
+    /// Wall-clock deadline after which the child's process group is killed.
+    pub deadline: Option<Instant>,
+    /// Whether to collect stdout bytes (otherwise stdout is routed to `/dev/null`).
+    pub capture_stdout: bool,
+    /// Whether to collect stderr bytes (otherwise stderr is drained to a sink).
+    pub capture_stderr: bool,
+    /// Optional byte cap for captured stdout; excess bytes are drained to a sink.
+    pub max_stdout_bytes: Option<usize>,
+    /// Upgrader held off while spawning the child.
+    pub upgrader: Option<&'a Upgrader>,
+}
+
+/// Runs `command` in a process group of its own, optionally writing `options.stdin` to its stdin
+/// before closing it. Kills the whole process group if `options.deadline` elapses or `is_stopping`
+/// becomes `true`. Holds `options.upgrader` off while spawning.
 ///
-/// When `capture_stderr` is `false`, stderr is still drained to a sink so the child cannot block
-/// on a full pipe, while ensuring stderr bytes (which can contain secrets) are neither stored nor
-/// returned. When `max_stdout_bytes` is set, stdout capture is capped at that many bytes and any
-/// excess is drained to a sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper shared by git and model_list probes"
-)]
+/// When `options.capture_stderr` is `false`, stderr is still drained to a sink so the child cannot
+/// block on a full pipe, while ensuring stderr bytes (which can contain secrets) are neither
+/// stored nor returned. When `options.max_stdout_bytes` is set, stdout capture is capped at that
+/// many bytes and any excess is drained to a sink.
 pub(crate) fn output_cancellable_with_stdin(
     mut command: Command,
-    stdin_bytes: Option<Vec<u8>>,
-    deadline: Option<Instant>,
-    capture_stdout: bool,
-    capture_stderr: bool,
-    max_stdout_bytes: Option<usize>,
-    upgrader: Option<&Upgrader>,
+    options: ProcessOptions<'_>,
     is_stopping: &dyn Fn() -> bool,
 ) -> Result<Output, CancellableError> {
+    let ProcessOptions {
+        stdin: stdin_bytes,
+        deadline,
+        capture_stdout,
+        capture_stderr,
+        max_stdout_bytes,
+        upgrader,
+    } = options;
     if stdin_bytes.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -885,12 +900,14 @@ pub(crate) fn output_cancellable(
 ) -> Result<Output, String> {
     output_cancellable_with_stdin(
         command,
-        None,
-        deadline,
-        capture_stdout,
-        true,
-        None,
-        upgrader,
+        ProcessOptions {
+            stdin: None,
+            deadline,
+            capture_stdout,
+            capture_stderr: true,
+            max_stdout_bytes: None,
+            upgrader,
+        },
         is_stopping,
     )
     .map_err(|error| match error {

@@ -872,15 +872,8 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                 spawn_cleanup(&inner, &mut cleanups, move |inner| {
                     let is_stopping = || inner.stopping.load(Ordering::Relaxed);
                     let Context {
-                        database,
-                        profiles,
-                        upgrader,
-                        ..
+                        profiles, upgrader, ..
                     } = &*inner.context;
-                    let invalidate_slug = slug.clone();
-                    let _ = database.write(move |tx| {
-                        crate::database::model_lists::invalidate(tx, &invalidate_slug)
-                    });
                     harness_list::reprobe(profiles, upgrader, &slug, &is_stopping);
                 });
             }

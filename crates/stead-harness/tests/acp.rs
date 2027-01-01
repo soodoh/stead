@@ -5760,3 +5760,114 @@ fn v1_legacy_available_models_emit_models_changed() {
         }))
     );
 }
+
+#[test]
+fn v1_legacy_models_with_thought_level_config_option_records_efforts() {
+    // 1. Both legacy `models` and `configOptions` (`thought_level`) in the session/new result.
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &open,
+            &json!({
+                "sessionId": "sess-1",
+                "configOptions": [
+                    {
+                        "id": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    },
+                ],
+                "models": {
+                    "currentModelId": "small-1",
+                    "availableModels": [
+                        {"modelId": "small-1", "name": "Small", "description": "Quick"},
+                        {"modelId": "large-1", "name": "Large"},
+                    ],
+                },
+            }),
+        )],
+    );
+    assert!(
+        events(&mut adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![
+                HarnessModel {
+                    id: "small-1".to_owned(),
+                    name: "Small".to_owned(),
+                    description: Some("Quick".to_owned()),
+                    effort_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    default_effort: Some("high".to_owned()),
+                },
+                HarnessModel {
+                    id: "large-1".to_owned(),
+                    name: "Large".to_owned(),
+                    description: None,
+                    effort_levels: None,
+                    default_effort: None,
+                },
+            ],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+
+    // 2. Early `config_option_update` with `thought_level` before session/new answers with
+    //    legacy `models` and no `configOptions`.
+    let mut early_adapter = self::adapter(new_session());
+    let init = written(&mut early_adapter);
+    feed(&mut early_adapter, &[result(&init, &v1_agent())]);
+    let open = written(&mut early_adapter);
+    feed(
+        &mut early_adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "effort",
+                        "name": "Effort",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                        ],
+                    },
+                ],
+            })),
+            result(
+                &open,
+                &json!({
+                    "sessionId": "sess-1",
+                    "models": {
+                        "currentModelId": "small-1",
+                        "availableModels": [
+                            {"modelId": "small-1", "name": "Small"},
+                        ],
+                    },
+                }),
+            ),
+        ],
+    );
+    assert!(
+        events(&mut early_adapter).contains(&Event::new(EventKind::ModelsChanged {
+            models: vec![HarnessModel {
+                id: "small-1".to_owned(),
+                name: "Small".to_owned(),
+                description: None,
+                effort_levels: Some(vec!["low".to_owned(), "medium".to_owned()]),
+                default_effort: Some("medium".to_owned()),
+            }],
+            default_model: Some("small-1".to_owned()),
+        }))
+    );
+}

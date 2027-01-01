@@ -372,8 +372,13 @@ impl HarnessAdapter {
     /// Whether this Harness supports [`ProbeKind::Models`] (asking for models without opening a
     /// session). Generic ACP agents return `false` and supply models only from live sessions.
     pub fn supports_models_probe(harness: &Harness) -> bool {
-        let adapter = Self::without_session(harness);
-        matches!(adapter, Self::Claude(_) | Self::Pi(_) | Self::Agy(_))
+        let request = ProbeLaunchRequest {
+            cwd: "/".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile::default(),
+        };
+        let spec = Self::without_session(harness).probe_launch_spec(&request);
+        !matches!(spec, Err(LaunchError::Unsupported(_)))
     }
 
     /// [`Adapter::probe_launch_spec`].

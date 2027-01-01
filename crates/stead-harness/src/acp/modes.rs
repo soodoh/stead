@@ -76,6 +76,16 @@ struct ConfigModel {
     description: Option<String>,
 }
 
+impl From<ConfigOptionValue> for ConfigModel {
+    fn from(value: ConfigOptionValue) -> Self {
+        Self {
+            name: value.name.unwrap_or_else(|| value.value.clone()),
+            id: value.value,
+            description: value.description,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct SessionConfig {
     mode: Option<Choice>,
@@ -89,6 +99,9 @@ pub(super) struct SessionConfig {
     access_after_plan: Option<AccessLevel>,
     model: Option<Choice>,
     effort: Option<Choice>,
+    /// Every effort level the session's active `thought_level` option offers, in the agent's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    efforts: Vec<String>,
     reported_mode: Option<(Option<AccessLevel>, bool)>,
     reported_model: Option<(String, Option<String>)>,
     /// Every model the session offers, in the agent's order.
@@ -142,8 +155,8 @@ impl SessionConfig {
         self.mode.take_if(|choice| is_option(choice));
         self.model.take_if(|choice| is_option(choice));
         self.effort = None;
+        self.efforts.clear();
         let mut new_models: Option<Vec<ConfigModel>> = None;
-        let mut new_efforts: Option<Vec<String>> = None;
         for option in options {
             let slot = match option.setting {
                 Setting::Mode => &mut self.mode,
@@ -166,21 +179,10 @@ impl SessionConfig {
                     self.modes = option.values.into_iter().map(|value| value.value).collect();
                 }
                 Setting::Model => {
-                    new_models = Some(
-                        option
-                            .values
-                            .into_iter()
-                            .map(|value| ConfigModel {
-                                name: value.name.unwrap_or_else(|| value.value.clone()),
-                                id: value.value,
-                                description: value.description,
-                            })
-                            .collect(),
-                    );
+                    new_models = Some(option.values.into_iter().map(ConfigModel::from).collect());
                 }
                 Setting::Effort => {
-                    new_efforts =
-                        Some(option.values.into_iter().map(|value| value.value).collect());
+                    self.efforts = option.values.into_iter().map(|value| value.value).collect();
                 }
             }
         }
@@ -189,20 +191,12 @@ impl SessionConfig {
         {
             self.models = models;
         }
-        if let Some(current_model) = self.model.as_ref().map(|choice| choice.current.clone()) {
-            if is_initial_new {
-                self.default_model = Some(current_model.clone());
-            }
-            if let Some(efforts) = new_efforts.filter(|efforts| !efforts.is_empty()) {
-                self.model_efforts.insert(current_model.clone(), efforts);
-                if is_initial_new
-                    && let Some(current_effort) =
-                        self.effort.as_ref().map(|choice| choice.current.clone())
-                {
-                    self.default_efforts.insert(current_model, current_effort);
-                }
-            }
+        if is_initial_new
+            && let Some(current_model) = self.model.as_ref().map(|choice| choice.current.clone())
+        {
+            self.default_model = Some(current_model);
         }
+        self.record_current_efforts(is_initial_new);
         self.observe_mode();
     }
 
@@ -232,17 +226,31 @@ impl SessionConfig {
                 current: current.clone(),
             });
             if !available.is_empty() {
-                self.models = available
-                    .into_iter()
-                    .map(|value| ConfigModel {
-                        name: value.name.unwrap_or_else(|| value.value.clone()),
-                        id: value.value,
-                        description: value.description,
-                    })
-                    .collect();
+                self.models = available.into_iter().map(ConfigModel::from).collect();
             }
             if is_initial_new {
                 self.default_model = Some(current);
+            }
+            self.record_current_efforts(is_initial_new);
+        }
+    }
+
+    /// Attributes the active `thought_level` option's values (and initial default, on a new
+    /// session) to whichever model is currently selected. Called from both [`Self::take_options`]
+    /// and [`Self::take_models`] so hybrid v1 agents that pair legacy `models` with a
+    /// `thought_level` config option keep their effort levels regardless of order.
+    fn record_current_efforts(&mut self, is_initial_new: bool) {
+        if self.efforts.is_empty() {
+            return;
+        }
+        if let Some(current_model) = self.model.as_ref().map(|choice| choice.current.clone()) {
+            self.model_efforts
+                .insert(current_model.clone(), self.efforts.clone());
+            if is_initial_new
+                && let Some(current_effort) =
+                    self.effort.as_ref().map(|choice| choice.current.clone())
+            {
+                self.default_efforts.insert(current_model, current_effort);
             }
         }
     }

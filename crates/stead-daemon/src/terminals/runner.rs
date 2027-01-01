@@ -1312,10 +1312,14 @@ impl PtyRunner {
         let ended = stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
         let now = (self.context.clock)();
         let id = self.record.id.clone();
-        let _ = self
-            .context
-            .database
-            .write(move |tx| db_terminals::delete_index_record(tx, &id, now));
+        let sign_in_profile = self.sign_in_profile.clone();
+        let _ = self.context.database.write(move |tx| {
+            db_terminals::delete_index_record(tx, &id, now)?;
+            if let Some(profile) = &sign_in_profile {
+                crate::database::model_lists::invalidate(tx, profile)?;
+            }
+            Ok(())
+        });
         self.forget_holder(ended);
         self.fail_pending_views(unknown_terminal);
     }
