@@ -372,24 +372,41 @@ impl<'a> Scrubber<'a> {
         let mut blocks = Vec::new();
         for (number, record) in records.enumerate() {
             let message = &record["stdout"];
-            if message["type"] != "stream_event" {
-                continue;
-            }
-            let event = &message["event"];
-            let key = (
-                message["parent_tool_use_id"].to_string(),
-                event["index"].as_u64().unwrap_or_default(),
-            );
-            if event["type"] == "content_block_start" {
-                blocks.extend(open.remove(&key));
-                continue;
-            }
-            let fragment = FRAGMENT_FIELDS
-                .iter()
-                .find_map(|field| event["delta"][field].as_str());
-            if let Some(fragment) = fragment {
-                let fragment = (number, fragment.to_owned());
-                open.entry(key).or_default().push(fragment);
+            if message["type"] == "stream_event" {
+                let event = &message["event"];
+                let key = (
+                    message["parent_tool_use_id"].to_string(),
+                    event["index"].as_u64().unwrap_or_default(),
+                );
+                if event["type"] == "content_block_start" {
+                    blocks.extend(open.remove(&key));
+                    continue;
+                }
+                let fragment = FRAGMENT_FIELDS
+                    .iter()
+                    .find_map(|field| event["delta"][field].as_str());
+                if let Some(fragment) = fragment {
+                    let fragment = (number, fragment.to_owned());
+                    open.entry(key).or_default().push(fragment);
+                }
+            } else if message["type"] == "message_update" {
+                let event = &message["assistantMessageEvent"];
+                let kind = event["type"].as_str().unwrap_or_default();
+                let key = (
+                    format!("pi:{kind}"),
+                    event["contentIndex"].as_u64().unwrap_or_default(),
+                );
+                if kind.ends_with("_start") {
+                    blocks.extend(open.remove(&key));
+                    continue;
+                }
+                if matches!(kind, "thinking_delta" | "text_delta" | "toolcall_delta")
+                    && let Some(fragment) = event["delta"].as_str()
+                {
+                    open.entry(key)
+                        .or_default()
+                        .push((number, fragment.to_owned()));
+                }
             }
         }
         blocks.extend(open.into_values());
@@ -454,6 +471,13 @@ impl<'a> Scrubber<'a> {
                             && event == "event"
                             && delta == "delta"
                             && FRAGMENT_FIELDS.contains(&field.as_str()) =>
+                    {
+                        self.fragments.get(&number).cloned()
+                    }
+                    [stdout, event, field]
+                        if stdout == "stdout"
+                            && event == "assistantMessageEvent"
+                            && field == "delta" =>
                     {
                         self.fragments.get(&number).cloned()
                     }
@@ -641,7 +665,9 @@ fn blanked(
         "data" if kind == "redacted_thinking" => "\"redacted\"",
         // What opencode keeps of a provider's encrypted reasoning.
         "reasoningDetails" => "[]",
-        "timestamp" | "written_at" if clocks == Clocks::Blanked && value.starts_with('"') => {
+        "timestamp" | "updatedAt" | "written_at"
+            if clocks == Clocks::Blanked && value.starts_with('"') =>
+        {
             "\"1970-01-01T00:00:00.000Z\""
         }
         _ if (key.ends_with("_ms") || key.ends_with("Ms")) && is_number => "0",
@@ -1029,6 +1055,36 @@ mod tests {
                 delta(0, "partial_json", r#"/n.txt\"}"#),
                 delta(1, "text", "ask user@example.com"),
                 delta(1, "text", " now"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_split_across_pi_message_updates_is_redacted_and_keeps_its_records() {
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let delta = |index: u32, kind: &str, text: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"message_update","assistantMessageEvent":{{"type":"{kind}","contentIndex":{index},"delta":"{text}"}}}}}}"#
+            )
+        };
+        let lines = [
+            delta(0, "thinking_delta", "key sk-ant-api03-"),
+            delta(0, "thinking_delta", "abcdefgh12345678 ok"),
+            delta(1, "text_delta", "see /tm"),
+            delta(1, "text_delta", "p/rec-1/work/a.txt"),
+            delta(2, "toolcall_delta", r#"{\"path\":\"/tm"#),
+            delta(2, "toolcall_delta", r#"p/rec-1/work/b.txt\"}"#),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            scrubbed(&lines, &literals),
+            [
+                delta(0, "thinking_delta", "key <secret>"),
+                delta(0, "thinking_delta", " ok"),
+                delta(1, "text_delta", "see /work"),
+                delta(1, "text_delta", "/a.txt"),
+                delta(2, "toolcall_delta", r#"{\"path\":\"/work"#),
+                delta(2, "toolcall_delta", r#"/b.txt\"}"#),
             ]
         );
     }

@@ -249,9 +249,12 @@ jobs:
             scripts/probe-claude.ts
             scripts/with-macos-tmpdir.test.ts
             scripts/with-macos-tmpdir.ts
+            xtask/src/harness_contract.rs
             xtask/src/notifier_app.rs
             xtask/src/record.rs
             xtask/src/record/pty.rs
+            xtask/src/record_acp.rs
+            xtask/src/record_agy.rs
             xtask/src/record_pi.rs
           )
           # A path that was moved or deleted would silently stop matching.
