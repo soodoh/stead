@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
 import {
+	loadBaseModSources,
 	loadTestSources,
 	type SourceTarget,
 	selectTestBinaries,
@@ -679,6 +680,285 @@ test("escaped quote char literals do not hide subsequent mod declarations", () =
 			"crates/daemon/tests/hold.rs": "fn main() {}\n",
 		}),
 	).toEqual([serve]);
+});
+
+test("adding pub mod helper; alongside common/helper.rs narrows to helper users and glob importers", () => {
+	const durability = binary("daemon", "durability");
+	const daemonBins = [hold, serve, durability];
+	const baseMod = "pub mod process;\npub struct Home;\n";
+	const headMod = "pub mod helper;\npub mod process;\npub struct Home;\n";
+	const sources = {
+		"crates/daemon/tests/common/mod.rs": headMod,
+		"crates/daemon/tests/common/helper.rs": "pub fn help() {}\n",
+		"crates/daemon/tests/common/process.rs":
+			"use super::helper;\npub struct Scratch;\n",
+		"crates/daemon/tests/hold.rs":
+			"mod common;\nuse common::process::Scratch;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\nuse common::*;\n",
+		"crates/daemon/tests/durability.rs": "mod common;\n",
+	};
+	expect(
+		selectTestBinaries(
+			daemonBins,
+			new Map(Object.entries(sources)),
+			[
+				"crates/daemon/tests/common/mod.rs",
+				"crates/daemon/tests/common/helper.rs",
+			],
+			new Map([["crates/daemon/tests/common/mod.rs", baseMod]]),
+		),
+	).toEqual([hold, serve]);
+});
+
+test("removing pub mod old; from common/mod.rs narrows to old users and glob importers", () => {
+	const durability = binary("daemon", "durability");
+	const unused = binary("daemon", "unused");
+	const daemonBins = [hold, serve, durability, unused];
+	const baseMod = "pub mod old;\npub mod process;\npub struct Home;\n";
+	const headMod = "pub mod process;\npub struct Home;\n";
+	const sources = {
+		"crates/daemon/tests/common/mod.rs": headMod,
+		"crates/daemon/tests/common/process.rs": "pub struct Scratch;\n",
+		"crates/daemon/tests/hold.rs": "mod common;\nuse common::old::Legacy;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\nuse common::*;\n",
+		"crates/daemon/tests/durability.rs":
+			"mod common;\nuse common::process::Scratch;\n",
+		"crates/daemon/tests/unused.rs": "fn main() {}\n",
+	};
+	expect(
+		selectTestBinaries(
+			daemonBins,
+			new Map(Object.entries(sources)),
+			["crates/daemon/tests/common/mod.rs"],
+			new Map([["crates/daemon/tests/common/mod.rs", baseMod]]),
+		),
+	).toEqual([hold, serve]);
+	// When no binary references `old` or glob-imports `common::*`, nothing is selected.
+	expect(
+		selectTestBinaries(
+			[durability, unused],
+			new Map(Object.entries(sources)),
+			["crates/daemon/tests/common/mod.rs"],
+			new Map([["crates/daemon/tests/common/mod.rs", baseMod]]),
+		),
+	).toEqual([]);
+});
+
+test("comment-insensitive plain mod edits still narrow while non-mod, attribute, and string edits fall back", () => {
+	const durability = binary("daemon", "durability");
+	const daemonBins = [hold, serve, durability];
+	const shared = {
+		"crates/daemon/tests/common/helper.rs": "pub fn help() {}\n",
+		"crates/daemon/tests/hold.rs": "mod common;\nuse common::helper::help;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+		"crates/daemon/tests/durability.rs": "fn standalone() {}\n",
+	};
+	const allImporters = [hold, serve];
+
+	// Adding a doc comment alongside `pub mod helper;` still narrows.
+	expect(
+		selectTestBinaries(
+			daemonBins,
+			new Map(
+				Object.entries({
+					...shared,
+					"crates/daemon/tests/common/mod.rs":
+						"//! Docs.\npub mod helper;\npub struct Home;\n",
+				}),
+			),
+			[
+				"crates/daemon/tests/common/mod.rs",
+				"crates/daemon/tests/common/helper.rs",
+			],
+			new Map([["crates/daemon/tests/common/mod.rs", "pub struct Home;\n"]]),
+		),
+	).toEqual([hold]);
+
+	const fallbackCases: Array<[string, string, string]> = [
+		[
+			"#[macro_use] on same line",
+			"pub struct Home;\n",
+			"#[macro_use] pub mod helper;\npub struct Home;\n",
+		],
+		[
+			"#[path = ...] on separate line",
+			"pub struct Home;\n",
+			'#[path = "other.rs"]\npub mod helper;\npub struct Home;\n',
+		],
+		[
+			"#[cfg(...)] attribute",
+			"pub struct Home;\n",
+			"#[cfg(unix)]\npub mod helper;\npub struct Home;\n",
+		],
+		[
+			"attribute shifted onto added mod",
+			"#[cfg(unix)]\npub mod other;\npub struct Home;\n",
+			"#[cfg(unix)]\npub mod helper;\npub mod other;\npub struct Home;\n",
+		],
+		[
+			"attribute shifted off removed mod",
+			"#[cfg(unix)]\npub mod helper;\npub mod other;\npub struct Home;\n",
+			"#[cfg(unix)]\npub mod other;\npub struct Home;\n",
+		],
+		[
+			"added pub fn",
+			"pub struct Home;\n",
+			"pub mod helper;\npub struct Home;\npub fn extra() {}\n",
+		],
+		[
+			"edited string literal",
+			'pub const NAME: &str = "a";\n',
+			'pub mod helper;\npub const NAME: &str = "b";\n',
+		],
+		[
+			"multiline string literal containing mod line",
+			'pub const S: &str = "\n";\n',
+			'pub const S: &str = "\npub mod helper;\n";\n',
+		],
+		[
+			"inline mod block",
+			"pub struct Home;\n",
+			"pub mod helper { pub fn help() {} }\npub struct Home;\n",
+		],
+		[
+			"comment-only edit",
+			"pub struct Home;\n",
+			"//! New doc.\npub struct Home;\n",
+		],
+		[
+			"inner #![macro_use]",
+			"#![macro_use]\npub struct Home;\n",
+			"#![macro_use]\npub mod helper;\npub struct Home;\n",
+		],
+	];
+
+	for (const [label, baseMod, headMod] of fallbackCases) {
+		const got = selectTestBinaries(
+			daemonBins,
+			new Map(
+				Object.entries({
+					...shared,
+					"crates/daemon/tests/common/mod.rs": headMod,
+				}),
+			),
+			["crates/daemon/tests/common/mod.rs"],
+			new Map([["crates/daemon/tests/common/mod.rs", baseMod]]),
+		);
+		expect([label, got]).toEqual([label, allImporters]);
+	}
+
+	// A co-changed helper exporting a macro also flips the narrowed hub back to all importers.
+	expect(
+		selectTestBinaries(
+			daemonBins,
+			new Map(
+				Object.entries({
+					...shared,
+					"crates/daemon/tests/common/mod.rs":
+						"pub mod helper;\npub struct Home;\n",
+					"crates/daemon/tests/common/helper.rs":
+						"#[macro_export]\nmacro_rules! m { () => {} }\n",
+				}),
+			),
+			[
+				"crates/daemon/tests/common/mod.rs",
+				"crates/daemon/tests/common/helper.rs",
+			],
+			new Map([["crates/daemon/tests/common/mod.rs", "pub struct Home;\n"]]),
+		),
+	).toEqual(allImporters);
+});
+
+test("adding pub mod x; falls back to all hub importers when mod.rs references x", () => {
+	const sources = {
+		"crates/daemon/tests/common/mod.rs":
+			"pub mod x;\npub fn call() { x::run(); }\n",
+		"crates/daemon/tests/common/x.rs": "pub fn run() {}\n",
+		"crates/daemon/tests/hold.rs": "mod common;\nuse common::x::run;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+	};
+	expect(
+		selectTestBinaries(
+			[hold, serve],
+			new Map(Object.entries(sources)),
+			["crates/daemon/tests/common/mod.rs"],
+			new Map([
+				["crates/daemon/tests/common/mod.rs", "pub fn call() { x::run(); }\n"],
+			]),
+		),
+	).toEqual([hold, serve]);
+});
+
+test("missing base content for mod.rs falls back to all hub importers", () => {
+	const sources = {
+		"crates/daemon/tests/common/mod.rs": "pub mod helper;\n",
+		"crates/daemon/tests/common/helper.rs": "pub fn help() {}\n",
+		"crates/daemon/tests/hold.rs": "mod common;\nuse common::helper::help;\n",
+		"crates/daemon/tests/serve.rs": "mod common;\n",
+	};
+	// Omitted baseSources (e.g. STRESS_ALL=1).
+	expect(
+		selectTestBinaries([hold, serve], new Map(Object.entries(sources)), [
+			"crates/daemon/tests/common/mod.rs",
+		]),
+	).toEqual([hold, serve]);
+	// Empty baseSources (e.g. brand-new mod.rs absent at base).
+	expect(
+		selectTestBinaries(
+			[hold, serve],
+			new Map(Object.entries(sources)),
+			["crates/daemon/tests/common/mod.rs"],
+			new Map(),
+		),
+	).toEqual([hold, serve]);
+});
+
+test("loadBaseModSources loads existing mod.rs files at base and omits missing ones or when base is null", () => {
+	const repo = mkdtempSync(join(tmpdir(), "check-stress-base-"));
+	const git = (...args: string[]) => {
+		const { success, stderr } = Bun.spawnSync(
+			[
+				"git",
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+				...args,
+			],
+			{ cwd: repo },
+		);
+		if (!success) throw new Error(stderr.toString());
+	};
+	const write = (file: string, text: string) => {
+		mkdirSync(join(repo, dirname(file)), { recursive: true });
+		writeFileSync(join(repo, file), text);
+	};
+	try {
+		git("init", "--quiet");
+		write("crates/daemon/tests/common/mod.rs", "pub mod old;\n");
+		write("crates/daemon/tests/hold.rs", "mod common;\n");
+		git("add", "--all");
+		git("commit", "--quiet", "--message=base");
+		const base = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo })
+			.stdout.toString()
+			.trim();
+		write("crates/daemon/tests/common/mod.rs", "pub mod old;\npub mod new;\n");
+		write("crates/daemon/tests/brand_new/mod.rs", "pub fn hi() {}\n");
+
+		const changed = [
+			"crates/daemon/tests/common/mod.rs",
+			"crates/daemon/tests/brand_new/mod.rs",
+			"crates/daemon/tests/hold.rs",
+		];
+		expect(loadBaseModSources(base, changed, repo)).toEqual(
+			new Map([["crates/daemon/tests/common/mod.rs", "pub mod old;\n"]]),
+		);
+		expect(loadBaseModSources(null, changed, repo)).toEqual(new Map());
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
 });
 
 test("the filterset names each binary with its crate", () => {
