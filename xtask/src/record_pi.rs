@@ -4,8 +4,9 @@
 //! `crates/stead-harness/tests/replay/mod.rs` describes. The `pi` on `PATH` is recorded, unless
 //! `--bin <path>` names another executable. Its version must be in `PiAdapter::tested_versions`.
 //!
-//! - `streaming`: one reply streams reasoning and text and calls two tools, one of which fails.
-//!   The Thread is then renamed, and a second prompt follows.
+//! - `streaming`: one reply streams reasoning and text and calls two tools. The second fails
+//!   while the first is still putting out. The Thread is then renamed, and a second prompt
+//!   follows.
 //! - `tool_images`: `read` returns an image.
 //!
 //! A scripted model on localhost (`scripted_model.rs`) answers them, so recording needs no login
@@ -83,23 +84,26 @@ const SCENARIOS: &[Scenario] = &[
 ];
 
 /// A reply with the token counts that the fixtures pin.
-fn counted(reply: Reply) -> Reply {
+fn with_pinned_usage(reply: Reply) -> Reply {
     reply.usage(1000, 600, 20)
 }
 
 fn streaming() -> Vec<Reply> {
+    // The sleeps put the calls' output in the same order each time: "one", the failure, "two".
     let calls = Reply::reasoning("I need ")
         .and_reasoning("two tools.")
         .and_text("Running them.")
-        .and_tool_call("bash", json!({"command": "echo one; sleep 0.3; echo two"}))
-        .and_tool_call("read", json!({"path": "missing.txt"}));
+        .and_tool_call("bash", json!({"command": "echo one; sleep 1; echo two"}))
+        .and_tool_call("bash", json!({"command": "sleep 0.5; echo three; exit 1"}));
     let done = Reply::text("The tools ").and_text("are done.");
-    [calls, done, Reply::text("ok")].map(counted).into()
+    [calls, done, Reply::text("ok")]
+        .map(with_pinned_usage)
+        .into()
 }
 
 fn tool_images() -> Vec<Reply> {
     let read = Reply::tool_call("read", json!({"path": "red.png"}));
-    [read, Reply::text("Red")].map(counted).into()
+    [read, Reply::text("Red")].map(with_pinned_usage).into()
 }
 
 pub fn run(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
@@ -156,7 +160,7 @@ fn check_version(version: &str, tested: &TestedVersionRange, scenario: &str) -> 
     Err(format!(
         "pi {version} is not in PiAdapter's tested versions ({tested}).{}\
          \nTo move to a new version, update PiAdapter::tested_versions and record the fixtures \
-         of every scenario in tests/pi_replay.rs.",
+         of every scenario in tests/pi_replay.rs, adding those this recorder lacks to its table.",
         how_to_run(tested, scenario)
     ))
 }
@@ -380,8 +384,7 @@ impl Recording {
         self.read_until(is_done, events)
     }
 
-    /// Reads until `is_done` holds for one of `events`, or of those that follow them. A notice
-    /// says that something went wrong, so it ends the recording.
+    /// Reads until `is_done` holds for one of `events`, or of those that follow them.
     fn read_until(
         &mut self,
         is_done: impl Fn(&EventKind) -> Result<bool, String>,
@@ -389,9 +392,6 @@ impl Recording {
     ) -> Result<(), String> {
         loop {
             for event in &events {
-                if let EventKind::Notice { text, .. } = event {
-                    return Err(format!("a notice: {text}"));
-                }
                 if is_done(event)? {
                     return Ok(());
                 }
@@ -400,12 +400,16 @@ impl Recording {
         }
     }
 
-    /// Records what the adapter has to write, and writes it. Returns its events.
+    /// Records what the adapter has to write, and writes it. Returns its events. A notice says
+    /// that something went wrong, so it ends the recording, whenever it comes.
     fn drain(&mut self) -> Result<Vec<EventKind>, String> {
         let mut events = Vec::new();
         for output in self.adapter.drain_outputs() {
             match output {
-                AdapterOutput::Event { event } => events.push(event.kind),
+                AdapterOutput::Event { event } => match event.kind {
+                    EventKind::Notice { text, .. } => return Err(format!("a notice: {text}")),
+                    kind => events.push(kind),
+                },
                 AdapterOutput::WriteBytes(write) => {
                     let text = std::str::from_utf8(&write.bytes).map_err(|err| err.to_string())?;
                     for line in text.lines() {
@@ -655,6 +659,46 @@ mod tests {
 
         // Nothing is left behind, and an abandoned recording writes no fixture.
         assert!(!Path::new(&scratch).exists());
+        assert!(!dir.0.join("crates").exists());
+    }
+
+    #[test]
+    fn a_notice_after_the_last_step_abandons_the_recording() {
+        let dir = TestDir::new();
+        // pi's own lines for this scenario, from its fixture, then an extension that fails.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../crates/stead-harness/fixtures/pi/{}/tool_images.jsonl",
+            tested_version()
+        ));
+        let fixture = std::fs::read_to_string(fixture).unwrap();
+        let said: Vec<&str> = fixture
+            .lines()
+            .filter_map(|line| line.strip_prefix("{\"stdout\":")?.strip_suffix('}'))
+            .collect();
+        let answered = said
+            .iter()
+            .position(|line| line.contains(r#""command":"get_state""#))
+            .unwrap()
+            + 1;
+        let error = r#"{"type":"extension_error","extensionPath":"x.ts","event":"agent_end","error":"boom"}"#;
+        std::fs::write(dir.0.join("state"), said[..answered].join("\n") + "\n").unwrap();
+        let turn = said[answered..].join("\n");
+        std::fs::write(dir.0.join("turn"), format!("{turn}\n{error}\n")).unwrap();
+        let dumps = dir.0.display();
+        // It answers each of the adapter's two lines, and waits for its input to close.
+        let script = format!(
+            "read -r line\ncat '{dumps}/state'\nread -r line\ncat '{dumps}/turn'\ncat > /dev/null"
+        );
+        let pi = dir.fake_pi(&tested_version(), &script);
+        let scratch = dir.0.join("scratch");
+
+        let err = record_with(&dir.0, "tool_images", &pi, move || {
+            std::fs::create_dir(&scratch).unwrap();
+            Ok(scratch)
+        })
+        .unwrap_err();
+
+        assert!(err.contains("a notice: ") && err.contains("boom"), "{err}");
         assert!(!dir.0.join("crates").exists());
     }
 
