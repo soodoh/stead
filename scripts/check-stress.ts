@@ -289,6 +289,11 @@ function resolveModTarget(
 	return null;
 }
 
+function sliceModAttrs(match: RegExpMatchArray, withStrings: string): string {
+	if (match.index === undefined) return "";
+	return withStrings.slice(match.index, match.index + (match[1] ?? "").length);
+}
+
 function extractPathAttr(
 	match: RegExpMatchArray,
 	withStrings: string,
@@ -300,10 +305,7 @@ function extractPathAttr(
 	) {
 		return undefined;
 	}
-	const attrsWithStrings = withStrings.slice(
-		match.index,
-		match.index + attrsWithoutStrings.length,
-	);
+	const attrsWithStrings = sliceModAttrs(match, withStrings);
 	return /#\[path\s*=\s*"([^"]*)"\]/.exec(attrsWithStrings)?.[1];
 }
 
@@ -726,10 +728,10 @@ const PLAIN_MOD_DECL = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;$/;
 
 function splitHubLines(stripped: StrippedSource): {
 	nonModLines: string[];
-	plainModCounts: Map<string, number>;
+	plainMods: Map<string, { count: number; name: string }>;
 } {
 	const nonModLines: string[] = [];
-	const plainModCounts = new Map<string, number>();
+	const plainMods = new Map<string, { count: number; name: string }>();
 	const { withStrings, withoutStrings } = stripped;
 	let depth = 0;
 	let start = 0;
@@ -739,8 +741,14 @@ function splitHubLines(stripped: StrippedSource): {
 		const lineWith = withStrings.slice(start, end).trim();
 		const lineWithout = withoutStrings.slice(start, end).trim();
 		if (lineWith !== "") {
-			if (depth === 0 && PLAIN_MOD_DECL.test(lineWithout)) {
-				plainModCounts.set(lineWith, (plainModCounts.get(lineWith) ?? 0) + 1);
+			const plainMatch = depth === 0 ? PLAIN_MOD_DECL.exec(lineWithout) : null;
+			if (plainMatch?.[1]) {
+				const key = lineWithout.replace(/\s+/g, " ");
+				const prev = plainMods.get(key);
+				plainMods.set(key, {
+					count: (prev?.count ?? 0) + 1,
+					name: plainMatch[1],
+				});
 			} else {
 				nonModLines.push(lineWith);
 			}
@@ -755,7 +763,7 @@ function splitHubLines(stripped: StrippedSource): {
 		if (nl === -1) break;
 		start = nl + 1;
 	}
-	return { nonModLines, plainModCounts };
+	return { nonModLines, plainMods };
 }
 
 function modAttrsByName(stripped: StrippedSource): Map<string, string[]> {
@@ -763,9 +771,7 @@ function modAttrsByName(stripped: StrippedSource): Map<string, string[]> {
 	for (const match of stripped.withoutStrings.matchAll(MOD_DECL)) {
 		const modName = match[2];
 		if (!modName || match.index === undefined) continue;
-		const rawLen = (match[1] ?? "").length;
-		const rawAttrs = stripped.withStrings
-			.slice(match.index, match.index + rawLen)
+		const rawAttrs = sliceModAttrs(match, stripped.withStrings)
 			.replace(/\s+/g, " ")
 			.trim();
 		const list = attrs.get(modName) ?? [];
@@ -805,18 +811,12 @@ function changedPlainModDecls(
 	if (!stringArraysEqual(base.nonModLines, head.nonModLines)) return null;
 
 	const changedMods = new Set<string>();
-	const allLines = new Set([
-		...base.plainModCounts.keys(),
-		...head.plainModCounts.keys(),
-	]);
-	for (const line of allLines) {
-		if (
-			(base.plainModCounts.get(line) ?? 0) ===
-			(head.plainModCounts.get(line) ?? 0)
-		) {
-			continue;
-		}
-		const modName = PLAIN_MOD_DECL.exec(line)?.[1];
+	const allKeys = new Set([...base.plainMods.keys(), ...head.plainMods.keys()]);
+	for (const key of allKeys) {
+		const baseEntry = base.plainMods.get(key);
+		const headEntry = head.plainMods.get(key);
+		if ((baseEntry?.count ?? 0) === (headEntry?.count ?? 0)) continue;
+		const modName = baseEntry?.name ?? headEntry?.name;
 		if (!modName) return null;
 		changedMods.add(modName);
 	}
@@ -940,6 +940,32 @@ export function selectTestBinaries(
 		if (!worklist.includes(file)) worklist.push(file);
 	};
 
+	const applyNarrowedHub = (
+		hubFile: string,
+		state: NarrowedEffect,
+		prev: NarrowedEffect | undefined,
+		fallbackExportsMacro: boolean,
+	): void => {
+		const analyzed = analyzeHub(
+			hubFile,
+			state,
+			getStripped,
+			getMods,
+			collectSubtree,
+		);
+		if (!analyzed) {
+			effects.set(hubFile, { all: true, exportsMacro: fallbackExportsMacro });
+			enqueue(hubFile);
+			return;
+		}
+		const grew = prev === undefined || !narrowedNamesEqual(prev, analyzed);
+		state.modExports = analyzed.modExports;
+		state.valueExports = analyzed.valueExports;
+		state.globMods = analyzed.globMods;
+		effects.set(hubFile, state);
+		if (grew) enqueue(hubFile);
+	};
+
 	for (const file of changedSet) {
 		const stripped = getStripped(file);
 		const exportsMacro =
@@ -962,21 +988,8 @@ export function selectTestBinaries(
 					valueExports: new Set(),
 					globMods: new Set(),
 				};
-				const analyzed = analyzeHub(
-					file,
-					state,
-					getStripped,
-					getMods,
-					collectSubtree,
-				);
-				if (analyzed) {
-					state.modExports = analyzed.modExports;
-					state.valueExports = analyzed.valueExports;
-					state.globMods = analyzed.globMods;
-					effects.set(file, state);
-					enqueue(file);
-					continue;
-				}
+				applyNarrowedHub(file, state, undefined, exportsMacro);
+				continue;
 			}
 		}
 		effects.set(file, { all: true, exportsMacro });
@@ -1052,27 +1065,7 @@ export function selectTestBinaries(
 			}
 
 			if (!stateChanged) continue;
-			const analyzed = analyzeHub(
-				parent,
-				state,
-				getStripped,
-				getMods,
-				collectSubtree,
-			);
-			if (!analyzed) {
-				effects.set(parent, {
-					all: true,
-					exportsMacro: hasInnerMacroUse(parent),
-				});
-				enqueue(parent);
-				continue;
-			}
-			const grew = prev === undefined || !narrowedNamesEqual(prev, analyzed);
-			state.modExports = analyzed.modExports;
-			state.valueExports = analyzed.valueExports;
-			state.globMods = analyzed.globMods;
-			effects.set(parent, state);
-			if (grew) enqueue(parent);
+			applyNarrowedHub(parent, state, prev, hasInnerMacroUse(parent));
 		}
 	}
 
