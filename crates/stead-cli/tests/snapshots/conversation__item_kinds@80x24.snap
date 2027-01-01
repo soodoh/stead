@@ -5,7 +5,7 @@ source: crates/stead-cli/tests/conversation.rs
 
  ╭─ Approval ──────────────────────────────────────────────── waiting for you ─╮
  │ $ cargo test                                                                │
- ╰─────────────────────────────────────────────────────────────────────────────╯
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────────────────────────╯
 
  ╭─ Question ──────────────────────────────────────────────── waiting for you ─╮
  │ Database  Which databases?                                                  │
@@ -13,19 +13,32 @@ source: crates/stead-cli/tests/conversation.rs
  │ ☐ Postgres                                                                  │
  │                                                                             │
  │ Which name?                                                                 │
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+~~~ next page ~~~
  │ Answer in your own words                                                    │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
  ╭─ Plan ──────────────────────────────────────────────────────────────────────╮
  │ 1. Fix it                                                                   │
  ╰─────────────────────────────────────────────────────────────────────────────╯
-~~~ next page ~~~
 
  ╭─ Todos ─────────────────────────────────────────────────────── 1 of 2 done ─╮
  │ ✓ Read the error                                                            │
  │ ○ Fix it                                                                    │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+~~~ next page ~~~
  ⠋ Review the diff  Waiting for Review the tests
    ⠋ Review the tests  Waiting for Run the tests
      ⠋ Run the tests  Writing its reply
@@ -38,13 +51,13 @@ source: crates/stead-cli/tests/conversation.rs
  ┆ External: from another program
  ┆                                                  ╭──────────────────────────╮
  ┆                                                  │ From another program     │
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
 ~~~ next page ~~~
-
- ── Another program wrote to the Harness session ───────────────────────────────
-
- ┆ External: from another program
- ┆                                                  ╭──────────────────────────╮
- ┆                                                  │ From another program     │
  ┆                                                  │ attached: screenshot.png │
  ┆                                                  │ attached: report.pdf     │
  ┆                                                  ╰──────────────────────────╯
@@ -57,3 +70,9 @@ source: crates/stead-cli/tests/conversation.rs
 
  ? Unknown item: recipe
    Called 1 MCP tool ›
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:

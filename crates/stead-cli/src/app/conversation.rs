@@ -89,7 +89,7 @@ impl App {
         screen.blocks.iter().position(|block| block.id == *cursor)
     }
 
-    fn block_at_cursor(&self) -> Option<Placed> {
+    pub(super) fn block_at_cursor(&self) -> Option<Placed> {
         let mut screen = self.screen();
         let at = self.cursor_on(&screen)?;
         Some(screen.blocks.swap_remove(at))

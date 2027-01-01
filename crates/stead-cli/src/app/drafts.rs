@@ -119,6 +119,8 @@ impl App {
             && self.copying.is_none()
             && !self.is_covered()
             && self.subagent_views() == 0
+            && !self.is_editing_pending()
+            && !self.is_answering_question()
     }
 
     /// What Steady has as a Thread's Draft once it has done all it was asked, if there is such a
@@ -417,6 +419,9 @@ impl App {
 
     /// Gives the composer that has the focus a key.
     pub(super) fn write_key(&mut self, key: KeyEvent) {
+        if self.is_question_composer_locked() {
+            return;
+        }
         let width = render::composer_text_width(&self.view(), self.size);
         let known = self.popover.known.clone();
         let was_recalled = self.shown_composer().is_recalled();
@@ -425,8 +430,10 @@ impl App {
             composer.chipify_before_cursor(&known);
         }
         // Not every message to a Subagent is the user's, so there is nothing to recall there. In the
-        // edit of a Pending message, it would take that one's place.
-        let recalls = self.subagent_views() == 0 && !self.is_editing_pending();
+        // edit of a Pending message or a docked question, it would take that one's place.
+        let recalls = self.subagent_views() == 0
+            && !self.is_editing_pending()
+            && !self.is_answering_question();
         let thread = self.thread.as_ref().filter(|_| recalls);
         let history = thread.map(|thread| thread.sent_messages());
         let context = KeyContext {
@@ -439,6 +446,7 @@ impl App {
             composer.recognize_chips(&known, false);
         }
         *self.composer_mut() = composer;
+        self.after_question_composer_edit();
         // Sending and leaving are actions, which the keymap has the keys of.
         if asked == Some(ComposerAction::OlderMessages)
             && let Some(thread) = &mut self.thread

@@ -1924,7 +1924,7 @@ fn the_help_lists_the_keys_of_what_has_the_focus() {
     // It scrolls on to the global keys, and stops at their end.
     driver.resize(Size::new(80, 24));
     assert_hides(&driver, "Go to Tab 9");
-    for _ in 0..60 {
+    for _ in 0..80 {
         driver.key(KeyCode::Down);
     }
     assert_shows(&driver, "Go to Tab 9");

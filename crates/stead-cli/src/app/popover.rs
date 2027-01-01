@@ -182,9 +182,12 @@ impl App {
             && matches!(self.context(), Context::Composer(_))
     }
 
-    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered).
+    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered, and
+    /// not locked by a choices-only or submitting docked question).
     fn popover_allowed(&self) -> bool {
-        self.composer_ready() && self.shown_composer().mode() != ComposerMode::Normal
+        self.composer_ready()
+            && self.shown_composer().mode() != ComposerMode::Normal
+            && !self.is_question_composer_locked()
     }
 
     /// The active `/`, `$`, or `@` token at the composer cursor, if one applies.
@@ -197,9 +200,13 @@ impl App {
         let text = composer.text();
         let trigger = text[range.start..].chars().next()?;
         let in_subagent = self.view().open_subagent().is_some();
+        let in_question = self.is_answering_question();
+        if in_question && !self.question_allows_free_text() {
+            return None;
+        }
         let kind = match trigger {
-            '/' if range.start == 0 && !in_subagent => PopoverKind::Commands,
-            '$' if !in_subagent => PopoverKind::Skills,
+            '/' if range.start == 0 && !in_subagent && !in_question => PopoverKind::Commands,
+            '$' if !in_subagent && !in_question => PopoverKind::Skills,
             '@' => PopoverKind::Files,
             _ => return None,
         };
@@ -216,7 +223,8 @@ impl App {
     /// include `suggested_replies` and this exact text hasn't been dismissed on this Device.
     pub(super) fn active_suggestion(&self) -> Option<&str> {
         let thread = self.thread.as_ref()?;
-        if !thread.subagents.is_empty() || self.is_editing_pending() {
+        if !thread.subagents.is_empty() || self.is_editing_pending() || self.is_answering_question()
+        {
             return None;
         }
         let thread_id = &thread.id;
@@ -474,7 +482,10 @@ impl App {
         let Some(thread) = self.thread.as_ref() else {
             return KnownChips::default();
         };
-        self.compute_known_chips_for(&thread.id, !thread.subagents.is_empty())
+        self.compute_known_chips_for(
+            &thread.id,
+            !thread.subagents.is_empty() || self.is_answering_question(),
+        )
     }
 
     /// Handles keys owned by the open popover or Suggested reply before keymap resolution.

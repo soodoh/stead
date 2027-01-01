@@ -23,6 +23,7 @@ C-z S                   Start Steady after it stopped on request
 C-z q                   Send the other way, queue or steer
 C-z u                   Edit a Pending message, the newest first
 C-z U                   Edit a newer Pending message, or the Draft
+C-z Backspace           Back to the previous question
 C-z t                   Show or hide the conversation's terminal Pane
 C-z %, C-z 3            Split, or open the conversation's Pane, beside
 C-z ", C-z 2            Split, or open the conversation's Pane, below
@@ -84,6 +85,9 @@ C-c a                   What the conversation shows
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
+Left                    Back to the previous question
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-c C-s                 Stop the Turn
 j, Down                 Down
@@ -122,6 +126,9 @@ d                       Cancel the Pending message
 J                       Move the queued message down
 K                       Move the queued message up
 !                       Send the Pending message now
+y                       Approve the open request
+Y                       Always allow the open request
+n                       Deny the open request
 j, Down                 Down
 k, Up                   Up
 g g                     To the top
@@ -204,6 +211,8 @@ C-j, S-Enter            New line
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c C-s                 Stop the Turn

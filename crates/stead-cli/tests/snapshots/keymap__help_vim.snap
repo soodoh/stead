@@ -23,6 +23,7 @@ C-Space S               Start Steady after it stopped on request
 C-Space q               Send the other way, queue or steer
 C-Space u               Edit a Pending message, the newest first
 C-Space U               Edit a newer Pending message, or the Draft
+C-Space Backspace       Back to the previous question
 C-Space t               Show or hide the conversation's terminal Pane
 A-v, C-Space %          Split, or open the conversation's Pane, beside
 A-s, C-Space "          Split, or open the conversation's Pane, below
@@ -85,6 +86,9 @@ i                       Write in the composer
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
+Left                    Back to the previous question
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
@@ -122,6 +126,9 @@ d                       Cancel the Pending message
 J                       Move the queued message down
 K                       Move the queued message up
 !                       Send the Pending message now
+y                       Approve the open request
+Y                       Always allow the open request
+n                       Deny the open request
 C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
@@ -203,6 +210,8 @@ Esc                     NORMAL mode
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit
@@ -216,6 +225,11 @@ A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
 Q                       Select a Pending message
+y                       Approve the open request
+Y                       Always allow the open request
+n                       Deny the open request
+Tab                     Skip the optional question
+C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c                     Leave INSERT, stop, clear or quit

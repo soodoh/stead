@@ -173,6 +173,8 @@ pub(crate) enum PickerKind {
     Commands,
     /// Fuzzy Project file picker opened from `@` or `prefix F`.
     Files,
+    /// Harness profile picker opened from the usage-limit banner's Switch profile action.
+    Profiles,
 }
 
 /// A row of a picker.
@@ -189,6 +191,8 @@ pub(crate) enum Choice {
     SearchHit(usize),
     /// A file search match at this index in [`PaletteState::files`].
     File(usize),
+    /// A Harness profile slug.
+    Profile(String),
 }
 
 /// Which filter chip of the Command Palette's Thread search is selected or clicked.
@@ -668,6 +672,19 @@ impl ViewState<'_> {
                     .map(Choice::File)
                     .collect();
             }
+            PickerKind::Profiles => self
+                .settings
+                .enabled_profiles()
+                .map(|(harness, profile)| {
+                    let label = profile
+                        .name
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .map(|n| format!("{} {n} {harness}", profile.slug))
+                        .unwrap_or_else(|| format!("{} {harness}", profile.slug));
+                    (Choice::Profile(profile.slug.clone()), label)
+                })
+                .collect(),
         };
         matching(choices, query)
     }
@@ -690,7 +707,7 @@ impl App {
                 }
                 _ => None,
             },
-            PickerKind::Commands | PickerKind::Files => None,
+            PickerKind::Commands | PickerKind::Files | PickerKind::Profiles => None,
         };
         self.open_popup(Popup::Picker {
             kind,
@@ -1105,6 +1122,7 @@ impl App {
                 .map_or_else(Vec::new, |run| run(self)),
             Choice::SearchHit(_) => hit.map_or_else(Vec::new, |hit| self.open_search_hit(hit)),
             Choice::File(_) => file.map_or_else(Vec::new, |path| self.open_picked_file(path, line)),
+            Choice::Profile(slug) => self.switch_profile(slug),
         }
     }
 
