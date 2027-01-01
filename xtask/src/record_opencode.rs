@@ -1,5 +1,5 @@
-//! `cargo xtask record-harness opencode <scenario>`: runs a real opencode and commits the rows it
-//! wrote to its `opencode.db`, scrubbed, as
+//! `cargo xtask record-harness [--bin <path>] opencode <scenario>`: runs a real opencode and commits
+//! the rows it wrote to its `opencode.db`, scrubbed, as
 //! `crates/stead-harness/fixtures/opencode/<version>/<scenario>.jsonl`.
 //!
 //! - `session`: a Subagent, a tool call and, in 2.x, a fork, all of which succeed.
@@ -18,15 +18,15 @@
 //!   a compaction stopped in one.
 //!
 //! `session` is recorded from either version, `import` from both at once, and the others from 1.x
-//! only. The `opencode` on `PATH` is recorded. For `import` that is 2.x, and `OPENCODE_RECORD_1X`
-//! names the 1.x executable that makes the sessions:
+//! only. The `opencode` on `PATH` is recorded, unless `--bin <path>` names another executable.
+//! For `import` that is 2.x, and `OPENCODE_RECORD_1X` names the 1.x executable that makes the
+//! sessions:
 //!
 //! ```text
 //! npm install --prefix /tmp/opencode-1 opencode-ai@<version>
 //! npm install --prefix /tmp/opencode-2 @opencode/cli@<version>
-//! PATH=/tmp/opencode-2/node_modules/.bin:$PATH \
-//!     OPENCODE_RECORD_1X=/tmp/opencode-1/node_modules/.bin/opencode \
-//!     cargo xtask record-harness opencode import
+//! OPENCODE_RECORD_1X=/tmp/opencode-1/node_modules/.bin/opencode \
+//!     cargo xtask record-harness --bin /tmp/opencode-2/node_modules/.bin/opencode opencode import
 //! ```
 //!
 //! `opencode run` without `--auto` rejects every
@@ -449,10 +449,10 @@ const JSON_COLUMNS: &[&str] = &[
     "value",
 ];
 
-pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
+pub fn run(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
     let scenario = find(scenario)?;
-    let on_path = Path::new(ON_PATH);
-    let version = version(on_path)?;
+    let binary = bin.unwrap_or_else(|| Path::new(ON_PATH));
+    let version = version(binary)?;
     let is_1x = version.starts_with("1.");
     let (layout, driven) = match scenario.from {
         Origin::Import => (&IMPORT, executable_1x(&version)?),
@@ -462,11 +462,11 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
                 scenario.name
             ));
         }
-        Origin::V1 | Origin::Either => (if is_1x { &V1 } else { &V2 }, on_path.to_owned()),
+        Origin::V1 | Origin::Either => (if is_1x { &V1 } else { &V2 }, binary.to_owned()),
     };
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record_in(scenario, layout, driven, &scratch);
+    let recorded = record_in(scenario, layout, driven, binary, &scratch);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     let (rows, literals) = recorded?;
@@ -498,11 +498,12 @@ fn find(name: &str) -> Result<&'static Scenario, String> {
         })
 }
 
-/// The opencode that makes the sessions which the one on `PATH`, of `version`, imports.
+/// The opencode that makes the sessions which the 2.x binary (`--bin` or `PATH`), of `version`,
+/// imports.
 fn executable_1x(version: &str) -> Result<PathBuf, String> {
     if version.starts_with("1.") {
         return Err(format!(
-            "the opencode on PATH has to be the 2.x that imports, and this is {version}"
+            "the opencode binary (on PATH or --bin) has to be the 2.x that imports, and this is {version}"
         ));
     }
     let executable = std::env::var_os(EXECUTABLE_1X)
@@ -530,7 +531,7 @@ fn version(executable: &Path) -> Result<String, String> {
         .map(|version| version.trim_start_matches('v'))
         .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
-        .ok_or_else(|| format!("opencode --version printed {printed:?}"))
+        .ok_or_else(|| format!("{} --version printed {printed:?}", executable.display()))
 }
 
 /// Runs the scenario under `scratch` with the executable `driven`, and returns the unscrubbed rows
@@ -539,6 +540,7 @@ fn record_in(
     scenario: &Scenario,
     layout: &'static Layout,
     driven: PathBuf,
+    importer: &Path,
     scratch: &Path,
 ) -> Result<(String, Vec<Literal>), String> {
     let work = scratch.join("work");
@@ -565,7 +567,7 @@ fn record_in(
     };
     (scenario.drive)(&opencode)?;
     if scenario.from == Origin::Import {
-        opencode.executable = PathBuf::from(ON_PATH);
+        opencode.executable = importer.to_owned();
         opencode.import()?;
     }
     let rows = export(scenario, layout, &opencode.database())?;
