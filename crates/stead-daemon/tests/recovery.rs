@@ -287,9 +287,7 @@ fn a_project_can_say_that_its_threads_go_on() {
 #[test]
 fn a_turn_that_the_user_interrupted_does_not_go_on() {
     let home = Home::new();
-    // It ignores the interrupt.
-    let busy = says("Working").with_action(Action::delay(30_000));
-    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(busy));
+    let claude = FakeClaude::install(&home, &works("Working"));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Go");
