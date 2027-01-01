@@ -1,0 +1,609 @@
+import { describe, expect, test } from "bun:test";
+import type { Build } from "@stead/client";
+import { normalizeRouteUrl } from "../src/connections.ts";
+import {
+	FakeSteady,
+	fireEvent,
+	InMemorySessionStorage,
+	makeNeedsYouRecord,
+	renderApp,
+	TEST_BUILD,
+	TEST_ORIGIN,
+	waitFor,
+	within,
+} from "./harness.tsx";
+
+const ENV_SERVING = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const ENV_REMOTE = "01KCRT0000ENVB000000000002";
+
+function makeServingSteady() {
+	return new FakeSteady({
+		name: "docker-host",
+		environmentId: ENV_SERVING,
+		routes: [`wss://${new URL(TEST_ORIGIN).host}`],
+	});
+}
+
+describe("URL routing", () => {
+	test("routes to /pair when no Environment is paired", async () => {
+		const app = await renderApp({ url: "/threads" });
+
+		await app.screen.findByRole("heading", { level: 1, name: /pair/i });
+		expect(app.currentPath()).toBe("/pair");
+	});
+
+	test("preserves /pair when already on /pair with no paired Environment", async () => {
+		const app = await renderApp({ url: "/pair#env=abc&code=ABCD1234" });
+
+		await app.screen.findByRole("heading", { level: 1, name: /pair/i });
+		expect(app.currentPath()).toBe("/pair#env=abc&code=ABCD1234");
+	});
+
+	test("renders /needs-you screen", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({
+			environments: [serving],
+			url: "/needs-you",
+		});
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: "Needs you" });
+	});
+
+	test("renders /needs-you/<env>/<record> with the record reference", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({
+			environments: [serving],
+			url: `/needs-you/${ENV_SERVING}/rec-42`,
+		});
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: /needs you/i });
+		expect(app.screen.getByText(new RegExp(ENV_SERVING))).toBeTruthy();
+		expect(app.screen.getByText(/rec-42/)).toBeTruthy();
+	});
+
+	test("renders /threads screen", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/threads" });
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+	});
+
+	test("renders /e/<env>/t/<thread> with optional ?item= and side-by-side thread list", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({
+			environments: [serving],
+			url: `/e/${ENV_REMOTE}/t/thr-99?item=itm-7`,
+		});
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: /conversation/i });
+		expect(app.screen.getByText(new RegExp(ENV_REMOTE))).toBeTruthy();
+		expect(app.screen.getByText(/thr-99/)).toBeTruthy();
+		expect(app.screen.getByText(/itm-7/)).toBeTruthy();
+		expect(
+			app.screen.getByRole("complementary", { name: "Threads" }),
+		).toBeTruthy();
+
+		fireEvent.click(app.screen.getByRole("button", { name: /threads/i }));
+		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+		expect(app.currentPath()).toBe("/threads");
+	});
+
+	test("renders /pair screen when Environments are already paired", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/pair" });
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: /pair/i });
+	});
+
+	test("renders /browser screen", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/browser" });
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: "This browser" });
+	});
+
+	test("bottom navigation switches between Needs you, Threads and This browser", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/threads" });
+		await serving.acceptAndSyncIndex([]);
+
+		const nav = app.screen.getByRole("navigation", { name: "Primary" });
+		expect(
+			within(nav)
+				.getByRole("link", { name: /threads/i })
+				.getAttribute("aria-current"),
+		).toBe("page");
+
+		fireEvent.click(within(nav).getByRole("link", { name: /needs you/i }));
+		await app.screen.findByRole("heading", { level: 1, name: "Needs you" });
+		expect(app.currentPath()).toBe("/needs-you");
+		expect(
+			within(nav)
+				.getByRole("link", { name: /needs you/i })
+				.getAttribute("aria-current"),
+		).toBe("page");
+
+		fireEvent.click(within(nav).getByRole("link", { name: /this browser/i }));
+		await app.screen.findByRole("heading", { level: 1, name: "This browser" });
+		expect(app.currentPath()).toBe("/browser");
+		expect(
+			within(nav)
+				.getByRole("link", { name: /this browser/i })
+				.getAttribute("aria-current"),
+		).toBe("page");
+	});
+});
+
+describe("home route (/) and Needs you count", () => {
+	test("/ opens Threads when no Needs you records are pending", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/" });
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+		const nav = app.screen.getByRole("navigation", { name: "Primary" });
+		expect(
+			within(nav)
+				.getByRole("link", { name: /threads/i })
+				.getAttribute("aria-current"),
+		).toBe("page");
+		expect(
+			within(nav).getByRole("link", { name: /needs you/i }).textContent,
+		).toBe("Needs you");
+	});
+
+	test("/ opens Needs you when pending records exist and sums counts across Environments", async () => {
+		const serving = makeServingSteady();
+		const remote = new FakeSteady({
+			name: "work-mac",
+			environmentId: ENV_REMOTE,
+			routes: ["wss://mac.example.test"],
+		});
+		const app = await renderApp({
+			environments: [serving, remote],
+			url: "/",
+		});
+
+		const s1 = await serving.acceptAndSyncIndex([
+			makeNeedsYouRecord("ny-1", { title: "Approve cargo test" }),
+		]);
+		const s2 = await remote.acceptAndSyncIndex([
+			makeNeedsYouRecord("ny-2", { title: "Answer question" }),
+			makeNeedsYouRecord("ny-3", { title: "Resume held run" }),
+		]);
+
+		await app.screen.findByRole("heading", { level: 1, name: "Needs you" });
+		const nav = app.screen.getByRole("navigation", { name: "Primary" });
+		const needsLink = within(nav).getByRole("link", { name: /needs you/i });
+		expect(needsLink.getAttribute("aria-current")).toBe("page");
+		expect(within(needsLink).getByText("3")).toBeTruthy();
+
+		// Clearing every pending record switches / to Threads and clears the badge.
+		s1.connection.sendIndexChange(
+			s1.subscriptionId,
+			{ type: "delete", kind: "needs_you", key: "ny-1" },
+			{ epoch: "01KCRT0000EP0CH00000000001", seq: 2 },
+		);
+		s2.connection.sendIndexChange(
+			s2.subscriptionId,
+			{ type: "delete", kind: "needs_you", key: "ny-2" },
+			{ epoch: "01KCRT0000EP0CH00000000001", seq: 3 },
+		);
+		s2.connection.sendIndexChange(
+			s2.subscriptionId,
+			{ type: "delete", kind: "needs_you", key: "ny-3" },
+			{ epoch: "01KCRT0000EP0CH00000000001", seq: 4 },
+		);
+
+		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+		expect(needsLink.textContent).toBe("Needs you");
+	});
+
+	test("explicit /threads stays on Threads when a Needs you record arrives later", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/threads" });
+		const { connection, subscriptionId } = await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+
+		connection.sendIndexChange(
+			subscriptionId,
+			{
+				type: "upsert",
+				record: makeNeedsYouRecord("ny-live", { title: "Allow edit?" }),
+			},
+			{ epoch: "01KCRT0000EP0CH00000000001", seq: 1 },
+		);
+
+		const nav = app.screen.getByRole("navigation", { name: "Primary" });
+		const needsLink = within(nav).getByRole("link", { name: /needs you/i });
+		expect(within(needsLink).getByText("1")).toBeTruthy();
+		expect(
+			app.screen.getByRole("heading", { level: 1, name: "Threads" }),
+		).toBeTruthy();
+	});
+});
+
+describe("Environment connection states and chips", () => {
+	test("shows Connecting before welcome and Connected after welcome", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/threads" });
+
+		const chip = app.screen.getByRole("status");
+		expect(chip.textContent).toContain("docker-host");
+		expect(chip.textContent).toContain("Connecting");
+
+		await serving.acceptAndSyncIndex([]);
+
+		await waitFor(() => {
+			expect(app.screen.getByRole("status").textContent).toContain("Connected");
+		});
+	});
+
+	test("shows Offline with the last error when dialing fails, connection drops, or Steady closes", async () => {
+		const serving = makeServingSteady();
+		const unreachableDial = new FakeSteady({
+			name: "lab-box",
+			environmentId: ENV_REMOTE,
+			routes: ["wss://lab.example.test"],
+			dialError: "WebSocket dial refused",
+		});
+		const app = await renderApp({
+			environments: [serving, unreachableDial],
+			url: "/threads",
+		});
+
+		const { connection } = await serving.acceptAndSyncIndex([]);
+
+		await waitFor(() => {
+			const chips = app.screen.getAllByRole("status");
+			const labChip = chips.find((el) => el.textContent?.includes("lab-box"));
+			expect(labChip?.textContent).toContain("Offline");
+			expect(labChip?.textContent).toContain("WebSocket dial refused");
+		});
+
+		connection.close("stopped_on_request");
+		await waitFor(() => {
+			const chips = app.screen.getAllByRole("status");
+			const dockerChip = chips.find((el) =>
+				el.textContent?.includes("docker-host"),
+			);
+			expect(dockerChip?.textContent).toContain("Offline");
+			expect(dockerChip?.textContent).toContain("Steady stopped");
+		});
+	});
+
+	test("shows Offline with error when a connected socket drops without a close frame", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({ environments: [serving], url: "/threads" });
+		const { connection } = await serving.acceptAndSyncIndex([]);
+
+		await waitFor(() => {
+			expect(app.screen.getByRole("status").textContent).toContain("Connected");
+		});
+
+		connection.close();
+		await waitFor(() => {
+			const chip = app.screen.getByRole("status");
+			expect(chip.textContent).toContain("Offline");
+			expect(chip.textContent).toContain("Connection lost");
+		});
+	});
+
+	test("shows Offline with reason on unreachable (wrong Environment id) and device_revoked", async () => {
+		const serving = makeServingSteady();
+		const wrongEnv = new FakeSteady({
+			name: "impostor",
+			environmentId: ENV_REMOTE,
+			routes: ["wss://impostor.example.test"],
+		});
+		const app = await renderApp({
+			environments: [serving, wrongEnv],
+			url: "/threads",
+		});
+
+		await serving.acceptAndReject({ type: "device_revoked" });
+
+		const wrongConn = await wrongEnv.acceptConnection();
+		wrongConn.send({
+			type: "server_hello",
+			protocol_major: 0,
+			build: wrongEnv.build,
+			environment_id: "01KCRT0000OTHER00000000099",
+			capabilities: [],
+			nonce: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+		});
+
+		await waitFor(() => {
+			const chips = app.screen.getAllByRole("status");
+			const dockerChip = chips.find((el) =>
+				el.textContent?.includes("docker-host"),
+			);
+			expect(dockerChip?.textContent).toContain("Offline");
+			expect(dockerChip?.textContent).toMatch(/revoked/i);
+
+			const impostorChip = chips.find((el) =>
+				el.textContent?.includes("impostor"),
+			);
+			expect(impostorChip?.textContent).toContain("Offline");
+			expect(impostorChip?.textContent).toContain("01KCRT0000OTHER00000000099");
+		});
+	});
+
+	test("shows Mismatched with the side to upgrade for build_mismatch and major_mismatch", async () => {
+		const remoteServer = new FakeSteady({
+			name: "old-mac",
+			environmentId: "01KCRT0000ENVC000000000001",
+			routes: ["wss://old-mac.example.test"],
+		});
+		const remoteClient = new FakeSteady({
+			name: "new-mac",
+			environmentId: "01KCRT0000ENVC000000000002",
+			routes: ["wss://new-mac.example.test"],
+		});
+		const remoteEither = new FakeSteady({
+			name: "dev-mac",
+			environmentId: "01KCRT0000ENVC000000000003",
+			routes: ["wss://dev-mac.example.test"],
+		});
+		const remoteMajor = new FakeSteady({
+			name: "v2-mac",
+			environmentId: "01KCRT0000ENVC000000000004",
+			routes: ["wss://v2-mac.example.test"],
+		});
+
+		const app = await renderApp({
+			environments: [remoteServer, remoteClient, remoteEither, remoteMajor],
+			url: "/threads",
+		});
+
+		await remoteServer.acceptAndReject({
+			type: "build_mismatch",
+			server_build: {
+				version: "0.0.1",
+				git_sha: "1111111111111111111111111111111111111111",
+			},
+			upgrade: "server",
+		});
+		await remoteClient.acceptAndReject({
+			type: "build_mismatch",
+			server_build: {
+				version: "0.2.0",
+				git_sha: "2222222222222222222222222222222222222222",
+			},
+			upgrade: "client",
+		});
+		await remoteEither.acceptAndReject({
+			type: "build_mismatch",
+			server_build: {
+				version: "0.1.0",
+				git_sha: "3333333333333333333333333333333333333333",
+			},
+			upgrade: "either",
+		});
+		await remoteMajor.acceptAndReject({ type: "major_mismatch" });
+
+		await waitFor(() => {
+			const chips = app.screen.getAllByRole("status");
+			const byName = (name: string) =>
+				chips.find((el) => el.textContent?.includes(name))?.textContent ?? "";
+
+			expect(byName("old-mac")).toContain("Mismatched");
+			expect(byName("old-mac")).toContain("Upgrade Steady");
+
+			expect(byName("new-mac")).toContain("Mismatched");
+			expect(byName("new-mac")).toContain("Upgrade app");
+
+			expect(byName("dev-mac")).toContain("Mismatched");
+			expect(byName("dev-mac")).toContain("Upgrade either");
+
+			expect(byName("v2-mac")).toContain("Mismatched");
+			expect(byName("v2-mac")).toContain("Protocol mismatch");
+		});
+		expect(app.reloadCount).toBe(0);
+	});
+
+	test("shows Offline when a transport closes before opening or the Device key is missing", async () => {
+		const offlineServer = new FakeSteady({
+			name: "down-host",
+			environmentId: ENV_SERVING,
+			routes: [`wss://${new URL(TEST_ORIGIN).host}`],
+			offline: true,
+		});
+		const app = await renderApp({
+			environments: [offlineServer],
+			url: "/threads",
+		});
+
+		await waitFor(() => {
+			const chip = app.screen.getByRole("status");
+			expect(chip.textContent).toContain("down-host");
+			expect(chip.textContent).toContain("Offline");
+			expect(chip.textContent).toContain("Could not connect to Steady");
+		});
+		app.unmount();
+
+		// Evicted Device key: Environment list still exists, but key store has no key.
+		const serving = makeServingSteady();
+		const appNoKey = await renderApp({
+			environments: [serving],
+			url: "/threads",
+			keyStore: {
+				load: async () => undefined,
+				loadOrGenerate: async () => {
+					throw new Error("should not generate key on launch");
+				},
+			},
+		});
+		await waitFor(() => {
+			const chip = appNoKey.screen.getByRole("status");
+			expect(chip.textContent).toContain("Offline");
+			expect(chip.textContent).toMatch(/device key missing/i);
+		});
+	});
+
+	test("normalizes Route URLs without a path to /ws", () => {
+		expect(normalizeRouteUrl("wss://stead.example.com")).toBe(
+			"wss://stead.example.com/ws",
+		);
+		expect(normalizeRouteUrl("wss://stead.example.com/")).toBe(
+			"wss://stead.example.com/ws",
+		);
+		expect(normalizeRouteUrl("wss://10.0.0.7:8443/ws")).toBe(
+			"wss://10.0.0.7:8443/ws",
+		);
+		expect(normalizeRouteUrl("wss://stead.example.com/custom/socket")).toBe(
+			"wss://stead.example.com/custom/socket",
+		);
+		expect(normalizeRouteUrl("wss://stead.example.com/?x=1")).toBe(
+			"wss://stead.example.com/?x=1",
+		);
+	});
+});
+
+describe("Serving Environment upgrade reload", () => {
+	const NEWER_BUILD: Build = {
+		version: "0.2.0",
+		git_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	};
+	const NEXT_BUILD: Build = {
+		version: "0.3.0",
+		git_sha: "cccccccccccccccccccccccccccccccccccccccc",
+	};
+
+	test("reloads once on Serving Environment build_mismatch and guards against loops", async () => {
+		const sessionStorage = new InMemorySessionStorage();
+
+		// First load: page runs TEST_BUILD, Serving Environment runs NEWER_BUILD -> reloads once.
+		const serving1 = makeServingSteady();
+		const app1 = await renderApp({
+			environments: [serving1],
+			url: "/threads",
+			build: TEST_BUILD,
+			sessionStorage,
+		});
+		await serving1.acceptAndReject({
+			type: "build_mismatch",
+			server_build: NEWER_BUILD,
+			upgrade: "client",
+		});
+
+		await waitFor(() => {
+			expect(app1.reloadCount).toBe(1);
+		});
+		app1.unmount();
+
+		// Simulated reload where a stale cache still serves TEST_BUILD -> guard stops a second reload.
+		const serving2 = makeServingSteady();
+		const app2 = await renderApp({
+			environments: [serving2],
+			url: "/threads",
+			build: TEST_BUILD,
+			sessionStorage,
+		});
+		await serving2.acceptAndReject({
+			type: "build_mismatch",
+			server_build: NEWER_BUILD,
+			upgrade: "client",
+		});
+
+		await waitFor(() => {
+			const chip = app2.screen.getByRole("status");
+			expect(chip.textContent).toContain("Mismatched");
+			expect(chip.textContent).toContain("Upgrade app");
+		});
+		expect(app2.reloadCount).toBe(0);
+	});
+
+	test("does not reload when Serving Environment server_build matches the page build", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({
+			environments: [serving],
+			url: "/threads",
+			build: TEST_BUILD,
+		});
+		await serving.acceptAndReject({
+			type: "build_mismatch",
+			server_build: TEST_BUILD,
+			upgrade: "either",
+		});
+
+		await waitFor(() => {
+			expect(app.screen.getByRole("status").textContent).toContain(
+				"Mismatched",
+			);
+		});
+		expect(app.reloadCount).toBe(0);
+	});
+
+	test("clears the reload guard once the Serving Environment connects so a later upgrade reloads once", async () => {
+		const sessionStorage = new InMemorySessionStorage();
+
+		// First upgrade triggers a reload.
+		const serving1 = makeServingSteady();
+		const app1 = await renderApp({
+			environments: [serving1],
+			url: "/threads",
+			build: TEST_BUILD,
+			sessionStorage,
+		});
+		await serving1.acceptAndReject({
+			type: "build_mismatch",
+			server_build: NEWER_BUILD,
+			upgrade: "client",
+		});
+		await waitFor(() => {
+			expect(app1.reloadCount).toBe(1);
+		});
+		app1.unmount();
+
+		// Reload succeeds with NEWER_BUILD and connects, clearing the guard.
+		const serving2 = new FakeSteady({
+			name: "docker-host",
+			environmentId: ENV_SERVING,
+			routes: [`wss://${new URL(TEST_ORIGIN).host}`],
+			build: NEWER_BUILD,
+		});
+		const app2 = await renderApp({
+			environments: [serving2],
+			url: "/threads",
+			build: NEWER_BUILD,
+			sessionStorage,
+		});
+		await serving2.acceptAndSyncIndex([]);
+		await waitFor(() => {
+			expect(app2.screen.getByRole("status").textContent).toContain(
+				"Connected",
+			);
+		});
+		app2.unmount();
+
+		// A later upgrade to NEXT_BUILD reloads once again.
+		const serving3 = new FakeSteady({
+			name: "docker-host",
+			environmentId: ENV_SERVING,
+			routes: [`wss://${new URL(TEST_ORIGIN).host}`],
+			build: NEXT_BUILD,
+		});
+		const app3 = await renderApp({
+			environments: [serving3],
+			url: "/threads",
+			build: NEWER_BUILD,
+			sessionStorage,
+		});
+		await serving3.acceptAndReject({
+			type: "build_mismatch",
+			server_build: NEXT_BUILD,
+			upgrade: "client",
+		});
+		await waitFor(() => {
+			expect(app3.reloadCount).toBe(1);
+		});
+	});
+});

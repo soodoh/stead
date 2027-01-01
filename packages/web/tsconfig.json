@@ -1,7 +1,11 @@
 {
 	"extends": "../../tsconfig.base.json",
 	"compilerOptions": {
-		"lib": ["esnext", "dom"]
+		"jsx": "react-jsx",
+		"lib": ["esnext", "dom", "dom.iterable"],
+		"paths": {
+			"@/*": ["./src/*"]
+		}
 	},
-	"include": ["src"]
+	"include": ["src", "tests", "build.ts"]
 }
