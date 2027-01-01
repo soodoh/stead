@@ -22,15 +22,20 @@ pub struct ProjectEntry {
 /// matching row is ranked by fuzzy match against its name regardless of active status, with ties
 /// broken alphabetically without regard to case (then by id).
 pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<ProjectEntry> {
+    let query = one_line(query);
     let query = query.trim();
     if query.is_empty() {
         let mut rows = projects.to_vec();
         rows.sort_by_cached_key(|entry| {
-            (!entry.active, entry.name.to_lowercase(), entry.id.clone())
+            (
+                !entry.active,
+                one_line(&entry.name).to_lowercase(),
+                entry.id.clone(),
+            )
         });
         return rows;
     }
-    let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let query_lower: Vec<char> = query.to_lowercase().chars().collect();
     let mut ranked: Vec<_> = projects
         .iter()
         .filter_map(|entry| {
@@ -49,7 +54,12 @@ pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<ProjectEntry> 
 /// Ranks a case-insensitive match of `query` against `name_lower`: lower is better.
 ///
 /// Tiers: prefix (0), word-boundary substring (1), substring (2), ordered subsequence (3).
+/// Picks the best occurrence across `name_lower` for both contiguous matches and subsequence
+/// spread.
 fn fuzzy_rank(query: &[char], name_lower: &str) -> Option<(u8, usize)> {
+    let Some((&first_char, rest)) = query.split_first() else {
+        return None;
+    };
     let name_chars: Vec<char> = name_lower.chars().collect();
     if let Some(best) = name_chars
         .windows(query.len())
@@ -69,15 +79,26 @@ fn fuzzy_rank(query: &[char], name_lower: &str) -> Option<(u8, usize)> {
         return Some(best);
     }
 
-    let mut from = 0;
-    let mut first = None;
-    let mut last = 0;
-    for &wanted in query {
-        let offset = name_chars[from..].iter().position(|&ch| ch == wanted)?;
-        let pos = from + offset;
-        first.get_or_insert(pos);
-        last = pos;
-        from = pos + 1;
+    let mut best_spread: Option<usize> = None;
+    for (start, &ch) in name_chars.iter().enumerate() {
+        if ch != first_char {
+            continue;
+        }
+        let mut from = start + 1;
+        let mut last = start;
+        let mut matched = true;
+        for &wanted in rest {
+            let Some(offset) = name_chars[from..].iter().position(|&c| c == wanted) else {
+                matched = false;
+                break;
+            };
+            last = from + offset;
+            from = last + 1;
+        }
+        if matched {
+            let spread = last - start;
+            best_spread = Some(best_spread.map_or(spread, |best| best.min(spread)));
+        }
     }
-    Some((3, last - first.unwrap_or(0)))
+    best_spread.map(|spread| (3, spread))
 }

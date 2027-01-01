@@ -184,7 +184,7 @@ impl App {
             self.announce_project();
             return effects;
         }
-        let view = startup::landing(
+        let view = startup::project_landing(
             &self.index,
             environment_id,
             &project,

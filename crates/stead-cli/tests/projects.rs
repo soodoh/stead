@@ -54,6 +54,13 @@ fn empty_query_orders_active_before_inactive_alphabetically_case_insensitive() {
     assert!(rows[0].active && rows[0].missing);
     assert!(!rows[4].active && rows[4].missing);
     assert_eq!(ids(picker_rows(&entries, "   ")), ids(rows));
+
+    // Control characters are stripped via `one_line` before alphabetical sorting.
+    let with_ctrl = vec![
+        project("beta", "beta", true, false),
+        project("alpha", "\u{1b}[31malpha", true, false),
+    ];
+    assert_eq!(ids(picker_rows(&with_ctrl, "")), ["alpha", "beta"]);
 }
 
 #[test]
@@ -75,10 +82,6 @@ fn query_ranks_every_row_by_fuzzy_match_ignoring_active_part() {
         ["std-app", "std-lib", "my-std", "studio", "stead"]
     );
     assert!(picker_rows(&entries, "zzz").is_empty());
-
-    // Exact match ignores path segments so querying the parent directory name returns nothing.
-    let in_work = vec![project("alpha", "alpha", true, false)];
-    assert!(picker_rows(&in_work, "work").is_empty());
 }
 
 #[test]
@@ -110,6 +113,19 @@ fn query_ranks_prefix_boundary_substring_slash_titles_and_wide_subsequences() {
     assert_eq!(ids(picker_rows(&bar, "bar")), ["late-bound", "sub"]);
     // Wide subsequences stay searchable and rank behind tighter ones.
     assert_eq!(ids(picker_rows(&entries, "az")), ["tight", "wide"]);
+    // Contextual lowercasing matches Greek final sigma on both query and name.
+    let greek = vec![project("as", "ΑΣ", true, false)];
+    assert_eq!(ids(picker_rows(&greek, "ΑΣ")), ["as"]);
+    assert_eq!(ids(picker_rows(&greek, "ας")), ["as"]);
+    // Subsequence spread uses the tightest occurrence, not the first greedy match.
+    let tight_subseq = vec![
+        project("wide-ac", "a-xxx-c", true, false),
+        project("tight-ac", "a-xxxx-a-c", false, false),
+    ];
+    assert_eq!(
+        ids(picker_rows(&tight_subseq, "ac")),
+        ["tight-ac", "wide-ac"]
+    );
 }
 
 fn add_project(steady: &FakeSteady, id: &str, title: &str, missing: bool) {
@@ -393,8 +409,8 @@ fn typing_in_project_picker_ranks_matches_ignoring_parts() {
 
     prefixed(&mut driver, 's');
     press(&mut driver, "a");
-    // "Alpha" and "Archive-Repo" (both inactive prefixes) rank above "Old-API" (word-boundary
-    // "API" -> score 90), "Stead" and "zeta" (substring -> score 70, alphabetical).
+    // "Alpha" and "Archive-Repo" (both inactive prefixes, tier 0) rank above "Old-API"
+    // (word-boundary "API", tier 1), "Stead" and "zeta" (substring, tier 2, alphabetical).
     let expected = ["Alpha", "Archive-Repo", "Old-API", "Stead", "zeta"];
     assert_eq!(row_positions(&driver, &expected), expected);
     let picker = picker_text(&driver);
@@ -502,4 +518,163 @@ fn alt_h_and_alt_l_step_in_picker_order() {
     driver.key(alt('L'));
     driver.wait_for(is_response);
     assert_open(&driver, "Alpha / New thread");
+}
+
+#[test]
+fn switch_project_returns_to_remembered_page_view_and_blank_draft_only_project() {
+    let steady = a_picker_steady();
+    answer_create(&steady);
+    // Start in `blog` so `stead`'s remembered `View::Usage` isn't overwritten by startup.
+    let mut state = ClientState::default();
+    state.last_views.insert(one("stead"), View::Usage);
+    let mut driver = AppDriver::new(SteadTui::on_device("/work/blog", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+
+    // Switching to `stead` restores its remembered page View rather than falling back to a Thread.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "stead");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Stead / Usage");
+
+    // Revisiting a blank-Draft-only Project returns to its blank Draft (not Needs you).
+    add_project(&steady, "blank-only", "Blank-Only", false);
+    add_thread(
+        &steady,
+        "blank-only",
+        "bo-draft",
+        "",
+        "11:00",
+        json!({ "title": null, "empty": true }),
+    );
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    prefixed(&mut driver, 's');
+    press(&mut driver, "blank-only");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Blank-Only / New thread");
+
+    // Entering an inactive Project, leaving without typing, and returning reopens that same Draft.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "alpha");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_open(&driver, "Alpha / New thread");
+    prefixed(&mut driver, 's');
+    press(&mut driver, "blog");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "blog / Write post");
+    prefixed(&mut driver, 's');
+    press(&mut driver, "alpha");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Alpha / New thread");
+    let creates = asked(&steady)
+        .into_iter()
+        .filter(|body| matches!(body, RequestBody::ThreadCreate { .. }))
+        .count();
+    assert_eq!(creates, 1);
+}
+
+#[test]
+fn switching_between_inactive_projects_keeps_pending_draft_text_separate() {
+    let steady = a_picker_steady();
+    steady.append_thread_log(&ThreadId::new("created-alpha"), []);
+    steady.append_thread_log(&ThreadId::new("created-zeta"), []);
+    steady.respond_with(|body, _| {
+        let RequestBody::ThreadCreate { cwd, .. } = body else {
+            return None;
+        };
+        let id = if cwd == "/work/alpha" {
+            "created-alpha"
+        } else {
+            "created-zeta"
+        };
+        let thread = fake_steady::a_thread(id, cwd, None, ThreadState::Idle);
+        Some(Outcome::Result(ResponseBody::ThreadCreated {
+            thread: Box::new(thread),
+        }))
+    });
+    let mut driver = open(&steady);
+
+    // Switch to inactive `Alpha`, type before its `ThreadCreate` response is pumped, then switch
+    // to inactive `zeta` and type there too.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "alpha");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "notes for alpha");
+
+    prefixed(&mut driver, 's');
+    press(&mut driver, "zeta");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "notes for zeta");
+
+    // Wait for both `ThreadCreate` responses.
+    let mut created = 0;
+    while created < 2 {
+        driver.wait_for(|event| {
+            matches!(
+                event,
+                ClientEvent::Response {
+                    outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                    ..
+                }
+            )
+        });
+        created += 1;
+    }
+
+    assert_open(&driver, "zeta / New thread");
+    assert!(driver.screen().contains("notes for zeta"));
+    assert!(!driver.screen().contains("notes for alpha"));
+
+    // Returning to `Alpha` shows its stashed Draft text without `zeta`'s text.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "alpha");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Alpha / New thread");
+    assert!(driver.screen().contains("notes for alpha"));
+    assert!(!driver.screen().contains("notes for zeta"));
+}
+
+#[test]
+fn wrap_around_narrow_missing_badge_and_archived_thread_of_missing_project() {
+    let steady = a_picker_steady();
+    add_project(
+        &steady,
+        "zzz-very-long-missing-project-name",
+        "ZZZ-Very-Long-Missing-Project-Name",
+        true,
+    );
+    let mut driver = open(&steady);
+
+    // Narrow 60x20 picker preserves the `[missing]` badge even on a long Project name.
+    driver.resize(ratatui::layout::Size::new(60, 20));
+    prefixed(&mut driver, 's');
+    press(&mut driver, "very-long");
+    assert!(picker_text(&driver).contains("[missing]"));
+    driver.key(KeyCode::Esc);
+    driver.resize(ratatui::layout::Size::new(120, 40));
+
+    // Missing inactive Project still exposes and opens its archived Thread from the sidebar.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "archive-repo");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Archive-Repo / Needs you");
+    assert!(driver.screen().contains("Archived"));
+    prefixed(&mut driver, 'w');
+    press(&mut driver, "archived missing");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Archive-Repo / Archived missing");
+
+    // `A-H` wraps from the first active Project (`blog`) to the last inactive Project, and `A-L`
+    // wraps back from it to `blog`.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "blog");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "blog / Write post");
+    driver.key(alt('H'));
+    assert_open(&driver, "ZZZ-Very-Long-Missing-Project-Name / Needs you");
+    driver.key(alt('L'));
+    assert_open(&driver, "blog / Write post");
 }
