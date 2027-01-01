@@ -2449,3 +2449,592 @@ fn no_stead_tools_notice_and_state_trigger_on_rejection_and_missing_tools_list()
 
     let _ = t1.stop_with(steady);
 }
+
+#[test]
+fn link_and_unlink_tools_manage_context_links_and_guard_owned_or_branch_prs() {
+    use stead_daemon::database::environment_index;
+    use stead_daemon::database::links::{self, BranchNews, LinkedBy, News};
+    use stead_daemon::forge::{Item, LinkKind, PullRequest, Reference};
+    use stead_protocol::forge::{THREAD_LINKS_RECORD_KIND, ThreadLinksRecord};
+    use stead_protocol::git_status::{GIT_STATUS_RECORD_KIND, GitStatusRecord, PullRequestState};
+
+    let home = Home::new();
+    let issue_url = "https://github.com/Soodoh/Stead/issues/42#issuecomment-1";
+    let context_pr_url = "https://www.github.com/Soodoh/Stead/pull/57/files?w=1";
+    let owned_pr_url = "https://github.com/soodoh/stead/pull/60";
+    let branch_pr_url = "https://github.com/soodoh/stead/pull/61";
+    let bad_url = "https://github.com/soodoh/stead/discussions/9";
+
+    let scenario = Scenario::claude()
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call("stead", "link", json!({ "url": issue_url })))
+                .with_action(mcp_call("stead", "link", json!({ "url": context_pr_url })))
+                .with_action(mcp_call("stead", "link", json!({ "url": owned_pr_url })))
+                .with_action(mcp_call("stead", "link", json!({ "url": bad_url })))
+                .with_action(mcp_call(
+                    "stead",
+                    "link",
+                    json!({ "url": "https://gitlab.com/soodoh/stead/issues/1" }),
+                ))
+                .with_action(mcp_call("stead", "unlink", json!({ "url": bad_url })))
+                .with_action(Action::text(["linked"])),
+        )
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call("stead", "unlink", json!({ "url": issue_url })))
+                .with_action(mcp_call(
+                    "stead",
+                    "unlink",
+                    json!({ "url": context_pr_url }),
+                ))
+                .with_action(mcp_call(
+                    "stead",
+                    "unlink",
+                    json!({ "url": context_pr_url }),
+                ))
+                .with_action(mcp_call("stead", "unlink", json!({ "url": owned_pr_url })))
+                .with_action(mcp_call("stead", "unlink", json!({ "url": branch_pr_url })))
+                .with_action(Action::text(["unlinked"])),
+        );
+    let claude = FakeClaude::install(&home, &scenario);
+    let repo = home.root().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-b", "feat/branch-pr"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/soodoh/stead.git",
+        ],
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let steady = home.start(Options {
+        github_api: "http://127.0.0.1:9".to_owned(),
+        ..options(&home, Arc::new(McpServer::v1()))
+    });
+    let (client, _) = home.connect();
+    let req = client.request(stead_protocol::request::RequestBody::ThreadCreate {
+        cwd: repo.to_str().unwrap().to_owned(),
+        title: None,
+        options: Some(Box::new(ThreadOptions {
+            access_level: Some(AccessLevel::Supervised),
+            plan_mode: Some(true),
+            ..ThreadOptions::default()
+        })),
+        workspace: None,
+    });
+    let thread_id = match common::outcome(&client, req) {
+        stead_protocol::request::Outcome::Result(
+            stead_protocol::request::ResponseBody::ThreadCreated { thread },
+        ) => thread.id,
+        other => panic!("not a new Thread: {other:?}"),
+    };
+    let thread = Follower::follow(client, thread_id);
+
+    // Seed an owned PR (owner-linked) and a branch-detected PR (also explicitly linked) before
+    // the agent calls `link` / `unlink`. Wait for `git_status` to observe the repo branch so the
+    // background monitors never clear `is_on_branch`.
+    let tid = thread.thread_id.clone();
+    wait_for("git_status to observe feat/branch-pr", || {
+        let raw = steady
+            .database()
+            .read(|c| environment_index::get(c, GIT_STATUS_RECORD_KIND, tid.as_str()))
+            .ok()??;
+        let status: GitStatusRecord = serde_json::from_value(raw).ok()?;
+        (status.branch.as_deref() == Some("feat/branch-pr")).then_some(())
+    });
+    let owned_ref = Reference::parse(owned_pr_url).unwrap();
+    let branch_ref = Reference::parse(branch_pr_url).unwrap();
+    let now = Timestamp::from_unix_millis(1_700_000_000_000).unwrap();
+    steady
+        .database()
+        .write({
+            let (tid, owned_ref, branch_ref) = (tid.clone(), owned_ref.clone(), branch_ref.clone());
+            move |tx| {
+                links::link(tx, &tid, &owned_ref, LinkedBy::Owner, now)?;
+                links::record(
+                    tx,
+                    &tid,
+                    News {
+                        branch: Some(BranchNews {
+                            name: Some("feat/branch-pr".to_owned()),
+                            pull_requests: vec![branch_ref.clone()],
+                        }),
+                        items: Vec::new(),
+                    },
+                    true,
+                    now,
+                )?;
+                links::link(tx, &tid, &branch_ref, LinkedBy::Agent, now)
+            }
+        })
+        .unwrap();
+
+    // Turn 1: link issue, context PR, already-owned PR, and invalid URLs.
+    thread.send("Link items");
+    thread.wait_for_turns(1);
+    let results = thread_tool_results(&steady, &thread.thread_id);
+    assert_eq!(results.len(), 6, "{results:?}");
+    assert!(!results[0].1, "issue link failed: {:?}", results[0]);
+    assert!(!results[1].1, "context PR link failed: {:?}", results[1]);
+    assert!(!results[2].1, "owned PR re-link failed: {:?}", results[2]);
+    assert!(results[3].1, "discussions URL must fail: {:?}", results[3]);
+    assert!(results[4].1, "gitlab URL must fail: {:?}", results[4]);
+    assert!(
+        results[5].1,
+        "invalid unlink URL must fail: {:?}",
+        results[5]
+    );
+
+    // Verify cards in Environment index: issue card, context-only PR card, owned PR stayed owned.
+    let links_record: ThreadLinksRecord = steady
+        .database()
+        .read(|c| environment_index::get(c, THREAD_LINKS_RECORD_KIND, thread.thread_id.as_str()))
+        .unwrap()
+        .map(|value| serde_json::from_value(value).unwrap())
+        .expect("thread_links record present");
+    assert_eq!(links_record.issues.len(), 1);
+    assert_eq!(links_record.issues[0].number, 42);
+    assert_eq!(
+        links_record.issues[0].url,
+        "https://github.com/soodoh/stead/issues/42"
+    );
+    let context_card = links_record
+        .pull_requests
+        .iter()
+        .find(|pr| pr.number == 57)
+        .expect("context PR card");
+    assert!(!context_card.owned, "agent-linked PR must be context only");
+    assert_eq!(context_card.url, "https://github.com/soodoh/stead/pull/57");
+    let owned_card = links_record
+        .pull_requests
+        .iter()
+        .find(|pr| pr.number == 60)
+        .expect("owned PR card");
+    assert!(
+        owned_card.owned,
+        "agent re-linking an owned PR must keep it owned"
+    );
+
+    // Merging the context-only PR never marks the Thread for auto-archive and sets no PR badge.
+    let context_ref = Reference::parse(context_pr_url).unwrap();
+    let merged_at = Timestamp::from_unix_millis(1_700_000_010_000).unwrap();
+    let merged_pr = Item::PullRequest(PullRequest {
+        number: 57,
+        url: context_ref.url(),
+        title: "Context PR".to_owned(),
+        state: PullRequestState::Merged,
+        closed_at: Some(merged_at),
+        head_branch: None,
+        head_sha: None,
+        readiness: None,
+    });
+    steady
+        .database()
+        .write({
+            let (tid, context_ref) = (tid.clone(), context_ref.clone());
+            move |tx| {
+                links::record(
+                    tx,
+                    &tid,
+                    News {
+                        branch: None,
+                        items: vec![(context_ref, merged_pr)],
+                    },
+                    true,
+                    merged_at,
+                )
+            }
+        })
+        .unwrap();
+    let closed_at = steady
+        .database()
+        .read(|c| links::pull_requests_closed_at(c, &tid))
+        .unwrap();
+    assert_eq!(closed_at, None, "context-only PR must not archive Thread");
+    let git_status: Option<GitStatusRecord> = steady
+        .database()
+        .read(|c| environment_index::get(c, GIT_STATUS_RECORD_KIND, thread.thread_id.as_str()))
+        .unwrap()
+        .map(|value| serde_json::from_value(value).unwrap());
+    assert_eq!(
+        git_status.and_then(|s| s.pull_request),
+        None,
+        "context-only PR must not set git status PR badge"
+    );
+
+    // Turn 2: unlink issue & context PR (twice for idempotency); owned & branch PRs are refused.
+    thread.send("Unlink items");
+    thread.wait_for_turns(2);
+    let results = thread_tool_results(&steady, &thread.thread_id);
+    assert_eq!(results.len(), 11, "{results:?}");
+    assert!(!results[6].1, "issue unlink failed: {:?}", results[6]);
+    assert!(!results[7].1, "context PR unlink failed: {:?}", results[7]);
+    assert!(
+        !results[8].1,
+        "repeated unlink must be idempotent: {:?}",
+        results[8]
+    );
+    assert!(results[9].1, "owned PR unlink must fail: {:?}", results[9]);
+    assert!(
+        results[9].2.contains("owns"),
+        "expected ownership reason: {:?}",
+        results[9]
+    );
+    assert!(
+        results[10].1,
+        "branch PR unlink must fail: {:?}",
+        results[10]
+    );
+    assert!(
+        results[10].2.contains("current branch"),
+        "expected current-branch reason: {:?}",
+        results[10]
+    );
+
+    let remaining = steady
+        .database()
+        .read(|c| links::of_thread(c, &tid))
+        .unwrap();
+    assert!(remaining.iter().all(|l| l.reference != context_ref));
+    assert!(
+        remaining
+            .iter()
+            .all(|l| !(l.reference.kind == LinkKind::Issue && l.reference.number == 42))
+    );
+    let kept_owned = remaining
+        .iter()
+        .find(|l| l.reference == owned_ref)
+        .expect("owned PR kept");
+    assert!(kept_owned.owned_since.is_some());
+    let kept_branch = remaining
+        .iter()
+        .find(|l| l.reference == branch_ref)
+        .expect("branch PR kept");
+    assert!(kept_branch.is_on_branch && kept_branch.is_linked);
+
+    assert_eq!(claude.launches().len(), 1);
+    let _ = thread.stop_with(steady);
+}
+
+#[test]
+fn submit_output_validates_schemas_caps_mismatches_and_refuses_no_step_or_archived_caller() {
+    use stead_daemon::database::workflows;
+
+    let home = Home::new();
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string", "enum": ["ok", "fail"] },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "number" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["id", "label"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["status", "items"],
+        "additionalProperties": false
+    });
+    let invalid_value = json!({
+        "status": "maybe",
+        "items": [{ "id": "wrong", "extra": true }]
+    });
+    let valid_value = json!({
+        "status": "ok",
+        "items": [{ "id": 1, "label": "done" }]
+    });
+    let many_bad_items: Vec<Value> = (0..250)
+        .map(|i| json!({ "id": format!("bad-{i}") }))
+        .collect();
+    let huge_key = "k".repeat(MAX_RESULT_BYTES + 500);
+    let unusable_schema = json!({
+        "type": "object",
+        "properties": { "count": { "type": "number", "minimum": 1 } }
+    });
+    let single_huge_schema = json!({
+        "type": "object",
+        "properties": {
+            huge_key.clone(): { "type": "string" }
+        },
+        "required": [huge_key]
+    });
+
+    // Turn 1: no waiting step yet -> refused.
+    // Turn 2: waiting step set -> missing value, mismatch, valid submission in the same Turn.
+    // Turn 3: many mismatches (> 8 KB) -> capped with exact omitted count.
+    // Turn 4: single huge mismatch (> 8 KB) -> capped cleanly without `offset=`.
+    // Turn 5: unusable schema (`minimum`) -> schema error, not a value mismatch.
+    // Turn 6: archived caller -> submit_output, link, and unlink all refused.
+    let scenario = Scenario::claude()
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call("stead", "submit_output", json!({ "value": 1 })))
+                .with_action(Action::text(["no-step"])),
+        )
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call("stead", "submit_output", json!({})))
+                .with_action(mcp_call(
+                    "stead",
+                    "submit_output",
+                    json!({ "value": invalid_value }),
+                ))
+                .with_action(mcp_call(
+                    "stead",
+                    "submit_output",
+                    json!({ "value": valid_value }),
+                ))
+                .with_action(Action::text(["submitted"])),
+        )
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call(
+                    "stead",
+                    "submit_output",
+                    json!({ "value": { "status": "ok", "items": many_bad_items } }),
+                ))
+                .with_action(Action::text(["many-mismatches"])),
+        )
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call("stead", "submit_output", json!({ "value": {} })))
+                .with_action(Action::text(["huge-mismatch"])),
+        )
+        .with_turn(
+            TurnSpec::new()
+                .with_action(mcp_call(
+                    "stead",
+                    "submit_output",
+                    json!({ "value": { "count": 0 } }),
+                ))
+                .with_action(Action::text(["bad-schema"])),
+        );
+    let claude = FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home, Arc::new(McpServer::v1())));
+    let wf_id = insert_thread(
+        &steady,
+        "t-submit-wf",
+        AccessLevel::Supervised,
+        true,
+        Some(ThreadParent::Step {
+            run_id: RunId::new("run-submit"),
+            step: "review".to_owned(),
+        }),
+    );
+    let wf = Follower::follow(home.connect().0, wf_id.clone());
+
+    // Turn 1: no step waiting for output -> refused.
+    wf.send("Try early submit");
+    wf.wait_for_turns(1);
+    let results = thread_tool_results(&steady, &wf_id);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].1);
+    assert!(
+        results[0].2.contains("no workflow step"),
+        "unexpected refusal: {:?}",
+        results[0]
+    );
+
+    // Turn 2: set waiting step; missing `value`, mismatch paths, then valid resubmit in same Turn.
+    let engine_run_id = stead_engine::RunId::new("run-submit");
+    steady
+        .database()
+        .write({
+            let (wf_id, engine_run_id, schema) =
+                (wf_id.clone(), engine_run_id.clone(), schema.clone());
+            move |tx| {
+                workflows::set_waiting_agent_output(tx, &wf_id, &engine_run_id, "review", &schema)
+            }
+        })
+        .unwrap();
+    wf.send("Submit output");
+    wf.wait_for_turns(2);
+    let results = thread_tool_results(&steady, &wf_id);
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(results[1].1, "missing value must fail: {:?}", results[1]);
+    assert!(results[2].1, "invalid value must fail: {:?}", results[2]);
+    for expected in [
+        "$.status",
+        "$.items[0].id",
+        "$.items[0].label",
+        "$.items[0].extra",
+    ] {
+        assert!(
+            results[2].2.contains(expected),
+            "missing mismatch path `{expected}` in: {}",
+            results[2].2
+        );
+    }
+    assert!(
+        !results[3].1,
+        "valid resubmission must succeed: {:?}",
+        results[3]
+    );
+    let recorded = steady
+        .database()
+        .read(|c| workflows::waiting_agent_output(c, &wf_id))
+        .unwrap()
+        .expect("waiting slot kept until Turn ends");
+    assert_eq!(recorded.submitted_value, Some(valid_value));
+    assert!(recorded.submitted_at.is_some());
+
+    // Turn 3: many mismatches (> 8 KB) stay <= 8 KB and report exact omitted count.
+    wf.send("Trigger many mismatches");
+    wf.wait_for_turns(3);
+    let results = thread_tool_results(&steady, &wf_id);
+    assert_eq!(results.len(), 5, "{results:?}");
+    assert!(results[4].1);
+    let many_msg = &results[4].2;
+    assert!(
+        many_msg.len() <= MAX_RESULT_BYTES,
+        "mismatch list exceeded 8 KB: {} bytes",
+        many_msg.len()
+    );
+    let shown = many_msg
+        .lines()
+        .filter(|line| line.starts_with("- $.items["))
+        .count();
+    let total = 250 * 2; // wrong `id` type + missing `label` on each of the 250 items
+    let omitted = total - shown;
+    assert!(shown > 0 && omitted > 0, "shown={shown}, msg={many_msg}");
+    assert!(
+        many_msg.contains(&format!("and {omitted} more mismatches left out")),
+        "expected exact omitted count {omitted} in:\n{many_msg}"
+    );
+
+    // Turn 4: single huge mismatch (> 8 KB) stays <= 8 KB without suggesting `offset=`.
+    steady
+        .database()
+        .write({
+            let (wf_id, engine_run_id) = (wf_id.clone(), engine_run_id.clone());
+            move |tx| {
+                workflows::set_waiting_agent_output(
+                    tx,
+                    &wf_id,
+                    &engine_run_id,
+                    "huge-key",
+                    &single_huge_schema,
+                )
+            }
+        })
+        .unwrap();
+    wf.send("Trigger huge mismatch");
+    wf.wait_for_turns(4);
+    let results = thread_tool_results(&steady, &wf_id);
+    assert_eq!(results.len(), 6, "{results:?}");
+    assert!(results[5].1);
+    assert!(results[5].2.len() <= MAX_RESULT_BYTES);
+    assert!(
+        !results[5].2.contains("offset="),
+        "submit_output has no offset parameter: {}",
+        results[5].2
+    );
+
+    // Turn 5: unusable schema (`minimum`) is reported as schema error, not a value mismatch.
+    steady
+        .database()
+        .write({
+            let (wf_id, engine_run_id) = (wf_id.clone(), engine_run_id.clone());
+            move |tx| {
+                workflows::set_waiting_agent_output(
+                    tx,
+                    &wf_id,
+                    &engine_run_id,
+                    "bad-schema",
+                    &unusable_schema,
+                )
+            }
+        })
+        .unwrap();
+    wf.send("Trigger schema error");
+    wf.wait_for_turns(5);
+    let results = thread_tool_results(&steady, &wf_id);
+    assert_eq!(results.len(), 7, "{results:?}");
+    assert!(results[6].1);
+    assert!(
+        results[6].2.contains("unusable JSON Schema") && results[6].2.contains("minimum"),
+        "expected unusable-schema error, got: {}",
+        results[6].2
+    );
+    assert!(
+        !results[6].2.contains("does not match"),
+        "must not report SchemaError as value mismatch: {}",
+        results[6].2
+    );
+
+    // Archived caller refusal for submit_output, link, and unlink via the live holder relay.
+    let mut shim = LinkClient::connect(holder_socket(&steady, &wf_id)).unwrap();
+    let ServerMessage::ToolsCache { .. } = next_server_message(&mut shim) else {
+        panic!("expected tools_cache");
+    };
+    let tid = wf_id.clone();
+    steady
+        .database()
+        .write(move |tx| {
+            threads::set_archived_at(tx, &tid, Some(Timestamp::from_unix_millis(5_000).unwrap()))
+        })
+        .unwrap();
+    let future = Timestamp::from_unix_millis(2_000_000_000_000).unwrap();
+    for (idx, (name, args)) in [
+        ("submit_output", json!({ "value": { "count": 2 } })),
+        (
+            "link",
+            json!({ "url": "https://github.com/soodoh/stead/issues/291" }),
+        ),
+        (
+            "unlink",
+            json!({ "url": "https://github.com/soodoh/stead/issues/291" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        send_tools_call(
+            &mut shim,
+            future,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        let resp = next_call_response(&mut shim);
+        assert_eq!(resp["result"]["isError"], true, "{name}: {resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("archived"),
+            "{name}: {resp}"
+        );
+    }
+
+    assert_eq!(claude.launches().len(), 1);
+    let _ = wf.stop_with(steady);
+}

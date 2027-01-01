@@ -5,19 +5,25 @@
 //! enforces each tool's declared [`ToolKind`](super::policy::ToolKind) and visibility via the
 //! pure [`policy`](super::policy) module.
 //!
-//! Concrete tool handlers are implemented by follow-on tickets (#291, #292, #293, #473, #477,
-//! #505) and plugged into [`v1_registry`].
+//! Concrete tool handlers for `submit_output` (#291), `link` (#291), and `unlink` (#291) are
+//! wired into [`v1_registry`]; the remaining handlers are implemented by follow-on tickets (#292,
+//! #293, #473, #477, #505).
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::CallContext;
 use super::policy::{WriteIntent, v1_tool_policy};
 use super::registry::{
     DescriptionSource, MAX_DESCRIPTION_CHARS, ToolAnnotations, ToolDefinition, ToolGroup,
-    ToolRegistry, fn_handler,
+    ToolHandler, ToolRegistry, fn_handler,
 };
-use super::result::ToolResult;
+use super::result::{MAX_RESULT_BYTES, ToolResult};
+use crate::database::links::{self, LinkedBy, UnlinkOutcome};
+use crate::database::threads as db_threads;
+use crate::database::workflows;
+use crate::forge::{LinkKind, Reference};
 use crate::model_options::EFFORT;
 use crate::profile::Profiles;
 use crate::settings::sections::OptionValue;
@@ -177,7 +183,7 @@ fn clamp_to_json_budget(text: &str, max_json_bytes: usize) -> String {
 pub fn v1_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
 
-    registry.register(v1_tool(
+    registry.register(v1_tool_with_handler(
         "submit_output",
         false,
         DescriptionSource::Static(
@@ -193,9 +199,10 @@ pub fn v1_registry() -> ToolRegistry {
             "required": ["value"]
         }),
         None,
+        fn_handler(handle_submit_output),
     ));
 
-    registry.register(v1_tool(
+    registry.register(v1_tool_with_handler(
         "link",
         true,
         DescriptionSource::Static(
@@ -211,9 +218,10 @@ pub fn v1_registry() -> ToolRegistry {
             "required": ["url"]
         }),
         None,
+        fn_handler(handle_link),
     ));
 
-    registry.register(v1_tool(
+    registry.register(v1_tool_with_handler(
         "unlink",
         true,
         DescriptionSource::Static("Remove an issue or PR link from this Thread by URL.".to_owned()),
@@ -225,6 +233,7 @@ pub fn v1_registry() -> ToolRegistry {
             "required": ["url"]
         }),
         None,
+        fn_handler(handle_unlink),
     ));
 
     registry.register(v1_tool(
@@ -416,6 +425,24 @@ fn v1_tool(
     input_schema: Value,
     write_intent: Option<super::registry::WriteIntentExtractor>,
 ) -> ToolDefinition {
+    v1_tool_with_handler(
+        name,
+        idempotent_hint,
+        description,
+        input_schema,
+        write_intent,
+        fn_handler(move |_, _| ToolResult::error(format!("`{name}` is not implemented yet"))),
+    )
+}
+
+fn v1_tool_with_handler(
+    name: &'static str,
+    idempotent_hint: bool,
+    description: DescriptionSource,
+    input_schema: Value,
+    write_intent: Option<super::registry::WriteIntentExtractor>,
+    handler: Arc<dyn ToolHandler>,
+) -> ToolDefinition {
     let policy = v1_tool_policy(name).expect("v1 tool must exist in V1_TOOL_POLICIES");
     ToolDefinition {
         name: name.to_owned(),
@@ -433,8 +460,206 @@ fn v1_tool(
         input_schema,
         description,
         write_intent,
-        handler: fn_handler(move |_, _| {
-            ToolResult::error(format!("`{name}` is not implemented yet"))
-        }),
+        handler,
+    }
+}
+
+fn handle_submit_output(ctx: &CallContext, arguments: Value) -> ToolResult {
+    let Some(value) = arguments.get("value") else {
+        return ToolResult::error("missing required argument `value`");
+    };
+    let Some(services) = ctx.services.as_ref() else {
+        return ToolResult::error("Steady services are unavailable for `submit_output`");
+    };
+    let thread_id = ctx.thread_id.clone();
+    let now = (services.clock)();
+    let value = value.clone();
+    let outcome = services.database.write(move |tx| {
+        let Some(waiting) = workflows::waiting_agent_output(tx, &thread_id)? else {
+            return Ok(SubmitOutcome::NoWaitingStep);
+        };
+        let mismatches = match stead_engine::validate(&waiting.output_schema, &value) {
+            Ok(mismatches) => mismatches,
+            Err(err) => return Ok(SubmitOutcome::UnusableSchema(err)),
+        };
+        if !mismatches.is_empty() {
+            return Ok(SubmitOutcome::Mismatches(mismatches));
+        }
+        workflows::record_agent_output(tx, &thread_id, &value, now)?;
+        Ok(SubmitOutcome::Accepted)
+    });
+    match outcome {
+        Ok(SubmitOutcome::Accepted) => {
+            ToolResult::text("Output accepted; it will be used when this Turn ends.")
+        }
+        Ok(SubmitOutcome::NoWaitingStep) => {
+            ToolResult::error("no workflow step is waiting for output on this Thread")
+        }
+        Ok(SubmitOutcome::UnusableSchema(err)) => ToolResult::error(format!(
+            "cannot validate output because the step has an {err}; do not retry—explain this \
+             error in your reply"
+        )),
+        Ok(SubmitOutcome::Mismatches(mismatches)) => {
+            ToolResult::error(format_mismatches(&mismatches, MAX_RESULT_BYTES))
+        }
+        Err(err) => ToolResult::error(format!("failed to record submitted output: {err}")),
+    }
+}
+
+enum SubmitOutcome {
+    Accepted,
+    NoWaitingStep,
+    UnusableSchema(stead_engine::SchemaError),
+    Mismatches(Vec<stead_engine::Mismatch>),
+}
+
+fn omitted_footer(omitted: usize) -> String {
+    let word = if omitted == 1 {
+        "mismatch"
+    } else {
+        "mismatches"
+    };
+    format!("\n... and {omitted} more {word} left out")
+}
+
+/// Formats schema mismatches into a UTF-8 string of at most `max_bytes` bytes, keeping complete
+/// mismatch lines when possible and stating how many mismatches were left out.
+fn format_mismatches(mismatches: &[stead_engine::Mismatch], max_bytes: usize) -> String {
+    let total = mismatches.len();
+    let header = if total == 1 {
+        "Output does not match the step's schema (1 mismatch):".to_owned()
+    } else {
+        format!("Output does not match the step's schema ({total} mismatches):")
+    };
+
+    let mut out = header;
+    let mut included = 0usize;
+    for (idx, mismatch) in mismatches.iter().enumerate() {
+        let line = format!("\n- {mismatch}");
+        let remaining = total - (idx + 1);
+        let footer_len = if remaining > 0 {
+            omitted_footer(remaining).len()
+        } else {
+            0
+        };
+        if out.len() + line.len() + footer_len <= max_bytes {
+            out.push_str(&line);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+
+    if included == 0 {
+        let footer = if total > 1 {
+            omitted_footer(total - 1)
+        } else {
+            String::new()
+        };
+        let prefix = "\n- ";
+        let ellipsis = "…";
+        if out.len() + prefix.len() + ellipsis.len() + footer.len() <= max_bytes {
+            let budget = max_bytes - out.len() - prefix.len() - ellipsis.len() - footer.len();
+            let first = mismatches[0].to_string();
+            let end = first.floor_char_boundary(budget);
+            out.push_str(prefix);
+            out.push_str(&first[..end]);
+            out.push_str(ellipsis);
+            out.push_str(&footer);
+        } else {
+            out.push_str(&omitted_footer(total));
+            let end = out.floor_char_boundary(max_bytes);
+            out.truncate(end);
+        }
+    } else if included < total {
+        out.push_str(&omitted_footer(total - included));
+    }
+
+    out
+}
+
+fn parse_link_reference(arguments: &Value) -> Result<Reference, ToolResult> {
+    let Some(url) = arguments.get("url").and_then(Value::as_str) else {
+        return Err(ToolResult::error("missing required string argument `url`"));
+    };
+    Reference::parse(url).ok_or_else(|| {
+        ToolResult::error("the url isn't the page of a pull request or an issue on GitHub")
+    })
+}
+
+fn link_kind_label(kind: LinkKind) -> &'static str {
+    match kind {
+        LinkKind::PullRequest => "pull request",
+        LinkKind::Issue => "issue",
+    }
+}
+
+fn handle_link(ctx: &CallContext, arguments: Value) -> ToolResult {
+    let reference = match parse_link_reference(&arguments) {
+        Ok(reference) => reference,
+        Err(err) => return err,
+    };
+    let Some(services) = ctx.services.as_ref() else {
+        return ToolResult::error("Steady services are unavailable for `link`");
+    };
+    let thread_id = ctx.thread_id.clone();
+    let now = (services.clock)();
+    let write_ref = reference.clone();
+    let outcome = services.database.write(move |tx| {
+        if db_threads::state(tx, &thread_id)?.is_none() {
+            return Ok(false);
+        }
+        links::link(tx, &thread_id, &write_ref, LinkedBy::Agent, now)?;
+        Ok(true)
+    });
+    match outcome {
+        Ok(true) => ToolResult::text(format!(
+            "Linked {} {}",
+            link_kind_label(reference.kind),
+            reference.url()
+        )),
+        Ok(false) => ToolResult::error("calling Thread no longer exists"),
+        Err(err) => ToolResult::error(format!("failed to link {}: {err}", reference.url())),
+    }
+}
+
+fn handle_unlink(ctx: &CallContext, arguments: Value) -> ToolResult {
+    let reference = match parse_link_reference(&arguments) {
+        Ok(reference) => reference,
+        Err(err) => return err,
+    };
+    let Some(services) = ctx.services.as_ref() else {
+        return ToolResult::error("Steady services are unavailable for `unlink`");
+    };
+    let thread_id = ctx.thread_id.clone();
+    let now = (services.clock)();
+    let write_ref = reference.clone();
+    let outcome = services.database.write(move |tx| {
+        if db_threads::state(tx, &thread_id)?.is_none() {
+            return Ok(None);
+        }
+        links::unlink(tx, &thread_id, &write_ref, now).map(Some)
+    });
+    match outcome {
+        Ok(Some(UnlinkOutcome::Unlinked)) => ToolResult::text(format!(
+            "Unlinked {} {}",
+            link_kind_label(reference.kind),
+            reference.url()
+        )),
+        Ok(Some(UnlinkOutcome::NotLinked)) => ToolResult::text(format!(
+            "No link to {} {} on this Thread",
+            link_kind_label(reference.kind),
+            reference.url()
+        )),
+        Ok(Some(UnlinkOutcome::OnBranch)) => ToolResult::error(format!(
+            "cannot unlink {}: it comes from this Thread's current branch and would be found again",
+            reference.url()
+        )),
+        Ok(Some(UnlinkOutcome::Owned)) => ToolResult::error(format!(
+            "cannot unlink {}: this Thread owns this pull request",
+            reference.url()
+        )),
+        Ok(None) => ToolResult::error("calling Thread no longer exists"),
+        Err(err) => ToolResult::error(format!("failed to unlink {}: {err}", reference.url())),
     }
 }
