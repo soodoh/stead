@@ -20,6 +20,7 @@ mod hyperlink;
 pub(crate) mod item_text;
 mod markdown;
 pub(crate) mod motion;
+mod new_thread;
 pub mod outline;
 mod output_box;
 mod pane;
@@ -571,6 +572,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 dock::hit(view, areas.dock, at)
             } else if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
+            } else if areas.conversation.contains(at) && view.shows_new_thread_chips() {
+                new_thread::hit(view, areas.conversation, at).or(Some(Hit::Conversation))
             } else if areas.conversation.contains(at)
                 && view.copying_on(&CopySource::Conversation).is_none()
             {
@@ -689,7 +692,11 @@ fn draw_shell(frame: &mut Frame<'_>, view: &ViewState<'_>) {
 
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let areas = ThreadAreas::new(view, area);
-    draw_conversation(frame, view, &areas);
+    if view.shows_new_thread_chips() {
+        new_thread::draw(frame, view, areas.edge, areas.conversation);
+    } else {
+        draw_conversation(frame, view, &areas);
+    }
     output_box::draw(frame, view, areas.output);
     let marks = Rect {
         x: areas.edge.x,

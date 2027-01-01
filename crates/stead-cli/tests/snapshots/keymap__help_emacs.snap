@@ -75,7 +75,12 @@ j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
 z                       Fold, or unfold a group
+p                       Pin or unpin the Thread
+r                       Rename the Thread
+R                       Regenerate the Thread title
+a                       Archive or unarchive the Thread
 D                       Archive or delete the Thread
+Y                       Copy the Thread id
 
 [conversation]
 C-o                     Thread options

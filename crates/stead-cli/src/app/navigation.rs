@@ -175,6 +175,26 @@ impl App {
         self.announce_project();
         effects
     }
+
+    /// Navigates to All Projects on the View last used there, or else the newest active Thread or
+    /// Needs you.
+    pub(super) fn switch_to_all_projects(&mut self) -> Vec<Effect> {
+        let Some(environment_id) = self.environment_id else {
+            return Vec::new();
+        };
+        let project = ProjectKey::All;
+        self.project = Some(project.clone());
+        let view = startup::landing(
+            &self.index,
+            environment_id,
+            &project,
+            &self.state,
+            &self.loaded.config.sidebar,
+        );
+        let mut effects = self.go_to(view.clone());
+        effects.push(self.remember(Memory::Opened { project, view }));
+        effects
+    }
 }
 
 /// The item after the one at `at`, or with `back` before it, around the ends. From nowhere it is

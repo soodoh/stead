@@ -22,6 +22,7 @@ mod layout;
 mod lifecycle;
 mod navigation;
 mod needs_you;
+mod new_thread;
 mod open_thread;
 pub mod outline;
 mod pace;
@@ -64,7 +65,9 @@ use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
     TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
 };
-use stead_protocol::thread::{RunId, THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND};
+use stead_protocol::thread::{
+    RunId, THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, ThreadOptions, WorkspaceStrategy,
+};
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ContentRef, EntryBody, ItemId, ItemKind, Items,
     StoredAttachment, ThreadId, TurnId,
@@ -100,7 +103,13 @@ pub(crate) use index::{Activity, Index, PullRequestCard, PullRequestState, Threa
 pub use launch::Launch;
 use layout::Layouts;
 use lifecycle::Lifecycle;
-pub(crate) use lifecycle::{REWIND_MODES, Recalled, Rewinding};
+pub(crate) use lifecycle::{
+    ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, REWIND_MODES, Recalled,
+    Rewinding,
+};
+pub(crate) use new_thread::{
+    NewThreadChip, NewThreadState, WorkspaceChoice, WorkspaceInputKind, dir_label,
+};
 pub(crate) use open_thread::TAIL;
 use open_thread::{OpenThread, Sought, is_text};
 use outline::{Group, Move};
@@ -535,6 +544,8 @@ pub struct ViewState<'a> {
     thread_composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
+    /// State for New thread empty-state chips and cached `model_list` results.
+    pub(crate) new_thread: &'a NewThreadState,
     /// How many messages Steady hasn't answered yet.
     pub(crate) sending: usize,
     pub(crate) notice: Option<&'a Notice>,
@@ -572,6 +583,12 @@ impl ViewState<'_> {
             View::Thread { thread_id, .. } => Some(thread_id),
             _ => None,
         }
+    }
+
+    /// The open Thread's id and index record, if both exist.
+    pub(crate) fn open_thread_record(&self) -> Option<(&ThreadId, &ThreadRecord)> {
+        let id = self.open_thread()?;
+        Some((id, self.index.thread(id)?))
     }
 
     /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
@@ -803,6 +820,8 @@ pub struct App {
     kept: Composer,
     /// What waits for Steady's answer to a Fork or a Rewind, and the files of sent messages.
     lifecycle: Lifecycle,
+    /// State for New thread empty-state chips, workspace switching, and `model_list` choices.
+    new_thread: NewThreadState,
     notice: Option<Notice>,
     now: Option<Timestamp>,
     /// Whether what shows may have changed since it was last drawn.
@@ -891,6 +910,7 @@ impl App {
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
             lifecycle: Lifecycle::default(),
+            new_thread: NewThreadState::default(),
             notice: None,
             now: None,
             changed: true,
@@ -985,6 +1005,7 @@ impl App {
             known_chips: &self.popover.known,
             thread_composer: &self.composer,
             composers: &self.composers,
+            new_thread: &self.new_thread,
             sending: self.sending(),
             notice: self.notice.as_ref(),
             after_prefix: self.pending.after_prefix(),
@@ -1255,6 +1276,7 @@ impl App {
         if matches!(body, RequestBody::ThreadCreate { .. }) {
             self.awaited = Some(id);
         }
+        self.new_thread_requested(id, &body);
         self.diff_requested(id, &body);
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
@@ -1519,6 +1541,10 @@ impl App {
                 {
                     self.popover.forget_thread(&id);
                     self.dock.forget_thread(&id);
+                    self.forget_new_thread(&id);
+                    if self.popup.as_ref().and_then(Popup::target_thread) == Some(&id) {
+                        self.close_popup();
+                    }
                     if self.state.thread_panes.contains_key(&id)
                         || self.state.dismissed_suggestions.contains_key(&id)
                     {
@@ -1732,6 +1758,10 @@ impl App {
             self.usage.answered(request_id, outcome);
             return Vec::new();
         }
+        if let RequestBody::ModelList { profile, .. } = body {
+            self.new_thread_model_list_answered(request_id, profile, outcome);
+            return Vec::new();
+        }
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 self.index.list(threads);
@@ -1746,17 +1776,28 @@ impl App {
                 let project_id = self.index.project_at(&cwd).map(|(id, _)| id);
                 let project = self.project_with(project_id);
                 self.index.created(*thread, Some(&project));
+                let switch = self.take_workspace_switch(request_id);
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {
-                        add_before(self.composer_of(id), written);
+                        add_before(self.composer_of(id.clone()), written);
+                    }
+                    if let Some(switch) = switch {
+                        return self
+                            .finish_workspace_switch(switch, &id)
+                            .into_iter()
+                            .collect();
                     }
                     self.inform("The new Thread is in the sidebar".to_owned());
                     return Vec::new();
                 }
                 self.awaited = None;
                 let view = self.view().view_of(&id);
-                self.show(view)
+                let mut effects = self.show(view);
+                if let Some(switch) = switch {
+                    effects.extend(self.finish_workspace_switch(switch, &id));
+                }
+                effects
             }
             (
                 RequestBody::ThreadSend { thread_id, .. }
@@ -1790,19 +1831,41 @@ impl App {
                 self.palette_answered(request_id, outcome);
                 Vec::new()
             }
+            (RequestBody::ThreadPin { .. }, Outcome::Result(ResponseBody::ThreadPinned)) => {
+                self.inform("Pinned the Thread".to_owned());
+                Vec::new()
+            }
+            (RequestBody::ThreadUnpin { .. }, Outcome::Result(ResponseBody::ThreadUnpinned)) => {
+                self.inform("Unpinned the Thread".to_owned());
+                Vec::new()
+            }
             (RequestBody::ThreadRename { .. }, Outcome::Result(ResponseBody::ThreadRenamed)) => {
                 self.inform("Renamed the Thread".to_owned());
                 Vec::new()
             }
-            (RequestBody::ThreadArchive { .. }, Outcome::Result(ResponseBody::ThreadArchived)) => {
-                self.inform("Archived the Thread".to_owned());
+            (
+                RequestBody::ThreadRegenerateTitle { .. },
+                Outcome::Result(ResponseBody::ThreadTitleRegenerateRequested),
+            ) => {
+                self.inform("Regenerating the Thread title".to_owned());
                 Vec::new()
             }
+            (
+                RequestBody::ThreadArchive { thread_id },
+                Outcome::Result(ResponseBody::ThreadArchived),
+            ) => self.thread_archived(&thread_id),
             (
                 RequestBody::ThreadUnarchive { .. },
                 Outcome::Result(ResponseBody::ThreadUnarchived),
             ) => {
                 self.inform("Unarchived the Thread".to_owned());
+                Vec::new()
+            }
+            (
+                RequestBody::ThreadDelete { thread_id, .. },
+                Outcome::Result(ResponseBody::ThreadDeleted),
+            ) => {
+                self.thread_deleted(&thread_id);
                 Vec::new()
             }
             (RequestBody::TerminalOpen(open), outcome) if open.ephemeral => {
@@ -1873,6 +1936,7 @@ impl App {
                 }),
             ) => Vec::new(),
             (RequestBody::ThreadCreate { .. }, Outcome::Error(error)) => {
+                let _ = self.take_workspace_switch(request_id);
                 let (written, effects) = if self.awaited == Some(request_id) {
                     self.awaited = None;
                     let written = std::mem::take(&mut self.composer);
@@ -2313,6 +2377,7 @@ impl App {
                 }
             }
             self.view = Some(view);
+            self.reset_new_thread_chip();
             self.refresh_known_chips();
             if self.thread.is_some() {
                 let known = self.popover.known.clone();
@@ -2755,8 +2820,27 @@ impl App {
             Action::Approve => return self.answer_approval(ApprovalChoice::Approve),
             Action::AlwaysAllow => return self.answer_approval(ApprovalChoice::AlwaysAllow),
             Action::Deny => return self.answer_approval(ApprovalChoice::Deny),
-            Action::PreviousQuestion => self.question_back(),
-            Action::SkipQuestion => return self.skip_question(),
+            Action::PreviousQuestion => {
+                if !self.is_answering_question()
+                    && self.focus == Focus::Conversation
+                    && self.view().shows_new_thread_chips()
+                {
+                    self.step_new_thread_chip(true);
+                } else {
+                    self.question_back();
+                }
+            }
+            Action::SkipQuestion => {
+                if !self.is_answering_question()
+                    && self.popover.shown.is_none()
+                    && self.active_suggestion().is_none()
+                    && self.view().shows_new_thread_chips()
+                {
+                    self.step_new_thread_chip(false);
+                } else {
+                    return self.skip_question();
+                }
+            }
             Action::DismissQuestion => return self.dismiss_question(),
             Action::Newline => {
                 if self.is_question_composer_locked() {
@@ -2777,6 +2861,9 @@ impl App {
             Action::Open if self.focus == Focus::Conversation => {
                 if self.is_answering_question() && self.cursor_confirms_question() {
                     return self.confirm_question();
+                }
+                if self.view().shows_new_thread_chips() {
+                    return self.activate_new_thread_chip(self.view().new_thread_chip());
                 }
                 return self.open_or_fold_block().into_iter().collect();
             }
@@ -2812,7 +2899,16 @@ impl App {
             Action::Peek => self.peek(),
             Action::MoreOutputLines => return self.step_output_lines(true).into_iter().collect(),
             Action::FewerOutputLines => return self.step_output_lines(false).into_iter().collect(),
-            Action::LeaveSubagent => self.leave_subagent(),
+            Action::LeaveSubagent => {
+                if self.subagent_views() == 0
+                    && self.focus == Focus::Conversation
+                    && self.view().shows_new_thread_chips()
+                {
+                    self.step_new_thread_chip(true);
+                } else {
+                    self.leave_subagent();
+                }
+            }
             Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
                 return self.control_subagent(action).into_iter().collect();
             }
@@ -2839,7 +2935,7 @@ impl App {
             Action::FocusPaneUp => self.move_focus(Direction::Up),
             Action::FocusPaneRight => self.move_focus(Direction::Right),
             Action::ZoomPane => return self.toggle_zoom().into_iter().collect(),
-            Action::ClosePane => return self.close_pane().into_iter().collect(),
+            Action::ClosePane => return self.close_pane(),
             Action::RenameTab | Action::CloseTab if self.view().is_on_unknown_tab() => {
                 self.inform(NEEDS_NEWER.to_owned());
             }
@@ -2875,7 +2971,12 @@ impl App {
             Action::QuickSelect => self.start_quick_select(),
             Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
-            Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
+            Action::CopyThreadId => return self.copy_target_thread_id().into_iter().collect(),
+            Action::PinThread => return self.pin_or_unpin_thread(),
+            Action::RenameThread => return self.ask_thread_rename_selected(),
+            Action::RegenerateThreadTitle => return self.regenerate_thread_title(),
+            Action::ArchiveThread => return self.archive_or_unarchive_selected(),
+            Action::ArchiveOrDeleteThread => return self.open_close_thread_dialog(),
             Action::ForkThread => return self.fork_at_cursor(),
             Action::RewindThread => self.ask_rewind(),
             Action::EditFromHere => self.edit_from_here(),
@@ -2918,6 +3019,11 @@ impl App {
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
             KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
+            KeyCode::Right | KeyCode::Char('l')
+                if self.focus == Focus::Conversation && self.view().shows_new_thread_chips() =>
+            {
+                return self.step_new_thread_chip(false);
+            }
             _ => {}
         }
         if self.focus == Focus::Composer {
@@ -2954,6 +3060,14 @@ impl App {
                     _ => 0,
                 };
                 self.selection = entries.get(to).cloned();
+            }
+            (Focus::Conversation, Action::SelectNext) if self.view().shows_new_thread_chips() => {
+                self.step_new_thread_chip(false);
+            }
+            (Focus::Conversation, Action::SelectPrevious)
+                if self.view().shows_new_thread_chips() =>
+            {
+                self.step_new_thread_chip(true);
             }
             (Focus::Conversation, Action::SelectNext) => self.next_block(),
             (Focus::Conversation, Action::SelectPrevious) => self.previous_block(),
@@ -3018,29 +3132,20 @@ impl App {
         })]
     }
 
-    /// Creates a new Draft in the open Project, which opens once Steady has answered.
-    fn new_thread(&mut self) -> Vec<Effect> {
-        // One that is being created comes first.
-        if self.view.is_none() {
-            return Vec::new();
-        }
-        let path = match &self.project {
-            None => return Vec::new(),
-            Some(ProjectKey::All) => None,
-            Some(ProjectKey::One { project_id, .. }) => self.index.project_path(project_id),
-        };
-        match path {
-            Some(path) => self.await_new_thread(path),
-            None => {
-                self.not_yet("A new Thread in All Projects");
-                Vec::new()
-            }
-        }
-    }
-
     /// Asks for a new Thread in `directory`, and leaves the open View for it. What is typed from
     /// here on is for that Thread.
     fn await_new_thread(&mut self, directory: String) -> Vec<Effect> {
+        self.await_new_thread_with(directory, None, None)
+    }
+
+    /// Asks for a new Thread in `directory` with optional `options` and `workspace` strategy,
+    /// leaving the open View for it so anything typed from here on goes to the new Thread.
+    pub(super) fn await_new_thread_with(
+        &mut self,
+        directory: String,
+        options: Option<Box<ThreadOptions>>,
+        workspace: Option<Box<WorkspaceStrategy>>,
+    ) -> Vec<Effect> {
         let left = self.leave_thread();
         add_before(&mut self.composer, std::mem::take(&mut self.kept));
         self.left_for_new_thread = self.view.take();
@@ -3050,8 +3155,8 @@ impl App {
         let create = Effect::Request(RequestBody::ThreadCreate {
             cwd: directory,
             title: None,
-            options: None,
-            workspace: None,
+            options,
+            workspace,
         });
         left.into_iter().chain([create]).collect()
     }
