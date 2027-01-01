@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{Follower, on_profile, read_complete_stdin_log, says};
+use common::diagnostics::WaitForNoProcess;
 use common::{Home, outcome, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_daemon::database::harness_sessions::{self, PromptInstructions};
