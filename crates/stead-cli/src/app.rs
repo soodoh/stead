@@ -25,6 +25,7 @@ mod open_thread;
 pub mod outline;
 mod pace;
 pub mod pages;
+pub(crate) mod pending;
 mod pointer;
 mod popover;
 mod popup;
@@ -55,17 +56,17 @@ use stead_protocol::notification::NotificationClicked;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    ErrorCode, Outcome, RequestBody, RequestError, ResponseBody, ViewedObject,
+    ErrorCode, FollowUp, Outcome, RequestBody, RequestError, ResponseBody, ViewedObject,
 };
 use stead_protocol::settings::{SETTINGS_STATUS_KEY, SETTINGS_STATUS_KIND};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::terminal::{
     TERMINAL_RECORD_KIND, TerminalId, TerminalOpenPlacement, TerminalPalette, TerminalSize,
 };
-use stead_protocol::thread::{RunId, THREAD_RECORD_KIND};
+use stead_protocol::thread::{RunId, THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND};
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, StoredAttachment,
-    ThreadId, TurnId,
+    ApprovalAnswer, ApprovalDecision, ContentRef, EntryBody, ItemId, ItemKind, Items,
+    StoredAttachment, ThreadId, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -99,6 +100,8 @@ use pace::Pace;
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
 use pages::usage::Usage;
+pub(crate) use pending::{PendingMessage, PendingState};
+use pending::{PendingMessages, Way};
 pub(crate) use pointer::Hit;
 use pointer::{Click, ProgramPress, Selecting};
 pub(crate) use popover::{PopoverItem, PopoverKind, PopoverState, PopoverView};
@@ -389,6 +392,8 @@ pub(crate) enum Focus {
     Sidebar,
     Conversation,
     Composer,
+    /// The Pending messages above the composer.
+    Pending,
     /// A terminal Pane of the open Tab.
     Terminal,
     /// What stands in for the open Tab, whose kind this `stead` doesn't know.
@@ -436,6 +441,11 @@ struct Tip {
 /// Everything there is to draw, which [`render::draw`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct ViewState<'a> {
+    /// How many rows the screen has.
+    pub(crate) screen_height: u16,
+    pending_messages: &'a PendingMessages,
+    /// The requests that Steady hasn't answered.
+    unanswered: &'a BTreeMap<RequestId, RequestBody>,
     /// The user's home directory, if it is known.
     home: Option<&'a str>,
     pub(crate) connection: ConnectionState,
@@ -735,6 +745,8 @@ pub struct App {
     quit_asked: Option<(Action, Context)>,
     /// The Thread opened last, and the one opened before it.
     recent: [Option<ThreadId>; 2],
+    /// What the user does with the open Thread's Pending messages.
+    pending_messages: PendingMessages,
     /// What the user is doing on the outline page.
     page_state: PageState,
     /// What each page's tab lists.
@@ -839,6 +851,7 @@ impl App {
             tip: None,
             quit_asked: None,
             recent: [None, None],
+            pending_messages: PendingMessages::default(),
             page_state: PageState::default(),
             lists: BTreeMap::new(),
             usage: Usage::default(),
@@ -900,6 +913,9 @@ impl App {
     pub fn view(&self) -> ViewState<'_> {
         let thread = self.thread.as_ref();
         ViewState {
+            screen_height: self.size.height,
+            pending_messages: &self.pending_messages,
+            unanswered: &self.unanswered,
             home: self.home.as_deref(),
             connection: self.connection,
             environment: &self.environment,
@@ -1065,7 +1081,8 @@ impl App {
                     app.loaded = *loaded;
                     // Any other gets it with the focus.
                     let subagents = app.subagent_composers.values_mut();
-                    for composer in subagents.chain([&mut app.composer]) {
+                    let edited = app.pending_messages.composer_mut();
+                    for composer in subagents.chain([&mut app.composer]).chain(edited) {
                         composer.set_preset(app.loaded.keymap.preset());
                     }
                     if !app.view().pulse().is_smooth()
@@ -1096,7 +1113,13 @@ impl App {
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
+        effects.extend(self.sync_pending());
         effects.extend(self.sync_popover());
+        let quits = |it: &Effect| matches!(it, Effect::Exit(_));
+        if effects.iter().any(quits) {
+            self.put_edit_aside();
+            self.keep_unsent();
+        }
         self.save_drafts(was_writing, &mut effects);
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
@@ -1173,6 +1196,10 @@ impl App {
             });
         }
         self.since_typed = self.since_typed.saturating_add(passed);
+        // Behind a Subagent's View its row can't be read, so its time waits.
+        if self.subagent_views() == 0 {
+            self.changed |= self.pending_messages.tick(passed);
+        }
         self.tick_drafts(passed);
         let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
@@ -1201,7 +1228,12 @@ impl App {
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
         self.usage.requested(id, &body);
+        let is_about_pending = pending::is_request(&body);
         self.unanswered.insert(id, body);
+        if is_about_pending {
+            // The rows show at once what was asked.
+            self.follow_selected();
+        }
     }
 
     /// Records the id of the subscription that an [`Effect::Subscribe`] asked for.
@@ -1428,8 +1460,10 @@ impl App {
                     && kind == THREAD_RECORD_KIND
                 {
                     self.change_thread(&ThreadId::new(&record.key), |index| index.apply(&change));
-                } else if kind == THREAD_LINKS_RECORD_KIND {
-                    // Its cards are in the conversation.
+                } else if [THREAD_LINKS_RECORD_KIND, THREAD_QUEUE_RECORD_KIND]
+                    .contains(&kind.as_str())
+                {
+                    // Its cards are in the conversation, or its rows leave that less room.
                     self.in_place(|app| app.index.apply(&change));
                 } else {
                     self.index.apply(&change);
@@ -1648,7 +1682,15 @@ impl App {
             }
         }
         if settings::is_request(&body) {
-            return self.settings_answered(body, outcome);
+            let is_text = matches!(body, RequestBody::SettingsText);
+            let mut effects = self.settings_answered(body, outcome);
+            if is_text {
+                effects.extend(self.send_undecided());
+            }
+            return effects;
+        }
+        if pending::is_request(&body) {
+            return self.pending_answered(body, outcome);
         }
         if matches!(body, RequestBody::UsageReport(_)) {
             self.usage.answered(request_id, outcome);
@@ -1680,9 +1722,18 @@ impl App {
                 let view = self.view().view_of(&id);
                 self.show(view)
             }
-            (RequestBody::ThreadSend { thread_id, .. }, Outcome::Result(result)) => {
+            (
+                RequestBody::ThreadSend { thread_id, .. }
+                | RequestBody::ThreadInterruptAndSend { thread_id, .. },
+                Outcome::Result(result),
+            ) => {
                 self.index.sent(&thread_id);
-                if let ResponseBody::ThreadSent { queued: true, .. } = result {
+                if let ResponseBody::ThreadSent {
+                    queued: true,
+                    item_id,
+                } = result
+                {
+                    self.pending_messages.queued(item_id);
                     // It isn't in the conversation until it is sent.
                     self.inform("Queued until the Turn ends".to_owned());
                 }
@@ -1749,6 +1800,9 @@ impl App {
             (_, Outcome::Result(_)) => Vec::new(),
             (
                 RequestBody::ThreadSend {
+                    thread_id, text, ..
+                }
+                | RequestBody::ThreadInterruptAndSend {
                     thread_id, text, ..
                 },
                 Outcome::Error(error),
@@ -1873,6 +1927,7 @@ impl App {
         if self.view().open_thread().is_some_and(is_gone) {
             // What the user is writing belongs to no Thread now. It mustn't be sent to another by
             // the next Enter, so none gets the focus, and it waits for the one opened next.
+            self.leave_pending();
             let composer = std::mem::take(&mut self.composer);
             let effects = self.go_to(View::NeedsYou);
             let notice = if composer.text().is_empty() {
@@ -2244,6 +2299,7 @@ impl App {
     /// Closes the open Thread's View, and puts the text in its composer aside.
     fn leave_thread(&mut self) -> Option<Effect> {
         self.give_up_forking();
+        self.leave_pending();
         let thread = self.thread.take()?;
         self.awaited_pane = None;
         self.resizing = false;
@@ -2354,7 +2410,9 @@ impl App {
     /// which that opens.
     fn set_focus(&mut self, focus: Focus) {
         let tab = match focus {
-            Focus::Composer | Focus::Conversation | Focus::Page => OpenTab::default(),
+            Focus::Composer | Focus::Conversation | Focus::Pending | Focus::Page => {
+                OpenTab::default()
+            }
             Focus::Terminal | Focus::Placeholder | Focus::Sidebar | Focus::Panel => {
                 self.tab.clone()
             }
@@ -2470,6 +2528,7 @@ impl App {
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
+            Focus::Pending => Context::Pending,
             Focus::Composer => Context::Composer(match self.loaded.keymap.preset() {
                 // The one that shows where nothing was written yet has no preset.
                 Preset::Emacs => ComposerMode::Emacs,
@@ -2642,7 +2701,16 @@ impl App {
             Action::QuitIfEmpty => return self.quit_if_empty(asked),
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
-            Action::Send => return self.send(),
+            Action::Send => return self.send(Way::Usual),
+            Action::SendOtherWay => return self.send_other_way(),
+            Action::EditPending => return self.edit_older_pending(),
+            Action::EditNewerPending => return self.edit_newer_pending(),
+            Action::SelectPending => self.select_newest_pending(),
+            Action::EditMessage
+            | Action::CancelMessage
+            | Action::MoveMessageDown
+            | Action::MoveMessageUp
+            | Action::SendMessageNow => return self.act_on_pending(action),
             Action::Newline => {
                 let known = self.popover.known.clone();
                 self.composer_mut().chipify_before_cursor(&known);
@@ -2838,6 +2906,7 @@ impl App {
             (Focus::Conversation, Action::SelectFirst) => self.first_block(),
             (Focus::Conversation, Action::SelectLast) => self.last_block(),
             (Focus::Panel, action) => self.move_in_diff(action),
+            (Focus::Pending, action) => self.step_pending(action),
             _ => {}
         }
     }
@@ -2933,8 +3002,24 @@ impl App {
         left.into_iter().chain([create]).collect()
     }
 
-    /// Sends the message, unless it is blank or there is no Thread to send it to yet.
-    fn send(&mut self) -> Vec<Effect> {
+    /// Queues the message where it would steer the Turn, and the other way around. With nothing
+    /// written, that sends the oldest queued message now.
+    fn send_other_way(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
+            return self.send(Way::Usual);
+        }
+        if self.composer.text().trim().is_empty() && self.composer.attachments().is_empty() {
+            return self.send_oldest_queued();
+        }
+        self.send(self.other_way())
+    }
+
+    /// Sends the message this way, unless it is blank or there is no Thread to send it to yet. The
+    /// edit of a Pending message is saved instead.
+    fn send(&mut self, way: Way) -> Vec<Effect> {
+        if self.is_editing_pending() {
+            return self.save_edit();
+        }
         if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
             if !self.shown_composer().attachments().is_empty() {
                 self.inform("Write a message to send the attachments with".to_owned());
@@ -2955,22 +3040,52 @@ impl App {
             thread.note_sent(&text);
         }
         let attachments = self.composer.take_attachments();
-        self.send_message(text, attachments)
+        match way {
+            Way::Queue => self.send_message(text, attachments, Some(FollowUp::Queue)),
+            Way::Interrupt => self.send_in_view(attachments, |thread_id, attachments| {
+                RequestBody::ThreadInterruptAndSend {
+                    thread_id,
+                    text,
+                    attachments,
+                }
+            }),
+            Way::Opposite => {
+                let effect = self.send_opposite(text, attachments);
+                effect.into_iter().collect()
+            }
+            Way::Usual => self.send_message(text, attachments, None),
+        }
     }
 
     /// Sends the open Thread a message with these files, and goes to the end of the conversation.
-    fn send_message(&mut self, text: String, attachments: Vec<StoredAttachment>) -> Vec<Effect> {
+    fn send_message(
+        &mut self,
+        text: String,
+        attachments: Vec<StoredAttachment>,
+        follow_up: Option<FollowUp>,
+    ) -> Vec<Effect> {
+        self.send_in_view(attachments, |thread_id, attachments| {
+            RequestBody::ThreadSend {
+                thread_id,
+                text,
+                follow_up,
+                attachments,
+            }
+        })
+    }
+
+    /// Sends the open Thread the message that `body` makes with these files, and goes to the end of
+    /// the conversation.
+    fn send_in_view(
+        &mut self,
+        attachments: Vec<StoredAttachment>,
+        body: impl FnOnce(ThreadId, Vec<ContentRef>) -> RequestBody,
+    ) -> Vec<Effect> {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
         thread.main.scroll = 0;
-        let refs = attachments.iter().map(|it| it.content_ref.clone());
-        let body = RequestBody::ThreadSend {
-            thread_id: thread.id.clone(),
-            text,
-            follow_up: None,
-            attachments: refs.collect(),
-        };
+        let body = body(thread.id.clone(), drafts::refs(&attachments));
         self.lifecycle.sending(&body, attachments);
         vec![Effect::Request(body)]
     }
@@ -2981,7 +3096,7 @@ impl App {
             self.inform("There is no plan to implement".to_owned());
             return Vec::new();
         }
-        self.send_message(IMPLEMENT.to_owned(), Vec::new())
+        self.send_message(IMPLEMENT.to_owned(), Vec::new(), None)
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
@@ -3013,8 +3128,16 @@ impl App {
         let Some(thread) = &self.thread else {
             return 0;
         };
-        let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
-        self.unanswered.values().filter(is_send).count()
+        let is_send = |body: &&RequestBody| {
+            matches!(
+                body,
+                RequestBody::ThreadSend { thread_id, .. }
+                | RequestBody::ThreadInterruptAndSend { thread_id, .. }
+                    if *thread_id == thread.id
+            )
+        };
+        let undecided = self.pending_messages.undecided(&thread.id);
+        self.unanswered.values().filter(is_send).count() + undecided
     }
 }
 
