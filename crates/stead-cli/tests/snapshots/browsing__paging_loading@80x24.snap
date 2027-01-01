@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/browsing.rs
 ---
-" ≡ stead / Fix the build                              details   terminal   diff "
+" ≡  stead / Fix the build                            details   terminal   diff "
 "────────────────────────────────────────────────────────────────────────────────"
 "┃                                                                ╭─────────────╮"
 "┃                                                                │ message 055 │"
@@ -15,13 +15,13 @@ source: crates/stead-cli/tests/browsing.rs
 "┃                                                                │ message 057 │"
 "┃                                                                ╰─────────────╯"
 "┃                                                                               "
-"┃                                                                ╭─────────────╮"
-"┃                                                                │ message 058 │"
-"┃                                                                ╰─────────────╯"
-"┃                                                                               "
 "█                                                                ╭─────────────╮"
-"█                                                                │ message 059 │"
-"────────────────────────────────────────────────────────────────────────────────"
+"█                                                                │ message 058 │"
+"█                                                                ╰─────────────╯"
+"┃                                                                               "
+"── ⚠ full access ───────────────────────────────────────────────────────────────"
 " ›                                                                              "
+"   claude                                                                      "
+"  local   checkout                                                              "
 " connected · ⠋ working · loading earlier items                      ↓ more below"
 " stead  ● local  1/1   1 󰍪                                              F1 keys "

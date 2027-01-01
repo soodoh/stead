@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/copy_mode_view.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "┃                                  ╭───────────────────────╮"
 "┃                                  │ Why is the build red? │"
@@ -15,9 +15,9 @@ source: crates/stead-cli/tests/copy_mode_view.rs
 "┃                                                           "
 "┃  • Rename the feature in the manifest of every crate that "
 "┃    asks for it, and then build again                      "
-"┃  • Done                                                   "
-"┃                                                           "
-"────────────────────────────────────────────────────────────"
+"── ⚠ full access ───────────────────────────────────────────"
 " › a draft                                                  "
+"   claude                                                  "
+"  local   checkout                                          "
 " copy mode · /again  1 match                                "
 " stead  ● local  1/1   1 󰍪                          F1 keys "

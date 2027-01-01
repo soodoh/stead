@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/browsing.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "┃                                        ╭─────────────────╮"
 "┃                                        │ How do I build? │"
@@ -15,9 +15,9 @@ source: crates/stead-cli/tests/browsing.rs
 "█  │ make                                                   "
 "┃                                                           "
 "┃                                                           "
-"┃                                                           "
-"┃                                                           "
-"────────────────────────────────────────────────────────────"
+"── ⚠ full access ───────────────────────────────────────────"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-c quit"
 " stead  ● local  1/1   1 󰍪   Copied                 F1 keys "

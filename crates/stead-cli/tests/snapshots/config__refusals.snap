@@ -85,12 +85,12 @@ lines = ['git']
 
 [statusline]
 lines = [['clock']]
-=> line 2: unknown variant `clock`, expected one of `model`, `effort`, `mode`, `usage`, `context`, `git`, `env`, `workspace`, `vim`
+=> line 2: unknown variant `clock`, expected one of `model`, `effort`, `options`, `mode`, `usage`, `context`, `git`, `env`, `workspace`, `vim`
 => TOML parse error at line 2, column 11
      |
    2 | lines = [['clock']]
      |           ^^^^^^^
-   unknown variant `clock`, expected one of `model`, `effort`, `mode`, `usage`, `context`, `git`, `env`, `workspace`, `vim`
+   unknown variant `clock`, expected one of `model`, `effort`, `options`, `mode`, `usage`, `context`, `git`, `env`, `workspace`, `vim`
 
 [statusline]
 lines = [[{ format = '{branch}' }]]

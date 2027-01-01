@@ -11,15 +11,17 @@ source: crates/stead-cli/tests/conversation.rs
  │ Database  Which databases?                                                  │
  │ ☐ SQLite  In memory                                                         │
  │ ☐ Postgres                                                                  │
- │                                                                             │
- │ Which name?                                                                 │
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
+ │                                                                             │
+ │ Which name?                                                                 │
  │ Answer in your own words                                                    │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
@@ -28,38 +30,53 @@ source: crates/stead-cli/tests/conversation.rs
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
  ╭─ Todos ─────────────────────────────────────────────────────── 1 of 2 done ─╮
- │ ✓ Read the error                                                            │
- │ ○ Fix it                                                                    │
- ╰─────────────────────────────────────────────────────────────────────────────╯
-
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
+ │ ✓ Read the error                                                            │
+ │ ○ Fix it                                                                    │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
  ⠋ Review the diff  Waiting for Review the tests
    ⠋ Review the tests  Waiting for Run the tests
      ⠋ Run the tests  Writing its reply
  ⇢ Delegated to Review the diff
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
-
- ── Another program wrote to the Harness session ───────────────────────────────
-
- ┆ External: from another program
- ┆                                                  ╭──────────────────────────╮
- ┆                                                  │ From another program     │
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
+
+ ── Another program wrote to the Harness session ───────────────────────────────
+
+ ┆ External: from another program
+ ┆                                                  ╭──────────────────────────╮
+ ┆                                                  │ From another program     │
  ┆                                                  │ attached: screenshot.png │
  ┆                                                  │ attached: report.pdf     │
+ ┆                                                  ╰──────────────────────────╯
+
+── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  ┆                                                  ╰──────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────────────────────────
@@ -76,3 +93,5 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
+ ›

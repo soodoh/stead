@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/shell.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Harden CI / Fix the build                        details   terminal   diff "
+" stead ▾                 ● local │ ≡  stead / Harden CI / Fix the build                      details   terminal   diff "
 "                      ╭ Keys ────────────────────────────────────────────────────────────────────╮──────────────────────"
 " ⌕ Command Palette    │ composer.insert                                                          │                      "
 " + New thread         │ C-o                       Thread options                                 │                      "
@@ -35,9 +35,9 @@ source: crates/stead-cli/tests/shell.rs
 "                      │ C-Space C-Space           Send the prefix key itself                     │                      "
 "                      │ C-Space d                 Quit; Steady keeps running                     │                      "
 "──────────────────────│ C-Space S                 Start Steady after it stopped on request       │                      "
-" ▶ Workflows          │ C-Space q                 Send the other way, queue or steer             │                      "
+" ▶ Workflows          │ C-Space q                 Send the other way, queue or steer             │━━━━━━━━━━━━━━━━━━━━━━"
 " ⇅ Pull requests      │ C-Space u                 Edit a Pending message, the newest first       │                      "
-" ◎ Issues             │ C-Space U                 Edit a newer Pending message, or the Draft     │━━━━━━━━━━━━━━━━━━━━━━"
+" ◎ Issues             │ C-Space U                 Edit a newer Pending message, or the Draft     │                      "
 " ▤ Usage              │ C-Space Backspace         Back to the previous question                  │                      "
 " ⚙ Settings           ╰ ↓ more · Esc closes ─────────────────────────────────────────────────────╯                      "
 " stead  ● local  3/5   1 󰍪                                                                                 ◆ 2  F1 keys "

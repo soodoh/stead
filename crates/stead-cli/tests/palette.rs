@@ -229,7 +229,9 @@ fn empty_palette_and_gt_prefix_list_commands_and_registered_entries() {
     click_on(&mut driver, "Command Palette");
     press(&mut driver, ">options");
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "Thread options: not built yet");
+    assert_shows(&driver, "Thread options");
+    assert_shows(&driver, "Profile");
+    driver.key(KeyCode::Esc);
 
     click_on(&mut driver, "Command Palette");
     press(&mut driver, ">rewind");

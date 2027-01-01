@@ -17,11 +17,9 @@ source: crates/stead-cli/tests/conversation.rs
 
  ── Another program wrote to the Harness session ───────────────────────────────
 
- i Claude 9.9 is newer than the versions Stead was tested with, so some things
-   may look different.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
- ── Harness profile: claude → claude-work, with a Handoff ──────────────────────
-
  ── Handoff to the new Harness profile ─────────────────────────────────────────
 
  ── Handoff for the Fork ───────────────────────────────────────────────────────
@@ -38,3 +36,5 @@ source: crates/stead-cli/tests/conversation.rs
    may look different.
  ! Couldn't fetch origin/main.
  ✗ The Worktree is gone.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

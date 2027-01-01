@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/diff.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Polish greeting         i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Polish greeting       i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │━━ sized by another View ━━━━━━━━━━━━━━━━━━━━━"
 " + New thread                A-n │diff --git a/src/lib.rs b/src/lib.rs          "

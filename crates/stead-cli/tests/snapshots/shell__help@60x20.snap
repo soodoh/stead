@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/shell.rs
 ---
-" ≡ stead / Harden CI / Fix the build             i   >_   ± "
+" ≡  stead / Harden CI / Fix the build           i   >_   ± "
 "╭ Keys ────────────────────────────────────────────────────╮"
 "│ composer.insert                                          │"
 "│ C-o                  Thread options                      │"

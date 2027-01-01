@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::thread_log::ThreadId;
 
+use super::statusline::harness_badge;
 use super::{ACCENT, age, draw_vertical, horizontal, spread};
 use crate::app::{
     Activity, Entry, Focus, Hit, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ViewState,
@@ -296,7 +297,7 @@ impl Painter<'_> {
         if is_draft {
             left.push(format!("{DRAFT} ").yellow());
         }
-        let (icon, color) = self.icon(thread);
+        let badge = self.badge(thread);
         let quiet = |style: Style| {
             if is_draft {
                 style
@@ -304,7 +305,10 @@ impl Painter<'_> {
                 Style::new().add_modifier(Modifier::DIM)
             }
         };
-        left.push(Span::styled(format!("{icon} "), quiet(color)));
+        left.push(Span::styled(format!("{} ", badge.icon), quiet(badge.color)));
+        if let Some(label) = badge.label {
+            left.push(Span::styled(format!("{label} "), quiet(badge.color)));
+        }
         left.push(Span::styled(one_line(thread.name()), quiet(Style::new())));
         let line = spread(left, vec![self.age(thread)], self.width);
         self.select(&entry, line)
@@ -313,18 +317,21 @@ impl Painter<'_> {
     /// A Thread on two lines: its Harness, title and age, then its status, Environment and badges.
     fn card(&self, id: &ThreadId, thread: &ThreadRecord) -> Vec<Line<'static>> {
         let entry = Entry::View(self.view.view_of(id));
-        let (icon, color) = self.icon(thread);
+        let badge = self.badge(thread);
         let mut right = Vec::new();
         if thread.pinned {
             right.push(format!(" {PIN}").red());
         }
         right.push(self.age(thread));
         let title = one_line(thread.name());
-        let left = vec![
+        let mut left = vec![
             self.mark(&entry),
-            Span::styled(format!("{icon} "), color),
-            title.bold(),
+            Span::styled(format!("{} ", badge.icon), badge.color),
         ];
+        if let Some(label) = badge.label {
+            left.push(Span::styled(format!("{label} "), badge.color));
+        }
+        left.push(title.bold());
         let first = spread(left, right, self.width);
 
         let (sign, word, color) = if self.view.is_draft(id, thread) {
@@ -367,17 +374,9 @@ impl Painter<'_> {
         badges
     }
 
-    /// A Harness's icon and color, or for one without a look of its own the first letter of its
-    /// name.
-    fn icon(&self, thread: &ThreadRecord) -> (String, Style) {
-        let look = self.view.loaded.config.harness.get(thread.harness());
-        let color = look.and_then(|look| look.color);
-        let color = color.map_or(Style::new(), |color| Style::new().fg(color.0));
-        let icon = look.and_then(|look| look.icon.as_deref());
-        let icon = icon.map(one_line).filter(|icon| !icon.is_empty());
-        let letter = || thread.harness().chars().next().map(String::from);
-        let icon = icon.or_else(letter).unwrap_or_else(|| "·".to_owned());
-        (truncate(&icon, 4), color)
+    /// A Harness's icon, optional label, and color resolved from `[harness.<name>]`.
+    fn badge(&self, thread: &ThreadRecord) -> super::statusline::HarnessBadge {
+        harness_badge(&self.view.loaded.config.harness, thread.harness())
     }
 
     fn age(&self, thread: &ThreadRecord) -> Span<'static> {

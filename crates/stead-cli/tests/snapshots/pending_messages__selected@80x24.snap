@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/pending_messages.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │                             ╭───────────────╮"
 " + New thread                A-n │                             │ Fix the build │"
@@ -16,12 +16,12 @@ source: crates/stead-cli/tests/pending_messages.rs
 "                                 │                                              "
 "                                 │                                              "
 "                                 │                                              "
-"                                 │                                              "
-"                                 │                                              "
-"─────────────────────────────────│┃◷ queued        one                          "
-" ▶ Workflows                     │┃◷ queued        two                          "
-" ⇅ Pull requests                 │█◷ queued        three                        "
-" ◎ Issues                        │──────────────────────────────────────────────"
-" ▤ Usage                         │ ›                                            "
+"                                 │┃◷ queued        one                          "
+"                                 │┃◷ queued        two                          "
+"─────────────────────────────────│█◷ queued        three                        "
+" ▶ Workflows                     │──────────────────────────────────────────────"
+" ⇅ Pull requests                 │ ›                                            "
+" ◎ Issues                        │   claude                                    "
+" ▤ Usage                         │  local   checkout                            "
 " ⚙ Settings                      │ connected · ⠋ …e edit · d cancel · ! send now"
 " stead  ● local  1/1   1 󰍪                                              F1 keys "

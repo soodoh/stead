@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/dock.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                                            "
-" ╭─ Question ──────────────────────────── waiting for you ─╮"
 " │ Target  Which remote?                                   │"
 " │ ○ origin                                                │"
 " │ ○ upstream                                              │"
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/dock.rs
 "│ Branch name?                                              "
 "━━ Answer · Enter submit ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " › bad branch                                               "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · ⠋ working                     C-c C-c interrupt"
 " stead  ● local  1/1   1 󰍪   Expected a valid bran… F1 keys "

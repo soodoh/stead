@@ -97,6 +97,10 @@ pub(crate) enum Hit {
     FormCell(super::Cell),
     /// A part of the settings over the conversation, and the screen's line that it is on there.
     ConversationSetting(super::outline::Part, u16),
+    /// A chip in the statusline under the composer.
+    Statusline(crate::config::SegmentName),
+    /// A row or choice inside the Thread options popup.
+    ThreadOption(super::ThreadOptionHit),
     /// The open popup, but none of its rows.
     Popup,
     /// Anywhere else while a popup is open.
@@ -627,6 +631,8 @@ impl App {
             Hit::ConversationSetting(part, line) => {
                 return self.click_over_conversation(part, line);
             }
+            Hit::Statusline(segment) => return self.open_thread_options_for_segment(segment),
+            Hit::ThreadOption(option_hit) => return self.click_thread_option(option_hit),
             Hit::Popup => {}
             Hit::OutsidePopup => self.close_popup(),
         }

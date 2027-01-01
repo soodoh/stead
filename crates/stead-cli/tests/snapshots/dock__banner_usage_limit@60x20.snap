@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/dock.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "                                           ╭───────────────╮"
 "                                           │ Fix the build │"
@@ -12,12 +12,12 @@ source: crates/stead-cli/tests/dock.rs
 "                                                            "
 "                                                            "
 "                                                            "
-"                                                            "
-"                                                            "
 "── Usage limit ─────────────────────────────────────────────"
 "│ Usage limit reached · resets at 13:30 (in 1h 30m)         "
 "│ [1] Resume now   [2] Resume at reset   [3] Switch profile "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

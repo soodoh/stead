@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use super::hyperlink::{self, Link};
 use super::sidebar::pull_request_color;
+use super::statusline::harness_badge;
 use super::{ACCENT, Shell, width_of};
 use crate::app::{ConnectionState, Hit, Mark, Notice, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
@@ -85,8 +86,19 @@ pub(super) fn draw_header(
 ) {
     let toggles = toggles(view, shell);
     let end = toggles.first().map_or(area.right(), |(.., first)| first.x);
-    // The button comes before the names, and a space after them.
-    let taken = Span::raw(SIDEBAR_BUTTON).width() + 1;
+    let mut badge_spans = Vec::new();
+    if let Some(id) = view.open_thread()
+        && let Some(thread) = view.index.thread(id)
+    {
+        let badge = harness_badge(&view.loaded.config.harness, thread.harness());
+        badge_spans.push(Span::styled(format!("{} ", badge.icon), badge.color));
+        if let Some(label) = badge.label {
+            badge_spans.push(Span::styled(format!("{label} "), badge.color));
+        }
+    }
+    let badge_width = width_of(&badge_spans);
+    // The button comes before the badge and names, and a space after them.
+    let taken = Span::raw(SIDEBAR_BUTTON).width() + badge_width + 1;
     let width = usize::from(end.saturating_sub(area.x)).saturating_sub(taken);
     let mut names = Vec::new();
     let subagent = view.open_subagent();
@@ -120,11 +132,10 @@ pub(super) fn draw_header(
     let title = names.pop().unwrap_or_default();
     let before: String = names.iter().map(|name| format!("{name} / ")).collect();
     let room = width.saturating_sub(Span::raw(before.as_str()).width());
-    let mut spans = vec![
-        SIDEBAR_BUTTON.dim(),
-        before.dim(),
-        truncate(&title, room).bold(),
-    ];
+    let mut spans = vec![SIDEBAR_BUTTON.dim()];
+    spans.extend(badge_spans);
+    spans.push(before.dim());
+    spans.push(truncate(&title, room).bold());
     match git {
         Some(git) if in_header => {
             spans.push("  ".into());
