@@ -336,6 +336,78 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
     assert_golden(RequestBody::ThreadList, json!({ "type": "thread_list" }));
 }
 
+#[test]
+fn thread_send_and_related_constructors_match_full_literals_on_the_wire() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    let plain = RequestBody::ThreadSend {
+        thread_id: thread_id.clone(),
+        text: "Hello".to_owned(),
+        follow_up: None,
+        attachments: Vec::new(),
+    };
+    let constructed = RequestBody::thread_send(thread_id.clone(), "Hello");
+    assert_eq!(constructed, plain);
+    assert_eq!(
+        serde_json::to_value(&constructed).unwrap(),
+        serde_json::to_value(&plain).unwrap()
+    );
+
+    for follow_up in [None, Some(FollowUp::Steer), Some(FollowUp::Queue)] {
+        let full = RequestBody::ThreadSend {
+            thread_id: thread_id.clone(),
+            text: "Hello".to_owned(),
+            follow_up,
+            attachments: Vec::new(),
+        };
+        let constructed =
+            RequestBody::thread_send_with_follow_up(thread_id.clone(), "Hello", follow_up);
+        assert_eq!(constructed, full);
+        assert_eq!(
+            serde_json::to_value(&constructed).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+    }
+
+    let interrupt_full = RequestBody::ThreadInterruptAndSend {
+        thread_id: thread_id.clone(),
+        text: "Instead".to_owned(),
+        attachments: Vec::new(),
+    };
+    let interrupt_constructed =
+        RequestBody::thread_interrupt_and_send(thread_id.clone(), "Instead");
+    assert_eq!(interrupt_constructed, interrupt_full);
+    assert_eq!(
+        serde_json::to_value(&interrupt_constructed).unwrap(),
+        serde_json::to_value(&interrupt_full).unwrap()
+    );
+
+    for text in [None, Some("Draft".to_owned()), Some(String::new())] {
+        let draft_full = RequestBody::ThreadSetDraft {
+            thread_id: thread_id.clone(),
+            text: text.clone(),
+            attachments: None,
+        };
+        let draft_constructed = RequestBody::thread_set_draft(thread_id.clone(), text);
+        assert_eq!(draft_constructed, draft_full);
+        assert_eq!(
+            serde_json::to_value(&draft_constructed).unwrap(),
+            serde_json::to_value(&draft_full).unwrap()
+        );
+    }
+
+    let queued_full = QueuedMessage {
+        id: ItemId::new(ITEM_ID),
+        text: "Later".to_owned(),
+        attachments: Vec::new(),
+    };
+    let queued_constructed = QueuedMessage::new(ItemId::new(ITEM_ID), "Later");
+    assert_eq!(queued_constructed, queued_full);
+    assert_eq!(
+        serde_json::to_value(&queued_constructed).unwrap(),
+        serde_json::to_value(&queued_full).unwrap()
+    );
+}
+
 fn screenshot() -> StoredAttachment {
     StoredAttachment {
         content_ref: ContentRef::new("01KCRT0000BLOB000000000001"),

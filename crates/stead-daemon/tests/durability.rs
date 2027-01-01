@@ -286,12 +286,10 @@ impl Subscriber {
     }
 
     fn send(&self, text: &str) -> RequestId {
-        self.thread.client.request(RequestBody::ThreadSend {
-            thread_id: self.thread.thread_id.clone(),
-            text: text.to_owned(),
-            follow_up: None,
-            attachments: Vec::new(),
-        })
+        self.thread.client.request(RequestBody::thread_send(
+            self.thread.thread_id.clone(),
+            text,
+        ))
     }
 
     fn wait_until_accepted(&mut self, message: RequestId) {
