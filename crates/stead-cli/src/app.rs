@@ -89,9 +89,10 @@ pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
 use dock::DockState;
 pub(crate) use dock::{
-    ApprovalChoice, BannerAction, DockHit, Docked, DockedQuestion, InterruptedBanner,
-    SetupFailedBanner, UsageLimitBanner, approval_offers_always, clean_inline, clean_multiline,
-    help_group as dock_help_group,
+    ApprovalChoice, ApprovalKeys, BannerAction, DockHit, Docked, DockedQuestion, InterruptedBanner,
+    SetupFailedBanner, UsageLimitBanner, approval_keys, approval_offers_always, choice_label,
+    clean_inline, clean_multiline, help_group as dock_help_group,
+    thread_context as dock_thread_context,
 };
 use drafts::Saving;
 pub(crate) use find::Find;
@@ -489,7 +490,7 @@ pub struct ViewState<'a> {
     /// What each page's tab lists.
     lists: &'a BTreeMap<PageTab, Vec<Group>>,
     /// What the Usage page's Cost & tokens tab has.
-    pub(crate) usage: &'a Usage,
+    usage: &'a Usage,
     pub(crate) popup: Option<&'a Popup>,
     /// The Environment that scopes the open Thread picker, if any.
     pub(crate) picker_environment: Option<&'a EnvironmentName>,
@@ -669,6 +670,11 @@ impl ViewState<'_> {
             ProjectKey::All => "All Projects".to_owned(),
             ProjectKey::One { project_id, .. } => self.index.project_name(project_id),
         })
+    }
+
+    /// The IANA time zone configured for this client.
+    pub(crate) fn time_zone(&self) -> &str {
+        &self.usage.time_zone
     }
 }
 
@@ -1185,18 +1191,12 @@ impl App {
             return true;
         }
         let view = self.view();
-        if let Some(Docked::UsageLimit(banner)) = view.dock() {
-            let ts = match banner.resume {
-                Some(stead_protocol::thread::UsageLimitResume::Scheduled { resume_at, .. }) => {
-                    Some(resume_at)
-                }
-                _ => banner.resets_at,
-            };
-            if let Some(ts) = ts {
-                let mut next = view;
-                next.now = Some(now);
-                return view.format_reset_time(ts) != next.format_reset_time(ts);
-            }
+        if let Some(Docked::UsageLimit(banner)) = view.dock()
+            && let Some(ts) = banner.shown_timestamp()
+        {
+            let mut next = view;
+            next.now = Some(now);
+            return view.format_reset_time(ts) != next.format_reset_time(ts);
         }
         false
     }
@@ -2759,7 +2759,7 @@ impl App {
             Action::SkipQuestion => return self.skip_question(),
             Action::DismissQuestion => return self.dismiss_question(),
             Action::Newline => {
-                if self.is_answering_question() && !self.question_allows_free_text() {
+                if self.is_question_composer_locked() {
                     return Vec::new();
                 }
                 let known = self.popover.known.clone();
@@ -2805,15 +2805,7 @@ impl App {
             Action::ToggleUsageBreakdown => self.toggle_usage_breakdown(),
             Action::EditInEditor => return self.edit_selected_file(),
             Action::Find if self.focus == Focus::Conversation => self.start_find(),
-            Action::FindNext => {
-                if self.focus == Focus::Conversation
-                    && self.view().has_open_approval()
-                    && (self.view().find.is_none() || self.cursor_is_on_open_approval())
-                {
-                    return self.answer_approval(ApprovalChoice::Deny);
-                }
-                return self.step_find(true).into_iter().collect();
-            }
+            Action::FindNext => return self.step_find(true).into_iter().collect(),
             Action::FindPrevious => return self.step_find(false).into_iter().collect(),
             Action::OpenAll => self.open_or_fold_turns(),
             Action::Peek => self.peek(),
@@ -2881,18 +2873,8 @@ impl App {
             Action::CopyMode => self.start_copy_mode(),
             Action::QuickSelect => self.start_quick_select(),
             Action::EditScrollback => return self.edit_scrollback().into_iter().collect(),
-            Action::CopyItem => {
-                if self.focus == Focus::Conversation && self.view().has_open_approval() {
-                    return self.answer_approval(ApprovalChoice::Approve);
-                }
-                return self.copy_item().into_iter().collect();
-            }
-            Action::CopyThreadId => {
-                if self.focus == Focus::Conversation && self.view().has_open_approval() {
-                    return self.answer_approval(ApprovalChoice::AlwaysAllow);
-                }
-                return self.copy_thread_id().into_iter().collect();
-            }
+            Action::CopyItem => return self.copy_item().into_iter().collect(),
+            Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             Action::ForkThread => return self.fork_at_cursor(),
             Action::RewindThread => self.ask_rewind(),
             Action::EditFromHere => self.edit_from_here(),
@@ -3076,6 +3058,9 @@ impl App {
     /// Queues the message where it would steer the Turn, and the other way around. With nothing
     /// written, that sends the oldest queued message now.
     fn send_other_way(&mut self) -> Vec<Effect> {
+        if self.is_question_submitting() {
+            return Vec::new();
+        }
         if self.thread.is_none() || self.subagent_views() > 0 || self.is_editing_pending() {
             return self.send_thread_message(Way::Usual);
         }

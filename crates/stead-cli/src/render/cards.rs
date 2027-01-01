@@ -16,7 +16,10 @@ use super::markdown;
 use super::rows::{Piece, Row, boxed, boxed_with_footer, cut, gutter_of, marked, plain, wrapped};
 use super::sidebar::pull_request_color;
 use super::tool_calls::Call;
-use crate::app::{Hit, PullRequestCard, PullRequestState, approval_offers_always, clean_inline};
+use crate::app::{
+    ApprovalKeys, Hit, PullRequestCard, PullRequestState, approval_offers_always, choice_label,
+    clean_inline,
+};
 use crate::composer::{Composer, KnownChips, chip_ranges};
 use crate::config::Chips;
 use crate::keymap::Preset;
@@ -199,6 +202,8 @@ pub(super) struct ApprovalCard<'a> {
     pub(super) reason: Option<&'a str>,
     pub(super) options: &'a [ApprovalOption],
     pub(super) can_always_allow: bool,
+    pub(super) is_open: bool,
+    pub(super) keys: ApprovalKeys,
     pub(super) resolution: Option<&'a Resolution>,
     pub(super) held: bool,
 }
@@ -212,17 +217,27 @@ pub(super) fn approval(card: ApprovalCard<'_>, width: usize) -> Vec<Row> {
         if let Some(reason) = card.reason.and_then(clean_inline) {
             rows.extend(plain(&reason, Style::new().dim(), room));
         }
-        let mut footer = vec![(
-            "y Approve".green(),
-            Some(Hit::Approve(card.item_id.clone())),
-        )];
-        if approval_offers_always(card.options, card.can_always_allow) {
+        let mut footer = Vec::new();
+        if card.is_open {
+            let label = |key: Option<&str>, action: &str| match key {
+                Some(key) => format!("{key} {action}"),
+                None => action.to_owned(),
+            };
             footer.push((
-                "Y Always allow".cyan(),
-                Some(Hit::AlwaysAllow(card.item_id.clone())),
+                label(card.keys.approve.as_deref(), "Approve").green(),
+                Some(Hit::Approve(card.item_id.clone())),
+            ));
+            if approval_offers_always(card.options, card.can_always_allow) {
+                footer.push((
+                    label(card.keys.always_allow.as_deref(), "Always allow").cyan(),
+                    Some(Hit::AlwaysAllow(card.item_id.clone())),
+                ));
+            }
+            footer.push((
+                label(card.keys.deny.as_deref(), "Deny").red(),
+                Some(Hit::Deny(card.item_id.clone())),
             ));
         }
-        footer.push(("n Deny".red(), Some(Hit::Deny(card.item_id.clone()))));
         return request("Approval", None, &footer, rows, width);
     };
     let answer = serde_json::from_value::<ApprovalAnswer>(resolution.answer.clone());
@@ -289,7 +304,7 @@ fn choices(prompt: &QuestionPrompt, width: usize) -> Vec<Row> {
     let mark = if prompt.multi_select { "☐" } else { "○" };
     let mut rows = Vec::new();
     for choice in &prompt.choices {
-        let label = clean_inline(&choice.label).unwrap_or_else(|| choice.id.as_str().to_owned());
+        let label = choice_label(choice);
         let mut pieces = vec![Piece::new(&label, Style::new())];
         if let Some(desc) = choice.description.as_deref().and_then(clean_inline) {
             pieces.push(Piece::new(&format!("  {desc}"), Style::new().dim()));
@@ -311,18 +326,24 @@ fn choices(prompt: &QuestionPrompt, width: usize) -> Vec<Row> {
 fn answered(prompt: &QuestionPrompt, answer: Option<&PromptAnswer>, width: usize) -> Vec<Row> {
     let picked = answer.map_or(&[][..], |answer| &answer.choices);
     let picked = picked.iter().map(|id| {
-        let choice = prompt.choices.iter().find(|choice| choice.id == *id);
-        choice.map_or(id.as_str(), |choice| choice.label.trim())
+        prompt
+            .choices
+            .iter()
+            .find(|choice| choice.id == *id)
+            .map(choice_label)
+            .unwrap_or_else(|| clean_inline(id.as_str()).unwrap_or_default())
     });
-    let other = answer.and_then(|answer| answer.other.as_deref());
-    let answers: Vec<&str> = picked
-        .chain(other.map(str::trim))
+    let other = answer
+        .and_then(|answer| answer.other.as_deref())
+        .map(|text| printable(text).trim().to_owned());
+    let answers: Vec<String> = picked
+        .chain(other)
         .filter(|answer| !answer.is_empty())
         .collect();
     if answers.is_empty() {
         return vec![cut("skipped", Style::new().dim(), width).label()];
     }
-    let row = |answer: &&str| in_list("→".cyan(), &[Piece::new(answer, Style::new())], width);
+    let row = |answer: &String| in_list("→".cyan(), &[Piece::new(answer, Style::new())], width);
     answers.iter().flat_map(row).collect()
 }
 

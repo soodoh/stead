@@ -15,14 +15,14 @@ use stead_protocol::thread::{ThreadOptions, UsageLimitResume};
 use stead_protocol::thread_log::{
     ApprovalOption, ApprovalOptionId, ApprovalOptionKind, ChoiceId, HarnessRequestId,
     InterruptReason, Item, ItemId, ItemKind, Items, Origin, PromptAnswer, PromptDefault,
-    QuestionPrompt, ThreadId, TurnOutcome,
+    QuestionChoice, QuestionPrompt, ThreadId, TurnOutcome,
 };
 
 use super::index::Activity;
 use super::popup::{PickerKind, Popup};
 use super::{App, Effect, Focus, ThreadStatus, ViewState};
 use crate::composer::Composer;
-use crate::keymap::{ComposerMode, Preset};
+use crate::keymap::{Action, ComposerMode, Context, Preset};
 use crate::render::folding::{BlockId, Folds, Level};
 use crate::text::{one_line, printable};
 
@@ -143,6 +143,25 @@ impl PromptDraft {
             multi_toggled_chain: false,
             skipped: false,
         }
+    }
+
+    /// Selects or toggles choice `idx`, resetting the single-select composer (and its undo/kill
+    /// history) so stale text can never override or resurrect alongside the selected choice.
+    fn select_choice(&mut self, prompt: &QuestionPrompt, idx: usize, preset: Preset) {
+        let choice_id = prompt.choices[idx].id.clone();
+        if prompt.multi_select {
+            self.toggle_choice(prompt, choice_id);
+        } else {
+            self.selected = vec![choice_id];
+            let was_normal = self.composer.mode() == ComposerMode::Normal;
+            self.composer = Composer::new(preset);
+            if was_normal {
+                self.composer.enter_normal();
+            }
+        }
+        self.focused_choice = idx;
+        self.show_detail = true;
+        self.skipped = false;
     }
 
     /// Toggles `choice_id` in `selected`, keeping choices in the prompt's display order.
@@ -303,7 +322,6 @@ pub(crate) enum Docked<'a> {
 /// Snapshot of the docked question for rendering and hit-testing.
 #[derive(Clone, Debug)]
 pub(crate) struct DockedQuestion<'a> {
-    pub(crate) request_id: &'a HarnessRequestId,
     pub(crate) prompt: &'a QuestionPrompt,
     pub(crate) step: usize,
     pub(crate) total: usize,
@@ -343,6 +361,17 @@ impl UsageLimitBanner<'_> {
         }
         actions.push(BannerAction::SwitchProfile);
         actions
+    }
+
+    /// The reset or retry timestamp rendered in this banner, or `None` when none is shown (such as
+    /// after retries are exhausted).
+    pub(crate) fn shown_timestamp(&self) -> Option<Timestamp> {
+        match self.resume {
+            Some(UsageLimitResume::Scheduled { resume_at, .. }) => Some(resume_at),
+            Some(UsageLimitResume::Refused) => None,
+            None => self.resets_at,
+            Some(_) => None,
+        }
     }
 }
 
@@ -395,6 +424,86 @@ pub(crate) fn clean_inline(text: &str) -> Option<String> {
 pub(crate) fn clean_multiline(text: &str) -> Option<String> {
     let cleaned = printable(text);
     (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
+/// Sanitized single-line display label for a [`QuestionChoice`], falling back to its cleaned id.
+pub(crate) fn choice_label(choice: &QuestionChoice) -> String {
+    clean_inline(&choice.label)
+        .or_else(|| clean_inline(choice.id.as_str()))
+        .unwrap_or_default()
+}
+
+/// Live keymap labels for Approve, Always allow, and Deny in the current View.
+pub(crate) struct ApprovalKeys {
+    pub(crate) approve: Option<String>,
+    pub(crate) always_allow: Option<String>,
+    pub(crate) deny: Option<String>,
+}
+
+/// The keymap context of the underlying Thread region, even while a popup (such as `F1` help)
+/// temporarily sets `view.context` to `Context::Popup`.
+pub(crate) fn thread_context(view: &ViewState<'_>) -> Context {
+    if let Some(Popup::Help { of, .. }) = view.popup {
+        return *of;
+    }
+    match view.focus {
+        Focus::Conversation => Context::Conversation,
+        Focus::Pending => Context::Pending,
+        Focus::Composer => Context::Composer(match view.loaded.keymap.preset() {
+            Preset::Emacs => ComposerMode::Emacs,
+            Preset::Vim => view.composer.mode(),
+        }),
+        _ => view.context,
+    }
+}
+
+/// Whether the literal default Conversation key (`y`, `Y`, `n`) still maps to its preset
+/// Conversation action (`CopyItem`, `CopyThreadId`, `FindNext`), so it hasn't been rebound to
+/// `none` or another action.
+fn conversation_default_key_intact(
+    keymap: &crate::keymap::Keymap,
+    key: KeyEvent,
+    default_action: Action,
+) -> bool {
+    matches!(
+        keymap.resolve(
+            &mut crate::keymap::Pending::default(),
+            Context::Conversation,
+            key,
+        ),
+        crate::keymap::Resolution::Action(a) if a == default_action
+    )
+}
+
+/// Resolves the live keys that trigger approval actions for `view`.
+pub(crate) fn approval_keys(view: &ViewState<'_>) -> ApprovalKeys {
+    let keymap = &view.loaded.keymap;
+    let context = thread_context(view);
+    let lookup = |action: Action, default_key: char, default_conv: Action| match context {
+        Context::Composer(ComposerMode::Normal) | Context::Pending => {
+            keymap.key_for(context, action)
+        }
+        Context::Composer(ComposerMode::Insert) => {
+            keymap.key_for(Context::Composer(ComposerMode::Normal), action)
+        }
+        Context::Conversation | Context::Composer(ComposerMode::Emacs) => {
+            keymap.key_for(Context::Conversation, action).or_else(|| {
+                let ev = KeyEvent::new(KeyCode::Char(default_key), KeyModifiers::NONE);
+                conversation_default_key_intact(keymap, ev, default_conv)
+                    .then(|| default_key.to_string())
+            })
+        }
+        _ => keymap.key_for(context, action).or_else(|| {
+            let ev = KeyEvent::new(KeyCode::Char(default_key), KeyModifiers::NONE);
+            conversation_default_key_intact(keymap, ev, default_conv)
+                .then(|| default_key.to_string())
+        }),
+    };
+    ApprovalKeys {
+        approve: lookup(Action::Approve, 'y', Action::CopyItem),
+        always_allow: lookup(Action::AlwaysAllow, 'Y', Action::CopyThreadId),
+        deny: lookup(Action::Deny, 'n', Action::FindNext),
+    }
 }
 
 /// Whether `item` is an open, unanswered, live, non-rewound approval request.
@@ -536,7 +645,6 @@ impl<'a> ViewState<'a> {
                     }
                 };
             return Some(Docked::Question(DockedQuestion {
-                request_id,
                 prompt,
                 step,
                 total: prompts.len(),
@@ -598,6 +706,28 @@ impl<'a> ViewState<'a> {
         !self.is_editing_pending() && self.docked_question().is_some()
     }
 
+    /// Whether the docked question's composer is locked against editing (choices-only or
+    /// submitting).
+    pub(crate) fn is_question_locked(&self) -> bool {
+        self.is_answering_question()
+            && self
+                .docked_question()
+                .is_some_and(|q| !q.prompt.free_text || q.submitting)
+    }
+
+    /// Whether `item` is currently an open, answerable approval in this Thread.
+    pub(crate) fn is_open_approval(&self, item: &Item) -> bool {
+        self.open_thread()
+            .is_some_and(|thread_id| is_open_approval(item, self.dock, thread_id))
+    }
+
+    /// The oldest open approval card in this View.
+    pub(crate) fn oldest_open_approval(&self) -> Option<&'a Item> {
+        let thread_id = self.open_thread()?;
+        self.view_items()
+            .find(|item| is_open_approval(item, self.dock, thread_id))
+    }
+
     /// The open approval card targeted by `y` / `Y` / `n`: the focused approval card when the
     /// conversation cursor is on one, else the oldest open approval in this View.
     pub(crate) fn target_approval(&self) -> Option<&'a Item> {
@@ -621,13 +751,12 @@ impl<'a> ViewState<'a> {
                 return Some(last);
             }
         }
-        self.view_items()
-            .find(|item| is_open_approval(item, self.dock, thread_id))
+        self.oldest_open_approval()
     }
 
     /// Whether an approval card is currently open in this View.
     pub(crate) fn has_open_approval(&self) -> bool {
-        self.target_approval().is_some()
+        self.oldest_open_approval().is_some()
     }
 
     /// Formats a future/reset timestamp in the client's time zone, with relative countdown when
@@ -636,7 +765,7 @@ impl<'a> ViewState<'a> {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        let tz = jiff::tz::TimeZone::get(&self.usage.time_zone).unwrap_or(jiff::tz::TimeZone::UTC);
+        let tz = jiff::tz::TimeZone::get(self.time_zone()).unwrap_or(jiff::tz::TimeZone::UTC);
         let clock = jiff::Timestamp::from_millisecond(ts.unix_millis())
             .ok()
             .map(|jt| {
@@ -722,18 +851,71 @@ impl App {
         self.subagent_views() == 0 && !self.is_editing_pending() && self.active_question().is_some()
     }
 
-    /// Whether the currently docked question's active prompt allows free text.
-    pub(super) fn question_allows_free_text(&self) -> bool {
-        let Some((thread_id, request_id, prompts)) = self.active_question() else {
-            return false;
-        };
+    /// Whether the user can act on the docked question right now (on the conversation Tab, with
+    /// focus on the composer or conversation).
+    fn can_act_on_question(&self) -> bool {
+        self.tab_id().is_none()
+            && matches!(self.focus, Focus::Composer | Focus::Conversation)
+            && self.is_answering_question()
+    }
+
+    /// Active question key, step index, total prompt count, and cloned prompt without rebuilding
+    /// [`ViewState`].
+    fn active_question_step(
+        &self,
+    ) -> Option<(ThreadId, HarnessRequestId, usize, usize, QuestionPrompt)> {
+        let (thread_id, request_id, prompts) = self.active_question()?;
+        let key = (thread_id.clone(), request_id.clone());
+        let total = prompts.len();
         let step = self
             .dock
             .questions
-            .get(&(thread_id.clone(), request_id.clone()))
-            .map(|d| d.step.min(prompts.len().saturating_sub(1)))
+            .get(&key)
+            .map(|d| d.step.min(total.saturating_sub(1)))
             .unwrap_or(0);
-        prompts.get(step).is_some_and(|p| p.free_text)
+        let prompt = prompts.get(step)?.clone();
+        Some((key.0, key.1, step, total, prompt))
+    }
+
+    /// Whether the currently docked question's active prompt allows free text.
+    pub(super) fn question_allows_free_text(&self) -> bool {
+        self.active_question_step()
+            .is_some_and(|(_, _, _, _, p)| p.free_text)
+    }
+
+    /// Whether the currently docked question has an answer or dismiss request in flight.
+    pub(super) fn is_question_submitting(&self) -> bool {
+        self.active_question_key()
+            .and_then(|key| self.dock.questions.get(&key))
+            .is_some_and(|draft| draft.submitting)
+    }
+
+    /// Whether the docked question's composer refuses edits right now (choices-only or submitting).
+    pub(super) fn is_question_composer_locked(&self) -> bool {
+        self.is_answering_question()
+            && (!self.question_allows_free_text() || self.is_question_submitting())
+    }
+
+    /// Keeps single-select choice state consistent after `write_key` edits a question composer
+    /// (for example via Vim `u` or Emacs `C-y`).
+    pub(super) fn after_question_composer_edit(&mut self) {
+        if !self.is_answering_question() {
+            return;
+        }
+        let Some((thread_id, request_id, step, _, prompt)) = self.active_question_step() else {
+            return;
+        };
+        if prompt.multi_select {
+            return;
+        }
+        if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
+            && let Some(pd) = draft.prompts.get_mut(step)
+            && !pd.composer.text().is_empty()
+        {
+            pd.selected.clear();
+            pd.show_detail = false;
+            pd.skipped = false;
+        }
     }
 
     /// The current docked question prompt's composer, if a question is docked.
@@ -812,22 +994,41 @@ impl App {
             })
         });
 
-        // Clean settled entries whose log items are now actually resolved/gone.
-        let mut still_open_in_log: BTreeSet<HarnessRequestId> = BTreeSet::new();
-        for item in items.as_slice() {
-            if item.resolution.is_none() && item.rewound_by.is_none() {
-                match &item.kind {
-                    ItemKind::ApprovalRequest { request_id, .. }
-                    | ItemKind::Question { request_id, .. } => {
-                        still_open_in_log.insert(request_id.clone());
+        // Clean settled entries only once this Thread's log has loaded, keeping entries whose
+        // items may live in unloaded older pages.
+        if thread.loaded {
+            let mut still_open_in_log: BTreeSet<HarnessRequestId> = BTreeSet::new();
+            for item in items.as_slice() {
+                if item.resolution.is_none() && item.rewound_by.is_none() {
+                    match &item.kind {
+                        ItemKind::ApprovalRequest { request_id, .. }
+                        | ItemKind::Question { request_id, .. } => {
+                            still_open_in_log.insert(request_id.clone());
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            self.dock.settled.retain(|(tid, req_id)| {
+                if *tid != thread_id {
+                    return true;
+                }
+                if still_open_in_log.contains(req_id) {
+                    return true;
+                }
+                if fully_loaded {
+                    return false;
+                }
+                !items.as_slice().iter().any(|item| {
+                    matches!(
+                        &item.kind,
+                        ItemKind::ApprovalRequest { request_id, .. }
+                            | ItemKind::Question { request_id, .. }
+                        if request_id == req_id
+                    )
+                })
+            });
         }
-        self.dock
-            .settled
-            .retain(|(tid, req_id)| *tid != thread_id || still_open_in_log.contains(req_id));
 
         // Clear optimistic scheduled resume or stale banner errors once the record catches up.
         if let Some(record) = self.index.thread(&thread_id) {
@@ -843,8 +1044,7 @@ impl App {
         }
     }
 
-    /// Handles dock-specific keys before keymap resolution (choice digits, digit-to-text,
-    /// arrow choice navigation, `Left` to go back when empty, choices-only guard, banner `1..3`).
+    /// Handles dock-specific keys and Conversation approval shortcuts before keymap resolution.
     pub(super) fn handle_dock_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
         if self.popup.is_some()
             || self.pending != crate::keymap::Pending::default()
@@ -853,44 +1053,82 @@ impl App {
             || self.resizing
             || self.is_editing_pending()
             || self.tab_id().is_some()
-            || self.subagent_views() > 0
         {
             return None;
         }
+        // In Conversation focus (including Subagent Views), handle default `y`/`Y`/`n` approval
+        // shortcuts directly when the user has not explicitly bound `Approve`/`AlwaysAllow`/`Deny`
+        // in Conversation, avoiding hijacking remapped `CopyItem`/`CopyThreadId`/`FindNext`.
+        if let Some(effects) = self.handle_conversation_approval_key(key) {
+            return Some(effects);
+        }
+        if self.subagent_views() > 0 {
+            return None;
+        }
         enum Kind {
-            Question(HarnessRequestId),
+            Question,
             Banner(Vec<BannerAction>),
         }
         let kind = match self.view().dock()? {
-            Docked::Question(q) => Kind::Question(q.request_id.clone()),
+            Docked::Question(_) => Kind::Question,
             docked => Kind::Banner(docked.banner_actions()),
         };
         match kind {
-            Kind::Question(request_id) => self.handle_question_key(request_id, key),
+            Kind::Question => self.handle_question_key(key),
             Kind::Banner(actions) => self.handle_banner_key(&actions, key),
         }
     }
 
-    fn handle_question_key(
-        &mut self,
-        request_id: HarnessRequestId,
-        key: KeyEvent,
-    ) -> Option<Vec<Effect>> {
+    fn handle_conversation_approval_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        if self.focus != Focus::Conversation || !self.view().has_open_approval() {
+            return None;
+        }
+        let (action, default_conv, choice) = match (key.code, key.modifiers) {
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                (Action::Approve, Action::CopyItem, ApprovalChoice::Approve)
+            }
+            (KeyCode::Char('Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => (
+                Action::AlwaysAllow,
+                Action::CopyThreadId,
+                ApprovalChoice::AlwaysAllow,
+            ),
+            (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                if self.view().find.is_some() && !self.cursor_is_on_open_approval() {
+                    return None;
+                }
+                (Action::Deny, Action::FindNext, ApprovalChoice::Deny)
+            }
+            _ => return None,
+        };
+        // Only intercept default `y`/`Y`/`n` when the user has neither explicitly bound this
+        // approval action in Conversation/Global nor rebound `y`/`Y`/`n` away from its preset
+        // Conversation action.
+        if self
+            .loaded
+            .keymap
+            .key_for(Context::Conversation, action)
+            .is_some()
+            || !conversation_default_key_intact(&self.loaded.keymap, key, default_conv)
+        {
+            return None;
+        }
+        Some(self.answer_approval(choice))
+    }
+
+    fn handle_question_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
         if !matches!(self.focus, Focus::Composer | Focus::Conversation) {
             return None;
         }
-        let thread_id = self.thread.as_ref()?.id.clone();
-        let prompt = self.view().docked_question()?.prompt.clone();
-        let step = self.view().docked_question()?.step;
+        let (thread_id, request_id, step, _, prompt) = self.active_question_step()?;
         let is_in_composer = self.focus == Focus::Composer;
+        let preset = self.loaded.keymap.preset();
         let in_writing = is_in_composer && self.shown_composer().mode() != ComposerMode::Normal;
         let has_choices = !prompt.choices.is_empty();
 
         // Ensure draft exists before mutating.
-        let key_pair = (thread_id.clone(), request_id);
+        let key_pair = (thread_id, request_id);
         let draft = self.dock.questions.get_mut(&key_pair)?;
         if draft.submitting {
-            // While submitting, block mutating text input in INSERT/EMACS and let navigation pass.
             return (in_writing
                 && matches!(
                     (key.code, key.modifiers),
@@ -904,6 +1142,18 @@ impl App {
         let pd = draft.prompts.get_mut(step)?;
         let is_empty = pd.composer.text().is_empty();
 
+        // 0. `A-Left` steps back only when `step > 0` (and never steals Meta-Left word movement in
+        //    Emacs composer or when no prior question step exists).
+        if step > 0
+            && (key.code, key.modifiers) == (KeyCode::Left, KeyModifiers::ALT)
+            && !(is_in_composer && preset == Preset::Emacs)
+        {
+            pd.digit_pending = None;
+            pd.multi_toggled_chain = false;
+            draft.step -= 1;
+            return Some(Vec::new());
+        }
+
         // 1. Digit 1..=9 selects/toggles a choice when composer is empty, in Conversation/NORMAL,
         //    or when free text is disallowed.
         if let (KeyCode::Char(ch @ '1'..='9'), KeyModifiers::NONE) = (key.code, key.modifiers) {
@@ -912,19 +1162,8 @@ impl App {
                 let prev_selected = pd.selected.clone();
                 let prev_focused = pd.focused_choice;
                 let prev_show_detail = pd.show_detail;
-                let choice_id = prompt.choices[idx].id.clone();
 
-                if prompt.multi_select {
-                    pd.toggle_choice(&prompt, choice_id);
-                } else {
-                    pd.selected = vec![choice_id];
-                    if !pd.composer.text().is_empty() {
-                        pd.composer.take();
-                    }
-                }
-                pd.focused_choice = idx;
-                pd.show_detail = true;
-                pd.skipped = false;
+                pd.select_choice(&prompt, idx, preset);
 
                 if in_writing && prompt.free_text && is_empty {
                     if prompt.multi_select {
@@ -937,7 +1176,7 @@ impl App {
                             });
                         } else {
                             pd.digit_pending = None;
-                            pd.multi_toggled_chain = true;
+                            pd.multi_toggled_chain = !pd.selected.is_empty();
                         }
                     } else {
                         let (base_selected, base_focused, base_show) = match pd.digit_pending.take()
@@ -1086,35 +1325,31 @@ impl App {
     }
 
     /// Pastes text into the docked question's "Other" composer, if allowed.
-    /// Returns `true` if handled (including blocked on a choices-only prompt).
+    /// Returns `true` if handled (including blocked on a choices-only or submitting prompt).
     pub(super) fn paste_in_question(&mut self, text: &str) -> bool {
-        if !self.is_answering_question() {
+        if self.tab_id().is_some() || !self.is_answering_question() {
             return false;
         }
-        if !matches!(self.focus, Focus::Composer | Focus::Conversation) {
+        if !matches!(self.focus, Focus::Composer | Focus::Conversation) && self.copying.is_none() {
             return false;
         }
-        let Some((thread_id, request_id)) = self.active_question_key() else {
+        let Some((thread_id, request_id, step, _, prompt)) = self.active_question_step() else {
             return false;
         };
-        let Some(q) = self.view().docked_question() else {
-            return false;
-        };
-        let free_text = q.prompt.free_text;
-        let multi_select = q.prompt.multi_select;
-        let step = q.step;
-        if !free_text {
+        if !prompt.free_text {
             self.inform("This question only accepts the listed choices".to_owned());
             return true;
         }
-        if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
-            && !draft.submitting
-            && let Some(pd) = draft.prompts.get_mut(step)
-        {
-            pd.begin_free_text(multi_select);
-            pd.composer.paste(text);
+        if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id)) {
+            if draft.submitting {
+                return true;
+            }
+            if let Some(pd) = draft.prompts.get_mut(step) {
+                pd.begin_free_text(prompt.multi_select);
+                pd.composer.paste(text);
+            }
         }
-        if self.focus == Focus::Conversation {
+        if self.focus == Focus::Conversation && self.copying.is_none() {
             self.set_focus(Focus::Composer);
         }
         true
@@ -1122,7 +1357,7 @@ impl App {
 
     /// Handles `Action::PreviousQuestion`.
     pub(super) fn question_back(&mut self) {
-        if !self.is_answering_question() {
+        if !self.can_act_on_question() {
             return;
         }
         let Some(key) = self.active_question_key() else {
@@ -1142,18 +1377,13 @@ impl App {
 
     /// Handles `Action::SkipQuestion`.
     pub(super) fn skip_question(&mut self) -> Vec<Effect> {
-        if !self.is_answering_question() {
+        if !self.can_act_on_question() {
             return Vec::new();
         }
-        let Some(q) = self.view().docked_question() else {
+        let Some((thread_id, request_id, step, total, prompt)) = self.active_question_step() else {
             return Vec::new();
         };
-        let required = q.prompt.required;
-        let is_last = q.is_last();
-        let request_id = q.request_id.clone();
-        let Some(thread_id) = self.thread.as_ref().map(|t| t.id.clone()) else {
-            return Vec::new();
-        };
+        let is_last = step + 1 >= total;
         let key = (thread_id, request_id);
         let Some(draft) = self.dock.questions.get_mut(&key) else {
             return Vec::new();
@@ -1161,15 +1391,16 @@ impl App {
         if draft.submitting {
             return Vec::new();
         }
-        if required {
+        if prompt.required {
             draft.error = Some("This question is required and cannot be skipped".to_owned());
             return Vec::new();
         }
         draft.error = None;
+        let preset = self.loaded.keymap.preset();
         if let Some(pd) = draft.current_mut() {
             pd.selected.clear();
             pd.show_detail = false;
-            pd.composer.take();
+            pd.composer = Composer::new(preset);
             pd.digit_pending = None;
             pd.multi_toggled_chain = false;
             pd.skipped = true;
@@ -1183,7 +1414,7 @@ impl App {
 
     /// Handles `Action::DismissQuestion`.
     pub(super) fn dismiss_question(&mut self) -> Vec<Effect> {
-        if !self.is_answering_question() {
+        if !self.can_act_on_question() {
             return Vec::new();
         }
         let Some((thread_id, request_id)) = self.active_question_key() else {
@@ -1206,14 +1437,13 @@ impl App {
 
     /// Confirms the current prompt in the docked question, moving on or submitting on the last.
     pub(super) fn confirm_question(&mut self) -> Vec<Effect> {
-        let Some((thread_id, request_id)) = self.active_question_key() else {
+        if !self.can_act_on_question() {
+            return Vec::new();
+        }
+        let Some((thread_id, request_id, step, total, prompt)) = self.active_question_step() else {
             return Vec::new();
         };
-        let Some(q) = self.view().docked_question() else {
-            return Vec::new();
-        };
-        let prompt = q.prompt.clone();
-        let is_last = q.is_last();
+        let is_last = step + 1 >= total;
         let key = (thread_id, request_id);
         let Some(draft) = self.dock.questions.get_mut(&key) else {
             return Vec::new();
@@ -1274,35 +1504,20 @@ impl App {
 
     /// Selects or toggles choice `idx` in the docked question (used by mouse clicks).
     fn click_question_choice(&mut self, idx: usize) {
-        let Some((thread_id, request_id)) = self.active_question_key() else {
+        let Some((thread_id, request_id, step, _, prompt)) = self.active_question_step() else {
             return;
         };
-        let Some(q) = self.view().docked_question() else {
+        if idx >= prompt.choices.len() {
             return;
-        };
-        let prompt = q.prompt.clone();
-        let step = q.step;
-        let Some(choice) = prompt.choices.get(idx) else {
-            return;
-        };
-        let choice_id = choice.id.clone();
+        }
+        let preset = self.loaded.keymap.preset();
         if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
             && !draft.submitting
             && let Some(pd) = draft.prompts.get_mut(step)
         {
             pd.digit_pending = None;
             pd.multi_toggled_chain = false;
-            pd.skipped = false;
-            if prompt.multi_select {
-                pd.toggle_choice(&prompt, choice_id);
-            } else {
-                pd.selected = vec![choice_id];
-                if !pd.composer.text().is_empty() {
-                    pd.composer.take();
-                }
-            }
-            pd.focused_choice = idx;
-            pd.show_detail = true;
+            pd.select_choice(&prompt, idx, preset);
         }
     }
 
@@ -1344,10 +1559,11 @@ impl App {
 
     /// Answers the targeted open approval card (focused or oldest) with `choice`.
     pub(super) fn answer_approval(&mut self, choice: ApprovalChoice) -> Vec<Effect> {
-        let Some(item_id) = self
-            .focused_open_approval()
-            .or_else(|| self.view().target_approval().map(|item| item.id.clone()))
-        else {
+        let Some(item_id) = self.focused_open_approval().or_else(|| {
+            self.view()
+                .oldest_open_approval()
+                .map(|item| item.id.clone())
+        }) else {
             return Vec::new();
         };
         self.answer_approval_item(&item_id, choice)
@@ -1365,6 +1581,9 @@ impl App {
         let Some(item) = self.thread.as_ref().and_then(|t| t.items.get(item_id)) else {
             return Vec::new();
         };
+        if !is_open_approval(item, &self.dock, &thread_id) {
+            return Vec::new();
+        }
         let ItemKind::ApprovalRequest {
             request_id,
             can_always_allow,
@@ -1374,12 +1593,6 @@ impl App {
         else {
             return Vec::new();
         };
-        if item.resolution.is_some()
-            || item.rewound_by.is_some()
-            || self.dock.is_settled(&thread_id, request_id)
-        {
-            return Vec::new();
-        }
         let key = (thread_id.clone(), request_id.clone());
         if self.dock.in_flight_approvals.contains(&key) {
             return Vec::new();
@@ -1494,15 +1707,23 @@ impl App {
     pub(super) fn click_dock(&mut self, hit: DockHit) -> Vec<Effect> {
         match hit {
             DockHit::Choice(idx) => {
+                self.set_focus(Focus::Composer);
                 self.click_question_choice(idx);
                 Vec::new()
             }
             DockHit::Back => {
+                self.set_focus(Focus::Composer);
                 self.question_back();
                 Vec::new()
             }
-            DockHit::Skip => self.skip_question(),
-            DockHit::Dismiss => self.dismiss_question(),
+            DockHit::Skip => {
+                self.set_focus(Focus::Composer);
+                self.skip_question()
+            }
+            DockHit::Dismiss => {
+                self.set_focus(Focus::Composer);
+                self.dismiss_question()
+            }
             DockHit::Banner(action) => self.run_banner_action(action),
         }
     }
@@ -1744,40 +1965,89 @@ fn validate_prompt_answer(prompt: &QuestionPrompt, answer: &PromptAnswer) -> Opt
     None
 }
 
-/// Help lines for the currently active dock/approval in `F1` help.
+/// Help lines for the currently active dock/approval in `F1` help, read from the live keymap.
 pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::keymap::HelpEntry>)> {
-    use crate::keymap::unnamed_keys;
+    use crate::keymap::HelpEntry;
+    let keymap = &view.loaded.keymap;
+    let context = thread_context(view);
+    let entry = |keys: Vec<String>, description: &str| HelpEntry {
+        keys,
+        description: description.to_owned(),
+    };
+    let inactive_hint =
+        if view.focus == Focus::Composer && view.composer.mode() != ComposerMode::Normal {
+            match keymap.preset() {
+                Preset::Emacs => Some("conversation"),
+                Preset::Vim => Some("NORMAL or conversation"),
+            }
+        } else {
+            None
+        };
+
     if let Some(docked) = view.dock() {
         match docked {
             Docked::Question(q) => {
-                let mut rows: Vec<(&[&str], &str)> = Vec::new();
+                let mut entries = Vec::new();
                 if !q.prompt.choices.is_empty() {
-                    rows.push((
-                        &["1-9"],
+                    entries.push(entry(
+                        vec!["1-9".to_owned()],
                         if q.prompt.multi_select {
                             "Toggle a choice (empty composer)"
                         } else {
                             "Select a choice (empty composer)"
                         },
                     ));
-                    rows.push((&["Up", "Down"], "Browse choices and previews"));
+                    entries.push(entry(
+                        vec!["Up".to_owned(), "Down".to_owned()],
+                        "Browse choices and previews",
+                    ));
                 }
-                rows.push((
-                    &["Enter"],
-                    if q.is_last() {
-                        "Submit all answers"
-                    } else {
-                        "Confirm and next question"
-                    },
-                ));
+                let submit_action = if view.focus == Focus::Conversation {
+                    Action::Open
+                } else {
+                    Action::Send
+                };
+                if let Some(key) = keymap.key_for(context, submit_action) {
+                    entries.push(entry(
+                        vec![key],
+                        if q.is_last() {
+                            "Submit all answers"
+                        } else {
+                            "Confirm and next question"
+                        },
+                    ));
+                }
                 if q.step > 0 {
-                    rows.push((&["Left", "A-Left"], "Back to the previous question"));
+                    let mut back_keys = Vec::new();
+                    if view.focus == Focus::Composer {
+                        back_keys.push("Left".to_owned());
+                        if keymap.preset() != Preset::Emacs {
+                            back_keys.push("A-Left".to_owned());
+                        }
+                    } else if view.focus == Focus::Conversation {
+                        back_keys.push("A-Left".to_owned());
+                    }
+                    if let Some(bound) = keymap.key_for(context, Action::PreviousQuestion)
+                        && !back_keys.contains(&bound)
+                    {
+                        back_keys.push(bound);
+                    }
+                    if !back_keys.is_empty() {
+                        entries.push(entry(back_keys, "Back to the previous question"));
+                    }
                 }
-                if !q.prompt.required {
-                    rows.push((&["Tab"], "Skip this optional question"));
+                if !q.prompt.required
+                    && let Some(key) = keymap.key_for(context, Action::SkipQuestion)
+                {
+                    entries.push(entry(vec![key], "Skip this optional question"));
                 }
-                rows.push((&["C-g"], "Dismiss the question to reply in the Thread"));
-                return Some(("question".to_owned(), unnamed_keys(&rows)));
+                if let Some(key) = keymap.key_for(context, Action::DismissQuestion) {
+                    entries.push(entry(
+                        vec![key],
+                        "Dismiss the question to reply in the Thread",
+                    ));
+                }
+                return Some(("question".to_owned(), entries));
             }
             _ => {
                 let actions = docked.banner_actions();
@@ -1785,19 +2055,13 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
                     let entries = actions
                         .into_iter()
                         .enumerate()
-                        .map(|(i, action)| crate::keymap::HelpEntry {
-                            keys: vec![(i + 1).to_string()],
-                            description: action.label().to_owned(),
-                        })
+                        .map(|(i, action)| entry(vec![(i + 1).to_string()], action.label()))
                         .collect();
-                    let label = if view.focus == Focus::Composer
-                        && view.composer.mode() != ComposerMode::Normal
-                    {
-                        "banner (NORMAL or conversation)"
-                    } else {
-                        "banner"
+                    let label = match inactive_hint {
+                        Some(where_hint) => format!("banner ({where_hint})"),
+                        None => "banner".to_owned(),
                     };
-                    return Some((label.to_owned(), entries));
+                    return Some((label, entries));
                 }
             }
         }
@@ -1809,18 +2073,26 @@ pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::key
             ..
         } = &item.kind
     {
-        let mut rows: Vec<(&[&str], &str)> = vec![(&["y"], "Approve the open request")];
-        if approval_offers_always(options, *can_always_allow) {
-            rows.push((&["Y"], "Always allow the open request"));
+        let keys = approval_keys(view);
+        let mut entries = Vec::new();
+        if let Some(k) = keys.approve {
+            entries.push(entry(vec![k], "Approve the open request"));
         }
-        rows.push((&["n"], "Deny the open request"));
-        let label = if view.focus == Focus::Composer && view.composer.mode() != ComposerMode::Normal
+        if approval_offers_always(options, *can_always_allow)
+            && let Some(k) = keys.always_allow
         {
-            "approval (NORMAL or conversation)"
-        } else {
-            "approval"
-        };
-        return Some((label.to_owned(), unnamed_keys(&rows)));
+            entries.push(entry(vec![k], "Always allow the open request"));
+        }
+        if let Some(k) = keys.deny {
+            entries.push(entry(vec![k], "Deny the open request"));
+        }
+        if !entries.is_empty() {
+            let label = match inactive_hint {
+                Some(where_hint) => format!("approval ({where_hint})"),
+                None => "approval".to_owned(),
+            };
+            return Some((label, entries));
+        }
     }
     None
 }

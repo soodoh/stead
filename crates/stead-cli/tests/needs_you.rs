@@ -6,8 +6,8 @@ mod common;
 use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{
-    Log, THREAD, asked, assert_hides, assert_shows, click_on, completed, create, find, is_snapshot,
-    started, text, user,
+    Log, THREAD, asked, assert_hides, assert_shows, at_cursor, click_on, completed, create, find,
+    is_snapshot, started, text, user,
 };
 use common::terminal_pane::is_change;
 use ratatui::crossterm::event::KeyCode;
@@ -192,16 +192,6 @@ fn replies(numbers: std::ops::RangeInclusive<usize>) -> impl Iterator<Item = Val
     })
 }
 
-/// The text of the conversation block marked by the `█` cursor gutter.
-fn at_cursor(driver: &mut Driver) -> String {
-    driver
-        .screen()
-        .lines()
-        .filter_map(|line| line.split_once('█').map(|(_, rest)| rest))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Whether nothing was asked of Steady but what showing a View asks.
 fn answered_nothing(steady: &FakeSteady) -> bool {
     asked(steady).iter().all(|request| {
@@ -231,7 +221,7 @@ fn opening_an_approval_or_a_question_puts_the_cursor_on_it_in_its_thread() {
     assert_shows(&driver, "stead / Cut the first release");
     assert_app_snapshots!(driver, "jumped");
     // The request has the focus, not the composer or the reply after it.
-    assert!(at_cursor(&mut driver).contains("git push --tags"));
+    assert!(at_cursor(&driver).contains("git push --tags"));
     assert!(answered_nothing(&steady), "{:?}", asked(&steady));
 
     // The question, by two clicks.
@@ -239,7 +229,7 @@ fn opening_an_approval_or_a_question_puts_the_cursor_on_it_in_its_thread() {
     click_on(&mut driver, "◆ Database");
     click_on(&mut driver, "◆ Database");
     driver.wait_for(is_snapshot);
-    assert!(at_cursor(&mut driver).contains("Which databases"));
+    assert!(at_cursor(&driver).contains("Which databases"));
     assert!(answered_nothing(&steady), "{:?}", asked(&steady));
 }
 
@@ -257,7 +247,7 @@ fn a_request_from_before_what_the_thread_opens_with_is_loaded_and_focused() {
     driver.wait_for(is_snapshot);
     driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogPage { .. }));
     assert_shows(&driver, "git push --tags");
-    assert!(at_cursor(&mut driver).contains("git push --tags"));
+    assert!(at_cursor(&driver).contains("git push --tags"));
 }
 
 #[test]

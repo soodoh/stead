@@ -419,6 +419,9 @@ impl App {
 
     /// Gives the composer that has the focus a key.
     pub(super) fn write_key(&mut self, key: KeyEvent) {
+        if self.is_question_composer_locked() {
+            return;
+        }
         let width = render::composer_text_width(&self.view(), self.size);
         let known = self.popover.known.clone();
         let was_recalled = self.shown_composer().is_recalled();
@@ -443,6 +446,7 @@ impl App {
             composer.recognize_chips(&known, false);
         }
         *self.composer_mut() = composer;
+        self.after_question_composer_edit();
         // Sending and leaving are actions, which the keymap has the keys of.
         if asked == Some(ComposerAction::OlderMessages)
             && let Some(thread) = &mut self.thread

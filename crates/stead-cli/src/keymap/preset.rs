@@ -226,7 +226,6 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[NORMAL, Context::Pending], "n", Action::Deny),
     (THREAD, "Tab", Action::SkipQuestion),
     (THREAD, "C-g", Action::DismissQuestion),
-    (THREAD, "A-Left", Action::PreviousQuestion),
     (COMPOSER, "Enter", Action::Send),
     (MESSAGES, "A-Enter", Action::SendOtherWay),
     (MESSAGES, "C-Enter", Action::SendOtherWay),

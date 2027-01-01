@@ -6,7 +6,7 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::{
     CWD, Log, THREAD, a_thread, asked, assert_hides, assert_shows, click_on, control, create, find,
-    finished, is_snapshot, patch, set_turn, started, type_text, user,
+    finished, is_snapshot, patch, set_turn, started, text, type_text, user,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
@@ -393,6 +393,11 @@ fn multi_prompt_flow_back_and_submit_together() {
     assert_shows(&driver, "Retries · 2 of 3");
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "Mode · 3 of 3");
+    driver.key(control(' '));
+    driver.key(KeyCode::Backspace);
+    assert_shows(&driver, "Retries · 2 of 3");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Mode · 3 of 3");
 
     // Enter on the last prompt sends all three answers together.
     driver.key(KeyCode::Enter);
@@ -618,7 +623,7 @@ fn skip_optional_question_refuses_required_and_dismisses_request() {
         matches!(o, Outcome::Result(ResponseBody::QuestionAnswered))
     });
 
-    // A second question is dismissed via C-g so the owner can reply in chat.
+    // A second question is dismissed via C-g so the owner can reply in the Thread.
     let q2 = json!({
         "type": "question",
         "request_id": "req-dismiss",
@@ -1420,9 +1425,7 @@ fn usage_limit_without_reset_time_and_setup_failed_without_tab_handle_edge_cases
 }
 
 #[test]
-fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_list_retries() {
-    // 1. Selecting a choice via digit in NORMAL mode clears stale free-text so Enter submits the
-    //    visibly selected choice rather than the old text.
+fn normal_digit_clears_stale_text_and_blocks_undo_resurrection() {
     let steady = FakeSteady::new();
     accept_dock_requests(&steady);
     let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
@@ -1442,6 +1445,21 @@ fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_
         }],
     });
     log.stream(&mut driver, [create("q1", q)]);
+
+    // Type text, delete it via Vim `Esc dd`, select choice 1, then press `u` — deleted text must
+    // NOT resurrect alongside the selected choice.
+    type_text(&mut driver, "resurrected text");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('d'));
+    driver.key(KeyCode::Char('d'));
+    driver.key(KeyCode::Char('1'));
+    assert_shows(&driver, "● Alpha");
+    driver.key(KeyCode::Char('u'));
+    assert_hides(&driver, "resurrected text");
+
+    // Typing fresh text, entering NORMAL, and selecting choice 2 clears the text so Enter sends
+    // choice 2 instead of stale text.
+    driver.key(KeyCode::Char('i'));
     type_text(&mut driver, "stale text");
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Char('2'));
@@ -1458,12 +1476,13 @@ fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_
             other: None,
         }],
     }));
-    wait_for_outcome(&mut driver, |o| {
-        matches!(o, Outcome::Result(ResponseBody::QuestionAnswered))
-    });
+}
 
-    // 2. Empty/escape-only PromptDefault::Text is treated as absent, and choices-only ignores
-    //    PromptDefault::Text and blocks C-j newline.
+#[test]
+fn empty_and_choices_only_text_defaults_are_ignored_and_mutations_blocked() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
     let q2 = json!({
         "type": "question",
         "request_id": "req-empty-default",
@@ -1488,13 +1507,32 @@ fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_
             },
         ],
     });
-    log.stream(&mut driver, [create("q2", q2)]);
+    log.stream(
+        &mut driver,
+        [
+            text("a1", "assistant_message", "See https://example.com/path"),
+            create("q2", q2),
+        ],
+    );
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "Type an answer before submitting");
     type_text(&mut driver, "real answer");
     driver.key(KeyCode::Enter);
     assert_hides(&driver, "must not appear");
+
+    // Block C-j in INSERT, and C-j / S-Enter in NORMAL on choices-only prompt.
     driver.key(control('j'));
+    driver.key(KeyCode::Esc);
+    driver.key(control('j'));
+    driver.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+
+    // Quick Select paste (prefix f, then capital label) on choices-only prompt is refused.
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('f'));
+    driver.key(KeyCode::Char('A'));
+    assert_shows(&driver, "This question only accepts the listed choices");
+    assert_hides(&driver, "› https://example.com/path");
+
     driver.key(KeyCode::Char('1'));
     driver.key(KeyCode::Enter);
     steady.wait_for_request(|b| {
@@ -1503,8 +1541,57 @@ fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_
             RequestBody::QuestionAnswer { request_id, .. } if request_id.as_str() == "req-empty-default"
         )
     });
+}
 
-    // 3. After a HarnessList failure, reopening Switch profile retries HarnessList.
+#[test]
+fn submitting_question_blocks_all_composer_edits_until_settled() {
+    let steady = FakeSteady::new();
+    // Withhold QuestionAnswered so the draft remains in `submitting: true`.
+    steady.respond_with(|body, _| match body {
+        RequestBody::ThreadSetDraft { .. } => Some(Outcome::Result(ResponseBody::ThreadDraftSet)),
+        _ => None,
+    });
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let q = json!({
+        "type": "question",
+        "request_id": "req-inflight",
+        "prompts": [{
+            "id": "p1",
+            "text": "Explain?",
+            "choices": [],
+            "multi_select": false,
+            "free_text": true,
+            "required": true,
+        }],
+    });
+    log.stream(&mut driver, [create("q1", q)]);
+    type_text(&mut driver, "keep me");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|b| matches!(b, RequestBody::QuestionAnswer { .. }));
+    assert_shows(&driver, "Enter sending…");
+
+    // None of C-u, C-w, C-j, C-d, paste, A-Enter, or NORMAL `x`/`dd`/`C-c` clear mutate composer.
+    driver.key(control('u'));
+    driver.key(control('w'));
+    driver.key(control('j'));
+    driver.key(control('d'));
+    driver.paste("extra");
+    driver.key(alt(KeyCode::Enter));
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('x'));
+    driver.key(control('c'));
+    assert_shows(&driver, "keep me");
+    assert_hides(&driver, "extra");
+    assert!(
+        !asked(&steady)
+            .iter()
+            .any(|b| matches!(b, RequestBody::ThreadSend { .. })),
+        "A-Enter must not steal text from a submitting question"
+    );
+}
+
+#[test]
+fn harness_list_retries_when_reopening_switch_profile_after_error() {
     let steady = FakeSteady::new();
     let fail_first = std::sync::atomic::AtomicBool::new(true);
     let harnesses = harnesses_fixture();
@@ -1546,4 +1633,380 @@ fn review_edge_cases_normal_digit_clears_text_empty_default_ignored_and_harness_
         matches!(o, Outcome::Result(ResponseBody::HarnessList { .. }))
     });
     assert_shows(&driver, "Codex Work");
+}
+
+#[test]
+fn a_left_moves_word_backward_without_prev_step_and_in_emacs_while_prefix_backspace_ignores_hidden_dock()
+ {
+    // 1. Without a question open, A-Left moves backward one word in the composer.
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "idle" }));
+    type_text(&mut driver, "hello world");
+    driver.key(alt(KeyCode::Left));
+    type_text(&mut driver, "big ");
+    assert_shows(&driver, "hello big world");
+
+    // 2. With a two-step question open, on step 0 A-Left still moves word-backward.
+    let q = json!({
+        "type": "question",
+        "request_id": "req-nav",
+        "prompts": [
+            {
+                "id": "p1",
+                "header": "First",
+                "text": "First prompt",
+                "choices": [],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+            },
+            {
+                "id": "p2",
+                "header": "Second",
+                "text": "Second prompt",
+                "choices": [],
+                "multi_select": false,
+                "free_text": true,
+                "required": true,
+            },
+        ],
+    });
+    log.stream(&mut driver, [create("q1", q)]);
+    type_text(&mut driver, "foo bar");
+    driver.key(alt(KeyCode::Left));
+    type_text(&mut driver, "x ");
+    assert_shows(&driver, "foo x bar");
+
+    // Advance to step 1 (2 of 2).
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Second · 2 of 2");
+
+    // While focused on Sidebar, prefix Backspace must NOT step back the hidden docked question,
+    // while clicking `← back` on the visible dock focuses the composer and steps back.
+    driver.key(KeyCode::Esc);
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Conversation
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w')); // Sidebar
+    driver.key(control(' '));
+    driver.key(KeyCode::Backspace);
+    assert_shows(&driver, "Second · 2 of 2");
+    click_on(&mut driver, "← back");
+    assert_shows(&driver, "First · 1 of 2");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Second · 2 of 2");
+
+    // In Emacs preset on step 1, A-Left still moves word-backward in the composer; C-z Backspace
+    // steps back to 1 of 2.
+    driver.save_config("keys.preset = 'emacs'");
+    type_text(&mut driver, "alpha beta");
+    driver.key(alt(KeyCode::Left));
+    type_text(&mut driver, "mid ");
+    assert_shows(&driver, "alpha mid beta");
+    assert_shows(&driver, "Second · 2 of 2");
+    driver.key(control('z'));
+    driver.key(KeyCode::Backspace);
+    assert_shows(&driver, "First · 1 of 2");
+}
+
+#[test]
+fn multiselect_digit_to_text_works_after_untoggling_all_choices() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let q = json!({
+        "type": "question",
+        "request_id": "req-untoggle",
+        "prompts": [{
+            "id": "p1",
+            "text": "Pick or type retries",
+            "choices": [
+                { "id": "c1", "label": "One" },
+                { "id": "c2", "label": "Two" },
+            ],
+            "multi_select": true,
+            "free_text": true,
+            "required": true,
+        }],
+    });
+    log.stream(&mut driver, [create("q1", q)]);
+
+    // Toggle 1 ON, then toggle 1 OFF (selected is empty again), then type "2 retries".
+    driver.key(KeyCode::Char('1'));
+    assert_shows(&driver, "☑ One");
+    driver.key(KeyCode::Char('1'));
+    assert_shows(&driver, "☐ One");
+    type_text(&mut driver, "2 retries");
+    assert_shows(&driver, "2 retries");
+    assert_shows(&driver, "☐ Two");
+
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|b| matches!(b, RequestBody::QuestionAnswer { .. }));
+    assert!(asked(&steady).contains(&RequestBody::QuestionAnswer {
+        thread_id: ThreadId::new(THREAD),
+        request_id: HarnessRequestId::new("req-untoggle"),
+        answers: vec![PromptAnswer {
+            prompt_id: PromptId::new("p1"),
+            choices: Vec::new(),
+            other: Some("2 retries".to_owned()),
+        }],
+    }));
+}
+
+#[test]
+fn offscreen_cursor_on_newer_approval_falls_back_to_oldest_open_approval() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let spacer: String = (1..=35)
+        .map(|i| format!("filler line {i}"))
+        .collect::<Vec<_>>()
+        .join("  \n");
+    let a1 = json!({
+        "type": "approval_request",
+        "request_id": "apr-old",
+        "tool_name": "Bash",
+        "tool_kind": "command",
+        "input": { "command": "echo oldest" },
+        "title": "Oldest approval",
+        "can_always_allow": false,
+    });
+    let a2 = json!({
+        "type": "approval_request",
+        "request_id": "apr-new",
+        "tool_name": "Bash",
+        "tool_kind": "command",
+        "input": { "command": "echo newest" },
+        "title": "Newest approval",
+        "can_always_allow": false,
+    });
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    log.stream(
+        &mut driver,
+        [
+            create("a1", a1),
+            text("mid", "assistant_message", &spacer),
+            create("a2", a2),
+        ],
+    );
+
+    // Focus Conversation, explicitly place cursor on a2, then PageUp so a2 scrolls off-screen
+    // while a1 becomes visible and the visible cursor lands on `mid` (non-approval).
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('k'));
+    driver.key(KeyCode::Char('j'));
+    assert_shows(&driver, "echo newest");
+    driver.key(KeyCode::PageUp);
+    assert_shows(&driver, "echo oldest");
+    assert_hides(&driver, "echo newest");
+
+    // Pressing `y` must approve `apr-old` (oldest), NOT the off-screen `apr-new`.
+    driver.key(KeyCode::Char('y'));
+    steady.wait_for_request(|b| matches!(b, RequestBody::ApprovalAnswer { .. }));
+    assert!(asked(&steady).contains(&RequestBody::ApprovalAnswer {
+        thread_id: ThreadId::new(THREAD),
+        request_id: HarnessRequestId::new("apr-old"),
+        option_id: ApprovalOptionId::new("allow"),
+        message: None,
+    }));
+}
+
+#[test]
+fn unsanitized_choice_id_fallback_is_cleaned_in_dock_and_card() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    let q = json!({
+        "type": "question",
+        "request_id": "req-sanitize-id",
+        "prompts": [{
+            "id": "p1",
+            "text": "Choose",
+            "choices": [{
+                "id": "\x1b[31mraw\nid\x1b[0m",
+                "label": "\x1b[32m   \x1b[0m",
+            }],
+            "multi_select": false,
+            "free_text": false,
+            "required": true,
+        }],
+    });
+    log.stream(&mut driver, [create("q1", q)]);
+    assert_hides(&driver, "\x1b[");
+    assert_shows(&driver, "1 ○ raw id");
+    assert_shows(&driver, "○ raw id");
+}
+
+#[test]
+fn settled_request_survives_switching_threads_before_log_reloads() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let other_thread = "01KCRT00000000000000000002";
+    let (mut driver, mut log) = open(&steady, json!({ "state": "waiting_on_user" }));
+    steady.upsert_index_record(
+        "thread",
+        other_thread,
+        json!({
+            "cwd": CWD,
+            "title": "Other thread",
+            "profile": "claude",
+            "harness": "claude",
+            "state": "idle",
+            "project_id": "stead",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+        }),
+    );
+    steady.append_thread_log(&ThreadId::new(other_thread), []);
+    driver.wait_for(is_index_change);
+
+    let q = json!({
+        "type": "question",
+        "request_id": "req-settled",
+        "prompts": [{
+            "id": "p1",
+            "header": "Once",
+            "text": "Answer once?",
+            "choices": [{ "id": "yes", "label": "Yes" }],
+            "multi_select": false,
+            "free_text": false,
+            "required": true,
+        }],
+    });
+    log.stream(&mut driver, [create("q1", q)]);
+    driver.key(KeyCode::Char('1'));
+    driver.key(KeyCode::Enter);
+    wait_for_outcome(&mut driver, |o| {
+        matches!(o, Outcome::Result(ResponseBody::QuestionAnswered))
+    });
+    assert_hides(&driver, "── Question · Once");
+
+    // Switch to the other Thread and right back BEFORE Patch::Resolve ever arrives.
+    driver.key(alt(KeyCode::Char('J')));
+    driver.wait_for(is_snapshot);
+    driver.key(alt(KeyCode::Char('K')));
+    driver.wait_for(is_snapshot);
+
+    // The unresolved snapshot must NOT re-dock the already-settled question.
+    assert_hides(&driver, "── Question · Once");
+}
+
+#[test]
+fn non_live_or_rewound_approval_cards_do_not_show_or_accept_approval_actions() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open(&steady, json!({ "state": "idle" }));
+    let mut migrated = create(
+        "a-mig",
+        json!({
+            "type": "approval_request",
+            "request_id": "apr-mig",
+            "tool_name": "Bash",
+            "tool_kind": "command",
+            "input": { "command": "echo migrated" },
+            "title": "Migrated",
+            "can_always_allow": true,
+        }),
+    );
+    migrated["item"]["origin"] = json!("migrated");
+    let rewound = create(
+        "a-rw",
+        json!({
+            "type": "approval_request",
+            "request_id": "apr-rw",
+            "tool_name": "Bash",
+            "tool_kind": "command",
+            "input": { "command": "echo rewound" },
+            "title": "Rewound",
+            "can_always_allow": true,
+        }),
+    );
+    log.stream(
+        &mut driver,
+        [
+            migrated,
+            rewound,
+            patch(
+                "a-rw",
+                json!({ "type": "mark_rewound", "rewind_id": "rw1" }),
+            ),
+        ],
+    );
+
+    assert_shows(&driver, "echo migrated");
+    assert_hides(&driver, "y Approve");
+    assert_hides(&driver, "n Deny");
+
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('y'));
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('y'));
+    assert!(
+        !asked(&steady)
+            .iter()
+            .any(|b| matches!(b, RequestBody::ApprovalAnswer { .. })),
+        "non-live/rewound approvals must not be answered"
+    );
+}
+
+#[test]
+fn emacs_help_and_remapped_keys_follow_live_keymap_without_hijacking_copy_item() {
+    let steady = FakeSteady::new();
+    accept_dock_requests(&steady);
+    let (mut driver, mut log) = open_idle(
+        &steady,
+        json!({ "state": "setup_failed" }),
+        vec![user("m1", "Fix the build")],
+    );
+
+    // 1. In Emacs preset, F1 help for banner and approval says `(conversation)`, never `NORMAL`.
+    driver.save_config("keys.preset = 'emacs'");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "banner (conversation)");
+    assert_hides(&driver, "NORMAL");
+    driver.key(KeyCode::Esc);
+
+    let approval = json!({
+        "type": "approval_request",
+        "request_id": "apr-remap",
+        "tool_name": "Bash",
+        "tool_kind": "command",
+        "input": { "command": "cargo test" },
+        "title": "Run tests",
+        "can_always_allow": true,
+    });
+    put_thread(&steady, json!({ "state": "waiting_on_user" }));
+    driver.wait_for(is_index_change);
+    log.stream(&mut driver, [create("a1", approval)]);
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "approval (conversation)");
+    assert_hides(&driver, "NORMAL");
+    driver.key(KeyCode::Esc);
+
+    // 2. Remapping `copy_item` to `c` in Conversation and `approve` to `a` in composer.normal:
+    //    pressing `c` in Conversation copies instead of approving, and card footer + help show `a`.
+    driver.save_config(
+        "[keys]\npreset = 'vim'\n\
+         [keys.conversation]\n'c' = 'copy_item'\n\
+         [keys.composer.normal]\n'a' = 'approve'\n'y' = 'none'\n",
+    );
+    driver.key(KeyCode::Esc); // NORMAL
+    assert_shows(&driver, "a Approve");
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, "a");
+    assert_shows(&driver, "Approve the open request");
+    driver.key(KeyCode::Esc);
+
+    driver.key(KeyCode::Esc); // Conversation
+    driver.key(KeyCode::Char('c'));
+    assert!(
+        !driver.app().copied.borrow().is_empty(),
+        "remapped copy_item must copy instead of approving"
+    );
+    assert!(
+        !asked(&steady)
+            .iter()
+            .any(|b| matches!(b, RequestBody::ApprovalAnswer { .. })),
+        "remapped copy_item must not trigger ApprovalAnswer"
+    );
 }

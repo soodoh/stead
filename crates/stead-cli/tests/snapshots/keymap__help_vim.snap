@@ -86,7 +86,7 @@ i                       Write in the composer
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
-Left, A-Left            Back to the previous question
+Left                    Back to the previous question
 Tab                     Skip the optional question
 C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
@@ -210,7 +210,6 @@ Esc                     NORMAL mode
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft
-A-Left                  Back to the previous question
 Tab                     Skip the optional question
 C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan
@@ -229,7 +228,6 @@ Q                       Select a Pending message
 y                       Approve the open request
 Y                       Always allow the open request
 n                       Deny the open request
-A-Left                  Back to the previous question
 Tab                     Skip the optional question
 C-g                     Dismiss the question to reply in the Thread
 S-Tab                   Cycle supervised, accept edits and plan

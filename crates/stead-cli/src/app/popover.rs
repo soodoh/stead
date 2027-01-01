@@ -182,9 +182,12 @@ impl App {
             && matches!(self.context(), Context::Composer(_))
     }
 
-    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered).
+    /// Whether the composer can show a popover right now (INSERT/EMACS, focused, uncovered, and
+    /// not locked by a choices-only or submitting docked question).
     fn popover_allowed(&self) -> bool {
-        self.composer_ready() && self.shown_composer().mode() != ComposerMode::Normal
+        self.composer_ready()
+            && self.shown_composer().mode() != ComposerMode::Normal
+            && !self.is_question_composer_locked()
     }
 
     /// The active `/`, `$`, or `@` token at the composer cursor, if one applies.

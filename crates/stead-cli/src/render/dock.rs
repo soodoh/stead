@@ -19,7 +19,7 @@ use super::hyperlink;
 use super::markdown;
 use crate::app::{
     BannerAction, DockHit, Docked, DockedQuestion, Hit, InterruptedBanner, SetupFailedBanner,
-    UsageLimitBanner, ViewState, clean_inline, clean_multiline,
+    UsageLimitBanner, ViewState, choice_label, clean_inline, clean_multiline, dock_thread_context,
 };
 use crate::keymap::Action;
 use crate::text::{truncate, wrap};
@@ -55,7 +55,13 @@ pub(super) fn height(view: &ViewState<'_>, width: u16, room: u16) -> u16 {
         return 0;
     };
     let cap = max_dock_height(&docked, room);
-    let lines = build_lines(view, &docked, usize::from(width), usize::from(cap));
+    let lines = build_lines(
+        view,
+        &docked,
+        Colors::Off,
+        usize::from(width),
+        usize::from(cap),
+    );
     u16::try_from(lines.len()).unwrap_or(cap).min(cap)
 }
 
@@ -71,6 +77,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let lines = build_lines(
         view,
         &docked,
+        Colors::On,
         usize::from(area.width),
         usize::from(area.height),
     );
@@ -92,6 +99,7 @@ pub(super) fn hit(view: &ViewState<'_>, area: Rect, at: Position) -> Option<Hit>
     let lines = build_lines(
         view,
         &docked,
+        Colors::Off,
         usize::from(area.width),
         usize::from(area.height),
     );
@@ -136,11 +144,11 @@ pub(super) fn composer_label(view: &ViewState<'_>) -> Option<String> {
         };
         parts.push(format!("{keys} {verb}"));
     }
-    let enter = view
-        .loaded
-        .keymap
-        .key_for(view.context, Action::Send)
-        .unwrap_or_else(|| "Enter".to_owned());
+    let submit_action = if view.focus == crate::app::Focus::Conversation {
+        Action::Open
+    } else {
+        Action::Send
+    };
     let action = if q.submitting {
         "sending…"
     } else if q.is_last() {
@@ -148,7 +156,12 @@ pub(super) fn composer_label(view: &ViewState<'_>) -> Option<String> {
     } else {
         "next"
     };
-    parts.push(format!("{enter} {action}"));
+    let context = dock_thread_context(view);
+    if let Some(enter) = view.loaded.keymap.key_for(context, submit_action) {
+        parts.push(format!("{enter} {action}"));
+    } else {
+        parts.push(action.to_owned());
+    }
     Some(format!(" {} ", parts.join(" · ")))
 }
 
@@ -170,6 +183,7 @@ fn max_dock_height(docked: &Docked<'_>, room: u16) -> u16 {
 fn build_lines(
     view: &ViewState<'_>,
     docked: &Docked<'_>,
+    colors: Colors,
     width: usize,
     max_height: usize,
 ) -> Vec<DockLine> {
@@ -177,7 +191,7 @@ fn build_lines(
         return Vec::new();
     }
     match docked {
-        Docked::Question(q) => build_question_lines(view, q, width, max_height),
+        Docked::Question(q) => build_question_lines(view, q, colors, width, max_height),
         Docked::UsageLimit(b) => build_usage_limit_lines(view, b, width, max_height),
         Docked::SetupFailed(b) => build_setup_failed_lines(b, width, max_height),
         Docked::Interrupted(b) => build_interrupted_lines(b, width, max_height),
@@ -187,6 +201,7 @@ fn build_lines(
 fn build_question_lines(
     view: &ViewState<'_>,
     q: &DockedQuestion<'_>,
+    colors: Colors,
     width: usize,
     max_height: usize,
 ) -> Vec<DockLine> {
@@ -203,28 +218,25 @@ fn build_question_lines(
         (None, None) => "Question".to_owned(),
     };
 
-    let key_dismiss = view
-        .loaded
-        .keymap
-        .key_for(view.context, Action::DismissQuestion)
-        .unwrap_or_else(|| "C-g".to_owned());
-    let key_skip = view
-        .loaded
-        .keymap
-        .key_for(view.context, Action::SkipQuestion)
-        .unwrap_or_else(|| "Tab".to_owned());
+    let context = dock_thread_context(view);
+    let key_dismiss = view.loaded.keymap.key_for(context, Action::DismissQuestion);
+    let key_skip = view.loaded.keymap.key_for(context, Action::SkipQuestion);
     let mut controls: Vec<(String, String, DockHit)> = Vec::new();
     if q.step > 0 {
         controls.push(("← back".to_owned(), "←".to_owned(), DockHit::Back));
     }
     if !q.prompt.required {
-        controls.push((format!("{key_skip} skip"), key_skip.clone(), DockHit::Skip));
+        let (full, compact) = match key_skip {
+            Some(key) => (format!("{key} skip"), key),
+            None => ("skip".to_owned(), "skip".to_owned()),
+        };
+        controls.push((full, compact, DockHit::Skip));
     }
-    controls.push((
-        format!("{key_dismiss} dismiss"),
-        key_dismiss,
-        DockHit::Dismiss,
-    ));
+    let (full, compact) = match key_dismiss {
+        Some(key) => (format!("{key} dismiss"), key),
+        None => ("dismiss".to_owned(), "dismiss".to_owned()),
+    };
+    controls.push((full, compact, DockHit::Dismiss));
 
     lines.push(top_rule_with_controls(
         &left_title,
@@ -326,7 +338,7 @@ fn build_question_lines(
             }
         }
         if let Some(preview) = preview {
-            let rendered = markdown::render(&preview, false, Colors::On, detail_room);
+            let rendered = markdown::render(&preview, false, colors, detail_room);
             for row in rendered {
                 let mut spans = vec![
                     Span::styled("│ ", Style::new().fg(QUESTION_COLOR)),
@@ -408,8 +420,7 @@ fn build_choice_lines(q: &DockedQuestion<'_>, inner: usize, budget: usize) -> Ve
             (false, true) => Span::styled("● ", Style::new().fg(ACCENT).bold()),
             (false, false) => Span::styled("○ ", Style::new().dim()),
         };
-        let label_raw =
-            clean_inline(&choice.label).unwrap_or_else(|| choice.id.as_str().to_owned());
+        let label_raw = choice_label(choice);
         let prefix_w = pointer.width() + num.width() + mark.width();
         let label_room = inner.saturating_sub(prefix_w);
         let label = truncate(&label_raw, label_room);

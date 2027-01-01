@@ -26,7 +26,7 @@ use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain}
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
-use crate::app::{Hit, ThreadStatus, ViewState};
+use crate::app::{Hit, ThreadStatus, ViewState, approval_keys};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
 use crate::keymap::{Action, Context};
@@ -970,6 +970,8 @@ impl<'a> Conversation<'a> {
                             reason: reason.as_deref(),
                             options,
                             can_always_allow: *can_always_allow,
+                            is_open: self.view.is_open_approval(item),
+                            keys: approval_keys(self.view),
                             resolution,
                             held: all,
                         },
