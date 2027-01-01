@@ -290,11 +290,15 @@ impl Painter<'_> {
         self.select(&Entry::Archived, spread(left, right, self.width))
     }
 
-    fn project_chip(&self, thread: &ThreadRecord) -> Option<String> {
+    fn project_name(&self, thread: &ThreadRecord) -> Option<String> {
         (self.view.project == Some(&ProjectKey::All))
             .then(|| self.view.index.project_id(thread))
             .flatten()
-            .map(|project| format!(" · {}", one_line(&self.view.index.project_name(project))))
+            .map(|project| one_line(&self.view.index.project_name(project)))
+    }
+
+    fn project_chip(&self, thread: &ThreadRecord) -> Option<String> {
+        self.project_name(thread).map(|name| format!(" · {name}"))
     }
 
     /// An archived Thread. It is quiet unless it has a Draft.
@@ -350,16 +354,28 @@ impl Painter<'_> {
         } else {
             status(self.view.activity(id, thread))
         };
-        let mut left = vec![
-            self.mark(&entry),
-            "  ".into(),
-            Span::styled(format!("{sign} {word}"), color),
-        ];
-        left.push(format!(" · {}", self.view.environment).dim());
-        if let Some(chip) = self.project_chip(thread) {
-            left.push(chip.dim());
+        const SEP: &str = " · ";
+        let mut left = vec![self.mark(&entry), "  ".into()];
+        let badges = self.badges(id);
+        if let Some(project) = self.project_name(thread) {
+            let env = one_line(&self.view.environment.to_string());
+            let prefix_width: usize = left.iter().map(Span::width).sum();
+            let badges_width: usize = badges.iter().map(Span::width).sum();
+            let overhead = prefix_width + badges_width + sign.width() + 1 + SEP.width() * 2;
+            let budget = usize::from(self.width).saturating_sub(overhead);
+            let [word_w, env_w, project_w] =
+                fit_widths([word.width(), env.width(), project.width()], budget);
+            let word = truncate(word, word_w);
+            let env = truncate(&env, env_w);
+            let project = truncate(&project, project_w);
+            left.push(Span::styled(format!("{sign} {word}"), color));
+            left.push(format!("{SEP}{env}").dim());
+            left.push(format!("{SEP}{project}").dim());
+        } else {
+            left.push(Span::styled(format!("{sign} {word}"), color));
+            left.push(format!("{SEP}{}", self.view.environment).dim());
         }
-        let second = spread(left, self.badges(id), self.width);
+        let second = spread(left, badges, self.width);
         let lines = vec![first, second];
         lines
             .into_iter()
@@ -420,6 +436,23 @@ fn window(blocks: &[Block], anchor: usize, height: usize) -> std::ops::Range<usi
         .rev()
         .find(|last| lines(first..*last) <= height);
     first..last.unwrap_or(anchor + 1)
+}
+
+/// Shrinks `[status, environment, project]` display widths until their sum fits in `budget`,
+/// trimming the widest entry first and breaking ties by trimming environment, then status, then
+/// project.
+fn fit_widths(widths: [usize; 3], budget: usize) -> [usize; 3] {
+    // Clamp up front so huge names don't spin the loop past `budget`.
+    let mut widths = widths.map(|width| width.min(budget));
+    while widths.iter().sum::<usize>() > budget {
+        // `max_by_key` returns the last maximum, so `[project, status, env]` trims env first.
+        let widest = [2, 0, 1]
+            .into_iter()
+            .max_by_key(|&index| widths[index])
+            .unwrap_or(1);
+        widths[widest] -= 1;
+    }
+    widths
 }
 
 /// The color of a pull request's badge.

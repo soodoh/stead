@@ -8,7 +8,7 @@ source: crates/stead-cli/tests/needs_you.rs
 "▌◆ Needs you                   3 │┃                                             "
 "                                 │┃   ▾ Questions                            1  "
 "  Cut the first release      2h │┃     ◆ Database                  local · 1h  "
-"   ◆ Needs you · local · ste… ◆2 │┃                                             "
+"   ◆ Needs y… · local · stead ◆2 │┃                                             "
 "                                 │┃   ▾ Settings errors                      1  "
 "                                 │┃ ›   ◆ steady.toml was refused   local · 3h  "
 "                                 │┃       /home/me/.config/stead/steady.toml    "

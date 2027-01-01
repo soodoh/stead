@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
 use stead_cli::app::pages::projects::{ALL_PROJECTS_NAME, PickerRow, ProjectEntry, picker_rows};
 use stead_cli::config::{ClientState, ProjectKey, View};
+use stead_cli::connect::EnvironmentName;
 use stead_client::ClientEvent;
 use stead_protocol::request::{
     ErrorCode, Outcome, Page, RequestBody, RequestError, ResponseBody, ViewedObject,
@@ -1117,4 +1118,155 @@ fn all_projects_sidebar_shows_sections_with_project_chips_and_unscoped_page_rout
             "expected unscoped ViewActivity for {page:?}:\n{after_switch:?}"
         );
     }
+}
+
+#[test]
+fn all_projects_card_budgets_status_environment_and_project_at_33_columns() {
+    let steady = FakeSteady::new();
+    add_project(&steady, "stead", "stead", false);
+    add_project(&steady, "billing", "customer-billing-service", false);
+    add_project(&steady, "jp", "日本語プロジェクト", false);
+
+    let add_card =
+        |id: &str, project_id: &str, title: &str, state: &str, needs: usize, pr: bool| {
+            add_thread(
+                &steady,
+                project_id,
+                id,
+                title,
+                "11:00",
+                json!({ "state": state }),
+            );
+            if pr {
+                steady.upsert_index_record(
+                    "git_status",
+                    id,
+                    json!({ "branch": id, "pull_request": { "number": 57, "state": "open" } }),
+                );
+            }
+            for n in 0..needs {
+                steady.upsert_index_record(
+                    "needs_you",
+                    &format!("{id}-n{n}"),
+                    json!({
+                        "kind": "approval",
+                        "thread_id": id,
+                        "title": "Approve?",
+                        "created_at": "2026-12-24T10:00:00.000Z",
+                    }),
+                );
+            }
+        };
+
+    add_card(
+        "t-needs-1",
+        "stead",
+        "Card needs one",
+        "waiting_on_user",
+        1,
+        true,
+    );
+    add_card(
+        "t-needs-2",
+        "stead",
+        "Card needs two",
+        "waiting_on_user",
+        2,
+        true,
+    );
+    add_card(
+        "t-int-1",
+        "stead",
+        "Card interrupted",
+        "interrupted",
+        1,
+        true,
+    );
+    add_card(
+        "t-fail-1",
+        "stead",
+        "Card fail one",
+        "setup_failed",
+        1,
+        true,
+    );
+    add_card(
+        "t-fail-2",
+        "stead",
+        "Card fail two",
+        "setup_failed",
+        2,
+        true,
+    );
+    add_card(
+        "t-long-p",
+        "billing",
+        "Card long project",
+        "waiting_on_user",
+        1,
+        true,
+    );
+    add_card("t-cjk", "jp", "Card cjk", "waiting_on_user", 1, true);
+    add_card("t-idle-long", "billing", "Card idle long", "idle", 0, false);
+
+    let card_line = |driver: &Driver, title: &str| {
+        let screen = driver.screen();
+        let rows: Vec<String> = screen
+            .lines()
+            .skip(1)
+            .filter_map(|row| row.trim_start_matches('"').split('│').next())
+            .map(str::to_owned)
+            .collect();
+        let at = rows
+            .iter()
+            .position(|row| row.contains(title))
+            .unwrap_or_else(|| panic!("no {title:?} in:\n{screen}"));
+        rows[at + 1].clone()
+    };
+
+    let mut state = ClientState::default();
+    state.last_project = Some(ProjectKey::All);
+    let mut driver = AppDriver::new(SteadTui::on_device("/tmp", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    assert_shows(&driver, "All Projects ▾");
+
+    for (title, expected) in [
+        ("Card needs one", "   ◆ Need… · local · stead #57 ◆ "),
+        ("Card needs two", "   ◆ Need… · loc… · stead #57 ◆2 "),
+        ("Card interrupted", "   ◌ Inte… · local · stead #57 ◆ "),
+        ("Card fail one", "   ✗ Setu… · local · stead #57 ◆ "),
+        ("Card fail two", "   ✗ Setu… · loc… · stead #57 ◆2 "),
+        ("Card long project", "   ◆ Need… · local · cust… #57 ◆ "),
+        ("Card cjk", "   ◆ Need… · local · 日本… #57 ◆ "),
+        ("Card idle long", "   ○ Idle · local · customer-bi… "),
+    ] {
+        assert_eq!(card_line(&driver, title), expected, "{title}");
+    }
+
+    // Long Environment name alongside long Project name and longest status + badges.
+    driver.environment_event(
+        EnvironmentName::Named("production-east".to_owned()),
+        ClientEvent::Connected {
+            environment_id: ENVIRONMENT_ID.parse().unwrap(),
+        },
+    );
+    assert_eq!(
+        card_line(&driver, "Card fail two"),
+        "   ✗ Setu… · pro… · stead #57 ◆2 "
+    );
+    assert_eq!(
+        card_line(&driver, "Card long project"),
+        "   ◆ Need… · prod… · cust… #57 ◆ "
+    );
+
+    // Single-Project cards keep their full status and Environment chip untouched.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "stead");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "stead ▾");
+    assert_eq!(
+        card_line(&driver, "Card needs one"),
+        "   ◆ Needs you · producti… #57 ◆ "
+    );
 }
