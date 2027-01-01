@@ -18,7 +18,6 @@
 //! - `fork`: a second process that forks the first session at its latest Turn.
 //! - `wake`: a daemon command (`IsDaemon: true`) finishes after the Turn and wakes `agy`.
 
-use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
@@ -689,7 +688,7 @@ pub(crate) fn kill_marked_processes(scratch: &Path) {
     let self_pid = std::process::id();
     #[cfg(target_os = "linux")]
     {
-        let mut pids = BTreeSet::new();
+        let mut pids = std::collections::BTreeSet::new();
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
