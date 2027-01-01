@@ -49,7 +49,7 @@ All of these are **[docs]**.
 - An upfront tool's description, and the server's instructions, are cut at 4,096 characters. **[docs]**
 - Read-only tools may run in parallel. **[docs]**
 - Newer models return longer text between tool calls only as a summary, so the client never gets the full text. **[docs]**
-- An image file that `Read` returns is an `image` block in the `tool_result`, with no text beside it, in a Subagent too. **[tested]** 2.1.348
+- An image file that `Read` returns is an `image` block in the `tool_result`, with no text beside it, in a Subagent too. For the main agent, the message has it again in `tool_use_result.file.base64`. **[tested]** 2.1.348
 
 ### Questions and approvals
 

@@ -6,7 +6,8 @@
 //!
 //! - When Steady writes what a Harness did, it keeps each item to [`MAX_ITEM_LEN`]:
 //!   [`cut_new_item`] for what an item starts with, and [`TextBudget`] for what streams into it.
-//!   Every client then folds the same item.
+//!   Every client then folds the same item. The images that a tool returned aren't counted, so a
+//!   call near the limit that gets many of them goes over it, and is cut when it is sent.
 //! - When Steady sends an item or entry that is in the log without having been kept to that
 //!   limit, the [server session](crate::server) cuts what it sends. The log keeps the whole
 //!   of it.

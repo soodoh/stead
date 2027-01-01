@@ -255,10 +255,9 @@ fn without_image_data(json: &Value) -> Value {
 /// An unrecognized message as Steady's log may have it, without the data of any image.
 fn loggable(raw: &Value) -> Value {
     match raw {
-        // A line that isn't JSON, such as one that was cut off. Where the data is can't be told.
-        Value::String(line) if line.contains("image/") => {
-            format!("{} bytes, with an image", line.len()).into()
-        }
+        // A line that isn't JSON. It can be part of one that was, and nothing in it has to tell that
+        // it is inside an image.
+        Value::String(line) => format!("a line of {} bytes that isn't JSON", line.len()).into(),
         raw => without_image_data(raw),
     }
 }
@@ -3614,9 +3613,19 @@ mod tests {
             "type": "image", "mimeType": "image/png",
         } });
         assert_eq!(loggable(&message), logged);
-        let cut_off = &message.to_string()[..80];
-        assert!(cut_off.contains("iVBOR"), "{cut_off}");
-        assert_eq!(loggable(&json!(cut_off)), json!("80 bytes, with an image"));
-        assert_eq!(loggable(&json!("not JSON")), json!("not JSON"));
+    }
+
+    /// As when a Harness is killed while it writes a tool's result. The data comes before the media
+    /// type in both.
+    #[test]
+    fn a_line_cut_off_inside_an_image_is_logged_by_its_length() {
+        let claude = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":[{"type":"image","source":{"type":"base64","data":"iVBORw0KGgo"#;
+        let pi = r#"{"type":"tool_execution_end","toolCallId":"call_a","toolName":"shot","result":{"content":[{"type":"image","data":"iVBORw0KGgo"#;
+        // The rest of a line that something else broke in two.
+        let rest = r#"AAAANSUhEUgAAACAAAAAg","media_type":"image/png"}}]}]}}"#;
+        for line in [claude, pi, rest] {
+            let logged = format!("a line of {} bytes that isn't JSON", line.len());
+            assert_eq!(loggable(&json!(line)), json!(logged));
+        }
     }
 }
