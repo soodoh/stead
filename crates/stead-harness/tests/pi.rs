@@ -4152,3 +4152,208 @@ fn anthropic_refusal_with_fast_mode_on_adds_guidance_without_retrying() {
     );
     assert_eq!(events(&mut unavailable).last(), Some(&failed("overloaded")));
 }
+
+#[test]
+fn headless_launch_passes_stead_mcp_flag_only_when_enabled() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let adapter = PiAdapter::new(new_session());
+    let with_mcp = request(new_session()).with_mcp_server(McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([("K".to_owned(), "V".to_owned())]),
+        pre_approved_tools: vec!["link".to_owned()],
+    });
+    let spec = adapter.headless_launch_spec(&with_mcp).unwrap();
+    let flag_pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--stead-mcp")
+        .expect("--stead-mcp flag");
+    let parsed: Value = serde_json::from_str(&spec.args[flag_pos + 1]).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        json!({
+            "name": "stead",
+            "command": "/usr/local/bin/steady",
+            "args": ["mcp"],
+            "env": { "K": "V" },
+        })
+    );
+
+    let without_mcp = adapter
+        .headless_launch_spec(&request(new_session()))
+        .unwrap();
+    assert!(!without_mcp.args.iter().any(|arg| arg == "--stead-mcp"));
+
+    let shot = adapter.one_shot_launch_spec(&one_shot("hi")).unwrap();
+    assert!(!shot.args.iter().any(|arg| arg == "--stead-mcp"));
+}
+
+#[test]
+fn pi_surfaces_mcp_rejection_from_extension_report_and_mcp_banner() {
+    // 1. Extension mcp_rejected report.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u1",
+            "method": "setStatus",
+            "statusKey": "stead",
+            "statusText": json!({
+                "type": "mcp_rejected",
+                "server": "stead",
+                "reason": "registerMcpServer unavailable",
+            }).to_string(),
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "registerMcpServer unavailable".to_owned(),
+        })]
+    );
+
+    // 2. pi built-in MCP extension problem notification naming only stead (including pi's
+    //    `Run /mcp to fix.` footer) emits only McpServerRejected without a duplicate raw notice.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u2",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": "MCP servers need attention:\n  stead: connection closed\nRun /mcp to fix.",
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "pi could not start MCP server \"stead\": connection closed".to_owned(),
+        })]
+    );
+
+    // 3. Banner naming both stead and another server emits McpServerRejected AND keeps the raw
+    //    warning notice so the user still sees the other server's problem.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let multi = "MCP servers need attention:\n  other: needs auth\n  stead: failed to spawn\nRun /mcp to fix.";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u3",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": multi,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![
+            Event::new(EventKind::McpServerRejected {
+                server: "stead".to_owned(),
+                reason: "pi could not start MCP server \"stead\": failed to spawn".to_owned(),
+            }),
+            Event::new(EventKind::Notice {
+                level: NoticeLevel::Warning,
+                text: multi.to_owned(),
+            }),
+        ]
+    );
+
+    // 4. Non-fatal codemode demotion for stead is NOT treated as server rejection.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let demoted = "MCP servers need attention:\n  stead: foo only reachable from codemode (parameter names providers reject)\nRun /mcp to fix.";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u4",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": demoted,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: demoted.to_owned(),
+        })]
+    );
+
+    // 5. `extension_error` with `event: "register_mcp_server"` (emitted when `--no-mcp` /
+    //    `-builtin:mcp` disables pi's built-in MCP handler) emits McpServerRejected for Stead's
+    //    server without a duplicate generic extension warning, while unrelated servers stay warnings.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let unhandled_msg = "MCP server \"stead\" is registered, but no loaded extension connects MCP servers; another extension may have replaced the built-in MCP support";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_error",
+            "extensionPath": "/state/pi/stead.ts",
+            "event": "register_mcp_server",
+            "error": unhandled_msg,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: unhandled_msg.to_owned(),
+        })]
+    );
+
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let other_msg =
+        "MCP server \"other\" is registered, but no loaded extension connects MCP servers";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_error",
+            "extensionPath": "/user/other-ext.ts",
+            "event": "register_mcp_server",
+            "error": other_msg,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: format!("A pi extension failed (/user/other-ext.ts): {other_msg}"),
+        })]
+    );
+
+    // 6. `"MCP failed to load: <err>"` notify emits McpServerRejected without a duplicate notice.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u5",
+            "method": "notify",
+            "notifyType": "error",
+            "message": "MCP failed to load: missing native transport",
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "pi MCP runtime failed to load: missing native transport".to_owned(),
+        })]
+    );
+}

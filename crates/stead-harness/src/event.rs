@@ -835,6 +835,14 @@ pub enum EventKind {
         /// The text to show.
         text: String,
     },
+    /// The Harness rejected an injected MCP server or could not start it (for example an ACP v2
+    /// agent without stdio MCP support, or Claude reporting the server as failed or disabled).
+    McpServerRejected {
+        /// The MCP server name (for example `"stead"`).
+        server: String,
+        /// Why the server is unavailable.
+        reason: String,
+    },
     /// What a Turn used, reported once per Turn.
     ///
     /// Every number is for this Turn alone. An adapter whose Harness reports running totals has

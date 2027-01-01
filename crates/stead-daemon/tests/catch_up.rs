@@ -1066,6 +1066,13 @@ fn a_live_harness_self_started_turn_records_live_and_updates_last_anchor() {
     let script = format!(
         r#"
 echo "$*" >> "{launches}"
+case " $* " in
+    *" --mcp-config "*)
+        if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then
+            printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{steady}" mcp >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
 session=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -1111,6 +1118,7 @@ done
 "#,
         launches = launches_log.display(),
         dir = transcript_dir.display(),
+        steady = env!("CARGO_BIN_EXE_steady"),
     );
     home.install(&script);
     let _steady = home.start(options(&home));

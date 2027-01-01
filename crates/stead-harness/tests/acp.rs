@@ -5873,3 +5873,216 @@ fn v1_legacy_models_with_thought_level_config_option_records_efforts() {
         }))
     );
 }
+
+#[test]
+fn acp_passes_stdio_mcp_servers_on_every_open_and_survives_restart() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([("STEAD_TAG".to_owned(), "ok".to_owned())]),
+        pre_approved_tools: vec!["link".to_owned()],
+    };
+
+    // v2 with session.mcp.stdio advertised, saved and restored before initialize answers.
+    let mut v2 = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp.clone());
+    let init = written(&mut v2);
+    let saved = v2.save_state().unwrap();
+    let mut v2 = AcpAdapter::restore_state(&saved).unwrap();
+    feed(
+        &mut v2,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "a", "title": "Agent", "version": "1.0.0"},
+                "capabilities": {"session": {"mcp": {"stdio": {}}, "fork": {}}},
+            }),
+        )],
+    );
+    let open = written(&mut v2);
+    assert_eq!(open["method"], "session/new");
+    assert_eq!(
+        open["params"]["mcpServers"],
+        json!([{
+            "type": "stdio",
+            "name": "stead",
+            "command": "/usr/local/bin/steady",
+            "args": ["mcp"],
+            "env": [{"name": "STEAD_TAG", "value": "ok"}],
+        }])
+    );
+
+    // v1 implies stdio MCP support and passes mcpServers on session/load too.
+    let mut v1 = AcpAdapter::new("/work", resumed("s-1"))
+        .unwrap()
+        .with_mcp_server(mcp);
+    let init_v2 = written(&mut v1);
+    feed(&mut v1, &[error(&init_v2, -32602, "v1 only")]);
+    let init_v1 = written(&mut v1);
+    feed(&mut v1, &[result(&init_v1, &v1_agent())]);
+    let load = written(&mut v1);
+    assert_eq!(load["method"], "session/load");
+    assert_eq!(load["params"]["mcpServers"][0]["name"], "stead");
+    assert_eq!(
+        load["params"]["mcpServers"][0]["command"],
+        "/usr/local/bin/steady"
+    );
+}
+
+#[test]
+fn acp_v2_without_stdio_mcp_and_rejected_open_both_emit_mcp_server_rejected() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::new(),
+        pre_approved_tools: vec!["link".to_owned()],
+    };
+
+    // 1. v2 agent without `capabilities.session.mcp.stdio`: omits mcpServers and emits notice.
+    let mut no_stdio = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp.clone());
+    let init = written(&mut no_stdio);
+    feed(&mut no_stdio, &[result(&init, &v2_agent())]);
+    let open = written(&mut no_stdio);
+    assert_eq!(open["method"], "session/new");
+    assert!(
+        open["params"].get("mcpServers").is_none() || open["params"]["mcpServers"] == json!([]),
+        "must not send stdio mcpServers when unsupported: {open}"
+    );
+    feed(&mut no_stdio, &[result(&open, &json!({"sessionId": "s1"}))]);
+    let emitted = events(&mut no_stdio);
+    assert!(
+        emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::McpServerRejected { server, reason }
+                if server == "stead" && reason.contains("stdio MCP")
+        )),
+        "expected McpServerRejected, got {emitted:?}"
+    );
+
+    // 2. Agent rejects session/new with mcpServers -> retries without them and emits rejection.
+    let mut rejecting = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp);
+    let init = written(&mut rejecting);
+    feed(
+        &mut rejecting,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "a", "title": "Copilot", "version": "1.0.0"},
+                "capabilities": {"session": {"mcp": {"stdio": {}}}},
+            }),
+        )],
+    );
+    let first_open = written(&mut rejecting);
+    assert_eq!(first_open["params"]["mcpServers"][0]["name"], "stead");
+    feed(
+        &mut rejecting,
+        &[error(&first_open, -32602, "stdio MCP servers disabled")],
+    );
+    let retry_open = written(&mut rejecting);
+    assert_eq!(retry_open["method"], "session/new");
+    assert!(
+        retry_open["params"].get("mcpServers").is_none()
+            || retry_open["params"]["mcpServers"] == json!([]),
+        "retry must omit mcpServers: {retry_open}"
+    );
+    feed(
+        &mut rejecting,
+        &[result(&retry_open, &json!({"sessionId": "s2"}))],
+    );
+    let emitted = events(&mut rejecting);
+    assert!(
+        emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::McpServerRejected { server, reason }
+                if server == "stead" && reason.contains("stdio MCP servers disabled")
+        )),
+        "expected McpServerRejected after retry, got {emitted:?}"
+    );
+}
+
+#[test]
+fn generic_acp_never_auto_approves_mcp_permission_requests() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mcp = McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::new(),
+        pre_approved_tools: vec!["link".to_owned()],
+    };
+    let mut adapter = AcpAdapter::new("/work", new_session())
+        .unwrap()
+        .with_mcp_server(mcp);
+    let init = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &init,
+            &json!({
+                "protocolVersion": 2,
+                "info": {"name": "a", "title": "Generic", "version": "1.0.0"},
+                "capabilities": {"session": {"mcp": {"stdio": {}}}},
+            }),
+        )],
+    );
+    let open = written(&mut adapter);
+    feed(&mut adapter, &[result(&open, &json!({"sessionId": "s1"}))]);
+    let _ = events(&mut adapter);
+
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "title": "Run mcp_stead_link",
+                "subject": {
+                    "type": "tool_call",
+                    "toolCall": {
+                        "toolCallId": "c1",
+                        "name": "mcp_stead_link",
+                        "title": "Run mcp_stead_link",
+                        "rawInput": {"url": "https://example.com"},
+                    }
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })],
+    );
+    let drained = drain(&mut adapter);
+    assert!(
+        drained.writes.is_empty(),
+        "generic ACP must ask the user instead of auto-approving: {:?}",
+        drained.writes
+    );
+    assert!(
+        drained
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ApprovalRequested { .. })),
+        "expected ApprovalRequested: {:?}",
+        drained.events
+    );
+}

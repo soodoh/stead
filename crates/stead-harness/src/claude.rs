@@ -151,6 +151,12 @@ pub struct ClaudeAdapter {
     /// Commands waiting for launch handshake or an in-flight settings round trip.
     #[serde(default)]
     deferred_commands: VecDeque<Command>,
+    /// Name of the injected MCP server whose status `system/init` is checked for, if any.
+    #[serde(default)]
+    mcp_server_name: Option<String>,
+    /// Whether `EventKind::McpServerRejected` has already been emitted for this process.
+    #[serde(default)]
+    mcp_rejected_reported: bool,
 }
 
 const ULTRACODE_ID: &str = "ultracode";
@@ -343,6 +349,8 @@ impl ClaudeAdapter {
                 ..Settings::default()
             },
             deferred_commands: VecDeque::new(),
+            mcp_server_name: None,
+            mcp_rejected_reported: false,
         };
         // Without this, an interrupt would end the background Subagents along with the Turn.
         let initialize = json!({"perTaskStopAffordance": true});
@@ -383,6 +391,14 @@ impl ClaudeAdapter {
     /// to Claude's transcript.
     pub fn pending_rewind(&self) -> Option<&Anchor> {
         self.identity.pending_rewind()
+    }
+
+    /// Records the name of Stead's injected MCP server so the adapter emits
+    /// [`EventKind::McpServerRejected`] if Claude reports it as failed or disabled on `init`.
+    #[must_use]
+    pub fn with_mcp_server(mut self, server_name: impl Into<String>) -> Self {
+        self.mcp_server_name = Some(server_name.into());
+        self
     }
 
     /// Registers a control request with these `fields` and returns its id and bytes.
@@ -1005,6 +1021,26 @@ impl ClaudeAdapter {
             if marked != unsorted {
                 self.emit(None, None, EventKind::CommandsChanged { commands: marked });
             }
+        }
+        if !self.mcp_rejected_reported
+            && let Some(expected) = self.mcp_server_name.clone()
+            && let Some(server) = init.mcp_servers.iter().find(|s| s.name == expected)
+            && !server.status.is_empty()
+            && !matches!(server.status.as_str(), "connected" | "pending")
+        {
+            self.mcp_rejected_reported = true;
+            let reason = format!(
+                "Claude reported MCP server \"{expected}\" as {}",
+                server.status
+            );
+            self.emit(
+                None,
+                None,
+                EventKind::McpServerRejected {
+                    server: expected,
+                    reason,
+                },
+            );
         }
     }
 

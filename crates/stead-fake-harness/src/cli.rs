@@ -77,8 +77,14 @@ pub struct CliOptions {
     pub fork_session: bool,
     /// Optional `--resume-session-at <anchor>` cut passed for Claude native Fork or Rewind.
     pub resume_session_at: Option<String>,
-    /// Optional `--mcp-config <path-or-inline-json>` value.
-    pub mcp_config: Option<String>,
+    /// Optional `--mcp-config <path-or-inline-json>` values in CLI order.
+    pub mcp_configs: Vec<String>,
+    /// Optional `--stead-mcp <inline-json>` value passed for Stead's pi extension.
+    pub stead_mcp: Option<String>,
+    /// Tools allowed by `--allowedTools` / `--allowed-tools` in CLI order.
+    pub allowed_tools: Vec<String>,
+    /// Tools denied by `--disallowedTools` / `--disallowed-tools` in CLI order.
+    pub disallowed_tools: Vec<String>,
     /// The model from `--model`, which decides only which model options are offered.
     pub model: Option<String>,
     /// The model options set at launch, from each `--model-option <id>=<value as JSON>`.
@@ -198,7 +204,27 @@ impl CliOptions {
                 }
                 opts.fork_from = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--mcp-config")? {
-                opts.mcp_config = Some(val);
+                opts.mcp_configs.push(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--stead-mcp")? {
+                opts.stead_mcp = Some(val);
+            } else if let Some(val) =
+                take_opt_any(&args, &mut i, &["--allowedTools", "--allowed-tools"])?
+            {
+                opts.allowed_tools.extend(
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty())
+                        .map(str::to_owned),
+                );
+            } else if let Some(val) =
+                take_opt_any(&args, &mut i, &["--disallowedTools", "--disallowed-tools"])?
+            {
+                opts.disallowed_tools.extend(
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty())
+                        .map(str::to_owned),
+                );
             } else if let Some(val) = take_opt(&args, &mut i, "--model")? {
                 opts.model = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--model-option")? {

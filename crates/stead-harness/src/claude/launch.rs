@@ -11,7 +11,7 @@ use crate::capabilities::HarnessVersion;
 use crate::event::{Anchor, AnchorKind, HarnessModel, NativeSessionId};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, McpServerSpec,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     SignInLaunchRequest,
 };
@@ -69,11 +69,45 @@ pub(super) fn headless(
             spec.args.extend([flag.to_owned(), value.clone()]);
         }
     }
+    if let Some(mcp) = &request.mcp_server {
+        append_mcp_args(&mut spec.args, mcp)?;
+    }
     spec.args.extend(session_args);
     // The question model holds Markdown, so a profile can't ask for another format.
     let (name, format) = QUESTION_PREVIEWS;
     spec.env.insert(name.to_owned(), format.to_owned());
     Ok(spec)
+}
+
+/// Appends additive `--mcp-config` (never `--strict-mcp-config`) and per-tool `--allowedTools`
+/// entries by explicit name (never a wildcard) for Stead's MCP server.
+fn append_mcp_args(args: &mut Vec<String>, mcp: &McpServerSpec) -> Result<(), LaunchError> {
+    let command = mcp.command.to_str().ok_or_else(|| {
+        LaunchError::InvalidRequest(format!("MCP command {:?} is not valid UTF-8", mcp.command))
+    })?;
+    let mut entry = serde_json::Map::new();
+    entry.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    entry.insert("command".to_owned(), Value::String(command.to_owned()));
+    entry.insert("args".to_owned(), json!(mcp.args));
+    if !mcp.env.is_empty() {
+        entry.insert(
+            "env".to_owned(),
+            serde_json::to_value(&mcp.env).expect("MCP env map serializes"),
+        );
+    }
+    let mut servers = serde_json::Map::new();
+    servers.insert(mcp.name.clone(), Value::Object(entry));
+    let config = json!({ "mcpServers": Value::Object(servers) });
+    args.extend(["--mcp-config".to_owned(), config.to_string()]);
+    if !mcp.pre_approved_tools.is_empty() {
+        let rules: Vec<String> = mcp
+            .pre_approved_tools
+            .iter()
+            .map(|tool| format!("mcp__{}__{tool}", mcp.name))
+            .collect();
+        args.extend(["--allowedTools".to_owned(), rules.join(",")]);
+    }
+    Ok(())
 }
 
 fn check_session_uuid(id: &NativeSessionId) -> Result<(), LaunchError> {

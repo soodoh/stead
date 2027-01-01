@@ -229,6 +229,15 @@ fn link_frames_round_trip_with_version_and_preserve_json_rpc_payloads() {
     assert_eq!(wire["request"], rpc_request);
     assert_eq!(decode_shim_frame(&bytes).unwrap(), shim_msg);
 
+    let listed_bytes = encode_shim_frame(&ShimMessage::ToolsListed).unwrap();
+    let listed_wire: serde_json::Value = serde_json::from_slice(&listed_bytes).unwrap();
+    assert_eq!(listed_wire["version"], LINK_FRAME_VERSION);
+    assert_eq!(listed_wire["type"], "tools_listed");
+    assert_eq!(
+        decode_shim_frame(&listed_bytes).unwrap(),
+        ShimMessage::ToolsListed
+    );
+
     let cache_msg = ServerMessage::ToolsCache {
         initialize: json!({
             "protocolVersion": "2025-03-26",

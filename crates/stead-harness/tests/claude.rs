@@ -2577,3 +2577,126 @@ fn prompt_suggestion_maps_to_suggested_reply_and_drops_subagent_or_blank() {
         ]
     );
 }
+
+#[test]
+fn headless_launch_injects_mcp_additively_with_named_allow_rules_and_keeps_profile_rules() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let mut request = HeadlessLaunchRequest::new_session("/work").with_mcp_server(McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([("STEAD_TEST".to_owned(), "1".to_owned())]),
+        pre_approved_tools: vec!["link".to_owned(), "thread_read".to_owned()],
+    });
+    request.profile.extra_args = vec![
+        "--mcp-config".to_owned(),
+        "/profile/mcp.json".to_owned(),
+        "--allowedTools".to_owned(),
+        "Read".to_owned(),
+        "--disallowedTools".to_owned(),
+        "mcp__stead__link".to_owned(),
+    ];
+
+    let spec = adapter().headless_launch_spec(&request).unwrap();
+    assert!(
+        !spec.args.iter().any(|arg| arg == "--strict-mcp-config"),
+        "headless launch must never pass --strict-mcp-config: {:?}",
+        spec.args
+    );
+    // Profile's own MCP config, allow rules, and deny rules stay intact ahead of Stead's.
+    assert_eq!(
+        &spec.args[..6],
+        [
+            "--mcp-config",
+            "/profile/mcp.json",
+            "--allowedTools",
+            "Read",
+            "--disallowedTools",
+            "mcp__stead__link",
+        ]
+    );
+    let mcp_pos = spec
+        .args
+        .iter()
+        .rposition(|arg| arg == "--mcp-config")
+        .expect("Stead --mcp-config flag");
+    assert!(mcp_pos > 0);
+    let mcp_json: Value = serde_json::from_str(&spec.args[mcp_pos + 1]).expect("valid JSON");
+    assert_eq!(
+        mcp_json,
+        json!({
+            "mcpServers": {
+                "stead": {
+                    "type": "stdio",
+                    "command": "/usr/local/bin/steady",
+                    "args": ["mcp"],
+                    "env": { "STEAD_TEST": "1" },
+                }
+            }
+        })
+    );
+    let allow_pos = spec
+        .args
+        .iter()
+        .rposition(|arg| arg == "--allowedTools")
+        .expect("Stead --allowedTools flag");
+    assert!(allow_pos > 2);
+    let allow_val = &spec.args[allow_pos + 1];
+    assert_eq!(allow_val, "mcp__stead__link,mcp__stead__thread_read");
+    assert!(!allow_val.contains('*'), "must never use wildcard allow");
+
+    // Without mcp_server, neither flag is injected.
+    let disabled = adapter()
+        .headless_launch_spec(&HeadlessLaunchRequest::new_session("/work"))
+        .unwrap();
+    assert!(!disabled.args.iter().any(|arg| arg == "--mcp-config"));
+    assert!(!disabled.args.iter().any(|arg| arg == "--allowedTools"));
+}
+
+#[test]
+fn init_mcp_server_failure_emits_mcp_server_rejected_once() {
+    let mut adapter = ready().with_mcp_server("stead");
+
+    // Connected or another server failing emits nothing.
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": SESSION,
+            "mcp_servers": [
+                {"name": "other", "status": "failed"},
+                {"name": "stead", "status": "connected"},
+            ],
+        })],
+    );
+    assert!(
+        !events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::McpServerRejected { .. }))
+    );
+
+    // Failed stead server emits McpServerRejected once, even if a later init repeats it.
+    let failed_init = json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": SESSION,
+        "mcp_servers": [
+            {"name": "stead", "status": "failed"},
+        ],
+    });
+    feed(&mut adapter, &[failed_init.clone(), failed_init]);
+    let rejected: Vec<_> = events(&mut adapter)
+        .into_iter()
+        .filter(|e| matches!(e.kind, EventKind::McpServerRejected { .. }))
+        .collect();
+    assert_eq!(
+        rejected,
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "Claude reported MCP server \"stead\" as failed".to_owned(),
+        })]
+    );
+}

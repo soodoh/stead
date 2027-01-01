@@ -40,8 +40,9 @@ use crate::event::{
     SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, OneShotLaunchRequest,
-    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec, McpServerSpec,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    SignInLaunchRequest,
 };
 use crate::reader::{FlagReason, ReaderError, SessionEvent};
 use crate::request::{AnswerError, QuestionAnswer, RequestId};
@@ -5274,6 +5275,14 @@ impl AgyAdapter {
     #[must_use]
     pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
         self.inner = self.inner.with_process_id(process_id);
+        self
+    }
+
+    /// Configures Stead's stdio MCP server for `session/new` / `session/resume` / `session/load` /
+    /// `session/fork` and pre-approval of its named v1 tools.
+    #[must_use]
+    pub fn with_mcp_server(mut self, mcp_server: McpServerSpec) -> Self {
+        self.inner = self.inner.with_mcp_server(mcp_server);
         self
     }
 

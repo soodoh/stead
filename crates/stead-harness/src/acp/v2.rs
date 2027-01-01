@@ -23,6 +23,7 @@ use crate::event::{
     NativeSessionId, NoticeLevel, PlanContent, SubagentScope, TodoItem, TodoStatus, ToolCallId,
     TurnOutcome,
 };
+use crate::launch::McpServerSpec;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
@@ -58,16 +59,41 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Option<Agent>> {
         renames: session.title.is_some(),
         takes_instructions: session.system_prompt.is_some(),
         takes_agy_instructions: false,
+        supports_stdio_mcp: session
+            .mcp
+            .as_ref()
+            .and_then(|mcp| mcp.stdio.as_ref())
+            .is_some(),
     }))
 }
 
-pub(super) fn open(cwd: &Path, setup: &Setup<'_>) -> Outgoing {
+fn to_mcp_server(spec: &McpServerSpec) -> acp::McpServer {
+    let env = spec
+        .env
+        .iter()
+        .map(|(name, value)| acp::EnvVariable::new(name.clone(), value.clone()))
+        .collect();
+    acp::McpServer::Stdio(
+        acp::McpServerStdio::new(
+            spec.name.clone(),
+            acp::AbsolutePath::new(spec.command.clone()),
+        )
+        .args(spec.args.clone())
+        .env(env),
+    )
+}
+
+pub(super) fn open(cwd: &Path, setup: &Setup<'_>, mcp_server: Option<&McpServerSpec>) -> Outgoing {
+    let mcp_servers: Vec<acp::McpServer> = mcp_server.map(to_mcp_server).into_iter().collect();
     match setup {
-        Setup::New => Outgoing::new(METHODS.session_new, acp::NewSessionRequest::new(cwd)),
+        Setup::New => Outgoing::new(
+            METHODS.session_new,
+            acp::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+        ),
         // Without `replayFrom` the agent doesn't replay the conversation.
         Setup::Existing(id, _) => Outgoing::new(
             METHODS.session_resume,
-            acp::ResumeSessionRequest::new(id.to_string(), cwd),
+            acp::ResumeSessionRequest::new(id.to_string(), cwd).mcp_servers(mcp_servers),
         ),
         Setup::Replayed(id) => Outgoing::new(
             METHODS.session_resume,
@@ -77,7 +103,8 @@ pub(super) fn open(cwd: &Path, setup: &Setup<'_>) -> Outgoing {
         Setup::Fork(id, cursor_id) => Outgoing::new(
             METHODS.session_fork,
             acp::ForkSessionRequest::new(id.to_string(), cwd)
-                .cursor_id(cursor_id.map(acp::CursorId::new)),
+                .cursor_id(cursor_id.map(acp::CursorId::new))
+                .mcp_servers(mcp_servers),
         ),
     }
 }

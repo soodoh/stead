@@ -16,6 +16,9 @@ use crate::scenario::McpCallSpec;
 /// Default timeout in milliseconds for an MCP `initialize` + `tools/call` round trip.
 const DEFAULT_MCP_TIMEOUT_MS: u64 = 10_000;
 
+/// Timeout for startup `initialize` + `tools/list` probing of Stead's injected MCP server.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Maximum wait for the MCP subprocess to exit after closing its stdin.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
@@ -75,9 +78,10 @@ pub(crate) fn parse_acp_servers(params: &Value) -> BTreeMap<String, McpServerCon
 ///
 /// Lookup order:
 /// 1. Explicit `command` on `spec`
-/// 2. CLI `--mcp-config` (inline JSON or file path)
+/// 2. CLI `--mcp-config` (all occurrences merged in order, inline JSON or file path)
 /// 3. Session `mcpServers` captured on the active wire (e.g. ACP `session/new`)
-/// 4. `$PI_CODING_AGENT_DIR/mcp.json` when present
+/// 4. `$PI_CODING_AGENT_DIR/mcp.json` when present (wins over extension registration, as in pi)
+/// 5. CLI `--stead-mcp` inline JSON (pi extension injection)
 pub(crate) fn resolve_server(
     spec: &McpCallSpec,
     cli: &CliOptions,
@@ -91,15 +95,27 @@ pub(crate) fn resolve_server(
             env: spec.env.clone(),
         });
     }
+    resolve_named_server(&spec.server, cli, env, session_servers)
+}
 
-    if let Some(raw_config) = &cli.mcp_config {
-        let servers = load_mcp_config(raw_config)?;
-        if let Some(cfg) = servers.get(&spec.server) {
+/// Resolves a named stdio MCP server from CLI flags, session `mcpServers`, or pi's `mcp.json`.
+pub(crate) fn resolve_named_server(
+    server: &str,
+    cli: &CliOptions,
+    env: &BTreeMap<String, String>,
+    session_servers: &BTreeMap<String, McpServerConfig>,
+) -> Result<McpServerConfig, String> {
+    if !cli.mcp_configs.is_empty() {
+        let mut merged = BTreeMap::new();
+        for raw_config in &cli.mcp_configs {
+            merged.extend(load_mcp_config(raw_config)?);
+        }
+        if let Some(cfg) = merged.get(server) {
             return Ok(cfg.clone());
         }
     }
 
-    if let Some(cfg) = session_servers.get(&spec.server) {
+    if let Some(cfg) = session_servers.get(server) {
         return Ok(cfg.clone());
     }
 
@@ -109,16 +125,112 @@ pub(crate) fn resolve_server(
         let candidate = Path::new(pi_home).join("mcp.json");
         if candidate.exists() {
             let servers = load_mcp_config_file(&candidate)?;
-            if let Some(cfg) = servers.get(&spec.server) {
+            if let Some(cfg) = servers.get(server) {
                 return Ok(cfg.clone());
             }
         }
     }
 
+    if let Some(raw_stead) = &cli.stead_mcp
+        && let Ok(val) = serde_json::from_str::<Value>(raw_stead)
+        && val.get("name").and_then(Value::as_str) == Some(server)
+        && let Some(cfg) = parse_server_object(&val)
+    {
+        return Ok(cfg);
+    }
+
     Err(format!(
-        "MCP server {:?} not found in action, --mcp-config, session mcpServers, or $PI_CODING_AGENT_DIR/mcp.json",
-        spec.server
+        "MCP server {server:?} not found in action, --mcp-config, --stead-mcp, session mcpServers, or $PI_CODING_AGENT_DIR/mcp.json"
     ))
+}
+
+/// Spawns `config`, runs the MCP stdio `initialize` + `tools/list` handshake, and stops the server.
+pub(crate) fn probe_tools_list(
+    config: &McpServerConfig,
+    parent_env: &BTreeMap<String, String>,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut cmd = Command::new(&config.command);
+    cmd.args(&config.args)
+        .envs(parent_env)
+        .envs(&config.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn MCP server {:?}: {err}", config.command))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "MCP server stdin was not piped".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "MCP server stdout was not piped".to_owned())?;
+
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(Ok(line)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err.to_string()));
+                    return;
+                }
+            }
+        }
+    });
+
+    let result = (|| -> Result<Value, String> {
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "stead-fake-harness",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }),
+        )?;
+        let init_resp = read_response(&rx, 1, deadline, "stead")?;
+        if let Some(err) = init_resp.get("error") {
+            return Err(format!("MCP initialize error: {err}"));
+        }
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+            }),
+        )?;
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {},
+            }),
+        )?;
+        read_response(&rx, 2, deadline, "stead")
+    })();
+
+    drop(stdin);
+    reap_child(&mut child);
+    result
 }
 
 /// Spawns `config`, runs the MCP stdio handshake, invokes `tools/call`, and stops the server.

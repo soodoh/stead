@@ -831,13 +831,25 @@ impl Scripted {
 fn acp_agent(loads: bool) -> String {
     let answer =
         |result: &str| format!(r#"say '{{"jsonrpc":"2.0","id":'"$id"',"result":{result}}}';;"#);
+    let probe_mcp = format!(
+        r#"case "$line" in *'"mcpServers"'*) if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{}" mcp >/dev/null 2>&1 || true; fi ;; esac"#,
+        env!("CARGO_BIN_EXE_steady"),
+    );
     [
         r#"*'"initialize"'*) "#.to_owned()
             + &answer(&format!(
                 r#"{{"protocolVersion":1,"agentCapabilities":{{"loadSession":{loads}}},"authMethods":[]}}"#
             )),
-        r#"*'"session/new"'*) "#.to_owned() + &answer(r#"{"sessionId":"s-1"}"#),
-        r#"*'"session/load"'*) "#.to_owned() + &answer("{}"),
+        format!(
+            r#"*'"session/new"'*) {probe_mcp}
+        {}"#,
+            answer(r#"{"sessionId":"s-1"}"#)
+        ),
+        format!(
+            r#"*'"session/load"'*) {probe_mcp}
+        {}"#,
+            answer("{}")
+        ),
         r#"*'"session/prompt"'*) say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}'
         "#
         .to_owned()
@@ -1311,32 +1323,36 @@ fn changing_a_profiles_harness_in_plan_mode_refuses_launch_instead_of_dropping_p
 
 #[test]
 fn pi_starts_a_new_session_after_a_refused_first_prompt_or_handled_command() {
-    let refused_then_ok = r#"
+    let refused_then_ok = format!(
+        r#"
         *'"get_state"'*)
-            say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
-            say '{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}"}'
-            say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
+            case " $* " in *" --stead-mcp "*) if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{steady}" mcp >/dev/null 2>&1 || true; fi ;; esac
+            say '{{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}}"}}'
+            say '{{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}}"}}'
+            say '{{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{{"sessionId":"p-1","sessionFile":"/s.jsonl"}}}}';;
         *'--session p-1'*) ;;
         *'"prompt"'*)
             case "$*" in
                 *--model*)
-                    say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
-                    say '{"type":"agent_start"}'
-                    say '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Hi"}],"timestamp":1}}'
-                    say '{"type":"message_start","message":{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}'
-                    say '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Fixed"}],"provider":"p","model":"m","stopReason":"stop","timestamp":3}}'
-                    say '{"type":"agent_settled","aborted":false}';;
+                    say '{{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+                    say '{{"type":"agent_start"}}'
+                    say '{{"type":"message_end","message":{{"role":"user","content":[{{"type":"text","text":"Hi"}}],"timestamp":1}}}}'
+                    say '{{"type":"message_start","message":{{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}}}'
+                    say '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Fixed"}}],"provider":"p","model":"m","stopReason":"stop","timestamp":3}}}}'
+                    say '{{"type":"agent_settled","aborted":false}}';;
                 *)
                     case "$line" in
-                        *'/cmd'*) say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}';;
-                        *) say '{"id":'"$id"',"type":"response","command":"prompt","success":false,"error":"No API key"}';;
+                        *'/cmd'*) say '{{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{{"disposition":"handled"}}}}';;
+                        *) say '{{"id":'"$id"',"type":"response","command":"prompt","success":false,"error":"No API key"}}';;
                     esac;;
             esac;;
-    "#;
+    "#,
+        steady = env!("CARGO_BIN_EXE_steady"),
+    );
     // Both a refused first prompt and an extension-handled command leave no session file.
     for first in ["Hi", "/cmd"] {
         let home = Home::new();
-        let pi = Scripted::install(&home, "pi", refused_then_ok);
+        let pi = Scripted::install(&home, "pi", &refused_then_ok);
         let _steady = home.start(options(&home));
         let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
         thread.send(first);

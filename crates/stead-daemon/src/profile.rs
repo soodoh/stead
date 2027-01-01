@@ -797,7 +797,7 @@ mod tests {
         for same in [
             "",
             "name = \"Mine\"\ncolor = \"blue\"",
-            "enabled = true\nharness = \"claude\"\nargs = []",
+            "enabled = true\nharness = \"claude\"\nargs = []\nmcp.stead = true",
         ] {
             assert_eq!(fingerprint(same), plain, "{same}");
         }
@@ -809,6 +809,7 @@ mod tests {
             "env.TOKEN = { secret = \"a\" }",
             "favorite_models = [\"opus\"]",
             "usage.account = \"work\"",
+            "mcp.stead = false",
             "harness = \"pi\"",
         ] {
             let other = fingerprint(other);

@@ -3,13 +3,14 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use stead_daemon::mcp;
 use stead_daemon::paths::Paths;
 use stead_daemon::start::Started;
 use stead_daemon::stop::StopOutcome;
 use stead_daemon::upgrade::descriptors::Inherited;
 use stead_daemon::{build, diagnostics, hold, serve, service, settings, start, stop};
 
-const USAGE: &str = "usage: steady <serve | start | stop [--all] | service <install | uninstall | status> | doctor | hold | config schema | --build | --version>
+const USAGE: &str = "usage: steady <serve | start | stop [--all] | service <install | uninstall | status> | doctor | hold | mcp | config schema | --build | --version>
 
   serve        run Steady in the foreground
   start        start a detached Steady, and wait until its socket accepts
@@ -18,6 +19,7 @@ const USAGE: &str = "usage: steady <serve | start | stop [--all] | service <inst
                manage Steady's systemd user unit (Linux) or launchd user agent (macOS)
   doctor       report what is wrong with the running Steady, and what it runs on
   hold         start a detached holder process for one child
+  mcp          run the stdio MCP shim over this process's holder link relay
   config schema
                print the JSON Schema of steady.toml
   --build      print this build's identity as JSON
@@ -29,6 +31,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("hold") {
         return run_hold(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("mcp") {
+        return run_mcp(&args[1..]);
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -80,6 +85,24 @@ fn run_hold(args: &[String]) -> ExitCode {
         Err(error) => {
             eprintln!("steady hold: {error}");
             ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn run_mcp(args: &[String]) -> ExitCode {
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("{}", mcp::shim::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    if !args.is_empty() {
+        eprintln!("{}", mcp::shim::USAGE);
+        return ExitCode::from(2);
+    }
+    match mcp::shim::run_from_env() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("steady mcp: {error}");
+            ExitCode::FAILURE
         }
     }
 }
