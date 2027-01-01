@@ -1666,12 +1666,13 @@ mod tests {
         assert!(backend.quit_called.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn expired_initial_base_deadline_still_attempts_once_and_connects_if_listening() {
-        let dir = TempDir::new().unwrap();
-        let socket_path = dir.path().join("immediate.sock");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-
+    fn spawn_zero_window_runtime<F>(
+        socket_path: PathBuf,
+        mut connect: F,
+    ) -> (Arc<FakeBackend>, Arc<AtomicUsize>, thread::JoinHandle<()>)
+    where
+        F: FnMut(&Path) -> io::Result<UnixStream> + Send + 'static,
+    {
         let backend = FakeBackend::ready();
         let (_clicks, inbox) = click_channel(PATIENCE);
         let mut config = fast_config(Some(socket_path));
@@ -1683,9 +1684,19 @@ mod tests {
         let worker = thread::spawn(move || {
             run_runtime_with_connector(config, runtime_backend, inbox, move |path| {
                 attempts_ref.fetch_add(1, Ordering::SeqCst);
-                UnixStream::connect(path)
+                connect(path)
             });
         });
+        (backend, attempts, worker)
+    }
+
+    #[test]
+    fn expired_initial_reconnect_window_still_attempts_once_and_connects_if_listening() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("immediate.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(socket_path, |path| UnixStream::connect(path));
 
         let mut stream = accept_session(&listener);
         write_message(&mut stream, &DaemonMessage::Shutdown).unwrap();
@@ -1696,40 +1707,22 @@ mod tests {
     }
 
     #[test]
-    fn expired_initial_base_deadline_expires_after_one_failed_or_rejected_attempt() {
+    fn expired_initial_reconnect_window_expires_after_one_failed_or_rejected_attempt() {
         // Connect error on the guaranteed first attempt expires without retrying.
         let dir = TempDir::new().unwrap();
-        let missing = dir.path().join("missing.sock");
-        let backend = FakeBackend::ready();
-        let (_clicks, inbox) = click_channel(PATIENCE);
-        let mut config = fast_config(Some(missing));
-        config.reconnect_window = Duration::ZERO;
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_ref = Arc::clone(&attempts);
-        let runtime_backend = Arc::clone(&backend);
-        run_runtime_with_connector(config, runtime_backend, inbox, move |_| {
-            attempts_ref.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
-        });
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(dir.path().join("missing.sock"), |_| {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            });
+        worker.join().unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(backend.quit_called.load(Ordering::SeqCst));
 
         // Immediate EOF before `Welcome` on that first attempt also expires without retrying.
         let rejected = dir.path().join("rejected.sock");
         let listener = UnixListener::bind(&rejected).unwrap();
-        let backend = FakeBackend::ready();
-        let (_clicks, inbox) = click_channel(PATIENCE);
-        let mut config = fast_config(Some(rejected));
-        config.reconnect_window = Duration::ZERO;
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_ref = Arc::clone(&attempts);
-        let runtime_backend = Arc::clone(&backend);
-        let worker = thread::spawn(move || {
-            run_runtime_with_connector(config, runtime_backend, inbox, move |path| {
-                attempts_ref.fetch_add(1, Ordering::SeqCst);
-                UnixStream::connect(path)
-            });
-        });
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(rejected, |path| UnixStream::connect(path));
         drop(accept(&listener));
         worker.join().unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -1737,24 +1730,12 @@ mod tests {
     }
 
     #[test]
-    fn expired_post_handshake_base_deadline_still_attempts_once() {
+    fn expired_post_handshake_reconnect_window_still_attempts_once() {
         let dir = TempDir::new().unwrap();
         let socket_path = dir.path().join("post-handshake.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
-
-        let backend = FakeBackend::ready();
-        let (_clicks, inbox) = click_channel(PATIENCE);
-        let mut config = fast_config(Some(socket_path));
-        config.reconnect_window = Duration::ZERO;
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_ref = Arc::clone(&attempts);
-        let runtime_backend = Arc::clone(&backend);
-        let worker = thread::spawn(move || {
-            run_runtime_with_connector(config, runtime_backend, inbox, move |path| {
-                attempts_ref.fetch_add(1, Ordering::SeqCst);
-                UnixStream::connect(path)
-            });
-        });
+        let (backend, attempts, worker) =
+            spawn_zero_window_runtime(socket_path, |path| UnixStream::connect(path));
 
         let stream1 = accept_session(&listener);
         // Closing after `Welcome` re-arms `base_window` with `reconnect_window = Duration::ZERO`.
