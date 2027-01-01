@@ -7,10 +7,15 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::attachment;
 use super::highlight::{Colors, highlight};
 use super::rows::{LINK, Piece, Row, cut, linked, marked, wrapped, wrapped_as_is};
 use super::streaming;
+use crate::opener::{LocalImage, resolve_local_image_path};
 use crate::text::{is_typographic_punctuation, is_url, printable, urls};
+
+/// Resolves a non-URL markdown image destination to cached local file metadata.
+pub(super) type ImageLookup<'a> = dyn Fn(&str) -> LocalImage + 'a;
 
 /// Text gets no narrower than this, however deep it is in lists and quotes.
 const NARROWEST: usize = 10;
@@ -29,6 +34,17 @@ pub(super) const OPTIONS: Options = Options::ENABLE_TABLES
 /// `text` as rows at most `width` columns wide. If it still `grows`, what more of it could give
 /// another look waits, and what is open at its end shows as if it were closed.
 pub(super) fn render(text: &str, grows: bool, colors: Colors, width: usize) -> Vec<Row> {
+    render_with_images(text, grows, colors, width, None)
+}
+
+/// Like [`render`], resolving standalone non-URL markdown images through `images`.
+pub(super) fn render_with_images(
+    text: &str,
+    grows: bool,
+    colors: Colors,
+    width: usize,
+    images: Option<&ImageLookup<'_>>,
+) -> Vec<Row> {
     let text = printable(text);
     let text = if grows {
         streaming::closed(streaming::settled(&text).to_owned())
@@ -36,12 +52,67 @@ pub(super) fn render(text: &str, grows: bool, colors: Colors, width: usize) -> V
         text
     };
     let text = with_literal_urls(text);
-    let mut renderer = Renderer::new(colors, width.max(1));
+    let mut renderer = Renderer::new(colors, width.max(1), images);
     for event in Parser::new_ext(&text, OPTIONS) {
         renderer.event(event);
     }
     renderer.end_text();
     renderer.rows
+}
+
+/// A standalone local markdown image reference extracted from markdown text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalImageRef {
+    pub(crate) alt: String,
+    pub(crate) dest: String,
+}
+
+/// Extracts standalone local markdown image references from `text`, skipping web addresses,
+/// other URL schemes, images inside tables, and images nested inside links.
+pub(crate) fn local_images(text: &str) -> Vec<LocalImageRef> {
+    let mut images = Vec::new();
+    let mut in_link = 0usize;
+    let mut in_table = 0usize;
+    let mut image_depth = 0usize;
+    let mut current: Option<(String, String)> = None;
+    for event in Parser::new_ext(text, OPTIONS) {
+        match event {
+            Event::Start(Tag::Link { .. }) => in_link += 1,
+            Event::End(TagEnd::Link) => in_link = in_link.saturating_sub(1),
+            Event::Start(Tag::Table(_)) => in_table += 1,
+            Event::End(TagEnd::Table) => in_table = in_table.saturating_sub(1),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                image_depth += 1;
+                if image_depth == 1
+                    && in_link == 0
+                    && in_table == 0
+                    && resolve_local_image_path("", &dest_url).is_some()
+                {
+                    current = Some((String::new(), dest_url.to_string()));
+                }
+            }
+            Event::Text(chunk) | Event::Code(chunk) => {
+                if let Some((alt, _)) = &mut current {
+                    alt.push_str(&chunk);
+                }
+            }
+            Event::SoftBreak => {
+                if let Some((alt, _)) = &mut current {
+                    alt.push(' ');
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth = image_depth.saturating_sub(1);
+                if image_depth == 0
+                    && let Some((alt, dest)) = current.take()
+                {
+                    images.push(LocalImageRef { alt, dest });
+                }
+            }
+            _ => {}
+        }
+    }
+    images
 }
 
 /// The characters that can begin or end emphasis.
@@ -217,13 +288,16 @@ struct Prefix {
     rest: Span<'static>,
 }
 
-struct Renderer {
+struct Renderer<'a> {
     colors: Colors,
     width: usize,
+    images: Option<&'a ImageLookup<'a>>,
     rows: Vec<Row>,
     prefixes: Vec<Prefix>,
     /// Whether a blank row comes before the next block.
     gap: bool,
+    /// Whether a standalone local image row was just emitted, so trailing break space is trimmed.
+    after_image: bool,
     /// The text of the paragraph, heading, table cell or list item so far.
     text: Vec<Piece>,
     /// The style of what comes next, after those it goes back to.
@@ -238,14 +312,16 @@ struct Renderer {
     table: Vec<Vec<Vec<Piece>>>,
 }
 
-impl Renderer {
-    fn new(colors: Colors, width: usize) -> Self {
+impl<'a> Renderer<'a> {
+    fn new(colors: Colors, width: usize, images: Option<&'a ImageLookup<'a>>) -> Self {
         Self {
             colors,
             width,
+            images,
             rows: Vec::new(),
             prefixes: Vec::new(),
             gap: false,
+            after_image: false,
             text: Vec::new(),
             styles: vec![Style::new()],
             links: Vec::new(),
@@ -266,7 +342,11 @@ impl Renderer {
             Event::Code(text) => self.push(&text, self.style().fg(Color::Yellow)),
             // There are no pages here, so HTML shows as it was written.
             Event::Html(text) | Event::InlineHtml(text) => self.push(&text, self.style()),
-            Event::SoftBreak => self.push(" ", self.style()),
+            Event::SoftBreak => {
+                if !self.after_image {
+                    self.push(" ", self.style());
+                }
+            }
             Event::HardBreak => self.push("\n", self.style()),
             Event::Rule => {
                 self.start_block();
@@ -410,9 +490,15 @@ impl Renderer {
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
-            TagEnd::Link | TagEnd::Image => {
+            TagEnd::Link => {
                 self.styles.pop();
                 self.end_link();
+            }
+            TagEnd::Image => {
+                self.styles.pop();
+                if !self.end_local_image() {
+                    self.end_link();
+                }
             }
             _ => {}
         }
@@ -423,12 +509,49 @@ impl Renderer {
     }
 
     fn push(&mut self, text: &str, style: Style) {
+        let text = if self.after_image && self.text.is_empty() && self.links.is_empty() {
+            self.after_image = false;
+            text.trim_start_matches(' ')
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return;
+        }
         let piece = Piece::new(text, style);
         // An image in a link leads where the link does.
         self.text.push(match self.links.first() {
             Some((url, _)) => piece.to(url),
             None => piece,
         });
+    }
+
+    /// Renders a standalone local markdown image as its own one-line row when an image lookup is
+    /// available and we are not inside a table cell. Non-local schemes stay inline links/text.
+    fn end_local_image(&mut self) -> bool {
+        let Some(lookup) = self.images else {
+            return false;
+        };
+        if !self.table.is_empty() || self.links.len() != 1 {
+            return false;
+        }
+        if resolve_local_image_path("", &self.links[0].0).is_none() {
+            return false;
+        }
+        let Some((dest, start)) = self.links.pop() else {
+            return false;
+        };
+        let alt: String = self
+            .text
+            .drain(start..)
+            .map(|piece| piece.text().to_owned())
+            .collect();
+        self.end_text();
+        let image = lookup(&dest);
+        let row = attachment::local_image_row(&alt, &dest, &image, self.room());
+        self.add(vec![row]);
+        self.after_image = true;
+        true
     }
 
     /// Ends a link. A terminal can only open a web address, so any other shows after the text,
@@ -457,6 +580,7 @@ impl Renderer {
 
     /// Begins a block, after a blank row if it follows another.
     fn start_block(&mut self) {
+        self.after_image = false;
         self.end_text();
         self.flush_gap();
     }
@@ -480,6 +604,7 @@ impl Renderer {
             last.trim_end();
         }
         if text.iter().any(|piece| !piece.text().is_empty()) {
+            self.after_image = false;
             let rows = wrapped_as_is(&linked(text), self.room());
             self.add(rows);
             self.gap = false;
@@ -1036,5 +1161,100 @@ mod tests {
 
         {dim}│ {}    d
         ");
+    }
+
+    #[test]
+    fn standalone_local_images_use_the_lookup_and_urls_and_links_stay_links() {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use stead_protocol::thread_log::ImageDimensions;
+
+        use super::{LocalImageRef, local_images, render_with_images};
+        use crate::app::{FileTarget, Hit};
+        use crate::opener::LocalImage;
+
+        let text = "Before ![chart](out/chart.png) after\n\n\
+                    ![missing chart](out/missing.png)\n\n\
+                    ![remote](https://example.com/pic.png)\n\n\
+                    ![other](ftp://example.com/pic.png)\n\n\
+                    ![inline](data:image/png;base64,AA==)\n\n\
+                    ![proto](//cdn.example.com/pic.png)\n\n\
+                    ![timestamp](2026-01-01T12:30:00.png)\n\n\
+                    | col |\n| --- |\n| ![in table](out/table.png) |\n\n\
+                    [![badge](out/badge.png)](https://example.com/ci)";
+        assert_eq!(
+            local_images(text),
+            [
+                LocalImageRef {
+                    alt: "chart".to_owned(),
+                    dest: "out/chart.png".to_owned(),
+                },
+                LocalImageRef {
+                    alt: "missing chart".to_owned(),
+                    dest: "out/missing.png".to_owned(),
+                },
+                LocalImageRef {
+                    alt: "timestamp".to_owned(),
+                    dest: "2026-01-01T12:30:00.png".to_owned(),
+                },
+            ]
+        );
+
+        let looked_up = RefCell::new(Vec::new());
+        let lookup = |dest: &str| {
+            looked_up.borrow_mut().push(dest.to_owned());
+            if dest == "out/chart.png" {
+                LocalImage::Found {
+                    path: PathBuf::from("/work/out/chart.png"),
+                    media_type: "image/png".to_owned(),
+                    dimensions: Some(ImageDimensions {
+                        width: 320,
+                        height: 200,
+                    }),
+                    size: 2048,
+                }
+            } else {
+                LocalImage::Missing
+            }
+        };
+        let rows = render_with_images(text, false, Colors::On, 60, Some(&lookup));
+        assert_eq!(
+            looked_up.into_inner(),
+            vec![
+                "out/chart.png".to_owned(),
+                "out/missing.png".to_owned(),
+                "2026-01-01T12:30:00.png".to_owned(),
+            ]
+        );
+        assert_eq!(
+            dump(&rows),
+            "Before\n\
+             {blue underlined}chart · PNG · 320×200 · 2 KB\n\
+             after\n\n\
+             {dim}missing chart · missing (out/missing.png)\n\n\
+             {blue underlined}remote<https://example.com/pic.png>\n\n\
+             other{dim} (ftp://example.com/pic.png)\n\n\
+             inline{dim} (data:image/png;base64,AA==)\n\n\
+             proto{dim} (//cdn.example.com/pic.png)\n\n\
+             {dim}timestamp · missing (2026-01-01T12:30:00.png)\n\n\
+             {bold}col{}\n\
+             {dim}────────────────────────\n\
+             in table{dim} (out/table.png){}\n\n\
+             {blue underlined}badge<https://example.com/ci>"
+        );
+        assert_eq!(
+            local_images("![a ![b](inner.png) c](outer.png)"),
+            [LocalImageRef {
+                alt: "a b c".to_owned(),
+                dest: "outer.png".to_owned(),
+            }]
+        );
+        assert_eq!(
+            rows[1].hit(0),
+            Some(&Hit::OpenFile(FileTarget::Path(PathBuf::from(
+                "/work/out/chart.png"
+            ))))
+        );
+        assert_eq!(rows[4].hit(0), None);
     }
 }

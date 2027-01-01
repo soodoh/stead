@@ -80,8 +80,8 @@ source: crates/stead-cli/tests/conversation.rs
  ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
- ┆                              ╭──────────────────────────╮
- ┆                              │ From another program     │
+ ┆                     ╭───────────────────────────────────╮
+ ┆                     │ From another program              │
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
@@ -91,9 +91,9 @@ source: crates/stead-cli/tests/conversation.rs
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
- ┆                              │ attached: screenshot.png │
- ┆                              │ attached: report.pdf     │
- ┆                              ╰──────────────────────────╯
+ ┆                     │ Image 1 · PNG · 1512×982 · 340 KB │
+ ┆                     │ report.pdf · PDF · 50 KB          │
+ ┆                     ╰───────────────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────
 
