@@ -49,6 +49,7 @@ All of these are **[docs]**.
 - An upfront tool's description, and the server's instructions, are cut at 4,096 characters. **[docs]**
 - Read-only tools may run in parallel. **[docs]**
 - Newer models return longer text between tool calls only as a summary, so the client never gets the full text. **[docs]**
+- An image file that `Read` returns is an `image` block in the `tool_result`, with no text beside it, in a Subagent too. **[tested]** 2.1.348
 
 ### Questions and approvals
 
@@ -202,6 +203,7 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Tools:** a session remembers which tools were turned off in it. After a resume, another extension's tool with the name of one of those stays inactive too, until `setActiveTools` names it. Navigating the session tree brings back the tools that were active at the target, right before `session_tree`. **[tested]** 1.10.0
 - **Tools:** with `codemode.mode: "only"`, a tool with `exposure: "direct"` isn't declared to the model. One with `"model-only"` is, and scripts can't call it. **[tested]** 1.10.0
 - **Tools:** an extension learns the mode (`tui`, `rpc`, `json` or `print`) only with `session_start`, not while it loads. **[docs]** 1.10.0
+- **Tools:** an image file that `read` returns is in the `result` of `tool_execution_end` twice: as an `image` block after the text "Read image file [image/png]", and in `structuredContent`. **[tested]** 1.10.0
 - **Questions:** pi has no question tool. Extensions can open four blocking dialogs: `select`, `confirm`, `input` and `editor`. A `select` option is a plain string. **[docs]**
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
 - **Questions:** a dialog's request has its own id and nothing that names the prompt or Turn it is for. **[docs]** 1.10.0

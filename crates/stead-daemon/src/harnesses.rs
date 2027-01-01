@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use stead_protocol::thread_log::ThreadId;
 
+use crate::attachments::AttachmentFiles;
 use crate::checkpoints;
 use crate::connections::Clock;
 use crate::database::{Database, checkpoints as db_checkpoints, holders, outbox};
@@ -72,6 +73,8 @@ pub struct Context {
     pub worktrees: Arc<Worktrees>,
     /// Steady's caller-bound MCP server.
     pub mcp: Arc<McpServer>,
+    /// The Attachments' files, for the images that tools return.
+    pub attachment_files: Arc<AttachmentFiles>,
     /// Whether automatic Turn 1 title generation and refinement are enabled.
     pub auto_titles: bool,
 }
@@ -96,7 +99,9 @@ impl Context {
             upgrader: Arc::clone(&upgrader),
             requests: Arc::default(),
         });
+        let attachment_files = AttachmentFiles::new(Arc::clone(&database));
         Self {
+            attachment_files: Arc::new(attachment_files.unwrap()),
             database,
             clock,
             paths,

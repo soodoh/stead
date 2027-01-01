@@ -1,6 +1,6 @@
 //! Seam 1 tests for Attachments (#481): `attachment_upload`, the size limit, storing the same
-//! content once, synced Drafts, the queue, Forks and Rewind, what the agent gets, and deleting what
-//! nothing uses. They go through `stead-client` against a real Steady.
+//! content once, synced Drafts, the queue, Forks and Rewind, what the agent gets, deleting what
+//! nothing uses, and the images that tools return (#483). They go through `stead-client` against a real Steady.
 
 mod common;
 
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use stead_client::Client;
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
+use stead_fake_harness::{Action, ApprovalSpec, Scenario, SubagentSpec, TurnSpec};
 use stead_protocol::request::{
     ErrorCode, FollowUp, MAX_ATTACHMENT_LEN, MAX_MESSAGE_ATTACHMENTS, Outcome, RequestBody,
     ResponseBody, RewindMode,
@@ -31,7 +31,7 @@ use stead_protocol::request::{
 use stead_protocol::thread::{THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND};
 use stead_protocol::thread_log::{
     ApprovalOptionId, Attachment, ContentRef, HarnessRequestId, ImageDimensions, Item, ItemId,
-    ItemKind, NoticeLevel, StoredAttachment, ThreadId,
+    ItemKind, NoticeLevel, StoredAttachment, ThreadId, ToolAttachment,
 };
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -1158,4 +1158,266 @@ fn avif_and_heic_are_sent_as_paths_with_a_notice_to_image_harnesses_and_without_
             }
         }
     }
+}
+
+// --- The images that tools return ------------------------------------------------------------
+
+/// A block of a tool's result that is an image, as Claude has it.
+fn image_block(bytes: &[u8]) -> Value {
+    json!({ "type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": BASE64_STANDARD.encode(bytes),
+    } })
+}
+
+/// A call to a screenshot tool with this result.
+fn screenshot(id: &str, result: Value) -> [Action; 2] {
+    [
+        Action::tool_use(id, "mcp__browser__screenshot", json!({})),
+        Action::tool_result(id, result, false),
+    ]
+}
+
+/// A Turn that does this and then answers.
+fn turn_of(actions: impl IntoIterator<Item = Action>) -> TurnSpec {
+    let turn = actions
+        .into_iter()
+        .fold(TurnSpec::new(), TurnSpec::with_action);
+    turn.with_action(Action::text(["Done"]))
+}
+
+/// The output of the tool call with this id, and the files it returned.
+fn returned_by(items: &[Item], id: &str) -> (String, Vec<ToolAttachment>) {
+    let mut found = items.iter().filter_map(|item| match &item.kind {
+        ItemKind::ToolCall {
+            call_id,
+            output,
+            attachments,
+            ..
+        } if call_id.as_str() == id => Some((output.clone(), attachments.clone())),
+        _ => None,
+    });
+    found.next().expect("the call is in the log")
+}
+
+/// The files under `directory` that have `bytes` in them, or their base64.
+fn files_holding(directory: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    let encoded = BASE64_STANDARD.encode(bytes);
+    let holds = |content: &[u8], needle: &[u8]| {
+        content.windows(needle.len()).any(|window| window == needle)
+    };
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, bytes));
+        } else if let Ok(content) = fs::read(&path)
+            && (holds(&content, bytes) || holds(&content, encoded.as_bytes()))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn an_image_that_a_tool_returns_is_stored_with_the_call() {
+    let home = Home::new();
+    let (first, second) = (valid_png(1), valid_png(2));
+    let text = json!({ "type": "text", "text": "Two pages" });
+    let pages = json!([image_block(&first), text, image_block(&second)]);
+    let calls = [
+        screenshot("toolu_1", pages),
+        screenshot("toolu_2", json!([image_block(&first)])),
+    ];
+    let turn = turn_of(calls.concat());
+    FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Look");
+    let items = thread.wait_for_turns(1);
+
+    let (output, images) = returned_by(&items, "toolu_1");
+    assert_eq!(output, "Two pages");
+    let [ToolAttachment::Content(one), ToolAttachment::Content(two)] = &images[..] else {
+        panic!("not two images: {images:?}");
+    };
+    assert_eq!(
+        *one,
+        StoredAttachment {
+            content_ref: one.content_ref.clone(),
+            name: "image.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            size: first.len() as u64,
+            dimensions: Some(ImageDimensions {
+                width: 3,
+                height: 2
+            }),
+        }
+    );
+    let path = path_of(&thread.client, one).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), first);
+    let other = path_of(&thread.client, two).unwrap();
+    assert_eq!(fs::read(other).unwrap(), second);
+    // The same image again is the same Attachment, and no output.
+    let again = vec![ToolAttachment::Content(one.clone())];
+    assert_eq!(returned_by(&items, "toolu_2"), (String::new(), again));
+    assert_eq!(stored(&home).len(), 2);
+    // Nothing else that Steady keeps has the bytes: not the Thread log, the search index or the
+    // adapter's state, which are all in the database.
+    assert_eq!(
+        files_holding(&home.paths().data, &first),
+        std::slice::from_ref(&path)
+    );
+
+    // They stay as long as a Thread has them, a Fork too.
+    let last = items
+        .iter()
+        .rfind(|item| matches!(item.kind, ItemKind::AssistantMessage { .. }));
+    let fork = thread.fork(last.unwrap().id.clone(), None);
+    let fork = Follower::follow(home.connect().0, fork.id);
+    let copied = fork.wait_until("the copied calls", |items| {
+        let is_call = |item: &&Item| matches!(item.kind, ItemKind::ToolCall { .. });
+        items.iter().filter(is_call).count() == 2
+    });
+    assert_eq!(returned_by(&copied, "toolu_1").1, images);
+    home.advance_clock(2 * DAY);
+    std::thread::sleep(Duration::from_millis(100));
+    delete(&thread.client, &thread.thread_id);
+    home.advance_clock(2 * DAY);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(path.is_file());
+    delete(&fork.client, &fork.thread_id);
+    home.advance_clock(DAY);
+    wait_for("the end of the images", || {
+        stored(&home).is_empty().then_some(())
+    });
+}
+
+#[test]
+fn an_image_that_a_tool_returns_to_pi_or_a_subagent_is_stored_too() {
+    let home = Home::new();
+    let shot = valid_png(1);
+    let subagent = SubagentSpec {
+        task_id: "agent_1".to_owned(),
+        tool_use_id: "toolu_agent".to_owned(),
+        description: "Look".to_owned(),
+        subagent_type: None,
+        prompt: None,
+        is_backgrounded: false,
+        actions: screenshot("toolu_1", json!([image_block(&shot)])).into(),
+        status: "completed".to_owned(),
+        summary: "Seen".to_owned(),
+        summary_is_report: true,
+        report_message_uuids: Vec::new(),
+    };
+    let turn = turn_of([
+        Action::tool_use("toolu_agent", "Agent", json!({})),
+        Action::Subagent(subagent),
+        Action::tool_result("toolu_agent", json!("Seen"), false),
+    ]);
+    FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let block = json!({
+        "type": "image", "data": BASE64_STANDARD.encode(&shot), "mimeType": "image/png",
+    });
+    let note = json!({ "type": "text", "text": "Read image file [image/png]" });
+    let turn = turn_of(screenshot("call_1", json!([note, block])));
+    FakePi::install(&home, &Scenario::pi().with_turn(turn));
+    let _steady = start(&home);
+
+    let claude = Follower::of_a_new_thread(&home);
+    claude.send("Look");
+    let items = claude.wait_for_turns(1);
+    let is_scoped = |item: &Item| {
+        item.scope.is_some()
+            && matches!(&item.kind, ItemKind::ToolCall { call_id, .. }
+                if call_id.as_str() == "toolu_1")
+    };
+    assert!(items.iter().any(is_scoped), "{items:#?}");
+    let (_, of_subagent) = returned_by(&items, "toolu_1");
+    let stored_shot = of_subagent[0].stored().expect("it is stored");
+    let path = path_of(&claude.client, stored_shot).unwrap();
+    assert_eq!(fs::read(path).unwrap(), shot);
+
+    let pi = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    pi.send("Look");
+    let (output, of_pi) = returned_by(&pi.wait_for_turns(1), "call_1");
+    assert_eq!(output, "Read image file [image/png]");
+    assert_eq!(of_pi, of_subagent);
+    assert_eq!(stored(&home).len(), 1);
+}
+
+#[test]
+fn a_returned_image_over_10_mib_is_left_out_and_the_call_says_so() {
+    let home = Home::new();
+    let of_size = |len: usize| {
+        let mut image = png(1);
+        image.resize(len, 7);
+        image
+    };
+    let result = |len: usize| json!([image_block(&of_size(len))]);
+    let calls = [
+        screenshot("toolu_1", result(MAX_ATTACHMENT_LEN)),
+        screenshot("toolu_2", result(MAX_ATTACHMENT_LEN + 1)),
+    ];
+    let turn = turn_of(calls.concat());
+    FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let _steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Look");
+    wait_for_turns_within(&thread, 1, Duration::from_secs(60));
+
+    let items = thread.items();
+    let (_, kept) = returned_by(&items, "toolu_1");
+    assert_eq!(kept[0].stored().unwrap().size, MAX_ATTACHMENT_LEN as u64);
+    let left_out = ToolAttachment::LeftOut {
+        media_type: "image/png".to_owned(),
+        size: MAX_ATTACHMENT_LEN as u64 + 1,
+    };
+    assert_eq!(
+        returned_by(&items, "toolu_2"),
+        (String::new(), vec![left_out])
+    );
+    assert_eq!(stored(&home).len(), 1);
+}
+
+/// The holder keeps what the Harness says until the next Steady has stored it.
+#[test]
+fn an_image_that_a_tool_returns_while_steady_restarts_is_stored_once() {
+    let home = Home::new();
+    let shot = valid_png(1);
+    let late = json!([image_block(&shot), image_block(&valid_png(2))]);
+    let [call, result] = screenshot("toolu_2", late);
+    let mut actions = screenshot("toolu_1", json!([image_block(&shot)])).to_vec();
+    actions.extend([call, Action::Delay { ms: 1500 }, result]);
+    let turn = turn_of(actions);
+    FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let steady = start(&home);
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Look");
+    let before = thread.wait_until("the second call", |items| {
+        let is_second = |item: &Item| {
+            matches!(&item.kind, ItemKind::ToolCall { call_id, .. }
+                if call_id.as_str() == "toolu_2")
+        };
+        items.iter().any(is_second)
+    });
+    let (_, first) = returned_by(&before, "toolu_1");
+    let id = thread.stop_with(steady);
+    assert_eq!(stored(&home).len(), 1);
+    let has_second = || !files_holding(&home.paths().state, &valid_png(2)).is_empty();
+    wait_for("the second result in the spool", || {
+        has_second().then_some(())
+    });
+    // Steady was away for longer than a file that nothing uses is kept.
+    home.advance_clock(2 * DAY);
+
+    let _steady = start(&home);
+    let thread = Follower::follow(home.connect().0, id);
+    let items = thread.wait_for_turns(1);
+    assert_eq!(returned_by(&items, "toolu_1").1, first);
+    let (_, second) = returned_by(&items, "toolu_2");
+    assert_eq!(second[0], first[0]);
+    let other = path_of(&thread.client, second[1].stored().unwrap()).unwrap();
+    assert_eq!(fs::read(other).unwrap(), valid_png(2));
+    assert_eq!(stored(&home).len(), 2);
 }

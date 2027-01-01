@@ -1032,6 +1032,11 @@ title: string,
  */
 output: string, 
 /**
+ * The files it returned, such as screenshots, in the Harness's order. Omitted on the wire
+ * when there are none, as in every older entry.
+ */
+attachments?: Array<ToolAttachment> | null, 
+/**
  * Where the call has got to.
  */
 status: ItemStatus, } | { "type": "approval_request", 
@@ -1702,7 +1707,11 @@ text: string, } | { "type": "append_output",
 /**
  * The output to append.
  */
-output: string, } | { "type": "set_status", 
+output: string, } | { "type": "add_attachments", 
+/**
+ * The files to add.
+ */
+attachments: Array<ToolAttachment>, } | { "type": "set_status", 
 /**
  * The new status.
  */
@@ -3305,8 +3314,8 @@ threads?: Array<ThreadId> | null, };
 export type SteadReasonKind = "interrupted_turn" | "lost_background_work" | "usage_limit_reset" | string;
 
 /**
- * An Attachment that Steady stores, for a message or a Draft. It says enough to show the file
- * without having it.
+ * An Attachment that Steady stores, for a message, a Draft or a tool call. It says enough to show
+ * the file without having it.
  */
 export type StoredAttachment = { 
 /**
@@ -4015,6 +4024,19 @@ status: TodoStatus, };
  * Where a [`Todo`] has got to.
  */
 export type TodoStatus = "pending" | "in_progress" | "completed";
+
+/**
+ * A file that a tool returned.
+ */
+export type ToolAttachment = { "type": "content" } & StoredAttachment | { "type": "left_out", 
+/**
+ * What the file held, as in [`StoredAttachment::media_type`].
+ */
+media_type: string, 
+/**
+ * The file's size in bytes.
+ */
+size: number, };
 
 /**
  * The id the Harness gave a tool call, which ties its later updates together.

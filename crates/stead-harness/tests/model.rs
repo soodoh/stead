@@ -14,7 +14,7 @@ use stead_harness::event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId,
     NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
-    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
     TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
@@ -346,6 +346,7 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
             call_id: call_id.clone(),
             status: ToolCallStatus::Completed,
             result: Some(json!({ "exit_code": 0 })),
+            images: Vec::new(),
         }),
         json!({
             "type": "tool_call_finished",
@@ -359,11 +360,31 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
             call_id,
             status: ToolCallStatus::Failed,
             result: None,
+            images: Vec::new(),
         }),
         json!({
             "type": "tool_call_finished",
             "call_id": "toolu_123",
             "status": "failed"
+        }),
+    );
+
+    let screenshot = ToolImage {
+        data: b"\x89PNG".to_vec(),
+    };
+    assert_eq!(format!("{screenshot:?}"), "ToolImage(4 bytes)");
+    assert_json_roundtrip(
+        &Event::new(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("toolu_124"),
+            status: ToolCallStatus::Completed,
+            result: None,
+            images: vec![screenshot],
+        }),
+        json!({
+            "type": "tool_call_finished",
+            "call_id": "toolu_124",
+            "status": "completed",
+            "images": [{ "data": "iVBORw==" }]
         }),
     );
 

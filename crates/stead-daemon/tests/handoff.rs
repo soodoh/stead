@@ -59,6 +59,7 @@ fn call(title: &str, output: &str, status: ItemStatus) -> Item {
         input: json!({ "command": "secret-input" }),
         title: title.to_owned(),
         output: output.to_owned(),
+        attachments: Vec::new(),
         status,
     })
 }

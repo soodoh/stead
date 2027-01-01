@@ -16,7 +16,10 @@ use stead_harness::event::{
 };
 use stead_harness::request::QuestionOption;
 
-use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
+use replay::{
+    Fixtures, RED_PNG, Record, Writes, assistant_text, echoes_by_turn, outcomes, returned_images,
+    withdrawals,
+};
 
 macro_rules! scenarios {
     ($($name:ident),+ $(,)?) => {
@@ -64,6 +67,7 @@ scenarios!(
     subagent_controls,
     todo_write,
     todos,
+    tool_images,
     ultracode,
     withdraw_prompt,
     withdraw_steer,
@@ -338,6 +342,20 @@ fn each_scenario_shows_what_it_was_recorded_for() {
         }
 
         match transcript.scenario.as_str() {
+            "tool_images" => {
+                // The agent reads it, and then its Subagent.
+                let returned = returned_images(&events);
+                let [(None, own, _), (Some(_), of_subagent, _)] = &returned[..] else {
+                    panic!("{name}: {returned:?}");
+                };
+                assert_eq!(
+                    (&own[..], &of_subagent[..]),
+                    (&[RED_PNG][..], &[RED_PNG][..])
+                );
+                for (_, _, result) in &returned {
+                    assert!(!result.contains("iVBOR"), "{name}: {result}");
+                }
+            }
             "streaming" => {
                 assert!(
                     has(|k| matches!(k, EventKind::ReasoningDelta { .. })),

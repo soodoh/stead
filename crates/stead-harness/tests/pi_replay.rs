@@ -15,9 +15,12 @@ use stead_harness::event::{
 use stead_harness::launch::HeadlessSession;
 use stead_harness::pi::PiAdapter;
 
-use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
+use replay::{
+    Fixtures, RED_PNG, Record, Writes, assistant_text, echoes_by_turn, outcomes, returned_images,
+    withdrawals,
+};
 
-const SCENARIOS: [&str; 14] = [
+const SCENARIOS: [&str; 15] = [
     "dialogs",
     "interrupt",
     "interrupt_compacting",
@@ -28,6 +31,7 @@ const SCENARIOS: [&str; 14] = [
     "sessions",
     "steer",
     "streaming",
+    "tool_images",
     "withdraw_all_at_once",
     "withdraw_compacting",
     "withdraw_steer",
@@ -179,6 +183,16 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     });
                     assert!(ended, "{name}: no call {expected:?}");
                 }
+            }
+            "tool_images" => {
+                // pi has the image in the result twice.
+                let returned = returned_images(&events);
+                let [(None, images, result)] = &returned[..] else {
+                    panic!("{name}: {returned:?}");
+                };
+                assert_eq!(images, &[RED_PNG], "{name}");
+                assert!(result.contains("structuredContent"), "{name}: {result}");
+                assert!(!result.contains("iVBOR"), "{name}: {result}");
             }
             "steer" => {
                 // One Turn takes the prompt and both messages sent while it ran.

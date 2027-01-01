@@ -372,8 +372,9 @@ pub enum ItemKind {
         /// The text so far.
         text: String,
     },
-    /// A tool the agent called. Its output streams by [`Patch::AppendOutput`], and its
-    /// status changes by [`Patch::SetStatus`].
+    /// A tool the agent called. Its output streams by [`Patch::AppendOutput`], the files it
+    /// returned come by [`Patch::AddAttachments`], and its status changes by
+    /// [`Patch::SetStatus`].
     ToolCall {
         /// The Harness's id for the call.
         call_id: ToolCallId,
@@ -387,6 +388,14 @@ pub enum ItemKind {
         title: String,
         /// The output so far.
         output: String,
+        /// The files it returned, such as screenshots, in the Harness's order. Omitted on the wire
+        /// when there are none, as in every older entry.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(
+            feature = "ts",
+            ts(optional = nullable, as = "Option<Vec<ToolAttachment>>")
+        )]
+        attachments: Vec<ToolAttachment>,
         /// Where the call has got to.
         status: ItemStatus,
     },
@@ -650,8 +659,8 @@ pub enum SteadReasonKind {
     Unknown(String),
 }
 
-/// An Attachment that Steady stores, for a message or a Draft. It says enough to show the file
-/// without having it.
+/// An Attachment that Steady stores, for a message, a Draft or a tool call. It says enough to show
+/// the file without having it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct StoredAttachment {
@@ -701,6 +710,33 @@ impl Attachment {
         match self {
             Self::Content(stored) => Some(stored),
             Self::Path { .. } => None,
+        }
+    }
+}
+
+/// A file that a tool returned.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolAttachment {
+    /// One that Steady stores.
+    Content(StoredAttachment),
+    /// One that Steady doesn't store, because it is larger than
+    /// [`MAX_ATTACHMENT_LEN`](crate::request::MAX_ATTACHMENT_LEN) or couldn't be written.
+    LeftOut {
+        /// What the file held, as in [`StoredAttachment::media_type`].
+        media_type: String,
+        /// The file's size in bytes.
+        size: u64,
+    },
+}
+
+impl ToolAttachment {
+    /// The file, if Steady stores it.
+    pub fn stored(&self) -> Option<&StoredAttachment> {
+        match self {
+            Self::Content(stored) => Some(stored),
+            Self::LeftOut { .. } => None,
         }
     }
 }
@@ -895,6 +931,11 @@ pub enum Patch {
         /// The output to append.
         output: String,
     },
+    /// Adds files that a tool call returned, after those it has.
+    AddAttachments {
+        /// The files to add.
+        attachments: Vec<ToolAttachment>,
+    },
     /// Sets the status of a tool call or a Subagent.
     SetStatus {
         /// The new status.
@@ -964,6 +1005,7 @@ impl Patch {
     const NAMES: &[&str] = &[
         "append_text",
         "append_output",
+        "add_attachments",
         "set_status",
         "set_plan",
         "set_todos",

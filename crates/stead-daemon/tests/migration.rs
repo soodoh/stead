@@ -2800,3 +2800,48 @@ fn a_post_cutoff_t3_thread_does_not_wait_for_a_session_being_written() {
         ]
     );
 }
+
+#[test]
+fn the_images_that_tools_returned_come_along_but_not_in_a_dry_run() {
+    let world = World::new();
+    let repo = world.repo("app");
+    let input = json!({"file_path": "a.png"});
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Read", "input": input});
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAAA",
+    }});
+    let result = json!({
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [image]}],
+    });
+    let records = [
+        user("u-1", 0, "Look"),
+        assistant("a-1", 1, "tool_use", call),
+        record("user", "r-1", 2, result),
+        says("a-2", 3, "Seen"),
+    ];
+    world.claude(FIRST, &repo, &records);
+    let steady = world.start();
+    let stored = || {
+        let files = fs::read_dir(world.home.paths().data.join("attachments"));
+        files.map_or(0, Iterator::count)
+    };
+    steady.run(&["claude"], false, true);
+    assert_eq!(stored(), 0);
+
+    steady.run(&["claude"], false, false);
+    let items = steady.items(&steady.only_thread());
+    let returned = items.iter().find_map(|item| match &item.kind {
+        ItemKind::ToolCall {
+            output,
+            attachments,
+            ..
+        } => Some((output.as_str(), attachments)),
+        _ => None,
+    });
+    let (output, images) = returned.expect("the call came along");
+    assert_eq!(output, "");
+    let image = images[0].stored().expect("it is stored");
+    assert_eq!((image.media_type.as_str(), image.size), ("image/png", 12));
+    assert_eq!(stored(), 1);
+}

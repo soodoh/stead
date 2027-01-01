@@ -684,7 +684,8 @@ fn assert_tells_the_command(events: &[SessionEvent]) {
     assert_eq!(call.1, ToolKind::Command);
     assert!(events.iter().any(|SessionEvent { event, .. }| matches!(
         &event.kind,
-        EventKind::ToolCallFinished { call_id, status: ToolCallStatus::Completed, result }
+        EventKind::ToolCallFinished { call_id, status: ToolCallStatus::Completed, result, images: Vec::new(),
+}
             if *call_id == call.0 && *result == Some(json!("notes.txt"))
     )));
 }

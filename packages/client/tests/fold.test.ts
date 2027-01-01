@@ -16,6 +16,7 @@ import type {
 	Resolution,
 	Todo,
 	TodoStatus,
+	ToolAttachment,
 	ToolKind,
 	TurnOutcome,
 } from "../src/generated/protocol.ts";
@@ -219,6 +220,41 @@ describe("fold (worked examples)", () => {
 				"call",
 				toolCall("running 3 tests\ntest result: ok\n", "completed"),
 			),
+		]);
+	});
+
+	test("a tool call gains the files it returned", () => {
+		const screenshot: ToolAttachment = {
+			type: "content",
+			content_ref: "blob-1",
+			name: "image.png",
+			media_type: "image/png",
+			size: 348_160,
+		};
+		const leftOut: ToolAttachment = {
+			type: "left_out",
+			media_type: "image/png",
+			size: 11_534_336,
+		};
+		const add = (...attachments: ToolAttachment[]): Patch => ({
+			type: "add_attachments",
+			attachments,
+		});
+		const items = foldBodies([
+			createBody(makeItem("call", toolCall("", "in_progress"))),
+			createBody(makeItem("say", assistant("Hi"))),
+			patchBody("call", add()),
+			patchBody("call", add(screenshot)),
+			patchBody("call", add(leftOut)),
+			patchBody("say", add(screenshot)),
+		]);
+
+		expect(items).toEqual([
+			makeItem("call", {
+				...toolCall("", "in_progress"),
+				attachments: [screenshot, leftOut],
+			}),
+			makeItem("say", assistant("Hi")),
 		]);
 	});
 
@@ -1098,6 +1134,20 @@ function genTodos(rng: Rng): Todo[] {
 	}));
 }
 
+function genToolAttachments(rng: Rng): ToolAttachment[] {
+	return Array.from({ length: rng.int(0, 3) }, () =>
+		rng.bool()
+			? { type: "left_out", media_type: "image/png", size: rng.int(0, 99) }
+			: {
+					type: "content",
+					content_ref: rng.text(),
+					name: rng.text(),
+					media_type: "image/png",
+					size: rng.int(0, 99),
+				},
+	);
+}
+
 function genItem(rng: Rng): Item {
 	const common = {
 		turn_id: rng.optional(() => rng.text()),
@@ -1158,6 +1208,7 @@ function genItem(rng: Rng): Item {
 			return makeItem(id, { type: "reasoning", text: rng.text() }, common);
 		case 5: {
 			const command = rng.text();
+			const attachments = genToolAttachments(rng);
 			return makeItem(
 				id,
 				{
@@ -1168,6 +1219,7 @@ function genItem(rng: Rng): Item {
 					input: { command },
 					title: command,
 					output: rng.text(),
+					...(attachments.length > 0 ? { attachments } : {}),
 					status: rng.pick(STATUSES),
 				},
 				common,
@@ -1207,7 +1259,9 @@ function genItem(rng: Rng): Item {
 }
 
 function genPatch(rng: Rng): Patch {
-	switch (rng.int(0, 12)) {
+	switch (rng.int(0, 13)) {
+		case 13:
+			return { type: "add_attachments", attachments: genToolAttachments(rng) };
 		case 12:
 			return { type: "withdraw" };
 		case 0:

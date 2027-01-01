@@ -24,9 +24,11 @@ import type {
 	QuestionPrompt,
 	Resolution,
 	SteadReason,
+	StoredAttachment,
 	ThreadRelation,
 	Todo,
 	TodoStatus,
+	ToolAttachment,
 	ToolKind,
 	TurnCause,
 	TurnOutcome,
@@ -203,7 +205,7 @@ function decodeImageDimensions(value: unknown): ImageDimensions | undefined {
 
 function decodeStoredAttachment(
 	value: Record<string, unknown>,
-): Attachment | undefined {
+): ({ type: "content" } & StoredAttachment) | undefined {
 	const dimensions = decodeOptional(value.dimensions, decodeImageDimensions);
 	if (
 		typeof value.content_ref !== "string" ||
@@ -235,6 +237,27 @@ function decodeAttachment(value: unknown): Attachment | undefined {
 				: undefined;
 		case "content":
 			return decodeStoredAttachment(value);
+		default:
+			return undefined;
+	}
+}
+
+function decodeToolAttachment(value: unknown): ToolAttachment | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	switch (value.type) {
+		case "content":
+			return decodeStoredAttachment(value);
+		case "left_out":
+			return typeof value.media_type === "string" &&
+				isNonNegativeSafeInt(value.size)
+				? {
+						type: "left_out",
+						media_type: value.media_type,
+						size: value.size,
+					}
+				: undefined;
 		default:
 			return undefined;
 	}
@@ -606,7 +629,11 @@ export function decodeItem(value: unknown): Item | undefined {
 				? { ...common, type: "reasoning", text: value.text }
 				: undefined;
 		case "tool_call": {
+			const attachments = decodeOptional(value.attachments, (raw) =>
+				decodeArray(raw, decodeToolAttachment),
+			);
 			if (
+				!attachments.ok ||
 				typeof value.call_id !== "string" ||
 				typeof value.tool_name !== "string" ||
 				!isOneOf(TOOL_KINDS, value.tool_kind) ||
@@ -627,6 +654,9 @@ export function decodeItem(value: unknown): Item | undefined {
 				input: cloneJson(value.input),
 				title: value.title,
 				output: value.output,
+				...(attachments.value !== undefined && attachments.value.length > 0
+					? { attachments: attachments.value }
+					: {}),
 				status: value.status,
 			};
 		}
@@ -869,6 +899,12 @@ export function decodePatch(value: unknown): Patch | undefined {
 			return typeof value.output === "string"
 				? { type: "append_output", output: value.output }
 				: undefined;
+		case "add_attachments": {
+			const attachments = decodeArray(value.attachments, decodeToolAttachment);
+			return attachments !== undefined
+				? { type: "add_attachments", attachments }
+				: undefined;
+		}
 		case "set_status":
 			return isOneOf(ITEM_STATUSES, value.status)
 				? { type: "set_status", status: value.status }

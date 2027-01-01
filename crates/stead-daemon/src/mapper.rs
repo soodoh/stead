@@ -30,7 +30,7 @@ use stead_harness::{
     HarnessCommandKind as LiveCommandKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel,
     PlanContent, ReasoningId, SessionEvent, SubagentOutcome, SubagentScope, SwitchCause,
     TodoItem as HarnessTodoItem, TodoStatus as HarnessTodoStatus, ToolCallId, ToolCallStatus,
-    ToolKind, TurnCause as HarnessTurnCause, TurnOutcome, WithdrawalOutcome,
+    ToolKind, TurnCause as HarnessTurnCause, TurnOutcome, WithdrawalOutcome, strip_image_data,
 };
 use stead_protocol::thread::{
     self as wire_thread, AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind,
@@ -41,12 +41,14 @@ use stead_protocol::thread_log::{
     self as log, ApprovalAnswer, ApprovalDecision, ApprovalOptionId, ChoiceId, EntryBody,
     HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason, Item, ItemId, ItemKind,
     ItemStatus, MessageSender, Origin, Patch, PromptDefault, PromptId, QuestionAnswer,
-    QuestionChoice, QuestionPrompt, Resolution, SubagentId, Todo, TodoStatus, TurnCause, TurnId,
+    QuestionChoice, QuestionPrompt, Resolution, SubagentId, Todo, TodoStatus, ToolAttachment,
+    TurnCause, TurnId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
 use self::options::ModelChangeKind;
 pub use self::options::{AskedOption, ModelOptionsUpdate, OptionsState};
+use crate::attachments::ToolImages;
 use crate::harnesses::adapter::wire_access_level;
 use crate::notifications::StillRunning;
 use crate::notifications::turns::GRACE;
@@ -241,6 +243,13 @@ fn is_background_agent(entry: &BackgroundWork) -> bool {
         entry.kind,
         BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
     )
+}
+
+/// `json` without the data of the images that some adapters leave in what they report.
+fn without_image_data(json: &Value) -> Value {
+    let mut json = json.clone();
+    strip_image_data(&mut json);
+    json
 }
 
 fn default_tool_kind() -> log::ToolKind {
@@ -1437,11 +1446,24 @@ impl MappingState {
     }
 }
 
-/// Maps one Harness event. `new_id` supplies the Turn, item and Subagent ids Steady assigns.
+/// Maps one Harness event, other than a tool's result that had images. `new_id` supplies the Turn,
+/// item and Subagent ids Steady assigns.
 pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Ulid) -> Mapped {
+    map_event_with_images(state, event, &[], new_id)
+}
+
+/// Maps one Harness event. `images` is what became of the images it had, if it is a tool's result:
+/// [`store_tool_images`](crate::attachments::AttachmentFiles::store_tool_images) took them out.
+pub fn map_event_with_images(
+    state: MappingState,
+    event: &Event,
+    images: &[ToolAttachment],
+    new_id: impl FnMut() -> Ulid,
+) -> Mapped {
     let mut mapper = Mapper {
         state,
         event,
+        images,
         origin: Origin::Live,
         new_id,
         entries: Vec::new(),
@@ -1489,16 +1511,25 @@ pub fn notice(
 /// any log entries. Pending accepted messages and interrupt state on `state` are left untouched,
 /// any `TurnFinished` arriving while no Turn is open is dropped, a `UserMessage` or assistant
 /// activity without `TurnStarted` opens a Turn, `SessionSwitched` is ignored, and any Turn or
-/// item left open at the end of the batch is settled so the Thread never stays working.
+/// item left open at the end of the batch is settled so the Thread never stays working. `images`
+/// is what became of the images that the events had.
 pub fn map_external_events(
     state: MappingState,
     events: &[SessionEvent],
+    images: &ToolImages,
     fallback_time: Timestamp,
     mut new_id: impl FnMut() -> Ulid,
 ) -> ExternalMapped {
     let marker_id = ItemId::new(new_id().to_string());
     let session_index = state.session_index;
-    let mut mapped = map_stored_events(state, events, Origin::External, fallback_time, new_id);
+    let mut mapped = map_stored_events(
+        state,
+        events,
+        images,
+        Origin::External,
+        fallback_time,
+        new_id,
+    );
     if !mapped.entries.is_empty() {
         let marker = Item {
             id: marker_id,
@@ -1529,15 +1560,24 @@ pub fn map_external_events(
 pub fn map_migrated_events(
     state: MappingState,
     events: &[SessionEvent],
+    images: &ToolImages,
     fallback_time: Timestamp,
     new_id: impl FnMut() -> Ulid,
 ) -> ExternalMapped {
-    map_stored_events(state, events, Origin::Migrated, fallback_time, new_id)
+    map_stored_events(
+        state,
+        events,
+        images,
+        Origin::Migrated,
+        fallback_time,
+        new_id,
+    )
 }
 
 fn map_stored_events(
     mut state: MappingState,
     events: &[SessionEvent],
+    images: &ToolImages,
     origin: Origin,
     fallback_time: Timestamp,
     mut new_id: impl FnMut() -> Ulid,
@@ -1556,7 +1596,7 @@ fn map_stored_events(
     let mut entries = Vec::new();
     let mut last_anchor = None;
 
-    for session_event in events {
+    for (at, session_event) in events.iter().enumerate() {
         let event = &session_event.event;
         if event.scope.is_none()
             && let Some(anchor) = &event.anchor
@@ -1570,6 +1610,7 @@ fn map_stored_events(
         let mut mapper = Mapper {
             state: ext_state,
             event,
+            images: images.of(at),
             origin,
             new_id: &mut new_id,
             entries: Vec::new(),
@@ -1601,6 +1642,7 @@ fn map_stored_events(
         let mut mapper = Mapper {
             state: ext_state,
             event: &dummy,
+            images: &[],
             origin,
             new_id: &mut new_id,
             entries: Vec::new(),
@@ -1652,6 +1694,7 @@ pub fn process_ended(
         event: &Event::new(EventKind::TurnStarted {
             cause: HarnessTurnCause::Message,
         }),
+        images: &[],
         origin: Origin::Live,
         new_id,
         entries: Vec::new(),
@@ -1671,6 +1714,8 @@ pub fn process_ended(
 struct Mapper<'a, F> {
     state: MappingState,
     event: &'a Event,
+    /// The images that the event had.
+    images: &'a [ToolAttachment],
     origin: Origin,
     new_id: F,
     entries: Vec<MappedEntry>,
@@ -1794,6 +1839,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     input: input.clone(),
                     title: title.clone(),
                     output: String::new(),
+                    attachments: Vec::new(),
                     status: ItemStatus::InProgress,
                 });
                 let open = OpenToolCall {
@@ -1814,24 +1860,34 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 call_id,
                 status,
                 result,
+                ..
             } => {
                 if let Some(mut open) = self.state.tool_calls.remove(call_id) {
+                    if !self.images.is_empty() {
+                        let attachments = self.images.to_vec();
+                        let item_id = open.item_id.clone();
+                        self.patch(item_id, Patch::AddAttachments { attachments });
+                    }
                     // The log keeps a call's result as its output, which streaming has
-                    // already filled.
-                    if !open.has_output
+                    // already filled. Images without a text are no output.
+                    let is_told = open.has_output || !self.images.is_empty();
+                    if !is_told
                         && let Some(result) = result
                         && !result.is_null()
                     {
                         let patch = match result {
                             Value::String(text) => open.append(text),
-                            other => open.append(&other.to_string()),
+                            other => open.append(&without_image_data(other).to_string()),
                         };
                         self.push_if_any(patch);
                     } else if let Some(result) = result
                         && *status != ToolCallStatus::Completed
                     {
                         // It may say why the call failed, which the streamed output may not.
-                        tracing::debug!(%result, "left a failed tool call's result out of the log");
+                        tracing::debug!(
+                            result = %without_image_data(result),
+                            "left a failed tool call's result out of the log"
+                        );
                     }
                     let status = match status {
                         ToolCallStatus::Completed => ItemStatus::Completed,
@@ -2126,7 +2182,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::Unrecognized { wire_type, raw } => {
                 self.state.unrecognized += 1;
                 tracing::warn!(?wire_type, "unrecognized Harness message");
-                tracing::debug!(%raw, "the unrecognized Harness message");
+                tracing::debug!(raw = %without_image_data(raw), "the unrecognized Harness message");
             }
             EventKind::SteerWithdrawalFinished { steer, outcome } => {
                 self.updates.withdrawal_settled = true;

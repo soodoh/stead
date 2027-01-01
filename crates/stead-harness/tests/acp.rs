@@ -1442,6 +1442,7 @@ fn call_finished(id: &str, status: ToolCallStatus, result: Option<Value>) -> Eve
         call_id: ToolCallId::new(id),
         status,
         result,
+        images: Vec::new(),
     })
 }
 
@@ -4835,6 +4836,7 @@ fn child_sessions_scope_events_gate_stop_subagent_and_survive_restarts() {
                 call_id: ToolCallId::new("cc-1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             })
             .with_scope(scope1.clone()),
             Event::new(EventKind::SubagentFinished {

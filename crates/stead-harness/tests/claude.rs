@@ -19,8 +19,8 @@ use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
-    WithdrawalOutcome,
+    SubagentScope, SwitchCause, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchProfile, OutputError, ProbeKind, ProbeLaunchRequest,
@@ -783,6 +783,7 @@ fn full_turn_events() -> Vec<Event> {
                 call_id: ToolCallId::new("toolu_2"),
                 status: ToolCallStatus::Failed,
                 result: Some(json!("No such file.")),
+                images: Vec::new(),
             },
             "u-read",
         ),
@@ -798,6 +799,7 @@ fn full_turn_events() -> Vec<Event> {
                 call_id: ToolCallId::new("toolu_1"),
                 status: ToolCallStatus::Completed,
                 result: Some(json!([{"type": "text", "text": "one"}])),
+                images: Vec::new(),
             },
             "u-bash",
         ),
@@ -1058,11 +1060,65 @@ fn subagent_activity_carries_its_scope_and_never_starts_a_turn() {
                 call_id: ToolCallId::new("toolu_s"),
                 status: ToolCallStatus::Completed,
                 result: Some(json!("")),
+                images: Vec::new(),
             })
             .with_scope(scope())
             .with_anchor(Anchor::claude_uuid("s-2")),
         ]
     );
+}
+
+#[test]
+fn a_tools_images_come_apart_from_its_result() {
+    let image = |media_type: &str, data: &str| {
+        json!({"type": "image", "source": {
+            "type": "base64", "media_type": media_type, "data": data,
+        }})
+    };
+    let content = json!([
+        image("image/png", "iVBORw=="),
+        {"type": "text", "text": "Two pages"},
+        image("image/jpeg", "/9j/"),
+        // Not base64.
+        image("image/png", "?"),
+    ]);
+    let left = |media_type: &str| {
+        json!({"type": "image", "source": {
+            "type": "base64", "media_type": media_type,
+        }})
+    };
+    let result = json!([
+        left("image/png"),
+        {"type": "text", "text": "Two pages"},
+        left("image/jpeg"),
+        left("image/png"),
+    ]);
+    // A Subagent's tools return them in the same way.
+    for scope in [None, Some("toolu_agent")] {
+        let mut adapter = ready();
+        let mut line = tool_result("u-1", "toolu_1", content.clone(), false);
+        line["parent_tool_use_id"] = json!(scope);
+        feed(&mut adapter, &[line]);
+        let finished = events(&mut adapter)
+            .into_iter()
+            .find(|event| matches!(event.kind, EventKind::ToolCallFinished { .. }));
+        let mut expected = Event::new(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("toolu_1"),
+            status: ToolCallStatus::Completed,
+            result: Some(result.clone()),
+            images: vec![
+                ToolImage {
+                    data: b"\x89PNG".to_vec(),
+                },
+                ToolImage {
+                    data: b"\xff\xd8\xff".to_vec(),
+                },
+            ],
+        })
+        .with_anchor(Anchor::claude_uuid("u-1"));
+        expected.scope = scope.map(SubagentScope::new);
+        assert_eq!(finished, Some(expected));
+    }
 }
 
 #[test]
@@ -1143,6 +1199,7 @@ fn a_turn_that_ends_without_a_tools_result_fails_the_call() {
                 call_id: ToolCallId::new("toolu_1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             }),
             turn_finished(TurnOutcome::Interrupted),
         ]
@@ -1332,6 +1389,7 @@ fn output_ending_mid_turn_settles_everything_still_open() {
                 call_id: ToolCallId::new("toolu_1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             }),
             turn_finished(TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned()

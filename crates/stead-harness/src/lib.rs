@@ -82,7 +82,7 @@ pub use event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
     Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId,
     NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
-    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
     TurnOutcome, WithdrawalOutcome,
 };
 pub use gemini::GeminiReader;
@@ -105,4 +105,5 @@ pub use request::{
     QuestionDefault, QuestionId, QuestionOption, RequestId, check_answers,
 };
 pub use time::Timestamp;
+pub use tool_output::strip_image_data;
 pub use version_notice::{SessionVersionNotice, UntestedHarnessNotice};

@@ -24,7 +24,8 @@ use crate::codec::{MAX_FRAME_LEN, json_len};
 
 /// The most bytes an item takes as JSON when it is written to a Thread log. The 4 KiB below
 /// [`MAX_FRAME_LEN`] leave room for the frame around the item, and for what later patches add
-/// to it: its Turn, its anchor, a Rewind and the last [`CUT_MARKER`].
+/// to it: its Turn, its anchor, a Rewind, a few files that a tool returned and the last
+/// [`CUT_MARKER`]. With more files than that, the item is cut when it is sent.
 pub const MAX_ITEM_LEN: usize = MAX_FRAME_LEN - 4 * 1024;
 
 /// The most bytes an item or entry takes as JSON when it is sent. The 1 KiB below

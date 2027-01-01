@@ -484,6 +484,7 @@ impl Mapper {
                 call_id,
                 status,
                 result,
+                images: Vec::new(),
             },
         );
     }

@@ -428,6 +428,7 @@ fn indexes_completed_items_subagents_and_inputs_while_excluding_output_and_reaso
             input: json!({ "command": "pending_tool_input_needle" }),
             title: "pending".to_owned(),
             output: String::new(),
+            attachments: Vec::new(),
             status: ItemStatus::InProgress,
         },
     );

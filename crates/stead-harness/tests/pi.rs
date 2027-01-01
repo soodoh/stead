@@ -12,8 +12,8 @@ use stead_harness::capabilities::{AccessLevel, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Cost, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel,
-    ReasoningId, SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
-    WithdrawalOutcome,
+    ReasoningId, SwitchCause, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
@@ -948,6 +948,41 @@ fn a_message_whose_entry_is_never_named_goes_on_without_an_anchor() {
 }
 
 #[test]
+fn a_tools_images_come_apart_from_its_result() {
+    let mut adapter = in_turn();
+    let image = json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"});
+    let result = json!({
+        "content": [{"type": "text", "text": "Read image file"}, image],
+        // What an extension keeps of an MCP server's answer.
+        "details": {"raw": {"content": [image]}, "data": "kept"},
+    });
+    feed(
+        &mut adapter,
+        &[
+            json!({"type": "tool_execution_start", "toolCallId": "a", "toolName": "read",
+                "args": {"path": "shot.png"}}),
+            json!({"type": "tool_execution_end", "toolCallId": "a", "result": result,
+                "isError": false}),
+        ],
+    );
+    let left = json!({"type": "image", "mimeType": "image/png"});
+    assert_eq!(
+        events(&mut adapter).pop().unwrap(),
+        event(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("a"),
+            status: ToolCallStatus::Completed,
+            result: Some(json!({
+                "content": [{"type": "text", "text": "Read image file"}, left],
+                "details": {"raw": {"content": [left]}, "data": "kept"},
+            })),
+            images: vec![ToolImage {
+                data: b"\x89PNG".to_vec(),
+            }],
+        })
+    );
+}
+
+#[test]
 fn tool_calls_are_anchored_at_their_message_and_stream_what_is_new() {
     let mut adapter = in_turn();
     let calls = json!([{"type": "toolCall", "id": "a", "name": "bash", "arguments": {}}]);
@@ -993,6 +1028,7 @@ fn tool_calls_are_anchored_at_their_message_and_stream_what_is_new() {
             call_id: ToolCallId::new(id),
             status,
             result: Some(result),
+            images: Vec::new(),
         })
     };
     let command = json!({"command": "make\nmake test"});
@@ -3342,6 +3378,7 @@ fn the_end_of_the_output_settles_everything_open() {
                     call_id: ToolCallId::new("a"),
                     status: ToolCallStatus::Failed,
                     result: None,
+                    images: Vec::new(),
                 }
             ),
             at(

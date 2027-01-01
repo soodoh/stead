@@ -871,8 +871,10 @@ impl RequestHandler for SteadyCore {
                     dry_run,
                 };
                 let projects = self.projects.clone();
-                self.begun
-                    .begin(id, move || migration::run(&projects, key, &request, now));
+                let files = Arc::clone(&self.attachment_files);
+                self.begun.begin(id, move || {
+                    migration::run(&projects, &files, key, &request, now)
+                });
                 None
             }
             RequestBody::ThreadCreate { .. } => {
@@ -1075,6 +1077,7 @@ impl RequestHandler for SteadyCore {
                 .failure
                 .check(catch_up::check_thread(
                     &self.database,
+                    &self.attachment_files,
                     &self.profiles,
                     &self.clock,
                     thread_id,
@@ -1104,6 +1107,7 @@ impl SteadyCore {
         now: Timestamp,
     ) {
         let database = Arc::clone(&self.database);
+        let files = Arc::clone(&self.attachment_files);
         let profiles = self.profiles.clone();
         let clock = Arc::clone(&self.clock);
         let upgrader = Arc::clone(&self.upgrader);
@@ -1111,7 +1115,7 @@ impl SteadyCore {
         self.begun.begin(id, move || {
             let _under_way = clones.begin(key);
             threads::rewind_with_files(
-                &database, &thread_id, &point, key, &profiles, &clock, &upgrader, now,
+                &database, &files, &thread_id, &point, key, &profiles, &clock, &upgrader, now,
             )
         });
     }
@@ -1271,6 +1275,7 @@ impl ThreadLogSource for SteadyCore {
     fn thread_log_head(&mut self, thread_id: &ThreadId) -> Option<ThreadLogHead> {
         self.failure.check(catch_up::check_thread(
             &self.database,
+            &self.attachment_files,
             &self.profiles,
             &self.clock,
             thread_id,

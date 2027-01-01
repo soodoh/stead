@@ -807,6 +807,7 @@ fn selecting_a_search_hit_opens_the_thread_and_reveals_the_matching_item() {
                 title: "Check retry policy".to_owned(),
                 input: json!({ "cmd": "rg backoff" }),
                 output: "retry_backoff_ms=500".to_owned(),
+                attachments: Vec::new(),
                 status: ItemStatus::Completed,
             },
         ),
