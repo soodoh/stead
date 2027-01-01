@@ -73,10 +73,24 @@ function checkByteLen(byteLength: number): void {
 	}
 }
 
-function checkTextLen(text: string): void {
+/**
+ * Whether `text` takes more than `maxBytes` bytes as UTF-8, avoiding encoding when its
+ * UTF-16 length alone proves it fits or exceeds the limit.
+ */
+export function textExceedsByteLen(text: string, maxBytes: number): boolean {
 	// Every UTF-16 code unit encodes to between 1 and 3 UTF-8 bytes (a surrogate pair
-	// is 2 code units -> 4 bytes = 2 bytes/code unit), so short strings need no encoding.
-	if (text.length * 3 <= MAX_FRAME_LEN) {
+	// is 2 code units -> 4 bytes = 2 bytes/code unit).
+	if (text.length * 3 <= maxBytes) {
+		return false;
+	}
+	if (text.length > maxBytes) {
+		return true;
+	}
+	return textEncoder.encode(text).byteLength > maxBytes;
+}
+
+function checkTextLen(text: string): void {
+	if (!textExceedsByteLen(text, MAX_FRAME_LEN)) {
 		return;
 	}
 	checkByteLen(textEncoder.encode(text).byteLength);
