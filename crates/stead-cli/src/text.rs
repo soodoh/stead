@@ -73,6 +73,47 @@ pub(crate) fn counted(count: usize, one: &str) -> String {
     format!("{count} {one}{ending}")
 }
 
+/// A file size in binary units, such as `10 B`, `340 KB`, `1.5 MB` or `11 MB`.
+pub(crate) fn byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        return format!("{bytes} B");
+    }
+    let kb = (u128::from(bytes) + 512) / u128::from(KIB);
+    if bytes < MIB && kb < 1024 {
+        return format!("{kb} KB");
+    }
+    let tenths = (u128::from(bytes) * 10 + u128::from(MIB / 2)) / u128::from(MIB);
+    if tenths.is_multiple_of(10) {
+        format!("{} MB", tenths / 10)
+    } else {
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    }
+}
+
+/// A short user-facing label for a media type, such as `PNG`, `PDF`, `text` or `binary`.
+pub(crate) fn media_type_label(media_type: &str) -> String {
+    let base = media_type.split(';').next().unwrap_or(media_type).trim();
+    match base {
+        "image/png" => "PNG".to_owned(),
+        "image/jpeg" => "JPEG".to_owned(),
+        "image/gif" => "GIF".to_owned(),
+        "image/webp" => "WEBP".to_owned(),
+        "image/tiff" => "TIFF".to_owned(),
+        "image/avif" => "AVIF".to_owned(),
+        "image/heic" => "HEIC".to_owned(),
+        "image/bmp" => "BMP".to_owned(),
+        "image/svg+xml" => "SVG".to_owned(),
+        "application/pdf" => "PDF".to_owned(),
+        "text/plain" => "text".to_owned(),
+        "text/markdown" => "Markdown".to_owned(),
+        "application/json" => "JSON".to_owned(),
+        "application/octet-stream" => "binary".to_owned(),
+        other => one_line(other),
+    }
+}
+
 /// The name of an item's kind, in words.
 pub(crate) fn kind_name(kind: &ItemKind) -> String {
     match serde_json::to_value(kind) {
@@ -367,7 +408,9 @@ fn is_cjk_punctuation(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{duration, exact, is_url, truncate, truncate_start, urls, wrap};
+    use super::{
+        byte_size, duration, exact, is_url, media_type_label, truncate, truncate_start, urls, wrap,
+    };
 
     #[test]
     fn urls_leave_out_the_punctuation_around_them() {
@@ -501,5 +544,31 @@ mod tests {
         assert_eq!(truncate_start("src/lib.rs", 7), "…lib.rs");
         assert_eq!(truncate_start("日本語", 4), "…語");
         assert_eq!(truncate_start("any", 0), "");
+    }
+
+    #[test]
+    fn byte_size_uses_binary_units_with_clean_rounding() {
+        assert_eq!(byte_size(0), "0 B");
+        assert_eq!(byte_size(10), "10 B");
+        assert_eq!(byte_size(1023), "1023 B");
+        assert_eq!(byte_size(1024), "1 KB");
+        assert_eq!(byte_size(51_200), "50 KB");
+        assert_eq!(byte_size(348_160), "340 KB");
+        assert_eq!(byte_size(1_048_575), "1 MB");
+        assert_eq!(byte_size(1_048_576), "1 MB");
+        assert_eq!(byte_size(1_572_864), "1.5 MB");
+        assert_eq!(byte_size(10_485_760), "10 MB");
+        assert_eq!(byte_size(11_534_336), "11 MB");
+    }
+
+    #[test]
+    fn media_type_label_formats_known_and_unknown_types() {
+        assert_eq!(media_type_label("image/png"), "PNG");
+        assert_eq!(media_type_label("image/jpeg; charset=utf-8"), "JPEG");
+        assert_eq!(media_type_label("image/svg+xml"), "SVG");
+        assert_eq!(media_type_label("application/pdf"), "PDF");
+        assert_eq!(media_type_label("text/plain"), "text");
+        assert_eq!(media_type_label("application/octet-stream"), "binary");
+        assert_eq!(media_type_label("image/x-icon"), "image/x-icon");
     }
 }

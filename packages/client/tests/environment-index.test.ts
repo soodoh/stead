@@ -1,16 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
 	Client,
+	createInMemoryTransport,
 	type IndexChange,
 	type IndexRecord,
+	type InMemorySteadyEnd,
 	localClientConfig,
 	PROTOCOL_MAJOR,
 } from "../src/index.ts";
 import { ManualClock } from "./manual-clock.ts";
-import {
-	createInMemoryTransport,
-	type InMemorySteadyEnd,
-} from "./memory-transport.ts";
 
 const BUILD = {
 	version: "0.1.0",
