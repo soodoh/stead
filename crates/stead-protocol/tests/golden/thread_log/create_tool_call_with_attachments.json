@@ -1,0 +1,39 @@
+{
+	"seq": 44,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000044",
+			"session_index": 0,
+			"origin": "live",
+			"type": "tool_call",
+			"call_id": "toolu_01SHOT",
+			"tool_name": "mcp__browser__screenshot",
+			"tool_kind": "mcp",
+			"input": {},
+			"title": "mcp__browser__screenshot",
+			"output": "",
+			"attachments": [
+				{
+					"type": "content",
+					"content_ref": "01KCRT0000BLOB000000000003",
+					"name": "image.png",
+					"media_type": "image/png",
+					"size": 348160,
+					"dimensions": {
+						"width": 1512,
+						"height": 982
+					}
+				},
+				{
+					"type": "left_out",
+					"media_type": "image/png",
+					"size": 11534336
+				}
+			],
+			"status": "completed"
+		}
+	}
+}

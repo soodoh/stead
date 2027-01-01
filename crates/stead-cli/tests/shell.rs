@@ -583,7 +583,7 @@ fn the_region_with_the_focus_has_a_heavy_coloured_edge() {
     // The sidebar's border, the conversation's gutter and the composer's border.
     let edges = |driver: &Driver| {
         let buffer = driver.buffer();
-        [(33, 10), (34, 10), (60, 36)].map(|at| {
+        [(33, 10), (34, 10), (60, 34)].map(|at| {
             let cell = &buffer[at];
             (cell.symbol().to_owned(), cell.fg == Color::Cyan)
         })
@@ -1446,6 +1446,7 @@ fn the_needs_you_keys_go_to_the_threads_that_wait_wherever_they_are() {
 #[test]
 fn the_project_keys_step_through_the_projects_from_any_region() {
     let steady = a_busy_steady();
+    answer_create(&steady);
     let mut driver = open(&steady);
     driver.key(alt('5'));
     press(&mut driver, "Half a");
@@ -1467,14 +1468,13 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     prefixed(&mut driver, '(');
     assert_open(&driver, "stead / Harden CI");
 
-    // A Project with nothing to open shows Needs you, and creates nothing.
+    // Inactive Projects come after active ones (blog, stead, empty) and open a new Draft.
     add_project(&steady, "empty");
     driver.wait_for(is_index_change);
     driver.key(alt('L'));
-    driver.key(alt('L'));
-    assert_open(&driver, "empty / Needs you");
-    let is_draft = |body: &RequestBody| matches!(body, RequestBody::ThreadSetDraft { .. });
-    assert!(asked(&steady).iter().all(is_draft), "nothing is created");
+    driver.wait_for(is_response);
+    assert_open(&driver, "empty / New thread");
+    assert!(asked(&steady).contains(&create("/work/empty")));
 }
 
 #[test]
@@ -1924,7 +1924,7 @@ fn the_help_lists_the_keys_of_what_has_the_focus() {
     // It scrolls on to the global keys, and stops at their end.
     driver.resize(Size::new(80, 24));
     assert_hides(&driver, "Go to Tab 9");
-    for _ in 0..60 {
+    for _ in 0..80 {
         driver.key(KeyCode::Down);
     }
     assert_shows(&driver, "Go to Tab 9");
@@ -1947,7 +1947,7 @@ fn the_help_lists_the_keys_of_what_has_the_focus() {
     driver.save_config("keys.conversation.Q = 'next_thread'");
     prefixed(&mut driver, '?');
     assert_shows(&driver, " conversation");
-    assert_shows(&driver, "Fork from the item");
+    assert_shows(&driver, "Write in the composer");
     assert_shows(&driver, "Q");
     assert_hides(&driver, "composer.insert");
     prefixed(&mut driver, '?');
@@ -2010,10 +2010,10 @@ fn the_needs_you_page_folds_its_groups_and_opens_a_thread() {
 fn a_quit_binding_of_two_keys_is_confirmed_by_pressing_it_again() {
     let steady = a_busy_steady();
     let mut driver = open(&steady);
-    driver.save_config("keys.composer.insert.'prefix q' = 'quit_if_empty'");
-    prefixed(&mut driver, 'q');
+    driver.save_config("keys.composer.insert.'prefix y' = 'quit_if_empty'");
+    prefixed(&mut driver, 'y');
     assert!(bottom_bar(&driver).contains("again to quit"));
-    prefixed(&mut driver, 'q');
+    prefixed(&mut driver, 'y');
     assert_eq!(driver.app().exit, Some(Exit::Quit));
 }
 

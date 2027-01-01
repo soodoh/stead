@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/conversation_pane.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │                                              "
 " + New thread                A-n │                                              "
@@ -11,10 +11,10 @@ source: crates/stead-cli/tests/conversation_pane.rs
 "▌  󰷉 Draft · local               │                                              "
 "                                 │                                              "
 "                                 │                                              "
-"                                 │                                              "
-"                                 │                                              "
 "                                 │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 "                                 │ › x                                          "
+"                                 │   claude                                    "
+"                                 │  local   checkout                            "
 "                                 │ connected · idle               C-Space d quit"
 "                                 │── sized by another View ─────────────────────"
 "                                 │$ here                                        "

@@ -1,0 +1,37 @@
+{"type":"session_started","session_id":"01a2d1e0-1d1f-74f5-a0e3-b4eff1829893","harness_version":"0.0.36","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","set_model","set_effort"]}
+{"type":"mode_changed","plan_mode":false}
+{"type":"model_changed","model":"scripted/small","effort":"medium"}
+{"type":"models_changed","models":[{"id":"scripted/small","name":"small (scripted)","effort_levels":["off","minimal","low","medium","high"],"default_effort":"medium"}],"default_model":"scripted/small"}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"TOOLS please"}]}
+{"type":"assistant_message_started","message_id":"message-1"}
+{"type":"assistant_text_delta","message_id":"message-1","delta":"pi v1.10.0\n---\n"}
+{"type":"context_usage","used_tokens":1475,"window_tokens":200000}
+{"type":"commands_changed","commands":[{"name":"compact","kind":"command","description":"Manually compact the session context","argument_hint":"optional custom instructions"},{"name":"autocompact","kind":"command","description":"Toggle automatic context compaction","argument_hint":"on|off|toggle"},{"name":"export","kind":"command","description":"Export session to an HTML file in the session cwd"},{"name":"session","kind":"command","description":"Show session stats (messages, tokens, cost, session file)"},{"name":"name","kind":"command","description":"Set session display name","argument_hint":"<name>"},{"name":"steering","kind":"command","description":"Get/set pi steering message delivery mode (how queued steering messages are delivered)","argument_hint":"(no args to show) all | one-at-a-time"},{"name":"follow-up","kind":"command","description":"Get/set pi follow-up message delivery mode (how queued follow-up messages are delivered)","argument_hint":"(no args to show) all | one-at-a-time"},{"name":"changelog","kind":"command","description":"Show pi changelog"},{"name":"llama","kind":"command","description":"Manage llama.cpp router models","argument_hint":"optional arguments"},{"name":"mcp","kind":"command","description":"Manage MCP servers: sign in, reconnect, enable or disable, and change exposure","argument_hint":"optional arguments"}]}
+{"type":"title_changed","title":"TOOLS please"}
+{"type":"assistant_message_finished","message_id":"message-1"}
+{"type":"reasoning_started","reasoning_id":"message-2"}
+{"type":"reasoning_delta","reasoning_id":"message-2","delta":"I need "}
+{"type":"reasoning_delta","reasoning_id":"message-2","delta":"a tool."}
+{"type":"reasoning_finished","reasoning_id":"message-2"}
+{"type":"assistant_message_started","message_id":"message-3"}
+{"type":"assistant_text_delta","message_id":"message-3","delta":"Running it."}
+{"type":"assistant_message_finished","message_id":"message-3"}
+{"type":"tool_call_started","call_id":"call_1","tool_name":"execute","tool_kind":"command","input":null,"title":"echo one"}
+{"type":"context_usage","used_tokens":1020,"window_tokens":200000}
+{"type":"tool_call_finished","call_id":"call_1","status":"completed","result":[{"type":"terminal","terminalId":"call_1"}]}
+{"type":"context_usage","used_tokens":1021,"window_tokens":200000}
+{"type":"assistant_message_started","message_id":"message-4"}
+{"type":"assistant_text_delta","message_id":"message-4","delta":"The tool "}
+{"type":"assistant_text_delta","message_id":"message-4","delta":"is done."}
+{"type":"context_usage","used_tokens":1215,"window_tokens":200000}
+{"type":"assistant_message_finished","message_id":"message-4"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Reply with ok"}]}
+{"type":"context_usage","used_tokens":1219,"window_tokens":200000}
+{"type":"assistant_message_started","message_id":"message-5"}
+{"type":"assistant_text_delta","message_id":"message-5","delta":"ok"}
+{"type":"context_usage","used_tokens":1410,"window_tokens":200000}
+{"type":"assistant_message_finished","message_id":"message-5"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

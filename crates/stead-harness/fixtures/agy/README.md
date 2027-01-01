@@ -24,11 +24,16 @@ SSE server with no account or credentials. `1.6.4/<scenario>.events.jsonl` pins 
 
 | Scenario    | What it shows                                                                                                    |
 | ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `approvals` | Supervised `run_command` calls: first allowed once, second denied                                                |
 | `fork`      | Latest-Turn `session/fork` in a second process                                                                   |
 | `questions` | 11-question `ask_question` `elicitation/create` form with lexically ordered `qN`/`qN_other` fields               |
 | `steer`     | Second `session/prompt` sent during a running command, returning early `end_turn` for the first prompt           |
+| `streaming` | Two Turns with reasoning, text, `run_command` approval, and per-Turn `turnUsage` counts                          |
 | `subagents` | Starting, messaging and stopping Subagents, one of them after it was killed                                      |
 | `wake`      | Promptless wake after a daemon finishes, emitting `agent_thought_chunk`/`agent_message_chunk` and `usage_update` |
 
 `1.6.4/home/` holds the transcript that agy wrote for the session of `subagents`. Its ids are numbered
 on their own, because the scrubber numbers each file by itself.
+
+`1.6.4/models.txt` holds the piped stdout of `agy models` from `agy` 1.6.4, used by the model-list
+probe parser tests.

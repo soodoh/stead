@@ -11,6 +11,7 @@ use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
+use crate::instructions;
 use crate::reader::SessionEvent;
 
 /// The events of the records, each with the index of the record it came from.
@@ -237,7 +238,14 @@ impl Mapper {
         }
         let mut content = Vec::new();
         if let Some(text) = record.text("content") {
-            content.push(ContentBlock::text(text));
+            let text = if scope.is_none() {
+                instructions::strip_prompt_block_str(text)
+            } else {
+                text
+            };
+            if !text.is_empty() {
+                content.push(ContentBlock::text(text));
+            }
         }
         let attachments = record.data["attachments"].as_array();
         content.extend(attachments.into_iter().flatten().map(attachment));
@@ -429,6 +437,7 @@ impl Mapper {
             call_id,
             status,
             result: output.map(|text| json!(text)),
+            images: Vec::new(),
         };
         self.emit(record, scope, kind);
     }

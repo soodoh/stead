@@ -1,0 +1,124 @@
+{
+	"type": "control_response",
+	"response": {
+		"subtype": "success",
+		"request_id": "stead-models",
+		"response": {
+			"commands": [],
+			"agents": [],
+			"output_style": "default",
+			"available_output_styles": [],
+			"user_output_styles_dir": "/home/user/.claude/output-styles",
+			"models": [
+				{
+					"value": "default",
+					"resolvedModel": "claude-opus-5-5",
+					"displayName": "Default (recommended)",
+					"description": "Use the default model (currently Opus 5.5) \u00b7 $4/$20 per Mtok",
+					"supportsEffort": true,
+					"supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+					"supportsAdaptiveThinking": true,
+					"supportsFastMode": true,
+					"supportsAutoMode": true,
+					"supportsThinkingOff": false
+				},
+				{
+					"value": "opus",
+					"resolvedModel": "claude-opus-5-5",
+					"displayName": "Opus",
+					"description": "Opus 5.5 \u00b7 For complex work and everyday tasks \u00b7 $4/$20 per Mtok",
+					"supportsEffort": true,
+					"supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+					"supportsAdaptiveThinking": true,
+					"supportsFastMode": true,
+					"supportsAutoMode": true,
+					"supportsThinkingOff": false
+				},
+				{
+					"value": "fable",
+					"resolvedModel": "claude-fable-5-2",
+					"displayName": "Fable",
+					"description": "Fable 5.2 \u00b7 For your toughest challenges \u00b7 $8/$40 per Mtok",
+					"supportsEffort": true,
+					"supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+					"supportsAdaptiveThinking": true,
+					"supportsFastMode": true,
+					"supportsAutoMode": true,
+					"supportsThinkingOff": false
+				},
+				{
+					"value": "sonnet",
+					"resolvedModel": "claude-sonnet-5-5",
+					"displayName": "Sonnet",
+					"description": "Sonnet 5.5 \u00b7 Most efficient for simpler tasks \u00b7 $2/$10 per Mtok",
+					"supportsEffort": true,
+					"supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+					"supportsAdaptiveThinking": true,
+					"supportsAutoMode": true,
+					"supportsThinkingOff": false
+				},
+				{
+					"value": "haiku",
+					"resolvedModel": "claude-haiku-5-5",
+					"displayName": "Haiku",
+					"description": "Haiku 5.5 \u00b7 Fastest for quick answers \u00b7 $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+					"supportsEffort": true,
+					"supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+					"supportsAdaptiveThinking": true,
+					"supportsAutoMode": true,
+					"supportsThinkingOff": false
+				},
+				{
+					"value": "claude-haiku-4-5-20251001",
+					"resolvedModel": "claude-haiku-4-5-20251001",
+					"displayName": "Haiku 4.5",
+					"description": "Newer version available \u00b7 select Haiku for Haiku 5.5",
+					"supportsThinkingOff": true
+				}
+			],
+			"account": {},
+			"pid": 0,
+			"claude_code_version": "2.1.348",
+			"current_permission_mode": "default",
+			"hook_on_failure_supported": true,
+			"hooks_when_unanswered_kept": 0,
+			"other_hook_ask_outranks_host": true,
+			"feedback_mode": {
+				"kind": "bundle"
+			},
+			"analytics_disabled": false,
+			"sandbox_enabled": false,
+			"remote_control_auto_enable": false,
+			"remote_control_auto_connect_default": false,
+			"remote_control_available": true,
+			"remote_control_auto_on_by_default": false,
+			"ide_rc_auto_enable_gate": false,
+			"fast_mode_state": "off",
+			"fast_mode_disabled_reason": "sdk_opt_in_required",
+			"session_state": "idle",
+			"capabilities": [
+				"ui_surface_v1",
+				"mcp_call_result_not_for_model_v1",
+				"mcp_call_soft_error_result_v1",
+				"mcp_call_check_permissions_v1",
+				"voice_call_talk_line_v1",
+				"ui_pane_widget_v1",
+				"reload_plugins_refuse_if_busy_v1",
+				"get_usage_detached_v1",
+				"ask_remote_control_permission_v1",
+				"side_question_message_v1",
+				"side_question_hooks_v1",
+				"rewind_replaces_restart_v1",
+				"rewind_replaces_restart_v2",
+				"draft_activity_no_model_request_v1"
+			],
+			"work_in_flight": {
+				"background_tasks": 0,
+				"session_crons": 0,
+				"busy": false
+			}
+		},
+		"pending_permission_requests": [],
+		"pending_user_dialog_requests": []
+	}
+}

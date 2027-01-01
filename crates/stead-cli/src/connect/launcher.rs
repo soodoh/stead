@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,6 +38,40 @@ pub fn resolve_steady_binary(current_exe: Option<&Path>, path_env: Option<&OsStr
         }
     }
     PathBuf::from(bin_name)
+}
+
+/// The `steady` beside the running `stead`, if there is one. It looks beside the path that
+/// `stead` was run by first, so that a link which an upgrade repoints is named as it is, and then
+/// beside the binary itself.
+pub fn steady_beside_stead() -> Option<PathBuf> {
+    let current_exe = std::env::current_exe().ok()?;
+    let argv0 = std::env::args_os().next();
+    let path_env = std::env::var_os("PATH");
+    let invoked = argv0.and_then(|argv0| invoked_path(&argv0, path_env.as_deref(), &current_exe));
+    invoked
+        .iter()
+        .chain([&current_exe])
+        .filter_map(|stead| Some(stead.parent()?.join(steady_filename())))
+        .find(|steady| is_executable_file(steady))
+}
+
+/// The absolute path, with its links left in place, by which `argv0` ran `current_exe`.
+fn invoked_path(argv0: &OsStr, path_env: Option<&OsStr>, current_exe: &Path) -> Option<PathBuf> {
+    let file = |path: &Path| {
+        let metadata = fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    let current = file(current_exe)?;
+    let candidates: Vec<PathBuf> = if Path::new(argv0).components().count() > 1 {
+        vec![PathBuf::from(argv0)]
+    } else {
+        let directories = path_env.map(std::env::split_paths).into_iter().flatten();
+        directories.map(|directory| directory.join(argv0)).collect()
+    };
+    let invoked = candidates
+        .into_iter()
+        .find(|candidate| file(candidate) == Some(current))?;
+    std::path::absolute(invoked).ok()
 }
 
 fn steady_filename() -> String {

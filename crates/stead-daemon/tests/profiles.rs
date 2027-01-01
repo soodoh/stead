@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,11 +13,13 @@ use std::time::Duration;
 use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, says, session_after, shape, turns,
 };
+use common::diagnostics::{WaitForNoProcess, describe_pid};
+use common::pi::{FakePi, pi_scenario};
 use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
-use stead_daemon::database::{Database, MIGRATIONS};
-use stead_daemon::serve::Options;
+use stead_daemon::database::{Database, MIGRATIONS, harness_sessions, holders, outbox, threads};
+use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, Scenario, TurnSpec};
 use stead_protocol::Timestamp;
@@ -790,8 +793,9 @@ impl Scripted {
 
     /// Changes `answers` for every process launched from here on.
     fn script(&self, answers: &str) {
+        let log_launch = common::sh_log_launch("", "$0.launches");
         let script = format!(
-            r#"echo "$*" >> "$0.launches"
+            r#"{log_launch}
             say() {{ printf '%s\n' "$1"; }}
             while IFS= read -r line; do
                 printf '%s\n' "$line" >> "$0.stdin"
@@ -829,13 +833,25 @@ impl Scripted {
 fn acp_agent(loads: bool) -> String {
     let answer =
         |result: &str| format!(r#"say '{{"jsonrpc":"2.0","id":'"$id"',"result":{result}}}';;"#);
+    let probe_mcp = format!(
+        r#"case "$line" in *'"mcpServers"'*) if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{}" mcp >/dev/null 2>&1 || true; fi ;; esac"#,
+        env!("CARGO_BIN_EXE_steady"),
+    );
     [
         r#"*'"initialize"'*) "#.to_owned()
             + &answer(&format!(
                 r#"{{"protocolVersion":1,"agentCapabilities":{{"loadSession":{loads}}},"authMethods":[]}}"#
             )),
-        r#"*'"session/new"'*) "#.to_owned() + &answer(r#"{"sessionId":"s-1"}"#),
-        r#"*'"session/load"'*) "#.to_owned() + &answer("{}"),
+        format!(
+            r#"*'"session/new"'*) {probe_mcp}
+        {}"#,
+            answer(r#"{"sessionId":"s-1"}"#)
+        ),
+        format!(
+            r#"*'"session/load"'*) {probe_mcp}
+        {}"#,
+            answer("{}")
+        ),
         r#"*'"session/prompt"'*) say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}'
         "#
         .to_owned()
@@ -1309,32 +1325,36 @@ fn changing_a_profiles_harness_in_plan_mode_refuses_launch_instead_of_dropping_p
 
 #[test]
 fn pi_starts_a_new_session_after_a_refused_first_prompt_or_handled_command() {
-    let refused_then_ok = r#"
+    let refused_then_ok = format!(
+        r#"
         *'"get_state"'*)
-            say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
-            say '{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}"}'
-            say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
+            case " $* " in *" --stead-mcp "*) if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\n' | "{steady}" mcp >/dev/null 2>&1 || true; fi ;; esac
+            say '{{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}}"}}'
+            say '{{"type":"extension_ui_request","id":"r-fast","method":"setStatus","statusKey":"stead","statusText":"{{\"type\":\"fast_mode\",\"available\":false,\"enabled\":false}}"}}'
+            say '{{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{{"sessionId":"p-1","sessionFile":"/s.jsonl"}}}}';;
         *'--session p-1'*) ;;
         *'"prompt"'*)
             case "$*" in
                 *--model*)
-                    say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
-                    say '{"type":"agent_start"}'
-                    say '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Hi"}],"timestamp":1}}'
-                    say '{"type":"message_start","message":{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}'
-                    say '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Fixed"}],"provider":"p","model":"m","stopReason":"stop","timestamp":3}}'
-                    say '{"type":"agent_settled","aborted":false}';;
+                    say '{{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+                    say '{{"type":"agent_start"}}'
+                    say '{{"type":"message_end","message":{{"role":"user","content":[{{"type":"text","text":"Hi"}}],"timestamp":1}}}}'
+                    say '{{"type":"message_start","message":{{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}}}'
+                    say '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Fixed"}}],"provider":"p","model":"m","stopReason":"stop","timestamp":3}}}}'
+                    say '{{"type":"agent_settled","aborted":false}}';;
                 *)
                     case "$line" in
-                        *'/cmd'*) say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}';;
-                        *) say '{"id":'"$id"',"type":"response","command":"prompt","success":false,"error":"No API key"}';;
+                        *'/cmd'*) say '{{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{{"disposition":"handled"}}}}';;
+                        *) say '{{"id":'"$id"',"type":"response","command":"prompt","success":false,"error":"No API key"}}';;
                     esac;;
             esac;;
-    "#;
+    "#,
+        steady = env!("CARGO_BIN_EXE_steady"),
+    );
     // Both a refused first prompt and an extension-handled command leave no session file.
     for first in ["Hi", "/cmd"] {
         let home = Home::new();
-        let pi = Scripted::install(&home, "pi", refused_then_ok);
+        let pi = Scripted::install(&home, "pi", &refused_then_ok);
         let _steady = home.start(options(&home));
         let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
         thread.send(first);
@@ -1428,6 +1448,73 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     assert_eq!(agent.sent("session/new").len(), 1);
 }
 
+/// Captures cheap Steady, Thread, holder, and fake-harness state when waiting for a scripted `pi`
+/// process to exit times out.
+fn pi_switch_timeout_details(
+    steady: &RunningSteady,
+    thread: &Follower,
+    pi: &Scripted,
+    claude: Option<&FakeClaude>,
+) -> String {
+    let thread_id = &thread.thread_id;
+    let mut out = match steady.database().read(|conn| {
+        let mut db_out = String::new();
+        let all_holders = holders::all(conn)?;
+        let _ = writeln!(db_out, "  db holders ({}):", all_holders.len());
+        for holder in all_holders {
+            let _ = writeln!(
+                db_out,
+                "    id={} owner={:?} state={:?} {} protocol={:?} cursor={} socket_exists={} spool_exists={}",
+                holder.id,
+                holder.owner,
+                holder.state,
+                describe_pid(holder.pid),
+                holder.protocol_version,
+                holder.cursor,
+                holder.paths.socket.exists(),
+                holder.paths.spool.exists(),
+            );
+        }
+        let thread_row = threads::get(conn, thread_id)?;
+        let next_session = threads::next_session(conn, thread_id)?;
+        let pending_switch = threads::pending_profile_switch(conn, thread_id)?;
+        let session = harness_sessions::current_optional(conn, thread_id)?;
+        let unsent = outbox::unsent(conn, thread_id)?;
+        let mapping = session
+            .as_ref()
+            .map(|_| harness_sessions::mapping(conn, thread_id))
+            .transpose()?;
+        let _ = writeln!(db_out, "  db thread {thread_id}: {thread_row:?}");
+        let _ = writeln!(db_out, "  db next_session: {next_session:?}");
+        let _ = writeln!(db_out, "  db pending_profile_switch: {pending_switch:?}");
+        let _ = writeln!(db_out, "  db current session: {session:?}");
+        let _ = writeln!(db_out, "  db outbox unsent ({}): {unsent:?}", unsent.len());
+        if let Some(mapping) = mapping {
+            let _ = writeln!(
+                db_out,
+                "  db mapping: in_turn={} working={} between_turns={} open_requests={} reported_bg_work={} work_settles_at={:?}",
+                mapping.is_in_turn(),
+                mapping.is_working(),
+                mapping.is_between_turns(&unsent),
+                mapping.has_open_requests(),
+                mapping.has_reported_background_work(),
+                mapping.work_settles_at(),
+            );
+        }
+        Ok(db_out)
+    }) {
+        Ok(db_out) => db_out,
+        Err(error) => format!("  db read failed: {error}\n"),
+    };
+    let _ = writeln!(out, "  thread items: {:?}", shape(&thread.items()));
+    let _ = writeln!(out, "  pi launches: {:?}", pi.beside("launches"));
+    let _ = writeln!(out, "  pi stdin: {:?}", pi.beside("stdin"));
+    if let Some(claude) = claude {
+        let _ = writeln!(out, "  claude launches: {:?}", claude.launches());
+    }
+    out
+}
+
 #[test]
 fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     let pi_script = r#"
@@ -1462,14 +1549,16 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     ] {
         let home = Home::new();
         let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
-        Scripted::install(&home, "pi", pi_script);
-        let _steady = home.start(options(&home));
+        let pi = Scripted::install(&home, "pi", pi_script);
+        let steady = home.start(options(&home));
         let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
         thread.send(first);
         assert_eq!(outcomes(&thread.wait_for_turns(1)), [expected], "{first}");
 
         thread.set(on_profile("claude"));
-        home.wait_for_no_process();
+        home.wait_for_no_process_with(&format!("pi -> claude after {first:?}"), || {
+            pi_switch_timeout_details(&steady, &thread, &pi, Some(&claude))
+        });
         thread.send("Fix X");
         let items = thread.wait_for_turns(2);
         let said = shape(&items);
@@ -1489,8 +1578,8 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     // `handled` leaves the new session unsaved too, and must still Handoff to session index 2.
     let home = Home::new();
     let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
-    Scripted::install(&home, "pi", pi_script);
-    let _steady = home.start(options(&home));
+    let pi = Scripted::install(&home, "pi", pi_script);
+    let steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
     thread.send("go");
     assert_eq!(
@@ -1503,7 +1592,9 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
         [TurnOutcome::Completed, TurnOutcome::Completed]
     );
     thread.set(on_profile("claude"));
-    home.wait_for_no_process();
+    home.wait_for_no_process_with("pi -> claude after \"go\" then \"/new-ext\"", || {
+        pi_switch_timeout_details(&steady, &thread, &pi, Some(&claude))
+    });
     thread.send("Next");
     let items = thread.wait_for_turns(3);
     let said = shape(&items);
@@ -1521,12 +1612,15 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     // Moving the profile's home after an unsaved refused prompt starts a Recovery Handoff too.
     let home = Home::new();
     let pi = Scripted::install(&home, "pi", pi_script);
-    let _steady = home.start(options(&home));
+    let steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
     thread.send("Fix X");
     assert_eq!(outcomes(&thread.wait_for_turns(1)), [TurnOutcome::Failed]);
     reconfigure(&home, "[profiles.pi]\nhome = \"~/pi-other\"");
-    home.wait_for_no_process();
+    home.wait_for_no_process_with(
+        "pi reconfigure home after refused prompt (\"Fix X\")",
+        || pi_switch_timeout_details(&steady, &thread, &pi, None),
+    );
     thread.send("go");
     let items = thread.wait_for_turns(2);
     assert_eq!(items.last().unwrap().session_index, 1);
@@ -1742,4 +1836,130 @@ fn untested_harness_notice_is_shown_once_per_profile_and_harness_while_running_n
     let items = changed.wait_for_turns(1);
     assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
     assert_eq!(warnings(&items), [expected_gemini]);
+}
+
+/// Runs `test_name` in a child copy of this test binary with ambient harness home variables set,
+/// returning `true` when already inside that child.
+fn in_ambient_harness_env(test_name: &str) -> bool {
+    const SENTINEL: &str = "STEAD_TEST_AMBIENT_HARNESS_ENV";
+    if std::env::var_os(SENTINEL).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(SENTINEL, "1")
+        .env("CLAUDE_CONFIG_DIR", "/ambient/claude")
+        .env("PI_CODING_AGENT_DIR", "/ambient/pi")
+        .output()
+        .expect("re-exec test with ambient harness env vars");
+    assert!(
+        output.status.success(),
+        "ambient-env child for {test_name} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
+fn assert_harness_home_isolation(
+    test_name: &str,
+    slug: &str,
+    home_var: &str,
+    ambient_value: &str,
+    home: &Home,
+    env: impl Fn(&str) -> Option<String>,
+) {
+    let host_home = std::env::var("HOME").ok();
+    assert_eq!(std::env::var(home_var).as_deref(), Ok(ambient_value));
+
+    let expected_home = home.root().join("user");
+    let _steady = home.start(options(home));
+
+    // Default implicit profile isolates HOME to `<root>/user` and strips ambient `home_var`.
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile(slug)));
+    thread.send("Default");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(1)),
+        [TurnOutcome::Completed],
+        "{test_name}"
+    );
+    let observed_home = env("HOME");
+    assert_eq!(observed_home.as_deref(), expected_home.to_str());
+    assert_ne!(observed_home, host_home);
+    assert_eq!(env(home_var), None);
+
+    // Explicit `[profiles.<slug>.env] HOME` overrides HOME while ambient `home_var` stays
+    // stripped.
+    let custom_home = home.root().join("custom-home");
+    reconfigure(
+        home,
+        &format!(
+            "[profiles.{slug}.env]\nHOME = \"{}\"\n",
+            custom_home.display()
+        ),
+    );
+    home.wait_for_no_process();
+    thread.send("Override HOME");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(2)),
+        [TurnOutcome::Completed; 2]
+    );
+    assert_eq!(env("HOME").as_deref(), custom_home.to_str());
+    assert_eq!(env(home_var), None);
+
+    // Explicit `[profiles.<slug>] home` sets `home_var` while keeping explicit `HOME`.
+    let custom_harness_home = home.root().join(format!("custom-{slug}"));
+    reconfigure(
+        home,
+        &format!(
+            "[profiles.{slug}]\nhome = \"{}\"\n\n[profiles.{slug}.env]\nHOME = \"{}\"\n",
+            custom_harness_home.display(),
+            custom_home.display()
+        ),
+    );
+    home.wait_for_no_process();
+    thread.send("Override both");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(3)),
+        [TurnOutcome::Completed; 3]
+    );
+    assert_eq!(env("HOME").as_deref(), custom_home.to_str());
+    assert_eq!(env(home_var).as_deref(), custom_harness_home.to_str());
+}
+
+#[test]
+fn fake_claude_isolates_home_and_honors_profile_overrides() {
+    let test_name = "fake_claude_isolates_home_and_honors_profile_overrides";
+    if !in_ambient_harness_env(test_name) {
+        return;
+    }
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One", "Two", "Three"]));
+    assert_harness_home_isolation(
+        test_name,
+        "claude",
+        "CLAUDE_CONFIG_DIR",
+        "/ambient/claude",
+        &home,
+        |name| claude.env(name),
+    );
+}
+
+#[test]
+fn fake_pi_isolates_home_and_honors_profile_overrides() {
+    let test_name = "fake_pi_isolates_home_and_honors_profile_overrides";
+    if !in_ambient_harness_env(test_name) {
+        return;
+    }
+    let home = Home::new();
+    let pi = FakePi::install(&home, &pi_scenario(&["One", "Two", "Three"]));
+    assert_harness_home_isolation(
+        test_name,
+        "pi",
+        "PI_CODING_AGENT_DIR",
+        "/ambient/pi",
+        &home,
+        |name| pi.env(name),
+    );
 }

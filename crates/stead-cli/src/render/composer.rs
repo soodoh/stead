@@ -20,7 +20,7 @@ use crate::keymap::ComposerMode;
 use crate::text::{one_line, truncate, wrap};
 
 /// What is behind a chip's icon and name.
-const CHIP: Color = Color::DarkGray;
+pub(super) const CHIP: Color = Color::DarkGray;
 
 /// What is drawn, and how.
 #[derive(Clone, Copy, Debug)]
@@ -35,8 +35,24 @@ pub struct ComposerWidget<'a> {
     pub has_cursor: bool,
     /// What the line above it says.
     pub label: Option<&'a str>,
+    /// Thread mode indicator shown on the composer border.
+    pub border_mode: Option<(&'a str, Color)>,
+    /// Thread mode indicator shown before the composer text.
+    pub prefix_mode: Option<(&'a str, Color)>,
     /// Suggested reply shown when the composer is empty.
     pub suggestion: Option<&'a str>,
+}
+
+/// Width reserved for a composer mode prefix (including its trailing space), if any.
+pub(super) fn prefix_width(prefix: Option<(&str, Color)>, area_width: u16) -> usize {
+    let Some((text, _)) = prefix else {
+        return 0;
+    };
+    let max_prefix = usize::from(area_width.saturating_sub(GUTTER + 2));
+    if text.is_empty() || max_prefix == 0 {
+        return 0;
+    }
+    (text.width() + 1).min(max_prefix)
 }
 
 /// How many columns the text has in an area of this width, as
@@ -44,6 +60,13 @@ pub struct ComposerWidget<'a> {
 pub fn text_width(area_width: u16) -> usize {
     // After a full row, the cursor needs a column too.
     area_width.saturating_sub(GUTTER + 1).into()
+}
+
+/// How many columns the text has when `prefix` occupies columns after the gutter.
+pub(super) fn text_width_with_prefix(area_width: u16, prefix: Option<(&str, Color)>) -> usize {
+    text_width(area_width)
+        .saturating_sub(prefix_width(prefix, area_width))
+        .max(1)
 }
 
 /// How high the composer is with all of its text, at most a third of `available` rows. The line
@@ -55,12 +78,25 @@ pub fn height(
     area_width: u16,
     available: u16,
 ) -> u16 {
+    height_with_prefix(composer, chips, suggestion, None, area_width, available)
+}
+
+/// Same as [`height`], reserving columns for a composer mode prefix when present.
+pub(super) fn height_with_prefix(
+    composer: &Composer,
+    chips: &Chips,
+    suggestion: Option<&str>,
+    prefix: Option<(&str, Color)>,
+    area_width: u16,
+    available: u16,
+) -> u16 {
+    let width = text_width_with_prefix(area_width, prefix);
     let rows = if composer.text().is_empty()
         && let Some(suggestion) = widget_suggestion(suggestion)
     {
-        suggestion_lines(suggestion, text_width(area_width)).len()
+        suggestion_lines(suggestion, width).len()
     } else {
-        composer.rows(text_width(area_width), chips).rows.len()
+        composer.rows(width, chips).rows.len()
     };
     let rows = u16::try_from(rows + 1).unwrap_or(u16::MAX);
     rows.min((available / 3).max(2))
@@ -88,6 +124,29 @@ pub(super) fn draw_under(
     widget: &ComposerWidget<'_>,
 ) {
     let composer = widget.composer;
+    let prefix = widget
+        .prefix_mode
+        .filter(|(text, _)| !text.trim().is_empty());
+    let prefix_cols = prefix_width(prefix, area.width);
+    let prefix_pad = " ".repeat(prefix_cols);
+    let prefix_span = |row: usize| -> Option<Span<'static>> {
+        if prefix_cols == 0 {
+            return None;
+        }
+        if row == 0
+            && let Some((text, color)) = prefix
+        {
+            let shown = truncate(&one_line(text), prefix_cols.saturating_sub(1));
+            let pad = prefix_cols.saturating_sub(shown.width());
+            Some(Span::styled(
+                format!("{shown}{}", " ".repeat(pad)),
+                Style::new().fg(color).bold(),
+            ))
+        } else {
+            Some(Span::raw(prefix_pad.clone()))
+        }
+    };
+    let width = text_width_with_prefix(area.width, prefix);
     if composer.text().is_empty()
         && let Some(suggestion) = widget_suggestion(widget.suggestion)
     {
@@ -95,25 +154,32 @@ pub(super) fn draw_under(
         if area.is_empty() {
             return;
         }
-        let lines = suggestion_lines(suggestion, text_width(area.width));
+        let lines = suggestion_lines(suggestion, width);
         let height = usize::from(area.height);
         let lines: Vec<Line<'static>> = lines
             .into_iter()
             .take(height)
             .enumerate()
             .map(|(at, mut spans)| {
+                if let Some(span) = prefix_span(at) {
+                    spans.insert(0, span);
+                }
                 spans.insert(0, gutter(if at == 0 { "›" } else { "" }).fg(ACCENT));
                 Line::from(spans)
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), area);
         if widget.has_cursor {
-            let x = area.x.saturating_add(GUTTER).min(area.right() - 1);
+            let x = area
+                .x
+                .saturating_add(GUTTER)
+                .saturating_add(u16::try_from(prefix_cols).unwrap_or(u16::MAX))
+                .min(area.right() - 1);
             frame.set_cursor_position(Position { x, y: area.y });
         }
         return;
     }
-    let shown = composer.rows(text_width(area.width), widget.chips);
+    let shown = composer.rows(width, widget.chips);
     let height = usize::from(area.height);
     // The cursor is in the middle, unless that would leave rows empty.
     let last = shown.rows.len().saturating_sub(height);
@@ -132,10 +198,11 @@ pub(super) fn draw_under(
     };
     let rows = shown.rows.iter().enumerate().skip(first).take(height);
     let lines = rows.map(|(at, row)| {
-        let mut spans = vec![
-            gutter(if at == 0 { "›" } else { "" }).fg(ACCENT),
-            Span::raw(" ".repeat(row.indent)),
-        ];
+        let mut spans = vec![gutter(if at == 0 { "›" } else { "" }).fg(ACCENT)];
+        if let Some(span) = prefix_span(at) {
+            spans.push(span);
+        }
+        spans.push(Span::raw(" ".repeat(row.indent)));
         for unit in &row.units {
             let style = match unit.chip {
                 Some(kind) => {
@@ -155,7 +222,8 @@ pub(super) fn draw_under(
     frame.render_widget(Paragraph::new(lines.collect::<Vec<_>>()), area);
 
     if widget.has_cursor {
-        let column = u16::try_from(shown.cursor_column).unwrap_or(u16::MAX);
+        let column =
+            u16::try_from(shown.cursor_column.saturating_add(prefix_cols)).unwrap_or(u16::MAX);
         let row = u16::try_from(shown.cursor_row - first).unwrap_or(u16::MAX);
         let x = area.x.saturating_add(GUTTER).saturating_add(column);
         frame.set_cursor_position(Position {
@@ -182,6 +250,10 @@ fn draw_line(
         (above, below) => format!(" ↑ {above} · ↓ {below} "),
     };
     let label = widget.label.unwrap_or_default();
+    let mode_text = widget
+        .border_mode
+        .filter(|(text, _)| !text.trim().is_empty())
+        .map(|(text, color)| (format!(" {} ", one_line(text)), color));
     // Two columns of the line show before the label, and one after the count.
     let [_, label_area, hidden_area, _] = Layout::horizontal([
         Constraint::Length(2),
@@ -191,12 +263,31 @@ fn draw_line(
     ])
     .areas(area);
     let label = truncate(label, label_area.width.into());
-    let label_area = Rect {
-        width: u16::try_from(label.width()).unwrap_or(label_area.width),
-        ..label_area
-    };
+    let label_width = u16::try_from(label.width()).unwrap_or(label_area.width);
     let style = border(widget.has_focus);
-    frame.render_widget(Line::from(label).style(style), label_area);
+    if !label.is_empty() {
+        let area = Rect {
+            width: label_width,
+            ..label_area
+        };
+        frame.render_widget(Line::from(label).style(style), area);
+    }
+    if let Some((mode, color)) = mode_text {
+        let offset = if label_width > 0 { label_width + 1 } else { 0 };
+        let room = label_area.width.saturating_sub(offset);
+        if room > 0 {
+            let shown = truncate(&mode, room.into());
+            let mode_area = Rect {
+                x: label_area.x.saturating_add(offset),
+                width: u16::try_from(shown.width()).unwrap_or(room),
+                ..label_area
+            };
+            frame.render_widget(
+                Line::from(Span::styled(shown, Style::new().fg(color).bold())),
+                mode_area,
+            );
+        }
+    }
     frame.render_widget(Line::from(hidden).dim(), hidden_area);
 }
 

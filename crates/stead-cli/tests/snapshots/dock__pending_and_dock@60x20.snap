@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/dock.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+" │ Database  Which database?                               │"
+" │ ○ SQLite                                                │"
+" │ ○ Postgres                                              │"
+" │ Or answer in your own words                             │"
+" ╰─────────────────────────────────────────────────────────╯"
+"                                                            "
+" ⠋ Working                                                  "
+" ◷ queued        also update the changelog         A-Up edit"
+"── Question · Database ────────────────────── C-g dismiss ──"
+"│ Which database?                                           "
+"│   1 ○ SQLite                                              "
+"│   2 ○ Postgres                                            "
+"━━ Other · 1-2 select · Enter submit ━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · ⠋ working                     C-c C-c interrupt"
+" stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

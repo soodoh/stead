@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use super::hyperlink::{self, Link};
 use super::sidebar::pull_request_color;
+use super::statusline::{badge_spans, harness_badge};
 use super::{ACCENT, Shell, width_of};
 use crate::app::{ConnectionState, Hit, Mark, Notice, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
@@ -85,8 +86,16 @@ pub(super) fn draw_header(
 ) {
     let toggles = toggles(view, shell);
     let end = toggles.first().map_or(area.right(), |(.., first)| first.x);
-    // The button comes before the names, and a space after them.
-    let taken = Span::raw(SIDEBAR_BUTTON).width() + 1;
+    let mut header_badge = Vec::new();
+    if let Some(id) = view.open_thread()
+        && let Some(thread) = view.index.thread(id)
+    {
+        let badge = harness_badge(&view.loaded.config.harness, thread.harness());
+        header_badge = badge_spans(&badge, Style::new());
+    }
+    let badge_width = width_of(&header_badge);
+    // The button comes before the badge and names, and a space after them.
+    let taken = Span::raw(SIDEBAR_BUTTON).width() + badge_width + 1;
     let width = usize::from(end.saturating_sub(area.x)).saturating_sub(taken);
     let mut names = Vec::new();
     let subagent = view.open_subagent();
@@ -120,11 +129,10 @@ pub(super) fn draw_header(
     let title = names.pop().unwrap_or_default();
     let before: String = names.iter().map(|name| format!("{name} / ")).collect();
     let room = width.saturating_sub(Span::raw(before.as_str()).width());
-    let mut spans = vec![
-        SIDEBAR_BUTTON.dim(),
-        before.dim(),
-        truncate(&title, room).bold(),
-    ];
+    let mut spans = vec![SIDEBAR_BUTTON.dim()];
+    spans.extend(header_badge);
+    spans.push(before.dim());
+    spans.push(truncate(&title, room).bold());
     match git {
         Some(git) if in_header => {
             spans.push("  ".into());
@@ -316,8 +324,10 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     } else if view.resizing {
         right.push(Segment::new(badge(" RESIZE ").into()));
     }
+    // What says that Steady stopped, and how to start it, needs the room of what else is there.
+    let is_stopped = view.connection == ConnectionState::Stopped;
     let needs_you = view.index.needs_you().len();
-    if needs_you > 0 {
+    if needs_you > 0 && !is_stopped {
         let count = format!("◆ {needs_you}  ").magenta();
         right.push(Segment::chip(vec![count], Hit::NeedsYou));
     }
@@ -327,7 +337,7 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     }
 
     let mut project = Segment::new(Vec::new());
-    if let Some(name) = view.project_name() {
+    if let Some(name) = view.project_name().filter(|_| !is_stopped) {
         // It leaves room for the rest, however long it is.
         let name = truncate(&one_line(&name), usize::from(width / 4).max(8));
         let spans = vec![format!(" {name} ").reversed().bold(), " ".into()];
@@ -435,7 +445,29 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
         ConnectionState::Reconnecting => {
             vec!["○ ".yellow(), format!("{name} reconnecting").yellow()]
         }
+        ConnectionState::Stopped => vec!["○ ".yellow(), stopped(view).yellow()],
     }
+}
+
+/// What a header says while Steady can't be reached, where the bottom bar is covered.
+pub(super) fn unreached(view: &ViewState<'_>) -> Option<String> {
+    match view.connection {
+        ConnectionState::Connected => None,
+        ConnectionState::Stopped => Some(stopped(view)),
+        ConnectionState::Connecting | ConnectionState::Reconnecting => {
+            Some("reconnecting".to_owned())
+        }
+    }
+}
+
+/// That Steady stopped on request, and the key that starts it.
+fn stopped(view: &ViewState<'_>) -> String {
+    let key = view
+        .loaded
+        .keymap
+        .key_for(view.context, Action::StartSteady);
+    let start = key.map(|key| format!(" · {key} starts it"));
+    format!("Steady stopped on request{}", start.unwrap_or_default())
 }
 
 /// The open Thread's Tabs, as the bottom bar has them: each by its title and mark.

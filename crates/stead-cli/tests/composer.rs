@@ -101,6 +101,8 @@ fn see(composer: &Composer, chips: &Chips, width: u16, height: u16) -> Buffer {
         has_focus: true,
         has_cursor: true,
         label: Some(" comment "),
+        border_mode: None,
+        prefix_mode: None,
         suggestion: None,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -740,6 +742,8 @@ fn suggested_reply_renders_dim_italic_with_tab_hint_only_when_empty() {
         has_focus: true,
         has_cursor: true,
         label: None,
+        border_mode: None,
+        prefix_mode: None,
         suggestion: Some(suggestion),
     };
     let mut terminal = Terminal::new(TestBackend::new(60, 4)).unwrap();

@@ -8,9 +8,12 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Position;
 use stead_protocol::Timestamp;
 use stead_protocol::terminal::TerminalId;
-use stead_protocol::thread_log::{ThreadId, TurnId};
+use stead_protocol::thread_log::{ItemId, ThreadId, TurnId};
 use stead_vt::MouseTracking;
 
+use super::dock::{ApprovalChoice, DockHit};
+use super::lifecycle::CloseAction;
+use super::new_thread::NewThreadChip;
 use super::outline::Move;
 use super::popup::{Choice, PaletteFilter, PickerKind};
 use super::sidebar::Entry;
@@ -44,6 +47,12 @@ pub(crate) enum Hit {
     Tip,
     /// A choice of what to rewind, by its place in the popup.
     Rewind(usize),
+    /// A choice in the Close Thread dialog (`Archive` or `Delete`).
+    CloseThread(CloseAction),
+    /// The remove-unused-Worktree checkbox in the Delete Thread confirmation dialog.
+    DeleteWorktreeToggle,
+    /// A New thread empty-state setup chip.
+    NewThreadChip(NewThreadChip),
     Conversation,
     /// A block of the conversation, which doesn't open or fold there.
     Block(BlockId),
@@ -51,6 +60,12 @@ pub(crate) enum Hit {
     OpenOrFold(BlockId),
     /// The button of a proposed plan that has the agent carry it out.
     ImplementPlan,
+    /// Clicking approve, always allow, or deny on an open approval card.
+    Approve(ItemId),
+    AlwaysAllow(ItemId),
+    Deny(ItemId),
+    /// A control inside the dock above the composer.
+    Dock(DockHit),
     /// The line about what a Turn changed, carrying its Turn id when known.
     TurnDiff(Option<TurnId>),
     /// Something inside the right diff panel.
@@ -58,6 +73,8 @@ pub(crate) enum Hit {
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
     Composer,
+    /// The row of this Pending message.
+    Pending(ItemId),
     /// A row of the composer's popover table.
     PopoverItem(usize),
     /// The composer's popover border or loading state.
@@ -80,6 +97,10 @@ pub(crate) enum Hit {
     FormCell(super::Cell),
     /// A part of the settings over the conversation, and the screen's line that it is on there.
     ConversationSetting(super::outline::Part, u16),
+    /// A chip in the statusline under the composer.
+    Statusline(crate::config::SegmentName),
+    /// A row or choice inside the Thread options popup.
+    ThreadOption(super::ThreadOptionHit),
     /// The open popup, but none of its rows.
     Popup,
     /// Anywhere else while a popup is open.
@@ -577,6 +598,9 @@ impl App {
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,
             Hit::Rewind(at) => return self.choose_rewind(at),
+            Hit::CloseThread(action) => return self.confirm_close_thread(action),
+            Hit::DeleteWorktreeToggle => self.toggle_delete_worktree(),
+            Hit::NewThreadChip(chip) => return self.activate_new_thread_chip(chip),
             Hit::Conversation => self.set_focus(Focus::Conversation),
             Hit::Block(block) => self.put_cursor_on(block),
             Hit::OpenOrFold(block) => {
@@ -584,10 +608,17 @@ impl App {
                 self.open_or_fold_block();
             }
             Hit::ImplementPlan => return self.implement_plan(),
+            Hit::Approve(id) => return self.answer_approval_item(&id, ApprovalChoice::Approve),
+            Hit::AlwaysAllow(id) => {
+                return self.answer_approval_item(&id, ApprovalChoice::AlwaysAllow);
+            }
+            Hit::Deny(id) => return self.answer_approval_item(&id, ApprovalChoice::Deny),
+            Hit::Dock(dock_hit) => return self.click_dock(dock_hit),
             Hit::TurnDiff(turn_id) => return self.open_diff_turn(turn_id).into_iter().collect(),
             Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
+            Hit::Pending(id) => self.select_pending_id(&id),
             Hit::PopoverItem(index) => self.accept_popover_index(index),
             Hit::Popover => {}
             Hit::Pane(pane) | Hit::Border(_, pane) => self.focus_pane_here(pane),
@@ -600,6 +631,8 @@ impl App {
             Hit::ConversationSetting(part, line) => {
                 return self.click_over_conversation(part, line);
             }
+            Hit::Statusline(segment) => return self.open_thread_options_for_segment(segment),
+            Hit::ThreadOption(option_hit) => return self.click_thread_option(option_hit),
             Hit::Popup => {}
             Hit::OutsidePopup => self.close_popup(),
         }

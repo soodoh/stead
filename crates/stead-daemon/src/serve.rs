@@ -23,6 +23,7 @@ use crate::attachments::{self, AttachmentFiles};
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
+use crate::devices::Devices;
 use crate::diagnostics::Diagnostics;
 use crate::forge::{self, Forge, github};
 use crate::git_status;
@@ -32,6 +33,7 @@ use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging::{self, LevelHandle};
 use crate::mcp::McpServer;
+use crate::model_list::{self, ModelLists};
 use crate::notifications::clicks::ClickRouter;
 use crate::notifications::sink::{self, BackendStatus, MakeSinks, Sink};
 use crate::notifications::{self, FactListener};
@@ -137,6 +139,8 @@ pub struct Options {
     pub attachment_sweep_tick: Duration,
     /// Maximum runtime of one text-generation invocation.
     pub text_generation_timeout: Duration,
+    /// Maximum runtime of one `model_list` probe (including its version check).
+    pub model_list_timeout: Duration,
     /// Whether automatic Turn 1 title generation and refinement are enabled. Production
     /// (`Options::default()`) leaves this `true` so `steady.toml` decides; in-process tests that
     /// don't exercise titling set it to `false`.
@@ -165,6 +169,7 @@ impl Default for Options {
             worktree_cleanup_tick: worktrees::cleanup::DEFAULT_CLEANUP_TICK,
             attachment_sweep_tick: attachments::DEFAULT_SWEEP_TICK,
             text_generation_timeout: text_generation::DEFAULT_TIMEOUT,
+            model_list_timeout: model_list::DEFAULT_TIMEOUT,
             auto_titles: true,
         }
     }
@@ -420,6 +425,7 @@ struct Steady {
     sinks: Arc<[Box<dyn Sink>]>,
     clicks: Arc<ClickRouter>,
     connections: OpenConnections,
+    devices: Arc<Devices>,
     withdrawals: Arc<Withdrawals>,
     paths: Paths,
     options: Options,
@@ -503,6 +509,7 @@ impl Steady {
             sinks: Arc::new([]),
             clicks,
             connections: OpenConnections::default(),
+            devices: Arc::default(),
             withdrawals: Arc::default(),
             paths,
             options,
@@ -564,6 +571,7 @@ impl Steady {
 impl Recovery for Steady {
     fn open_database(&mut self) -> io::Result<()> {
         let connections = self.connections.clone();
+        let devices = Arc::clone(&self.devices);
         let notifier = self.notifier.clone();
         let terminal_notifier = self.terminal_notifier.clone();
         let git_status_notifier = self.git_status_notifier.clone();
@@ -585,6 +593,10 @@ impl Recovery for Steady {
             &self.options.migrations,
             (self.options.clock)(),
             move |changes: &Changes| {
+                devices.on_commit(changes);
+                for &device_id in &changes.revoked_devices {
+                    connections.device_revoked(device_id);
+                }
                 if let Some(paths) = &changes.project_paths {
                     settings_files.set_projects(paths.clone());
                 }
@@ -736,6 +748,9 @@ impl Recovery for Steady {
             requests: Arc::clone(&self.clones),
         });
         let worktrees = Arc::new(worktrees.map_err(io::Error::other)?);
+        let files = AttachmentFiles::new(Arc::clone(database)).map_err(io::Error::other)?;
+        let files = Arc::new(files);
+        self.attachment_files = Some(Arc::clone(&files));
         let context = harnesses::Context {
             database: Arc::clone(database),
             clock: Arc::clone(&self.options.clock),
@@ -745,6 +760,7 @@ impl Recovery for Steady {
             upgrader: Arc::clone(&self.upgrader),
             worktrees: Arc::clone(&worktrees),
             mcp: Arc::clone(&self.options.mcp),
+            attachment_files: files,
             auto_titles: self.options.auto_titles,
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
@@ -864,14 +880,12 @@ impl Recovery for Steady {
             Arc::clone(&self.options.clock),
             self.options.worktree_cleanup_tick,
         )?);
-        let files = AttachmentFiles::new(Arc::clone(database)).map_err(io::Error::other)?;
-        let files = Arc::new(files);
+        let files = self.attachment_files.as_ref();
         self.attachments = Some(attachments::Monitor::start(
-            Arc::clone(&files),
+            Arc::clone(files.expect("the holders are recovered")),
             Arc::clone(&self.options.clock),
             self.options.attachment_sweep_tick,
         )?);
-        self.attachment_files = Some(files);
         let titles_notifications = self
             .titles_notifications
             .take()
@@ -975,17 +989,27 @@ impl Recovery for Steady {
             clock: Arc::clone(&self.options.clock),
             requests: Arc::clone(&self.options.requests),
             database: Arc::clone(database),
+            devices: Arc::clone(&self.devices),
             settings: Arc::clone(&self.settings_files),
             projects,
             terminals: Arc::clone(&terminals),
             worktrees: Arc::clone(&worktrees),
             cleaner,
             attachment_files: Arc::clone(
-                self.attachment_files.as_ref().expect("the work is resumed"),
+                self.attachment_files
+                    .as_ref()
+                    .expect("the holders are recovered"),
             ),
             view_activity: Arc::clone(&self.view_activity),
             clicks: Arc::clone(&self.clicks),
             profiles: self.profiles(),
+            model_lists: Arc::new(ModelLists::new(
+                Arc::clone(database),
+                self.profiles(),
+                Arc::clone(&self.upgrader),
+                Arc::clone(&self.options.clock),
+                self.options.model_list_timeout,
+            )),
             diagnostics: Arc::new(Diagnostics {
                 build: self.options.build.clone(),
                 paths: self.paths.clone(),

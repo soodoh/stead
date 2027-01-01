@@ -25,6 +25,7 @@ impl ViewState<'_> {
             CancelStep::Interrupt
         } else if self.is_thread()
             && self.tab_id().is_none()
+            && !self.is_question_locked()
             && !(self.composer.text().is_empty() && self.composer.attachments().is_empty())
         {
             CancelStep::ClearComposer
@@ -61,7 +62,7 @@ impl App {
             return self.confirm_quit(Action::QuitIfEmpty, asked);
         }
         // Bound anywhere else, it has nothing to delete.
-        if self.focus == Focus::Composer {
+        if self.focus == Focus::Composer && !self.is_question_composer_locked() {
             self.composer_mut().delete();
         }
         Vec::new()

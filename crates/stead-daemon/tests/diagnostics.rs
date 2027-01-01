@@ -11,16 +11,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use common::claude::{FakeClaude, Follower, outcomes, says};
+use common::claude::{FakeClaude, Follower, outcomes};
 use common::process::{Scratch, restart, restarted};
-use common::{Home, end_holder, outcome, wait_for, write_script};
+use common::{Home, end_holder, outcome, wait_for, wait_for_or, write_script};
 use stead_client::Client;
 use stead_daemon::build;
 use stead_daemon::notifications::decision::Notification;
 use stead_daemon::notifications::sink::{BackendState, BackendStatus, Sink};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, Scenario, TurnSpec};
+use stead_fake_harness::{Action, ApprovalSpec, Scenario, TurnSpec};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::diagnostics::{
@@ -30,7 +30,7 @@ use stead_protocol::diagnostics::{
 use stead_protocol::harness::HarnessBinary;
 use stead_protocol::notification::NotificationObject;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
-use stead_protocol::thread_log::TurnOutcome;
+use stead_protocol::thread_log::{ApprovalOptionId, HarnessRequestId, ItemKind, TurnOutcome};
 
 /// Long enough for something that mustn't happen to happen anyway.
 const A_WHILE: Duration = Duration::from_millis(500);
@@ -587,11 +587,25 @@ impl FakeInhibitor {
     /// Waits until it has run `count` times and the last run is on.
     #[track_caller]
     fn wait_until_held(&self, count: usize) -> u32 {
-        wait_for("the machine to be kept awake", || {
-            let runs = self.runs();
-            let pid = runs.last()?.0;
-            (runs.len() == count && is_alive(pid)).then_some(pid)
-        })
+        wait_for_or(
+            || {
+                let runs = self.runs();
+                let pid = runs.last()?.0;
+                (runs.len() == count && is_alive(pid)).then_some(pid)
+            },
+            || {
+                let runs: Vec<_> = self
+                    .runs()
+                    .into_iter()
+                    .map(|(pid, args)| (pid, args, is_alive(pid)))
+                    .collect();
+                format!(
+                    "run {count} of `{}` was never seen on; the runs noted, as (pid, args, alive), \
+                     are {runs:?}",
+                    Self::NAME
+                )
+            },
+        )
     }
 
     #[track_caller]
@@ -602,15 +616,48 @@ impl FakeInhibitor {
     }
 }
 
-/// A Claude whose first Turn lasts until it is interrupted, and whose second ends by itself.
+/// The request that the second Turn of [`waiting_claude`] waits on.
+const APPROVAL: &str = "approval-1";
+
+/// A Claude whose first Turn lasts until it is interrupted, and whose second lasts until
+/// [`APPROVAL`] is allowed, and then ends by itself.
 fn waiting_claude(home: &Home) -> FakeClaude {
     let waits = TurnSpec::new().with_action(Action::WaitForInterrupt {
         timeout_ms: Some(60_000),
     });
-    FakeClaude::install(
-        home,
-        &Scenario::claude().with_turn(waits).with_turn(says("Done")),
-    )
+    let asks = TurnSpec::new().with_action(Action::Approval(ApprovalSpec {
+        request_id: Some(APPROVAL.to_owned()),
+        tool_use_id: "toolu_1".to_owned(),
+        tool_name: "Bash".to_owned(),
+        title: None,
+        decision_reason: None,
+        input: serde_json::json!({ "command": "ls" }),
+        permission_suggestions: Vec::new(),
+        suppress_always_allow_rule: false,
+        auto_mode_unchecked: false,
+        options: Vec::new(),
+        timeout_ms: Some(60_000),
+    }));
+    FakeClaude::install(home, &Scenario::claude().with_turn(waits).with_turn(asks))
+}
+
+/// Allows [`APPROVAL`], once the Thread's log has it.
+fn allow(thread: &Follower) {
+    thread.wait_until("the approval", |items| {
+        items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::ApprovalRequest { .. }))
+    });
+    let request = thread.client.request(RequestBody::ApprovalAnswer {
+        thread_id: thread.thread_id.clone(),
+        request_id: HarnessRequestId::new(APPROVAL),
+        option_id: ApprovalOptionId::new("allow"),
+        message: None,
+    });
+    assert_eq!(
+        outcome(&thread.client, request),
+        Outcome::Result(ResponseBody::ApprovalAnswered)
+    );
 }
 
 /// Waits until the Harness has `prompt`. The machine is kept awake from when the message is
@@ -643,10 +690,12 @@ fn the_machine_is_kept_awake_while_a_turn_runs() {
     thread.interrupt();
     inhibitor.wait_until_released(pid);
 
-    // Turning it off releases it in the middle of a Turn, and on takes it again.
+    // The next Turn takes it again. That one can't end until it is allowed to.
     thread.send("Again");
     let pid = inhibitor.wait_until_held(2);
-    thread.wait_for_turns(2);
+    allow(&thread);
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items).last(), Some(&TurnOutcome::Completed));
     inhibitor.wait_until_released(pid);
 }
 

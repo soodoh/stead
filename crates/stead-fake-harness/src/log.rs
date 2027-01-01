@@ -7,6 +7,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cli::CliOptions;
+
 /// High-level classification of an inbound stdin line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,8 +149,17 @@ impl StdinLogEntry {
                 raw,
             },
             Some(
-                cmd @ ("get_state" | "prompt" | "steer" | "follow_up" | "abort" | "clear_queue"
-                | "compact" | "new_session" | "set_session_name" | "get_entries"),
+                cmd @ ("get_state"
+                | "get_available_models"
+                | "prompt"
+                | "steer"
+                | "follow_up"
+                | "abort"
+                | "clear_queue"
+                | "compact"
+                | "new_session"
+                | "set_session_name"
+                | "get_entries"),
             ) => Self {
                 seq,
                 kind: StdinFrameKind::RpcCommand,
@@ -271,6 +282,63 @@ pub fn read_stdin_log(path: &Path) -> io::Result<Vec<StdinLogEntry>> {
             continue;
         }
         let entry: StdinLogEntry = serde_json::from_str(&line)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// One process launch recorded by `stead-fake-harness`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchLogEntry {
+    /// Exact raw command-line arguments received by the process (excluding `argv[0]`).
+    pub args: Vec<String>,
+    /// Values passed via `--append-system-prompt` in CLI order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append_system_prompt: Vec<String>,
+    /// Values passed via `--append-system-prompt-file` in CLI order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append_system_prompt_files: Vec<String>,
+    /// Value passed via `--system-prompt-snapshot`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_snapshot: Option<String>,
+    /// Value passed via `--stead-instructions`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stead_instructions: Option<String>,
+}
+
+/// Appends one [`LaunchLogEntry`] line for `cli` to `path`.
+pub fn record_launch(path: &Path, cli: &CliOptions) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let entry = LaunchLogEntry {
+        args: cli.raw_args.clone(),
+        append_system_prompt: cli.append_system_prompt.clone(),
+        append_system_prompt_files: cli.append_system_prompt_files.clone(),
+        system_prompt_snapshot: cli.system_prompt_snapshot.clone(),
+        stead_instructions: cli.stead_instructions.clone(),
+    };
+    let mut buf = serde_json::to_vec(&entry).map_err(io::Error::other)?;
+    buf.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&buf)?;
+    file.flush()
+}
+
+/// Reads all recorded [`LaunchLogEntry`] lines from an NDJSON launch log file.
+pub fn read_launch_log(path: &Path) -> io::Result<Vec<LaunchLogEntry>> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut entries = Vec::new();
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: LaunchLogEntry = serde_json::from_str(&line)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         entries.push(entry);
     }

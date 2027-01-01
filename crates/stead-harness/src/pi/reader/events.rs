@@ -11,6 +11,7 @@ use crate::blocks::BlockKind;
 use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome};
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
+use crate::tool_output::take_images;
 
 /// The roles of the messages that have no Harness events. `hookMessage` is what version 2 of
 /// the format called `custom`.
@@ -331,8 +332,9 @@ impl Mapper {
             .into_iter()
             .filter_map(|field| Some((field.to_owned(), message.get(field)?.clone())))
             .collect();
-        let result = Value::Object(result);
+        let mut result = Value::Object(result);
         let output = tools::output_text(&result);
+        let images = take_images(&mut result);
         if !output.is_empty() {
             self.emit_anchored(EventKind::ToolOutputDelta {
                 call_id: call_id.clone(),
@@ -348,6 +350,7 @@ impl Mapper {
             call_id,
             status,
             result: Some(result),
+            images,
         });
     }
 
@@ -367,6 +370,7 @@ impl Mapper {
                 call_id: ToolCallId::new(call_id),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             });
         }
         self.turn_open = false;

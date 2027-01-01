@@ -161,6 +161,45 @@ impl Fixtures {
     }
 }
 
+/// A tool call that returned images.
+#[derive(Debug)]
+#[allow(dead_code)] // Used by the replay binaries with a scenario for it.
+pub struct Returned<'a> {
+    /// The Subagent that called the tool, if one did.
+    pub scope: Option<&'a str>,
+    pub images: Vec<&'a [u8]>,
+    /// What is left of the result.
+    pub result: String,
+}
+
+/// The tool calls that returned images.
+#[allow(dead_code)]
+pub fn returned_images(events: &[Event]) -> Vec<Returned<'_>> {
+    let returned = events.iter().filter_map(|event| match &event.kind {
+        EventKind::ToolCallFinished { result, images, .. } if !images.is_empty() => {
+            let scope = event.scope.as_ref().map(|scope| scope.as_str());
+            let images = images.iter().map(|image| &image.data[..]);
+            let result = result.as_ref().map(ToString::to_string);
+            Some(Returned {
+                scope,
+                images: images.collect(),
+                result: result.unwrap_or_default(),
+            })
+        }
+        _ => None,
+    });
+    returned.collect()
+}
+
+/// A red square of 32 by 32 pixels, which the `tool_images` scenarios have a tool return. It is the
+/// `RED_PNG` of xtask's `record.rs`.
+#[allow(dead_code)]
+pub const RED_PNG: &[u8] =
+    b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00 \x00\x00\x00 \x08\x02\x00\
+    \x00\x00\xfc\x18\xed\xa3\x00\x00\x00'IDATx\xda\xed\xcd\xb1\x09\x00\x00\x08\xc0\xb0\
+    \xfe\xff\xb4^\xe1 \x04\xb2\xa7\xa9S\x09\x04\x02\x81@ \x10\x08\x04\x82/\xc1\x022\xc3\
+    \xfc.p\xfd#=\x00\x00\x00\x00IEND\xaeB`\x82";
+
 /// Where a replay saves the adapter's state and carries on from the saved copy.
 #[derive(Debug, Clone, Copy)]
 enum Cut {

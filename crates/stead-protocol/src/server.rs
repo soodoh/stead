@@ -192,6 +192,11 @@ pub struct RegisteredDevice {
 pub trait DeviceRegistry {
     /// Looks up the Device with `device_id`, if Steady knows it.
     fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice>;
+
+    /// Notes that the authenticated Device `device_id` was seen at `now`, either when `device`
+    /// auth succeeded or when a frame arrived from it. Steady core uses this to update `last_seen`
+    /// and `last_route`, throttled to at most once a minute per Device.
+    fn device_seen(&mut self, _device_id: Ulid, _now: Timestamp) {}
 }
 
 /// A Device that has proven its key and is about to be registered.
@@ -641,7 +646,10 @@ where
             (State::Open(principal), Frame::Control(ControlFrame::Request(request))) => {
                 self.answer_request(principal, request, now);
             }
-            (State::Open(_), Frame::Stream { stream_id, bytes }) => {
+            (State::Open(principal), Frame::Stream { stream_id, bytes }) => {
+                if let Principal::Device(device_id) = principal {
+                    self.steady.device_seen(device_id, now);
+                }
                 // Without a Terminal under this id there is nothing to do: the client can send
                 // input before it hears that its attach was refused.
                 if let Some(terminal) = terminal(&self.subscriptions, stream_id) {
@@ -837,6 +845,7 @@ where
                     return self.reject(RejectReason::DeviceRevoked);
                 }
                 self.state = State::Open(Principal::Device(device_id));
+                self.steady.device_seen(device_id, now);
                 self.send(ControlFrame::Welcome { device_id: None });
             }
             (Auth::Pair(auth), _) => self.pair(nonce, *auth, client_kind, now),
@@ -901,6 +910,9 @@ where
                 .is_some_and(|device| !device.revoked)
         {
             return self.device_revoked(device_id);
+        }
+        if let Principal::Device(device_id) = principal {
+            self.steady.device_seen(device_id, now);
         }
         let outcome = match body {
             RequestBody::Ping => Outcome::Result(ResponseBody::Pong),

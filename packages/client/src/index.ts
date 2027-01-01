@@ -22,6 +22,15 @@ export {
 } from "./codec.ts";
 export { decodeEntry, decodeItem, decodePatch } from "./decode.ts";
 export {
+	type DeviceKeyStore,
+	type DeviceSigner,
+	deviceAuthChallenge,
+	generateDeviceKeyPair,
+	InMemoryDeviceKeyStore,
+	pairAuthChallenge,
+	webCryptoSigner,
+} from "./device-key.ts";
+export {
 	applyIndexChange,
 	type IndexRecords,
 	indexRecordsFromSnapshot,
@@ -31,6 +40,7 @@ export { fold, foldEntries, itemsFromSnapshot } from "./fold.ts";
 export * from "./generated/protocol.ts";
 export {
 	type BackoffConfig,
+	type ClientAuth,
 	type ClientConfig,
 	type ClientEvent,
 	ClientSession,

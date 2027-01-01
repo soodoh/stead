@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/palette.rs
 ---
-" docs ▾                  ● local │ ≡ Docs retry investigation        i   >_   ± "
+" docs ▾                  ● local │ ≡  Docs retry investigation      i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │┃                           ╭────────────────╮"
 " + New thread                A-n │┃                           │ First question │"
@@ -19,9 +19,9 @@ source: crates/stead-cli/tests/palette.rs
 "                                 │┃                          ╰─────────────────╯"
 "                                 │┃                                             "
 "─────────────────────────────────│┃  Final reply.                               "
-" ▶ Workflows                     │┃                                             "
-" ⇅ Pull requests                 │┃                                             "
-" ◎ Issues                        │──────────────────────────────────────────────"
-" ▤ Usage                         │ ›                                            "
+" ▶ Workflows                     │──────────────────────────────────────────────"
+" ⇅ Pull requests                 │ ›                                            "
+" ◎ Issues                        │   claude                                    "
+" ▤ Usage                         │  local   checkout                            "
 " ⚙ Settings                      │ connected · idle                     C-c quit"
 " docs  ● local  1/1   1 󰍪   Switched to docs                            F1 keys "

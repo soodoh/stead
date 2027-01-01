@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::LaunchSettings;
 use crate::capabilities::{AccessLevel, Capabilities};
-use crate::event::{Anchor, NativeSessionId};
+use crate::event::{Anchor, HarnessModel, NativeSessionId};
 use crate::model_option::ModelOptionValue;
 use crate::time::Timestamp;
 
@@ -62,6 +62,25 @@ pub struct LaunchProfile {
     /// Google Cloud location for Antigravity Agent Platform auth (`gcp.location`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcp_location: Option<String>,
+}
+
+/// Stdio MCP server configuration Stead injects into a Harness session alongside the profile's
+/// own MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    /// MCP server name (for example `"stead"`).
+    pub name: String,
+    /// Absolute path to the executable (for example `steady`).
+    pub command: PathBuf,
+    /// Command-line arguments passed to `command` (for example `["mcp"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables for the MCP server process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Unprefixed tool names on this server that Stead pre-approves by name (never a wildcard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_approved_tools: Vec<String>,
 }
 
 /// Whether a headless launch starts a new Harness session, resumes an existing one or forks one.
@@ -131,6 +150,12 @@ pub struct HeadlessLaunchRequest {
     /// `None` when the caller has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<PathBuf>,
+    /// Optional stdio MCP server Stead injects alongside the profile's own MCP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<McpServerSpec>,
+    /// Stead's fixed instructions text to add to the Harness's own prompt, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -173,6 +198,8 @@ impl HeadlessLaunchRequest {
             effort: None,
             model_options: BTreeMap::new(),
             state_dir: None,
+            mcp_server: None,
+            instructions: None,
             profile: LaunchProfile::default(),
         }
     }
@@ -215,6 +242,20 @@ impl HeadlessLaunchRequest {
     #[must_use]
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
         self.profile.home_dir = Some(home_dir.into());
+        self
+    }
+
+    /// Sets a stdio MCP server to inject alongside the profile's own MCP servers.
+    #[must_use]
+    pub fn with_mcp_server(mut self, mcp_server: McpServerSpec) -> Self {
+        self.mcp_server = Some(mcp_server);
+        self
+    }
+
+    /// Sets Stead's instructions text to add to the Harness's own prompt.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
         self
     }
 
@@ -295,6 +336,8 @@ pub enum ProbeKind {
     Version,
     /// How much of the account's quota is used, as `agy usage` does.
     Usage,
+    /// Which models and effort levels the Harness offers.
+    Models,
 }
 
 /// What a probe found out.
@@ -311,6 +354,14 @@ pub enum ProbeReport {
     Usage {
         /// Every quota the Harness reports.
         windows: Vec<UsageWindow>,
+    },
+    /// The answer to [`ProbeKind::Models`].
+    Models {
+        /// Every model the Harness reports, in its own order.
+        models: Vec<HarnessModel>,
+        /// The Harness's default model id, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
     },
 }
 

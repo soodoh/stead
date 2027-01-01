@@ -1,13 +1,16 @@
-//! The Attachments' files: storing what clients upload, deleting what nothing uses any more, and
-//! giving a Harness the files of a message.
+//! The Attachments' files: storing what clients upload and the images that tools return, deleting
+//! what nothing uses any more, and giving a Harness the files of a message.
 //!
 //! Each file is named after the hash of its content, so the same content is stored once, whatever it
 //! was called. Files that no row in the [database](crate::database::attachments) names are deleted
 //! when Steady starts, and along with those that came due, so a crash between writing a file and its
 //! row leaves nothing behind.
 
+mod shrink;
+
+use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,7 +20,7 @@ use std::time::Duration;
 use imagesize::{Compression, ImageType};
 use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
-use stead_harness::{Attachment, Command, CommandBody, ContentBlock};
+use stead_harness::{Attachment, Command, CommandBody, ContentBlock, Event, EventKind, ToolImage};
 use stead_protocol::Timestamp;
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::request::{
@@ -27,10 +30,11 @@ use stead_protocol::request::{
 use stead_protocol::server::DedupeKey;
 use stead_protocol::thread_log::{
     self as log, ContentRef, ImageDimensions, ItemId, ItemKind, StoredAttachment, ThreadId,
+    ToolAttachment,
 };
 
 use crate::connections::Clock;
-use crate::database::{Database, attachments, dedupe, thread_log};
+use crate::database::{Database, WriteTx, attachments, dedupe, thread_log};
 use crate::harnesses::adapter::HarnessAdapter;
 use crate::paths;
 use crate::settings::atomic::{self, Access};
@@ -94,18 +98,11 @@ impl AttachmentFiles {
         };
         self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| {
-                let (sha256, file, kind) = match stored {
+                let stored = match stored {
                     Ok(stored) => stored,
                     Err(refusal) => return Ok(Outcome::Error(refusal)),
                 };
-                let attachment = StoredAttachment {
-                    content_ref: ContentRef::new(fresh_id(now)?.to_string()),
-                    name,
-                    media_type: kind.media_type.to_owned(),
-                    size: kind.size,
-                    dimensions: kind.dimensions,
-                };
-                let attachment = attachments::add(tx, &attachment, &sha256, &file, now)?;
+                let attachment = stored.add(tx, name, now)?;
                 Ok(Outcome::Result(ResponseBody::AttachmentUploaded {
                     attachment,
                 }))
@@ -113,13 +110,61 @@ impl AttachmentFiles {
         })
     }
 
-    /// Writes a file unless its content is there already. Returns the content's hash, the file's
-    /// name and what it is.
+    /// Takes the images out of the tool results among `events` and stores them, so that the
+    /// mapping of the events can refer to them. Nothing uses them until that is in a Thread's log.
+    ///
+    /// Storing the same images again, as after a restart before that, gives the same Attachments.
+    pub fn store_tool_images<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a mut Event>,
+        now: Timestamp,
+    ) -> rusqlite::Result<ToolImages> {
+        let mut stored = ToolImages::default();
+        for (at, event) in events.into_iter().enumerate() {
+            if let EventKind::ToolCallFinished { images, .. } = &mut event.kind
+                && !images.is_empty()
+            {
+                let images = std::mem::take(images);
+                let images = images.iter().map(|image| self.store_tool_image(image, now));
+                stored.0.insert(at, images.collect::<Result<_, _>>()?);
+            }
+        }
+        Ok(stored)
+    }
+
+    fn store_tool_image(
+        &self,
+        image: &ToolImage,
+        now: Timestamp,
+    ) -> rusqlite::Result<ToolAttachment> {
+        let bytes = &image.data;
+        let kind = Kind::of(bytes);
+        let left_out = ToolAttachment::LeftOut {
+            media_type: kind.media_type.to_owned(),
+            size: kind.size,
+        };
+        if bytes.len() > MAX_ATTACHMENT_LEN {
+            return Ok(left_out);
+        }
+        // The same image always has the same name, so it is one Attachment too.
+        let name = match kind.extension {
+            Some(extension) => format!("image.{extension}"),
+            None => "image".to_owned(),
+        };
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(stored) = self.store(&name, bytes)? else {
+            return Ok(left_out);
+        };
+        let attachment = self.database.write(move |tx| stored.add(tx, name, now))?;
+        Ok(ToolAttachment::Content(attachment))
+    }
+
+    /// Writes a file unless its content is there already.
     fn store(
         &self,
         name: &str,
         bytes: &[u8],
-    ) -> rusqlite::Result<Result<(String, String, Kind), RequestError>> {
+    ) -> rusqlite::Result<Result<StoredFile, RequestError>> {
         let kind = Kind::of(bytes);
         let sha256: String = Sha256::digest(bytes)
             .iter()
@@ -133,7 +178,7 @@ impl AttachmentFiles {
             None => sha256.clone(),
         });
         Ok(match write(&self.directory, &file, bytes) {
-            Ok(()) => Ok((sha256, file, kind)),
+            Ok(()) => Ok(StoredFile { sha256, file, kind }),
             Err(error) => {
                 tracing::error!(%error, "cannot store an Attachment");
                 Err(RequestError {
@@ -191,6 +236,45 @@ impl AttachmentFiles {
             }
         }
         Ok(())
+    }
+}
+
+/// A file that was written, and has no row yet.
+struct StoredFile {
+    /// The hash of its content.
+    sha256: String,
+    /// Its name in the store.
+    file: String,
+    kind: Kind,
+}
+
+impl StoredFile {
+    /// Adds the Attachment that it is the file of.
+    fn add(
+        self,
+        tx: &mut WriteTx<'_>,
+        name: String,
+        now: Timestamp,
+    ) -> rusqlite::Result<StoredAttachment> {
+        let attachment = StoredAttachment {
+            content_ref: ContentRef::new(fresh_id(now)?.to_string()),
+            name,
+            media_type: self.kind.media_type.to_owned(),
+            size: self.kind.size,
+            dimensions: self.kind.dimensions,
+        };
+        attachments::add(tx, &attachment, &self.sha256, &self.file, now)
+    }
+}
+
+/// What became of the images that the tool results among some events had.
+#[derive(Clone, Debug, Default)]
+pub struct ToolImages(BTreeMap<usize, Vec<ToolAttachment>>);
+
+impl ToolImages {
+    /// The images that the event at this place had.
+    pub fn of(&self, at: usize) -> &[ToolAttachment] {
+        self.0.get(&at).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -344,8 +428,12 @@ pub(crate) fn may_embed(command: &Command) -> bool {
 }
 
 /// Puts the images and PDFs of the messages among `commands` into them, as far as the Harness and
-/// its model take them and they fit. Every other file stays a path.
-pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) {
+/// its model take them and they fit. Images are decoded, oriented, shrunk, and converted before
+/// checking the message budget or handing them to the adapter; the stored original never changes.
+/// Returns warning notices for images that couldn't be decoded (including unsupported formats) and
+/// were left as paths.
+pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) -> Vec<String> {
+    let mut notices = Vec::new();
     for command in commands {
         let content = match &mut command.body {
             CommandBody::Prompt { content } | CommandBody::Steer { content } => content,
@@ -364,19 +452,28 @@ pub(crate) fn embed(adapter: &HarnessAdapter, commands: &mut [Command]) {
             let Some((path, media_type)) = native_candidate(block) else {
                 continue;
             };
-            let embedded = match embed_file(adapter, path, media_type, room) {
-                Ok(embedded) => embedded,
+            match embed_file(adapter, path, media_type, room) {
+                Ok(EmbedOutcome::Embedded(attachment, len)) => {
+                    room -= len;
+                    *block = ContentBlock::attachment(attachment);
+                }
+                Ok(EmbedOutcome::Notice(text)) => {
+                    notices.push(text);
+                }
+                Ok(EmbedOutcome::LeaveAsPath) => {}
                 Err(error) => {
                     tracing::warn!(%error, "cannot read an Attachment for a Harness");
-                    None
                 }
-            };
-            if let Some((attachment, len)) = embedded {
-                room -= len;
-                *block = ContentBlock::attachment(attachment);
             }
         }
     }
+    notices
+}
+
+enum EmbedOutcome {
+    Embedded(Attachment, usize),
+    Notice(String),
+    LeaveAsPath,
 }
 
 fn embed_file(
@@ -384,20 +481,73 @@ fn embed_file(
     path: &Path,
     media_type: &str,
     room: usize,
-) -> io::Result<Option<(Attachment, usize)>> {
+) -> io::Result<EmbedOutcome> {
+    if media_type.starts_with("image/") {
+        if room <= AROUND_A_FILE || !adapter_takes_image(adapter, media_type) {
+            return Ok(EmbedOutcome::LeaveAsPath);
+        }
+        let contents = if shrink::is_supported(media_type) {
+            let Some(contents) = read_bounded(path, MAX_ATTACHMENT_LEN)? else {
+                return Ok(EmbedOutcome::LeaveAsPath);
+            };
+            contents
+        } else {
+            Vec::new()
+        };
+        let shrunk = match shrink::shrink(media_type, contents) {
+            Ok(shrunk) => shrunk,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "cannot decode an image Attachment");
+                return Ok(EmbedOutcome::Notice(format!(
+                    "Stead couldn't decode an attached image, so it sent the file's path instead ({error})."
+                )));
+            }
+        };
+        let len = estimated_encoded_len(shrunk.bytes.len());
+        if len > room {
+            return Ok(EmbedOutcome::LeaveAsPath);
+        }
+        return Ok(
+            match adapter.native_attachment(shrunk.media_type, &shrunk.bytes) {
+                Some(attachment) => EmbedOutcome::Embedded(attachment, len),
+                None => EmbedOutcome::LeaveAsPath,
+            },
+        );
+    }
     let size = usize::try_from(fs::metadata(path)?.len()).unwrap_or(usize::MAX);
-    let len = size
-        .div_ceil(3)
-        .saturating_mul(4)
-        .saturating_add(AROUND_A_FILE);
+    let len = estimated_encoded_len(size);
     // Nothing is read for a Harness that doesn't take this sort of file.
     if len > room || adapter.native_attachment(media_type, b"").is_none() {
-        return Ok(None);
+        return Ok(EmbedOutcome::LeaveAsPath);
     }
     let contents = fs::read(path)?;
-    Ok(adapter
-        .native_attachment(media_type, &contents)
-        .map(|attachment| (attachment, len)))
+    Ok(match adapter.native_attachment(media_type, &contents) {
+        Some(attachment) => EmbedOutcome::Embedded(attachment, len),
+        None => EmbedOutcome::LeaveAsPath,
+    })
+}
+
+fn adapter_takes_image(adapter: &HarnessAdapter, media_type: &str) -> bool {
+    adapter.native_attachment(media_type, b"").is_some()
+        || adapter.native_attachment("image/png", b"").is_some()
+        || adapter.native_attachment("image/jpeg", b"").is_some()
+}
+
+fn estimated_encoded_len(size: usize) -> usize {
+    size.div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(AROUND_A_FILE)
+}
+
+fn read_bounded(path: &Path, max_len: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let limit = u64::try_from(max_len).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_len {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 /// The file of a block, if it is an image or a PDF. Nothing else is put into a message itself.

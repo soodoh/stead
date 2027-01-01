@@ -2108,3 +2108,56 @@ fn recorded_events_match() {
     }
     assert!(versions >= 1);
 }
+
+#[test]
+fn strips_trailing_stead_instructions_from_user_messages() {
+    let wrapped =
+        stead_harness::instructions::wrap_prompt_block(&stead_harness::instructions::build());
+    let home = tempfile::tempdir().unwrap();
+    let path = rollout_path(home.path(), "10-00-00", ONE);
+    write_legacy(
+        &path,
+        &[
+            meta(ONE),
+            event(json!({
+                "type": "user_message",
+                "message": format!("Legacy prompt\n\n{wrapped}"),
+                "images": [],
+                "local_images": ["/work/img.png"],
+            })),
+            event(json!({
+                "type": "item_completed",
+                "item": {
+                    "type": "UserMessage",
+                    "id": "u-2",
+                    "content": [
+                        {"type": "text", "text": "Modern prompt"},
+                        {"type": "local_image", "path": "/work/shot.png"},
+                        {"type": "text", "text": wrapped},
+                    ]
+                }
+            })),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+    let messages: Vec<_> = read(&reader, ONE)
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![
+            vec![
+                ContentBlock::text("Legacy prompt"),
+                ContentBlock::attachment(stead_harness::Attachment::path("/work/img.png")),
+            ],
+            vec![
+                ContentBlock::text("Modern prompt"),
+                ContentBlock::attachment(stead_harness::Attachment::path("/work/shot.png")),
+            ],
+        ]
+    );
+}

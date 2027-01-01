@@ -438,9 +438,10 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
         text("a1", "assistant_message", &lines.join("  \n")),
     ]);
     let mut driver = open(&steady);
-    driver.resize(Size::new(41, 16));
+    driver.resize(Size::new(41, 18));
     // The header and its rule, ten lines of conversation (eight lines of text above the blank row
-    // and Working footer), then the composer with its border, the status and the bottom bar.
+    // and Working footer), then the composer with its border, the statusline, the status and the
+    // bottom bar.
     assert_shows(&driver, "line 50.");
     assert_shows(&driver, "line 43.");
     assert_hides(&driver, "line 42.");
@@ -495,4 +496,42 @@ fn the_smallest_screens_draw() {
             driver.screen();
         }
     }
+}
+
+#[test]
+fn a_requested_stop_says_so_and_offers_to_start_steady() {
+    let steady = FakeSteady::new();
+    Log::new(&steady).append([user("m1", "Go"), started(), set_turn("m1"), completed("f1")]);
+    let mut driver = open(&steady);
+    steady.stop_on_request();
+    driver.wait_for(|event| matches!(event, ClientEvent::Disconnected));
+    assert_app_snapshots!(driver, "stopped_on_request");
+    assert_eq!(driver.app().steady_starts.get(), 0);
+
+    driver.key(control(' '));
+    driver.key(KeyCode::Char('S'));
+    assert_eq!(driver.app().steady_starts.get(), 1);
+    assert_hides(&driver, "stopped on request");
+    assert_shows(&driver, "reconnecting");
+
+    driver.app_mut().not_started("no disk space");
+    assert_shows(&driver, "Steady stopped on request · C-Space S starts it");
+    assert_shows(&driver, "Steady wasn't started: no disk space");
+}
+
+#[test]
+fn a_focus_report_and_an_alt_chord_are_remembered_for_stead_doctor() {
+    let steady = FakeSteady::new();
+    Log::new(&steady).append([user("m1", "Go")]);
+    let mut driver = open(&steady);
+    let remembered = |driver: &AppDriver<SteadTui>| {
+        let state = driver.app().remembered();
+        (state.focus_reports_seen, state.alt_chords_seen)
+    };
+    assert_eq!(remembered(&driver), (false, false));
+
+    driver.focus(false);
+    assert_eq!(remembered(&driver), (true, false));
+    driver.key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT));
+    assert_eq!(remembered(&driver), (true, true));
 }

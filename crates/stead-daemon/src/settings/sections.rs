@@ -723,6 +723,10 @@ pub struct Profile {
     pub auth_method_id: Option<String>,
     /// Whose usage it counts as.
     pub usage: ProfileUsage,
+    /// MCP servers Stead provides to this profile.
+    pub mcp: ProfileMcp,
+    /// What Stead tells the agent.
+    pub instructions: ProfileInstructions,
 }
 
 impl Default for Profile {
@@ -746,6 +750,8 @@ impl Default for Profile {
             api_key: None,
             auth_method_id: None,
             usage: ProfileUsage::default(),
+            mcp: ProfileMcp::default(),
+            instructions: ProfileInstructions::default(),
         }
     }
 }
@@ -756,6 +762,34 @@ impl Default for Profile {
 pub struct ProfileUsage {
     /// The billing account. Without this, profiles with the same Harness and home share one.
     pub account: Option<String>,
+}
+
+/// `[profiles.<slug>.mcp]`: MCP servers Stead provides to a Harness profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProfileMcp {
+    /// Provide Stead's own MCP server alongside the profile's own MCP servers.
+    pub stead: bool,
+}
+
+impl Default for ProfileMcp {
+    fn default() -> Self {
+        Self { stead: true }
+    }
+}
+
+/// `[profiles.<slug>.instructions]`: what Stead tells the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProfileInstructions {
+    /// Tell the agent that it runs in Stead, and how to use it.
+    pub stead: bool,
+}
+
+impl Default for ProfileInstructions {
+    fn default() -> Self {
+        Self { stead: true }
+    }
 }
 
 choices! {

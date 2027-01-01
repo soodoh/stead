@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use stead_daemon::settings::sections::{
     AgyAuth, AnsiColor, Archive, DefaultModel, EnvironmentIdentity, FollowUp, Git, Harness,
     KeepAwake, Listen, Log, LogLevel, NewWorkspace, NotificationKind, Notifications, OptionValue,
-    Profile, ProfileUsage, ProjectClones, ProjectRoots, Refine, SecretReference, SecretValue, Span,
-    Terminal, TextGeneration, Threads, Titles, Usage, Web, WebhookFormat, Workflows, Worktree,
+    Profile, ProfileInstructions, ProfileMcp, ProfileUsage, ProjectClones, ProjectRoots, Refine,
+    SecretReference, SecretValue, Span, Terminal, TextGeneration, Threads, Titles, Usage, Web,
+    WebhookFormat, Workflows, Worktree,
 };
 use stead_daemon::settings::{Registry, Section, Settings, SettingsError, registry};
 use stead_harness::AccessLevel;
@@ -331,6 +332,8 @@ fn a_harness_profile_is_read() {
         api_key = { secret = "agy" }
         auth_method_id = "oauth"
         usage.account = "me"
+        mcp.stead = false
+        instructions.stead = false
 
         [profiles.claude]
         "#,
@@ -364,10 +367,20 @@ fn a_harness_profile_is_read() {
         usage: ProfileUsage {
             account: Some("me".to_owned()),
         },
+        mcp: ProfileMcp { stead: false },
+        instructions: ProfileInstructions { stead: false },
     };
     assert_eq!(settings.profiles()["work"], expected);
     let bare = &settings.profiles()["claude"];
-    assert_eq!((bare.enabled, &bare.harness), (true, &None));
+    assert_eq!(
+        (
+            bare.enabled,
+            &bare.harness,
+            bare.mcp.stead,
+            bare.instructions.stead,
+        ),
+        (true, &None, true, true)
+    );
 }
 
 #[test]

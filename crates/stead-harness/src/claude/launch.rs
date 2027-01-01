@@ -3,14 +3,17 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::modes;
-use crate::event::{Anchor, AnchorKind, NativeSessionId};
+use super::{modes, wire};
+use crate::capabilities::HarnessVersion;
+use crate::event::{Anchor, AnchorKind, HarnessModel, NativeSessionId};
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
-    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, SignInLaunchRequest,
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, McpServerSpec,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    SignInLaunchRequest,
 };
 
 /// Flags every headless launch needs for the wire this adapter speaks.
@@ -50,12 +53,30 @@ pub(super) fn headless(
     own_id: &NativeSessionId,
     fork_origin: Option<&NativeSessionId>,
     pending_rewind: Option<&Anchor>,
+    disable_system_prompt_snapshot: bool,
     request: &HeadlessLaunchRequest,
 ) -> Result<LaunchSpec, LaunchError> {
     check_session_uuid(own_id)?;
-    let session_args = session_args(own_id, fork_origin, pending_rewind, &request.session)?;
+    let session_args = session_args(
+        own_id,
+        fork_origin,
+        pending_rewind,
+        disable_system_prompt_snapshot,
+        &request.session,
+    )?;
 
     let mut spec = base(&request.cwd, &request.profile)?;
+    let stead_instructions = request
+        .instructions
+        .as_deref()
+        .filter(|text| !text.is_empty());
+    let merged_append_prompt = if let Some(stead) = stead_instructions {
+        let (kept_args, profile_prompt) = split_append_system_prompt(&spec.args);
+        spec.args = kept_args;
+        combine_append_system_prompt(profile_prompt.as_deref(), Some(stead))
+    } else {
+        None
+    };
     // Claude lets the last repeated flag win, so a profile can't change the wire or the level.
     spec.args.extend(WIRE_FLAGS.iter().map(ToString::to_string));
     let mode = modes::name(request.access_level);
@@ -66,11 +87,103 @@ pub(super) fn headless(
             spec.args.extend([flag.to_owned(), value.clone()]);
         }
     }
+    if let Some(mcp) = &request.mcp_server {
+        append_mcp_args(&mut spec.args, mcp)?;
+    }
+    if let Some(prompt) = merged_append_prompt {
+        spec.args
+            .extend(["--append-system-prompt".to_owned(), prompt]);
+    }
     spec.args.extend(session_args);
     // The question model holds Markdown, so a profile can't ask for another format.
     let (name, format) = QUESTION_PREVIEWS;
     spec.env.insert(name.to_owned(), format.to_owned());
     Ok(spec)
+}
+
+/// Removes `--append-system-prompt X` and `--append-system-prompt=X` flags from `extra_args`
+/// (stopping at `--` and leaving `--append-system-prompt-file` untouched), returning the
+/// remaining arguments and the last `--append-system-prompt` value if any.
+fn split_append_system_prompt(extra_args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut kept = Vec::with_capacity(extra_args.len());
+    let mut profile_prompt: Option<String> = None;
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        if arg == "--" {
+            kept.extend_from_slice(&extra_args[i..]);
+            break;
+        }
+        if arg == "--append-system-prompt" {
+            if let Some(value) = extra_args.get(i + 1) {
+                profile_prompt = Some(value.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--append-system-prompt=") {
+            profile_prompt = Some(value.to_owned());
+            i += 1;
+            continue;
+        }
+        kept.push(arg.clone());
+        i += 1;
+    }
+    (kept, profile_prompt)
+}
+
+fn combine_append_system_prompt(profile: Option<&str>, stead: Option<&str>) -> Option<String> {
+    let profile = profile.filter(|text| !text.is_empty());
+    let stead = stead.filter(|text| !text.is_empty());
+    match (profile, stead) {
+        (Some(profile), Some(stead)) => Some(format!("{profile}\n\n{stead}")),
+        (Some(profile), None) => Some(profile.to_owned()),
+        (None, Some(stead)) => Some(stead.to_owned()),
+        (None, None) => None,
+    }
+}
+
+/// The effective `--append-system-prompt` text Claude receives for a profile's `extra_args` and
+/// optional Stead `instructions`.
+///
+/// Mirrors Claude's rule that only the last `--append-system-prompt` wins and puts the profile's
+/// text first and Stead's after it. Leaves `--append-system-prompt-file` untouched.
+pub fn effective_append_system_prompt(
+    extra_args: &[String],
+    instructions: Option<&str>,
+) -> Option<String> {
+    let (_, profile_prompt) = split_append_system_prompt(extra_args);
+    combine_append_system_prompt(profile_prompt.as_deref(), instructions)
+}
+
+/// Appends additive `--mcp-config` (never `--strict-mcp-config`) and per-tool `--allowedTools`
+/// entries by explicit name (never a wildcard) for Stead's MCP server.
+fn append_mcp_args(args: &mut Vec<String>, mcp: &McpServerSpec) -> Result<(), LaunchError> {
+    let command = mcp.command.to_str().ok_or_else(|| {
+        LaunchError::InvalidRequest(format!("MCP command {:?} is not valid UTF-8", mcp.command))
+    })?;
+    let mut entry = serde_json::Map::new();
+    entry.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    entry.insert("command".to_owned(), Value::String(command.to_owned()));
+    entry.insert("args".to_owned(), json!(mcp.args));
+    if !mcp.env.is_empty() {
+        entry.insert(
+            "env".to_owned(),
+            serde_json::to_value(&mcp.env).expect("MCP env map serializes"),
+        );
+    }
+    let mut servers = serde_json::Map::new();
+    servers.insert(mcp.name.clone(), Value::Object(entry));
+    let config = json!({ "mcpServers": Value::Object(servers) });
+    args.extend(["--mcp-config".to_owned(), config.to_string()]);
+    if !mcp.pre_approved_tools.is_empty() {
+        let rules: Vec<String> = mcp
+            .pre_approved_tools
+            .iter()
+            .map(|tool| format!("mcp__{}__{tool}", mcp.name))
+            .collect();
+        args.extend(["--allowedTools".to_owned(), rules.join(",")]);
+    }
+    Ok(())
 }
 
 fn check_session_uuid(id: &NativeSessionId) -> Result<(), LaunchError> {
@@ -115,6 +228,7 @@ fn session_args(
     own_id: &NativeSessionId,
     fork_origin: Option<&NativeSessionId>,
     pending_rewind: Option<&Anchor>,
+    disable_system_prompt_snapshot: bool,
     session: &HeadlessSession,
 ) -> Result<Vec<String>, LaunchError> {
     match session {
@@ -143,6 +257,9 @@ fn session_args(
             if let Some(anchor) = pending_rewind {
                 check_claude_anchor(anchor, "native Rewind")?;
                 args.extend(["--resume-session-at".to_owned(), anchor.value.clone()]);
+            }
+            if disable_system_prompt_snapshot {
+                args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
             }
             Ok(args)
         }
@@ -184,6 +301,9 @@ fn session_args(
                 args.extend(["--resume-session-at".to_owned(), anchor.value.clone()]);
             }
             args.extend(["--session-id".to_owned(), own_id.to_string()]);
+            if disable_system_prompt_snapshot {
+                args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
+            }
             Ok(args)
         }
     }
@@ -197,17 +317,250 @@ pub(super) fn sign_in(request: &SignInLaunchRequest) -> Result<LaunchSpec, Launc
     Ok(spec)
 }
 
-/// `claude --version`, which needs no login.
+/// Flags that answer a single `initialize` control request without running user or project
+/// hooks, starting MCP servers, or writing a session file.
+const MODELS_PROBE_FLAGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+    "--safe-mode",
+    "--strict-mcp-config",
+];
+
+/// Request ids sent for [`ProbeKind::Models`].
+const MODELS_REQUEST_ID: &str = "stead-models";
+const SETTINGS_REQUEST_ID: &str = "stead-settings";
+
+/// `claude --version` (needs no login) or `claude -p --safe-mode` for `initialize`'s `models`
+/// and `get_settings`'s `applied.model`.
 pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
-    if request.probe != ProbeKind::Version {
-        return Err(LaunchError::Unsupported(format!(
-            "{:?} probe",
-            request.probe
-        )));
-    }
     let mut spec = base(&request.cwd, &request.profile)?;
-    spec.args.push("--version".to_owned());
+    match request.probe {
+        ProbeKind::Version => spec.args.push("--version".to_owned()),
+        ProbeKind::Models => spec
+            .args
+            .extend(MODELS_PROBE_FLAGS.iter().map(ToString::to_string)),
+        ProbeKind::Usage => {
+            return Err(LaunchError::Unsupported(format!(
+                "{:?} probe",
+                request.probe
+            )));
+        }
+    }
     Ok(spec)
+}
+
+pub(super) fn probe_stdin(probe: ProbeKind) -> Vec<u8> {
+    match probe {
+        ProbeKind::Models => {
+            let mut bytes = jsonl::line(&wire::control_request(
+                MODELS_REQUEST_ID,
+                &json!({"subtype": "initialize"}),
+            ));
+            bytes.extend_from_slice(&jsonl::line(&wire::control_request(
+                SETTINGS_REQUEST_ID,
+                &json!({"subtype": "get_settings"}),
+            )));
+            bytes
+        }
+        ProbeKind::Version | ProbeKind::Usage => Vec::new(),
+    }
+}
+
+pub(super) fn parse_probe(probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+    match probe {
+        ProbeKind::Version => HarnessVersion::find_in(&String::from_utf8_lossy(stdout))
+            .map(|version| ProbeReport::Version {
+                version: version.to_string(),
+            })
+            .ok_or_else(|| OutputError::Malformed("it has no version".to_owned())),
+        ProbeKind::Models => parse_models(stdout),
+        ProbeKind::Usage => Err(OutputError::Unsupported("Usage probe".to_owned())),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProbeControlMessage {
+    #[serde(rename = "type")]
+    kind: String,
+    response: Option<wire::ControlResponse>,
+}
+
+/// Whitelisted model fields from Claude's `initialize` response; the rest of the response is
+/// ignored so account details, commands, or settings are never parsed or returned.
+#[derive(Deserialize)]
+struct ProbeInitializeResponse {
+    models: Option<Vec<ProbeModel>>,
+}
+
+#[derive(Deserialize)]
+struct ProbeModel {
+    value: String,
+    #[serde(default, rename = "resolvedModel")]
+    resolved_model: Option<String>,
+    #[serde(default, rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, rename = "supportsEffort")]
+    supports_effort: Option<bool>,
+    #[serde(default, rename = "supportedEffortLevels")]
+    supported_effort_levels: Option<Vec<String>>,
+}
+
+/// Whitelisted `applied.model` field from Claude's `get_settings` response; all other user
+/// settings, sources, and environment values in that response are ignored.
+#[derive(Deserialize)]
+struct ProbeSettingsResponse {
+    applied: Option<ProbeAppliedSettings>,
+}
+
+#[derive(Deserialize)]
+struct ProbeAppliedSettings {
+    model: Option<String>,
+}
+
+fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+    let mut responses = Vec::new();
+    if let Ok(value) = serde_json::from_slice::<Value>(stdout)
+        && let Ok(msg) = ProbeControlMessage::deserialize(value)
+        && msg.kind == "control_response"
+        && let Some(response) = msg.response
+    {
+        responses.push(response);
+    } else {
+        let mut lines = LineBuffer::default();
+        let mut complete = lines.push(stdout);
+        complete.push(lines.take());
+        for line in complete {
+            let Some(value) = jsonl::parse(&line) else {
+                continue;
+            };
+            if let Ok(msg) = ProbeControlMessage::deserialize(value)
+                && msg.kind == "control_response"
+                && let Some(response) = msg.response
+            {
+                responses.push(response);
+            }
+        }
+    }
+
+    fn control_request_id(response: &wire::ControlResponse) -> &str {
+        match response {
+            wire::ControlResponse::Success { request_id, .. }
+            | wire::ControlResponse::Error { request_id, .. } => request_id.as_str(),
+        }
+    }
+
+    let init_pos = responses
+        .iter()
+        .position(|response| control_request_id(response) == MODELS_REQUEST_ID)
+        .or_else(|| {
+            responses
+                .iter()
+                .position(|response| control_request_id(response) != SETTINGS_REQUEST_ID)
+        })
+        .ok_or_else(|| OutputError::Malformed("it has no initialize response".to_owned()))?;
+    let init_response = responses.remove(init_pos);
+
+    let applied_model = responses
+        .into_iter()
+        .find(|response| control_request_id(response) == SETTINGS_REQUEST_ID)
+        .and_then(|response| match response {
+            wire::ControlResponse::Success {
+                response: Some(payload),
+                ..
+            } => serde_json::from_value::<ProbeSettingsResponse>(payload)
+                .ok()
+                .and_then(|settings| settings.applied)
+                .and_then(|applied| applied.model)
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty()),
+            _ => None,
+        });
+
+    let payload = match init_response {
+        wire::ControlResponse::Success { response, .. } => response
+            .ok_or_else(|| OutputError::Malformed("initialize response is empty".to_owned()))?,
+        wire::ControlResponse::Error { error, .. } => {
+            return Err(OutputError::Failed(
+                error.unwrap_or_else(|| "initialize failed".to_owned()),
+            ));
+        }
+    };
+
+    let init: ProbeInitializeResponse = serde_json::from_value(payload).map_err(|_| {
+        OutputError::Malformed("initialize models have unexpected shape".to_owned())
+    })?;
+    let raw_models = init
+        .models
+        .ok_or_else(|| OutputError::Malformed("initialize response has no models".to_owned()))?;
+
+    let mut models = Vec::with_capacity(raw_models.len());
+    let mut resolved_models: Vec<Option<String>> = Vec::with_capacity(raw_models.len());
+    for entry in raw_models {
+        let id = entry.value.trim().to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        let name = entry
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| id.clone(), str::to_owned);
+        let description = entry
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let effort_levels = match (entry.supports_effort, entry.supported_effort_levels) {
+            (Some(false), _) | (None, None) => Some(Vec::new()),
+            (_, Some(levels)) => Some(levels),
+            (Some(true), None) => None,
+        };
+        let resolved = entry
+            .resolved_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        models.push(HarnessModel {
+            id,
+            name,
+            description,
+            effort_levels,
+            default_effort: None,
+        });
+        resolved_models.push(resolved);
+    }
+    // Map `applied.model`, which carries only the resolved id, to a listed id:
+    // 1. An exact `value` match, such as a pinned model id.
+    // 2. The last entry, if it resolves to that model: Claude appends the configured model when
+    //    it isn't a standard entry, and `opusplan` resolves to the same model as `sonnet`.
+    // 3. The first entry that resolves to it, so `"default"` wins over an alias of the same model.
+    let default_model = applied_model.as_deref().and_then(|applied| {
+        models
+            .iter()
+            .find(|model| model.id == applied)
+            .or_else(|| {
+                let resolves = |resolved: &Option<String>| resolved.as_deref() == Some(applied);
+                if resolved_models.last().is_some_and(resolves) {
+                    return models.last();
+                }
+                models.get(resolved_models.iter().position(resolves)?)
+            })
+            .map(|model| model.id.clone())
+    });
+    Ok(ProbeReport::Models {
+        models,
+        default_model,
+    })
 }
 
 /// Flags that keep a one-shot to answering its prompt: nothing set up for the project or the

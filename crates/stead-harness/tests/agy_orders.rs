@@ -307,8 +307,10 @@ enum Defect {
     ///   reading the starter's answer first (unless a same-poll root message orders them), or an
     ///   earlier child answer is read in a later poll than the starter's own answer before a stop,
     ///   or a child's wake answer is read alongside a previously unread `Start`/`Message` from
-    ///   before the starter's already-read answer under a known stop (indistinguishable from the
-    ///   child answering before the starter).
+    ///   before the starter's already-read answer under a known stop of the starter — whether that
+    ///   known stop is the one that ended the woken run or a later stop of the same stopped
+    ///   starter with no intervening starter resume (indistinguishable from the child answering
+    ///   before the starter).
     UntellableOrder,
     /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
     /// lost or told twice".
@@ -1003,19 +1005,29 @@ impl World {
                 && sub.starter() != Parent
             {
                 let who = sub.starter();
-                let mut wake_stops = self.acts[act.index + 1..].iter().filter(|stop| {
+                if let Some(first_stop) = self.acts[act.index + 1..].iter().find(|stop| {
                     stop.action.stops(who)
                         && stop.was_running[who as usize]
                         && self
                             .last_run(who, stop)
                             .is_some_and(|wake| wake.index == act.index)
-                });
-                if let Some(first_stop) = wake_stops.next() {
+                }) {
                     if self.is_untellable_wake(who, act) {
                         defects.insert(Rule::StoppedAnswerWakeUntellable);
                     }
-                    let stop_known = self.is_stop_known(first_stop, read)
-                        || wake_stops.any(|stop| self.is_stop_known(stop, read));
+                    // When an earlier poll already read `Answer(who)` and a stop of `who` is known
+                    // (either `first_stop` itself, or a later stop of `who` before any starter
+                    // resume, such as `KillAll(Parent)` read ahead of an unread `KillAll(Child)`),
+                    // `AgyAdapter` has already recorded `who` as `stopped_while_idle`. Reading
+                    // `Start(sub)`/`Message(who, sub)` and `Answer(sub)` together in this poll
+                    // produces the exact same live events, per-actor transcripts (up to arbitrary
+                    // answer text), and poll boundaries as `Answer(sub)` happening before
+                    // `Answer(who)` (where `who` stayed idle at the stop). `AgyAdapter` breaks
+                    // that tie in favor of no false `Stopped`, so the wake order is untellable.
+                    let stop_known = self.acts[first_stop.index..]
+                        .iter()
+                        .take_while(|later| !is_starter_resume(later.action, who))
+                        .any(|stop| stop.action.stops(who) && self.is_stop_known(stop, read));
                     if stop_known
                         && has(&self.acts[..act.index], Answer(who), |prev| {
                             prev.is_read(before)
@@ -2661,6 +2673,168 @@ fn a_plain_interrupt_is_read_with_its_prompts_stop_notice() {
     }
     let (start, interrupt) = (world.acts[1], world.acts[2]);
     assert!(!world.read_before_stop(&start, &interrupt));
+}
+
+#[test]
+fn answer_wake_read_with_unread_task_matches_later_known_ancestor_stop() {
+    let defects_of = |history: &[Step]| {
+        let mut world = World::default();
+        for step in FIRST_PROMPT.iter().chain(history) {
+            world.step(*step);
+        }
+        world.defects
+    };
+
+    // `Nested` answers, `Deep` answers (waking `Nested`), `Child` runs `KillAll(Child)` (stopping
+    // `Nested`, unread until the final poll), and `Parent` runs `KillAll(Parent)` (read in an
+    // earlier poll while `Start(Deep)` is still unread). The wake poll then reads `Start(Deep)`
+    // and `Answer(Deep)` together under the already-known `KillAll(Parent)`, which is
+    // indistinguishable from `Deep` answering before `Nested`.
+    let later_known_ancestor_stop = [
+        Do(Start(Child)),
+        Write(Parent),
+        Write(Parent),
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Nested)),
+        Poll,
+        Write(Deep),
+        Write(Child),
+        Live,
+        Do(Answer(Deep)),
+        Do(KillAll(Child)),
+        Write(Nested),
+        Poll,
+        Do(KillAll(Parent)),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Write(Child),
+        LeaveOut,
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Nested),
+        Write(Nested),
+        Poll,
+        Write(Child),
+        Poll,
+    ];
+    assert_eq!(
+        defects_of(&later_known_ancestor_stop),
+        BTreeSet::from([Rule::AnswerWakeReadWithUnreadTask])
+    );
+
+    // Opposite-truth twin (`Deep` answers before `Nested`, so `Nested` is idle at both kills)
+    // produces the same live events and transcript visibility at every poll and passes under
+    // `AgyAdapter`'s no-false-`Stopped` tie-breaker.
+    let deep_answered_first = [
+        Do(Start(Child)),
+        Write(Parent),
+        Write(Parent),
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Deep)),
+        Do(Answer(Nested)),
+        Poll,
+        Write(Deep),
+        Write(Child),
+        Live,
+        Do(KillAll(Child)),
+        Write(Nested),
+        Poll,
+        Do(KillAll(Parent)),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Write(Child),
+        LeaveOut,
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Nested),
+        Write(Nested),
+        Poll,
+        Write(Child),
+        Poll,
+    ];
+    assert!(try_play(&deep_answered_first).is_ok());
+
+    // Negative control: when neither `KillAll(Child)` nor `KillAll(Parent)` is known at the wake
+    // poll (both are flushed only for the final poll), `Nested` is not yet idle-stopped when
+    // `Answer(Deep)` is read, so `Answer(Deep)` wakes `Nested` into `running_nested` and the final
+    // poll reports `Nested Stopped`.
+    let stop_known_only_after_wake_poll = [
+        Do(Start(Child)),
+        Write(Parent),
+        Write(Parent),
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Nested)),
+        Poll,
+        Write(Deep),
+        Write(Child),
+        Live,
+        Do(Answer(Deep)),
+        Do(KillAll(Child)),
+        Write(Nested),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Nested),
+        Write(Nested),
+        Poll,
+        Do(KillAll(Parent)),
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+    ];
+    assert!(defects_of(&stop_known_only_after_wake_poll).is_empty());
+    play(&stop_known_only_after_wake_poll);
+
+    // Narrowing check: a later known stop *after* an intervening starter resume of `who` does not
+    // make an unread earlier `first_stop` count as known for `AnswerWakeReadWithUnreadTask`.
+    let stop_after_starter_resume = [
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Start(Deep)),
+        Do(Answer(Nested)),
+        Write(Child),
+        Poll,
+        Do(Answer(Deep)),
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Do(Interrupt),
+        Live,
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Poll,
+    ];
+    assert!(!defects_of(&stop_after_starter_resume).contains(&Rule::AnswerWakeReadWithUnreadTask));
 }
 
 #[test]

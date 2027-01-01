@@ -2,10 +2,12 @@
 //! [`doctor`](crate::request::RequestBody::Doctor), and the holders that answer a
 //! [`holders_list`](crate::request::RequestBody::HoldersList).
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 
 use crate::handshake::Build;
-use crate::harness::HarnessInfo;
+use crate::harness::{HarnessBinary, HarnessInfo};
 use crate::settings::SettingsStatus;
 use crate::terminal::TerminalId;
 use crate::thread_log::ThreadId;
@@ -53,6 +55,17 @@ pub struct DoctorReport {
     /// Web Push. Left out until Steady reports on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_push: Option<DoctorSection>,
+}
+
+impl DoctorReport {
+    /// Everything but the [`warnings`](Self::warnings), as lines for people. `steady doctor` and
+    /// `stead doctor` print the warnings first, each their own way, and then this.
+    pub fn details(&self) -> String {
+        let mut text = String::new();
+        // Writing to a `String` doesn't fail.
+        let _ = write_details(&mut text, self);
+        text
+    }
 }
 
 /// Something in a [`DoctorReport`] that the user should fix.
@@ -246,4 +259,114 @@ pub enum HolderSignal {
     Kill,
     /// `SIGHUP`.
     Hangup,
+}
+
+fn write_details(text: &mut String, report: &DoctorReport) -> std::fmt::Result {
+    let build = &report.build;
+    writeln!(text, "build: {} ({})", build.version, build.git_sha)?;
+    let paths = &report.paths;
+    writeln!(text, "paths:")?;
+    for (name, path) in [
+        ("runtime", &paths.runtime),
+        ("data", &paths.data),
+        ("state", &paths.state),
+        ("config", &paths.config),
+        ("socket", &paths.socket),
+        ("database", &paths.database),
+        ("settings", &paths.settings),
+        ("log", &paths.log),
+    ] {
+        writeln!(text, "  {name}: {path}")?;
+    }
+    writeln!(text, "holders: {}", report.holder_count)?;
+    writeln!(text, "harnesses:")?;
+    for harness in &report.harnesses {
+        write_harness(text, harness)?;
+    }
+    match &report.settings_error {
+        Some(error) => writeln!(text, "settings: refused: {}", error.message)?,
+        None => writeln!(text, "settings: ok")?,
+    }
+    writeln!(text, "notifications:")?;
+    for backend in &report.notification_backends {
+        let state = match &backend.state {
+            NotificationBackendState::Connecting => "connecting".to_owned(),
+            NotificationBackendState::Ready { server } => format!("ready ({server})"),
+            NotificationBackendState::Unavailable { reason } => format!("unavailable: {reason}"),
+        };
+        writeln!(text, "  {}: {state}", backend.name)?;
+    }
+    match &report.placement {
+        ServicePlacement::Systemd { unit } => writeln!(text, "service: systemd unit {unit}")?,
+        ServicePlacement::Setsid => writeln!(text, "service: setsid")?,
+    }
+    if let Some(lingering) = report.lingering {
+        writeln!(text, "lingering: {}", if lingering { "on" } else { "off" })?;
+    }
+    writeln!(
+        text,
+        "PATH: {}",
+        report.path.as_deref().unwrap_or("not set")
+    )?;
+    if !report.missing_from_path.is_empty() {
+        let missing = report.missing_from_path.join(", ");
+        writeln!(text, "not on PATH: {missing}")?;
+    }
+    if let Some(login) = report.github_login {
+        writeln!(
+            text,
+            "GitHub login: {}",
+            if login { "found" } else { "missing" }
+        )?;
+    }
+    write_section(text, "listener", report.listener.as_ref())?;
+    write_section(text, "web push", report.web_push.as_ref())
+}
+
+/// A Harness that is there or that the settings have a profile of, with each profile that runs
+/// something else.
+fn write_harness(text: &mut String, harness: &HarnessInfo) -> std::fmt::Result {
+    let is_missing = matches!(harness.binary, HarnessBinary::Missing { .. });
+    if is_missing && !harness.profiles.iter().any(|profile| profile.configured) {
+        return Ok(());
+    }
+    let tested = harness.tested_versions.as_deref().unwrap_or("none");
+    let describe = |binary: &HarnessBinary| match binary {
+        HarnessBinary::Found {
+            path,
+            version: Some(version),
+            tested: is_tested,
+        } => {
+            let verdict = if *is_tested { "tested" } else { "UNTESTED" };
+            format!("{version} ({verdict}; tested: {tested}) at {path}")
+        }
+        HarnessBinary::Found { path, .. } => format!("unknown version at {path}"),
+        HarnessBinary::Missing { looked_for } => {
+            let looked_for = looked_for.as_deref().unwrap_or("no binary");
+            format!("missing: {looked_for}")
+        }
+    };
+    writeln!(text, "  {}: {}", harness.name, describe(&harness.binary))?;
+    for profile in &harness.profiles {
+        if profile.binary != harness.binary || is_missing && profile.configured {
+            let binary = describe(&profile.binary);
+            writeln!(text, "    profile {}: {binary}", profile.slug)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_section(
+    text: &mut String,
+    name: &str,
+    section: Option<&DoctorSection>,
+) -> std::fmt::Result {
+    let Some(section) = section else {
+        return Ok(());
+    };
+    writeln!(text, "{name}:")?;
+    for line in &section.lines {
+        writeln!(text, "  {line}")?;
+    }
+    Ok(())
 }

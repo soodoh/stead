@@ -60,7 +60,7 @@ run = [
   "bun run lint",
   "bun run check:docs",
   "bun run check:changesets",
-  # Every OS-dependent file under crates/ is in os_paths in ci.yml, so its PRs are tested on macOS.
+  # Every OS-dependent file under crates/ or xtask/ is in os_paths in ci.yml, so its PRs are tested on macOS.
   "bun run check:os-paths",
   "cargo fmt --all --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",

@@ -64,6 +64,8 @@ expression: read(file.path())
     "option_as_alt"
   ],
   "welcome_done": true,
+  "focus_reports_seen": true,
+  "alt_chords_seen": true,
   "pending_click": {
     "view": {
       "kind": "thread",

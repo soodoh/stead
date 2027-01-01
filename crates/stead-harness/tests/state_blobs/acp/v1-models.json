@@ -1,0 +1,155 @@
+{
+	"envelope_version": 1,
+	"adapter_id": "acp",
+	"state_version": 1,
+	"payload": {
+		"flavor": "generic",
+		"fell_back_from_agy": false,
+		"cwd": "/work",
+		"first_access": null,
+		"session_id": "sess-1",
+		"fork": null,
+		"phase": {
+			"type": "ready"
+		},
+		"connection": {
+			"lines": {
+				"text": "",
+				"rest": []
+			},
+			"requests_sent": 2,
+			"pending": {}
+		},
+		"agent": {
+			"name": "New Agent",
+			"version": "1.2.3",
+			"reopens": "resume",
+			"takes": {
+				"image": false,
+				"audio": false,
+				"embedded_context": false
+			},
+			"forks": false,
+			"renames": false,
+			"takes_instructions": false,
+			"takes_agy_instructions": false
+		},
+		"protocol": "v2",
+		"waiting": [],
+		"early": [],
+		"in_flight": [],
+		"open_prompts": [],
+		"deferred_turn_outcome": null,
+		"harness_turn_active": false,
+		"reported": [],
+		"unmatched": [],
+		"turn_active": false,
+		"session_saved": false,
+		"interrupted": false,
+		"ending": null,
+		"transcript": {
+			"messages": [],
+			"open": null,
+			"unnamed": 0,
+			"calls": [],
+			"finished_calls": [],
+			"terminals": []
+		},
+		"meter": {
+			"reported": {
+				"input": 0,
+				"cache_read": 0,
+				"cache_write": 0,
+				"output": 0,
+				"model": null
+			},
+			"session_cost": null,
+			"cost_before": null,
+			"is_unused": true,
+			"cost_reported": false,
+			"model": "fast-1"
+		},
+		"context_used": null,
+		"context_size": null,
+		"requests": [],
+		"requests_opened": 0,
+		"process_id": "process-1",
+		"config": {
+			"mode": null,
+			"modes": [],
+			"requested_mode": null,
+			"normal_mode": null,
+			"access_after_plan": null,
+			"model": {
+				"option_id": "model",
+				"current": "fast-1"
+			},
+			"effort": {
+				"option_id": "effort",
+				"current": "low"
+			},
+			"reported_mode": null,
+			"reported_model": ["fast-1", "low"],
+			"models": [
+				{
+					"id": "fast-1",
+					"name": "Fast",
+					"description": "Quick responses"
+				},
+				{
+					"id": "pro-1",
+					"name": "Pro"
+				}
+			],
+			"model_efforts": {
+				"fast-1": ["low", "high"]
+			},
+			"default_efforts": {
+				"fast-1": "low"
+			},
+			"default_model": "fast-1",
+			"reported_models": [
+				[
+					{
+						"id": "fast-1",
+						"name": "Fast",
+						"description": "Quick responses",
+						"effort_levels": ["low", "high"],
+						"default_effort": "low"
+					},
+					{
+						"id": "pro-1",
+						"name": "Pro"
+					}
+				],
+				"fast-1"
+			]
+		},
+		"cursors": {
+			"timeline": [],
+			"cursors": [],
+			"keeps_all": false
+		},
+		"plans": {
+			"plans": []
+		},
+		"subagents": {
+			"children": {}
+		},
+		"background": null,
+		"commands": [],
+		"title": null,
+		"capabilities": [
+			"streaming",
+			"reasoning",
+			"interrupt",
+			"resume",
+			"path_attachments",
+			"approvals",
+			"questions",
+			"set_model",
+			"set_effort"
+		],
+		"outputs": []
+	}
+}

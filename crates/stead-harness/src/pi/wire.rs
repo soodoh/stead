@@ -77,6 +77,8 @@ pub(super) enum WireEvent {
     },
     ExtensionError {
         extension_path: String,
+        #[serde(default)]
+        event: Option<String>,
         error: String,
     },
     /// A [`Dialog`] or a [`UiRequest`].
@@ -302,6 +304,8 @@ pub(super) enum Report {
         role: String,
         timestamp: i64,
     },
+    /// Stead's MCP server could not be registered via `registerMcpServer`.
+    McpRejected { server: String, reason: String },
 }
 
 /// What the adapter reads from the answer to `get_state`.

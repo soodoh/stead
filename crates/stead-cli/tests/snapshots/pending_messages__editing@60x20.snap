@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/pending_messages.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                           ╭───────────────╮"
+"                                           │ Fix the build │"
+"                                           ╰───────────────╯"
+"                                                            "
+" ⠋ Working                                                  "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+" ◷ queued        run the tests                              "
+" ✎ editing       update the PR                              "
+"━━ editing · Enter saves, empty cancels ━━━━━━━━━━━━━━━━━━━━"
+" › update the PR                                            "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · ⠋ working                     C-c C-c interrupt"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

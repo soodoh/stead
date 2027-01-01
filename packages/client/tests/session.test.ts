@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { encodeFrame, type Frame, MAX_FRAME_LEN } from "../src/codec.ts";
 import type {
 	Build,
@@ -38,6 +38,27 @@ function serverHello(): Frame {
 	});
 }
 
+function expectCleanOpen(outputs: SessionOutput[]): void {
+	expect(outputs).toEqual([
+		{ kind: "connect" },
+		{
+			kind: "send",
+			frame: control({
+				type: "hello",
+				protocol_major: PROTOCOL_MAJOR,
+				build: BUILD,
+				capabilities: [],
+				client_kind: "web",
+				auth: { type: "local" },
+			}),
+		},
+		{
+			kind: "event",
+			event: { type: "connected", environment_id: ENV_ID },
+		},
+	]);
+}
+
 function openSession(session: ClientSession): SessionOutput[] {
 	session.start();
 	session.transportConnected();
@@ -73,6 +94,338 @@ describe("ClientSession (sans-IO core)", () => {
 				},
 			},
 		]);
+	});
+
+	test("refuses oversized non-attachment requests without tracking or sending them", () => {
+		const threadId = "01KCRT0000THREAD0000000001";
+		const bodies: RequestBody[] = [
+			// Exceeds MAX_FRAME_LEN raw.
+			{
+				type: "thread_send",
+				thread_id: threadId,
+				text: "a".repeat(MAX_FRAME_LEN),
+			},
+			// Under 16 MiB raw, over 16 MiB once JSON-escaped.
+			{
+				type: "thread_send",
+				thread_id: threadId,
+				text: "\x00".repeat(3 * 1024 * 1024),
+			},
+			{
+				type: "settings_replace",
+				base: "rev-1",
+				text: "\n".repeat(9 * 1024 * 1024),
+			},
+			{
+				type: "terminal_open",
+				on_exit: "keep",
+				ephemeral: true,
+				input_file: { name: "big.bin", bytes: "A".repeat(MAX_FRAME_LEN) },
+			},
+		];
+
+		for (const body of bodies) {
+			// Connected: refused immediately, nothing sent now or after reconnect.
+			const connected = new ClientSession(localClientConfig(BUILD, "web"));
+			openSession(connected);
+			const connectedId = connected.request(body);
+			expect(connected.drainOutputs()).toEqual([
+				{
+					kind: "event",
+					event: {
+						type: "response",
+						request_id: connectedId,
+						error: {
+							code: "request_too_large",
+							message: expect.any(String),
+						},
+					},
+				},
+			]);
+			connected.transportDisconnected(100);
+			connected.drainOutputs();
+			connected.tick(10_000);
+			connected.drainOutputs();
+			connected.transportConnected();
+			connected.handleFrame(serverHello());
+			connected.drainOutputs();
+			connected.handleFrame(control({ type: "welcome" }));
+			expect(connected.drainOutputs()).toEqual([
+				{
+					kind: "event",
+					event: { type: "connected", environment_id: ENV_ID },
+				},
+			]);
+
+			// Disconnected: refused immediately, nothing sent on connect.
+			const disconnected = new ClientSession(localClientConfig(BUILD, "web"));
+			const disconnectedId = disconnected.request(body);
+			expect(disconnected.drainOutputs()).toEqual([
+				{
+					kind: "event",
+					event: {
+						type: "response",
+						request_id: disconnectedId,
+						error: {
+							code: "request_too_large",
+							message: expect.any(String),
+						},
+					},
+				},
+			]);
+			expectCleanOpen(openSession(disconnected));
+		}
+
+		// Oversized attachment_upload while disconnected still returns attachment_too_large.
+		const session = new ClientSession(localClientConfig(BUILD, "web"));
+		const attachmentId = session.request({
+			type: "attachment_upload",
+			name: "big.bin",
+			bytes: "A".repeat(MAX_FRAME_LEN),
+		});
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: attachmentId,
+					error: {
+						code: "attachment_too_large",
+						message: expect.any(String),
+					},
+				},
+			},
+		]);
+		expectCleanOpen(openSession(session));
+	});
+
+	test("counts envelope and length-prefixed kind byte when enforcing frame limit", () => {
+		const threadId = "01KCRT0000THREAD0000000001";
+		const clientRequestId = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
+		const baseFrame: ControlFrame = {
+			type: "request",
+			id: 1,
+			client_request_id: clientRequestId,
+			body: { type: "thread_send", thread_id: threadId, text: "" },
+		};
+		const baseLen =
+			1 + new TextEncoder().encode(JSON.stringify(baseFrame)).byteLength;
+		const maxTextLen = MAX_FRAME_LEN - baseLen;
+
+		// Exact MAX_FRAME_LEN (including kind byte and client_request_id) fits and is sent.
+		const fitting = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(fitting);
+		const fittingId = fitting.request(
+			{
+				type: "thread_send",
+				thread_id: threadId,
+				text: "a".repeat(maxTextLen),
+			},
+			clientRequestId,
+		);
+		const sent = fitting.drainOutputs();
+		expect(sent).toHaveLength(1);
+		const sentOutput = sent[0];
+		expect(sentOutput?.kind).toBe("send");
+		if (sentOutput?.kind !== "send" || sentOutput.frame.kind !== "control") {
+			throw new Error("expected a sent control frame");
+		}
+		expect(1 + (encodeFrame(sentOutput.frame) as string).length).toBe(
+			MAX_FRAME_LEN,
+		);
+		fitting.handleFrame(
+			control({
+				type: "response",
+				id: 1,
+				result: { type: "thread_interrupt_requested" },
+			}),
+		);
+		expect(fitting.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: fittingId,
+					result: { type: "thread_interrupt_requested" },
+				},
+			},
+		]);
+
+		// One byte longer exceeds length-prefixed framing even though WebSocket would allow it.
+		const tooLarge = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(tooLarge);
+		const tooLargeId = tooLarge.request(
+			{
+				type: "thread_send",
+				thread_id: threadId,
+				text: "a".repeat(maxTextLen + 1),
+			},
+			clientRequestId,
+		);
+		expect(tooLarge.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: tooLargeId,
+					error: {
+						code: "request_too_large",
+						message: expect.any(String),
+					},
+				},
+			},
+		]);
+
+		// Queued while disconnected fitting id=1, then pushed over MAX_FRAME_LEN when 9
+		// subscriptions bump its wire id to 10 (one extra digit).
+		const reconnect = new ClientSession(localClientConfig(BUILD, "web"));
+		for (let i = 0; i < 9; i++) {
+			reconnect.subscribeEnvironmentIndex();
+		}
+		const queuedId = reconnect.request(
+			{
+				type: "thread_send",
+				thread_id: threadId,
+				text: "a".repeat(maxTextLen),
+			},
+			clientRequestId,
+		);
+		expect(reconnect.drainOutputs()).toEqual([]);
+		reconnect.start();
+		reconnect.transportConnected();
+		reconnect.handleFrame(serverHello());
+		reconnect.drainOutputs();
+		reconnect.handleFrame(control({ type: "welcome" }));
+		const outputs = reconnect.drainOutputs();
+		expect(outputs.filter((output) => output.kind === "send")).toHaveLength(9);
+		expect(
+			outputs.filter(
+				(output) =>
+					output.kind === "event" &&
+					output.event.type === "response" &&
+					output.event.request_id === queuedId &&
+					"error" in output.event &&
+					output.event.error.code === "request_too_large",
+			),
+		).toHaveLength(1);
+
+		// A borderline attachment_upload that fails the loose 1024-byte heuristic yet fits in
+		// MAX_FRAME_LEN is still sent; one byte over MAX_FRAME_LEN returns attachment_too_large.
+		const name = "a".repeat(200);
+		const uploadBaseLen =
+			1 +
+			new TextEncoder().encode(
+				JSON.stringify({
+					type: "request",
+					id: 1,
+					body: { type: "attachment_upload", name, bytes: "" },
+				} satisfies ControlFrame),
+			).byteLength;
+		const borderline = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(borderline);
+		borderline.request({
+			type: "attachment_upload",
+			name,
+			bytes: "A".repeat(MAX_FRAME_LEN - uploadBaseLen),
+		});
+		expect(borderline.drainOutputs().map((output) => output.kind)).toEqual([
+			"send",
+		]);
+
+		const overUpload = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(overUpload);
+		const overUploadId = overUpload.request({
+			type: "attachment_upload",
+			name,
+			bytes: "A".repeat(MAX_FRAME_LEN - uploadBaseLen + 1),
+		});
+		expect(overUpload.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: overUploadId,
+					error: { code: "attachment_too_large", message: expect.any(String) },
+				},
+			},
+		]);
+
+		// Non-base64 bytes strings containing escapable characters are still caught in TS.
+		const escapedUpload = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(escapedUpload);
+		const escapedUploadId = escapedUpload.request({
+			type: "attachment_upload",
+			name: "bad.bin",
+			bytes: "\x00".repeat(3 * 1024 * 1024),
+		});
+		expect(escapedUpload.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: escapedUploadId,
+					error: { code: "attachment_too_large", message: expect.any(String) },
+				},
+			},
+		]);
+
+		const escapedInputFile = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(escapedInputFile);
+		const escapedInputFileId = escapedInputFile.request({
+			type: "terminal_open",
+			on_exit: "keep",
+			ephemeral: true,
+			input_file: { name: "bad.bin", bytes: "\x00".repeat(3 * 1024 * 1024) },
+		});
+		expect(escapedInputFile.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: escapedInputFileId,
+					error: { code: "request_too_large", message: expect.any(String) },
+				},
+			},
+		]);
+	});
+
+	test("skips JSON serialization when cheap bounds prove a request fits", () => {
+		const threadId = "01KCRT0000THREAD0000000001";
+		const session = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(session);
+		const bodies: RequestBody[] = [
+			{
+				type: "thread_send",
+				thread_id: threadId,
+				text: "a".repeat(2 * 1024 * 1024),
+			},
+			{
+				type: "settings_replace",
+				base: "rev-1",
+				text: "a".repeat(2 * 1024 * 1024),
+			},
+			{
+				type: "terminal_open",
+				on_exit: "keep",
+				ephemeral: true,
+				input_file: { name: "ok.bin", bytes: "A".repeat(10 * 1024 * 1024) },
+			},
+			{
+				type: "attachment_upload",
+				name: "ok.bin",
+				bytes: "A".repeat(13 * 1024 * 1024),
+			},
+		];
+		const spy = spyOn(JSON, "stringify");
+		try {
+			for (const body of bodies) {
+				session.request(body);
+			}
+			expect(spy).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
+		expect(session.drainOutputs()).toHaveLength(bodies.length);
 	});
 
 	test("runs handshake with caller-chosen client kind, auth, and sorted capabilities", () => {
@@ -1319,5 +1672,8 @@ describe("ClientSession Terminal streams", () => {
 			event: { type: "disconnected" },
 		});
 		expect(isMutatingRequest({ type: "steady_stop" })).toBe(true);
+		expect(isMutatingRequest({ type: "model_list", profile: "claude" })).toBe(
+			false,
+		);
 	});
 });

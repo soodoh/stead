@@ -6,6 +6,7 @@
 //! - [`event`]: Normalized Harness events, Subagent scopes, and Harness-native anchors.
 //! - [`command`]: Steady-assigned commands and content blocks.
 //! - [`request`]: Approval requests and questions, and their answers.
+//! - [`instructions`]: Stead's fixed instructions text and prompt-block helpers.
 //! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, sign-in
 //!   TUIs, one-shot text generation and probes.
 //! - [`model_option`]: The switches and choices that a Harness offers for some of its models.
@@ -49,6 +50,7 @@ pub mod event;
 pub mod fake;
 pub mod gemini;
 mod id;
+pub mod instructions;
 mod jsonl;
 pub mod launch;
 pub mod model_option;
@@ -80,15 +82,16 @@ pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
     Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
-    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
-    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
-    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, HarnessModel, MessageId,
+    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 pub use gemini::GeminiReader;
 pub use launch::{
     AgyAuth, HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile,
-    LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    SignInLaunchRequest, StateFile, UsageWindow,
+    LaunchSpec, McpServerSpec, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, SignInLaunchRequest, StateFile, UsageWindow,
 };
 pub use model_option::{
     DeclaredModelOptions, ModelOption, ModelOptionChoice, ModelOptionValue, ReportedModelOption,
@@ -104,4 +107,5 @@ pub use request::{
     QuestionDefault, QuestionId, QuestionOption, RequestId, check_answers,
 };
 pub use time::Timestamp;
+pub use tool_output::strip_image_data;
 pub use version_notice::{SessionVersionNotice, UntestedHarnessNotice};

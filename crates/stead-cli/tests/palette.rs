@@ -229,7 +229,9 @@ fn empty_palette_and_gt_prefix_list_commands_and_registered_entries() {
     click_on(&mut driver, "Command Palette");
     press(&mut driver, ">options");
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "Thread options: not built yet");
+    assert_shows(&driver, "Thread options");
+    assert_shows(&driver, "Profile");
+    driver.key(KeyCode::Esc);
 
     click_on(&mut driver, "Command Palette");
     press(&mut driver, ">rewind");
@@ -807,6 +809,7 @@ fn selecting_a_search_hit_opens_the_thread_and_reveals_the_matching_item() {
                 title: "Check retry policy".to_owned(),
                 input: json!({ "cmd": "rg backoff" }),
                 output: "retry_backoff_ms=500".to_owned(),
+                attachments: Vec::new(),
                 status: ItemStatus::Completed,
             },
         ),

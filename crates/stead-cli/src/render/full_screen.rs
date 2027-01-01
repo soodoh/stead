@@ -10,7 +10,7 @@ use stead_protocol::terminal::TerminalSize;
 
 use super::terminal::TerminalView;
 use super::{ACCENT, bars, copy_mode, pane, spread, whole, width_of};
-use crate::app::{ConnectionState, CopySource, FullScreen, PaneState, ViewState};
+use crate::app::{CopySource, FullScreen, PaneState, ViewState};
 use crate::keymap::{Action, Context};
 use crate::text::{one_line, truncate};
 
@@ -45,8 +45,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, full: &FullScree
     let mut said = Vec::new();
     let notice = view.notice.map(bars::notice_in_header);
     // The bottom bar, which would say this and the notice, is covered.
-    if view.connection != ConnectionState::Connected {
-        said.push("  reconnecting".yellow());
+    if let Some(unreached) = bars::unreached(view) {
+        said.push(format!("  {unreached}").yellow());
     }
     // As on a Pane's border, the status of copy mode or quick select takes the place of the size.
     if let Some(copying) = copying {

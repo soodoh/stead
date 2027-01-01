@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
+use common::diagnostics::describe_path_presence;
 use common::{Home, outcome, wait_for, write_script};
 use github::{FakeGitHub, TOKEN};
 use stead_client::Client;
@@ -824,14 +825,6 @@ fn read_diagnostic_file(path: &Path) -> String {
         Ok(bytes) => String::from_utf8_lossy(&bytes).trim_end().to_owned(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "<absent>".to_owned(),
         Err(error) => format!("<unreadable: {error}>"),
-    }
-}
-
-fn describe_path_presence(path: &Path) -> String {
-    match path.try_exists() {
-        Ok(true) => "present".to_owned(),
-        Ok(false) => "absent".to_owned(),
-        Err(error) => format!("unknown ({error})"),
     }
 }
 

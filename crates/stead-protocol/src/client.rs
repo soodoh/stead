@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 
-use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
+use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES, json_exceeds};
 use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, ClientKind, DeviceSigner, Hello, PROTOCOL_MAJOR, PairAuth,
@@ -59,8 +59,11 @@ use crate::stream::{
     Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
     ThreadLogSnapshotEnd,
 };
-use crate::terminal::{TerminalId, TerminalSize};
-use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
+use crate::terminal::{
+    NewTabPosition, TerminalId, TerminalInputFile, TerminalOpen, TerminalOpenPlacement,
+    TerminalSize,
+};
+use crate::thread_log::{ContentRef, Entry, Item, Items, ThreadId, fold};
 use crate::{CloseReason, ControlFrame, Ulid, UuidV7};
 
 /// How a [`ClientSession`] proves who it is in every `hello`.
@@ -282,7 +285,9 @@ pub enum ClientEvent {
         /// Why, and what the user can do about it, in words for them.
         reason: String,
     },
-    /// The server answered a request made through [`ClientSession::request`].
+    /// The server answered a request made through [`ClientSession::request`], or the session
+    /// refused it locally because its encoded frame would exceed
+    /// [`MAX_FRAME_LEN`].
     Response {
         /// The request.
         request_id: RequestId,
@@ -769,7 +774,10 @@ impl ClientSession {
     ///
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
-    /// An `attachment_upload` that fits in no frame is answered here, as the server would.
+    /// A request whose encoded frame exceeds [`MAX_FRAME_LEN`] (counting the length-prefixed
+    /// framing's kind byte) is answered here with [`ErrorCode::AttachmentTooLarge`] for
+    /// `attachment_upload` or [`ErrorCode::RequestTooLarge`] for any other request, without
+    /// tracking or sending it.
     /// Connection-scoped `view_activity` and `view_close` requests are dropped instead of queued
     /// while disconnected.
     /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log),
@@ -781,14 +789,7 @@ impl ClientSession {
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
-        if fits_in_no_frame(&body) {
-            self.event(ClientEvent::Response {
-                request_id,
-                outcome: Outcome::Error(RequestError::new(
-                    ErrorCode::AttachmentTooLarge,
-                    format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
-                )),
-            });
+        if self.reject_if_oversized(request_id, client_request_id, &body) {
             return request_id;
         }
         if is_connection_scoped_view_request(&body) && self.state != State::Open {
@@ -1012,11 +1013,15 @@ impl ClientSession {
             self.send_subscribe(subscription_id);
             self.send_page_load(subscription_id);
         }
-        let requests = std::mem::take(&mut self.requests);
-        for (request_id, request) in &requests {
-            self.send_request(*request_id, request);
+        let mut kept = BTreeMap::new();
+        for (request_id, request) in std::mem::take(&mut self.requests) {
+            if self.reject_if_oversized(request_id, request.client_request_id, &request.body) {
+                continue;
+            }
+            self.send_request(request_id, &request);
+            kept.insert(request_id, request);
         }
-        self.requests = requests;
+        self.requests = kept;
     }
 
     fn resumable(&self, subscription_id: SubscriptionId) -> Option<&ResumableSubscription> {
@@ -1383,6 +1388,23 @@ impl ClientSession {
         );
     }
 
+    fn reject_if_oversized(
+        &mut self,
+        request_id: RequestId,
+        client_request_id: Option<UuidV7>,
+        body: &RequestBody,
+    ) -> bool {
+        let Some(error) = oversized_request_error(self.next_wire_id, client_request_id, body)
+        else {
+            return false;
+        };
+        self.event(ClientEvent::Response {
+            request_id,
+            outcome: Outcome::Error(error),
+        });
+        true
+    }
+
     /// Sends a request on the current connection, and returns its wire id.
     fn send_wire(
         &mut self,
@@ -1419,13 +1441,202 @@ fn is_connection_scoped_view_request(body: &RequestBody) -> bool {
     )
 }
 
-/// Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself.
-fn fits_in_no_frame(body: &RequestBody) -> bool {
-    /// More than the rest of the frame takes up.
-    const AROUND: usize = 1024;
-    let RequestBody::AttachmentUpload { name, bytes } = body else {
-        return false;
-    };
-    // JSON writes a character of the name in up to 6 bytes.
-    bytes.len().div_ceil(3) * 4 + name.len() * 6 + AROUND > MAX_FRAME_LEN
+/// Borrowed mirror of `ControlFrame::Request(Request)` so size checks avoid cloning `body`.
+/// `client_session::request_frame_limit_counts_envelope_and_kind_byte_exactly` verifies exact
+/// byte parity with `length_prefixed::encode`.
+#[derive(Serialize)]
+struct RequestFrameRef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_request_id: Option<UuidV7>,
+    body: &'a RequestBody,
+}
+
+/// More than the frame envelope (kind byte, `type`, `id`, optional `client_request_id`,
+/// `body` tag, and field names) takes up for the bounded request variants below.
+const REQUEST_ENVELOPE_BOUND: usize = 1024;
+
+/// If sending `body` with `wire_id` and `client_request_id` exceeds [`MAX_FRAME_LEN`] in the
+/// stricter (length-prefixed) framing, returns the local error response for it.
+fn oversized_request_error(
+    wire_id: u64,
+    client_request_id: Option<UuidV7>,
+    body: &RequestBody,
+) -> Option<RequestError> {
+    if !request_exceeds_max_frame(wire_id, client_request_id, body) {
+        return None;
+    }
+    Some(if matches!(body, RequestBody::AttachmentUpload { .. }) {
+        RequestError::new(
+            ErrorCode::AttachmentTooLarge,
+            format!("a file can't have more than {MAX_ATTACHMENT_LEN} bytes"),
+        )
+    } else {
+        RequestError::new(
+            ErrorCode::RequestTooLarge,
+            format!("a request frame can't have more than {MAX_FRAME_LEN} bytes"),
+        )
+    })
+}
+
+fn request_exceeds_max_frame(
+    wire_id: u64,
+    client_request_id: Option<UuidV7>,
+    body: &RequestBody,
+) -> bool {
+    if let Some((lower, upper)) = request_size_bounds(body) {
+        if upper.saturating_add(REQUEST_ENVELOPE_BOUND) <= MAX_FRAME_LEN {
+            return false;
+        }
+        if lower >= MAX_FRAME_LEN {
+            return true;
+        }
+    }
+    // Length-prefixed framing counts one kind byte before the JSON payload.
+    json_exceeds(
+        &RequestFrameRef {
+            kind: "request",
+            id: wire_id,
+            client_request_id,
+            body,
+        },
+        MAX_FRAME_LEN - 1,
+    )
+}
+
+/// Cheap `(lower, upper)` bounds on the variable-length JSON bytes of large request bodies.
+/// Returning `None` falls through to exact JSON length counting.
+fn request_size_bounds(body: &RequestBody) -> Option<(usize, usize)> {
+    match body {
+        RequestBody::AttachmentUpload { name, bytes } => {
+            let len = base64_len(bytes);
+            Some((len, escaped_upper_bound(name).saturating_add(len)))
+        }
+        RequestBody::ThreadSend {
+            thread_id,
+            text,
+            follow_up: _,
+            attachments,
+        }
+        | RequestBody::ThreadInterruptAndSend {
+            thread_id,
+            text,
+            attachments,
+        } => {
+            let att = attachments_upper_bound(attachments);
+            let upper = escaped_upper_bound(thread_id.as_str())
+                .saturating_add(escaped_upper_bound(text))
+                .saturating_add(att);
+            Some((text.len(), upper))
+        }
+        RequestBody::ThreadQueueEdit {
+            thread_id,
+            item_id,
+            text,
+            attachments,
+        } => {
+            let att = attachments.as_deref().map_or(0, attachments_upper_bound);
+            let upper = escaped_upper_bound(thread_id.as_str())
+                .saturating_add(escaped_upper_bound(item_id.as_str()))
+                .saturating_add(escaped_upper_bound(text))
+                .saturating_add(att);
+            Some((text.len(), upper))
+        }
+        RequestBody::ThreadSetDraft {
+            thread_id,
+            text,
+            attachments,
+        } => {
+            let text_len = text.as_deref().map_or(0, str::len);
+            let att = attachments.as_deref().map_or(0, attachments_upper_bound);
+            let upper = escaped_upper_bound(thread_id.as_str())
+                .saturating_add(opt_escaped_upper_bound(text.as_deref()))
+                .saturating_add(att);
+            Some((text_len, upper))
+        }
+        RequestBody::SubagentSteer {
+            thread_id,
+            subagent_id,
+            text,
+        } => {
+            let upper = escaped_upper_bound(thread_id.as_str())
+                .saturating_add(escaped_upper_bound(subagent_id.as_str()))
+                .saturating_add(escaped_upper_bound(text));
+            Some((text.len(), upper))
+        }
+        RequestBody::SettingsReplace { base, text } => {
+            let upper =
+                escaped_upper_bound(base.as_str()).saturating_add(escaped_upper_bound(text));
+            Some((text.len(), upper))
+        }
+        RequestBody::TerminalOpen(open) => {
+            let TerminalOpen {
+                project_id,
+                thread_id,
+                cwd,
+                command,
+                on_exit: _,
+                input_file,
+                ephemeral: _,
+                placement,
+            } = open.as_ref();
+            let placement_upper = match placement {
+                None | Some(TerminalOpenPlacement::ConversationPane) => 0,
+                Some(TerminalOpenPlacement::NewTab { position }) => match position {
+                    NewTabPosition::AfterConversation | NewTabPosition::End => 0,
+                    NewTabPosition::After { tab_id } => escaped_upper_bound(tab_id.as_str()),
+                },
+                Some(TerminalOpenPlacement::Split {
+                    terminal_id,
+                    direction: _,
+                }) => escaped_upper_bound(terminal_id.as_str()),
+            };
+            let (input_lower, input_upper) =
+                input_file
+                    .as_ref()
+                    .map_or((0, 0), |TerminalInputFile { name, bytes }| {
+                        let bytes_len = base64_len(bytes);
+                        (
+                            bytes_len,
+                            escaped_upper_bound(name).saturating_add(bytes_len),
+                        )
+                    });
+            let lower = cwd
+                .as_deref()
+                .map_or(0, str::len)
+                .saturating_add(command.as_deref().map_or(0, str::len))
+                .saturating_add(input_lower);
+            let upper = opt_escaped_upper_bound(project_id.as_ref().map(|id| id.as_str()))
+                .saturating_add(opt_escaped_upper_bound(
+                    thread_id.as_ref().map(|id| id.as_str()),
+                ))
+                .saturating_add(opt_escaped_upper_bound(cwd.as_deref()))
+                .saturating_add(opt_escaped_upper_bound(command.as_deref()))
+                .saturating_add(input_upper)
+                .saturating_add(placement_upper);
+            Some((lower, upper))
+        }
+        _ => None,
+    }
+}
+
+/// JSON writes every UTF-8 byte in at most 6 bytes (control chars as `\u00XX`).
+fn escaped_upper_bound(text: &str) -> usize {
+    text.len().saturating_mul(6)
+}
+
+fn opt_escaped_upper_bound(text: Option<&str>) -> usize {
+    text.map_or(0, escaped_upper_bound)
+}
+
+fn attachments_upper_bound(attachments: &[ContentRef]) -> usize {
+    attachments.iter().fold(0usize, |acc, content_ref| {
+        acc.saturating_add(escaped_upper_bound(content_ref.as_str()).saturating_add(3))
+    })
+}
+
+fn base64_len(bytes: &[u8]) -> usize {
+    bytes.len().div_ceil(3).saturating_mul(4)
 }

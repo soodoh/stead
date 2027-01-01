@@ -14,10 +14,10 @@ use stead_harness::launch::{
 use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
-    AcpAdapter, Adapter, AdapterOutput, Anchor, Attachment, BackgroundWorkId, Capabilities,
-    ClaudeAdapter, ClockTick, Command, CommandId, DeclaredModelOptions, Event, LaunchError,
-    LaunchSettings, LaunchSpec, NativeSessionId, OutputError, OutputStream, PiAdapter, StateBlob,
-    StateError, SubagentScope, TestedVersionRange,
+    AcpAdapter, Adapter, AdapterOutput, Anchor, AnchorKind, Attachment, BackgroundWorkId,
+    Capabilities, ClaudeAdapter, ClockTick, Command, CommandId, DeclaredModelOptions, Event,
+    LaunchError, LaunchSettings, LaunchSpec, McpServerSpec, NativeSessionId, OutputError,
+    OutputStream, PiAdapter, StateBlob, StateError, SubagentScope, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -212,6 +212,75 @@ impl HarnessAdapter {
         }
     }
 
+    /// Whether this adapter supports injecting Stead's stdio MCP server.
+    pub fn supports_mcp_injection(&self) -> bool {
+        match self {
+            #[cfg(feature = "test-support")]
+            Self::Fake(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Configures Stead's injected MCP server on this adapter (for ACP `mcpServers` + pre-approval
+    /// and Claude/pi rejection detection).
+    #[must_use]
+    pub fn with_mcp_server(self, mcp_server: McpServerSpec) -> Self {
+        match self {
+            Self::Claude(adapter) => {
+                Self::Claude(Box::new(adapter.with_mcp_server(mcp_server.name)))
+            }
+            Self::Pi(adapter) => Self::Pi(Box::new(adapter.with_mcp_server(mcp_server.name))),
+            Self::Acp(adapter) => Self::Acp(Box::new(adapter.with_mcp_server(mcp_server))),
+            Self::Agy(adapter) => Self::Agy(Box::new(adapter.with_mcp_server(mcp_server))),
+            #[cfg(feature = "test-support")]
+            Self::Fake(adapter) => Self::Fake(adapter),
+        }
+    }
+
+    /// Configures Stead's fixed instructions text on ACP/agy adapters (Claude and pi read
+    /// `HeadlessLaunchRequest::instructions`).
+    #[must_use]
+    pub fn with_instructions(self, instructions: impl Into<String>) -> Self {
+        match self {
+            Self::Acp(adapter) => Self::Acp(Box::new(adapter.with_instructions(instructions))),
+            Self::Agy(adapter) => Self::Agy(Box::new(adapter.with_instructions(instructions))),
+            other => other,
+        }
+    }
+
+    /// Seeds prompt-borne instructions already delivered in an earlier process of an ACP/agy
+    /// session that lacks native `Capability::SystemPrompt`.
+    #[must_use]
+    pub fn with_prompt_instructions_delivered(
+        self,
+        fingerprint: impl Into<String>,
+        anchor: Option<Anchor>,
+    ) -> Self {
+        let message_id = anchor
+            .and_then(|anchor| (anchor.kind == AnchorKind::AcpMessageId).then_some(anchor.value));
+        match self {
+            Self::Acp(adapter) => Self::Acp(Box::new(
+                adapter.with_prompt_instructions_delivered(fingerprint, message_id),
+            )),
+            Self::Agy(adapter) => Self::Agy(Box::new(
+                adapter.with_prompt_instructions_delivered(fingerprint, message_id),
+            )),
+            other => other,
+        }
+    }
+
+    /// Passes `--system-prompt-snapshot off` on a resumed or forked Claude launch so Claude uses
+    /// this launch's `--append-system-prompt` instead of the session's recorded snapshot.
+    #[must_use]
+    pub fn without_system_prompt_snapshot(self) -> Self {
+        match self {
+            Self::Claude(adapter) => {
+                Self::Claude(Box::new(adapter.without_system_prompt_snapshot()))
+            }
+            other => other,
+        }
+    }
+
     /// Whether this adapter drives Antigravity and needs child-work polling through [`AgyReader`].
     pub fn is_agy(&self) -> bool {
         matches!(self, Self::Agy(_))
@@ -369,12 +438,29 @@ impl HarnessAdapter {
         with!(self, adapter => adapter.parse_one_shot(stdout))
     }
 
+    /// Whether this Harness supports [`ProbeKind::Models`] (asking for models without opening a
+    /// session). Generic ACP agents return `false` and supply models only from live sessions.
+    pub fn supports_models_probe(harness: &Harness) -> bool {
+        let request = ProbeLaunchRequest {
+            cwd: "/".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile::default(),
+        };
+        let spec = Self::without_session(harness).probe_launch_spec(&request);
+        !matches!(spec, Err(LaunchError::Unsupported(_)))
+    }
+
     /// [`Adapter::probe_launch_spec`].
     pub fn probe_launch_spec(
         &self,
         request: &ProbeLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         with!(self, adapter => adapter.probe_launch_spec(request))
+    }
+
+    /// [`Adapter::probe_stdin`].
+    pub fn probe_stdin(&self, probe: ProbeKind) -> Vec<u8> {
+        with!(self, adapter => adapter.probe_stdin(probe))
     }
 
     /// [`Adapter::parse_probe`].

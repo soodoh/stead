@@ -12,6 +12,7 @@ use crate::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
     SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
 };
+use crate::instructions;
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
@@ -151,6 +152,11 @@ impl<'a> Mapper<'a> {
 
     fn user_message(&mut self, text: &str) {
         self.ensure_turn();
+        let text = if self.scope.is_none() {
+            instructions::strip_prompt_block_str(text)
+        } else {
+            text
+        };
         let message = EventKind::UserMessage {
             command_id: None,
             content: vec![ContentBlock::text(text)],
@@ -247,6 +253,7 @@ impl<'a> Mapper<'a> {
             call_id: call_id.clone(),
             status,
             result: Some(result),
+            images: Vec::new(),
         };
         self.emit(finished);
 
@@ -298,6 +305,7 @@ impl<'a> Mapper<'a> {
             call_id: ToolCallId::new(self.item_id(open.step)),
             status: ToolCallStatus::Failed,
             result: None,
+            images: Vec::new(),
         };
         self.emit(finished);
     }

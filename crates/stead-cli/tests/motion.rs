@@ -402,7 +402,7 @@ fn a_running_commands_last_lines_show_under_it() {
     driver.resize(SIZES[2]);
     let expected = ["… 6 earlier lines", "line 07", "line 08", "line 09"];
     assert_eq!(output_rows(&driver), expected);
-    driver.resize(Size::new(60, 11));
+    driver.resize(Size::new(60, 13));
     assert_eq!(output_rows(&driver).len(), 3);
 }
 

@@ -17,8 +17,8 @@ source: crates/stead-cli/tests/conversation.rs
  ┆ External: from another program
  ┆   Ran 2 commands ›
 
-                                                                   ╭───────────╮
-                                                                   │ From here │
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
  ┆                                                       ╰─────────────────────╯
  ┆
@@ -36,5 +36,5 @@ source: crates/stead-cli/tests/conversation.rs
                                                                    ╭───────────╮
                                                                    │ From here │
                                                                    ╰───────────╯
-
- ⠋ Working
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

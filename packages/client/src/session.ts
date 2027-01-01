@@ -1,4 +1,14 @@
-import { type Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES } from "./codec.ts";
+import {
+	type Frame,
+	MAX_FRAME_LEN,
+	MAX_STREAM_BYTES,
+	textExceedsByteLen,
+} from "./codec.ts";
+import {
+	type DeviceSigner,
+	deviceAuthChallenge,
+	pairAuthChallenge,
+} from "./device-key.ts";
 import {
 	applyIndexChange,
 	type IndexRecords,
@@ -13,6 +23,8 @@ import type {
 	CloseReason,
 	ControlFrame,
 	Cursor,
+	DeviceName,
+	Ed25519Signature,
 	EnvironmentIndexChange,
 	EnvironmentIndexSnapshotChunk,
 	EnvironmentIndexSnapshotEnd,
@@ -20,12 +32,15 @@ import type {
 	IndexChange,
 	IndexRecord,
 	Item,
+	Nonce,
 	NotificationClicked,
+	PairingCode,
 	RejectReason,
 	RequestBody,
 	RequestError,
 	Response,
 	ResponseBody,
+	ServerHello,
 	Stream,
 	TerminalId,
 	TerminalResync,
@@ -50,6 +65,34 @@ export const DEAD_AFTER_MS = 45_000;
 /** The most columns or rows a Terminal or a View of one can have. */
 const MAX_CELLS = 0xffff;
 
+/** How a client proves who it is in every `hello` frame. */
+export type ClientAuth =
+	/** For a transport that has already checked the user. It isn't allowed over `/ws`. */
+	| { type: "local" }
+	/** A paired Device, which signs each connection's fresh challenge. */
+	| {
+			type: "device";
+			/** The Device's id, assigned when it paired with this Environment. */
+			deviceId: Ulid;
+			signer: DeviceSigner;
+	  }
+	/**
+	 * A new Device that pairs with a one-time code. Once it has, the session authenticates as
+	 * that Device on every later connection.
+	 *
+	 * If the connection drops after Steady has used up the code but before its `welcome`
+	 * arrives, the next one is refused with `pairing_code_invalid`, and the user needs a new
+	 * code.
+	 */
+	| {
+			type: "pair";
+			code: PairingCode;
+			/** What to call the new Device. */
+			deviceName: DeviceName;
+			/** Holds the key that the new Device registers. */
+			signer: DeviceSigner;
+	  };
+
 /** What the client says about itself in every `hello` frame. */
 export interface ClientConfig {
 	/** Protocol major this client speaks (defaults to `PROTOCOL_MAJOR`). */
@@ -61,7 +104,12 @@ export interface ClientConfig {
 	/** What kind of client this is. */
 	clientKind: ClientKind;
 	/** How the client authenticates. */
-	auth: Auth;
+	auth: ClientAuth;
+	/**
+	 * The only Environment to talk to, such as a pairing link's. When another one answers, the
+	 * client sends it nothing, not even the pairing code, and stops with an `unreachable` event.
+	 */
+	pinnedEnvironmentId?: Ulid;
 }
 
 /** A convenience config for a local client speaking `PROTOCOL_MAJOR` with `local` auth. */
@@ -118,10 +166,21 @@ export interface EnvironmentIndexState {
  * asserted on by `fixtures/protocol/`.
  */
 export type ClientEvent =
+	| {
+			/**
+			 * Steady registered the client as a new Device, because it asked to pair. The app
+			 * keeps the id: with it and the same key, a later client uses `device` auth.
+			 * `connected` follows.
+			 */
+			type: "paired";
+			device_id: Ulid;
+	  }
 	| { type: "connected"; environment_id: Ulid }
 	| { type: "disconnected" }
 	| { type: "closed"; reason: CloseReason }
 	| { type: "rejected"; reason: RejectReason }
+	/** The client can't connect, and trying again wouldn't help, so it stops as if rejected. */
+	| { type: "unreachable"; reason: string }
 	| ({ type: "response"; request_id: RequestId } & (
 			| { result: ResponseBody }
 			| { error: RequestError }
@@ -243,18 +302,42 @@ export interface ClientSessionOptions {
 export type SessionOutput =
 	| { kind: "connect" }
 	| { kind: "send"; frame: Frame }
+	/**
+	 * Sign `challenge` with `signer`, then hand the same array back with the signature to
+	 * `authSigned`, or to `authSigningFailed`. It also stands for the connection it came from.
+	 */
+	| {
+			kind: "sign";
+			signer: DeviceSigner;
+			challenge: Uint8Array<ArrayBuffer>;
+	  }
 	| { kind: "close" }
 	| { kind: "schedule_tick"; atMs: number }
 	| { kind: "event"; event: ClientEvent };
+
+/** What the Device key has to sign on one connection. */
+interface Proof {
+	challenge: Uint8Array<ArrayBuffer>;
+	/** The auth block that the signature completes. */
+	authWith(signature: Ed25519Signature): Auth;
+}
+
+interface AwaitingSignature {
+	kind: "awaiting_signature";
+	environmentId: Ulid;
+	proof: Proof;
+}
 
 type SessionState =
 	| { kind: "idle" }
 	| { kind: "connecting" }
 	| { kind: "awaiting_server_hello" }
+	| AwaitingSignature
 	| { kind: "awaiting_welcome"; environmentId: Ulid }
 	| { kind: "open" }
 	| { kind: "waiting_to_reconnect"; atMs: number }
 	| { kind: "rejected" }
+	| { kind: "unreachable" }
 	| { kind: "closed" };
 
 interface TrackedRequest {
@@ -393,6 +476,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "settings_text":
 		case "secret_list":
 		case "harness_list":
+		case "model_list":
 		case "doctor":
 		case "holders_list":
 		case "devices_list":
@@ -477,13 +561,189 @@ export function isMutatingRequest(body: RequestBody): boolean {
 	}
 }
 
-/** Whether `body` uploads a file so large that the server can't be sent it, to refuse it itself. */
-function fitsInNoFrame(body: RequestBody): boolean {
-	// JSON writes a UTF-16 code unit of the name in up to 6 bytes, and the rest takes less than 1 KiB.
-	return (
-		body.type === "attachment_upload" &&
-		body.bytes.length + body.name.length * 6 + 1024 > MAX_FRAME_LEN
-	);
+/**
+ * More than the frame envelope (kind byte, `type`, `id`, optional `client_request_id`,
+ * `body` tag, and field names) takes up for the bounded request variants below.
+ */
+const REQUEST_ENVELOPE_BOUND = 1024;
+
+function requestTooLargeError(): RequestError {
+	return {
+		code: "request_too_large",
+		message: `a request frame can't have more than ${MAX_FRAME_LEN} bytes`,
+	};
+}
+
+/**
+ * If sending `body` with `wireId` and `clientRequestId` exceeds `MAX_FRAME_LEN` in the
+ * stricter (length-prefixed) framing, returns the local error response for it.
+ */
+function oversizedRequestError(
+	wireId: number,
+	clientRequestId: UuidV7 | undefined,
+	body: RequestBody,
+): RequestError | undefined {
+	if (!requestExceedsMaxFrame(wireId, clientRequestId, body)) {
+		return undefined;
+	}
+	return body.type === "attachment_upload"
+		? {
+				code: "attachment_too_large",
+				message: "a file can't have more than 10485760 bytes",
+			}
+		: requestTooLargeError();
+}
+
+function requestExceedsMaxFrame(
+	wireId: number,
+	clientRequestId: UuidV7 | undefined,
+	body: RequestBody,
+): boolean {
+	const exceedsByBounds = requestBoundsCheck(body);
+	if (exceedsByBounds !== undefined) {
+		return exceedsByBounds;
+	}
+	const frame: ControlFrame =
+		clientRequestId !== undefined
+			? {
+					type: "request",
+					id: wireId,
+					client_request_id: clientRequestId,
+					body,
+				}
+			: { type: "request", id: wireId, body };
+	// Length-prefixed framing counts one kind byte before the JSON payload.
+	return textExceedsByteLen(JSON.stringify(frame), MAX_FRAME_LEN - 1);
+}
+
+/**
+ * Cheap bounds check for large request bodies: returns `true` when guaranteed over
+ * `MAX_FRAME_LEN`, `false` when guaranteed to fit, or `undefined` to measure exactly.
+ */
+function requestBoundsCheck(body: RequestBody): boolean | undefined {
+	let lower: number;
+	let upper: () => number;
+	switch (body.type) {
+		case "attachment_upload":
+			lower = body.bytes.length;
+			upper = () => escapedUpperBound(body.name) + base64UpperBound(body.bytes);
+			break;
+		case "thread_send":
+		case "thread_interrupt_and_send":
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
+		case "thread_queue_edit":
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.item_id) +
+				escapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
+		case "thread_set_draft":
+			lower = body.text?.length ?? 0;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				optEscapedUpperBound(body.text) +
+				attachmentsUpperBound(body.attachments);
+			break;
+		case "subagent_steer":
+			lower = body.text.length;
+			upper = () =>
+				escapedUpperBound(body.thread_id) +
+				escapedUpperBound(body.subagent_id) +
+				escapedUpperBound(body.text);
+			break;
+		case "settings_replace":
+			lower = body.text.length;
+			upper = () => escapedUpperBound(body.base) + escapedUpperBound(body.text);
+			break;
+		case "terminal_open": {
+			let placementUpper = 0;
+			if (body.placement !== undefined && body.placement !== null) {
+				switch (body.placement.type) {
+					case "conversation_pane":
+						break;
+					case "new_tab":
+						if (body.placement.position?.type === "after") {
+							placementUpper = escapedUpperBound(
+								body.placement.position.tab_id,
+							);
+						}
+						break;
+					case "split":
+						placementUpper = escapedUpperBound(body.placement.terminal_id);
+						break;
+					default:
+						return undefined;
+				}
+			}
+			lower =
+				(body.cwd?.length ?? 0) +
+				(body.command?.length ?? 0) +
+				(body.input_file?.bytes.length ?? 0);
+			upper = () =>
+				optEscapedUpperBound(body.project_id) +
+				optEscapedUpperBound(body.thread_id) +
+				optEscapedUpperBound(body.cwd) +
+				optEscapedUpperBound(body.command) +
+				optEscapedUpperBound(body.input_file?.name) +
+				(body.input_file !== undefined && body.input_file !== null
+					? base64UpperBound(body.input_file.bytes)
+					: 0) +
+				placementUpper;
+			break;
+		}
+		default:
+			return undefined;
+	}
+	if (lower >= MAX_FRAME_LEN) {
+		return true;
+	}
+	if (upper() + REQUEST_ENVELOPE_BOUND <= MAX_FRAME_LEN) {
+		return false;
+	}
+	return undefined;
+}
+
+/**
+ * Returns `text.length` when every code unit is unescaped printable ASCII (such as canonical
+ * base64), or `escapedUpperBound(text)` when any character could expand under JSON/UTF-8.
+ */
+function base64UpperBound(text: string): number {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code >= 0x7f || code === 0x22 || code === 0x5c) {
+			return escapedUpperBound(text);
+		}
+	}
+	return text.length;
+}
+
+/** JSON writes every UTF-16 code unit in at most 6 UTF-8 bytes (control chars / lone surrogates). */
+function escapedUpperBound(text: string): number {
+	return text.length * 6;
+}
+
+function optEscapedUpperBound(text: string | null | undefined): number {
+	return text === undefined || text === null ? 0 : escapedUpperBound(text);
+}
+
+function attachmentsUpperBound(
+	attachments: readonly string[] | null | undefined,
+): number {
+	if (attachments === undefined || attachments === null) {
+		return 0;
+	}
+	let total = 0;
+	for (const ref of attachments) {
+		total += escapedUpperBound(ref) + 3;
+	}
+	return total;
 }
 
 /** Whether a subscription's state already includes the event at `cursor`. */
@@ -533,6 +793,43 @@ function streamOf(subscription: Subscription): Stream {
 	};
 }
 
+/** How `auth` answers the challenge of the connection whose `server_hello` had this id and nonce. */
+function proofOf(
+	auth: Exclude<ClientAuth, { type: "local" }>,
+	environmentId: Ulid,
+	nonce: Nonce,
+): Proof {
+	if (auth.type === "device") {
+		const { deviceId } = auth;
+		return {
+			challenge: deviceAuthChallenge(environmentId, nonce, deviceId),
+			authWith: (signature) => ({
+				type: "device",
+				device_id: deviceId,
+				signature,
+			}),
+		};
+	}
+	const { code, deviceName } = auth;
+	const { publicKey } = auth.signer;
+	return {
+		challenge: pairAuthChallenge(
+			environmentId,
+			nonce,
+			code,
+			publicKey,
+			deviceName,
+		),
+		authWith: (signature) => ({
+			type: "pair",
+			code,
+			public_key: publicKey,
+			device_name: deviceName,
+			signature,
+		}),
+	};
+}
+
 /**
  * Sans-IO client session core.
  *
@@ -540,7 +837,10 @@ function streamOf(subscription: Subscription): Stream {
  * frames, and client state events come out via `pollOutput()` / `drainOutputs()`.
  */
 export class ClientSession {
-	private readonly helloFrame: Hello;
+	private readonly helloFrame: Omit<Hello, "auth">;
+	/** `pair` auth turns into `device` auth once it has paired, because a code works once. */
+	private auth: ClientAuth;
+	private readonly pinnedEnvironmentId: Ulid | undefined;
 	private readonly retry: RetrySchedule;
 	private state: SessionState = { kind: "idle" };
 	private outputs: SessionOutput[] = [];
@@ -562,8 +862,9 @@ export class ClientSession {
 			build: { version: config.build.version, git_sha: config.build.git_sha },
 			capabilities,
 			client_kind: config.clientKind,
-			auth: config.auth,
 		};
+		this.auth = config.auth;
+		this.pinnedEnvironmentId = config.pinnedEnvironmentId;
 		this.retry = new RetrySchedule(
 			options?.backoff,
 			options?.random ?? Math.random,
@@ -581,12 +882,17 @@ export class ClientSession {
 
 	/** Notifies the session that a transport connection is now open. */
 	transportConnected(): void {
-		if (this.state.kind === "rejected" || this.state.kind === "closed") {
+		if (
+			this.state.kind === "rejected" ||
+			this.state.kind === "unreachable" ||
+			this.state.kind === "closed"
+		) {
 			return;
 		}
 		if (
 			this.state.kind === "open" ||
 			this.state.kind === "awaiting_server_hello" ||
+			this.state.kind === "awaiting_signature" ||
 			this.state.kind === "awaiting_welcome"
 		) {
 			if (this.state.kind === "open") {
@@ -611,6 +917,7 @@ export class ClientSession {
 			case "idle":
 			case "waiting_to_reconnect":
 			case "rejected":
+			case "unreachable":
 			case "closed":
 				return;
 			case "connecting":
@@ -622,6 +929,7 @@ export class ClientSession {
 				this.scheduleReconnect(nowMs);
 				return;
 			case "awaiting_server_hello":
+			case "awaiting_signature":
 			case "awaiting_welcome":
 				this.clearConnectionState(true);
 				this.scheduleReconnect(nowMs);
@@ -664,14 +972,20 @@ export class ClientSession {
 			this.state.kind === "awaiting_server_hello" &&
 			control.type === "server_hello"
 		) {
-			this.sendControl({ type: "hello", ...this.helloFrame });
-			this.state = {
-				kind: "awaiting_welcome",
-				environmentId: control.environment_id,
-			};
+			this.answerServerHello(control);
 			return;
 		}
 		if (this.state.kind === "awaiting_welcome" && control.type === "welcome") {
+			if (control.device_id != null) {
+				if (this.auth.type === "pair") {
+					this.auth = {
+						type: "device",
+						deviceId: control.device_id,
+						signer: this.auth.signer,
+					};
+				}
+				this.emitEvent({ type: "paired", device_id: control.device_id });
+			}
 			this.open(this.state.environmentId);
 			return;
 		}
@@ -684,6 +998,7 @@ export class ClientSession {
 		if (
 			control.type === "close" &&
 			(this.state.kind === "awaiting_server_hello" ||
+				this.state.kind === "awaiting_signature" ||
 				this.state.kind === "awaiting_welcome" ||
 				this.state.kind === "open")
 		) {
@@ -724,25 +1039,47 @@ export class ClientSession {
 	}
 
 	/**
+	 * Takes the signature that a `sign` output asked for and sends `hello` with it. Does nothing
+	 * when `challenge` isn't the current connection's, whose nonce the signature must cover.
+	 */
+	authSigned(
+		challenge: Uint8Array<ArrayBuffer>,
+		signature: Ed25519Signature,
+	): void {
+		const waiting = this.waitingFor(challenge);
+		if (waiting !== undefined) {
+			this.sendHello(waiting.environmentId, waiting.proof.authWith(signature));
+		}
+	}
+
+	/**
+	 * Stops the session because the Device key couldn't sign `challenge`, which another attempt
+	 * wouldn't change. Does nothing when `challenge` isn't the current connection's.
+	 */
+	authSigningFailed(challenge: Uint8Array<ArrayBuffer>, reason: string): void {
+		if (this.waitingFor(challenge) !== undefined) {
+			this.stopUnreachable(`the Device key can't sign: ${reason}`);
+		}
+	}
+
+	/**
 	 * Queues a request to send now (if open) or on the next connection, keeping it until
 	 * answered with a `response` event.
+	 *
+	 * A request whose encoded frame exceeds `MAX_FRAME_LEN` (counting the length-prefixed
+	 * framing's kind byte) is answered here with `attachment_too_large` for
+	 * `attachment_upload` or `request_too_large` for any other request, without tracking or
+	 * sending it.
 	 */
 	request(body: RequestBody, clientRequestId?: UuidV7 | null): RequestId {
 		const requestId = this.nextRequestId++;
-		if (fitsInNoFrame(body)) {
-			this.emitEvent({
-				type: "response",
-				request_id: requestId,
-				error: {
-					code: "attachment_too_large",
-					message: "a file can't have more than 10485760 bytes",
-				},
-			});
+		const normalizedClientRequestId = clientRequestId ?? undefined;
+		if (this.rejectIfOversized(requestId, normalizedClientRequestId, body)) {
 			return requestId;
 		}
 		const tracked: TrackedRequest = {
 			body,
-			clientRequestId: clientRequestId ?? undefined,
+			clientRequestId: normalizedClientRequestId,
 		};
 		this.requests.set(requestId, tracked);
 		if (this.state.kind === "open") {
@@ -994,6 +1331,7 @@ export class ClientSession {
 		const hadTransport =
 			this.state.kind === "connecting" ||
 			this.state.kind === "awaiting_server_hello" ||
+			this.state.kind === "awaiting_signature" ||
 			this.state.kind === "awaiting_welcome" ||
 			this.state.kind === "open";
 		this.state = { kind: "closed" };
@@ -1037,6 +1375,55 @@ export class ClientSession {
 		return drained;
 	}
 
+	/** Checks which Environment answered, and proves who the client is to it. */
+	private answerServerHello({ environment_id, nonce }: ServerHello): void {
+		if (
+			this.pinnedEnvironmentId !== undefined &&
+			environment_id !== this.pinnedEnvironmentId
+		) {
+			this.stopUnreachable(
+				`reached Environment ${environment_id}, expected ${this.pinnedEnvironmentId}`,
+			);
+			return;
+		}
+		if (this.auth.type === "local") {
+			this.sendHello(environment_id, { type: "local" });
+			return;
+		}
+		const proof = proofOf(this.auth, environment_id, nonce);
+		this.state = {
+			kind: "awaiting_signature",
+			environmentId: environment_id,
+			proof,
+		};
+		this.outputs.push({
+			kind: "sign",
+			signer: this.auth.signer,
+			challenge: proof.challenge,
+		});
+	}
+
+	/** The state of the current connection, if it is waiting for the signature of `challenge`. */
+	private waitingFor(
+		challenge: Uint8Array<ArrayBuffer>,
+	): AwaitingSignature | undefined {
+		return this.state.kind === "awaiting_signature" &&
+			this.state.proof.challenge === challenge
+			? this.state
+			: undefined;
+	}
+
+	private sendHello(environmentId: Ulid, auth: Auth): void {
+		this.sendControl({ type: "hello", ...this.helloFrame, auth });
+		this.state = { kind: "awaiting_welcome", environmentId };
+	}
+
+	private stopUnreachable(reason: string): void {
+		this.state = { kind: "unreachable" };
+		this.emitEvent({ type: "unreachable", reason });
+		this.outputs.push({ kind: "close" });
+	}
+
 	private open(environmentId: Ulid): void {
 		this.state = { kind: "open" };
 		this.retry.reset();
@@ -1049,6 +1436,12 @@ export class ClientSession {
 			this.sendPageLoad(subscriptionId);
 		}
 		for (const [requestId, tracked] of this.requests) {
+			if (
+				this.rejectIfOversized(requestId, tracked.clientRequestId, tracked.body)
+			) {
+				this.requests.delete(requestId);
+				continue;
+			}
 			this.sendRequest(requestId, tracked);
 		}
 	}
@@ -1423,6 +1816,27 @@ export class ClientSession {
 			tracked.clientRequestId,
 			tracked.body,
 		);
+	}
+
+	private rejectIfOversized(
+		requestId: RequestId,
+		clientRequestId: UuidV7 | undefined,
+		body: RequestBody,
+	): boolean {
+		const oversizedError = oversizedRequestError(
+			this.nextWireId,
+			clientRequestId,
+			body,
+		);
+		if (oversizedError === undefined) {
+			return false;
+		}
+		this.emitEvent({
+			type: "response",
+			request_id: requestId,
+			error: oversizedError,
+		});
+		return true;
 	}
 
 	private sendWire(

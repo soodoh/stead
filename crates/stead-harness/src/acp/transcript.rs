@@ -80,6 +80,8 @@ struct OpenText {
 
 /// What to tell the user about a tool call.
 pub(super) struct CallSummary {
+    /// Raw ACP tool call name, if the agent reported one (without falling back to `kind`).
+    pub(super) name: Option<String>,
     pub(super) kind: ToolKind,
     pub(super) title: String,
     pub(super) input: Value,
@@ -228,6 +230,7 @@ impl Transcript {
     pub(super) fn describe_call(&self, call_id: &ToolCallId) -> Option<CallSummary> {
         let call = self.calls.iter().find(|call| call.id == *call_id)?;
         Some(CallSummary {
+            name: call.name.clone(),
             kind: call.kind.kind,
             title: call.title().to_owned(),
             input: call.input.clone().unwrap_or_default(),
@@ -460,6 +463,7 @@ impl Transcript {
             call_id: call.id.clone(),
             status,
             result,
+            images: Vec::new(),
         }));
         remember(&mut self.finished_calls, call.id);
     }

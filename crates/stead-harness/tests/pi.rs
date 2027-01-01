@@ -11,8 +11,9 @@ use stead_harness::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, St
 use stead_harness::capabilities::{AccessLevel, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
+    Anchor, Cost, Event, EventKind, HarnessModel, MessageId, NativeSessionId, NoticeLevel,
+    ReasoningId, SwitchCause, ToolCallId, ToolCallStatus, ToolImage, ToolKind, TurnCause,
+    TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
@@ -100,6 +101,95 @@ fn a_launch_applies_the_profile_without_letting_it_override_the_wire() {
     assert_eq!(spec.args[6..8], ["--mode", "rpc"]);
     assert_eq!(spec.env["FOO"], "bar");
     assert_eq!(spec.env["PI_CODING_AGENT_DIR"], "/homes/work");
+}
+
+#[test]
+fn headless_launch_passes_stead_instructions_and_keeps_profile_append_system_prompt() {
+    let stead = stead_harness::instructions::build();
+    let mut req = request(new_session()).with_instructions(stead.clone());
+    req.profile.extra_args = vec![
+        "--append-system-prompt".to_owned(),
+        "Profile prompt".to_owned(),
+    ];
+    let spec = PiAdapter::new(new_session())
+        .headless_launch_spec(&req)
+        .unwrap();
+    let expected_flag = format!("--stead-instructions={stead}");
+    assert!(
+        spec.args.iter().any(|arg| arg == &expected_flag),
+        "expected `--stead-instructions=...` form, got: {:?}",
+        spec.args
+    );
+    // Profile's own `--append-system-prompt` stays untouched.
+    let profile_pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .expect("keeps profile --append-system-prompt");
+    assert_eq!(spec.args[profile_pos + 1], "Profile prompt");
+
+    // Instructions starting with `-` or `@` use `--stead-instructions=<text>` so pi's CLI parser
+    // never interprets them as a separate flag or file reference.
+    for tricky in ["- bullet", "@file-like"] {
+        let tricky_req = request(new_session()).with_instructions(tricky);
+        let tricky_spec = PiAdapter::new(new_session())
+            .headless_launch_spec(&tricky_req)
+            .unwrap();
+        assert!(
+            tricky_spec
+                .args
+                .iter()
+                .any(|arg| arg == &format!("--stead-instructions={tricky}")),
+            "expected `--stead-instructions={tricky}`, got: {:?}",
+            tricky_spec.args
+        );
+    }
+
+    // Without instructions, the flag is omitted.
+    let off = PiAdapter::new(new_session())
+        .headless_launch_spec(&request(new_session()))
+        .unwrap();
+    assert!(
+        !off.args
+            .iter()
+            .any(|arg| arg == "--stead-instructions" || arg.starts_with("--stead-instructions="))
+    );
+
+    // Sign-in, one-shot, and probe never pass `--stead-instructions`.
+    let sign_in = PiAdapter::new(new_session())
+        .sign_in_launch_spec(&SignInLaunchRequest {
+            cwd: "/work".into(),
+            profile: LaunchProfile::default(),
+        })
+        .unwrap();
+    assert!(
+        !sign_in
+            .args
+            .iter()
+            .any(|arg| arg == "--stead-instructions" || arg.starts_with("--stead-instructions="))
+    );
+    let one_shot_spec = PiAdapter::new(new_session())
+        .one_shot_launch_spec(&one_shot("hi"))
+        .unwrap();
+    assert!(
+        !one_shot_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--stead-instructions" || arg.starts_with("--stead-instructions="))
+    );
+    let probe_spec = PiAdapter::new(new_session())
+        .probe_launch_spec(&ProbeLaunchRequest {
+            cwd: "/tmp".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile::default(),
+        })
+        .unwrap();
+    assert!(
+        !probe_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--stead-instructions" || arg.starts_with("--stead-instructions="))
+    );
 }
 
 #[test]
@@ -242,6 +332,198 @@ fn the_version_probe_runs_pi_version_and_reads_its_answer() {
     assert!(matches!(
         adapter.probe_launch_spec(&probe(ProbeKind::Usage)),
         Err(LaunchError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn the_models_probe_uses_rpc_without_session_and_applies_pi_effort_rules() {
+    let adapter = PiAdapter::new(new_session());
+    let spec = adapter
+        .probe_launch_spec(&ProbeLaunchRequest {
+            cwd: "/tmp".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile {
+                binary: Some("/opt/pi".into()),
+                extra_args: vec!["--extension".to_owned(), "custom.ts".to_owned()],
+                env: [("FOO".to_owned(), "bar".to_owned())].into(),
+                home_dir: Some("/homes/pi".into()),
+                ..LaunchProfile::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(spec.binary, PathBuf::from("/opt/pi"));
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["PI_CODING_AGENT_DIR"], "/homes/pi");
+    assert!(spec.state_files.is_empty());
+    assert_eq!(
+        spec.args,
+        [
+            "--extension",
+            "custom.ts",
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-tools",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+        ]
+    );
+
+    let stdin = String::from_utf8(adapter.probe_stdin(ProbeKind::Models)).unwrap();
+    let cmds: Vec<Value> = stdin
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(cmds[0]["type"], "get_available_models");
+    assert_eq!(cmds[1]["type"], "get_state");
+
+    let recorded = include_bytes!("../fixtures/pi/1.10.0/models.json");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter.parse_probe(ProbeKind::Models, recorded).unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model, None);
+    let by_id = |id: &str| -> &HarnessModel {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("missing {id} in {models:?}"))
+    };
+    // reasoning: false -> only ["off"]
+    assert_eq!(
+        by_id("openai/gpt-4.1").effort_levels,
+        Some(vec!["off".to_owned()])
+    );
+    assert_eq!(
+        by_id("openai/gpt-4.1").default_effort.as_deref(),
+        Some("off")
+    );
+    // reasoning: true, no thinkingLevelMap -> off..=high (no xhigh/max)
+    assert_eq!(
+        by_id("anthropic/claude-haiku-4-5").effort_levels,
+        Some(vec![
+            "off".to_owned(),
+            "minimal".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+        ])
+    );
+    assert_eq!(
+        by_id("anthropic/claude-haiku-4-5")
+            .default_effort
+            .as_deref(),
+        Some("medium")
+    );
+    // off: null excluded; xhigh & max included via thinkingLevelMap
+    assert_eq!(
+        by_id("anthropic/claude-fable-5").effort_levels,
+        Some(vec![
+            "minimal".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+    // minimal: null excluded; xhigh & max included
+    assert_eq!(
+        by_id("anthropic/claude-haiku-5-5").effort_levels,
+        Some(vec![
+            "off".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+    // only max mapped -> includes max, excludes xhigh
+    assert_eq!(
+        by_id("anthropic/claude-opus-4-6").effort_levels,
+        Some(vec![
+            "off".to_owned(),
+            "minimal".to_owned(),
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+    // both off: null and minimal: null excluded -> low..=max
+    assert_eq!(
+        by_id("anthropic/claude-opus-5-5").effort_levels,
+        Some(vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+            "max".to_owned(),
+        ])
+    );
+
+    // Combined NDJSON with `get_state` supplies default_model and clamps configured thinkingLevel.
+    let compact: Value = serde_json::from_slice(recorded).unwrap();
+    let state = json!({
+        "id": "stead-state",
+        "type": "response",
+        "command": "get_state",
+        "success": true,
+        "data": {
+            "model": { "id": "claude-opus-5-5", "provider": "anthropic", "reasoning": true },
+            "thinkingLevel": "xhigh",
+        }
+    });
+    let combined = format!("{compact}\n{state}\n");
+    let ProbeReport::Models {
+        models,
+        default_model,
+    } = adapter
+        .parse_probe(ProbeKind::Models, combined.as_bytes())
+        .unwrap()
+    else {
+        panic!("expected Models probe report");
+    };
+    assert_eq!(default_model.as_deref(), Some("anthropic/claude-opus-5-5"));
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "anthropic/claude-opus-5-5")
+            .unwrap()
+            .default_effort
+            .as_deref(),
+        Some("xhigh")
+    );
+    // Model without xhigh clamps xhigh -> max (if present) or down to high.
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "anthropic/claude-haiku-4-5")
+            .unwrap()
+            .default_effort
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id == "openai/gpt-4.1")
+            .unwrap()
+            .default_effort
+            .as_deref(),
+        Some("off")
+    );
+
+    let failed = br#"{"id":"stead-models","type":"response","command":"get_available_models","success":false,"error":"boom"}"#;
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Models, failed),
+        Err(OutputError::Failed(_))
     ));
 }
 
@@ -755,6 +1037,41 @@ fn a_message_whose_entry_is_never_named_goes_on_without_an_anchor() {
 }
 
 #[test]
+fn a_tools_images_come_apart_from_its_result() {
+    let mut adapter = in_turn();
+    let image = json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"});
+    let result = json!({
+        "content": [{"type": "text", "text": "Read image file"}, image],
+        // What an extension keeps of an MCP server's answer.
+        "details": {"raw": {"content": [image]}, "data": "kept"},
+    });
+    feed(
+        &mut adapter,
+        &[
+            json!({"type": "tool_execution_start", "toolCallId": "a", "toolName": "read",
+                "args": {"path": "shot.png"}}),
+            json!({"type": "tool_execution_end", "toolCallId": "a", "result": result,
+                "isError": false}),
+        ],
+    );
+    let left = json!({"type": "image", "mimeType": "image/png"});
+    assert_eq!(
+        events(&mut adapter).pop().unwrap(),
+        event(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("a"),
+            status: ToolCallStatus::Completed,
+            result: Some(json!({
+                "content": [{"type": "text", "text": "Read image file"}, left],
+                "details": {"raw": {"content": [left]}, "data": "kept"},
+            })),
+            images: vec![ToolImage {
+                data: b"\x89PNG".to_vec(),
+            }],
+        })
+    );
+}
+
+#[test]
 fn tool_calls_are_anchored_at_their_message_and_stream_what_is_new() {
     let mut adapter = in_turn();
     let calls = json!([{"type": "toolCall", "id": "a", "name": "bash", "arguments": {}}]);
@@ -800,6 +1117,7 @@ fn tool_calls_are_anchored_at_their_message_and_stream_what_is_new() {
             call_id: ToolCallId::new(id),
             status,
             result: Some(result),
+            images: Vec::new(),
         })
     };
     let command = json!({"command": "make\nmake test"});
@@ -3149,6 +3467,7 @@ fn the_end_of_the_output_settles_everything_open() {
                     call_id: ToolCallId::new("a"),
                     status: ToolCallStatus::Failed,
                     result: None,
+                    images: Vec::new(),
                 }
             ),
             at(
@@ -3921,4 +4240,209 @@ fn anthropic_refusal_with_fast_mode_on_adds_guidance_without_retrying() {
         ],
     );
     assert_eq!(events(&mut unavailable).last(), Some(&failed("overloaded")));
+}
+
+#[test]
+fn headless_launch_passes_stead_mcp_flag_only_when_enabled() {
+    use std::collections::BTreeMap;
+    use stead_harness::launch::McpServerSpec;
+
+    let adapter = PiAdapter::new(new_session());
+    let with_mcp = request(new_session()).with_mcp_server(McpServerSpec {
+        name: "stead".to_owned(),
+        command: PathBuf::from("/usr/local/bin/steady"),
+        args: vec!["mcp".to_owned()],
+        env: BTreeMap::from([("K".to_owned(), "V".to_owned())]),
+        pre_approved_tools: vec!["link".to_owned()],
+    });
+    let spec = adapter.headless_launch_spec(&with_mcp).unwrap();
+    let flag_pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--stead-mcp")
+        .expect("--stead-mcp flag");
+    let parsed: Value = serde_json::from_str(&spec.args[flag_pos + 1]).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        json!({
+            "name": "stead",
+            "command": "/usr/local/bin/steady",
+            "args": ["mcp"],
+            "env": { "K": "V" },
+        })
+    );
+
+    let without_mcp = adapter
+        .headless_launch_spec(&request(new_session()))
+        .unwrap();
+    assert!(!without_mcp.args.iter().any(|arg| arg == "--stead-mcp"));
+
+    let shot = adapter.one_shot_launch_spec(&one_shot("hi")).unwrap();
+    assert!(!shot.args.iter().any(|arg| arg == "--stead-mcp"));
+}
+
+#[test]
+fn pi_surfaces_mcp_rejection_from_extension_report_and_mcp_banner() {
+    // 1. Extension mcp_rejected report.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u1",
+            "method": "setStatus",
+            "statusKey": "stead",
+            "statusText": json!({
+                "type": "mcp_rejected",
+                "server": "stead",
+                "reason": "registerMcpServer unavailable",
+            }).to_string(),
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "registerMcpServer unavailable".to_owned(),
+        })]
+    );
+
+    // 2. pi built-in MCP extension problem notification naming only stead (including pi's
+    //    `Run /mcp to fix.` footer) emits only McpServerRejected without a duplicate raw notice.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u2",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": "MCP servers need attention:\n  stead: connection closed\nRun /mcp to fix.",
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "pi could not start MCP server \"stead\": connection closed".to_owned(),
+        })]
+    );
+
+    // 3. Banner naming both stead and another server emits McpServerRejected AND keeps the raw
+    //    warning notice so the user still sees the other server's problem.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let multi = "MCP servers need attention:\n  other: needs auth\n  stead: failed to spawn\nRun /mcp to fix.";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u3",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": multi,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![
+            Event::new(EventKind::McpServerRejected {
+                server: "stead".to_owned(),
+                reason: "pi could not start MCP server \"stead\": failed to spawn".to_owned(),
+            }),
+            Event::new(EventKind::Notice {
+                level: NoticeLevel::Warning,
+                text: multi.to_owned(),
+            }),
+        ]
+    );
+
+    // 4. Non-fatal codemode demotion for stead is NOT treated as server rejection.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let demoted = "MCP servers need attention:\n  stead: foo only reachable from codemode (parameter names providers reject)\nRun /mcp to fix.";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u4",
+            "method": "notify",
+            "notifyType": "warning",
+            "message": demoted,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: demoted.to_owned(),
+        })]
+    );
+
+    // 5. `extension_error` with `event: "register_mcp_server"` (emitted when `--no-mcp` /
+    //    `-builtin:mcp` disables pi's built-in MCP handler) emits McpServerRejected for Stead's
+    //    server without a duplicate generic extension warning, while unrelated servers stay warnings.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let unhandled_msg = "MCP server \"stead\" is registered, but no loaded extension connects MCP servers; another extension may have replaced the built-in MCP support";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_error",
+            "extensionPath": "/state/pi/stead.ts",
+            "event": "register_mcp_server",
+            "error": unhandled_msg,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: unhandled_msg.to_owned(),
+        })]
+    );
+
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let other_msg =
+        "MCP server \"other\" is registered, but no loaded extension connects MCP servers";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_error",
+            "extensionPath": "/user/other-ext.ts",
+            "event": "register_mcp_server",
+            "error": other_msg,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: format!("A pi extension failed (/user/other-ext.ts): {other_msg}"),
+        })]
+    );
+
+    // 6. `"MCP failed to load: <err>"` notify emits McpServerRejected without a duplicate notice.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u5",
+            "method": "notify",
+            "notifyType": "error",
+            "message": "MCP failed to load: missing native transport",
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "pi MCP runtime failed to load: missing native transport".to_owned(),
+        })]
+    );
 }

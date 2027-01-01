@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                                            "
-"   Done.                                                    "
 "                                                            "
 "                                                     ╭─────╮"
 "                                                     │ Two │"
@@ -17,7 +15,9 @@ source: crates/stead-cli/tests/tui.rs
 " ── Turn interrupted (holder lost) ─────────────────────────"
 "                                                            "
 " ── Turn failed ────────────────────────────────────────────"
-"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+"━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

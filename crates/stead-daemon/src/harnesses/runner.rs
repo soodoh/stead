@@ -52,7 +52,7 @@ use super::ingest::{
 };
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, incompatible, launch};
-use crate::attachments;
+use crate::attachments::{self, ToolImages};
 use crate::checkpoints::git as checkpoint_git;
 use crate::database::checkpoints::{self as db_checkpoints, PendingStart};
 use crate::database::harness_sessions::SessionStart;
@@ -273,6 +273,7 @@ impl Runner {
                 }
                 catch_up::check_thread(
                     &self.context.database,
+                    &self.context.attachment_files,
                     &self.context.profiles,
                     &self.context.clock,
                     &self.thread_id,
@@ -415,6 +416,10 @@ impl Runner {
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
+        batch.tool_images = self
+            .context
+            .attachment_files
+            .store_tool_images(&mut batch.events, now)?;
         batch.checkpoints = self.capture_batch_checkpoints(&Delivers::default(), &batch);
         let auto_titles = self.context.auto_titles;
         let (ref_syncs, changes) = self.context.database.write_unpublished(move |tx| {
@@ -582,6 +587,7 @@ impl Runner {
                 self.replace_without_directory()?;
                 let _ = catch_up::check_thread(
                     &self.context.database,
+                    &self.context.attachment_files,
                     &self.context.profiles,
                     &self.context.clock,
                     &self.thread_id,
@@ -766,18 +772,24 @@ impl Runner {
             })?;
         }
         // Only what the adapter gets has the files in it, not what waits in the outbox.
-        attachments::embed(&process.adapter, &mut commands);
+        let attachment_notices = attachments::embed(&process.adapter, &mut commands);
         let mut batch = process.digest(records, commands, now, agy)?;
         if let Some(before) = state_before
             && batch.events.is_empty()
             && batch.inputs.is_empty()
             && batch.link_frames.is_empty()
+            && !batch.mcp_tools_listed
             && batch.end.is_none()
             && batch.exit_request.is_none()
             && batch.adapter_state == before
         {
             return Ok(IngestOutcome::Committed);
         }
+        // Should Steady end before the batch is committed, the next one stores the same again.
+        batch.tool_images = self
+            .context
+            .attachment_files
+            .store_tool_images(&mut batch.events, now)?;
         batch.fork_translation = self.resolve_fork_anchor_translation(&batch)?;
         batch.checkpoints = self.capture_batch_checkpoints(&delivers, &batch);
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
@@ -790,6 +802,7 @@ impl Runner {
                 &current_profiles,
                 &delivers,
                 batch,
+                &attachment_notices,
                 now,
                 auto_titles,
             )
@@ -1251,7 +1264,9 @@ impl Runner {
                 return;
             }
         };
-        let ShimMessage::ToolsCall { deadline, request } = message;
+        let ShimMessage::ToolsCall { deadline, request } = message else {
+            return;
+        };
         let Some(slot) = workers.try_acquire_slot() else {
             send_tool_error_reply(
                 writer,
@@ -1470,13 +1485,21 @@ fn apply_batch(
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
     apply_batch_with_auto_titles(
-        tx, thread_id, holder_id, profiles, delivers, batch, now, true,
+        tx,
+        thread_id,
+        holder_id,
+        profiles,
+        delivers,
+        batch,
+        &[],
+        now,
+        true,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "ingest transaction context plus delivery guards and auto-titles flag"
+    reason = "ingest transaction context plus delivery guards, attachment notices and auto-titles flag"
 )]
 fn apply_batch_with_auto_titles(
     tx: &mut WriteTx<'_>,
@@ -1485,6 +1508,7 @@ fn apply_batch_with_auto_titles(
     profiles: &Profiles,
     delivers: &Delivers,
     mut batch: Batch,
+    attachment_notices: &[String],
     now: Timestamp,
     auto_titles: bool,
 ) -> rusqlite::Result<IngestTx> {
@@ -1518,7 +1542,9 @@ fn apply_batch_with_auto_titles(
             return Ok(IngestTx::Aborted(current_process.adapter_state));
         }
     }
-    if !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping() {
+    let cleared_for_stop =
+        !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping();
+    if cleared_for_stop {
         // The adapter can still hold a message that the Stop ended, and the Harness mustn't get it
         // before its process is gone.
         batch.inputs.clear();
@@ -1532,6 +1558,17 @@ fn apply_batch_with_auto_titles(
         now,
         auto_titles,
     )?;
+    if !cleared_for_stop {
+        for text in attachment_notices {
+            crate::threads::add_notice(
+                tx,
+                thread_id,
+                stead_protocol::thread_log::NoticeLevel::Warning,
+                text,
+                now,
+            )?;
+        }
+    }
     Ok(IngestTx::Committed(Box::new(batch), ref_syncs))
 }
 
@@ -1928,6 +1965,7 @@ impl Process {
         let mut events = Vec::new();
         let mut inputs = Vec::new();
         let mut link_frames = Vec::new();
+        let mut mcp_tools_listed = false;
         let mut exit_request = None;
         let mut polled_agy = false;
         for SpooledRecord { seq, record } in records {
@@ -1959,9 +1997,18 @@ impl Process {
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stderr);
                 }
-                Record::LinkFrame { link, bytes } => {
-                    link_frames.push((link, bytes));
-                }
+                Record::LinkFrame { link, bytes } => match decode_shim_frame(&bytes) {
+                    Ok(ShimMessage::ToolsListed) => {
+                        mcp_tools_listed = true;
+                    }
+                    Ok(ShimMessage::ToolsCall { .. }) => {
+                        mcp_tools_listed = true;
+                        link_frames.push((link, bytes));
+                    }
+                    Err(_) => {
+                        link_frames.push((link, bytes));
+                    }
+                },
                 Record::Unknown { kind, .. } => {
                     tracing::warn!(kind, "a spool record of an unknown kind");
                 }
@@ -1998,8 +2045,10 @@ impl Process {
             held: self.adapter.held_commands(),
             saves_session: self.adapter.has_saved_session(),
             events,
+            tool_images: ToolImages::default(),
             inputs,
             link_frames,
+            mcp_tools_listed,
             adapter_state: self.adapter.save_state()?,
             pending_rewind,
             fork_translation: None,
@@ -3322,8 +3371,10 @@ mod tests {
             held: Vec::new(),
             saves_session: false,
             events: Vec::new(),
+            tool_images: ToolImages::default(),
             inputs: Vec::new(),
             link_frames: Vec::new(),
+            mcp_tools_listed: false,
             adapter_state: saved_adapter.clone(),
             pending_rewind: PendingRewindChange::Cleared(anchor),
             fork_translation: None,
@@ -3382,8 +3433,10 @@ mod tests {
                     held: Vec::new(),
                     saves_session: false,
                     events: Vec::new(),
+                    tool_images: ToolImages::default(),
                     inputs: Vec::new(),
                     link_frames: Vec::new(),
+                    mcp_tools_listed: false,
                     adapter_state: saved_adapter.clone(),
                     pending_rewind: PendingRewindChange::Unchanged,
                     fork_translation: None,
@@ -4466,8 +4519,10 @@ mod tests {
             held: Vec::new(),
             saves_session: false,
             events,
+            tool_images: ToolImages::default(),
             inputs: Vec::new(),
             link_frames: Vec::new(),
+            mcp_tools_listed: false,
             adapter_state: adapter_state.clone(),
             pending_rewind: PendingRewindChange::Unchanged,
             fork_translation: None,

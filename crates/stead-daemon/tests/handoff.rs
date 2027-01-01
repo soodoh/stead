@@ -7,6 +7,7 @@ use std::fs;
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, on_profile, outcomes, shape, turns};
+use common::diagnostics::WaitForNoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, wait_for};
 use serde_json::json;
@@ -59,6 +60,7 @@ fn call(title: &str, output: &str, status: ItemStatus) -> Item {
         input: json!({ "command": "secret-input" }),
         title: title.to_owned(),
         output: output.to_owned(),
+        attachments: Vec::new(),
         status,
     })
 }

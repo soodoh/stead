@@ -68,6 +68,7 @@ struct PiContext<'a, W, E> {
     streaming: bool,
     compacting: bool,
     pending_aborts: Vec<String>,
+    probed_stead_mcp: bool,
 }
 
 impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
@@ -118,6 +119,13 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     }
 
     fn emit_session_report(&mut self) -> Result<(), RunError> {
+        if let Some(reason) = self.scenario.pi.mcp_rejected.clone() {
+            self.emit_stead_status(json!({
+                "type": "mcp_rejected",
+                "server": "stead",
+                "reason": reason,
+            }))?;
+        }
         self.emit_stead_status(json!({
             "type": "session",
             "id": self.session_id,
@@ -129,6 +137,24 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
             "available": false,
             "enabled": false,
         }))
+    }
+
+    fn maybe_probe_stead_mcp(&mut self) -> Result<(), RunError> {
+        if self.probed_stead_mcp
+            || self.scenario.skip_mcp_tools_list
+            || self.scenario.pi.mcp_rejected.is_some()
+        {
+            return Ok(());
+        }
+        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
+            mcp::probe_tools_list(&cfg, self.env)
+                .map_err(|err| RunError::Mcp(format!("failed to probe stead MCP server: {err}")))?;
+        }
+        Ok(())
     }
 
     fn record_message_entry(
@@ -246,12 +272,48 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         }))
     }
 
+    fn handle_get_available_models(&mut self, id: &str) -> Result<(), RunError> {
+        if self.scenario.pi.models_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(self.scenario.pi.models_delay_ms));
+        }
+        if let Some(err) = self.scenario.pi.models_error.clone() {
+            return self.respond_err(id, "get_available_models", err);
+        }
+        let models = self
+            .scenario
+            .pi
+            .available_models
+            .clone()
+            .unwrap_or_else(|| {
+                vec![json!({
+                    "id": self.model,
+                    "name": self.model,
+                    "provider": self.scenario.pi.provider,
+                    "reasoning": self.scenario.pi.reasoning,
+                })]
+            });
+        self.respond_ok(
+            id,
+            "get_available_models",
+            Some(json!({ "models": models })),
+        )
+    }
+
     fn handle_get_state(&mut self, id: &str) -> Result<(), RunError> {
+        self.maybe_probe_stead_mcp()?;
         // The Stead pi extension reports the session and version before get_state returns.
         self.emit_session_report()?;
         let pending = self.steering_queue.len() + self.follow_up_queue.len();
-        let mut data = json!({
-            "model": {
+        let no_models = self
+            .scenario
+            .pi
+            .available_models
+            .as_ref()
+            .is_some_and(Vec::is_empty);
+        let model = if no_models {
+            Value::Null
+        } else {
+            json!({
                 "id": self.model,
                 "name": self.model,
                 "api": "openai-completions",
@@ -261,7 +323,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 "cost": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25 },
                 "contextWindow": self.scenario.pi.context_window,
                 "maxTokens": 8000,
-            },
+            })
+        };
+        let mut data = json!({
+            "model": model,
             "thinkingLevel": self.scenario.pi.thinking_level,
             "isStreaming": self.streaming,
             "isCompacting": self.compacting,
@@ -970,6 +1035,15 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 Action::McpCall(spec) => {
                     self.run_mcp_call(spec, turn)?;
                 }
+                Action::Compact { .. } => {
+                    self.write_json(&json!({ "type": "compaction_start", "reason": "manual" }))?;
+                    self.write_json(&json!({
+                        "type": "compaction_end",
+                        "reason": "manual",
+                        "aborted": false,
+                        "willRetry": false,
+                    }))?;
+                }
                 Action::RawJson { value } => self.write_json(value)?,
                 Action::Stderr { text } => {
                     self.stderr.write_all(text.as_bytes())?;
@@ -1431,6 +1505,7 @@ where
         streaming: false,
         compacting: false,
         pending_aborts: Vec::new(),
+        probed_stead_mcp: false,
     };
 
     let scripted = turns.len();
@@ -1445,6 +1520,7 @@ where
                 }
                 let id = entry.request_id.as_deref().unwrap_or_default().to_owned();
                 match entry.control_subtype.as_deref() {
+                    Some("get_available_models") => ctx.handle_get_available_models(&id)?,
                     Some("get_state") => ctx.handle_get_state(&id)?,
                     Some("clear_queue") => ctx.handle_clear_queue(&id)?,
                     Some("abort") => ctx.respond_ok(&id, "abort", None)?,

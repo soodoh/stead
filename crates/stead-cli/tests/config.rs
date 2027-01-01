@@ -104,7 +104,7 @@ agy = { icon = "\uF1A0", color = "#4285F4" }
 
 [statusline]
 style = "chips"
-lines = [["model", "effort", "mode", "usage", "context"], ["env", "workspace"]]
+lines = [["model", "effort", "options", "mode", "usage", "context"], ["env", "workspace"]]
 
 [mode_indicator]
 position = "composer_border"
@@ -1060,6 +1060,8 @@ fn client_state() -> ClientState {
         )]),
         hints_shown: BTreeSet::from(["option_as_alt".to_owned()]),
         welcome_done: true,
+        focus_reports_seen: true,
+        alt_chords_seen: true,
         pending_click: Some(PendingClick {
             view: thread,
             clicked_at: "2026-12-23T10:00:00.000Z".parse().unwrap(),

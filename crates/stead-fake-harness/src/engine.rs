@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cli::CliOptions;
-use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger};
+use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger, record_launch};
 use crate::mcp;
 use crate::scenario::{
     Action, ApprovalSpec, HoldSpec, McpCallSpec, ModelOptionSpec, Scenario, SubagentSpec,
@@ -398,6 +398,7 @@ struct EngineContext<'a, W, E> {
     cumulative_cost_usd: f64,
     state: CrashResumeState,
     using_resume_turns: bool,
+    probed_stead_mcp: bool,
 }
 
 impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
@@ -523,6 +524,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         if self.scenario.initialize.delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.scenario.initialize.delay_ms));
         }
+        self.maybe_probe_stead_mcp()?;
         let frame = build_initialize_response(
             self.scenario,
             request_id,
@@ -532,6 +534,61 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         );
         self.write_stdout_json(&frame)?;
         self.report_model_options()
+    }
+
+    fn maybe_probe_stead_mcp(&mut self) -> Result<(), RunError> {
+        if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
+            return Ok(());
+        }
+        let stead_rejected = self
+            .scenario
+            .claude_mcp_servers
+            .as_ref()
+            .is_some_and(|servers| {
+                servers.iter().any(|s| {
+                    s.get("name").and_then(Value::as_str) == Some("stead")
+                        && !matches!(
+                            s.get("status").and_then(Value::as_str),
+                            Some("connected" | "pending")
+                        )
+                })
+            });
+        if stead_rejected {
+            return Ok(());
+        }
+        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
+            mcp::probe_tools_list(&cfg, self.env)
+                .map_err(|err| RunError::Mcp(format!("failed to probe stead MCP server: {err}")))?;
+        }
+        Ok(())
+    }
+
+    fn is_claude_tool_denied(&self, tool_name: &str) -> bool {
+        if self
+            .cli
+            .disallowed_tools
+            .iter()
+            .any(|rule| rule == tool_name)
+        {
+            return true;
+        }
+        let Some(config_dir) = self.env.get("CLAUDE_CONFIG_DIR") else {
+            return false;
+        };
+        let path = Path::new(config_dir).join("settings.json");
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        doc.pointer("/permissions/deny")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| rules.iter().any(|rule| rule.as_str() == Some(tool_name)))
     }
 
     /// The options that the model in force offers, as they are set now. It is `None` when the
@@ -745,7 +802,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         body
                     }
                     "get_settings" => {
-                        let model = self.model.as_ref().unwrap_or(&self.scenario.model);
+                        let model = self.effective_applied_model();
                         json!({"applied": {"model": model, "effort": self.effort}})
                     }
                     "set_permission_mode" => {
@@ -798,6 +855,53 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             }
             None => Ok(ControlOutcome::Handled),
         }
+    }
+
+    /// Resolves the model Claude would report in `get_settings`'s `applied.model`, matching
+    /// Claude's precedence: runtime `apply_flag_settings`, then `--model`, then
+    /// `ANTHROPIC_MODEL`, then `$CLAUDE_CONFIG_DIR/settings.json`'s `model`, then
+    /// `scenario.model`, mapping aliases through `scenario.initialize.models`'s `resolvedModel`.
+    fn effective_applied_model(&self) -> String {
+        if let Some(model) = &self.model {
+            return model.clone();
+        }
+        let configured = self
+            .cli
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.env
+                    .get("ANTHROPIC_MODEL")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                let dir = self.env.get("CLAUDE_CONFIG_DIR")?;
+                let bytes = std::fs::read(Path::new(dir).join("settings.json")).ok()?;
+                let json: Value = serde_json::from_slice(&bytes).ok()?;
+                json.get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| self.scenario.model.clone());
+        self.scenario
+            .initialize
+            .models
+            .iter()
+            .find_map(|entry| {
+                (entry.get("value").and_then(Value::as_str) == Some(configured.as_str()))
+                    .then(|| entry.get("resolvedModel").and_then(Value::as_str))
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or(configured)
     }
 
     fn wait_or_poll_mid_turn(
@@ -1499,6 +1603,23 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         "uuid": uuid,
                     }))?;
                 }
+                Action::Compact { .. } => {
+                    if let Some(open) = open_message.take() {
+                        self.close_assistant_message(&open.message_id, Some("end_turn"))?;
+                    }
+                    let uuid = self.next_uuid();
+                    self.write_stdout_json(&json!({
+                        "type": "system",
+                        "subtype": "compact_boundary",
+                        "content": "Conversation compacted",
+                        "compact_metadata": {
+                            "trigger": "manual",
+                            "pre_tokens": 1000,
+                        },
+                        "session_id": self.session_id,
+                        "uuid": uuid,
+                    }))?;
+                }
                 Action::McpCall(spec) => match self.run_mcp_call(open_message, spec)? {
                     StepFlow::Continue => {}
                     flow => return Ok(flow),
@@ -1618,9 +1739,19 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         open_message: &mut Option<OpenAssistantMessage>,
         spec: &McpCallSpec,
     ) -> Result<StepFlow, RunError> {
-        let server_cfg = mcp::resolve_server(spec, self.cli, self.env, &BTreeMap::new())
-            .map_err(RunError::Mcp)?;
-        let outcome = mcp::call_tool(&server_cfg, spec, self.env).map_err(RunError::Mcp)?;
+        let tool_name = format!("mcp__{}__{}", spec.server, spec.tool);
+        let outcome = if self.is_claude_tool_denied(&tool_name) {
+            mcp::McpCallOutcome {
+                content: Value::String(format!(
+                    "Permission denied by profile deny rule for {tool_name}"
+                )),
+                is_error: true,
+            }
+        } else {
+            let server_cfg = mcp::resolve_server(spec, self.cli, self.env, &BTreeMap::new())
+                .map_err(RunError::Mcp)?;
+            mcp::call_tool(&server_cfg, spec, self.env).map_err(RunError::Mcp)?
+        };
         if !spec.emit_tool_events {
             return Ok(StepFlow::Continue);
         }
@@ -1628,7 +1759,6 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             .call_id
             .clone()
             .unwrap_or_else(|| self.next_request_id("toolu_mcp"));
-        let tool_name = format!("mcp__{}__{}", spec.server, spec.tool);
         let (msg_id, block_idx) = self.ensure_message_open(open_message, None)?;
         self.write_stream_event(
             &msg_id,
@@ -1900,13 +2030,14 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
 
         if self.scenario.emit_system_init {
             let init_uuid = self.next_uuid();
+            let mcp_servers = self.scenario.claude_mcp_servers.clone().unwrap_or_default();
             self.write_stdout_json(&json!({
                 "type": "system",
                 "subtype": "init",
                 "cwd": ".",
                 "session_id": self.session_id,
                 "tools": ["Bash", "Edit", "Read"],
-                "mcp_servers": [],
+                "mcp_servers": mcp_servers,
                 "model": self.active_model(),
                 "permissionMode": self.permission_mode,
                 "slash_commands": ["compact", "clear"],
@@ -2117,6 +2248,9 @@ where
     W: Write,
     E: Write,
 {
+    if let Some(path) = cli.resolve_launch_log(Some(scenario), env) {
+        record_launch(&path, cli)?;
+    }
     if cli.sign_in || scenario.wire == WireProtocol::SignIn {
         return run_sign_in(scenario, stdin, stdout);
     }
@@ -2206,6 +2340,7 @@ where
         cumulative_cost_usd,
         state,
         using_resume_turns,
+        probed_stead_mcp: false,
     };
 
     if !scenario.on_start.is_empty() {

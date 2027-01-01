@@ -16,7 +16,10 @@ use stead_harness::event::{
 };
 use stead_harness::request::QuestionOption;
 
-use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
+use replay::{
+    Fixtures, RED_PNG, Record, Writes, assistant_text, echoes_by_turn, outcomes, returned_images,
+    withdrawals,
+};
 
 macro_rules! scenarios {
     ($($name:ident),+ $(,)?) => {
@@ -64,6 +67,7 @@ scenarios!(
     subagent_controls,
     todo_write,
     todos,
+    tool_images,
     ultracode,
     withdraw_prompt,
     withdraw_steer,
@@ -338,6 +342,17 @@ fn each_scenario_shows_what_it_was_recorded_for() {
         }
 
         match transcript.scenario.as_str() {
+            "tool_images" => {
+                // The agent reads it, and then its Subagent.
+                let returned = returned_images(&events);
+                let is_scoped: Vec<bool> =
+                    returned.iter().map(|call| call.scope.is_some()).collect();
+                assert_eq!(is_scoped, [false, true], "{name}");
+                for call in &returned {
+                    assert_eq!(call.images, [RED_PNG], "{name}");
+                    assert!(!call.result.contains("iVBOR"), "{name}: {}", call.result);
+                }
+            }
             "streaming" => {
                 assert!(
                     has(|k| matches!(k, EventKind::ReasoningDelta { .. })),
@@ -688,6 +703,12 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 assert!(
                     contexts.windows(2).any(|pair| pair[1] < pair[0]),
                     "{name}: {contexts:?}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::Compacted)),
+                    "{name}: expected Compacted event"
                 );
             }
             "subagent" => {

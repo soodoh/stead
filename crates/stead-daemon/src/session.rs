@@ -31,15 +31,18 @@ use crate::checkpoints;
 use crate::connections::{Clock, ConnectionId, Socket, ViewSink};
 use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
+use crate::devices::{self, Devices};
 use crate::diagnostics::Diagnostics;
 use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
 use crate::harnesses::catch_up;
 use crate::migration::{self, MigrationRequest};
+use crate::model_list::ModelLists;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
+use crate::settings::sections::Listen;
 use crate::settings::{self, requests as settings_requests};
 use crate::stop::Shutdown;
 use crate::terminals::Terminals;
@@ -535,6 +538,8 @@ impl ThreadCreation {
 pub struct SteadyCore {
     /// The database.
     pub database: Arc<Database>,
+    /// Paired Devices, pairing codes and throttled last-seen state.
+    pub devices: Arc<Devices>,
     /// Tells the time.
     pub clock: Clock,
     /// The requests Steady answers.
@@ -563,6 +568,8 @@ pub struct SteadyCore {
     pub withdrawals: Arc<Withdrawals>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
+    /// Cached model lists and effort levels per Harness profile.
+    pub model_lists: Arc<ModelLists>,
     /// Answers the requests on Steady itself.
     pub diagnostics: Arc<Diagnostics>,
     /// Set once the database has failed.
@@ -575,6 +582,8 @@ pub struct SteadyCore {
     pub shutdown: Arc<Shutdown>,
     /// The connection, which says what program a local client is.
     pub socket: Arc<Socket>,
+    /// The HTTP `Host` header of a `/ws` connection, if it came over the network listener.
+    pub ws_host: Option<String>,
 }
 
 impl Drop for SteadyCore {
@@ -596,27 +605,58 @@ impl BuildMismatchPolicy for SteadyCore {
 }
 
 impl DeviceRegistry for SteadyCore {
-    fn device(&mut self, _device_id: Ulid) -> Option<RegisteredDevice> {
-        // Persistent paired Devices land in #211.
-        None
+    fn device(&mut self, device_id: Ulid) -> Option<RegisteredDevice> {
+        self.failure
+            .check(self.devices.device(&self.database, device_id))
+            .flatten()
+    }
+
+    fn device_seen(&mut self, device_id: Ulid, now: Timestamp) {
+        let _ = self.failure.check(self.devices.note_seen(
+            &self.database,
+            device_id,
+            now,
+            self.ws_host.as_deref(),
+        ));
     }
 }
 
 impl PairingCodeStore for SteadyCore {
-    fn pairing_code(&mut self, _: &PairingCode) -> Option<StoredPairingCode> {
-        // Minting, storing and using pairing codes land in #211.
-        None
+    fn pairing_code(&mut self, code: &PairingCode) -> Option<StoredPairingCode> {
+        self.failure
+            .check(devices::pairing_code(&self.database, code))
+            .flatten()
     }
 
-    fn record_wrong_pairing_attempt(&mut self, _: &PairingCode) {}
+    fn record_wrong_pairing_attempt(&mut self, code: &PairingCode) {
+        let _ = self
+            .failure
+            .check(devices::record_wrong_pairing_attempt(&self.database, code));
+    }
 
-    fn pair_device(&mut self, _: &PairingCode, _: NewDevice, _: Timestamp) -> Option<Ulid> {
-        None
+    fn pair_device(
+        &mut self,
+        code: &PairingCode,
+        device: NewDevice,
+        now: Timestamp,
+    ) -> Option<Ulid> {
+        self.failure
+            .check(self.devices.pair_device(
+                &self.database,
+                code,
+                device,
+                self.ws_host.clone(),
+                now,
+            ))
+            .flatten()
     }
 }
 
 impl DedupeStore for SteadyCore {
     fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
+        if let Some(recorded) = self.devices.recorded_pair_mint(key, (self.clock)()) {
+            return Some(recorded);
+        }
         self.read(|connection| dedupe::recorded(connection, key))
     }
 }
@@ -644,6 +684,19 @@ impl RequestHandler for SteadyCore {
                         let is_stopping = || requests.is_stopping();
                         let harnesses = harness_list::list(&profiles, &upgrader, &is_stopping);
                         Ok(Outcome::Result(ResponseBody::HarnessList { harnesses }))
+                    });
+                    return None;
+                }
+                RequestBody::ModelList {
+                    profile,
+                    refresh,
+                    thread_id,
+                } => {
+                    let model_lists = Arc::clone(&self.model_lists);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        model_lists.list(&profile, refresh, thread_id.as_ref(), &is_stopping)
                     });
                     return None;
                 }
@@ -818,8 +871,10 @@ impl RequestHandler for SteadyCore {
                     dry_run,
                 };
                 let projects = self.projects.clone();
-                self.begun
-                    .begin(id, move || migration::run(&projects, key, &request, now));
+                let files = Arc::clone(&self.attachment_files);
+                self.begun.begin(id, move || {
+                    migration::run(&projects, &files, key, &request, now)
+                });
                 None
             }
             RequestBody::ThreadCreate { .. } => {
@@ -901,8 +956,15 @@ impl RequestHandler for SteadyCore {
         dedupe_key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Outcome {
+        if self.failure.happened() {
+            return unsent_outcome();
+        }
         // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
+            if let RequestBody::DevicesList = body {
+                let outcome = devices::list(&self.database, principal, now);
+                return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+            }
             if let RequestBody::TerminalPalette { palette } = body {
                 return match self
                     .terminals
@@ -943,6 +1005,28 @@ impl RequestHandler for SteadyCore {
         // The session looks the key up first, and may have failed to.
         if self.failure.happened() {
             return unsent_outcome();
+        }
+        if let RequestBody::PairMint = body {
+            let public_url = self
+                .profiles
+                .settings
+                .current()
+                .get::<Listen>()
+                .listen
+                .public_url
+                .clone();
+            let outcome =
+                self.devices
+                    .mint(&self.database, key, public_url, self.ws_host.clone(), now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        if let RequestBody::DeviceRevoke { device_id } = body {
+            let outcome = devices::revoke_device(&self.database, key, device_id, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
+        if let RequestBody::PairCodeRevoke { pairing_code } = body {
+            let outcome = devices::revoke_pairing_code(&self.database, key, pairing_code, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         if settings_requests::changes(&body) {
             let outcome = self.change_settings(key, body, now);
@@ -993,6 +1077,7 @@ impl RequestHandler for SteadyCore {
                 .failure
                 .check(catch_up::check_thread(
                     &self.database,
+                    &self.attachment_files,
                     &self.profiles,
                     &self.clock,
                     thread_id,
@@ -1022,6 +1107,7 @@ impl SteadyCore {
         now: Timestamp,
     ) {
         let database = Arc::clone(&self.database);
+        let files = Arc::clone(&self.attachment_files);
         let profiles = self.profiles.clone();
         let clock = Arc::clone(&self.clock);
         let upgrader = Arc::clone(&self.upgrader);
@@ -1029,7 +1115,7 @@ impl SteadyCore {
         self.begun.begin(id, move || {
             let _under_way = clones.begin(key);
             threads::rewind_with_files(
-                &database, &thread_id, &point, key, &profiles, &clock, &upgrader, now,
+                &database, &files, &thread_id, &point, key, &profiles, &clock, &upgrader, now,
             )
         });
     }
@@ -1065,10 +1151,13 @@ impl SteadyCore {
         }
         let current_profiles = self.profiles.current();
         let recorded = outcome.clone();
+        let terminals = Arc::clone(&self.terminals);
         self.database.write(move |tx| {
             if let Outcome::Result(_) = &recorded {
                 for (from, to) in &renamed {
                     threads::rename_profile(tx, from, to, &current_profiles, now)?;
+                    crate::database::model_lists::rename_profile(tx, from, to)?;
+                    terminals.rename_sign_in_profile(from, to);
                 }
             }
             dedupe::record(tx, &key, now, &recorded)
@@ -1186,6 +1275,7 @@ impl ThreadLogSource for SteadyCore {
     fn thread_log_head(&mut self, thread_id: &ThreadId) -> Option<ThreadLogHead> {
         self.failure.check(catch_up::check_thread(
             &self.database,
+            &self.attachment_files,
             &self.profiles,
             &self.clock,
             thread_id,

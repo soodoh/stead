@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/shell.rs
 ---
-" ≡ stead / Harden CI / Fix the build             i   >_   ± "
+" ≡  stead / Harden CI / Fix the build           i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                                            "
-"                                                            "
 "                                                            "
 "                                                            "
 "                                                            "
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/shell.rs
 "                                                            "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                   C-d quit"
 " stead  ● local  3/5   1 󰍪   Opened stead, th… ◆ 2  F1 keys "

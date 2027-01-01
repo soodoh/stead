@@ -15,7 +15,7 @@ use stead_harness::{Anchor, AnchorKind, Capabilities, Capability, NativeSessionI
 use stead_holder::paths::HolderId;
 use stead_protocol::Timestamp;
 use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
-use stead_protocol::thread_log::{HandoffReason, ThreadId};
+use stead_protocol::thread_log::{HandoffReason, ItemId, ThreadId};
 
 use super::holders::decode_id;
 use super::{WriteTx, json, outbox, thread_log, threads};
@@ -67,8 +67,87 @@ pub struct HarnessSession {
     /// For a native Claude Fork, the seq of the last copied item whose anchor may still need
     /// translation once Claude writes the forked transcript on its first Turn.
     pub fork_anchor_limit: Option<u64>,
+    /// Whether Stead's injected MCP server is available to this Harness session.
+    pub stead_mcp: SteadMcpState,
+    /// Fingerprint of the instructions text snapshotted for this Harness session (`None` when
+    /// unknown, such as a migrated session or one started outside Stead).
+    pub instructions_fingerprint: Option<String>,
+    /// Thread log seq at which a compaction last changed or established
+    /// `instructions_fingerprint`, used to invalidate it when a Claude Rewind or Fork cuts at or
+    /// before that compaction.
+    pub instructions_compacted_at_seq: Option<u64>,
+    /// Prompt-borne `<stead_instructions>` delivery state for ACP sessions without native
+    /// `Capability::SystemPrompt`.
+    pub prompt_instructions: Option<PromptInstructions>,
     /// The process that runs it, unless that has ended.
     pub process: Option<SessionProcess>,
+}
+
+/// Persisted prompt-borne `<stead_instructions>` delivery state for an ACP Harness session
+/// without native `Capability::SystemPrompt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptInstructions {
+    /// Fingerprint of the instructions text that was delivered.
+    pub fingerprint: String,
+    /// Thread log item id of the user message that carried the block, if matched to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<ItemId>,
+    /// Harness-native anchor of that user message (such as an ACP v2 `messageId`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
+}
+
+/// Whether Stead's injected MCP server is available to a Harness session, readable by Steady and
+/// workflow steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SteadMcpState {
+    /// No process has launched with Stead MCP tracking yet (or the session predates it).
+    #[default]
+    Unknown,
+    /// Stead MCP injection is turned off for this session (for example `mcp.stead = false`).
+    Disabled,
+    /// Stead injected its MCP server at launch and is waiting for the Harness to list tools.
+    Pending,
+    /// The Harness listed or called Stead's MCP tools.
+    Available,
+    /// The Harness explicitly rejected Stead's MCP server (such as Claude `system/init` failure,
+    /// pi registration/startup failure, or ACP missing/rejected stdio MCP support).
+    Rejected {
+        /// Why the Harness rejected Stead's MCP server.
+        reason: String,
+    },
+    /// The Harness accepted startup without rejecting Stead's MCP server, then finished its first
+    /// Turn without ever requesting Stead's tool list.
+    NeverListed,
+}
+
+impl SteadMcpState {
+    /// Human-readable reason used when a Harness finishes its first Turn without listing tools.
+    pub const NEVER_LISTED_REASON: &str =
+        "The Harness finished its first Turn without requesting Stead's tool list.";
+
+    /// Whether the Harness has confirmed access to Stead's MCP tools.
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    /// Why the Harness explicitly rejected Stead's MCP server, if it did.
+    pub fn rejected_reason(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Why Stead's MCP tools are unavailable, whether explicitly rejected or never listed.
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { reason } => Some(reason.as_str()),
+            Self::NeverListed => Some(Self::NEVER_LISTED_REASON),
+            _ => None,
+        }
+    }
 }
 
 /// How a Thread's Harness session started, other than its first.
@@ -291,10 +370,12 @@ pub fn follow_as(
         "INSERT INTO harness_sessions
          (thread_id, session_index, start, native_id, resumable, harness_version, capabilities,
           commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-          runs_with, process_replace_now, model_options)
+          runs_with, process_replace_now, model_options, stead_mcp,
+          instructions_fingerprint, process_instructions_fingerprint)
          SELECT thread_id, session_index + 1, ?2, ?3, ?4, harness_version, capabilities,
              commands, background_work, mapping_state, holder_id, adapter_state, continuation_key,
-             runs_with, process_replace_now, model_options
+             runs_with, process_replace_now, model_options, stead_mcp,
+             process_instructions_fingerprint, process_instructions_fingerprint
          FROM harness_sessions"
     ))?
     .execute(params![
@@ -306,7 +387,7 @@ pub fn follow_as(
     tx.prepare_cached(
         "UPDATE harness_sessions
          SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0,
-             process_replace_now = 0
+             process_replace_now = 0, process_instructions_fingerprint = NULL
          WHERE thread_id = ?1 AND session_index <
          (SELECT max(session_index) FROM harness_sessions WHERE thread_id = ?1)",
     )?
@@ -326,7 +407,8 @@ pub fn get(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
                  runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
-                 process_replace_now
+                 process_replace_now, stead_mcp, instructions_fingerprint, prompt_instructions,
+                 instructions_compacted_at_seq
              FROM harness_sessions
              WHERE thread_id = ?1 AND session_index = ?2",
         )?
@@ -344,7 +426,8 @@ pub fn current_optional(
             "SELECT session_index, start, native_id, resumable, continuation_key, capabilities,
                  commands, background_work, last_anchor, pending_rewind, holder_id, adapter_state,
                  runs_with, process_stale, model_options, fork_anchor_limit, suggested_reply,
-                 process_replace_now
+                 process_replace_now, stead_mcp, instructions_fingerprint, prompt_instructions,
+                 instructions_compacted_at_seq
              FROM harness_sessions"
         ))?
         .query_row([thread_id.as_str()], decode_session)
@@ -380,6 +463,10 @@ fn decode_session(row: &Row<'_>) -> rusqlite::Result<HarnessSession> {
         last_anchor: json::get_optional(row, 8)?,
         pending_rewind: json::get_optional(row, 9)?,
         fork_anchor_limit: row.get::<_, Option<i64>>(15)?.map(thread_log::from_sql),
+        stead_mcp: json::get_optional::<SteadMcpState>(row, 18)?.unwrap_or_default(),
+        instructions_fingerprint: row.get(19)?,
+        instructions_compacted_at_seq: row.get::<_, Option<i64>>(21)?.map(thread_log::from_sql),
+        prompt_instructions: json::get_optional(row, 20)?,
         process,
     })
 }
@@ -485,7 +572,7 @@ pub fn start_process(
         "UPDATE harness_sessions
          SET native_id = ?2, continuation_key = ?3, capabilities = NULL, commands = NULL,
              background_work = NULL, holder_id = ?4, adapter_state = ?5, runs_with = ?6,
-             process_stale = 0, process_replace_now = 0"
+             process_stale = 0, process_replace_now = 0, process_instructions_fingerprint = NULL"
     ))?
     .execute(params![
         thread_id.as_str(),
@@ -542,7 +629,7 @@ pub fn end_process(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Resu
     tx.prepare_cached(current!(
         "UPDATE harness_sessions
          SET holder_id = NULL, adapter_state = NULL, runs_with = NULL, process_stale = 0,
-             process_replace_now = 0, commands = NULL"
+             process_replace_now = 0, commands = NULL, process_instructions_fingerprint = NULL"
     ))?
     .execute([thread_id.as_str()])?;
     Ok(())
@@ -761,5 +848,120 @@ pub fn report(
 pub fn set_resumable(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
     tx.prepare_cached(current!("UPDATE harness_sessions SET resumable = 1"))?
         .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
+/// Records whether Stead's injected MCP server is available to a Thread's current Harness session.
+pub fn set_stead_mcp(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    state: &SteadMcpState,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!("UPDATE harness_sessions SET stead_mcp = ?2"))?
+        .execute(params![thread_id.as_str(), json::encode(state)?])?;
+    Ok(())
+}
+
+/// Reads whether Stead's injected MCP server is available to a Thread's current Harness session.
+pub fn stead_mcp(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<SteadMcpState> {
+    let state = connection
+        .prepare_cached(current!("SELECT stead_mcp FROM harness_sessions"))?
+        .query_row([thread_id.as_str()], |row| {
+            json::get_optional::<SteadMcpState>(row, 0)
+        })
+        .optional()?
+        .flatten();
+    Ok(state.unwrap_or_default())
+}
+
+/// Records or clears the snapshotted instructions fingerprint of a Thread's current Harness
+/// session. Clearing it to `None` also clears `instructions_compacted_at_seq`.
+pub fn set_instructions_fingerprint(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    fingerprint: Option<&str>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions
+         SET instructions_fingerprint = ?2,
+             instructions_compacted_at_seq = CASE
+                 WHEN ?2 IS NULL THEN NULL
+                 ELSE instructions_compacted_at_seq
+             END"
+    ))?
+    .execute(params![thread_id.as_str(), fingerprint])?;
+    Ok(())
+}
+
+/// Records or clears the Thread log seq at which a compaction last changed or established
+/// `instructions_fingerprint` on a Thread's current Harness session.
+pub fn set_instructions_compacted_at_seq(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    seq: Option<u64>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions SET instructions_compacted_at_seq = ?2"
+    ))?
+    .execute(params![thread_id.as_str(), seq.map(thread_log::to_sql)])?;
+    Ok(())
+}
+
+/// Records the effective instructions fingerprint of the process currently running a Thread's
+/// Harness session.
+pub fn set_process_instructions_fingerprint(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    fingerprint: &str,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions SET process_instructions_fingerprint = ?2"
+    ))?
+    .execute(params![thread_id.as_str(), fingerprint])?;
+    Ok(())
+}
+
+/// Records or clears the prompt-borne `<stead_instructions>` delivery state on a Thread's current
+/// Harness session.
+pub fn set_prompt_instructions(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    delivered: Option<&PromptInstructions>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions SET prompt_instructions = ?2"
+    ))?
+    .execute(params![
+        thread_id.as_str(),
+        json::encode_optional(delivered)?
+    ])?;
+    Ok(())
+}
+
+/// Updates a Thread's current Harness session after a compaction: promotes the running process's
+/// instructions fingerprint (when known) onto the session, records `compacted_at_seq` when that
+/// changes or establishes the session fingerprint so an earlier Rewind or Fork can invalidate it,
+/// and clears prompt-borne delivery state.
+pub fn on_compacted(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    compacted_at_seq: u64,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(current!(
+        "UPDATE harness_sessions
+         SET instructions_compacted_at_seq = CASE
+                 WHEN process_instructions_fingerprint IS NOT NULL
+                      AND (instructions_fingerprint IS NULL
+                           OR instructions_fingerprint <> process_instructions_fingerprint)
+                 THEN ?2
+                 ELSE instructions_compacted_at_seq
+             END,
+             instructions_fingerprint = coalesce(process_instructions_fingerprint, instructions_fingerprint),
+             prompt_instructions = NULL"
+    ))?
+    .execute(params![
+        thread_id.as_str(),
+        thread_log::to_sql(compacted_at_seq)
+    ])?;
     Ok(())
 }

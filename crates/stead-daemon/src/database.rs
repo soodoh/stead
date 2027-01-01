@@ -23,7 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
+use stead_protocol::server::{DedupeKey, RecordedResponse};
 use stead_protocol::stream::Epoch;
 use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
@@ -32,6 +34,7 @@ use stead_protocol::{Timestamp, Ulid};
 pub mod attachments;
 pub mod checkpoints;
 pub mod dedupe;
+pub mod devices;
 pub mod environment_index;
 pub mod harness_sessions;
 pub mod holders;
@@ -40,10 +43,12 @@ mod json;
 pub mod links;
 pub mod migration;
 mod migrations;
+pub mod model_lists;
 pub mod needs_you;
 pub mod open_items;
 pub mod open_requests;
 pub mod outbox;
+pub mod pairing_codes;
 pub mod projects;
 pub mod quota;
 pub mod search;
@@ -122,6 +127,16 @@ impl From<io::Error> for OpenError {
     }
 }
 
+/// A newly minted pairing code recorded in memory on commit for `pair_mint` deduplication
+/// without ever writing the plaintext code or link into SQLite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MintedPairingCode {
+    /// The request's dedupe key (`principal` and `client_request_id`).
+    pub key: DedupeKey,
+    /// The recorded `PairMinted` outcome and its timestamp.
+    pub response: RecordedResponse,
+}
+
 /// What a commit changed that others wait to hear of.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "nobody hears of the changes until they are published"]
@@ -159,6 +174,10 @@ pub struct Changes {
     pub deleted_thread_events: Vec<DeletedThread>,
     /// Notification facts produced by this transaction, dispatched after commit.
     pub notification_facts: Vec<NotificationFact>,
+    /// Paired Devices revoked by this transaction, whose active connections must close at once.
+    pub revoked_devices: Vec<Ulid>,
+    /// Newly minted pairing codes to cache in memory for dedupe once committed.
+    pub minted_pairing_codes: Vec<MintedPairingCode>,
 }
 
 impl Changes {
@@ -251,6 +270,18 @@ impl WriteTx<'_> {
     /// Enqueues a [`NotificationFact`] to dispatch once this transaction commits.
     pub fn notify(&mut self, fact: NotificationFact) {
         self.changes.notification_facts.push(fact);
+    }
+
+    /// Records that `device_id` was revoked so active sessions close and cached minted codes clear
+    /// once this transaction commits.
+    pub fn device_revoked(&mut self, device_id: Ulid) {
+        self.changes.revoked_devices.push(device_id);
+    }
+
+    /// Records a newly minted pairing code to cache in memory for dedupe once this transaction
+    /// commits.
+    pub fn pairing_code_minted(&mut self, minted: MintedPairingCode) {
+        self.changes.minted_pairing_codes.push(minted);
     }
 }
 
@@ -544,6 +575,18 @@ fn get_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Timestamp> {
     let millis = row.get(column)?;
     Timestamp::from_unix_millis(millis)
         .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
+}
+
+/// Parses a `TEXT` column into `T` via `FromStr`.
+fn parse_text<T>(row: &Row<'_>, column: usize) -> rusqlite::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let text = row.get_ref(column)?.as_str()?;
+    text.parse().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+    })
 }
 
 /// The path whose file name is `path`'s followed by `suffix`.

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::claude::{FakeClaude, Follower, session_after, turns};
+use common::diagnostics::WaitForNoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, end_holder, outcome, wait_for, write_script};
 use github::{FakeGitHub, TOKEN};
@@ -2798,5 +2799,153 @@ fn a_post_cutoff_t3_thread_does_not_wait_for_a_session_being_written() {
             "user: Aside",
             "agent: Sure.",
         ]
+    );
+}
+
+#[test]
+fn the_images_that_tools_returned_come_along_but_not_in_a_dry_run() {
+    let world = World::new();
+    let repo = world.repo("app");
+    let input = json!({"file_path": "a.png"});
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Read", "input": input});
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAAA",
+    }});
+    let result = json!({
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [image]}],
+    });
+    let records = [
+        user("u-1", 0, "Look"),
+        assistant("a-1", 1, "tool_use", call),
+        record("user", "r-1", 2, result),
+        says("a-2", 3, "Seen"),
+    ];
+    world.claude(FIRST, &repo, &records);
+    let steady = world.start();
+    let stored = || {
+        let files = fs::read_dir(world.home.paths().data.join("attachments"));
+        files.map_or(0, Iterator::count)
+    };
+    steady.run(&["claude"], false, true);
+    assert_eq!(stored(), 0);
+
+    steady.run(&["claude"], false, false);
+    let items = steady.items(&steady.only_thread());
+    let returned = items.iter().find_map(|item| match &item.kind {
+        ItemKind::ToolCall {
+            output,
+            attachments,
+            ..
+        } => Some((output.as_str(), attachments)),
+        _ => None,
+    });
+    let (output, images) = returned.expect("the call came along");
+    assert_eq!(output, "");
+    let image = images[0].stored().expect("it is stored");
+    assert_eq!((image.media_type.as_str(), image.size), ("image/png", 12));
+    assert_eq!(stored(), 1);
+}
+
+#[test]
+fn migration_strips_trailing_stead_instructions_and_leaves_claude_fingerprint_unknown() {
+    let world = World::new();
+    let repo = world.repo("app");
+    let wrapped =
+        stead_harness::instructions::wrap_prompt_block(&stead_harness::instructions::build());
+
+    // 1. Codex session whose user message ends with a prompt-borne <stead_instructions> block,
+    //    plus a second turn where the user quotes the block mid-message.
+    let codex_path = world
+        .user(".codex/sessions/2026/12/01")
+        .join(format!("rollout-2026-12-01T10-00-00-{FIRST}.jsonl"));
+    write_lines(
+        &codex_path,
+        &[
+            json!({
+                "timestamp": at(0),
+                "type": "session_meta",
+                "payload": {
+                    "id": FIRST,
+                    "timestamp": at(0),
+                    "cwd": repo,
+                    "cli_version": "0.180.0",
+                }
+            }),
+            json!({
+                "timestamp": at(1),
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": format!("Fix the bug\n\n{wrapped}"),
+                    "images": [],
+                    "local_images": [],
+                }
+            }),
+            json!({
+                "timestamp": at(2),
+                "type": "event_msg",
+                "payload": {
+                    "type": "agent_message",
+                    "message": "Fixed.",
+                }
+            }),
+            json!({
+                "timestamp": at(3),
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": format!("Quoted:\n{wrapped}\nstill here"),
+                    "images": [],
+                    "local_images": [],
+                }
+            }),
+            json!({
+                "timestamp": at(4),
+                "type": "event_msg",
+                "payload": {
+                    "type": "agent_message",
+                    "message": "Noted.",
+                }
+            }),
+        ],
+    );
+
+    // 2. Migrated Claude session whose fingerprint must remain unknown so its first Stead launch
+    //    passes `--system-prompt-snapshot off`.
+    let claude = FakeClaude::install(&world.home, &turns(&["Resumed with Stead."]));
+    world.claude(
+        SECOND,
+        &repo,
+        &turn("one", 0, "Started outside Stead", "Hi."),
+    );
+
+    let steady = world.start();
+    steady.run(&["codex", "claude"], false, false);
+
+    let threads = steady.threads();
+    assert_eq!(threads.len(), 2, "{threads:#?}");
+    let codex_thread = threads.iter().find(|t| t.profile == "codex").unwrap();
+    assert_eq!(
+        steady.outline(codex_thread),
+        [
+            "user: Fix the bug",
+            "agent: Fixed.",
+            &format!("user: Quoted:\n{wrapped}\nstill here"),
+            "agent: Noted.",
+        ]
+    );
+
+    let claude_thread = threads.iter().find(|t| t.profile == "claude").unwrap();
+    let follower = Follower::follow(world.home.connect().0, claude_thread.id.clone());
+    follower.send("Continue in Stead");
+    follower.wait_for_turns(2);
+
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 1);
+    assert!(
+        launches[0].1.contains("--system-prompt-snapshot off"),
+        "migrated Claude session must launch with --system-prompt-snapshot off: {}",
+        launches[0].1
     );
 }

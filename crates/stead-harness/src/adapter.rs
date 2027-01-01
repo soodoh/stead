@@ -437,6 +437,13 @@ pub trait Adapter: Sized {
         )))
     }
 
+    /// Bytes to write to a [probe's](Self::probe_launch_spec) stdin before closing it. Empty for
+    /// probes that need no input.
+    fn probe_stdin(&self, probe: ProbeKind) -> Vec<u8> {
+        let _ = probe;
+        Vec::new()
+    }
+
     /// Extracts the answer from everything a [probe](Self::probe_launch_spec) wrote to stdout.
     ///
     /// By default the first semantic version in the output answers a version probe.
@@ -448,6 +455,7 @@ pub trait Adapter: Sized {
                 })
                 .ok_or_else(|| OutputError::Malformed("it has no version".to_owned())),
             ProbeKind::Usage => Err(OutputError::Unsupported("Usage probe".to_owned())),
+            ProbeKind::Models => Err(OutputError::Unsupported("Models probe".to_owned())),
         }
     }
 

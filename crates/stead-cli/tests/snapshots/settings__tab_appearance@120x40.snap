@@ -32,7 +32,7 @@ source: crates/stead-cli/tests/settings.rs
 "                                 │┃   ▾ statusline                                                                   3  "
 "                                 │┃       style                                                        chips · default  "
 "                                 │┃       separator                                                  not set · default  "
-"                                 │┃       lines                                       model, effort, mode, … · default  "
+"                                 │┃       lines                                       model, effort, option… · default  "
 "                                 │┃                                                                                     "
 "─────────────────────────────────│┃   ▾ mode_indicator                                                              15  "
 " ▶ Workflows                     │┃       position                                           composer_border · default  "

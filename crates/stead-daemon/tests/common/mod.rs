@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 pub mod claude;
+pub mod diagnostics;
 pub mod pi;
 pub mod process;
 
@@ -116,21 +117,24 @@ impl Home {
         write_script(&self.claude(), script);
     }
 
-    /// The sockets of the holders on this home.
-    pub fn holder_sockets(&self) -> Vec<PathBuf> {
-        files_in(&self.root.join("h"))
+    /// The directory holding the holder sockets on this home.
+    fn holder_sockets_dir(&self) -> PathBuf {
+        self.root.join("h")
     }
 
-    /// Waits until no Harness runs on this home.
-    pub fn wait_for_no_process(&self) {
-        wait_for("the end of the process", || {
-            self.holder_sockets().is_empty().then_some(())
-        });
+    /// The directory holding the holder spools on this home.
+    fn spools_dir(&self) -> PathBuf {
+        self.root.join("state/holders")
+    }
+
+    /// The sockets of the holders on this home.
+    pub fn holder_sockets(&self) -> Vec<PathBuf> {
+        files_in(&self.holder_sockets_dir())
     }
 
     /// The spools of the holders on this home.
     pub fn spools(&self) -> Vec<PathBuf> {
-        files_in(&self.root.join("state/holders"))
+        files_in(&self.spools_dir())
     }
 
     /// The environment that the tests' Steady finds Harnesses in. Only what a test
@@ -218,6 +222,26 @@ pub fn write_script(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Pure POSIX `sh` snippet that appends one newline-flattened launch line (`prefix` + args) to
+/// `target`, so multi-line arguments such as `--append-system-prompt` stay on a single line.
+pub fn sh_log_launch(prefix: &str, target: &str) -> String {
+    format!(
+        r#"_nl="
+"
+_s="{prefix}"
+for _a in "$@"; do
+    while :; do
+        case "$_a" in
+            *"$_nl"*) _a="${{_a%%"$_nl"*}} ${{_a#*"$_nl"}}" ;;
+            *) break ;;
+        esac
+    done
+    _s="${{_s:+$_s }}$_a"
+done
+printf '%s\n' "$_s" >> "{target}""#
+    )
+}
+
 fn files_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -254,13 +278,21 @@ pub fn end_holder(socket: &Path) -> Option<()> {
 pub const PATIENCE: Duration = Duration::from_secs(25);
 
 /// Waits until `look` finds something. `what` names it when it never does.
-pub fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+pub fn wait_for<T>(what: &str, look: impl FnMut() -> Option<T>) -> T {
+    wait_for_or(look, || format!("{what} never came"))
+}
+
+/// Like [`wait_for`], but `failure` says what went wrong, from what is there by then.
+#[track_caller]
+pub fn wait_for_or<T>(mut look: impl FnMut() -> Option<T>, failure: impl FnOnce() -> String) -> T {
     let deadline = Instant::now() + PATIENCE;
     loop {
         if let Some(found) = look() {
             return found;
         }
-        assert!(Instant::now() < deadline, "{what} never came");
+        if Instant::now() >= deadline {
+            panic!("{}", failure());
+        }
         thread::sleep(Duration::from_millis(5));
     }
 }

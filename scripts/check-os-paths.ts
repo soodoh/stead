@@ -2,8 +2,8 @@
 // CI tests a PR on macOS only when it touches a path in `os_paths` in .github/workflows/ci.yml, so a
 // file left off that list merges without a macOS test. This checks the list both ways:
 //   1. Every listed path is a file, or a directory that holds one.
-//   2. Every .rs file under crates/ that matches an OS-dependency marker is listed, or is under a
-//      listed directory, or is in EXEMPTIONS.
+//   2. Every .rs file under crates/ or xtask/ that matches an OS-dependency marker is listed, or is
+//      under a listed directory, or is in EXEMPTIONS.
 // The files are those in the working tree that git tracks or doesn't ignore, so that a new, deleted
 // or moved file is checked before the change is staged.
 // The markers can't see every dependency on the OS. List such a file by hand.
@@ -22,6 +22,8 @@ export const EXEMPTIONS: Record<string, string> = {
 	"crates/stead-cli/tests/version.rs": "only reads `--version` output",
 	"crates/stead-daemon/tests/version.rs": "only reads `--version` output",
 	"crates/stead-fake-harness/tests/version.rs": "only reads `--version` output",
+	// Runs `cargo metadata` for dependency checks, which behaves the same on Linux and macOS.
+	"xtask/src/main.rs": "runs cargo metadata for check-deps",
 };
 
 type Marker = { name: string; pattern: RegExp; under?: string };
@@ -61,7 +63,7 @@ export const parseOsPaths = (ciYml: string): string[] => {
 		.map((path) => path.replace(/\/+$/, ""));
 };
 
-const isAtOrUnder = (file: string, path: string): boolean =>
+export const isAtOrUnder = (file: string, path: string): boolean =>
 	file === path || file.startsWith(`${path}/`);
 
 const matchedMarkers = (file: string, source: string): string[] => {
@@ -91,7 +93,12 @@ export const checkOsPaths = ({
 
 	const exempted = new Set<string>();
 	for (const file of files) {
-		if (!file.startsWith("crates/") || !file.endsWith(".rs")) continue;
+		if (
+			(!file.startsWith("crates/") && !file.startsWith("xtask/")) ||
+			!file.endsWith(".rs")
+		) {
+			continue;
+		}
 		if (osPaths.some((path) => isAtOrUnder(file, path))) continue;
 		const markers = matchedMarkers(file, read(file));
 		if (markers.length === 0) continue;
