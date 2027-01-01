@@ -6,6 +6,7 @@ pub mod pi;
 pub mod process;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -122,10 +123,67 @@ impl Home {
     }
 
     /// Waits until no Harness runs on this home.
+    #[track_caller]
     pub fn wait_for_no_process(&self) {
-        wait_for("the end of the process", || {
-            self.holder_sockets().is_empty().then_some(())
-        });
+        self.wait_for_no_process_with("", String::new);
+    }
+
+    /// Waits until no Harness runs on this home, reporting `context`, remaining holder sockets
+    /// and spools, and `details` if the wait times out.
+    #[track_caller]
+    pub fn wait_for_no_process_with(&self, context: &str, details: impl FnOnce() -> String) {
+        let start = Instant::now();
+        wait_for_or(
+            || self.holder_sockets().is_empty().then_some(()),
+            || self.no_process_timeout_message(context, start.elapsed(), &details()),
+        );
+    }
+
+    fn no_process_timeout_message(
+        &self,
+        context: &str,
+        elapsed: Duration,
+        details: &str,
+    ) -> String {
+        let mut sockets = self.holder_sockets();
+        sockets.sort();
+        let mut spools = self.spools();
+        spools.sort();
+        let mut out =
+            format!("the end of the process never came (elapsed={elapsed:?}, timeout={PATIENCE:?}");
+        if !context.is_empty() {
+            let _ = write!(out, ", context={context}");
+        }
+        let _ = writeln!(out, ")");
+        let _ = write!(out, "  holder sockets {}:", self.root.join("h").display());
+        if sockets.is_empty() {
+            let _ = writeln!(out, " []");
+        } else {
+            let _ = writeln!(out);
+            for socket in &sockets {
+                let _ = writeln!(out, "    {}", describe_socket(socket));
+            }
+        }
+        let _ = write!(
+            out,
+            "  holder spools {}:",
+            self.root.join("state/holders").display()
+        );
+        if spools.is_empty() {
+            let _ = writeln!(out, " []");
+        } else {
+            let _ = writeln!(out);
+            for spool in &spools {
+                let _ = writeln!(out, "    {}", describe_spool(spool));
+            }
+        }
+        if !details.is_empty() {
+            let _ = write!(out, "{details}");
+            if !details.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// The spools of the holders on this home.
@@ -223,6 +281,21 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+fn describe_socket(path: &Path) -> String {
+    let probe = match UnixStream::connect(path) {
+        Ok(_) => "accepting".to_owned(),
+        Err(err) => format!("connect_err={:?}", err.kind()),
+    };
+    format!("{} ({probe})", path.display())
+}
+
+fn describe_spool(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => format!("{} ({} bytes)", path.display(), meta.len()),
+        Err(err) => format!("{} (metadata_err={:?})", path.display(), err.kind()),
+    }
 }
 
 /// Kills a holder's child and acknowledges its exit, and returns once that has ended the

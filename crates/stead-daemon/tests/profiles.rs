@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,8 +17,8 @@ use common::pi::{FakePi, pi_scenario};
 use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
-use stead_daemon::database::{Database, MIGRATIONS};
-use stead_daemon::serve::Options;
+use stead_daemon::database::{Database, MIGRATIONS, harness_sessions, holders, outbox, threads};
+use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, Scenario, TurnSpec};
 use stead_protocol::Timestamp;
@@ -1429,6 +1430,113 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     assert_eq!(agent.sent("session/new").len(), 1);
 }
 
+/// Describes a holder pid's liveness (and Linux `/proc/<pid>/stat` state) for timeout diagnostics.
+fn describe_pid(pid: Option<u32>) -> String {
+    let Some(pid) = pid else {
+        return "none".to_owned();
+    };
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return format!("{pid} (out of range)");
+    };
+    // SAFETY: `kill(pid, 0)` only probes liveness and delivers no signal.
+    let probe = if unsafe { libc::kill(raw_pid, 0) } == 0 {
+        "alive".to_owned()
+    } else {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => "alive (eperm)".to_owned(),
+            Some(libc::ESRCH) => "dead".to_owned(),
+            other => format!("kill_errno={other:?}"),
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(rparen) = stat.rfind(')')
+        && let Some(state) = stat[rparen + 1..].trim_start().chars().next()
+    {
+        return format!("{pid} ({probe}, stat={state})");
+    }
+    format!("{pid} ({probe})")
+}
+
+/// Captures cheap Steady, Thread, holder, and fake-harness state when waiting for a scripted `pi`
+/// process to exit times out.
+fn pi_switch_timeout_details(
+    steady: &RunningSteady,
+    thread: &Follower,
+    pi: &Scripted,
+    claude: Option<&FakeClaude>,
+) -> String {
+    let mut out = String::new();
+    let thread_id = &thread.thread_id;
+    let db_state = steady.database().read(|conn| {
+        let all_holders = holders::all(conn)?;
+        let thread_row = threads::get(conn, thread_id)?;
+        let next_session = threads::next_session(conn, thread_id)?;
+        let pending_switch = threads::pending_profile_switch(conn, thread_id)?;
+        let session = harness_sessions::current_optional(conn, thread_id)?;
+        let unsent = outbox::unsent(conn, thread_id)?;
+        let mapping = session
+            .as_ref()
+            .map(|_| harness_sessions::mapping(conn, thread_id))
+            .transpose()?;
+        Ok((
+            all_holders,
+            thread_row,
+            next_session,
+            pending_switch,
+            session,
+            unsent,
+            mapping,
+        ))
+    });
+    match db_state {
+        Ok((all_holders, thread_row, next_session, pending_switch, session, unsent, mapping)) => {
+            let _ = writeln!(out, "  db holders ({}):", all_holders.len());
+            for holder in all_holders {
+                let _ = writeln!(
+                    out,
+                    "    id={} owner={:?} state={:?} pid={} protocol={:?} cursor={} socket_exists={} spool_exists={}",
+                    holder.id,
+                    holder.owner,
+                    holder.state,
+                    describe_pid(holder.pid),
+                    holder.protocol_version,
+                    holder.cursor,
+                    holder.paths.socket.exists(),
+                    holder.paths.spool.exists(),
+                );
+            }
+            let _ = writeln!(out, "  db thread {thread_id}: {thread_row:?}");
+            let _ = writeln!(out, "  db next_session: {next_session:?}");
+            let _ = writeln!(out, "  db pending_profile_switch: {pending_switch:?}");
+            let _ = writeln!(out, "  db current session: {session:?}");
+            let _ = writeln!(out, "  db outbox unsent ({}): {unsent:?}", unsent.len());
+            if let Some(mapping) = mapping {
+                let _ = writeln!(
+                    out,
+                    "  db mapping: in_turn={} working={} between_turns={} open_requests={} reported_bg_work={} work_settles_at={:?}",
+                    mapping.is_in_turn(),
+                    mapping.is_working(),
+                    mapping.is_between_turns(&unsent),
+                    mapping.has_open_requests(),
+                    mapping.has_reported_background_work(),
+                    mapping.work_settles_at(),
+                );
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(out, "  db read failed: {error}");
+        }
+    }
+    let _ = writeln!(out, "  thread items: {:?}", shape(&thread.items()));
+    let _ = writeln!(out, "  pi launches: {:?}", pi.beside("launches"));
+    let _ = writeln!(out, "  pi stdin: {:?}", pi.beside("stdin"));
+    if let Some(claude) = claude {
+        let _ = writeln!(out, "  claude launches: {:?}", claude.launches());
+    }
+    out
+}
+
 #[test]
 fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     let pi_script = r#"
@@ -1463,14 +1571,16 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     ] {
         let home = Home::new();
         let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
-        Scripted::install(&home, "pi", pi_script);
-        let _steady = home.start(options(&home));
+        let pi = Scripted::install(&home, "pi", pi_script);
+        let steady = home.start(options(&home));
         let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
         thread.send(first);
         assert_eq!(outcomes(&thread.wait_for_turns(1)), [expected], "{first}");
 
         thread.set(on_profile("claude"));
-        home.wait_for_no_process();
+        home.wait_for_no_process_with(&format!("pi -> claude after {first:?}"), || {
+            pi_switch_timeout_details(&steady, &thread, &pi, Some(&claude))
+        });
         thread.send("Fix X");
         let items = thread.wait_for_turns(2);
         let said = shape(&items);
@@ -1490,8 +1600,8 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     // `handled` leaves the new session unsaved too, and must still Handoff to session index 2.
     let home = Home::new();
     let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
-    Scripted::install(&home, "pi", pi_script);
-    let _steady = home.start(options(&home));
+    let pi = Scripted::install(&home, "pi", pi_script);
+    let steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
     thread.send("go");
     assert_eq!(
@@ -1504,7 +1614,9 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
         [TurnOutcome::Completed, TurnOutcome::Completed]
     );
     thread.set(on_profile("claude"));
-    home.wait_for_no_process();
+    home.wait_for_no_process_with("pi -> claude after \"go\" then \"/new-ext\"", || {
+        pi_switch_timeout_details(&steady, &thread, &pi, Some(&claude))
+    });
     thread.send("Next");
     let items = thread.wait_for_turns(3);
     let said = shape(&items);
@@ -1522,12 +1634,15 @@ fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
     // Moving the profile's home after an unsaved refused prompt starts a Recovery Handoff too.
     let home = Home::new();
     let pi = Scripted::install(&home, "pi", pi_script);
-    let _steady = home.start(options(&home));
+    let steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
     thread.send("Fix X");
     assert_eq!(outcomes(&thread.wait_for_turns(1)), [TurnOutcome::Failed]);
     reconfigure(&home, "[profiles.pi]\nhome = \"~/pi-other\"");
-    home.wait_for_no_process();
+    home.wait_for_no_process_with(
+        "pi reconfigure home after refused prompt (\"Fix X\")",
+        || pi_switch_timeout_details(&steady, &thread, &pi, None),
+    );
     thread.send("go");
     let items = thread.wait_for_turns(2);
     assert_eq!(items.last().unwrap().session_index, 1);
