@@ -2,8 +2,9 @@
 //! draws it.
 
 use std::cell::RefCell;
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,7 @@ use stead_client::{Client, ClientEvent};
 use stead_protocol::{Timestamp, Ulid};
 use stead_vt::ClipboardTarget;
 
-use crate::app::{App, AppInput, Effect, Exit, TAIL, Topic};
+use crate::app::{App, AppInput, DirEntry, Effect, Exit, TAIL, Topic};
 use crate::config::{
     ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError, Revision,
 };
@@ -52,6 +53,10 @@ pub struct Outside<'a> {
     pub open_path: &'a dyn Fn(&Path) -> io::Result<()>,
     /// Inspects a local markdown image path in place without copying it.
     pub inspect_image: &'a dyn Fn(&Path) -> LocalImage,
+    /// Scans a directory for git repositories up to `depth` (1–3) for the welcome wizard.
+    pub scan_root: &'a dyn Fn(&str, u8) -> Result<Vec<String>, String>,
+    /// Lists immediate subdirectories of a directory for the welcome wizard.
+    pub list_dirs: &'a dyn Fn(&str) -> Result<Vec<DirEntry>, String>,
     /// Raises the terminal app after routing a notification click.
     pub raise_terminal: &'a dyn Fn(Option<&str>) -> io::Result<()>,
     /// Puts text on the user's clipboard.
@@ -77,6 +82,8 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         open_url,
         open_path,
         inspect_image,
+        scan_root,
+        list_dirs,
         raise_terminal,
         copy,
         copy_for_program,
@@ -144,6 +151,18 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
             Effect::InspectImage(path) => {
                 let image = inspect_image(&path);
                 app.local_image_inspected(path, image);
+            }
+            Effect::ScanProjectRoot {
+                request_id,
+                path,
+                depth,
+            } => {
+                let result = scan_root(&path, depth);
+                app.project_root_scanned(request_id, path, depth, result);
+            }
+            Effect::ListDirectories { request_id, path } => {
+                let result = list_dirs(&path);
+                app.directories_listed(request_id, path, result);
             }
             Effect::RaiseTerminal { activation_token } => {
                 let _ = raise_terminal(activation_token.as_deref());
@@ -213,12 +232,112 @@ fn tick() -> AppInput {
     AppInput::Tick(now.expect("the clock is in a year that has four digits"))
 }
 
+/// Expands a leading `~` or `~/` using `home`.
+fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
+    if path == "~"
+        && let Some(home) = home
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return Path::new(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// Scans `path` for git repositories up to `depth` (clamped to `1..=3`), skipping hidden
+/// directories, symlinks, `.git` files, and nested repositories.
+pub fn scan_project_root(path: &str, depth: u8, home: Option<&str>) -> Result<Vec<String>, String> {
+    let expanded = expand_home(path, home);
+    let canonical =
+        fs::canonicalize(&expanded).map_err(|error| format!("cannot read `{path}`: {error}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("`{path}` is not a directory"));
+    }
+    let max_depth = depth.clamp(1, 3);
+    let mut repos = Vec::new();
+    walk_root(&canonical, "", 1, max_depth, &mut repos);
+    Ok(repos)
+}
+
+fn walk_root(dir: &Path, prefix: &str, level: u8, max_depth: u8, repos: &mut Vec<String>) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name_str = name.to_string_lossy();
+        let rel = if prefix.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        let entry_path = entry.path();
+        match fs::symlink_metadata(entry_path.join(".git")) {
+            Ok(meta) if meta.is_dir() => repos.push(rel),
+            Ok(_) => {}
+            Err(_) if level < max_depth => {
+                walk_root(&entry_path, &rel, level + 1, max_depth, repos);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Lists immediate non-hidden subdirectories of `path`, marking direct git repositories.
+pub fn list_directories(path: &str, home: Option<&str>) -> Result<Vec<DirEntry>, String> {
+    let expanded = expand_home(path, home);
+    let canonical =
+        fs::canonicalize(&expanded).map_err(|error| format!("cannot read `{path}`: {error}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("`{path}` is not a directory"));
+    }
+    let read_dir =
+        fs::read_dir(&canonical).map_err(|error| format!("cannot read `{path}`: {error}"))?;
+    let mut entries = Vec::new();
+    for entry in read_dir.filter_map(Result::ok) {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let entry_path = entry.path();
+        let is_git_repo = fs::symlink_metadata(entry_path.join(".git")).is_ok_and(|m| m.is_dir());
+        entries.push(DirEntry {
+            name: name.to_string_lossy().into_owned(),
+            path: entry_path.to_string_lossy().into_owned(),
+            is_git_repo,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
 /// Runs the TUI on `connections`, whose local Environment has just been welcomed as
 /// `environment_id`, for a `stead` started in `cwd`. The terminal is put back before it returns.
 pub(crate) fn run(
     connections: &Connections,
     environment_id: Ulid,
     cwd: String,
+    force_welcome: bool,
 ) -> io::Result<Exit> {
     let client = connections
         .local()
@@ -228,12 +347,16 @@ pub(crate) fn run(
     let client_state = ClientStateFile::new(files.client_state);
     // What can't be read is as good as forgotten. If it can't be written either, the app says so.
     let home = std::env::var("HOME").ok();
-    let mut app = App::new(cwd, client_state.load().unwrap_or_default())
-        .with_home(home)
+    let loaded_state = client_state.load().unwrap_or_default();
+    let open_welcome = force_welcome || !loaded_state.welcome_done;
+    let mut app = App::new(cwd, loaded_state)
+        .with_home(home.clone())
         .with_time_zone(time_zone())
-        .with_ssh(opener::is_ssh());
+        .with_ssh(opener::is_ssh())
+        .with_welcome(open_welcome);
 
     let opener = Opener::default();
+    let home_ref = home.as_deref();
     let outside = Outside {
         client,
         client_state: &client_state,
@@ -241,6 +364,8 @@ pub(crate) fn run(
         open_url: &|url| opener.open(url),
         open_path: &|path| opener.open_path(path),
         inspect_image: &opener::probe_local_image,
+        scan_root: &|path, depth| scan_project_root(path, depth, home_ref),
+        list_dirs: &|path| list_directories(path, home_ref),
         raise_terminal: &|token| {
             opener.raise_with(
                 &config.borrow().current().config.terminal.raise_command,

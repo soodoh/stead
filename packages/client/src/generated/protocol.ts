@@ -1336,9 +1336,18 @@ home: string,
  */
 profile: string, 
 /**
+ * The sessions found in this Harness home (including duplicates, empty, being written,
+ * flagged, and skipped sessions).
+ */
+sessions: number, 
+/**
  * The Threads made for its sessions.
  */
 new_threads: number, 
+/**
+ * The Projects created for its sessions (or that would be created in a dry run).
+ */
+new_projects: number, 
 /**
  * The Thread log items that its sessions' new records came to, in Threads there were already.
  */

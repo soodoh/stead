@@ -306,6 +306,43 @@ impl Settings {
     pub(crate) fn is_loading_harnesses(&self) -> bool {
         self.asked.harnesses
     }
+
+    pub(super) fn mark_harnesses_requested(&mut self) {
+        self.asked.harnesses = true;
+        self.harnesses_due = None;
+    }
+
+    pub(super) fn steadys_revision(&self) -> Option<SettingsRevision> {
+        self.steadys.as_ref().map(|file| file.revision.clone())
+    }
+
+    pub(super) fn steadys_roots(&self) -> Option<Vec<Json>> {
+        self.steadys
+            .as_ref()?
+            .own
+            .as_ref()?
+            .get("projects")?
+            .get("roots")?
+            .as_array()
+            .cloned()
+    }
+
+    pub(super) fn is_steadys_text_in_flight(&self) -> bool {
+        self.asked.text
+    }
+
+    pub(super) fn mark_steadys_text_requested(&mut self) {
+        self.asked.text = true;
+        self.is_text_due = false;
+    }
+
+    pub(super) fn note_written_revision(&mut self, revision: SettingsRevision) {
+        self.is_text_due = true;
+        if let Some(steadys) = &mut self.steadys {
+            steadys.revision = revision;
+            steadys.is_behind = true;
+        }
+    }
 }
 
 impl App {
@@ -362,7 +399,7 @@ pub(super) fn is_request(body: &RequestBody) -> bool {
 }
 
 /// `after` milliseconds after `now`.
-fn later(now: Option<Timestamp>, after: i64) -> Option<Timestamp> {
+pub(super) fn later(now: Option<Timestamp>, after: i64) -> Option<Timestamp> {
     Timestamp::from_unix_millis(now?.unix_millis() + after)
 }
 
@@ -769,6 +806,7 @@ impl App {
         if settings.signing_in.take_if(|it| it == terminal).is_some() {
             settings.harnesses_due = later(self.now, SETTLE);
         }
+        self.welcome_full_screen_closed(terminal);
     }
 
     pub(super) fn turn_settings(&mut self, at: usize) -> Option<Effect> {

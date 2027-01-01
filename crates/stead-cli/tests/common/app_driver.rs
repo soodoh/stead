@@ -20,7 +20,7 @@ use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::app::{
-    App, AppInput, Effect, Exit, FileTarget, Launch, Mark, PaletteCommand, PopupPlace,
+    App, AppInput, DirEntry, Effect, Exit, FileTarget, Launch, Mark, PaletteCommand, PopupPlace,
 };
 use stead_cli::click_routing::ClickTarget;
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
@@ -82,6 +82,10 @@ pub struct SteadTui {
     pub no_browser: Option<String>,
     /// Why the system viewer can't be opened, if it can't.
     pub no_viewer: Option<String>,
+    /// Deterministic root scanner for welcome wizard tests.
+    root_scanner: Box<dyn Fn(&str, u8) -> Result<Vec<String>, String>>,
+    /// Deterministic directory lister for welcome wizard tests.
+    dir_lister: Box<dyn Fn(&str) -> Result<Vec<DirEntry>, String>>,
     pub exit: Option<Exit>,
 }
 
@@ -109,8 +113,34 @@ impl SteadTui {
             steady_starts: Cell::new(0),
             no_browser: None,
             no_viewer: None,
+            root_scanner: Box::new(|path, _| Err(format!("cannot read `{path}`"))),
+            dir_lister: Box::new(|_| Ok(Vec::new())),
             exit: None,
         }
+    }
+
+    /// Opens the welcome wizard on startup for wizard tests.
+    pub fn with_welcome(mut self, open: bool) -> Self {
+        self.app = self.app.with_welcome(open);
+        self
+    }
+
+    /// Overrides Project root scanning for deterministic welcome wizard tests.
+    pub fn with_root_scanner(
+        mut self,
+        scanner: impl Fn(&str, u8) -> Result<Vec<String>, String> + 'static,
+    ) -> Self {
+        self.root_scanner = Box::new(scanner);
+        self
+    }
+
+    /// Overrides directory listing for deterministic welcome wizard tests.
+    pub fn with_dir_lister(
+        mut self,
+        lister: impl Fn(&str) -> Result<Vec<DirEntry>, String> + 'static,
+    ) -> Self {
+        self.dir_lister = Box::new(lister);
+        self
     }
 
     /// The same, for a user whose home directory is `home`.
@@ -151,6 +181,8 @@ impl SteadTui {
                 }
             },
             inspect_image: &probe_local_image,
+            scan_root: &|path, depth| (self.root_scanner)(path, depth),
+            list_dirs: &|path| (self.dir_lister)(path),
             raise_terminal: &|token| {
                 self.raised.borrow_mut().push(token.map(str::to_owned));
                 Ok(())

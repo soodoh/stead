@@ -41,6 +41,7 @@ mod tabs;
 mod terminal;
 mod terminal_popup;
 mod thread_options;
+pub mod welcome;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -152,6 +153,8 @@ pub(crate) use thread_options::{
     profile_candidates, profile_switch_warnings, supported_access_levels, supports_capability,
     thread_option_fields,
 };
+use welcome::Welcome;
+pub use welcome::{DirEntry, WelcomeStep};
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -230,6 +233,22 @@ pub enum Effect {
     OpenPath(PathBuf),
     /// Inspect metadata and header dimensions for a local markdown image path in place.
     InspectImage(PathBuf),
+    /// Scan a local directory for git repositories up to `depth` (1–3) for the welcome wizard.
+    ScanProjectRoot {
+        /// Correlates the result delivered to [`App::project_root_scanned`].
+        request_id: u64,
+        /// Directory path (may start with `~`).
+        path: String,
+        /// Maximum depth to scan (1–3).
+        depth: u8,
+    },
+    /// List immediate subdirectories for the welcome wizard's repository picker.
+    ListDirectories {
+        /// Correlates the result delivered to [`App::directories_listed`].
+        request_id: u64,
+        /// Directory path (may start with `~`).
+        path: String,
+    },
     /// Raise the terminal app after routing a notification click.
     RaiseTerminal {
         /// The `XDG_ACTIVATION_TOKEN` passed by Steady with the click, if any.
@@ -342,6 +361,8 @@ pub enum Memory {
         /// The dismissed Suggested reply text.
         text: String,
     },
+    /// The welcome wizard was finished or skipped on this Device.
+    WelcomeDone,
 }
 
 impl Memory {
@@ -398,6 +419,7 @@ impl Memory {
                     .dismissed_suggestions
                     .insert(thread_id.clone(), text.clone());
             }
+            Self::WelcomeDone => state.welcome_done = true,
         }
     }
 }
@@ -520,6 +542,8 @@ pub struct ViewState<'a> {
     pub(crate) focus: Focus,
     /// The Terminal that covers everything else, if one does.
     pub(crate) full_screen: Option<&'a FullScreen>,
+    /// The full-screen welcome wizard, if open.
+    pub(crate) welcome: Option<&'a Welcome>,
     /// The popup, if one is open.
     pub(crate) terminal_popup: Option<&'a TerminalPopup>,
     /// Where the focused region's keys are looked up.
@@ -768,6 +792,7 @@ pub struct App {
     awaited_pane: Option<AwaitedPane>,
     terminals: Terminals,
     full_screen: Option<FullScreen>,
+    welcome: Option<Welcome>,
     terminal_popup: Option<TerminalPopup>,
     /// Copy mode or quick select, while one is on. What it is on has the focus.
     copying: Option<Copying>,
@@ -906,6 +931,7 @@ impl App {
             awaited_pane: None,
             terminals: Terminals::default(),
             full_screen: None,
+            welcome: None,
             terminal_popup: None,
             copying: None,
             resizing: false,
@@ -1028,6 +1054,7 @@ impl App {
             tab: &self.tab,
             focus: self.focus,
             full_screen: self.full_screen.as_ref(),
+            welcome: self.welcome.as_ref(),
             terminal_popup: self.terminal_popup.as_ref(),
             context: self.context(),
             selection: self.selection.as_ref(),
@@ -1212,6 +1239,7 @@ impl App {
         self.check_quit_question();
         merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
+        effects.extend(self.sync_welcome());
         effects.extend(self.sync_usage());
         if !effects
             .iter()
@@ -1322,6 +1350,7 @@ impl App {
             self.changed |= self.pending_messages.tick(passed);
         }
         self.tick_drafts(passed);
+        self.welcome_tick();
         let typed = self.hold_keys(passed);
         typed.into_iter().chain(self.mark_read(passed)).collect()
     }
@@ -1350,6 +1379,7 @@ impl App {
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
         self.usage.requested(id, &body);
+        self.welcome_requested(id, &body);
         let is_about_pending = pending::is_request(&body);
         self.unanswered.insert(id, body);
         if is_about_pending {
@@ -1607,6 +1637,9 @@ impl App {
                 });
                 self.terminals_changed(None);
                 if !self.index.is_live() {
+                    if self.welcome.is_some() {
+                        return self.welcome_index_changed();
+                    }
                     return vec![Effect::Request(RequestBody::ThreadList)];
                 }
                 return self.index_changed();
@@ -1670,8 +1703,9 @@ impl App {
                         effects.push(self.remember(Memory::ThreadGone(id)));
                     }
                 }
-                // Until the first `thread_list` is answered, there is nothing to choose from.
-                if self.project.is_some() {
+                // Until the first `thread_list` is answered, there is nothing to choose from,
+                // unless the welcome wizard is waiting on a sign-in Terminal ending.
+                if self.project.is_some() || self.welcome.is_some() {
                     effects.extend(self.index_changed());
                 }
                 return effects;
@@ -1863,9 +1897,13 @@ impl App {
                 return Vec::new();
             }
         }
+        if let Some(effects) = self.welcome_intercept_answer(request_id, &body, &outcome) {
+            return effects;
+        }
         if settings::is_request(&body) {
             let is_text = matches!(body, RequestBody::SettingsText);
-            let mut effects = self.settings_answered(body, outcome);
+            let mut effects = self.settings_answered(body.clone(), outcome.clone());
+            self.welcome_shared_answered(&body, &outcome);
             if is_text {
                 effects.extend(self.send_undecided());
             }
@@ -2085,7 +2123,9 @@ impl App {
                 effects
             }
             // The start waits for the list. Without it, the shell still opens somewhere.
-            (RequestBody::ThreadList, Outcome::Error(error)) if self.project.is_none() => {
+            (RequestBody::ThreadList, Outcome::Error(error))
+                if self.project.is_none() && self.welcome.is_none() =>
+            {
                 self.project = Some(ProjectKey::All);
                 let effects = if self.view.is_none() {
                     self.go_to(View::NeedsYou)
@@ -2142,6 +2182,9 @@ impl App {
 
     /// Opens a Project once the Threads are known, and afterwards leaves what is gone.
     fn index_changed(&mut self) -> Vec<Effect> {
+        if self.welcome.is_some() {
+            return self.welcome_index_changed();
+        }
         let Some(project) = &self.project else {
             return self.start();
         };
@@ -2567,6 +2610,8 @@ impl App {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
                     return self.paste_in_popup(&text);
+                } else if self.welcome.is_some() && self.full_screen.is_none() {
+                    return self.welcome_paste(&text);
                 } else if self.is_typing_find() {
                     self.write_find(|query| query.push_str(one_line(&text).trim()));
                 } else if self.page_state.is_searching {
@@ -2775,6 +2820,9 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.notice = None;
+        if self.welcome.is_some() && self.full_screen.is_none() && self.popup.is_none() {
+            return self.welcome_key(key);
+        }
         if self.page_state.is_searching
             && self.pending == Pending::default()
             && let (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) =

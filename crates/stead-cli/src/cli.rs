@@ -3,6 +3,7 @@
 mod config;
 mod doctor;
 mod link;
+mod migrate;
 mod needs;
 mod output;
 mod project;
@@ -27,6 +28,7 @@ use crate::connect::{Connections, EnvironmentName, LocalConnectConfig};
 use crate::tui;
 pub use config::{ConfigAction, ConfigArgs};
 use link::{Failure, Link};
+pub use migrate::{MIGRATION_HARNESSES, MigrateArgs};
 pub use needs::NeedsCommand;
 pub use project::{ProjectCommand, ProjectTarget};
 pub use secret::SecretCommand;
@@ -167,6 +169,10 @@ pub enum Command {
     /// List and answer Needs you items.
     #[command(subcommand)]
     Needs(NeedsCommand),
+    /// Bring existing Harness sessions on this machine into Stead as Threads.
+    Migrate(MigrateArgs),
+    /// Open the full-screen welcome wizard for the local Environment.
+    Welcome,
     /// Read, change, edit or print the schema of settings.
     Config(ConfigArgs),
     /// Manage secrets in Steady's secret store.
@@ -266,7 +272,8 @@ pub fn run_parsed(
     }
 
     // Checked first, so that a script's mistake doesn't start Steady.
-    if cli.command.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+    let opens_tui = cli.command.is_none() || matches!(cli.command, Some(Command::Welcome));
+    if opens_tui && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         let _ = writeln!(
             stderr,
             "stead: the TUI needs a terminal; `stead --help` lists the commands that don't"
@@ -319,8 +326,11 @@ fn connect_and_run(
         .map_err(|error| Failure::connect(&error))?;
 
     let Some(command) = &cli.command else {
-        return run_tui(&connections, environment_id);
+        return run_tui(&connections, environment_id, false);
     };
+    if matches!(command, Command::Welcome) {
+        return run_tui(&connections, environment_id, true);
+    }
     let client = connections
         .local()
         .expect("connect_local connects the local Environment");
@@ -330,18 +340,27 @@ fn connect_and_run(
         Command::Terminal(command) => terminal::run(command, cli, &mut link, stdout),
         Command::Project(command) => project::run(command, cli, &mut link, stdout),
         Command::Needs(command) => needs::run(command, cli, &mut link, stdout),
+        Command::Migrate(args) => migrate::run(args, cli, &mut link, stdout),
         Command::Config(args) => config::run_env(args, cli, &mut link, stdout),
         Command::Secret(command) => secret::run(command, cli, &mut link, stdout),
-        Command::Doctor | Command::Service(_) | Command::Stop(_) | Command::Steady(_) => {
+        Command::Welcome
+        | Command::Doctor
+        | Command::Service(_)
+        | Command::Stop(_)
+        | Command::Steady(_) => {
             unreachable!("run_parsed handles these without this connection")
         }
     }
 }
 
 /// Runs the TUI for the current directory until the user quits.
-fn run_tui(connections: &Connections, environment_id: Ulid) -> Result<ExitStatus, Failure> {
+fn run_tui(
+    connections: &Connections,
+    environment_id: Ulid,
+    force_welcome: bool,
+) -> Result<ExitStatus, Failure> {
     let cwd = thread::absolute(".")?;
-    let exit = tui::run(connections, environment_id, cwd)
+    let exit = tui::run(connections, environment_id, cwd, force_welcome)
         .map_err(|error| Failure::request(format!("the TUI stopped: {error}")))?;
     match exit {
         Exit::Quit => Ok(ExitStatus::Ok),
