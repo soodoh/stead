@@ -107,7 +107,7 @@ fn rewind_conversation(
 /// any later one; before a message, the `start` of the Turn that it opened), and commits the conversation Rewind—rolling back from `pre-rewind` on any failure.
 #[expect(
     clippy::too_many_arguments,
-    reason = "file rewind coordinates database, clock, profiles, dedupe, and upgrade hold-off"
+    reason = "file rewind coordinates database, attachment files, clock, profiles, dedupe, and upgrade hold-off"
 )]
 pub fn rewind_with_files(
     database: &Database,

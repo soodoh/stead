@@ -1,6 +1,7 @@
 //! Seam 1 tests for Attachments (#481): `attachment_upload`, the size limit, storing the same
 //! content once, synced Drafts, the queue, Forks and Rewind, what the agent gets, deleting what
-//! nothing uses, and the images that tools return (#483). They go through `stead-client` against a real Steady.
+//! nothing uses, and the images that tools return (#483). They go through `stead-client` against a
+//! real Steady.
 
 mod common;
 
@@ -1262,8 +1263,8 @@ fn an_image_that_a_tool_returns_is_stored_with_the_call() {
     let again = vec![ToolAttachment::Content(one.clone())];
     assert_eq!(returned_by(&items, "toolu_2"), (String::new(), again));
     assert_eq!(stored(&home).len(), 2);
-    // Nothing else that Steady keeps has the bytes: not the Thread log, the search index or the
-    // adapter's state, which are all in the database.
+    // Nothing else beside it has the bytes: not the database, with the Thread log and the search
+    // index.
     assert_eq!(
         files_holding(&home.paths().data, &first),
         std::slice::from_ref(&path)

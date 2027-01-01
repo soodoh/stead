@@ -252,6 +252,17 @@ fn without_image_data(json: &Value) -> Value {
     json
 }
 
+/// An unrecognized message as Steady's log may have it, without the data of any image.
+fn loggable(raw: &Value) -> Value {
+    match raw {
+        // A line that isn't JSON, such as one that was cut off. Where the data is can't be told.
+        Value::String(line) if line.contains("image/") => {
+            format!("{} bytes, with an image", line.len()).into()
+        }
+        raw => without_image_data(raw),
+    }
+}
+
 fn default_tool_kind() -> log::ToolKind {
     log::ToolKind::Other
 }
@@ -2182,7 +2193,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::Unrecognized { wire_type, raw } => {
                 self.state.unrecognized += 1;
                 tracing::warn!(?wire_type, "unrecognized Harness message");
-                tracing::debug!(raw = %without_image_data(raw), "the unrecognized Harness message");
+                tracing::debug!(raw = %loggable(raw), "the unrecognized Harness message");
             }
             EventKind::SteerWithdrawalFinished { steer, outcome } => {
                 self.updates.withdrawal_settled = true;
@@ -3586,4 +3597,26 @@ fn wire_command(command: &LiveCommand) -> HarnessCommand {
 
 fn harness_anchor(anchor: &Anchor) -> HarnessAnchor {
     HarnessAnchor::new(anchor.value.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_unrecognized_message_is_logged_without_its_images() {
+        let message = json!({ "type": "new", "image": {
+            "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=",
+        } });
+        let logged = json!({ "type": "new", "image": {
+            "type": "image", "mimeType": "image/png",
+        } });
+        assert_eq!(loggable(&message), logged);
+        let cut_off = &message.to_string()[..60];
+        assert!(cut_off.contains("iVBOR"), "{cut_off}");
+        assert_eq!(loggable(&json!(cut_off)), json!("60 bytes, with an image"));
+        assert_eq!(loggable(&json!("not JSON")), json!("not JSON"));
+    }
 }

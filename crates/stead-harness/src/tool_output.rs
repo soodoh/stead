@@ -43,14 +43,16 @@ pub(crate) fn take_images(result: &mut Value) -> Vec<ToolImage> {
     images
 }
 
-/// Removes the data of every image in `json`, wherever it is, in the forms that Harnesses have them:
-/// an object with the `data`, which says that it is an image or has an image's media type.
+/// Removes the data of every image in `json`, wherever it is, in the forms that Harnesses and MCP
+/// servers have them: an object with the data, which says that it is an image.
 pub fn strip_image_data(json: &mut Value) {
     match json {
         Value::Array(values) => values.iter_mut().for_each(strip_image_data),
         Value::Object(fields) => {
             if is_image(fields) {
-                fields.remove("data");
+                for data in ["data", "blob", "base64"] {
+                    fields.remove(data);
+                }
             }
             fields.values_mut().for_each(strip_image_data);
         }
@@ -58,11 +60,9 @@ pub fn strip_image_data(json: &mut Value) {
     }
 }
 
+/// Whether the type or media type of an object is an image's.
 fn is_image(fields: &Map<String, Value>) -> bool {
-    let media_types = ["media_type", "mimeType", "mime_type"];
-    let mut media_types = media_types
-        .iter()
-        .filter_map(|key| fields.get(*key)?.as_str());
-    fields.get("type").is_some_and(|it| it == "image")
-        || media_types.any(|media_type| media_type.starts_with("image/"))
+    let types = ["type", "media_type", "mimeType", "mime_type"];
+    let mut types = types.iter().filter_map(|key| fields.get(*key)?.as_str());
+    types.any(|it| it == "image" || it.starts_with("image/"))
 }

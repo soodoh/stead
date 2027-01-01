@@ -1032,7 +1032,7 @@ title: string,
  */
 output: string, 
 /**
- * The files it returned, such as screenshots, in the Harness's order. Omitted on the wire
+ * The images it returned, such as screenshots, in the Harness's order. Omitted on the wire
  * when there are none, as in every older entry.
  */
 attachments?: Array<ToolAttachment> | null, 
@@ -1709,7 +1709,7 @@ text: string, } | { "type": "append_output",
  */
 output: string, } | { "type": "add_attachments", 
 /**
- * The files to add.
+ * The images to add.
  */
 attachments: Array<ToolAttachment>, } | { "type": "set_status", 
 /**
@@ -4026,15 +4026,15 @@ status: TodoStatus, };
 export type TodoStatus = "pending" | "in_progress" | "completed";
 
 /**
- * A file that a tool returned.
+ * An image that a tool returned.
  */
 export type ToolAttachment = { "type": "content" } & StoredAttachment | { "type": "left_out", 
 /**
- * What the file held, as in [`StoredAttachment::media_type`].
+ * What the image is, as in [`StoredAttachment::media_type`].
  */
 media_type: string, 
 /**
- * The file's size in bytes.
+ * Its size in bytes.
  */
 size: number, };
 

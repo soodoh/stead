@@ -1389,6 +1389,8 @@ fn an_image_left_in_a_result_never_reaches_the_log() {
             "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=",
         } },
         { "inlineData": { "mimeType": "image/jpeg", "data": "iVBORw0KGgo=" } },
+        { "type": "resource", "resource": { "mimeType": "image/png", "blob": "iVBORw0KGgo=" } },
+        { "type": "image", "file": { "type": "image/png", "base64": "iVBORw0KGgo=" } },
         { "type": "diff", "data": "kept" },
     ]);
     let patches = patches_of_finished_call(ToolCallStatus::Failed, result, &[]);
@@ -1400,6 +1402,8 @@ fn an_image_left_in_a_result_never_reaches_the_log() {
         json!([
             { "type": "content", "content": { "type": "image", "mimeType": "image/png" } },
             { "inlineData": { "mimeType": "image/jpeg" } },
+            { "type": "resource", "resource": { "mimeType": "image/png" } },
+            { "type": "image", "file": { "type": "image/png" } },
             { "type": "diff", "data": "kept" },
         ])
     );

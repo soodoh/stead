@@ -187,10 +187,11 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             "tool_images" => {
                 // pi has the image in the result twice.
                 let returned = returned_images(&events);
-                let [(None, images, result)] = &returned[..] else {
+                let [call] = &returned[..] else {
                     panic!("{name}: {returned:?}");
                 };
-                assert_eq!(images, &[RED_PNG], "{name}");
+                assert_eq!(call.images, [RED_PNG], "{name}");
+                let result = &call.result;
                 assert!(result.contains("structuredContent"), "{name}: {result}");
                 assert!(!result.contains("iVBOR"), "{name}: {result}");
             }

@@ -161,23 +161,38 @@ impl Fixtures {
     }
 }
 
-/// The images that each tool call with any returned, with the call's Subagent, and what is left of
-/// its result.
+/// A tool call that returned images.
+#[derive(Debug)]
 #[allow(dead_code)] // Used by the replay binaries with a scenario for it.
-pub fn returned_images(events: &[Event]) -> Vec<(Option<&str>, Vec<&[u8]>, String)> {
+pub struct Returned<'a> {
+    /// The Subagent that called the tool, if one did.
+    pub scope: Option<&'a str>,
+    pub images: Vec<&'a [u8]>,
+    /// What is left of the result.
+    pub result: String,
+}
+
+/// The tool calls that returned images.
+#[allow(dead_code)]
+pub fn returned_images(events: &[Event]) -> Vec<Returned<'_>> {
     let returned = events.iter().filter_map(|event| match &event.kind {
         EventKind::ToolCallFinished { result, images, .. } if !images.is_empty() => {
             let scope = event.scope.as_ref().map(|scope| scope.as_str());
             let images = images.iter().map(|image| &image.data[..]);
             let result = result.as_ref().map(ToString::to_string);
-            Some((scope, images.collect(), result.unwrap_or_default()))
+            Some(Returned {
+                scope,
+                images: images.collect(),
+                result: result.unwrap_or_default(),
+            })
         }
         _ => None,
     });
     returned.collect()
 }
 
-/// A red square of 32 by 32 pixels, which the `tool_images` scenarios have a tool return.
+/// A red square of 32 by 32 pixels, which the `tool_images` scenarios have a tool return. It is the
+/// `RED_PNG` of xtask's `record.rs`.
 #[allow(dead_code)]
 pub const RED_PNG: &[u8] =
     b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00 \x00\x00\x00 \x08\x02\x00\

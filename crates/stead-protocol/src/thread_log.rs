@@ -372,7 +372,7 @@ pub enum ItemKind {
         /// The text so far.
         text: String,
     },
-    /// A tool the agent called. Its output streams by [`Patch::AppendOutput`], the files it
+    /// A tool the agent called. Its output streams by [`Patch::AppendOutput`], the images it
     /// returned come by [`Patch::AddAttachments`], and its status changes by
     /// [`Patch::SetStatus`].
     ToolCall {
@@ -388,7 +388,7 @@ pub enum ItemKind {
         title: String,
         /// The output so far.
         output: String,
-        /// The files it returned, such as screenshots, in the Harness's order. Omitted on the wire
+        /// The images it returned, such as screenshots, in the Harness's order. Omitted on the wire
         /// when there are none, as in every older entry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[cfg_attr(
@@ -714,7 +714,7 @@ impl Attachment {
     }
 }
 
-/// A file that a tool returned.
+/// An image that a tool returned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -724,9 +724,9 @@ pub enum ToolAttachment {
     /// One that Steady doesn't store, because it is larger than
     /// [`MAX_ATTACHMENT_LEN`](crate::request::MAX_ATTACHMENT_LEN) or couldn't be written.
     LeftOut {
-        /// What the file held, as in [`StoredAttachment::media_type`].
+        /// What the image is, as in [`StoredAttachment::media_type`].
         media_type: String,
-        /// The file's size in bytes.
+        /// Its size in bytes.
         size: u64,
     },
 }
@@ -931,9 +931,9 @@ pub enum Patch {
         /// The output to append.
         output: String,
     },
-    /// Adds files that a tool call returned, after those it has.
+    /// Adds images that a tool call returned, after those it has.
     AddAttachments {
-        /// The files to add.
+        /// The images to add.
         attachments: Vec<ToolAttachment>,
     },
     /// Sets the status of a tool call or a Subagent.
