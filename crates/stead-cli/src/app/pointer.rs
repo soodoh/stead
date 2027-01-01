@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Position;
 use stead_protocol::Timestamp;
 use stead_protocol::terminal::TerminalId;
-use stead_protocol::thread_log::{ThreadId, TurnId};
+use stead_protocol::thread_log::{ItemId, ThreadId, TurnId};
 use stead_vt::MouseTracking;
 
 use super::outline::Move;
@@ -58,6 +58,8 @@ pub(crate) enum Hit {
     /// A link in the conversation to this Thread.
     Thread(ThreadId),
     Composer,
+    /// The row of this Pending message.
+    Pending(ItemId),
     /// A row of the composer's popover table.
     PopoverItem(usize),
     /// The composer's popover border or loading state.
@@ -588,6 +590,7 @@ impl App {
             Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
+            Hit::Pending(id) => self.select_pending_id(&id),
             Hit::PopoverItem(index) => self.accept_popover_index(index),
             Hit::Popover => {}
             Hit::Pane(pane) | Hit::Border(_, pane) => self.focus_pane_here(pane),

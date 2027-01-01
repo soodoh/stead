@@ -314,6 +314,15 @@ impl SteadysSchema {
     }
 }
 
+impl Settings {
+    /// Whether Steady's settings have a message queue while a Turn runs, as far as the last text of
+    /// them says. By themselves they have it steer.
+    pub(super) fn queues_follow_ups(&self) -> bool {
+        let own = self.steadys.as_ref().and_then(|file| file.own.as_ref());
+        own.is_some_and(|own| own["threads"]["follow_up"] == "queue")
+    }
+}
+
 impl SteadysFile {
     fn new(revision: SettingsRevision, text: String, before: Option<&Self>) -> Self {
         let own = parse(&text).map(|mut own| {

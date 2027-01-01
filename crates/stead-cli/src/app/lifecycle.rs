@@ -294,7 +294,8 @@ impl App {
         outcome: Outcome,
     ) -> Option<Outcome> {
         match body {
-            RequestBody::ThreadSend { thread_id, .. } => {
+            RequestBody::ThreadSend { thread_id, .. }
+            | RequestBody::ThreadInterruptAndSend { thread_id, .. } => {
                 if let Some(attachments) = take(&mut self.lifecycle.sent, body)
                     && matches!(outcome, Outcome::Error(_))
                 {

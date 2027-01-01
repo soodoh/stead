@@ -1947,7 +1947,7 @@ fn the_help_lists_the_keys_of_what_has_the_focus() {
     driver.save_config("keys.conversation.Q = 'next_thread'");
     prefixed(&mut driver, '?');
     assert_shows(&driver, " conversation");
-    assert_shows(&driver, "Fork from the item");
+    assert_shows(&driver, "Write in the composer");
     assert_shows(&driver, "Q");
     assert_hides(&driver, "composer.insert");
     prefixed(&mut driver, '?');
@@ -2010,10 +2010,10 @@ fn the_needs_you_page_folds_its_groups_and_opens_a_thread() {
 fn a_quit_binding_of_two_keys_is_confirmed_by_pressing_it_again() {
     let steady = a_busy_steady();
     let mut driver = open(&steady);
-    driver.save_config("keys.composer.insert.'prefix q' = 'quit_if_empty'");
-    prefixed(&mut driver, 'q');
+    driver.save_config("keys.composer.insert.'prefix y' = 'quit_if_empty'");
+    prefixed(&mut driver, 'y');
     assert!(bottom_bar(&driver).contains("again to quit"));
-    prefixed(&mut driver, 'q');
+    prefixed(&mut driver, 'y');
     assert_eq!(driver.app().exit, Some(Exit::Quit));
 }
 

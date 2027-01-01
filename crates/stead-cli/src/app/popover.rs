@@ -216,7 +216,7 @@ impl App {
     /// include `suggested_replies` and this exact text hasn't been dismissed on this Device.
     pub(super) fn active_suggestion(&self) -> Option<&str> {
         let thread = self.thread.as_ref()?;
-        if !thread.subagents.is_empty() {
+        if !thread.subagents.is_empty() || self.is_editing_pending() {
             return None;
         }
         let thread_id = &thread.id;

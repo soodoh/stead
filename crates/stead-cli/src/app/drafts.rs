@@ -424,8 +424,10 @@ impl App {
         if (key.code, key.modifiers) == (KeyCode::Char(' '), KeyModifiers::NONE) {
             composer.chipify_before_cursor(&known);
         }
-        // Not every message to a Subagent is the user's, so there is nothing to recall there.
-        let thread = self.thread.as_ref().filter(|it| it.subagents.is_empty());
+        // Not every message to a Subagent is the user's, so there is nothing to recall there. In the
+        // edit of a Pending message, it would take that one's place.
+        let recalls = self.subagent_views() == 0 && !self.is_editing_pending();
+        let thread = self.thread.as_ref().filter(|_| recalls);
         let history = thread.map(|thread| thread.sent_messages());
         let context = KeyContext {
             width,
@@ -441,12 +443,12 @@ impl App {
         if asked == Some(ComposerAction::OlderMessages)
             && let Some(thread) = &mut self.thread
         {
-            thread.recalling = thread.subagents.is_empty();
+            thread.recalling = recalls;
         }
     }
 }
 
 /// What names these files in a request.
-fn refs(files: &[StoredAttachment]) -> Vec<ContentRef> {
+pub(super) fn refs(files: &[StoredAttachment]) -> Vec<ContentRef> {
     files.iter().map(|file| file.content_ref.clone()).collect()
 }

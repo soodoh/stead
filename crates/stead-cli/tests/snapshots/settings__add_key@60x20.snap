@@ -18,6 +18,6 @@ source: crates/stead-cli/tests/settings.rs
 "┃       composer.insert                     none · default  "
 "┃       composer.normal                     none · default  "
 "┃       composer.emacs                      none · default  "
-"┃       page                                none · default  "
+"┃       pending                             none · default  "
 "┃   Enter add an entry · x clear · Tab next tab             "
 " stead  ● local                                     F1 keys "
