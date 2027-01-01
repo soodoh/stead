@@ -1,10 +1,10 @@
-export interface ThreadsScreenProps {
-	/** Renders as a secondary heading when shown beside a Conversation on tablet+ screens. */
+export interface ThreadsViewProps {
+	/** Renders as a secondary heading when shown beside a Conversation on tablet+ widths. */
 	readonly asSidebar?: boolean;
 }
 
-/** Placeholder screen for the Thread list (`/threads` and tablet split-pane sidebar). */
-export function ThreadsScreen({ asSidebar = false }: ThreadsScreenProps) {
+/** Placeholder View for the Thread list (`/threads` and tablet split-pane sidebar). */
+export function ThreadsView({ asSidebar = false }: ThreadsViewProps) {
 	return (
 		<div className="flex flex-1 flex-col gap-3 p-4">
 			{asSidebar ? (

@@ -4,13 +4,19 @@ import {
 	Client,
 	type Clock,
 	type CloseReason,
+	decodeFrame,
 	type EnvironmentIndexCacheSnapshot,
 	type ExternalStore,
 	type ExternalStoreListener,
 	type RejectReason,
+	type RequestBody,
+	type RequestError,
+	type RequestId,
+	type ResponseBody,
 	type TransportDialer,
 	type Ulid,
 	type Upgrade,
+	type UuidV7,
 } from "@stead/client";
 import {
 	attachBrowserReconnectListeners,
@@ -47,22 +53,32 @@ export type ConnectionState =
 			readonly reason: "build_mismatch" | "major_mismatch";
 	  };
 
+/** Outcome of sending a protocol request through `EnvironmentConnections.request`. */
+export type RequestOutcome =
+	| { readonly ok: true; readonly result: ResponseBody }
+	| { readonly ok: false; readonly error: RequestError };
+
 /** Immutable view of one paired Environment's connection and synced index cache. */
 export interface EnvironmentConnectionSnapshot {
 	readonly entry: EnvironmentEntry;
 	readonly isServing: boolean;
 	readonly state: ConnectionState;
 	readonly index: EnvironmentIndexCacheSnapshot;
+	/** Whether this Environment's initial index sync has settled (snapshot, refusal, or non-connected state). */
+	readonly indexSettled: boolean;
 	readonly needsYouCount: number;
 }
 
 /** Immutable top-level snapshot exposed to React through `useSyncExternalStore`. */
 export interface AppStoreSnapshot {
 	readonly ready: boolean;
+	readonly startupError: string | undefined;
 	readonly hasDeviceKey: boolean;
 	readonly environments: readonly EnvironmentConnectionSnapshot[];
 	readonly servingEnvironmentId: Ulid | undefined;
 	readonly pendingNeedsYouCount: number;
+	/** Whether `/` has enough information to choose Needs you vs Threads without flashing. */
+	readonly initialSyncSettled: boolean;
 }
 
 /** Options for `EnvironmentConnections`. */
@@ -93,16 +109,23 @@ function buildKey(build: Build): string {
 	return `${build.version}@${build.git_sha}`;
 }
 
+interface PendingRequest {
+	resolve(outcome: RequestOutcome): void;
+	reject(error: Error): void;
+}
+
 interface ManagedEnvironment {
 	entry: EnvironmentEntry;
 	isServing: boolean;
 	state: ConnectionState;
 	final: boolean;
+	indexSubscriptionFailed: boolean;
 	lastCloseError: string | undefined;
 	lastCloseRejectReason: RejectReason | undefined;
 	client: Client | undefined;
 	detachReconnect: (() => void) | undefined;
 	detachIndex: (() => void) | undefined;
+	pendingRequests: Map<RequestId, PendingRequest>;
 	snapshot: EnvironmentConnectionSnapshot;
 }
 
@@ -198,17 +221,64 @@ function countNeedsYou(index: EnvironmentIndexCacheSnapshot): number {
 }
 
 function makeEnvSnapshot(
-	managed: Pick<ManagedEnvironment, "entry" | "isServing" | "state" | "client">,
+	entry: EnvironmentEntry,
+	isServing: boolean,
+	state: ConnectionState,
+	client: Client | undefined,
+	indexSubscriptionFailed: boolean,
 ): EnvironmentConnectionSnapshot {
-	const index =
-		managed.client?.environmentIndex.getSnapshot() ?? EMPTY_INDEX_SNAPSHOT;
+	const index = client?.environmentIndex.getSnapshot() ?? EMPTY_INDEX_SNAPSHOT;
+	const indexSettled =
+		state.kind === "offline" ||
+		state.kind === "mismatched" ||
+		index.cursor !== undefined ||
+		indexSubscriptionFailed;
 	return {
-		entry: managed.entry,
-		isServing: managed.isServing,
-		state: managed.state,
+		entry,
+		isServing,
+		state,
 		index,
+		indexSettled,
 		needsYouCount: countNeedsYou(index),
 	};
+}
+
+function createManagedEnvironment(
+	entry: EnvironmentEntry,
+	isServing: boolean,
+	state: ConnectionState,
+	final: boolean,
+): ManagedEnvironment {
+	return {
+		entry,
+		isServing,
+		state,
+		final,
+		indexSubscriptionFailed: false,
+		lastCloseError: undefined,
+		lastCloseRejectReason: undefined,
+		client: undefined,
+		detachReconnect: undefined,
+		detachIndex: undefined,
+		pendingRequests: new Map(),
+		snapshot: makeEnvSnapshot(entry, isServing, state, undefined, false),
+	};
+}
+
+/** Extracts the `reason` of a `protocol_error` frame the client sends before closing. */
+function protocolErrorFromWire(message: unknown): string | undefined {
+	if (typeof message !== "string") {
+		return undefined;
+	}
+	try {
+		const frame = decodeFrame(message);
+		if (frame.kind === "control" && frame.frame.type === "protocol_error") {
+			return frame.frame.reason;
+		}
+	} catch {
+		// Ignore non-control or unparseable outbound frames.
+	}
+	return undefined;
 }
 
 /**
@@ -223,14 +293,17 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 	private readonly managed = new Map<Ulid, ManagedEnvironment>();
 	private disposed = false;
 	private ready = false;
+	private startupError: string | undefined;
 	private hasDeviceKey = false;
 	private servingEnvironmentId: Ulid | undefined;
 	private snapshot: AppStoreSnapshot = {
 		ready: false,
+		startupError: undefined,
 		hasDeviceKey: false,
 		environments: [],
 		servingEnvironmentId: undefined,
 		pendingNeedsYouCount: 0,
+		initialSyncSettled: false,
 	};
 
 	constructor(options: EnvironmentConnectionsOptions) {
@@ -250,17 +323,54 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		return this.snapshot;
 	};
 
-	/** Returns the live `Client` for `environmentId`, if one is open. */
-	clientFor(environmentId: Ulid): Client | undefined {
-		return this.managed.get(environmentId)?.client;
+	/**
+	 * Sends a protocol request to `environmentId` and resolves with Steady's `ResponseBody`
+	 * or `RequestError`. Rejects if the Environment has no live client or stops permanently.
+	 */
+	request(
+		environmentId: Ulid,
+		body: RequestBody,
+		options?: { readonly clientRequestId?: UuidV7 | null },
+	): Promise<RequestOutcome> {
+		const record = this.managed.get(environmentId);
+		if (record?.client === undefined || record.final || this.disposed) {
+			return Promise.reject(
+				new Error(`Environment ${environmentId} has no active client`),
+			);
+		}
+		const requestId =
+			options !== undefined && "clientRequestId" in options
+				? record.client.requestWithClientRequestId(
+						body,
+						options.clientRequestId,
+					)
+				: record.client.request(body);
+		return new Promise<RequestOutcome>((resolve, reject) => {
+			record.pendingRequests.set(requestId, { resolve, reject });
+		});
 	}
 
 	/** Loads paired Environments and the browser Device key, then opens one connection per Environment. */
 	async start(): Promise<void> {
-		const [entries, signer] = await Promise.all([
-			this.options.storage.environments.list(),
-			this.options.storage.deviceKeys.load(),
-		]);
+		let entries: EnvironmentEntry[];
+		let signer: Awaited<ReturnType<BrowserStorage["deviceKeys"]["load"]>>;
+		try {
+			[entries, signer] = await Promise.all([
+				this.options.storage.environments.list(),
+				this.options.storage.deviceKeys.load(),
+			]);
+		} catch (error) {
+			if (this.disposed) {
+				return;
+			}
+			this.startupError =
+				error instanceof Error && error.message.length > 0
+					? error.message
+					: "Could not open browser storage";
+			this.ready = true;
+			this.commit();
+			return;
+		}
 		if (this.disposed) {
 			return;
 		}
@@ -284,6 +394,7 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		}
 		this.disposed = true;
 		for (const item of this.managed.values()) {
+			this.rejectPendingRequests(item, "Environment connections disposed");
 			item.detachReconnect?.();
 			item.detachIndex?.();
 			item.client?.close();
@@ -298,58 +409,66 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 	): void {
 		const isServing = entry.environmentId === this.servingEnvironmentId;
 		if (signer === undefined) {
-			const record: ManagedEnvironment = {
-				entry,
-				isServing,
-				state: {
-					kind: "offline",
-					error: "Device key missing; pair again to reconnect",
-				},
-				final: true,
-				lastCloseError: undefined,
-				lastCloseRejectReason: undefined,
-				client: undefined,
-				detachReconnect: undefined,
-				detachIndex: undefined,
-				snapshot: undefined as unknown as EnvironmentConnectionSnapshot,
-			};
-			record.snapshot = makeEnvSnapshot(record);
-			this.managed.set(entry.environmentId, record);
+			this.managed.set(
+				entry.environmentId,
+				createManagedEnvironment(
+					entry,
+					isServing,
+					{
+						kind: "offline",
+						error: "Device key missing; pair again to reconnect",
+					},
+					true,
+				),
+			);
 			return;
 		}
 		if (entry.routes.length === 0) {
-			const record: ManagedEnvironment = {
-				entry,
-				isServing,
-				state: {
-					kind: "offline",
-					error: "No Routes configured for this Environment",
-				},
-				final: true,
-				lastCloseError: undefined,
-				lastCloseRejectReason: undefined,
-				client: undefined,
-				detachReconnect: undefined,
-				detachIndex: undefined,
-				snapshot: undefined as unknown as EnvironmentConnectionSnapshot,
-			};
-			record.snapshot = makeEnvSnapshot(record);
-			this.managed.set(entry.environmentId, record);
+			this.managed.set(
+				entry.environmentId,
+				createManagedEnvironment(
+					entry,
+					isServing,
+					{
+						kind: "offline",
+						error: "No Routes configured for this Environment",
+					},
+					true,
+				),
+			);
 			return;
 		}
 
-		const record: ManagedEnvironment = {
+		const createDialer =
+			this.options.createDialer ?? createBrowserEnvironmentDialer;
+		let baseDial: TransportDialer;
+		try {
+			baseDial = createDialer(entry);
+		} catch (error) {
+			this.managed.set(
+				entry.environmentId,
+				createManagedEnvironment(
+					entry,
+					isServing,
+					{
+						kind: "offline",
+						error:
+							error instanceof Error && error.message.length > 0
+								? error.message
+								: "Invalid Route configuration",
+					},
+					true,
+				),
+			);
+			return;
+		}
+
+		const record = createManagedEnvironment(
 			entry,
 			isServing,
-			state: { kind: "connecting" },
-			final: false,
-			lastCloseError: undefined,
-			lastCloseRejectReason: undefined,
-			client: undefined,
-			detachReconnect: undefined,
-			detachIndex: undefined,
-			snapshot: undefined as unknown as EnvironmentConnectionSnapshot,
-		};
+			{ kind: "connecting" },
+			false,
+		);
 
 		const noteTransportFailure = (error: string) => {
 			if (this.disposed || record.final) {
@@ -367,27 +486,11 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 			}
 		};
 
-		const createDialer =
-			this.options.createDialer ?? createBrowserEnvironmentDialer;
-		let baseDial: TransportDialer;
-		try {
-			baseDial = createDialer(entry);
-		} catch (error) {
-			record.final = true;
-			record.state = {
-				kind: "offline",
-				error:
-					error instanceof Error && error.message.length > 0
-						? error.message
-						: "Invalid Route configuration",
-			};
-			record.snapshot = makeEnvSnapshot(record);
-			this.managed.set(entry.environmentId, record);
-			return;
-		}
 		const observedDial: TransportDialer = (callbacks) => {
 			let opened = false;
 			let closedByClient = false;
+			let lastProtocolError: string | undefined;
+			let sendError: string | undefined;
 			try {
 				const connection = baseDial({
 					onOpen: () => {
@@ -409,10 +512,47 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 					},
 				});
 				return {
-					send: (message) => connection.send(message),
+					send: (message) => {
+						const protocolError = protocolErrorFromWire(message);
+						if (protocolError !== undefined) {
+							lastProtocolError = protocolError;
+						}
+						try {
+							connection.send(message);
+						} catch (error) {
+							sendError =
+								error instanceof Error && error.message.length > 0
+									? error.message
+									: "Failed to send message";
+							throw error;
+						}
+					},
 					close: () => {
 						closedByClient = true;
 						connection.close();
+						// When `Client` drops a silent dial/handshake or a pre-welcome frame
+						// error, `ClientSession` emits no `disconnected` event. Deferring by a
+						// microtask lets any already-queued `rejected` or `unreachable` event
+						// mark `record.final = true` first.
+						if (
+							!this.disposed &&
+							!record.final &&
+							record.state.kind !== "connected"
+						) {
+							const reason =
+								lastProtocolError ??
+								sendError ??
+								(opened ? "Handshake timed out" : "Connection timed out");
+							queueMicrotask(() => {
+								if (
+									!this.disposed &&
+									!record.final &&
+									record.state.kind !== "connected"
+								) {
+									noteTransportFailure(reason);
+								}
+							});
+						}
 					},
 					get bufferedAmount() {
 						return connection.bufferedAmount;
@@ -444,7 +584,7 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 			clock: this.options.clock,
 			random: this.options.random,
 		});
-		client.subscribeEnvironmentIndex();
+		const indexSubscriptionId = client.subscribeEnvironmentIndex();
 
 		record.client = client;
 		record.detachIndex = client.environmentIndex.subscribe(() => {
@@ -458,14 +598,21 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		if (attachReconnect !== undefined) {
 			record.detachReconnect = attachReconnect(client);
 		}
-		record.snapshot = makeEnvSnapshot(record);
+		record.snapshot = makeEnvSnapshot(
+			record.entry,
+			record.isServing,
+			record.state,
+			record.client,
+			record.indexSubscriptionFailed,
+		);
 		this.managed.set(entry.environmentId, record);
-		void this.pumpEvents(record, client);
+		void this.pumpEvents(record, client, indexSubscriptionId);
 	}
 
 	private async pumpEvents(
 		record: ManagedEnvironment,
 		client: Client,
+		indexSubscriptionId: number,
 	): Promise<void> {
 		for await (const event of client.events) {
 			if (
@@ -520,6 +667,10 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 				case "rejected":
 					record.final = true;
 					record.state = rejectReasonState(event.reason);
+					this.rejectPendingRequests(
+						record,
+						`Environment ${record.entry.environmentId} rejected connection`,
+					);
 					this.refreshEnvironment(record);
 					if (
 						record.isServing &&
@@ -536,10 +687,39 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 						error: event.reason,
 						unreachable: true,
 					};
+					this.rejectPendingRequests(record, event.reason);
 					this.refreshEnvironment(record);
 					break;
+				case "subscribe_failed":
+					if (event.subscription_id === indexSubscriptionId) {
+						record.indexSubscriptionFailed = true;
+						this.refreshEnvironment(record);
+					}
+					break;
+				case "response": {
+					const pending = record.pendingRequests.get(event.request_id);
+					if (pending !== undefined) {
+						record.pendingRequests.delete(event.request_id);
+						if ("result" in event) {
+							pending.resolve({ ok: true, result: event.result });
+						} else {
+							pending.resolve({ ok: false, error: event.error });
+						}
+					}
+					break;
+				}
 			}
 		}
+	}
+
+	private rejectPendingRequests(
+		record: ManagedEnvironment,
+		message: string,
+	): void {
+		for (const pending of record.pendingRequests.values()) {
+			pending.reject(new Error(message));
+		}
+		record.pendingRequests.clear();
 	}
 
 	private reloadOnceForUpgrade(serverBuild: Build): void {
@@ -569,7 +749,13 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 	}
 
 	private refreshEnvironment(record: ManagedEnvironment): void {
-		record.snapshot = makeEnvSnapshot(record);
+		record.snapshot = makeEnvSnapshot(
+			record.entry,
+			record.isServing,
+			record.state,
+			record.client,
+			record.indexSubscriptionFailed,
+		);
 		this.commit();
 	}
 
@@ -583,12 +769,18 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 				pendingNeedsYouCount += env.needsYouCount;
 			}
 		}
+		const initialSyncSettled =
+			this.ready &&
+			(pendingNeedsYouCount > 0 ||
+				environments.every((env) => env.indexSettled));
 		this.snapshot = {
 			ready: this.ready,
+			startupError: this.startupError,
 			hasDeviceKey: this.hasDeviceKey,
 			environments,
 			servingEnvironmentId: this.servingEnvironmentId,
 			pendingNeedsYouCount,
+			initialSyncSettled,
 		};
 		for (const listener of [...this.listeners]) {
 			if (this.listeners.has(listener)) {

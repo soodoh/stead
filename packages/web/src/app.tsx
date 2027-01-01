@@ -1,37 +1,21 @@
 import { useEffect } from "react";
 import { AppShell, type PrimaryTab } from "./components/app-shell.tsx";
 import type { Route, Router } from "./router.ts";
-import { BrowserScreen } from "./screens/browser.tsx";
-import { ConversationScreen } from "./screens/conversation.tsx";
-import { NeedsYouScreen } from "./screens/needs-you.tsx";
-import { PairScreen } from "./screens/pair.tsx";
-import { ThreadsScreen } from "./screens/threads.tsx";
 import {
 	type AppStore,
 	AppStoreProvider,
 	useAppSnapshot,
 	useExternalStore,
 } from "./store.ts";
+import { BrowserView } from "./views/browser.tsx";
+import { ConversationView } from "./views/conversation.tsx";
+import { NeedsYouView } from "./views/needs-you.tsx";
+import { PairView } from "./views/pair.tsx";
+import { ThreadsView } from "./views/threads.tsx";
 
 export interface AppProps {
 	readonly store: AppStore;
 	readonly router: Router;
-}
-
-function resolveRoute(
-	route: Route,
-	hasEnvironments: boolean,
-	pendingNeedsYouCount: number,
-): Exclude<Route, { kind: "home" }> {
-	if (!hasEnvironments) {
-		return { kind: "pair" };
-	}
-	if (route.kind === "home") {
-		return pendingNeedsYouCount > 0
-			? { kind: "needs_you" }
-			: { kind: "threads" };
-	}
-	return route;
 }
 
 function activeTabFor(
@@ -54,12 +38,32 @@ function AppContent({ router }: { readonly router: Router }) {
 	const snapshot = useAppSnapshot();
 	const route = useExternalStore(router);
 	const hasEnvironments = snapshot.environments.length > 0;
+	const navigate = (path: string) => router.navigate(path);
 
 	useEffect(() => {
-		if (snapshot.ready && !hasEnvironments && route.kind !== "pair") {
-			router.navigate("/pair", { replace: true });
+		if (!snapshot.ready || snapshot.startupError !== undefined) {
+			return;
 		}
-	}, [snapshot.ready, hasEnvironments, route.kind, router]);
+		if (!hasEnvironments) {
+			if (route.kind !== "pair") {
+				router.navigate("/pair", { replace: true });
+			}
+			return;
+		}
+		if (route.kind === "home" && snapshot.initialSyncSettled) {
+			const target =
+				snapshot.pendingNeedsYouCount > 0 ? "/needs-you" : "/threads";
+			router.navigate(target, { replace: true });
+		}
+	}, [
+		snapshot.ready,
+		snapshot.startupError,
+		snapshot.initialSyncSettled,
+		snapshot.pendingNeedsYouCount,
+		hasEnvironments,
+		route.kind,
+		router,
+	]);
 
 	if (!snapshot.ready) {
 		return (
@@ -68,7 +72,7 @@ function AppContent({ router }: { readonly router: Router }) {
 				environments={[]}
 				pendingNeedsYouCount={0}
 				showNavigation={false}
-				onNavigate={(path) => router.navigate(path)}
+				onNavigate={navigate}
 			>
 				<div className="flex flex-1 items-center justify-center p-4 text-sm text-muted-foreground">
 					Loading…
@@ -77,20 +81,64 @@ function AppContent({ router }: { readonly router: Router }) {
 		);
 	}
 
-	const resolved = resolveRoute(
-		route,
-		hasEnvironments,
-		snapshot.pendingNeedsYouCount,
-	);
-	const navigate = (path: string) => router.navigate(path);
+	if (snapshot.startupError !== undefined) {
+		return (
+			<AppShell
+				activeTab={undefined}
+				environments={[]}
+				pendingNeedsYouCount={0}
+				showNavigation={false}
+				onNavigate={navigate}
+			>
+				<section className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center gap-2 p-4">
+					<h1 className="text-xl font-semibold tracking-tight">
+						Browser storage unavailable
+					</h1>
+					<p className="text-sm text-muted-foreground">
+						{snapshot.startupError}
+					</p>
+				</section>
+			</AppShell>
+		);
+	}
+
+	if (!hasEnvironments) {
+		return (
+			<AppShell
+				activeTab={undefined}
+				environments={[]}
+				pendingNeedsYouCount={0}
+				showNavigation={false}
+				onNavigate={navigate}
+			>
+				<PairView pairedCount={0} />
+			</AppShell>
+		);
+	}
+
+	if (route.kind === "home") {
+		return (
+			<AppShell
+				activeTab={undefined}
+				environments={snapshot.environments}
+				pendingNeedsYouCount={snapshot.pendingNeedsYouCount}
+				showNavigation
+				onNavigate={navigate}
+			>
+				<div className="flex flex-1 items-center justify-center p-4 text-sm text-muted-foreground">
+					Connecting…
+				</div>
+			</AppShell>
+		);
+	}
 
 	let surface: React.ReactNode;
-	switch (resolved.kind) {
+	switch (route.kind) {
 		case "needs_you":
 			surface = (
-				<NeedsYouScreen
-					environmentId={resolved.environmentId}
-					recordId={resolved.recordId}
+				<NeedsYouView
+					environmentId={route.environmentId}
+					recordId={route.recordId}
 					pendingCount={snapshot.pendingNeedsYouCount}
 				/>
 			);
@@ -99,7 +147,7 @@ function AppContent({ router }: { readonly router: Router }) {
 			surface = (
 				<div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[minmax(18rem,22rem)_1fr]">
 					<section className="flex min-h-0 flex-1 flex-col md:border-r md:border-border">
-						<ThreadsScreen />
+						<ThreadsView />
 					</section>
 					<section
 						aria-label="Conversation"
@@ -117,31 +165,31 @@ function AppContent({ router }: { readonly router: Router }) {
 						aria-label="Threads"
 						className="hidden min-h-0 flex-col border-r border-border md:flex"
 					>
-						<ThreadsScreen asSidebar />
+						<ThreadsView asSidebar />
 					</aside>
-					<ConversationScreen
-						environmentId={resolved.environmentId}
-						threadId={resolved.threadId}
-						itemId={resolved.itemId}
+					<ConversationView
+						environmentId={route.environmentId}
+						threadId={route.threadId}
+						itemId={route.itemId}
 						onBack={() => navigate("/threads")}
 					/>
 				</div>
 			);
 			break;
 		case "pair":
-			surface = <PairScreen pairedCount={snapshot.environments.length} />;
+			surface = <PairView pairedCount={snapshot.environments.length} />;
 			break;
 		case "browser":
-			surface = <BrowserScreen />;
+			surface = <BrowserView />;
 			break;
 	}
 
 	return (
 		<AppShell
-			activeTab={activeTabFor(resolved)}
+			activeTab={activeTabFor(route)}
 			environments={snapshot.environments}
 			pendingNeedsYouCount={snapshot.pendingNeedsYouCount}
-			showNavigation={hasEnvironments}
+			showNavigation
 			onNavigate={navigate}
 		>
 			{surface}

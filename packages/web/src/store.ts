@@ -1,43 +1,25 @@
-import type {
-	Client,
-	EnvironmentIndexCacheSnapshot,
-	ExternalStore,
-	ThreadId,
-	ThreadLogState,
-	Ulid,
-} from "@stead/client";
+import type { ExternalStore, RequestBody, Ulid, UuidV7 } from "@stead/client";
 import {
 	createContext,
 	createElement,
 	type ReactNode,
 	useContext,
-	useMemo,
 	useSyncExternalStore,
 } from "react";
-import type { AppStoreSnapshot } from "./connections.ts";
+import type { AppStoreSnapshot, RequestOutcome } from "./connections.ts";
 
-/** Public client store interface consumed by React components (reusable by a Tauri shell). */
+/** Public client store interface consumed by React Views (reusable by a Tauri shell). */
 export interface AppStore extends ExternalStore<AppStoreSnapshot> {
-	clientFor(environmentId: Ulid): Client | undefined;
+	request(
+		environmentId: Ulid,
+		body: RequestBody,
+		options?: { readonly clientRequestId?: UuidV7 | null },
+	): Promise<RequestOutcome>;
 }
 
 const AppStoreContext = createContext<AppStore | null>(null);
 
-const NOOP_SUBSCRIBE = () => () => {};
-const EMPTY_INDEX: EnvironmentIndexCacheSnapshot = {
-	cursor: undefined,
-	records: new Map(),
-};
-const EMPTY_INDEX_STORE: ExternalStore<EnvironmentIndexCacheSnapshot> = {
-	subscribe: NOOP_SUBSCRIBE,
-	getSnapshot: () => EMPTY_INDEX,
-};
-const EMPTY_THREAD_LOG_STORE: ExternalStore<ThreadLogState | undefined> = {
-	subscribe: NOOP_SUBSCRIBE,
-	getSnapshot: () => undefined,
-};
-
-/** Provides an `AppStore` to descendant React components. */
+/** Provides an `AppStore` to descendant React Views. */
 export function AppStoreProvider({
 	store,
 	children,
@@ -65,39 +47,4 @@ export function useExternalStore<T>(store: ExternalStore<T>): T {
 /** Reads the top-level connection and index summary snapshot via `useSyncExternalStore`. */
 export function useAppSnapshot(): AppStoreSnapshot {
 	return useExternalStore(useAppStore());
-}
-
-/** Reads one Environment's synced index cache directly via `useSyncExternalStore`. */
-export function useEnvironmentIndex(
-	environmentId: Ulid | undefined,
-): EnvironmentIndexCacheSnapshot {
-	const store = useAppStore();
-	// Subscribe to top-level changes so a newly opened client is picked up.
-	useAppSnapshot();
-	const client =
-		environmentId !== undefined ? store.clientFor(environmentId) : undefined;
-	const indexStore = useMemo(
-		() => client?.environmentIndex ?? EMPTY_INDEX_STORE,
-		[client],
-	);
-	return useExternalStore(indexStore);
-}
-
-/** Reads one Thread's folded log cache directly via `useSyncExternalStore`. */
-export function useThreadLog(
-	environmentId: Ulid | undefined,
-	threadId: ThreadId | undefined,
-): ThreadLogState | undefined {
-	const store = useAppStore();
-	useAppSnapshot();
-	const client =
-		environmentId !== undefined ? store.clientFor(environmentId) : undefined;
-	const threadStore = useMemo(
-		() =>
-			client !== undefined && threadId !== undefined
-				? client.threadLogs.thread(threadId)
-				: EMPTY_THREAD_LOG_STORE,
-		[client, threadId],
-	);
-	return useExternalStore(threadStore);
 }

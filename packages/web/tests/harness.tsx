@@ -22,6 +22,7 @@ import {
 	type ResponseBody,
 	type TransportDialer,
 	type Ulid,
+	type WireMessage,
 } from "@stead/client";
 import type {
 	BrowserStorage,
@@ -47,7 +48,7 @@ import {
 } from "../src/connections.ts";
 import { createBrowserRouter, type Router } from "../src/router.ts";
 
-/** Default build identity shared by the app and fake Steady servers in tests. */
+/** Default build identity shared by the app and fake Steady instances in tests. */
 export const TEST_BUILD: Build = {
 	version: "0.1.0",
 	git_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -148,6 +149,62 @@ function installDom(url: string): InstalledDom {
 	};
 }
 
+/** Deterministic monotonic clock for tests exercising keepalive or reconnect timers. */
+export class TestClock implements Clock {
+	private currentMs: number;
+	private nextId = 1;
+	private readonly timers = new Map<
+		number,
+		{ atMs: number; callback: () => void }
+	>();
+
+	constructor(startMs = 0) {
+		this.currentMs = startMs;
+	}
+
+	now(): number {
+		return this.currentMs;
+	}
+
+	setTimeout(callback: () => void, delayMs: number): () => void {
+		const id = this.nextId++;
+		this.timers.set(id, {
+			atMs: this.currentMs + Math.max(0, delayMs),
+			callback,
+		});
+		return () => {
+			this.timers.delete(id);
+		};
+	}
+
+	/** Advances time by `deltaMs`, firing every due timer in chronological order inside `act`. */
+	async advanceBy(deltaMs: number): Promise<void> {
+		const targetMs = this.currentMs + deltaMs;
+		await act(async () => {
+			while (true) {
+				let dueId: number | undefined;
+				let dueAt = Number.POSITIVE_INFINITY;
+				for (const [id, timer] of this.timers) {
+					if (timer.atMs <= targetMs && timer.atMs < dueAt) {
+						dueAt = timer.atMs;
+						dueId = id;
+					}
+				}
+				if (dueId === undefined) {
+					break;
+				}
+				const timer = this.timers.get(dueId);
+				this.timers.delete(dueId);
+				this.currentMs = dueAt;
+				timer?.callback();
+				await Promise.resolve();
+			}
+			this.currentMs = targetMs;
+			await Promise.resolve();
+		});
+	}
+}
+
 /** In-memory `EnvironmentList` for component tests. */
 export class InMemoryEnvironmentList implements EnvironmentList {
 	private readonly entries = new Map<Ulid, EnvironmentEntry>();
@@ -186,7 +243,7 @@ export class InMemorySessionStorage implements StorageLike {
 	}
 }
 
-/** One scripted connection on a `FakeSteady` server, speaking generated protocol frames. */
+/** One scripted connection on a `FakeSteady` instance, speaking generated protocol frames. */
 export class FakeSteadyConnection {
 	private readonly end: InMemorySteadyEnd;
 	private readonly received: ControlFrame[] = [];
@@ -204,6 +261,13 @@ export class FakeSteadyConnection {
 	send(frame: ControlFrame): void {
 		act(() => {
 			this.end.send(encodeFrame({ kind: "control", frame }));
+		});
+	}
+
+	/** Sends a raw wire message (for testing malformed frames). */
+	sendRaw(message: WireMessage): void {
+		act(() => {
+			this.end.send(message);
 		});
 	}
 
@@ -296,14 +360,14 @@ export interface FakeSteadyOptions {
 	readonly deviceId?: Ulid;
 	readonly routes?: readonly `wss://${string}`[];
 	readonly build?: Build;
-	/** When true, every dial attempt closes immediately before opening (simulating an unreachable host). */
+	/** When true, every dial attempt closes immediately before opening. */
 	readonly offline?: boolean;
 	/** Optional error message thrown synchronously by the dialer to simulate a dial error. */
 	readonly dialError?: string;
 }
 
 /**
- * A scripted fake Steady server wired to `@stead/client`'s in-memory transport.
+ * A scripted fake Steady wired to `@stead/client`'s in-memory transport.
  *
  * Tests script Steady's frames using generated protocol types and inspect the exact
  * control and request frames the real client sends.
@@ -312,8 +376,8 @@ export class FakeSteady {
 	readonly entry: EnvironmentEntry;
 	readonly build: Build;
 	private readonly transport: InMemoryTransport;
-	private offline: boolean;
-	private dialError: string | undefined;
+	private readonly offline: boolean;
+	private readonly dialError: string | undefined;
 
 	constructor(options: FakeSteadyOptions) {
 		this.entry = {
@@ -473,13 +537,14 @@ export interface RenderedApp {
 	unmount(): void;
 }
 
-const activeHandles = new Set<() => void>();
+const activeHandles: Array<() => void> = [];
 
 afterEach(() => {
-	for (const teardown of [...activeHandles]) {
-		teardown();
+	// Tear down in LIFO order so nested renders restore previous globals cleanly.
+	while (activeHandles.length > 0) {
+		const teardown = activeHandles.pop();
+		teardown?.();
 	}
-	activeHandles.clear();
 });
 
 /**
@@ -493,87 +558,110 @@ export async function renderApp(
 	const url = new URL(options.url ?? "/", origin).toString();
 	const dom = installDom(url);
 
-	const environments = options.environments ?? [];
-	const dialersByEnv = new Map<Ulid, TransportDialer>(
-		environments.map((env) => [env.entry.environmentId, env.dial]),
-	);
-
-	let keyStore = options.keyStore;
-	if (keyStore === undefined) {
-		const inMemoryKeys = new InMemoryDeviceKeyStore();
-		if (environments.length > 0) {
-			await inMemoryKeys.loadOrGenerate();
-		}
-		keyStore = inMemoryKeys;
-	}
-
-	const storage: BrowserStorage = {
-		deviceKeys: keyStore,
-		environments: new InMemoryEnvironmentList(
-			environments.map((env) => env.entry),
-		),
-	};
-	const sessionStorage = options.sessionStorage ?? new InMemorySessionStorage();
-	let reloadCount = 0;
-
-	const store = new EnvironmentConnections({
-		build: options.build ?? TEST_BUILD,
-		storage,
-		pageOrigin: origin,
-		sessionStorage,
-		reload: () => {
-			reloadCount++;
-		},
-		createDialer: (entry) => {
-			const dialer = dialersByEnv.get(entry.environmentId);
-			if (dialer === undefined) {
-				throw new Error(`no fake server registered for ${entry.environmentId}`);
-			}
-			return dialer;
-		},
-		backoff: options.backoff ?? { initialMs: 60_000, maxMs: 60_000, jitter: 0 },
-		clock: options.clock,
-	});
-
-	const router = createBrowserRouter(
-		dom.window as unknown as Parameters<typeof createBrowserRouter>[0],
-	);
-	const renderResult = render(<App store={store} router={router} />);
-	await act(async () => {
-		await store.start();
-	});
-	const screen = within(dom.window.document.body as unknown as HTMLElement);
-
+	let renderResult: RenderResult | undefined;
+	let router: Router | undefined;
+	let store: EnvironmentConnections | undefined;
 	let cleaned = false;
+
 	const teardown = () => {
 		if (cleaned) {
 			return;
 		}
 		cleaned = true;
-		activeHandles.delete(teardown);
-		renderResult.unmount();
+		const idx = activeHandles.indexOf(teardown);
+		if (idx !== -1) {
+			activeHandles.splice(idx, 1);
+		}
+		renderResult?.unmount();
 		cleanup();
-		router.dispose();
-		store.dispose();
+		router?.dispose();
+		store?.dispose();
 		dom.restore();
 	};
-	activeHandles.add(teardown);
+	activeHandles.push(teardown);
 
-	return {
-		store,
-		router,
-		sessionStorage,
-		renderResult,
-		screen,
-		get reloadCount() {
-			return reloadCount;
-		},
-		currentPath() {
-			const loc = router.location();
-			return `${loc.pathname}${loc.search}${loc.hash}`;
-		},
-		unmount: teardown,
-	};
+	try {
+		const environments = options.environments ?? [];
+		const dialersByEnv = new Map<Ulid, TransportDialer>(
+			environments.map((env) => [env.entry.environmentId, env.dial]),
+		);
+
+		let keyStore = options.keyStore;
+		if (keyStore === undefined) {
+			const inMemoryKeys = new InMemoryDeviceKeyStore();
+			if (environments.length > 0) {
+				await inMemoryKeys.loadOrGenerate();
+			}
+			keyStore = inMemoryKeys;
+		}
+
+		const storage: BrowserStorage = {
+			deviceKeys: keyStore,
+			environments: new InMemoryEnvironmentList(
+				environments.map((env) => env.entry),
+			),
+		};
+		const sessionStorage =
+			options.sessionStorage ?? new InMemorySessionStorage();
+		let reloadCount = 0;
+
+		store = new EnvironmentConnections({
+			build: options.build ?? TEST_BUILD,
+			storage,
+			pageOrigin: origin,
+			sessionStorage,
+			reload: () => {
+				reloadCount++;
+			},
+			createDialer: (entry) => {
+				const dialer = dialersByEnv.get(entry.environmentId);
+				if (dialer === undefined) {
+					throw new Error(
+						`no fake Steady registered for ${entry.environmentId}`,
+					);
+				}
+				return dialer;
+			},
+			backoff: options.backoff ?? {
+				initialMs: 60_000,
+				maxMs: 60_000,
+				jitter: 0,
+			},
+			clock: options.clock,
+		});
+
+		router = createBrowserRouter(
+			dom.window as unknown as Parameters<typeof createBrowserRouter>[0],
+		);
+		renderResult = render(<App store={store} router={router} />);
+		await act(async () => {
+			await store?.start();
+		});
+		const screen = within(dom.window.document.body as unknown as HTMLElement);
+
+		const boundStore = store;
+		const boundRouter = router;
+		const boundRenderResult = renderResult;
+
+		return {
+			store: boundStore,
+			router: boundRouter,
+			sessionStorage,
+			renderResult: boundRenderResult,
+			screen,
+			get reloadCount() {
+				return reloadCount;
+			},
+			currentPath() {
+				const loc = boundRouter.location();
+				return `${loc.pathname}${loc.search}${loc.hash}`;
+			},
+			unmount: teardown,
+		};
+	} catch (error) {
+		teardown();
+		throw error;
+	}
 }
 
 /** Creates a `needs_you` Environment index record matching Steady's schema. */

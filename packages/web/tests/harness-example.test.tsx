@@ -28,7 +28,7 @@ const EPOCH = "01KCRT0000EP0CH00000000001";
 
 describe("component-test harness example", () => {
 	test("scripts Steady with generated frames, inspects request frames, and asserts on the UI", async () => {
-		// 1. Define a fake Steady server and render the app wired to it over the in-memory transport.
+		// 1. Define a fake Steady and render the app wired to it over the in-memory transport.
 		const steady = new FakeSteady({
 			name: "docker-host",
 			environmentId: DOCKER_HOST_ID,
@@ -91,33 +91,36 @@ describe("component-test harness example", () => {
 			{ epoch: EPOCH, seq: 1 },
 		);
 
-		// 5. Assert on what the user sees: Connected chip, Needs you active at `/`, badge `1`.
+		// 5. Assert on what the user sees: Connected chip, `/` opens `/needs-you`, badge `1`.
 		await waitFor(() => {
 			expect(app.screen.getByRole("status").textContent).toContain("Connected");
 		});
 		await app.screen.findByRole("heading", { level: 1, name: "Needs you" });
+		expect(app.currentPath()).toBe("/needs-you");
 		const nav = app.screen.getByRole("navigation", { name: "Primary" });
-		expect(
-			within(within(nav).getByRole("link", { name: /needs you/i })).getByText(
-				"1",
-			),
-		).toBeTruthy();
+		const needsLink = within(nav).getByRole("link", { name: /needs you/i });
+		expect(within(needsLink).getByText("1")).toBeTruthy();
 
-		// 6. Send a live index deletion and verify the UI reacts without reloading.
+		// 6. Send a live index deletion and verify the badge clears while staying on Needs you.
 		conn.sendIndexChange(
 			1,
 			{ type: "delete", kind: "needs_you", key: "ny-1" },
 			{ epoch: EPOCH, seq: 2 },
 		);
-		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+		await waitFor(() => {
+			expect(needsLink.textContent).toBe("Needs you");
+		});
+		expect(app.currentPath()).toBe("/needs-you");
 
-		// 7. Send a follow-up protocol request through the real client and verify its wire frame.
-		const client = app.store.clientFor(DOCKER_HOST_ID);
-		expect(client).toBeDefined();
-		client?.request({ type: "ping" });
-
+		// 7. Send a follow-up protocol request through the store, assert on the wire frame,
+		//    and verify the resolved response reaches the caller.
+		const outcomePromise = app.store.request(DOCKER_HOST_ID, { type: "ping" });
 		const pingReq = await conn.nextRequest();
 		expect(pingReq.body).toEqual({ type: "ping" });
 		conn.respond(pingReq.id, { type: "pong" });
+		expect(await outcomePromise).toEqual({
+			ok: true,
+			result: { type: "pong" },
+		});
 	});
 });

@@ -6,7 +6,6 @@ import { Badge, type BadgeProps } from "./ui/badge.tsx";
 export interface ConnectionChipProps {
 	readonly name: string;
 	readonly state: ConnectionState;
-	readonly isServing?: boolean;
 	readonly className?: string;
 }
 

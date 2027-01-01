@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Build } from "@stead/client";
+import { type Build, DEAD_AFTER_MS } from "@stead/client";
 import { normalizeRouteUrl } from "../src/connections.ts";
 import {
 	FakeSteady,
@@ -9,6 +9,7 @@ import {
 	renderApp,
 	TEST_BUILD,
 	TEST_ORIGIN,
+	TestClock,
 	waitFor,
 	within,
 } from "./harness.tsx";
@@ -39,7 +40,7 @@ describe("URL routing", () => {
 		expect(app.currentPath()).toBe("/pair#env=abc&code=ABCD1234");
 	});
 
-	test("renders /needs-you screen", async () => {
+	test("renders /needs-you View", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({
 			environments: [serving],
@@ -63,7 +64,7 @@ describe("URL routing", () => {
 		expect(app.screen.getByText(/rec-42/)).toBeTruthy();
 	});
 
-	test("renders /threads screen", async () => {
+	test("renders /threads View", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({ environments: [serving], url: "/threads" });
 		await serving.acceptAndSyncIndex([]);
@@ -71,7 +72,24 @@ describe("URL routing", () => {
 		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
 	});
 
-	test("renders /e/<env>/t/<thread> with optional ?item= and side-by-side thread list", async () => {
+	test("renders /e/<env>/t/<thread> without ?item= and shows side-by-side thread list", async () => {
+		const serving = makeServingSteady();
+		const app = await renderApp({
+			environments: [serving],
+			url: `/e/${ENV_REMOTE}/t/thr-42`,
+		});
+		await serving.acceptAndSyncIndex([]);
+
+		await app.screen.findByRole("heading", { level: 1, name: /conversation/i });
+		expect(app.screen.getByText(new RegExp(ENV_REMOTE))).toBeTruthy();
+		expect(app.screen.getByText(/thr-42/)).toBeTruthy();
+		expect(app.screen.queryByText(/^Item:/)).toBeNull();
+		expect(
+			app.screen.getByRole("complementary", { name: "Threads" }),
+		).toBeTruthy();
+	});
+
+	test("renders /e/<env>/t/<thread> with ?item= and navigates back to /threads", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({
 			environments: [serving],
@@ -92,7 +110,7 @@ describe("URL routing", () => {
 		expect(app.currentPath()).toBe("/threads");
 	});
 
-	test("renders /pair screen when Environments are already paired", async () => {
+	test("renders /pair View when Environments are already paired", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({ environments: [serving], url: "/pair" });
 		await serving.acceptAndSyncIndex([]);
@@ -100,7 +118,7 @@ describe("URL routing", () => {
 		await app.screen.findByRole("heading", { level: 1, name: /pair/i });
 	});
 
-	test("renders /browser screen", async () => {
+	test("renders /browser View", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({ environments: [serving], url: "/browser" });
 		await serving.acceptAndSyncIndex([]);
@@ -141,12 +159,19 @@ describe("URL routing", () => {
 });
 
 describe("home route (/) and Needs you count", () => {
-	test("/ opens Threads when no Needs you records are pending", async () => {
+	test("/ waits for initial sync and opens /threads when no Needs you records are pending", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({ environments: [serving], url: "/" });
-		await serving.acceptAndSyncIndex([]);
+
+		// Does not flash Threads before the initial index snapshot arrives.
+		expect(
+			app.screen.queryByRole("heading", { level: 1, name: "Threads" }),
+		).toBeNull();
+
+		const { connection, subscriptionId } = await serving.acceptAndSyncIndex([]);
 
 		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
+		expect(app.currentPath()).toBe("/threads");
 		const nav = app.screen.getByRole("navigation", { name: "Primary" });
 		expect(
 			within(nav)
@@ -156,9 +181,26 @@ describe("home route (/) and Needs you count", () => {
 		expect(
 			within(nav).getByRole("link", { name: /needs you/i }).textContent,
 		).toBe("Needs you");
+
+		// A Needs you record arriving later updates the count without yanking the user off /threads.
+		connection.sendIndexChange(
+			subscriptionId,
+			{
+				type: "upsert",
+				record: makeNeedsYouRecord("ny-later", { title: "Allow edit?" }),
+			},
+			{ epoch: "01KCRT0000EP0CH00000000001", seq: 1 },
+		);
+
+		const needsLink = within(nav).getByRole("link", { name: /needs you/i });
+		expect(within(needsLink).getByText("1")).toBeTruthy();
+		expect(app.currentPath()).toBe("/threads");
+		expect(
+			app.screen.getByRole("heading", { level: 1, name: "Threads" }),
+		).toBeTruthy();
 	});
 
-	test("/ opens Needs you when pending records exist and sums counts across Environments", async () => {
+	test("/ opens /needs-you when pending records exist and sums counts across Environments", async () => {
 		const serving = makeServingSteady();
 		const remote = new FakeSteady({
 			name: "work-mac",
@@ -179,12 +221,13 @@ describe("home route (/) and Needs you count", () => {
 		]);
 
 		await app.screen.findByRole("heading", { level: 1, name: "Needs you" });
+		expect(app.currentPath()).toBe("/needs-you");
 		const nav = app.screen.getByRole("navigation", { name: "Primary" });
 		const needsLink = within(nav).getByRole("link", { name: /needs you/i });
 		expect(needsLink.getAttribute("aria-current")).toBe("page");
 		expect(within(needsLink).getByText("3")).toBeTruthy();
 
-		// Clearing every pending record switches / to Threads and clears the badge.
+		// Clearing every pending record clears the badge without forcibly leaving /needs-you.
 		s1.connection.sendIndexChange(
 			s1.subscriptionId,
 			{ type: "delete", kind: "needs_you", key: "ny-1" },
@@ -201,32 +244,32 @@ describe("home route (/) and Needs you count", () => {
 			{ epoch: "01KCRT0000EP0CH00000000001", seq: 4 },
 		);
 
-		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
-		expect(needsLink.textContent).toBe("Needs you");
+		await waitFor(() => {
+			expect(needsLink.textContent).toBe("Needs you");
+		});
+		expect(app.currentPath()).toBe("/needs-you");
+		expect(
+			app.screen.getByRole("heading", { level: 1, name: "Needs you" }),
+		).toBeTruthy();
 	});
 
-	test("explicit /threads stays on Threads when a Needs you record arrives later", async () => {
+	test("/ opens /threads even when one Environment is offline and the other has no pending items", async () => {
 		const serving = makeServingSteady();
-		const app = await renderApp({ environments: [serving], url: "/threads" });
-		const { connection, subscriptionId } = await serving.acceptAndSyncIndex([]);
+		const offlineSteady = new FakeSteady({
+			name: "lab-box",
+			environmentId: ENV_REMOTE,
+			routes: ["wss://lab.example.test"],
+			offline: true,
+		});
+		const app = await renderApp({
+			environments: [serving, offlineSteady],
+			url: "/",
+		});
+
+		await serving.acceptAndSyncIndex([]);
 
 		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
-
-		connection.sendIndexChange(
-			subscriptionId,
-			{
-				type: "upsert",
-				record: makeNeedsYouRecord("ny-live", { title: "Allow edit?" }),
-			},
-			{ epoch: "01KCRT0000EP0CH00000000001", seq: 1 },
-		);
-
-		const nav = app.screen.getByRole("navigation", { name: "Primary" });
-		const needsLink = within(nav).getByRole("link", { name: /needs you/i });
-		expect(within(needsLink).getByText("1")).toBeTruthy();
-		expect(
-			app.screen.getByRole("heading", { level: 1, name: "Threads" }),
-		).toBeTruthy();
+		expect(app.currentPath()).toBe("/threads");
 	});
 });
 
@@ -296,6 +339,43 @@ describe("Environment connection states and chips", () => {
 		});
 	});
 
+	test("shows Offline on handshake timeout or malformed pre-welcome frame", async () => {
+		const clock = new TestClock(1_000);
+		const hanging = makeServingSteady();
+		const app1 = await renderApp({
+			environments: [hanging],
+			url: "/threads",
+			clock,
+		});
+
+		// Accept transport but never send server_hello; advance past DEAD_AFTER_MS.
+		await hanging.acceptConnection();
+		expect(app1.screen.getByRole("status").textContent).toContain("Connecting");
+
+		await clock.advanceBy(DEAD_AFTER_MS);
+
+		await waitFor(() => {
+			const chip = app1.screen.getByRole("status");
+			expect(chip.textContent).toContain("Offline");
+			expect(chip.textContent).toMatch(/timed out/i);
+		});
+		app1.unmount();
+
+		// Malformed JSON frame before welcome triggers protocol_error + close.
+		const broken = makeServingSteady();
+		const app2 = await renderApp({
+			environments: [broken],
+			url: "/threads",
+		});
+		const conn = await broken.acceptConnection();
+		conn.sendRaw("{not valid json");
+
+		await waitFor(() => {
+			const chip = app2.screen.getByRole("status");
+			expect(chip.textContent).toContain("Offline");
+		});
+	});
+
 	test("shows Offline with reason on unreachable (wrong Environment id) and device_revoked", async () => {
 		const serving = makeServingSteady();
 		const wrongEnv = new FakeSteady({
@@ -337,7 +417,7 @@ describe("Environment connection states and chips", () => {
 	});
 
 	test("shows Mismatched with the side to upgrade for build_mismatch and major_mismatch", async () => {
-		const remoteServer = new FakeSteady({
+		const remoteSteady = new FakeSteady({
 			name: "old-mac",
 			environmentId: "01KCRT0000ENVC000000000001",
 			routes: ["wss://old-mac.example.test"],
@@ -359,11 +439,11 @@ describe("Environment connection states and chips", () => {
 		});
 
 		const app = await renderApp({
-			environments: [remoteServer, remoteClient, remoteEither, remoteMajor],
+			environments: [remoteSteady, remoteClient, remoteEither, remoteMajor],
 			url: "/threads",
 		});
 
-		await remoteServer.acceptAndReject({
+		await remoteSteady.acceptAndReject({
 			type: "build_mismatch",
 			server_build: {
 				version: "0.0.1",
@@ -410,14 +490,14 @@ describe("Environment connection states and chips", () => {
 	});
 
 	test("shows Offline when a transport closes before opening or the Device key is missing", async () => {
-		const offlineServer = new FakeSteady({
+		const offlineSteady = new FakeSteady({
 			name: "down-host",
 			environmentId: ENV_SERVING,
 			routes: [`wss://${new URL(TEST_ORIGIN).host}`],
 			offline: true,
 		});
 		const app = await renderApp({
-			environments: [offlineServer],
+			environments: [offlineSteady],
 			url: "/threads",
 		});
 

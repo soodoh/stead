@@ -1,20 +1,20 @@
 import { ArrowLeft } from "lucide-react";
 import { Button } from "../components/ui/button.tsx";
 
-export interface ConversationScreenProps {
+export interface ConversationViewProps {
 	readonly environmentId: string;
 	readonly threadId: string;
 	readonly itemId?: string;
 	readonly onBack: () => void;
 }
 
-/** Placeholder screen for a Thread conversation (`/e/<env>/t/<thread>`). */
-export function ConversationScreen({
+/** Placeholder View for a Thread conversation (`/e/<env>/t/<thread>`). */
+export function ConversationView({
 	environmentId,
 	threadId,
 	itemId,
 	onBack,
-}: ConversationScreenProps) {
+}: ConversationViewProps) {
 	return (
 		<section className="flex flex-1 flex-col gap-3 p-4">
 			<div className="flex items-center gap-2">

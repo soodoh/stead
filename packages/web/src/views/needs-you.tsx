@@ -1,15 +1,15 @@
-export interface NeedsYouScreenProps {
+export interface NeedsYouViewProps {
 	readonly environmentId?: string;
 	readonly recordId?: string;
 	readonly pendingCount: number;
 }
 
-/** Placeholder screen for Needs you (`/needs-you` and `/needs-you/<env>/<record>`). */
-export function NeedsYouScreen({
+/** Placeholder View for Needs you (`/needs-you` and `/needs-you/<env>/<record>`). */
+export function NeedsYouView({
 	environmentId,
 	recordId,
 	pendingCount,
-}: NeedsYouScreenProps) {
+}: NeedsYouViewProps) {
 	if (environmentId !== undefined && recordId !== undefined) {
 		return (
 			<section className="flex flex-1 flex-col gap-3 p-4">

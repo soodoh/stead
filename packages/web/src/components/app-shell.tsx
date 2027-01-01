@@ -84,7 +84,6 @@ export function AppShell({
 									key={env.entry.environmentId}
 									name={env.entry.name}
 									state={env.state}
-									isServing={env.isServing}
 								/>
 							))}
 						</section>

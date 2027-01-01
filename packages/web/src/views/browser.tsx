@@ -1,5 +1,5 @@
-/** Placeholder screen for browser-local Environments and Notifications (`/browser`). */
-export function BrowserScreen() {
+/** Placeholder View for browser-local Environments and Notifications (`/browser`). */
+export function BrowserView() {
 	return (
 		<section className="flex flex-1 flex-col gap-6 p-4">
 			<h1 className="text-xl font-semibold tracking-tight">This browser</h1>
