@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stead_holder::client::{
-    ClientError, HolderClient, HolderSpawnRequest, LinkClient, SpawnSpec, spawn_detached,
+    ClientError, HolderClient, HolderPlacement, HolderSpawnRequest, LinkClient, SpawnSpec,
+    spawn_detached,
 };
 use stead_holder::paths::{HolderId, HolderPaths, SOCKET_ENV};
 use stead_holder::pipe::HoldStarted;
@@ -169,6 +170,19 @@ fn steady_hold_detaches_with_setsid_and_uses_xdg_paths() {
 
     let started: HoldStarted = serde_json::from_slice(&output.stdout).expect("valid JSON");
     scratch.track(started.pid);
+    assert_eq!(started.placement, HolderPlacement::Setsid);
+    assert!(
+        started
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("setsid")),
+        "expected setsid fallback warning in HoldStarted, got {started:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning:") && stderr.contains("setsid"),
+        "expected setsid fallback warning on stderr, got {stderr:?}"
+    );
 
     let expected_socket = xdg_runtime.join("stead/h/xdg-1.sock");
     let expected_spool = xdg_state.join("stead/holders/xdg-1.spool");
@@ -212,6 +226,626 @@ fn steady_hold_detaches_with_setsid_and_uses_xdg_paths() {
     assert!(!expected_spool.exists());
     assert!(!expected_socket.exists());
     assert!(wait_until(TIMEOUT, || !process_exists(started.pid)));
+}
+
+#[cfg(target_os = "linux")]
+mod systemd_scope {
+    use std::collections::BTreeMap;
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use stead_holder::pipe::HoldConfig;
+    use stead_holder::protocol::PtySize;
+    use stead_holder::scope::SLICE;
+    use zbus::connection::Builder;
+    use zbus::{Guid, OwnedObjectPath, OwnedVariant};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct RecordedScopeCall {
+        subscribed_before_call: bool,
+        name: String,
+        mode: String,
+        properties: BTreeMap<String, OwnedVariant>,
+        aux_len: usize,
+        socket_existed_before_job_done: bool,
+        pid_alive_during_call: bool,
+    }
+
+    #[derive(Clone)]
+    enum FakeBehavior {
+        Succeed { expected_socket: PathBuf },
+        Reject(String),
+        JobFailed(String),
+    }
+
+    struct FakeSystemdManager {
+        behavior: FakeBehavior,
+        subscribed: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<RecordedScopeCall>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl FakeSystemdManager {
+        fn subscribe(&self) {
+            self.subscribed.store(true, Ordering::SeqCst);
+        }
+
+        async fn start_transient_unit(
+            &self,
+            #[zbus(connection)] conn: &zbus::Connection,
+            name: String,
+            mode: String,
+            properties: Vec<(String, OwnedVariant)>,
+            aux: Vec<(String, Vec<(String, OwnedVariant)>)>,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            let subscribed_before_call = self.subscribed.load(Ordering::SeqCst);
+            let props: BTreeMap<String, OwnedVariant> = properties.into_iter().collect();
+            let pid_alive_during_call = props
+                .get("PIDs")
+                .and_then(|v| Vec::<u32>::try_from(v.clone()).ok())
+                .and_then(|pids| pids.first().copied())
+                .is_some_and(process_exists);
+            let socket_existed_before_job_done = match &self.behavior {
+                FakeBehavior::Succeed { expected_socket } => expected_socket.exists(),
+                _ => false,
+            };
+            self.calls.lock().unwrap().push(RecordedScopeCall {
+                subscribed_before_call,
+                name: name.clone(),
+                mode,
+                properties: props,
+                aux_len: aux.len(),
+                socket_existed_before_job_done,
+                pid_alive_during_call,
+            });
+            match &self.behavior {
+                FakeBehavior::Reject(msg) => Err(zbus::fdo::Error::Failed(msg.clone())),
+                FakeBehavior::Succeed { .. } | FakeBehavior::JobFailed(_) => {
+                    let result = match &self.behavior {
+                        FakeBehavior::Succeed { .. } => "done".to_owned(),
+                        FakeBehavior::JobFailed(status) => status.clone(),
+                        FakeBehavior::Reject(_) => unreachable!(),
+                    };
+                    let job: OwnedObjectPath =
+                        "/org/freedesktop/systemd1/job/101".try_into().unwrap();
+                    let conn = conn.clone();
+                    let job_for_signal = job.clone();
+                    thread::spawn(move || {
+                        zbus::block_on(async move {
+                            let _ = conn
+                                .emit_signal(
+                                    None::<&str>,
+                                    "/org/freedesktop/systemd1",
+                                    "org.freedesktop.systemd1.Manager",
+                                    "JobRemoved",
+                                    &(101_u32, job_for_signal, name, result),
+                                )
+                                .await;
+                        });
+                    });
+                    Ok(job)
+                }
+            }
+        }
+    }
+
+    struct FakeUserManager {
+        runtime_dir: PathBuf,
+        calls: Arc<Mutex<Vec<RecordedScopeCall>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeUserManager {
+        fn start(runtime_dir: PathBuf, behavior: FakeBehavior) -> Self {
+            let systemd_dir = runtime_dir.join("systemd");
+            fs::create_dir_all(&systemd_dir).unwrap();
+            let socket_path = systemd_dir.join("private");
+            let _ = fs::remove_file(&socket_path);
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_calls = Arc::clone(&calls);
+            let thread_stop = Arc::clone(&stop);
+            let thread = thread::spawn(move || {
+                let mut conn_threads = Vec::new();
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let behavior = behavior.clone();
+                            let calls = Arc::clone(&thread_calls);
+                            let stop_conn = Arc::clone(&thread_stop);
+                            conn_threads.push(thread::spawn(move || {
+                                let manager = FakeSystemdManager {
+                                    behavior,
+                                    subscribed: Arc::new(AtomicBool::new(false)),
+                                    calls,
+                                };
+                                zbus::block_on(async move {
+                                    let Ok(conn) = Builder::unix_stream(stream)
+                                        .server(Guid::generate())
+                                        .p2p()
+                                        .serve_at("/org/freedesktop/systemd1", manager)
+                                        .build()
+                                        .await
+                                    else {
+                                        return;
+                                    };
+                                    let mut incoming = zbus::MessageStream::from(&conn);
+                                    while futures_util::stream::StreamExt::next(&mut incoming)
+                                        .await
+                                        .is_some()
+                                        && !stop_conn.load(Ordering::SeqCst)
+                                    {
+                                    }
+                                    drop(conn);
+                                });
+                            }));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for handle in conn_threads {
+                    let _ = handle.join();
+                }
+            });
+
+            Self {
+                runtime_dir,
+                calls,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeUserManager {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let _ = fs::remove_file(self.runtime_dir.join("systemd/private"));
+        }
+    }
+
+    fn run_hold_spec(xdg_runtime: &Path, config: &HoldConfig) -> (HoldStarted, String) {
+        let json = serde_json::to_vec(config).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_steady"))
+            .args(["hold", "--spec-stdin"])
+            .env("XDG_RUNTIME_DIR", xdg_runtime)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steady hold");
+        child.stdin.take().unwrap().write_all(&json).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "steady hold failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let started: HoldStarted = serde_json::from_slice(&output.stdout).expect("valid JSON");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (started, stderr)
+    }
+
+    #[test]
+    fn steady_hold_places_pipe_and_pty_holders_in_systemd_scope_via_dbus() {
+        for (label, pty) in [("pipe", None), ("pty", PtySize::new(80, 24))] {
+            let mut scratch = Scratch::new(label);
+            let id = HolderId::new(format!("scope-{label}")).unwrap();
+            let paths = scratch.holder_paths(&id);
+            let fake = FakeUserManager::start(
+                scratch.root.join("xdg"),
+                FakeBehavior::Succeed {
+                    expected_socket: paths.socket.clone(),
+                },
+            );
+            let mut spawn = sh_spec(&scratch.root, "printf 'scoped\\n'");
+            spawn.pty = pty;
+            let config = HoldConfig {
+                id: id.clone(),
+                paths: paths.clone(),
+                spawn,
+            };
+
+            let (started, stderr) = run_hold_spec(&fake.runtime_dir, &config);
+            scratch.track(started.pid);
+
+            assert!(stderr.is_empty(), "{label}: unexpected stderr: {stderr:?}");
+            assert_eq!(
+                started.placement,
+                HolderPlacement::SystemdScope {
+                    unit: format!("stead-holder-{id}.scope"),
+                    slice: SLICE.to_owned(),
+                }
+            );
+            assert_eq!(started.warning, None);
+
+            let calls = fake.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let call = &calls[0];
+            assert!(call.subscribed_before_call);
+            assert_eq!(call.name, format!("stead-holder-{id}.scope"));
+            assert_eq!(call.mode, "fail");
+            assert_eq!(call.aux_len, 0);
+            assert!(call.pid_alive_during_call);
+            assert!(
+                !call.socket_existed_before_job_done,
+                "{label}: holder must wait for scope placement before binding socket and spawning child"
+            );
+            assert!(!call.properties.contains_key("PartOf"));
+            assert!(!call.properties.contains_key("BindsTo"));
+            let slice: String = call.properties["Slice"].clone().try_into().unwrap();
+            assert_eq!(slice, SLICE);
+            let pids: Vec<u32> = call.properties["PIDs"].clone().try_into().unwrap();
+            assert_eq!(pids, vec![started.pid]);
+            let collect: String = call.properties["CollectMode"].clone().try_into().unwrap();
+            assert_eq!(collect, "inactive-or-failed");
+            drop(calls);
+
+            let mut client = HolderClient::connect(&started.socket).unwrap();
+            client.read_from(0).unwrap();
+            let (_, _, _, exit_seq, status) = read_until_exit(&mut client);
+            assert_eq!(status, ExitStatus::Code(0));
+            client.acknowledge(exit_seq).unwrap();
+            assert_eq!(client.next_message_timeout(TIMEOUT).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn steady_hold_falls_back_to_setsid_and_warns_when_scope_creation_fails() {
+        for (label, behavior, expected_fragment) in [
+            (
+                "rej",
+                FakeBehavior::Reject("cgroup delegation denied".to_owned()),
+                "cgroup delegation denied",
+            ),
+            (
+                "jfail",
+                FakeBehavior::JobFailed("failed".to_owned()),
+                "failed",
+            ),
+        ] {
+            let mut scratch = Scratch::new(label);
+            let id = HolderId::new(format!("fb-{label}")).unwrap();
+            let paths = scratch.holder_paths(&id);
+            let fake = FakeUserManager::start(scratch.root.join("xdg"), behavior);
+            let config = HoldConfig {
+                id,
+                paths,
+                spawn: sh_spec(&scratch.root, "printf 'fallback-ok'"),
+            };
+
+            let (started, stderr) = run_hold_spec(&fake.runtime_dir, &config);
+            scratch.track(started.pid);
+
+            assert_eq!(started.placement, HolderPlacement::Setsid);
+            assert!(
+                started
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains(expected_fragment) && w.contains("setsid")),
+                "{label}: unexpected warning: {:?}",
+                started.warning
+            );
+            assert!(
+                stderr.contains(expected_fragment) && stderr.contains("setsid"),
+                "{label}: expected warning on stderr, got: {stderr:?}"
+            );
+
+            // Detached via double-fork + setsid.
+            // SAFETY: getsid(2) is read-only.
+            let (ours, theirs) =
+                unsafe { (libc::getsid(0), libc::getsid(started.pid as libc::pid_t)) };
+            assert_ne!(theirs, -1);
+            assert_ne!(ours, theirs);
+            assert_ne!(theirs, started.pid as libc::pid_t);
+
+            let mut client = HolderClient::connect(&started.socket).unwrap();
+            client.read_from(0).unwrap();
+            let (stdout, _, _, exit_seq, status) = read_until_exit(&mut client);
+            assert_eq!(stdout, b"fallback-ok");
+            assert_eq!(status, ExitStatus::Code(0));
+            client.acknowledge(exit_seq).unwrap();
+            assert_eq!(client.next_message_timeout(TIMEOUT).unwrap(), None);
+        }
+    }
+
+    fn find_on_path(binary: &str) -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(binary))
+            .find(|candidate| {
+                candidate.is_absolute()
+                    && fs::metadata(candidate).is_ok_and(|meta| {
+                        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+                    })
+            })
+    }
+
+    fn live_user_manager_runtime_dir() -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(dir));
+        }
+        // SAFETY: getuid(2) always succeeds.
+        let uid = unsafe { libc::getuid() };
+        let default_dir = PathBuf::from(format!("/run/user/{uid}"));
+        if !candidates.contains(&default_dir) {
+            candidates.push(default_dir);
+        }
+        candidates.into_iter().find(|dir| {
+            let private = dir.join("systemd/private");
+            UnixStream::connect(&private).is_ok()
+        })
+    }
+
+    struct RealSystemdCleanup {
+        systemctl: PathBuf,
+        runtime_dir: PathBuf,
+        units: Vec<String>,
+    }
+
+    impl RealSystemdCleanup {
+        fn systemctl_cmd(&self, args: &[&str]) -> Command {
+            let mut cmd = Command::new(&self.systemctl);
+            cmd.arg("--user")
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+            cmd
+        }
+    }
+
+    impl Drop for RealSystemdCleanup {
+        fn drop(&mut self) {
+            for unit in &self.units {
+                let _ = self
+                    .systemctl_cmd(&["stop", unit])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    #[test]
+    fn transient_scope_placement_under_systemd_user_manager() {
+        let runtime_dir = live_user_manager_runtime_dir();
+        let systemd_run = find_on_path("systemd-run");
+        let systemctl = find_on_path("systemctl");
+
+        let (Some(runtime_dir), Some(systemd_run), Some(systemctl)) =
+            (runtime_dir, systemd_run, systemctl)
+        else {
+            let ci_with_systemd = std::env::var_os("CI").is_some_and(|v| !v.is_empty())
+                && Path::new("/run/systemd/system").exists();
+            assert!(
+                !ci_with_systemd,
+                "a live systemd user manager, systemd-run, and systemctl are required on Linux CI \
+                 when systemd is PID 1 so transient scope placement cannot be skipped"
+            );
+            eprintln!(
+                "skipping transient_scope_placement_under_systemd_user_manager: \
+                 no live systemd user manager is available in this environment"
+            );
+            return;
+        };
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let holder_id = format!("ci-scope-{suffix}");
+        let expected_scope = format!("stead-holder-{holder_id}.scope");
+        let parent_unit = format!("stead-test-parent-{suffix}.service");
+
+        let mut scratch = Scratch::new("realsd");
+        let paths = scratch.holder_paths(&HolderId::new(&holder_id).unwrap());
+        let started_file = scratch.root.join("started.json");
+        let stderr_file = scratch.root.join("hold.stderr");
+        let child_pid_file = scratch.root.join("child.pid");
+        let parent_script = scratch.root.join("parent.sh");
+        let child_script = scratch.root.join("child.sh");
+
+        fs::write(
+            &child_script,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s' \"$$\" > '{tmp}'\nmv '{tmp}' '{pid}'\nexec sleep 60\n",
+                tmp = scratch.root.join("child.pid.tmp").display(),
+                pid = child_pid_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&child_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            &parent_script,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ ! -f '{started}' ]; then\n  '{steady}' hold --id '{id}' --socket '{sock}' --spool '{spool}' -- '{child}' > '{started_tmp}' 2> '{err}'\n  mv '{started_tmp}' '{started}'\nfi\nexec sleep 60\n",
+                started = started_file.display(),
+                started_tmp = scratch.root.join("started.json.tmp").display(),
+                err = stderr_file.display(),
+                steady = env!("CARGO_BIN_EXE_steady"),
+                id = holder_id,
+                sock = paths.socket.display(),
+                spool = paths.spool.display(),
+                child = child_script.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&parent_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cleanup = RealSystemdCleanup {
+            systemctl: systemctl.clone(),
+            runtime_dir: runtime_dir.clone(),
+            units: vec![parent_unit.clone(), expected_scope.clone()],
+        };
+
+        // Run a transient user service with default `KillMode=control-group` (NOT `process`) so
+        // restarting it tears down its entire cgroup; the holder survives only because it placed
+        // itself into `stead.slice/stead-holder-<id>.scope` with no `PartOf=`.
+        let launch = Command::new(&systemd_run)
+            .args([
+                "--user",
+                "--quiet",
+                &format!("--unit={parent_unit}"),
+                "--collect",
+                "--service-type=simple",
+                "--property=KillMode=control-group",
+                "--property=TimeoutStopSec=5",
+                &format!("--setenv=XDG_RUNTIME_DIR={}", runtime_dir.display()),
+                "--",
+            ])
+            .arg(&parent_script)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .output()
+            .expect("launch parent transient user service");
+        assert!(
+            launch.status.success(),
+            "systemd-run --user failed ({}): {}",
+            launch.status,
+            String::from_utf8_lossy(&launch.stderr)
+        );
+
+        assert!(
+            wait_until(TIMEOUT, || started_file.exists() && child_pid_file.exists()),
+            "timed out waiting for holder inside transient service; stderr: {}",
+            fs::read_to_string(&stderr_file).unwrap_or_default()
+        );
+
+        let stderr = fs::read_to_string(&stderr_file).unwrap_or_default();
+        assert!(
+            stderr.is_empty(),
+            "unexpected fallback warning on stderr: {stderr:?}"
+        );
+        let started: HoldStarted =
+            serde_json::from_str(&fs::read_to_string(&started_file).unwrap()).unwrap();
+        scratch.track(started.pid);
+        let child_pid: u32 = fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        assert_eq!(
+            started.placement,
+            HolderPlacement::SystemdScope {
+                unit: expected_scope.clone(),
+                slice: SLICE.to_owned(),
+            }
+        );
+        assert_eq!(started.warning, None);
+
+        let expected_cgroup_fragment = format!("/{SLICE}/{expected_scope}");
+        let holder_cgroup = fs::read_to_string(format!("/proc/{}/cgroup", started.pid)).unwrap();
+        assert!(
+            holder_cgroup.contains(&expected_cgroup_fragment),
+            "expected holder cgroup to contain {expected_cgroup_fragment}, got:\n{holder_cgroup}"
+        );
+        let child_cgroup = fs::read_to_string(format!("/proc/{child_pid}/cgroup")).unwrap();
+        assert!(
+            child_cgroup.contains(&expected_cgroup_fragment),
+            "expected child cgroup to contain {expected_cgroup_fragment}, got:\n{child_cgroup}"
+        );
+
+        let show = cleanup
+            .systemctl_cmd(&[
+                "show",
+                &expected_scope,
+                "-p",
+                "Slice",
+                "-p",
+                "PartOf",
+                "-p",
+                "ActiveState",
+            ])
+            .output()
+            .expect("systemctl --user show");
+        assert!(
+            show.status.success(),
+            "systemctl --user show failed: {}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let props = String::from_utf8_lossy(&show.stdout);
+        let prop_lines: Vec<&str> = props.lines().collect();
+        let expected_slice_line = format!("Slice={SLICE}");
+        assert!(
+            prop_lines.contains(&expected_slice_line.as_str()),
+            "{props}"
+        );
+        assert!(prop_lines.contains(&"PartOf="), "{props}");
+        assert!(prop_lines.contains(&"ActiveState=active"), "{props}");
+
+        let main_pid_before = cleanup
+            .systemctl_cmd(&["show", &parent_unit, "-p", "MainPID", "--value"])
+            .output()
+            .expect("systemctl --user show MainPID");
+        let main_pid_before = String::from_utf8_lossy(&main_pid_before.stdout)
+            .trim()
+            .to_owned();
+
+        // Restart the parent service (`KillMode=control-group`): the parent gets a new MainPID
+        // while the holder and its child keep running untouched.
+        let restart = cleanup
+            .systemctl_cmd(&["restart", &parent_unit])
+            .output()
+            .expect("systemctl --user restart");
+        assert!(
+            restart.status.success(),
+            "systemctl --user restart failed: {}",
+            String::from_utf8_lossy(&restart.stderr)
+        );
+
+        let main_pid_after = cleanup
+            .systemctl_cmd(&["show", &parent_unit, "-p", "MainPID", "--value"])
+            .output()
+            .expect("systemctl --user show MainPID after restart");
+        let main_pid_after = String::from_utf8_lossy(&main_pid_after.stdout)
+            .trim()
+            .to_owned();
+        assert_ne!(
+            main_pid_before, main_pid_after,
+            "parent service should have restarted with a new MainPID"
+        );
+        assert!(
+            process_exists(started.pid),
+            "holder must survive parent service restart"
+        );
+        assert!(
+            process_exists(child_pid),
+            "child must survive parent service restart"
+        );
+
+        // Holder socket still responds cleanly; signal child, acknowledge exit, and verify cleanup.
+        let mut client = HolderClient::connect(&started.socket).unwrap();
+        client.read_from(0).unwrap();
+        client.signal(Signal::Kill).unwrap();
+        let (_, _, _, exit_seq, status) = read_until_exit(&mut client);
+        assert_eq!(status, ExitStatus::Signal(libc::SIGKILL));
+        client.acknowledge(exit_seq).unwrap();
+        assert_eq!(client.next_message_timeout(TIMEOUT).unwrap(), None);
+        assert!(wait_until(TIMEOUT, || !process_exists(started.pid)));
+    }
 }
 
 /// Helper invoked in a child process by `spool_survives_client_kill_and_holder_keeps_running`

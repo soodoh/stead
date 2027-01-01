@@ -29,6 +29,7 @@ use crate::protocol::{
     Rgb, Role, Signal,
 };
 use crate::pty::{self, Pty};
+use crate::scope::{self, HolderPlacement};
 use crate::spool::{ExitStatus, LinkId, OutputStream, Spool, SpoolError};
 use crate::state::{HolderState, Input, Received, SteadyConn, Step};
 
@@ -252,6 +253,12 @@ pub struct HoldStarted {
     pub socket: PathBuf,
     /// Path to the holder's durable spool file.
     pub spool: PathBuf,
+    /// How the detached holder was placed outside Steady's lifecycle.
+    #[serde(default)]
+    pub placement: HolderPlacement,
+    /// Fallback warning emitted when systemd transient scope placement could not be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Why starting or running a holder failed.
@@ -297,14 +304,16 @@ impl From<SpoolError> for HoldError {
     }
 }
 
-/// Starts a detached holder by double-forking around `setsid`.
+/// Starts a detached holder by double-forking around `setsid`, and on Linux places it into a
+/// transient systemd user scope (`stead-holder-<id>.scope` in `stead.slice`) before it spawns its
+/// child process, falling back to `setsid` with a warning when a scope cannot be created.
 ///
 /// The intermediate child exits immediately so the grandchild is reparented to init, is not
 /// a session leader (and therefore cannot acquire a controlling terminal), and outlives its
 /// caller.
 ///
-/// Returns once the grandchild has created its spool, bound its Unix socket, and spawned
-/// the child process, or returns an error if any startup step failed.
+/// Returns once the grandchild has been placed, created its spool, bound its Unix socket, and
+/// spawned the child process, or returns an error if any startup step failed.
 ///
 /// # Safety
 ///
@@ -320,10 +329,18 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
     };
     config.paths.prepare()?;
 
+    let (pid_rx, pid_tx) = cloexec_pipe()?;
+    let (go_rx, go_tx) = cloexec_pipe()?;
     let (ready_rx, ready_tx) = cloexec_pipe()?;
-    // Keep ready_tx above STDERR_FILENO so redirecting stdio to /dev/null never clobbers it
-    // even when the caller invoked `steady hold` with closed fds 0..=2.
+    // Keep all grandchild-side descriptors above STDERR_FILENO so redirecting stdio to /dev/null
+    // never clobbers them even when the caller invoked `steady hold` with closed fds 0..=2.
+    let pid_tx = ensure_fd_above_stdio(pid_tx)?;
+    let go_rx = ensure_fd_above_stdio(go_rx)?;
     let ready_tx = ensure_fd_above_stdio(ready_tx)?;
+    let pid_rx_raw = pid_rx.as_raw_fd();
+    let pid_tx_raw = pid_tx.as_raw_fd();
+    let go_rx_raw = go_rx.as_raw_fd();
+    let go_tx_raw = go_tx.as_raw_fd();
     let ready_rx_raw = ready_rx.as_raw_fd();
     let ready_tx_raw = ready_tx.as_raw_fd();
 
@@ -333,9 +350,29 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
         return Err(io::Error::last_os_error().into());
     }
     if first_pid > 0 {
-        // Original parent: close write end, reap intermediate child, read readiness status.
+        // Original parent: close grandchild ends, reap intermediate child, place the detached
+        // grandchild into its transient systemd scope before releasing it to spawn its child.
+        drop(pid_tx);
+        drop(go_rx);
         drop(ready_tx);
         reap_child(first_pid);
+
+        let mut pid_file = fs::File::from(pid_rx);
+        let mut pid_buf = String::new();
+        pid_file.read_to_string(&mut pid_buf)?;
+        let grandchild_pid: u32 = match pid_buf.trim().parse() {
+            Ok(pid) => pid,
+            Err(_) => {
+                drop(go_tx);
+                return Err(read_startup_error(ready_rx));
+            }
+        };
+
+        let outcome = scope::place(&config.id, grandchild_pid);
+        let mut go_file = fs::File::from(go_tx);
+        let _ = go_file.write_all(b"G");
+        drop(go_file);
+
         let mut rx = fs::File::from(ready_rx);
         let mut status = String::new();
         rx.read_to_string(&mut status)?;
@@ -344,10 +381,15 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
             let pid: u32 = pid_str
                 .parse()
                 .map_err(|_| HoldError::Startup(format!("invalid holder pid: {pid_str:?}")))?;
+            if let Some(warning) = &outcome.warning {
+                eprintln!("steady hold: warning: {warning}");
+            }
             return Ok(HoldStarted {
                 pid,
                 socket: config.paths.socket,
                 spool: config.paths.spool,
+                placement: outcome.placement,
+                warning: outcome.warning,
             });
         }
         if let Some(err) = line.strip_prefix("ERR:") {
@@ -358,19 +400,25 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
         ));
     }
 
-    // Intermediate child: close read end, call setsid, fork again, and exit immediately.
+    // Intermediate child: close parent ends, call setsid, fork again, and exit immediately.
     // Use only async-signal-safe syscalls between fork and _exit.
-    // SAFETY: valid open fd from cloexec_pipe.
+    // SAFETY: valid open fds from cloexec_pipe.
     unsafe {
+        libc::close(pid_rx_raw);
+        libc::close(go_tx_raw);
         libc::close(ready_rx_raw);
         if libc::setsid() == -1 {
             write_raw_all(ready_tx_raw, b"ERR:setsid failed\n");
+            libc::close(pid_tx_raw);
+            libc::close(go_rx_raw);
             libc::close(ready_tx_raw);
             libc::_exit(1);
         }
         let second_pid = libc::fork();
         if second_pid < 0 {
             write_raw_all(ready_tx_raw, b"ERR:second fork failed\n");
+            libc::close(pid_tx_raw);
+            libc::close(go_rx_raw);
             libc::close(ready_tx_raw);
             libc::_exit(1);
         }
@@ -380,13 +428,51 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
     }
 
     // Detached grandchild: now runs in its own session, not a session leader, reparented to init.
-    // Forget ready_rx (already closed above) so Drop doesn't double-close it.
+    // Forget parent ends (already closed above) so Drop doesn't double-close them.
+    std::mem::forget(pid_rx);
+    std::mem::forget(go_tx);
     std::mem::forget(ready_rx);
     redirect_stdio_to_dev_null();
     ignore_sigpipe();
 
+    {
+        let mut pid_file = fs::File::from(pid_tx);
+        if writeln!(pid_file, "{}", std::process::id()).is_err() || pid_file.flush().is_err() {
+            std::process::exit(1);
+        }
+    }
+    if !wait_for_release(go_rx) {
+        std::process::exit(1);
+    }
+
     let exit_code = run_grandchild(&config, ready_tx);
     std::process::exit(exit_code);
+}
+
+fn read_startup_error(ready_rx: OwnedFd) -> HoldError {
+    let mut rx = fs::File::from(ready_rx);
+    let mut status = String::new();
+    let _ = rx.read_to_string(&mut status);
+    let line = status.trim();
+    if let Some(err) = line.strip_prefix("ERR:") {
+        HoldError::Startup(err.to_owned())
+    } else {
+        HoldError::Startup("holder exited before becoming ready".to_owned())
+    }
+}
+
+fn wait_for_release(go_rx: OwnedFd) -> bool {
+    let mut rx = fs::File::from(go_rx);
+    let mut byte = [0u8; 1];
+    loop {
+        match rx.read(&mut byte) {
+            Ok(1) => return byte[0] == b'G',
+            Ok(0) => return false,
+            Ok(_) => unreachable!(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
 }
 
 fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
@@ -510,10 +596,13 @@ fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<(Child, Option<Pty
     Ok((cmd.spawn()?, pty))
 }
 
-/// Has `cmd` raise its own `oom_score_adj` before it becomes the child's program. The child
-/// still runs if the kernel refuses.
+/// Has `cmd` raise its own `oom_score_adj` before it becomes the child's program. A value at or
+/// below `0` disables raising, and the child still runs if the kernel refuses.
 #[cfg(target_os = "linux")]
 fn raise_oom_score_adj(cmd: &mut Command, oom_score_adj: i32) {
+    if oom_score_adj <= 0 {
+        return;
+    }
     const PATH: &str = "/proc/self/oom_score_adj";
     const C_PATH: &std::ffi::CStr = c"/proc/self/oom_score_adj";
     let inherited = fs::read_to_string(PATH)

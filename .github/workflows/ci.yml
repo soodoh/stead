@@ -378,6 +378,23 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Start systemd user manager
+        if: runner.os == 'Linux'
+        run: |
+          uid="$(id -u)"
+          if [ ! -S "/run/user/${uid}/systemd/private" ]; then
+            sudo loginctl enable-linger "$USER"
+            sudo systemctl start "user@${uid}.service"
+            for _ in $(seq 1 50); do
+              [ -S "/run/user/${uid}/systemd/private" ] &&
+                env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null 2>&1 &&
+                break
+              sleep 0.1
+            done
+          fi
+          test -S "/run/user/${uid}/systemd/private"
+          env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null
+
       # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
       - name: Run tests
         run: mise run check:test
@@ -415,6 +432,22 @@ jobs:
           shared-key: test
           save-if: false
 
+      - name: Start systemd user manager
+        run: |
+          uid="$(id -u)"
+          if [ ! -S "/run/user/${uid}/systemd/private" ]; then
+            sudo loginctl enable-linger "$USER"
+            sudo systemctl start "user@${uid}.service"
+            for _ in $(seq 1 50); do
+              [ -S "/run/user/${uid}/systemd/private" ] &&
+                env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null 2>&1 &&
+                break
+              sleep 0.1
+            done
+          fi
+          test -S "/run/user/${uid}/systemd/private"
+          env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null
+
       - name: Stress-run changed tests
         env:
           # The base to find the changed tests against: the merge commit's first parent, the
@@ -443,6 +476,22 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Start systemd user manager
+        run: |
+          uid="$(id -u)"
+          if [ ! -S "/run/user/${uid}/systemd/private" ]; then
+            sudo loginctl enable-linger "$USER"
+            sudo systemctl start "user@${uid}.service"
+            for _ in $(seq 1 50); do
+              [ -S "/run/user/${uid}/systemd/private" ] &&
+                env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null 2>&1 &&
+                break
+              sleep 0.1
+            done
+          fi
+          test -S "/run/user/${uid}/systemd/private"
+          env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null
 
       # cargo nextest against musl, with Zig as the C compiler. See mise.toml.
       - name: Run tests
