@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, on_profile};
+use common::diagnostics::NoProcess;
 use common::{Home, outcome, wait_for};
 use serde_json::Value;
 use stead_client::Client;

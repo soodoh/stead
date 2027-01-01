@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::claude::{FakeClaude, Follower, session_after, turns};
+use common::diagnostics::NoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, end_holder, outcome, wait_for, write_script};
 use github::{FakeGitHub, TOKEN};

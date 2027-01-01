@@ -10,6 +10,7 @@ use std::sync::Arc;
 use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, says, session_after, shape, turns,
 };
+use common::diagnostics::NoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for};
 use stead_daemon::serve::Options;

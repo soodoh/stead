@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path/posix";
 import {
 	loadTestSources,
 	selectTestBinaries,
@@ -310,6 +312,50 @@ test("loadTestSources follows #[path] targets outside tests/ and their bare mod 
 			"crates/stead-harness/examples/helper/leaf.rs",
 		]),
 	).toEqual([sessionCheck]);
+});
+
+test("an edit to stead-daemon's common::diagnostics selects only the binaries that reference it", () => {
+	const repo = join(import.meta.dir, "..");
+	const tests = "crates/stead-daemon/tests";
+	const files = [...new Bun.Glob(`${tests}/**/*.rs`).scanSync(repo)];
+	const sources = loadTestSources(
+		files,
+		(file) => readFileSync(join(repo, file), "utf8"),
+		(file) => existsSync(join(repo, file)),
+	);
+	// Each file directly in tests/ is a binary.
+	const daemonBinaries = [...new Bun.Glob(`${tests}/*.rs`).scanSync(repo)]
+		.sort()
+		.map((root) => ({
+			package: "stead-daemon",
+			name: root.slice(tests.length + 1, -".rs".length),
+			root,
+		}));
+	const selected = (module: string) =>
+		selectTestBinaries(daemonBinaries, sources, [
+			`${tests}/common/${module}`,
+		]).map((b) => b.name);
+
+	// The `diagnostics` binary is one, through `stead_protocol::diagnostics::`.
+	const referencing = daemonBinaries
+		.filter((b) => /\bdiagnostics::/.test(sources.get(b.root) ?? ""))
+		.map((b) => b.name);
+	const diagnostics = selected("diagnostics.rs");
+	expect(diagnostics).toEqual(referencing);
+	expect(diagnostics).toEqual(
+		expect.arrayContaining([
+			"catch_up",
+			"fork_rewind",
+			"handoff",
+			"harnesses",
+			"migration",
+			"profiles",
+			"terminals",
+			"usage_limits",
+			"worktrees",
+		]),
+	);
+	expect(diagnostics.length * 2).toBeLessThan(selected("mod.rs").length);
 });
 
 test("braced and aliased glob imports stay selected", () => {
