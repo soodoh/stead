@@ -971,6 +971,15 @@ fn close_thread_dialog_warns_and_delete_always_confirms_with_worktree_prompt() {
         }),
     );
     answer_thread_actions(&steady);
+    // Append an unfinished Turn so sidebar, status bar, and dialogs agree a Turn is running.
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    let mut begun = started();
+    begun["item"]["id"] = "started3".into();
+    log.append(None, [user("u3", "Run checks")]);
+    log.append(Some("01KCRT000000000000000TVRN3"), [set_turn("u3"), begun]);
     let mut driver = open(&steady);
     driver.save_config("confirm_destructive = false\n");
 
@@ -984,6 +993,7 @@ fn close_thread_dialog_warns_and_delete_always_confirms_with_worktree_prompt() {
     assert_shows(&driver, "1 Subagent is running.");
     assert_shows(&driver, "1 background shell is running.");
     assert_shows(&driver, "1 Terminal program is running.");
+    assert_shows(&driver, "Working");
     assert_app_snapshots!(driver, "close_thread_dialog");
 
     // Moving to Delete and pressing Enter always opens the second confirmation even when
@@ -1023,6 +1033,15 @@ fn confirm_destructive_controls_plain_archive_confirmation() {
         }),
     );
     answer_thread_actions(&steady);
+    // Append an unfinished Turn so the open Thread's log agrees with `state: "working"`.
+    let mut log = Log {
+        steady: &steady,
+        seq: 10,
+    };
+    let mut begun = started();
+    begun["item"]["id"] = "started3".into();
+    log.append(None, [user("u3", "Run checks")]);
+    log.append(Some("01KCRT000000000000000TVRN3"), [set_turn("u3"), begun]);
     let mut driver = open(&steady);
 
     focus_sidebar(&mut driver);
@@ -1288,8 +1307,13 @@ fn new_thread_chips_workspace_switch_profile_and_model_list() {
     assert_shows(&driver, "model: default");
     assert_app_snapshots!(driver, "new_thread_chips");
 
-    // Open profile chip via keyboard (Tab moves to chips, j moves to profile, Enter opens).
+    // Open profile chip via keyboard: first Tab focuses the env chip without skipping it, then
+    // j -> workspace, j -> profile, Enter opens.
     driver.key(KeyCode::Tab);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "local");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('j'));
     driver.key(KeyCode::Char('j'));
     driver.key(KeyCode::Enter);
     steady.wait_for_request(|body| matches!(body, RequestBody::HarnessList));
@@ -1325,7 +1349,29 @@ fn new_thread_chips_workspace_switch_profile_and_model_list() {
             }
         )
     });
+    // Real Steady writes a ProfileChanged item while keeping record.empty == true.
+    let profile_changed: Entry = serde_json::from_value(json!({
+        "seq": 1,
+        "timestamp": "2026-12-22T10:00:00.000Z",
+        "turn_id": null,
+        "body": create(
+            "prof1",
+            json!({
+                "type": "profile_changed",
+                "from_profile": "claude",
+                "to_profile": "claude-work",
+                "switch": "native",
+            }),
+        ),
+    }))
+    .unwrap();
+    steady.append_thread_log(&ThreadId::new(draft_1), [profile_changed]);
+    driver.wait_for(|e| matches!(e, ClientEvent::ThreadLogEntry { .. }));
+    assert_shows(&driver, "What should we work on in stead?");
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
     assert_shows(&driver, "profile: claude-work");
+    assert_shows(&driver, "model: default");
 
     // Open model chip -> model_list fetched, hidden model excluded, listed model visible.
     click_on(&mut driver, "model: default");
@@ -1413,7 +1459,8 @@ fn new_thread_chips_workspace_switch_profile_and_model_list() {
     assert_shows(&driver, "workspace: new worktree (main)");
     assert_shows(&driver, "profile: claude-work");
 
-    // Switch again to existing worktree `stead-feat`.
+    // Switch again to existing worktree `stead-feat`: deleting the NewWorktree Draft removes
+    // its Steady-created Worktree so it is not orphaned on disk.
     click_on(&mut driver, "workspace: new worktree (main)");
     click_on(&mut driver, "Worktree (stead-feat)");
     steady.wait_for_request(|body| {
@@ -1426,6 +1473,22 @@ fn new_thread_chips_workspace_switch_profile_and_model_list() {
                 path: "/work/stead-feat".to_owned(),
             }
         )
+    });
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    steady.wait_for_request(|body| {
+        *body
+            == RequestBody::ThreadDelete {
+                thread_id: ThreadId::new(draft_2),
+                remove_worktree: true,
+            }
     });
     driver.wait_for(|e| matches!(e, ClientEvent::ThreadLogSnapshot { .. }));
     assert_shows(&driver, "workspace: worktree (stead-feat)");
@@ -1489,7 +1552,7 @@ fn new_thread_in_all_projects_without_hook_falls_back_to_project_picker() {
 }
 
 #[test]
-fn alt_x_in_sidebar_targets_selected_thread_and_monitor_warns_as_background_task() {
+fn alt_x_in_sidebar_targets_selected_thread_and_background_work_warns() {
     let steady = a_steady();
     steady.upsert_index_record(
         "thread",
@@ -1503,6 +1566,7 @@ fn alt_x_in_sidebar_targets_selected_thread_and_monitor_warns_as_background_task
                 "type": "reported",
                 "entries": [
                     { "id": "m1", "kind": "monitor", "description": "ci watch" },
+                    { "id": "o1", "kind": "other", "description": "sync" },
                 ],
             },
             "updated_at": "2026-12-24T10:00:00.000Z",
@@ -1517,7 +1581,9 @@ fn alt_x_in_sidebar_targets_selected_thread_and_monitor_warns_as_background_task
     driver.key(alt('x'));
     assert_shows(&driver, "Close the Thread?");
     assert_shows(&driver, "Background watcher");
-    assert_shows(&driver, "1 background task is running.");
+    assert_shows(&driver, "1 background monitor is running.");
+    assert_shows(&driver, "1 Background work item is running.");
+    assert_hides(&driver, "background task");
     assert_hides(&driver, "background shell");
     driver.key(KeyCode::Enter);
     steady.wait_for_request(|body| {
@@ -1615,4 +1681,295 @@ fn model_chip_re_requests_model_list_on_reopen_keeping_prior_choices() {
     });
     assert_shows(&driver, "Model V2");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn close_warnings_follow_open_thread_activity() {
+    // (a) Index record says working while the open Thread's log is idle: sidebar, status bar,
+    // and close dialog agree no Turn is running.
+    let steady = a_steady();
+    steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "cwd": CWD,
+            "title": "Fix the build",
+            "profile": "claude",
+            "project_id": "stead",
+            "state": "working",
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+    driver.key(alt('x'));
+    assert_shows(&driver, "Close the Thread?");
+    assert_shows(&driver, "○ Idle");
+    assert_hides(&driver, "A Turn is running.");
+    driver.key(KeyCode::Esc);
+
+    // (b) Index record says idle while ThreadSend is in flight: ViewState::activity is Working
+    // and close_warnings warns about the starting Turn.
+    let steady = a_steady();
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+    type_text(&mut driver, "Run the suite");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|body| matches!(body, RequestBody::ThreadSend { .. }));
+    driver.key(alt('x'));
+    assert_shows(&driver, "Close the Thread?");
+    assert_shows(&driver, "A Turn is running.");
+}
+
+#[test]
+fn returning_to_draft_during_workspace_switch_keeps_open_draft() {
+    let steady = a_steady();
+    let draft_1 = "01KCRT000000000000000000S1";
+    let draft_2 = "01KCRT000000000000000000S2";
+    steady.append_thread_log(&ThreadId::new(draft_1), []);
+    steady.append_thread_log(&ThreadId::new(draft_2), []);
+    steady.upsert_index_record(
+        "thread",
+        draft_1,
+        json!({
+            "cwd": CWD,
+            "profile": "claude",
+            "project_id": "stead",
+            "empty": true,
+            "updated_at": "2026-12-24T12:00:00.000Z",
+        }),
+    );
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ViewClose { .. } => Some(Outcome::Result(ResponseBody::ViewClosed)),
+        RequestBody::ThreadCreate { cwd, .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(a_thread(draft_2, cwd, None, ThreadState::Idle)),
+            }))
+        }
+        RequestBody::ThreadSetDraft { .. } => Some(Outcome::Result(ResponseBody::ThreadDraftSet)),
+        RequestBody::ThreadDelete { .. } => Some(Outcome::Result(ResponseBody::ThreadDeleted)),
+        _ => None,
+    });
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Draft · local");
+    driver.wait_for(is_snapshot);
+    // Start a NewWorktree switch from draft_1, leaving ThreadCreate unpumped in AppDriver.
+    click_on(&mut driver, "workspace: checkout");
+    click_on(&mut driver, "New worktree…");
+    type_text(&mut driver, "main");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|body| matches!(body, RequestBody::ThreadCreate { .. }));
+
+    // Leave draft_1 for `Fix the build`, then return to draft_1 and type text.
+    click_on(&mut driver, "Fix the build");
+    click_on(&mut driver, "Draft · local");
+    type_text(&mut driver, "keep my text");
+
+    // Now deliver ThreadCreated for draft_2; draft_1 is open again and must not be deleted.
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "The new Thread is in the sidebar");
+    assert_shows(&driver, "keep my text");
+    assert!(
+        !asked(&steady).iter().any(|body| {
+            matches!(
+                body,
+                RequestBody::ThreadDelete { thread_id, .. } if thread_id.as_str() == draft_1
+            )
+        }),
+        "open Draft must not be deleted by a stale workspace switch"
+    );
+}
+
+#[test]
+fn worktree_detection_dedups_slashes_ignores_checkout_subdirs_and_detects_shared_subdirs() {
+    let steady = FakeSteady::new();
+    steady.upsert_index_record("project", "stead", json!({ "path": CWD, "title": "stead" }));
+    let draft = "01KCRT000000000000000000W1";
+    steady.append_thread_log(&ThreadId::new(draft), []);
+    for (id, cwd, title, empty, minute) in [
+        (draft, "/work/stead/crates/stead-cli", None, true, "15"),
+        (
+            "checkout-sub",
+            "/work/stead/crates/stead-daemon",
+            Some("Subdir checkout"),
+            false,
+            "14",
+        ),
+        ("wt-a", "/work/wt", Some("WT A"), false, "13"),
+        ("wt-2", "/work/wt-2", Some("WT 2"), false, "12"),
+        ("wt-a-slash", "/work/wt/", Some("WT A slash"), false, "11"),
+        (
+            "wt-parent",
+            "/work/shared-wt",
+            Some("WT parent"),
+            false,
+            "10",
+        ),
+        (
+            "wt-child",
+            "/work/shared-wt/crates/app",
+            Some("WT child"),
+            false,
+            "09",
+        ),
+    ] {
+        let mut record = json!({
+            "cwd": cwd,
+            "profile": "claude",
+            "project_id": "stead",
+            "empty": empty,
+            "updated_at": format!("2026-12-24T11:{minute}:00.000Z"),
+        });
+        if let Some(title) = title {
+            record["title"] = title.into();
+        }
+        steady.upsert_index_record("thread", id, record);
+        steady.append_thread_log(&ThreadId::new(id), []);
+    }
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Draft · local");
+    driver.wait_for(is_snapshot);
+
+    // Checkout subdirectory Draft shows `workspace: checkout`, not `worktree (stead-cli)`.
+    assert_shows(&driver, "workspace: checkout");
+    assert_hides(&driver, "worktree (stead-cli)");
+
+    // Workspace picker dedups `/work/wt` and `/work/wt/` even with `/work/wt-2` between them,
+    // and excludes checkout subdirectories.
+    click_on(&mut driver, "workspace: checkout");
+    assert_eq!(driver.screen().matches("Worktree (wt)").count(), 1);
+    assert_shows(&driver, "Worktree (wt-2)");
+    assert_hides(&driver, "stead-daemon");
+    assert_hides(&driver, "stead-cli");
+
+    // Choosing Checkout from a checkout subdirectory treats it as already using Checkout.
+    click_on(&mut driver, "Checkout");
+    assert_shows(&driver, "Already using that workspace");
+    assert!(
+        !asked(&steady)
+            .iter()
+            .any(|body| matches!(body, RequestBody::ThreadCreate { .. }))
+    );
+
+    // Deleting a checkout subdirectory Thread does not offer to remove a Worktree.
+    focus_sidebar(&mut driver);
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Char('D'));
+    driver.key(KeyCode::Char('d'));
+    assert_shows(&driver, "Delete the Thread permanently?");
+    assert_hides(&driver, "Remove unused Worktree");
+    driver.key(KeyCode::Esc);
+
+    // Deleting either the parent or child Thread of a shared Worktree omits the removal checkbox.
+    for _ in 0..4 {
+        driver.key(KeyCode::Char('j'));
+    }
+    driver.key(KeyCode::Char('D'));
+    driver.key(KeyCode::Char('d'));
+    assert_shows(&driver, "WT parent");
+    assert_hides(&driver, "Remove unused Worktree");
+    driver.key(KeyCode::Esc);
+
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Char('D'));
+    driver.key(KeyCode::Char('d'));
+    assert_shows(&driver, "WT child");
+    assert_hides(&driver, "Remove unused Worktree");
+}
+
+#[test]
+fn model_picker_shows_loading_and_empty_status_banners() {
+    let steady = FakeSteady::new();
+    steady.upsert_index_record("project", "stead", json!({ "path": CWD, "title": "stead" }));
+    let draft = "01KCRT000000000000000000M2";
+    steady.append_thread_log(&ThreadId::new(draft), []);
+    steady.upsert_index_record(
+        "thread",
+        draft,
+        json!({
+            "cwd": CWD,
+            "profile": "claude",
+            "project_id": "stead",
+            "empty": true,
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    steady.respond_with(|body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ModelList { profile, .. } => Some(Outcome::Result(ResponseBody::ModelList {
+            profile: profile.clone(),
+            models: Vec::new(),
+            default_model: None,
+            read_at: None,
+            error: None,
+        })),
+        _ => None,
+    });
+    let mut driver = open(&steady);
+    click_on(&mut driver, "model: default");
+    // While ModelList is in flight, the loading banner shows above Default.
+    assert_shows(&driver, "Loading models…");
+    assert_shows(&driver, "Default");
+
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ModelList { .. }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "No models listed; type a model id");
+    assert_shows(&driver, "Default");
+}
+
+#[test]
+fn command_palette_executes_thread_lifecycle_actions() {
+    let steady = a_steady();
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+
+    let run_palette = |driver: &mut Driver, query: &str| {
+        click_on(driver, "Command Palette");
+        type_text(driver, query);
+        driver.key(KeyCode::Enter);
+    };
+
+    run_palette(&mut driver, ">Pin Thread");
+    steady.wait_for_request(|body| {
+        *body
+            == RequestBody::ThreadPin {
+                thread_id: thread_id(),
+            }
+    });
+    wait_result(&mut driver, ResponseBody::ThreadPinned);
+    assert_shows(&driver, "Pinned the Thread");
+
+    run_palette(&mut driver, ">Regenerate title");
+    steady.wait_for_request(|body| {
+        *body
+            == RequestBody::ThreadRegenerateTitle {
+                thread_id: thread_id(),
+            }
+    });
+    wait_result(&mut driver, ResponseBody::ThreadTitleRegenerateRequested);
+    assert_shows(&driver, "Regenerating the Thread title");
+
+    run_palette(&mut driver, ">Copy Thread id");
+    assert_eq!(driver.copied(), [THREAD]);
+    assert_shows(&driver, "Copied the Thread id");
+
+    run_palette(&mut driver, ">Delete Thread");
+    assert_shows(&driver, "Delete the Thread permanently?");
 }

@@ -60,7 +60,8 @@ pub(crate) struct CloseWarnings {
     pub(crate) waiting_on_user: bool,
     pub(crate) subagents: usize,
     pub(crate) background_shells: usize,
-    pub(crate) background_tasks: usize,
+    pub(crate) background_monitors: usize,
+    pub(crate) background_work_items: usize,
     pub(crate) terminal_programs: usize,
 }
 
@@ -71,7 +72,8 @@ impl CloseWarnings {
             && !self.waiting_on_user
             && self.subagents == 0
             && self.background_shells == 0
-            && self.background_tasks == 0
+            && self.background_monitors == 0
+            && self.background_work_items == 0
             && self.terminal_programs == 0
     }
 
@@ -87,7 +89,8 @@ impl CloseWarnings {
         for (count, noun) in [
             (self.subagents, "Subagent"),
             (self.background_shells, "background shell"),
-            (self.background_tasks, "background task"),
+            (self.background_monitors, "background monitor"),
+            (self.background_work_items, "Background work item"),
             (self.terminal_programs, "Terminal program"),
         ] {
             if count > 0 {
@@ -532,39 +535,45 @@ impl App {
         let Some(record) = self.index.thread(id) else {
             return CloseWarnings::default();
         };
-        let (reported_subagents, background_shells, background_tasks) =
+        let (reported_subagents, background_shells, background_monitors, background_work_items) =
             match &record.background_work {
                 BackgroundWorkReport::Reported { entries } => {
                     entries
                         .iter()
-                        .fold((0, 0, 0), |(sub, shells, tasks), entry| match entry.kind {
-                            BackgroundWorkKind::Subagent => (sub + 1, shells, tasks),
-                            BackgroundWorkKind::Command => (sub, shells + 1, tasks),
-                            _ => (sub, shells, tasks + 1),
-                        })
+                        .fold(
+                            (0, 0, 0, 0),
+                            |(sub, shells, monitors, other), entry| match entry.kind {
+                                BackgroundWorkKind::Subagent => (sub + 1, shells, monitors, other),
+                                BackgroundWorkKind::Command => (sub, shells + 1, monitors, other),
+                                BackgroundWorkKind::Monitor => (sub, shells, monitors + 1, other),
+                                _ => (sub, shells, monitors, other + 1),
+                            },
+                        )
                 }
-                BackgroundWorkReport::NotReported => (0, 0, 0),
+                BackgroundWorkReport::NotReported => (0, 0, 0, 0),
             };
-        let mut turn_running = record.state == Activity::Working;
+        let turn_running = self.view().activity(id, record) == Activity::Working;
         let waiting_on_user = record.state == Activity::WaitingOnUser;
-        let mut log_subagents = 0usize;
-        if let Some(open) = self.thread.as_ref().filter(|thread| thread.id == *id) {
-            turn_running |= open.is_working();
-            log_subagents = open
-                .items
-                .as_slice()
-                .iter()
-                .filter(|item| {
-                    matches!(item.kind, ItemKind::SubagentStarted { .. }) && !is_done(item)
-                })
-                .count();
-        }
+        let log_subagents = self
+            .thread
+            .as_ref()
+            .filter(|thread| thread.id == *id)
+            .map_or(0, |open| {
+                open.items
+                    .as_slice()
+                    .iter()
+                    .filter(|item| {
+                        matches!(item.kind, ItemKind::SubagentStarted { .. }) && !is_done(item)
+                    })
+                    .count()
+            });
         CloseWarnings {
             turn_running,
             waiting_on_user,
             subagents: reported_subagents.max(log_subagents),
             background_shells,
-            background_tasks,
+            background_monitors,
+            background_work_items,
             terminal_programs: self.index.running_terminals_of(id),
         }
     }

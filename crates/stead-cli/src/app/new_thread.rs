@@ -8,9 +8,9 @@ use stead_client::RequestId;
 use stead_protocol::harness::ModelInfo;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::thread::{ThreadOptions, WorkspaceStrategy};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{ItemKind, ThreadId};
 
-use super::index::trim_trailing_slash;
+use super::index::{is_same_or_descendant, trim_trailing_slash};
 use super::popup::{Choice, PickerKind, Popup, rank};
 use super::{App, Effect, ThreadStatus, ViewState};
 use crate::config::{ProjectKey, View};
@@ -112,10 +112,17 @@ pub(crate) struct NewThreadState {
 
 impl ViewState<'_> {
     /// Whether the open View should render the New thread empty-state heading and setup chips.
+    /// Matches `stead-daemon`'s `thread_log::has_conversation`, so non-conversation entries such
+    /// as `ProfileChanged`, `Notice`, and `FreshSession` keep the chips visible.
     pub(crate) fn shows_new_thread_chips(&self) -> bool {
         if self.open_subagent().is_some()
             || self.status == ThreadStatus::Opening
-            || !self.items.as_slice().is_empty()
+            || self.items.as_slice().iter().any(|item| {
+                matches!(
+                    item.kind,
+                    ItemKind::UserMessage { .. } | ItemKind::TurnStarted { .. }
+                )
+            })
             || self.copying_on(&super::CopySource::Conversation).is_some()
         {
             return false;
@@ -153,7 +160,8 @@ impl ViewState<'_> {
                         format_workspace_strategy(strategy)
                     } else if let Some(project_id) = self.index.project_id(record)
                         && let Some(project_path) = self.index.project_path(project_id)
-                        && trim_trailing_slash(&record.cwd) != trim_trailing_slash(&project_path)
+                        && !trim_trailing_slash(&project_path).is_empty()
+                        && !is_same_or_descendant(&record.cwd, &project_path)
                         && !record.cwd.trim().is_empty()
                     {
                         format!("worktree ({})", dir_label(&record.cwd))
@@ -329,10 +337,13 @@ impl App {
         self.await_new_thread(path)
     }
 
-    /// Moves the highlighted setup chip forward or backward.
+    /// Focuses the setup chips on the current chip, or moves forward/backward once focused.
     pub(super) fn step_new_thread_chip(&mut self, back: bool) {
-        self.new_thread.selected_chip = self.new_thread.selected_chip.step(back);
-        self.set_focus(super::Focus::Conversation);
+        if self.focus == super::Focus::Conversation {
+            self.new_thread.selected_chip = self.new_thread.selected_chip.step(back);
+        } else {
+            self.set_focus(super::Focus::Conversation);
+        }
         self.changed = true;
     }
 
@@ -420,16 +431,16 @@ impl App {
         let Some(record) = self.index.thread(&old_thread_id).cloned() else {
             return Vec::new();
         };
-        let project_path = record
-            .project_id
-            .as_deref()
+        let project_path = self
+            .index
+            .project_id(&record)
             .and_then(|id| self.index.project_path(id));
         let cwd = project_path.clone().unwrap_or_else(|| record.cwd.clone());
         let is_same = match &strategy {
             WorkspaceStrategy::Checkout => {
                 project_path
                     .as_deref()
-                    .is_some_and(|p| trim_trailing_slash(&record.cwd) == trim_trailing_slash(p))
+                    .is_some_and(|p| is_same_or_descendant(&record.cwd, p))
                     && !matches!(
                         self.new_thread.workspaces.get(&old_thread_id),
                         Some(WorkspaceStrategy::NewWorktree { .. })
@@ -565,7 +576,7 @@ impl App {
     }
 
     /// Records the workspace strategy on `new_thread_id`, carries over any draft written on the
-    /// old empty Draft, and deletes the replaced blank Draft.
+    /// old empty Draft, and deletes the replaced blank Draft unless the user returned to it.
     pub(super) fn finish_workspace_switch(
         &mut self,
         switch: PendingWorkspaceSwitch,
@@ -574,6 +585,10 @@ impl App {
         self.new_thread
             .workspaces
             .insert(new_thread_id.clone(), switch.strategy);
+        if self.view().open_thread() == Some(&switch.old_thread_id) {
+            self.inform("The new Thread is in the sidebar".to_owned());
+            return None;
+        }
         if let Some(old_composer) = self.composers.remove(&switch.old_thread_id) {
             super::add_before(self.composer_of(new_thread_id.clone()), old_composer);
         }
@@ -582,13 +597,17 @@ impl App {
             .thread(&switch.old_thread_id)
             .is_some_and(|record| record.empty)
         {
+            let remove_worktree = matches!(
+                self.new_thread.workspaces.get(&switch.old_thread_id),
+                Some(WorkspaceStrategy::NewWorktree { .. })
+            );
             self.new_thread
                 .replaced_drafts
                 .insert(switch.old_thread_id.clone());
             self.inform("Updated workspace".to_owned());
             return Some(Effect::Request(RequestBody::ThreadDelete {
                 thread_id: switch.old_thread_id,
-                remove_worktree: false,
+                remove_worktree,
             }));
         }
         self.inform("Updated workspace".to_owned());

@@ -133,12 +133,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             ])];
             if picker.is_search {
                 lines.push(filter_bar(view, query, inner.width).line);
-            } else if let Some(warning) = picker.model_warning.as_deref() {
-                let text = truncate(
-                    &one_line(warning),
-                    usize::from(inner.width).saturating_sub(2),
-                );
-                lines.push(Line::from(format!(" {text}")).yellow());
+            } else if let Some((status, is_warning)) = &picker.model_status {
+                let text = truncate(status, usize::from(inner.width).saturating_sub(2));
+                let line = Line::from(format!(" {text}"));
+                lines.push(if *is_warning {
+                    line.yellow()
+                } else {
+                    line.dim()
+                });
             }
             lines.push(Line::default());
             if picker.choices.is_empty() {
@@ -238,7 +240,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             let lines = delete_confirm_lines(confirm, area);
             let outer = frame_of(area, lines.len());
             let footer = if confirm.worktree_path.is_some() {
-                "Enter/y deletes · Space toggles Worktree · n/Esc keeps it"
+                "Enter/y deletes · Space Worktree · n/Esc keeps it"
             } else {
                 "Enter/y deletes · n/Esc keeps it"
             };
@@ -665,8 +667,8 @@ struct Picker {
     header_lines: usize,
     /// Height in lines of one item (2 for Thread search hits, 1 otherwise).
     item_height: usize,
-    /// Optional non-blocking warning line shown above model choices (e.g. stale list).
-    model_warning: Option<String>,
+    /// Optional status banner above model choices (`(text, is_warning)`).
+    model_status: Option<(String, bool)>,
     /// The selected one.
     at: usize,
     /// The first one that shows.
@@ -688,15 +690,10 @@ impl Picker {
         let is_search = view.command_palette.is_thread_search(kind, query);
         let choices = view.choices(kind, query);
         let at = ViewState::chosen(&choices, selected);
-        let model_warning = (kind == PickerKind::Models && !choices.is_empty())
-            .then(|| {
-                let (_, record) = view.open_thread_record()?;
-                view.model_list_state(record.profile.as_str())?
-                    .error
-                    .clone()
-            })
+        let model_status = (kind == PickerKind::Models)
+            .then(|| model_status(view))
             .flatten();
-        let header_lines = if is_search || model_warning.is_some() {
+        let header_lines = if is_search || model_status.is_some() {
             3
         } else {
             2
@@ -728,7 +725,7 @@ impl Picker {
             is_search,
             header_lines,
             item_height,
-            model_warning,
+            model_status,
             at,
             first,
             visible_items,
@@ -939,6 +936,19 @@ fn filter_bar(view: &ViewState<'_>, query: &str, width: u16) -> FilterBar {
     }
 }
 
+fn model_status(view: &ViewState<'_>) -> Option<(String, bool)> {
+    let profile = view
+        .open_thread_record()
+        .map(|(_, thread)| thread.profile.as_str())
+        .unwrap_or_default();
+    match view.model_list_state(profile) {
+        Some(state) if state.loading => Some(("Loading models…".to_owned(), false)),
+        Some(state) if let Some(error) = &state.error => Some((one_line(error), true)),
+        Some(state) if state.models.iter().any(|model| !model.hidden) => None,
+        _ => Some(("No models listed; type a model id".to_owned(), false)),
+    }
+}
+
 fn status_lines(
     view: &ViewState<'_>,
     kind: PickerKind,
@@ -948,16 +958,6 @@ fn status_lines(
 ) -> Vec<Line<'static>> {
     let status = if kind == PickerKind::Files {
         file_status(view)
-    } else if kind == PickerKind::Models {
-        let profile = view
-            .open_thread_record()
-            .map(|(_, thread)| thread.profile.as_str())
-            .unwrap_or_default();
-        match view.model_list_state(profile) {
-            Some(state) if state.loading => "Loading models…".to_owned(),
-            Some(state) if let Some(error) = &state.error => one_line(error),
-            _ => "No models listed; type a model id".to_owned(),
-        }
     } else if kind == PickerKind::Profiles {
         if view.settings.is_loading_harnesses() {
             "Loading profiles…".to_owned()

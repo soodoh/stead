@@ -475,30 +475,26 @@ impl Index {
     }
 
     /// Known Worktree directories used by Threads in `project_id` (excluding the Project's own
-    /// checkout), sorted and deduplicated.
+    /// checkout and subdirectories inside it), sorted and deduplicated.
     pub(crate) fn project_worktrees(&self, project_id: &str) -> Vec<String> {
         let Some(project_path) = self.project_path(project_id) else {
             return Vec::new();
         };
-        let checkout = trim_trailing_slash(&project_path);
         let mut worktrees: Vec<String> = self
             .threads
             .values()
             .filter(|thread| self.project_id(thread) == Some(project_id))
-            .map(|thread| thread.cwd.as_str())
-            .filter(|cwd| {
-                let normalized = trim_trailing_slash(cwd);
-                !normalized.is_empty() && normalized != checkout
-            })
+            .map(|thread| trim_trailing_slash(&thread.cwd))
+            .filter(|cwd| !cwd.is_empty() && !is_same_or_descendant(cwd, &project_path))
             .map(str::to_owned)
             .collect();
         worktrees.sort();
-        worktrees.dedup_by(|a, b| trim_trailing_slash(a) == trim_trailing_slash(b));
+        worktrees.dedup();
         worktrees
     }
 
-    /// Returns the Thread's Worktree directory when it differs from its Project's checkout and no
-    /// other Thread (active or archived) uses the same directory.
+    /// Returns the Thread's Worktree directory when it lies outside its Project's checkout and no
+    /// other Thread (active or archived) shares that directory or a subdirectory/parent of it.
     pub(crate) fn unshared_worktree(&self, id: &ThreadId) -> Option<&str> {
         let thread = self.threads.get(id)?;
         let cwd = trim_trailing_slash(&thread.cwd);
@@ -506,15 +502,16 @@ impl Index {
             return None;
         }
         let project_id = self.project_id(thread)?;
-        let project_path_owned = self.project_path(project_id)?;
-        let project_path = trim_trailing_slash(&project_path_owned);
-        if project_path.is_empty() || cwd == project_path {
+        let project_path = self.project_path(project_id)?;
+        if trim_trailing_slash(&project_path).is_empty()
+            || is_same_or_descendant(cwd, &project_path)
+        {
             return None;
         }
         let shared = self
             .threads
             .iter()
-            .any(|(other_id, other)| other_id != id && trim_trailing_slash(&other.cwd) == cwd);
+            .any(|(other_id, other)| other_id != id && paths_overlap(&other.cwd, cwd));
         (!shared).then_some(thread.cwd.as_str())
     }
 
@@ -729,6 +726,18 @@ pub(crate) fn trim_trailing_slash(path: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+/// Whether `path` equals `root` or lies inside it (component-wise).
+pub(crate) fn is_same_or_descendant(path: &str, root: &str) -> bool {
+    let path = trim_trailing_slash(path);
+    let root = trim_trailing_slash(root);
+    !path.is_empty() && !root.is_empty() && Path::new(path).starts_with(Path::new(root))
+}
+
+/// Whether two directories are equal or one lies inside the other (component-wise).
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
+    is_same_or_descendant(a, b) || is_same_or_descendant(b, a)
 }
 
 fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
