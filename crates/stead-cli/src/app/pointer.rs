@@ -386,7 +386,7 @@ impl App {
         if selecting.unit == Unit::Character {
             if selecting.in_copy_mode.is_none() && at != selecting.at {
                 if std::mem::take(&mut selecting.has_toggled) {
-                    self.open_or_fold_block();
+                    self.toggle_block();
                 }
                 self.select_from(&mut selecting);
             }
@@ -607,7 +607,7 @@ impl App {
             Hit::Block(block) => self.put_cursor_on(block),
             Hit::OpenOrFold(block) => {
                 self.put_cursor_on(block);
-                self.open_or_fold_block();
+                return self.toggle_block().into_iter().collect();
             }
             Hit::ImplementPlan => return self.implement_plan(),
             Hit::Approve(id) => return self.answer_approval_item(&id, ApprovalChoice::Approve),
@@ -619,7 +619,7 @@ impl App {
             Hit::TurnDiff(turn_id) => return self.open_diff_turn(turn_id).into_iter().collect(),
             Hit::Diff(hit) => return self.click_diff(hit).into_iter().collect(),
             Hit::Thread(id) => return self.open_thread_anywhere(&id),
-            Hit::OpenFile(target) => return self.open_attachment(target).into_iter().collect(),
+            Hit::OpenFile(target) => return vec![self.open_file(target)],
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Pending(id) => self.select_pending_id(&id),
             Hit::PopoverItem(index) => self.accept_popover_index(index),

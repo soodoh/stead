@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::Scratch;
-use common::app_driver::{AppDriver, SIZES, SteadTui};
+use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
 use common::fake_steady::{FakeSteady, whole_fixture_thread_log};
 use common::open_thread::*;
 use ratatui::crossterm::event::KeyCode;
@@ -1154,8 +1154,9 @@ fn sent_message_attachments_open_by_click_enter_and_picker() {
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "Attachments");
+    assert_shows(&driver, "Open file");
     assert_shows(&driver, "report.pdf · PDF · 50 KB");
+    assert_app_snapshots!(driver, "open_file_picker");
     driver.key(KeyCode::Down);
     driver.key(KeyCode::Enter);
     wait_for_response(&mut driver);
@@ -1169,14 +1170,14 @@ fn sent_message_attachments_open_by_click_enter_and_picker() {
     );
 
     // UnknownAttachment reports an error instead of opening anything.
-    driver.open_attachment(FileTarget::Stored(ContentRef::new("gone-ref")));
+    driver.open_file(FileTarget::Stored(ContentRef::new("gone-ref")));
     wait_for_response(&mut driver);
     assert_shows(&driver, "the Attachment file is gone");
     assert_eq!(driver.opened_paths().len(), 3);
 
     // A viewer spawn error reports a file error instead of a browser error.
     driver.lose_the_viewer("xdg-open missing");
-    driver.open_attachment(FileTarget::Path(PathBuf::from("/work/notes.txt")));
+    driver.open_file(FileTarget::Path(PathBuf::from("/work/notes.txt")));
     assert_shows(&driver, "The file can't be opened: xdg-open missing");
 
     // A message with a single attachment opens directly on Enter with no picker.
@@ -1286,6 +1287,11 @@ fn tool_call_images_show_inside_output_and_open() {
             PathBuf::from("/data/blobs/tool-img-1.png"),
         ]
     );
+
+    // Clicking the call's header row still folds it instead of opening the image.
+    click_on(&mut driver, "browser · screenshot");
+    assert_hides(&driver, "Image 1 · PNG · 1512×982 · 340 KB");
+    assert_eq!(driver.opened_paths().len(), 2);
 }
 
 #[test]
@@ -1347,11 +1353,7 @@ fn markdown_local_images_read_in_place_and_urls_stay_links() {
 
 #[test]
 fn opening_over_ssh_copies_path_and_announces_it() {
-    let scratch = Scratch::new("ssh-images");
-    let chart = scratch.root.join("chart.png");
-    fs::write(&chart, png_header(100, 50)).unwrap();
-    let cwd = scratch.root.to_str().unwrap();
-
+    // Snapshot with the fixed CWD so no temp-dir PID appears in the header bar.
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     let mut message = user("m1", "Look");
@@ -1362,17 +1364,14 @@ fn opening_over_ssh_copies_path_and_announces_it() {
         "media_type": "image/png",
         "size": 1024,
     }]);
-    log.append([
-        read(message),
-        text("a1", "assistant_message", "![chart](chart.png)"),
-    ]);
+    log.append([read(message)]);
     answer_with_attachments(
         &steady,
-        cwd,
+        CWD,
         THREAD,
         vec![("img-ref", Ok("/remote/blobs/shot.png"))],
     );
-    let mut driver = AppDriver::new(SteadTui::new(cwd).over_ssh(), steady.client());
+    let mut driver = AppDriver::new(SteadTui::new(CWD).over_ssh(), steady.client());
     driver.wait_for(is_snapshot);
 
     click_on(&mut driver, "Image 1 · PNG · 1 KB");
@@ -1380,15 +1379,26 @@ fn opening_over_ssh_copies_path_and_announces_it() {
     assert!(driver.opened_paths().is_empty());
     assert_eq!(driver.copied(), ["/remote/blobs/shot.png"]);
     assert_shows(&driver, "Over SSH, copied /remote/blobs/shot.png");
+    assert_app_snapshots!(driver, "ssh_copy_notice");
+
+    // Local markdown images also copy their path instead of opening over SSH.
+    let scratch = Scratch::new("ssh-images");
+    let chart = scratch.root.join("chart.png");
+    fs::write(&chart, png_header(100, 50)).unwrap();
+    let cwd = scratch.root.to_str().unwrap();
+
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([text("a1", "assistant_message", "![chart](chart.png)")]);
+    answer(&steady, vec![a_thread(THREAD, cwd, Some("Look"))]);
+    let mut driver = AppDriver::new(SteadTui::new(cwd).over_ssh(), steady.client());
+    driver.wait_for(is_snapshot);
 
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Enter);
     assert!(driver.opened_paths().is_empty());
     let expected = chart.to_string_lossy().into_owned();
-    assert_eq!(
-        driver.copied(),
-        ["/remote/blobs/shot.png", expected.as_str()]
-    );
+    assert_eq!(driver.copied(), [expected.as_str()]);
     assert_shows(&driver, "Over SSH, copied ");
 }

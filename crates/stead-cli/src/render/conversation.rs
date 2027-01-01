@@ -27,7 +27,7 @@ use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, notice
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
-use crate::app::{FileTarget, Hit, ThreadStatus, ViewState, approval_keys};
+use crate::app::{Hit, OpenableFile, ThreadStatus, ViewState, approval_keys};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
 use crate::keymap::{Action, Context};
@@ -267,7 +267,7 @@ pub(crate) fn text_of(view: &ViewState<'_>, id: &BlockId) -> Option<String> {
 
 /// The openable files (stored Attachments and found local images) that show in this block.
 /// Collapsed foldable blocks and rewound items return none.
-pub(crate) fn openable_files(view: &ViewState<'_>, id: &BlockId) -> Vec<(String, FileTarget)> {
+pub(crate) fn openable_files(view: &ViewState<'_>, id: &BlockId) -> Vec<OpenableFile> {
     if id.level != Level::Item {
         return Vec::new();
     }
@@ -287,7 +287,10 @@ pub(crate) fn openable_files(view: &ViewState<'_>, id: &BlockId) -> Vec<(String,
                 let Hit::OpenFile(target) = hit else {
                     return None;
                 };
-                Some((columns_text(&line, columns), target))
+                Some(OpenableFile {
+                    label: columns_text(&line, columns),
+                    target,
+                })
             })
         })
         .collect()
@@ -1078,13 +1081,7 @@ impl<'a> Conversation<'a> {
                     key.unwrap_or_default()
                 });
                 let (text, grows) = self.so_far(item, text, all);
-                let lookup = |dest: &str| {
-                    self.view
-                        .local_image(dest)
-                        .cloned()
-                        .unwrap_or(LocalImage::Missing)
-                };
-                cards::plan(text, grows, colors, key.as_deref(), Some(&lookup), width)
+                cards::plan(text, grows, colors, key.as_deref(), width)
             }
             ItemKind::TodoList { todos } => cards::todo_list(todos, width),
             ItemKind::TurnDiff { .. } => {

@@ -440,10 +440,10 @@ impl AppDriver<SteadTui> {
         self.app.opened_paths.borrow().clone()
     }
 
-    /// Calls the reusable attachment opener helper directly, as a composer chip will.
-    pub fn open_attachment(&mut self, target: FileTarget) {
-        let effects: Vec<_> = self.app.app.open_attachment(target).into_iter().collect();
-        self.app.carry_out(effects, self.connection.client());
+    /// Calls the reusable file opener helper directly, as a composer chip will.
+    pub fn open_file(&mut self, target: FileTarget) {
+        let effect = self.app.app.open_file(target);
+        self.app.carry_out(vec![effect], self.connection.client());
     }
 
     /// The activation tokens passed when raising the terminal app.

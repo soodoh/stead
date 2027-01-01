@@ -325,7 +325,7 @@ impl App {
     }
 
     /// Opens the block that has the cursor by one level, or folds it. A Subagent opens in its own
-    /// View, a pull request's card in the browser, and a message or open tool call with attached
+    /// View, a pull request's card in the browser, and a message or open tool call with openable
     /// files opens the file (or asks which one when there are several).
     pub(super) fn open_or_fold_block(&mut self) -> Option<Effect> {
         let block = self.block_at_cursor()?;
@@ -340,9 +340,9 @@ impl App {
             let files = conversation::openable_files(&self.view(), &block.id);
             match files.as_slice() {
                 [] => {}
-                [(_, target)] => return self.open_attachment(target.clone()),
+                [file] => return Some(self.open_file(file.target.clone())),
                 _ => {
-                    self.open_attachment_picker(files);
+                    self.open_files_picker(files);
                     return None;
                 }
             }
@@ -353,12 +353,54 @@ impl App {
         None
     }
 
+    /// Toggles the open/folded state of the block at the cursor (or opens a Subagent View or PR
+    /// URL), without intercepting openable files. Used for clicking a block's toggle header and
+    /// reverting a toggle on drag.
+    pub(super) fn toggle_block(&mut self) -> Option<Effect> {
+        let block = self.block_at_cursor()?;
+        if block.id.level == Level::PullRequest {
+            return Some(Effect::OpenUrl(block.id.item.as_str().to_owned()));
+        }
+        if self.is_subagent(&block.id) {
+            self.open_subagent(block.id);
+        } else if let Some(open) = block.open {
+            self.set_open(block.id, !open);
+        }
+        None
+    }
+
     /// Asks to inspect any uncached local markdown image paths in the open Thread.
     pub(super) fn refresh_local_images(&mut self) -> Vec<Effect> {
+        self.inspect_images_for(None)
+    }
+
+    /// Asks to inspect any newly completed local markdown image paths introduced by `entry`.
+    pub(super) fn inspect_entry_images(&mut self, entry: &Entry) -> Vec<Effect> {
+        let might_finish_image = match &entry.body {
+            EntryBody::Create { item } => assistant_text(item).is_some_and(|t| t.contains("![")),
+            EntryBody::Patch {
+                patch: Patch::AppendText { text },
+                ..
+            } => text.contains(')'),
+            EntryBody::Patch { .. } => false,
+        };
+        if !might_finish_image {
+            return Vec::new();
+        }
+        let item_id = stead_protocol::thread_log::changed_item(entry);
+        self.inspect_images_for(Some(&item_id))
+    }
+
+    fn inspect_images_for(&mut self, only: Option<&ItemId>) -> Vec<Effect> {
         let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
             return Vec::new();
         };
-        let cwd = self.thread_image_cwd(&thread_id);
+        let cwd = self
+            .index
+            .thread(&thread_id)
+            .map(|record| record.cwd.clone())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| self.cwd.clone());
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
@@ -368,8 +410,12 @@ impl App {
         }
         let mut effects = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for item in thread.items.as_slice() {
-            if let Some(text) = markdown_text(item) {
+        let items: Vec<&stead_protocol::thread_log::Item> = match only {
+            Some(id) => thread.items.get(id).into_iter().collect(),
+            None => thread.items.as_slice().iter().collect(),
+        };
+        for item in items {
+            if let Some(text) = assistant_text(item) {
                 collect_uncached_images(
                     text,
                     &thread.image_cwd,
@@ -380,58 +426,6 @@ impl App {
             }
         }
         effects
-    }
-
-    /// Asks to inspect any newly completed local markdown image paths introduced by `entry`.
-    pub(super) fn inspect_entry_images(&mut self, entry: &Entry) -> Vec<Effect> {
-        let might_finish_image = match &entry.body {
-            EntryBody::Create { item } => markdown_text(item).is_some_and(|t| t.contains("![")),
-            EntryBody::Patch {
-                patch: Patch::AppendText { text },
-                ..
-            } => text.contains(')'),
-            EntryBody::Patch {
-                patch: Patch::SetPlan { text },
-                ..
-            } => text.contains("!["),
-            EntryBody::Patch { .. } => false,
-        };
-        if !might_finish_image {
-            return Vec::new();
-        }
-        let item_id = stead_protocol::thread_log::changed_item(entry);
-        let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
-            return Vec::new();
-        };
-        let cwd = self.thread_image_cwd(&thread_id);
-        let Some(thread) = &mut self.thread else {
-            return Vec::new();
-        };
-        if thread.image_cwd != cwd {
-            thread.local_images.clear();
-            thread.image_cwd = cwd;
-        }
-        let Some(text) = thread.items.get(&item_id).and_then(markdown_text) else {
-            return Vec::new();
-        };
-        let mut effects = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        collect_uncached_images(
-            text,
-            &thread.image_cwd,
-            &thread.local_images,
-            &mut seen,
-            &mut effects,
-        );
-        effects
-    }
-
-    fn thread_image_cwd(&self, thread_id: &stead_protocol::thread_log::ThreadId) -> String {
-        self.index
-            .thread(thread_id)
-            .map(|record| record.cwd.clone())
-            .filter(|cwd| !cwd.is_empty())
-            .unwrap_or_else(|| self.cwd.clone())
     }
 
     /// Scrolls so that the row with this many rows from it on is on the screen, about halfway
@@ -647,9 +641,9 @@ impl App {
     }
 }
 
-fn markdown_text(item: &stead_protocol::thread_log::Item) -> Option<&str> {
+fn assistant_text(item: &stead_protocol::thread_log::Item) -> Option<&str> {
     match &item.kind {
-        ItemKind::AssistantMessage { text } | ItemKind::Plan { text } => Some(text),
+        ItemKind::AssistantMessage { text } => Some(text),
         _ => None,
     }
 }

@@ -11,7 +11,7 @@ use super::attachment;
 use super::highlight::{Colors, highlight};
 use super::rows::{LINK, Piece, Row, cut, linked, marked, wrapped, wrapped_as_is};
 use super::streaming;
-use crate::opener::LocalImage;
+use crate::opener::{LocalImage, resolve_local_image_path};
 use crate::text::{is_typographic_punctuation, is_url, printable, urls};
 
 /// Resolves a non-URL markdown image destination to cached local file metadata.
@@ -60,8 +60,8 @@ pub(super) fn render_with_images(
     renderer.rows
 }
 
-/// Extracts standalone non-URL markdown image destinations from `text`, skipping web addresses and
-/// images nested inside links.
+/// Extracts standalone local markdown image destinations from `text`, skipping web addresses,
+/// other URL schemes, and images nested inside links.
 pub(crate) fn local_images(text: &str) -> Vec<String> {
     let mut images = Vec::new();
     let mut in_link = 0usize;
@@ -69,7 +69,9 @@ pub(crate) fn local_images(text: &str) -> Vec<String> {
         match event {
             Event::Start(Tag::Link { .. }) => in_link += 1,
             Event::End(TagEnd::Link) => in_link = in_link.saturating_sub(1),
-            Event::Start(Tag::Image { dest_url, .. }) if in_link == 0 && !is_url(&dest_url) => {
+            Event::Start(Tag::Image { dest_url, .. })
+                if in_link == 0 && resolve_local_image_path("", &dest_url).is_some() =>
+            {
                 images.push(dest_url.to_string());
             }
             _ => {}
@@ -489,8 +491,8 @@ impl<'a> Renderer<'a> {
         });
     }
 
-    /// Renders a standalone non-URL markdown image as its own one-line row when an image lookup is
-    /// available and we are not inside a table cell.
+    /// Renders a standalone local markdown image as its own one-line row when an image lookup is
+    /// available and we are not inside a table cell. Non-local schemes stay inline links/text.
     fn end_local_image(&mut self) -> bool {
         let Some(lookup) = self.images else {
             return false;
@@ -498,7 +500,7 @@ impl<'a> Renderer<'a> {
         if !self.table.is_empty() || self.links.len() != 1 {
             return false;
         }
-        if is_url(&self.links[0].0) {
+        if resolve_local_image_path("", &self.links[0].0).is_none() {
             return false;
         }
         let Some((dest, start)) = self.links.pop() else {
@@ -1139,6 +1141,8 @@ mod tests {
         let text = "Before ![chart](out/chart.png) after\n\n\
                     ![missing chart](out/missing.png)\n\n\
                     ![remote](https://example.com/pic.png)\n\n\
+                    ![other](ftp://example.com/pic.png)\n\n\
+                    ![inline](data:image/png;base64,AA==)\n\n\
                     [![badge](out/badge.png)](https://example.com/ci)";
         assert_eq!(local_images(text), ["out/chart.png", "out/missing.png"]);
 
@@ -1171,6 +1175,8 @@ mod tests {
              after\n\n\
              {dim}missing chart · missing (out/missing.png)\n\n\
              {blue underlined}remote<https://example.com/pic.png>\n\n\
+             other{dim} (ftp://example.com/pic.png)\n\n\
+             inline{dim} (data:image/png;base64,AA==)\n\n\
              {blue underlined}badge<https://example.com/ci>"
         );
         assert_eq!(

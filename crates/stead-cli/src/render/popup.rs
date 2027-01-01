@@ -108,13 +108,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 PickerKind::Commands => "Command Palette".to_owned(),
                 PickerKind::Files => "Files".to_owned(),
                 PickerKind::Profiles => "Switch profile".to_owned(),
-                PickerKind::Attachments => "Attachments".to_owned(),
+                PickerKind::OpenableFiles => "Open file".to_owned(),
             };
             let footer_text = if *kind == PickerKind::Files {
                 "Enter edits · file:line · Esc closes"
             } else if *kind == PickerKind::Profiles {
                 "Enter switches · Esc closes"
-            } else if *kind == PickerKind::Attachments && view.is_ssh {
+            } else if *kind == PickerKind::OpenableFiles && view.is_ssh {
                 "Enter copies path · Esc closes"
             } else if *kind == PickerKind::Models {
                 "Enter picks · type any model · Esc closes"
@@ -1314,11 +1314,11 @@ fn row(
             };
             (title, right)
         }
-        Choice::Attachment(index) => {
+        Choice::OpenableFile(index) => {
             let label = view
-                .picked_attachments
+                .picked_files
                 .get(*index)
-                .map(|(label, _)| label.clone())
+                .map(|file| file.label.clone())
                 .unwrap_or_default();
             let right = if view.is_ssh { "copy path" } else { "open" };
             (label, right.to_owned())

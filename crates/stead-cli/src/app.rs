@@ -256,6 +256,13 @@ pub enum FileTarget {
     Path(PathBuf),
 }
 
+/// An openable file entry shown in the conversation file picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenableFile {
+    pub(crate) label: String,
+    pub(crate) target: FileTarget,
+}
+
 /// What the app subscribes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Topic {
@@ -549,8 +556,8 @@ pub struct ViewState<'a> {
     local_images: &'a BTreeMap<PathBuf, LocalImage>,
     /// Working directory used to resolve relative local markdown image paths.
     image_cwd: &'a str,
-    /// Attachments listed in the open attachment picker.
-    pub(crate) picked_attachments: &'a [(String, FileTarget)],
+    /// Openable files listed in the open conversation file picker.
+    pub(crate) picked_files: &'a [OpenableFile],
     /// How much shows of the text that streams in.
     pub(crate) pace: &'a Pace,
     /// How many lines the conversation is scrolled up from its end.
@@ -870,7 +877,7 @@ pub struct App {
     /// What a View that isn't a Thread has for items.
     no_items: Items,
     no_local_images: BTreeMap<PathBuf, LocalImage>,
-    picked_attachments: Vec<(String, FileTarget)>,
+    picked_files: Vec<OpenableFile>,
     no_pace: Pace,
     no_folds: Folds,
 }
@@ -960,7 +967,7 @@ impl App {
             changed: true,
             no_items: Items::new(),
             no_local_images: BTreeMap::new(),
-            picked_attachments: Vec::new(),
+            picked_files: Vec::new(),
             no_pace: Pace::default(),
             no_folds: Folds::default(),
         }
@@ -1049,7 +1056,7 @@ impl App {
                     thread.image_cwd.as_str()
                 }
             }),
-            picked_attachments: &self.picked_attachments,
+            picked_files: &self.picked_files,
             pace: thread.map_or(&self.no_pace, |thread| &thread.pace),
             scroll: thread.map_or(0, |thread| thread.reading().scroll),
             folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
@@ -1434,12 +1441,12 @@ impl App {
     /// Opens a stored Attachment or local file path in the system's viewer. When `stead` runs over
     /// SSH, copies its path instead and tells the user. Reusable for conversation lines and
     /// composer chips alike.
-    pub fn open_attachment(&mut self, target: FileTarget) -> Option<Effect> {
+    pub fn open_file(&mut self, target: FileTarget) -> Effect {
         match target {
             FileTarget::Stored(content_ref) => {
-                Some(Effect::Request(RequestBody::AttachmentPath { content_ref }))
+                Effect::Request(RequestBody::AttachmentPath { content_ref })
             }
-            FileTarget::Path(path) => Some(self.open_local_path(&path)),
+            FileTarget::Path(path) => self.open_local_path(&path),
         }
     }
 

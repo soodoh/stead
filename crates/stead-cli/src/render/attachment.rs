@@ -53,28 +53,29 @@ pub(super) fn left_out_summary(number: usize, media_type: &str, size: u64) -> St
     parts.join(" · ")
 }
 
+fn openable_row(text: &str, target: FileTarget, width: usize) -> Row {
+    cut(text, LINK, width).on_click(Some(Hit::OpenFile(target)))
+}
+
 /// A clickable row for an Attachment on a user message.
 pub(super) fn message_row(attachment: &Attachment, image_number: &mut usize, width: usize) -> Row {
     match attachment {
-        Attachment::Content(stored) if stored.media_type.starts_with("image/") => {
-            *image_number += 1;
-            let text = image_summary(
-                &format!("Image {image_number}"),
-                &stored.media_type,
-                stored.dimensions,
-                stored.size,
-            );
-            let target = FileTarget::Stored(stored.content_ref.clone());
-            cut(&text, LINK, width).on_click(Some(Hit::OpenFile(target)))
-        }
         Attachment::Content(stored) => {
-            let text = file_summary(&stored.name, &stored.media_type, stored.size);
-            let target = FileTarget::Stored(stored.content_ref.clone());
-            cut(&text, LINK, width).on_click(Some(Hit::OpenFile(target)))
+            let text = if stored.media_type.starts_with("image/") {
+                *image_number += 1;
+                image_summary(
+                    &format!("Image {image_number}"),
+                    &stored.media_type,
+                    stored.dimensions,
+                    stored.size,
+                )
+            } else {
+                file_summary(&stored.name, &stored.media_type, stored.size)
+            };
+            openable_row(&text, FileTarget::Stored(stored.content_ref.clone()), width)
         }
         Attachment::Path { path } => {
-            let target = FileTarget::Path(PathBuf::from(path));
-            cut(path, LINK, width).on_click(Some(Hit::OpenFile(target)))
+            openable_row(path, FileTarget::Path(PathBuf::from(path)), width)
         }
     }
 }
@@ -89,8 +90,7 @@ pub(super) fn tool_row(attachment: &ToolAttachment, number: usize, width: usize)
                 stored.dimensions,
                 stored.size,
             );
-            let target = FileTarget::Stored(stored.content_ref.clone());
-            cut(&text, LINK, width).on_click(Some(Hit::OpenFile(target)))
+            openable_row(&text, FileTarget::Stored(stored.content_ref.clone()), width)
         }
         ToolAttachment::LeftOut { media_type, size } => {
             let text = left_out_summary(number, media_type, *size);
@@ -118,8 +118,7 @@ pub(super) fn local_image_row(alt: &str, dest: &str, image: &LocalImage, width: 
                     .unwrap_or_else(|| dest.to_owned())
             };
             let text = image_summary(&label, media_type, *dimensions, *size);
-            let target = FileTarget::Path(path.clone());
-            cut(&text, LINK, width).on_click(Some(Hit::OpenFile(target)))
+            openable_row(&text, FileTarget::Path(path.clone()), width)
         }
         LocalImage::Missing => {
             let text = if alt.is_empty() {
