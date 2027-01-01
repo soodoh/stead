@@ -41,6 +41,8 @@ use stead_harness::model_option::ModelOptionValue;
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
 
+use crate::record_acp::{self, Agent as AcpAgent};
+use crate::record_agy;
 use crate::record_codex;
 use crate::record_copilot;
 use crate::record_opencode;
@@ -774,14 +776,17 @@ pub fn run(root: &Path, harness: &str, scenario: &str, bin: Option<&Path>) -> Re
     let bin = bin.map(resolve_bin).transpose()?;
     let bin = bin.as_deref();
     match harness {
+        "agy" => record_agy::run(root, scenario, bin),
         "claude" => run_claude(root, scenario, bin),
         "codex" => record_codex::run(root, scenario, bin),
         "copilot" => record_copilot::run(root, scenario, bin),
         "gemini" => gemini::run(root, scenario, bin),
         "opencode" => record_opencode::run(root, scenario, bin),
         "pi" => record_pi::run(root, scenario, bin),
+        "pi-acp" => record_acp::run(root, AcpAgent::PiAcp, scenario, bin),
+        "claude-agent-acp" => record_acp::run(root, AcpAgent::ClaudeAgentAcp, scenario, bin),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, codex, copilot, gemini, opencode, pi"
+            "unknown harness {harness:?}; known: agy, claude, claude-agent-acp, codex, copilot, gemini, opencode, pi, pi-acp"
         )),
     }
 }
