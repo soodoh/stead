@@ -56,9 +56,9 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.needed == 'true' }}
     runs-on: macos-latest
-    # About 15 minutes to set up, build and test, and 60 to stress-run: 10 passes of about 6 minutes.
+    # About 16 minutes to set up, build and test, and 69 to stress-run: 10 passes of about 7 minutes.
     # A job that times out counts as untested, so the later tries would repeat it.
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
