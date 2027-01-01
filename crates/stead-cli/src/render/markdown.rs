@@ -60,19 +60,54 @@ pub(super) fn render_with_images(
     renderer.rows
 }
 
-/// Extracts standalone local markdown image destinations from `text`, skipping web addresses,
-/// other URL schemes, and images nested inside links.
-pub(crate) fn local_images(text: &str) -> Vec<String> {
+/// A standalone local markdown image reference extracted from markdown text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalImageRef {
+    pub(crate) alt: String,
+    pub(crate) dest: String,
+}
+
+/// Extracts standalone local markdown image references from `text`, skipping web addresses,
+/// other URL schemes, images inside tables, and images nested inside links.
+pub(crate) fn local_images(text: &str) -> Vec<LocalImageRef> {
     let mut images = Vec::new();
     let mut in_link = 0usize;
+    let mut in_table = 0usize;
+    let mut image_depth = 0usize;
+    let mut current: Option<(String, String)> = None;
     for event in Parser::new_ext(text, OPTIONS) {
         match event {
             Event::Start(Tag::Link { .. }) => in_link += 1,
             Event::End(TagEnd::Link) => in_link = in_link.saturating_sub(1),
-            Event::Start(Tag::Image { dest_url, .. })
-                if in_link == 0 && resolve_local_image_path("", &dest_url).is_some() =>
-            {
-                images.push(dest_url.to_string());
+            Event::Start(Tag::Table(_)) => in_table += 1,
+            Event::End(TagEnd::Table) => in_table = in_table.saturating_sub(1),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                image_depth += 1;
+                if image_depth == 1
+                    && in_link == 0
+                    && in_table == 0
+                    && resolve_local_image_path("", &dest_url).is_some()
+                {
+                    current = Some((String::new(), dest_url.to_string()));
+                }
+            }
+            Event::Text(chunk) | Event::Code(chunk) => {
+                if let Some((alt, _)) = &mut current {
+                    alt.push_str(&chunk);
+                }
+            }
+            Event::SoftBreak => {
+                if let Some((alt, _)) = &mut current {
+                    alt.push(' ');
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth = image_depth.saturating_sub(1);
+                if image_depth == 0
+                    && let Some((alt, dest)) = current.take()
+                {
+                    images.push(LocalImageRef { alt, dest });
+                }
             }
             _ => {}
         }
@@ -1134,7 +1169,7 @@ mod tests {
         use std::path::PathBuf;
         use stead_protocol::thread_log::ImageDimensions;
 
-        use super::{local_images, render_with_images};
+        use super::{LocalImageRef, local_images, render_with_images};
         use crate::app::{FileTarget, Hit};
         use crate::opener::LocalImage;
 
@@ -1143,8 +1178,27 @@ mod tests {
                     ![remote](https://example.com/pic.png)\n\n\
                     ![other](ftp://example.com/pic.png)\n\n\
                     ![inline](data:image/png;base64,AA==)\n\n\
+                    ![proto](//cdn.example.com/pic.png)\n\n\
+                    ![timestamp](2026-01-01T12:30:00.png)\n\n\
+                    | col |\n| --- |\n| ![in table](out/table.png) |\n\n\
                     [![badge](out/badge.png)](https://example.com/ci)";
-        assert_eq!(local_images(text), ["out/chart.png", "out/missing.png"]);
+        assert_eq!(
+            local_images(text),
+            [
+                LocalImageRef {
+                    alt: "chart".to_owned(),
+                    dest: "out/chart.png".to_owned(),
+                },
+                LocalImageRef {
+                    alt: "missing chart".to_owned(),
+                    dest: "out/missing.png".to_owned(),
+                },
+                LocalImageRef {
+                    alt: "timestamp".to_owned(),
+                    dest: "2026-01-01T12:30:00.png".to_owned(),
+                },
+            ]
+        );
 
         let looked_up = RefCell::new(Vec::new());
         let lookup = |dest: &str| {
@@ -1166,7 +1220,11 @@ mod tests {
         let rows = render_with_images(text, false, Colors::On, 60, Some(&lookup));
         assert_eq!(
             looked_up.into_inner(),
-            vec!["out/chart.png".to_owned(), "out/missing.png".to_owned()]
+            vec![
+                "out/chart.png".to_owned(),
+                "out/missing.png".to_owned(),
+                "2026-01-01T12:30:00.png".to_owned(),
+            ]
         );
         assert_eq!(
             dump(&rows),
@@ -1177,7 +1235,19 @@ mod tests {
              {blue underlined}remote<https://example.com/pic.png>\n\n\
              other{dim} (ftp://example.com/pic.png)\n\n\
              inline{dim} (data:image/png;base64,AA==)\n\n\
+             proto{dim} (//cdn.example.com/pic.png)\n\n\
+             {dim}timestamp · missing (2026-01-01T12:30:00.png)\n\n\
+             {bold}col{}\n\
+             {dim}────────────────────────\n\
+             in table{dim} (out/table.png){}\n\n\
              {blue underlined}badge<https://example.com/ci>"
+        );
+        assert_eq!(
+            local_images("![a ![b](inner.png) c](outer.png)"),
+            [LocalImageRef {
+                alt: "a b c".to_owned(),
+                dest: "outer.png".to_owned(),
+            }]
         );
         assert_eq!(
             rows[1].hit(0),

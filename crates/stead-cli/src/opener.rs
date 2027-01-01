@@ -35,15 +35,22 @@ pub enum LocalImage {
     Unreadable(String),
 }
 
-/// Resolves a markdown image target against `cwd`, returning `None` for web addresses and other
-/// URL schemes so Stead never downloads or opens them as paths.
+/// Resolves a markdown image target against `cwd`, returning `None` for web addresses,
+/// protocol-relative URLs, and other RFC 3986 URL schemes so Stead never downloads or opens them
+/// as paths.
 pub fn resolve_local_image_path(cwd: &str, dest: &str) -> Option<PathBuf> {
     let dest = dest.trim();
-    if dest.is_empty() || dest.starts_with('#') || is_url(dest) || dest.contains("://") {
+    if dest.is_empty()
+        || dest.starts_with('#')
+        || dest.starts_with("//")
+        || is_url(dest)
+        || dest.contains("://")
+    {
         return None;
     }
     if let Some((scheme, _)) = dest.split_once(':')
         && scheme.len() > 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
         && !scheme.contains('/')
         && scheme
             .bytes()
@@ -283,8 +290,15 @@ impl Opener {
         if path.as_os_str().is_empty() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "the path is empty"));
         }
-        // A relative path starting with `-` could be read as an option by `open` or `xdg-open`.
-        if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        // Prefix `./` on relative paths so leading `-` is never parsed as an option and any `:`
+        // before `/` is never dispatched as a URL scheme by `open` or `xdg-open`.
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if path.is_relative()
+            && bytes != b"."
+            && bytes != b".."
+            && !bytes.starts_with(b"./")
+            && !bytes.starts_with(b"../")
+        {
             let mut prefixed = OsString::from("./");
             prefixed.push(path.as_os_str());
             return self.spawn_open(OpenKind::Path, &prefixed);

@@ -1450,14 +1450,26 @@ impl App {
         }
     }
 
-    /// Opens `path` in the system's viewer, or copies its path when running over SSH.
+    /// Opens `path` in the system's viewer, or copies its path when running over SSH. Relative
+    /// paths resolve against the open Thread's `cwd` (falling back to `stead`'s launch `cwd`).
     pub(crate) fn open_local_path(&mut self, path: &Path) -> Effect {
-        let shown = path.to_string_lossy().into_owned();
+        let resolved = if path.is_relative() {
+            let cwd = self
+                .thread
+                .as_ref()
+                .map(|thread| thread.id.clone())
+                .map(|id| self.thread_image_cwd(&id))
+                .unwrap_or_else(|| self.cwd.clone());
+            Path::new(&cwd).join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let shown = resolved.to_string_lossy().into_owned();
         if self.is_ssh {
             self.inform(format!("Over SSH, copied {shown}"));
             Effect::Copy(printable(&shown))
         } else {
-            Effect::OpenPath(path.to_path_buf())
+            Effect::OpenPath(resolved)
         }
     }
 
@@ -2154,7 +2166,13 @@ impl App {
             self.inform(notice.to_owned());
             return effects;
         }
-        self.refresh_local_images()
+        if let Some(thread) = &self.thread {
+            let cwd = self.thread_image_cwd(&thread.id);
+            if cwd != thread.image_cwd {
+                return self.refresh_local_images();
+            }
+        }
+        Vec::new()
     }
 
     /// The Project of the open Thread, or All Projects.

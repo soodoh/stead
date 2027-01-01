@@ -1,4 +1,5 @@
-//! One-line rows for image and file Attachments in sent messages, tool calls and markdown.
+//! One-line rows for Attachments and local markdown images in sent messages, tool calls and
+//! assistant messages.
 
 use std::path::PathBuf;
 

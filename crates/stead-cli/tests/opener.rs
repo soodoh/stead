@@ -5,11 +5,13 @@ mod common;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{Scratch, wait_for, write_script};
 use stead_cli::config::LoadedConfig;
-use stead_cli::opener::{OpenKind, Opener, RaiseCommand, is_ssh_env, plan_raise};
+use stead_cli::opener::{
+    OpenKind, Opener, RaiseCommand, is_ssh_env, plan_raise, resolve_local_image_path,
+};
 
 const URL: &str = "https://github.com/soodoh/stead/pull/57?a=1&b=$(date)";
 
@@ -220,9 +222,54 @@ fn open_path_passes_paths_verbatim_and_guards_leading_dashes() {
     assert_eq!(got, Some(format!("1\n{}\n", weird.display())));
     fs::remove_file(scratch.root.join("open.got")).unwrap();
 
-    opener.open_path(Path::new("-chart.png")).unwrap();
-    let got = wait_for(|| fs::read_to_string(scratch.root.join("open.got")).ok());
-    assert_eq!(got, Some("1\n./-chart.png\n".to_owned()));
+    for (input, expected) in [
+        ("-chart.png", "./-chart.png"),
+        ("shot:1.png", "./shot:1.png"),
+        ("ssh://host", "./ssh://host"),
+        ("https://evil.example", "./https://evil.example"),
+        ("mailto:x@y", "./mailto:x@y"),
+        ("out/chart.png", "./out/chart.png"),
+        ("./already.png", "./already.png"),
+        ("../parent.png", "../parent.png"),
+        (".", "."),
+        ("..", ".."),
+    ] {
+        opener.open_path(Path::new(input)).unwrap();
+        let got = wait_for(|| fs::read_to_string(scratch.root.join("open.got")).ok());
+        assert_eq!(got, Some(format!("1\n{expected}\n")), "{input}");
+        fs::remove_file(scratch.root.join("open.got")).unwrap();
+    }
+}
+
+#[test]
+fn resolve_local_image_path_handles_timestamps_and_url_schemes() {
+    for (dest, expected) in [
+        (
+            "2026-01-01T12:30:00.png",
+            Some("/work/2026-01-01T12:30:00.png"),
+        ),
+        ("12:30.png", Some("/work/12:30.png")),
+        ("out/shot:1.png", Some("/work/out/shot:1.png")),
+        (
+            "/abs/2026-01-01T12:30:00.png",
+            Some("/abs/2026-01-01T12:30:00.png"),
+        ),
+        ("//cdn.example.com/pic.png", None),
+        ("https://example.com/pic.png", None),
+        ("http://example.com/pic.png", None),
+        ("ftp://example.com/pic.png", None),
+        ("file:///tmp/pic.png", None),
+        ("data:image/png;base64,AA==", None),
+        ("mailto:a@b.com", None),
+        ("#section", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            resolve_local_image_path("/work", dest),
+            expected.map(PathBuf::from),
+            "{dest}"
+        );
+    }
 }
 
 #[test]

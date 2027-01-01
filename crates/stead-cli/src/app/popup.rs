@@ -871,6 +871,7 @@ impl App {
     pub(super) fn close_popup(&mut self) {
         self.command_palette.reset();
         self.picker_environment = None;
+        self.picked_files.clear();
         self.popup = None;
         self.pending = Default::default();
     }

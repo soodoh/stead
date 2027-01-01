@@ -15,7 +15,6 @@ use stead_protocol::thread_log::{
     HandoffReason, Item, ItemId, ItemKind, Items, Origin, ProfileSwitch, ThreadId, ThreadRelation,
     ToolKind, TurnId, TurnOutcome,
 };
-use unicode_width::UnicodeWidthChar;
 
 use super::folding::{
     Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, is_done,
@@ -26,7 +25,7 @@ use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, notice, plain};
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
-use super::{GUTTER, cards, gutter, markdown, match_style};
+use super::{GUTTER, attachment, cards, gutter, markdown, match_style};
 use crate::app::{Hit, OpenableFile, ThreadStatus, ViewState, approval_keys};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
@@ -271,47 +270,61 @@ pub(crate) fn openable_files(view: &ViewState<'_>, id: &BlockId) -> Vec<Openable
     if id.level != Level::Item {
         return Vec::new();
     }
-    let conversation = Conversation::new(view, Size::new(u16::MAX, 0));
+    let conversation = Conversation::new(view, Size::default());
     let Some(at) = conversation.find(id) else {
         return Vec::new();
     };
     let block = &conversation.layout.blocks[at];
-    if conversation.items[block.at].rewound_by.is_some() || block.open() == Some(false) {
+    let item = &conversation.items[block.at];
+    if item.rewound_by.is_some() || block.open() == Some(false) {
         return Vec::new();
     }
-    let (_, rows) = conversation.block(at, Colors::Off);
-    rows.into_iter()
-        .flat_map(|row| {
-            let line = row.line;
-            row.clicks.into_iter().filter_map(move |(columns, hit)| {
-                let Hit::OpenFile(target) = hit else {
-                    return None;
-                };
-                Some(OpenableFile {
-                    label: columns_text(&line, columns),
-                    target,
+    let rows = match &item.kind {
+        ItemKind::UserMessage { attachments, .. } => {
+            let mut image_number = 0;
+            attachments
+                .iter()
+                .map(|attachment| {
+                    attachment::message_row(attachment, &mut image_number, usize::MAX)
                 })
-            })
+                .collect::<Vec<_>>()
+        }
+        ItemKind::ToolCall { attachments, .. } => attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| attachment::tool_row(attachment, index + 1, usize::MAX))
+            .collect(),
+        ItemKind::AssistantMessage { text } => {
+            let all = view.folds.found.contains(&item.id) || view.folds.is_held(&item.id);
+            let (text, _) = conversation.so_far(item, text, all);
+            markdown::local_images(text)
+                .into_iter()
+                .map(|image| {
+                    let found = view
+                        .local_image(&image.dest)
+                        .cloned()
+                        .unwrap_or(LocalImage::Missing);
+                    attachment::local_image_row(&image.alt, &image.dest, &found, usize::MAX)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let target = row.clicks.into_iter().find_map(|(_, hit)| match hit {
+                Hit::OpenFile(target) => Some(target),
+                _ => None,
+            })?;
+            let label: String = row
+                .line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            Some(OpenableFile { label, target })
         })
         .collect()
-}
-
-fn columns_text(line: &Line<'_>, columns: Range<usize>) -> String {
-    let mut out = String::new();
-    let mut at = 0usize;
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if at >= columns.start && at < columns.end {
-                out.push(ch);
-            }
-            at += width;
-            if at >= columns.end {
-                return out;
-            }
-        }
-    }
-    out
 }
 
 /// The outermost folded block that hides `item`, or some of what it says, with the items in it.

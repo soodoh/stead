@@ -1402,3 +1402,138 @@ fn opening_over_ssh_copies_path_and_announces_it() {
     assert_eq!(driver.copied(), [expected.as_str()]);
     assert_shows(&driver, "Over SSH, copied ");
 }
+
+#[test]
+fn relative_attachment_path_resolves_against_thread_cwd() {
+    let launch_cwd = "/work/repo";
+    let thread_cwd = "/work/repo-wt-1";
+    let setup = |attachments: Value| {
+        let steady = FakeSteady::new();
+        steady.upsert_index_record(
+            "project",
+            "repo",
+            json!({ "path": launch_cwd, "title": "repo" }),
+        );
+        steady.upsert_index_record(
+            "thread",
+            THREAD,
+            json!({
+                "cwd": thread_cwd,
+                "title": "Work",
+                "profile": "claude",
+                "project_id": "repo",
+                "updated_at": "2026-12-24T11:00:00.000Z",
+            }),
+        );
+        let mut log = Log::new(&steady);
+        let mut message = user("m1", "Files");
+        message["item"]["attachments"] = attachments;
+        log.append([read(message)]);
+        steady
+    };
+
+    let steady = setup(json!([
+        { "type": "path", "path": "docs/diagram.png" },
+        { "type": "path", "path": "ssh://host" },
+    ]));
+    let mut driver = AppDriver::new(SteadTui::new(launch_cwd), steady.client());
+    driver.wait_for(is_snapshot);
+
+    // Bubble keeps the original relative display text.
+    assert_shows(&driver, "docs/diagram.png");
+    assert_shows(&driver, "ssh://host");
+
+    click_on(&mut driver, "docs/diagram.png");
+    click_on(&mut driver, "ssh://host");
+    driver.open_file(FileTarget::Path(PathBuf::from("rel.log")));
+    assert_eq!(
+        driver.opened_paths(),
+        [
+            PathBuf::from("/work/repo-wt-1/docs/diagram.png"),
+            PathBuf::from("/work/repo-wt-1/ssh://host"),
+            PathBuf::from("/work/repo-wt-1/rel.log"),
+        ]
+    );
+
+    // Over SSH, copies the Thread-qualified path rather than the unresolved relative path.
+    let steady = setup(json!([{ "type": "path", "path": "docs/diagram.png" }]));
+    let mut driver = AppDriver::new(SteadTui::new(launch_cwd).over_ssh(), steady.client());
+    driver.wait_for(is_snapshot);
+
+    click_on(&mut driver, "docs/diagram.png");
+    assert!(driver.opened_paths().is_empty());
+    assert_eq!(driver.copied(), ["/work/repo-wt-1/docs/diagram.png"]);
+    assert_shows(&driver, "Over SSH, copied /work/repo-wt-1/docs/diagram.png");
+}
+
+#[test]
+fn streamed_reference_markdown_images_and_stale_cache_refresh() {
+    let scratch = Scratch::new("stream-ref-img");
+    let out = scratch.root.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let chart = out.join("chart.png");
+    let shot = scratch.root.join("2026-01-01T12:30:00.png");
+    let shot_bytes = png_header(100, 50);
+    fs::write(&shot, &shot_bytes).unwrap();
+    let cwd = scratch.root.to_str().unwrap();
+
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([]);
+    answer(&steady, vec![a_thread(THREAD, cwd, Some("Charts"))]);
+    let mut driver = AppDriver::new(SteadTui::new(cwd), steady.client());
+    driver.wait_for(is_snapshot);
+
+    // Turn 1: reference-style image with definition on the last line and no trailing newline.
+    let append = |id: &str, chunk: &str| patch(id, json!({ "type": "append_text", "text": chunk }));
+    log.stream(
+        &mut driver,
+        [
+            started(),
+            text("a1", "assistant_message", ""),
+            append("a1", "![chart][c]\n\n"),
+            append("a1", "[c]: out/chart.png"),
+            completed("f1"),
+        ],
+    );
+    assert_shows(&driver, "chart · missing (out/chart.png)");
+
+    // Turn 2: create the file, stream a reference image ending in `\n` (no `)`).
+    let bytes = png_header(320, 200);
+    let size = bytes.len();
+    fs::write(&chart, &bytes).unwrap();
+    log.stream(
+        &mut driver,
+        [
+            text("a2", "assistant_message", ""),
+            append("a2", "![chart][c]\n\n[c]: out/chart.png\n"),
+        ],
+    );
+    assert_shows(&driver, &format!("chart · PNG · 320×200 · {size} B"));
+
+    // Turn 3: overwrite the file with new dimensions and reference it in a new message, plus a
+    // digit-leading colon timestamp filename.
+    let updated = png_header(640, 480);
+    let updated_size = updated.len();
+    fs::write(&chart, &updated).unwrap();
+    log.stream(
+        &mut driver,
+        [
+            text("a3", "assistant_message", ""),
+            append(
+                "a3",
+                "![chart](out/chart.png)\n\n![shot](2026-01-01T12:30:00.png)",
+            ),
+        ],
+    );
+    assert_shows(
+        &driver,
+        &format!("chart · PNG · 640×480 · {updated_size} B"),
+    );
+    let expected_shot = format!("shot · PNG · 100×50 · {} B", shot_bytes.len());
+    assert_shows(&driver, &expected_shot);
+
+    // Clicking the timestamp filename opens it as a local file.
+    click_on(&mut driver, &expected_shot);
+    assert_eq!(driver.opened_paths(), [shot]);
+}
