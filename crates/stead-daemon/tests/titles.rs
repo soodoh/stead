@@ -1953,3 +1953,107 @@ fn rewind_clears_in_flight_refine_so_stale_result_is_dropped() {
         assert_eq!(final_state.checked_count, 3, "{label}");
     }
 }
+
+#[test]
+fn one_shot_title_generation_isolates_ambient_home_var() {
+    let test_name = "one_shot_title_generation_isolates_ambient_home_var";
+    if !common::in_ambient_harness_env(test_name) {
+        return;
+    }
+    assert_eq!(
+        std::env::var("CLAUDE_CONFIG_DIR").as_deref(),
+        Ok("/ambient/claude")
+    );
+
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo"));
+    let other_dir = home.root().join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let _claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("ok")));
+
+    let default_seen = home.root().join("default-gen.env");
+    let custom_seen = home.root().join("custom-gen.env");
+    let custom_claude_home = home.root().join("custom-claude");
+    let default_bin = home.root().join("default-gen/claude");
+    let custom_bin = home.root().join("custom-gen/claude");
+    fs::create_dir_all(default_bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+    write_script(
+        &default_bin,
+        &format!(
+            r#"PATH=/usr/bin:/bin
+printf '%s\n' "${{CLAUDE_CONFIG_DIR-unset}}" > '{seen}.part'
+mv '{seen}.part' '{seen}'
+printf '{{"type":"result","subtype":"success","is_error":false,"result":"Default gen title"}}\n'"#,
+            seen = default_seen.display(),
+        ),
+    );
+    write_script(
+        &custom_bin,
+        &format!(
+            r#"PATH=/usr/bin:/bin
+printf '%s\n' "${{CLAUDE_CONFIG_DIR-unset}}" > '{seen}.part'
+mv '{seen}.part' '{seen}'
+printf '{{"type":"result","subtype":"success","is_error":false,"result":"Custom gen title"}}\n'"#,
+            seen = custom_seen.display(),
+        ),
+    );
+    home.configure(&format!(
+        r#"
+text_generation = {{ profile = "default-gen", model = "haiku" }}
+
+[profiles.default-gen]
+harness = "claude"
+binary_path = "{default_bin}"
+
+[profiles.custom-gen]
+harness = "claude"
+binary_path = "{custom_bin}"
+home = "{custom_home}"
+
+[projects."{repo}".text_generation]
+profile = "custom-gen"
+model = "haiku"
+"#,
+        default_bin = default_bin.display(),
+        custom_bin = custom_bin.display(),
+        custom_home = custom_claude_home.display(),
+        repo = repo.display(),
+    ));
+
+    let _steady = home.start(Options {
+        text_generation_timeout: Duration::from_secs(3),
+        ..base_options(&home)
+    });
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    add_project(&client, &repo);
+
+    let default_thread = create_thread(&client, &other_dir, None, None, None);
+    let default_follower = Follower::follow(client, default_thread.id.clone());
+    default_follower.send("Check default title env");
+    default_follower.wait_for_turns(1);
+    wait_for_title(
+        &default_follower.client,
+        index,
+        &default_thread.id,
+        "Default gen title",
+    );
+    assert_eq!(fs::read_to_string(&default_seen).unwrap(), "unset\n");
+
+    let custom_thread = create_thread(&default_follower.client, &repo, None, None, None);
+    let (client2, _) = home.connect();
+    let custom_follower = Follower::follow(client2, custom_thread.id.clone());
+    custom_follower.send("Check custom title env");
+    custom_follower.wait_for_turns(1);
+    wait_for_title(
+        &default_follower.client,
+        index,
+        &custom_thread.id,
+        "Custom gen title",
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_seen).unwrap(),
+        format!("{}\n", custom_claude_home.display())
+    );
+}

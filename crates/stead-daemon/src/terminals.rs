@@ -1385,6 +1385,7 @@ impl Terminals {
             command: TerminalCommand::Exec {
                 program: launch.binary,
                 args: launch.args,
+                env_remove: launch.env_remove,
                 env: launch.env,
             },
             ephemeral: true,
@@ -1642,8 +1643,16 @@ impl Terminals {
             .map(|guard| guard.path().to_path_buf());
 
         let initial_palette = self.inner.palettes().current();
+        let oom_score_adj = self
+            .inner
+            .context
+            .profiles
+            .settings
+            .current()
+            .get::<HarnessSettings>()
+            .oom_score_adj;
         let spawn_spec = build_spawn_spec(
-            &self.inner.context,
+            oom_score_adj,
             SpawnLaunch {
                 shell,
                 terminal_id: &terminal_id,
@@ -2079,8 +2088,16 @@ impl Terminals {
         }
 
         let initial_palette = self.inner.palettes().current();
+        let oom_score_adj = self
+            .inner
+            .context
+            .profiles
+            .settings
+            .current()
+            .get::<HarnessSettings>()
+            .oom_score_adj;
         let spawn_spec = build_spawn_spec(
-            &self.inner.context,
+            oom_score_adj,
             SpawnLaunch {
                 shell: current_shell(&self.inner.context),
                 terminal_id,
@@ -2629,25 +2646,33 @@ fn spawning_holder(id: &HolderId, terminal_id: &TerminalId, paths: &HolderPaths)
     }
 }
 
-fn build_spawn_spec(context: &Context, launch: SpawnLaunch<'_>) -> SpawnSpec {
-    let settings = context.profiles.settings.current();
-    let oom_score_adj = settings.get::<HarnessSettings>().oom_score_adj;
+fn build_spawn_spec(oom_score_adj: u16, launch: SpawnLaunch<'_>) -> SpawnSpec {
     let shell = launch.shell;
-    let (binary, args, extra_env) = match launch.command {
-        TerminalCommand::Shell => (shell, Vec::new(), BTreeMap::new()),
+    let (binary, args, extra_env_remove, extra_env) = match launch.command {
+        TerminalCommand::Shell => (shell, Vec::new(), &[][..], BTreeMap::new()),
         TerminalCommand::ShellCommand { command } => (
             shell,
             vec!["-lc".to_owned(), command.clone()],
+            &[][..],
             BTreeMap::new(),
         ),
-        TerminalCommand::Exec { program, args, env } => {
-            (program.clone(), args.clone(), env.clone())
-        }
+        TerminalCommand::Exec {
+            program,
+            args,
+            env_remove,
+            env,
+        } => (
+            program.clone(),
+            args.clone(),
+            env_remove.as_slice(),
+            env.clone(),
+        ),
     };
     let (env_remove, env) = terminal_environment(
         launch.terminal_id,
         launch.project_id,
         launch.thread_id,
+        extra_env_remove,
         &extra_env,
     );
     let mut spec = SpawnSpec::new(binary, launch.cwd)
@@ -2779,5 +2804,95 @@ mod tests {
         retry.schedule_next(now);
         assert_eq!(retry.backoff, END_RETRY_MAX);
         assert_eq!(retry.next_attempt, now + END_RETRY_MAX);
+    }
+
+    #[test]
+    fn build_spawn_spec_propagates_exec_env_remove_and_leaves_shells_alone() {
+        let terminal_id = TerminalId::new("term-1");
+        let cwd = PathBuf::from("/repo");
+        let exec = TerminalCommand::Exec {
+            program: PathBuf::from("pi"),
+            args: vec!["--login".to_owned()],
+            env_remove: vec![
+                "PI_CODING_AGENT_DIR".to_owned(),
+                "TMUX".to_owned(),
+                "TERM_PROGRAM".to_owned(),
+                "STEAD_TERMINAL".to_owned(),
+            ],
+            env: BTreeMap::from([("CUSTOM".to_owned(), "yes".to_owned())]),
+        };
+        let spec = build_spawn_spec(
+            0,
+            SpawnLaunch {
+                shell: PathBuf::from("/bin/sh"),
+                terminal_id: &terminal_id,
+                project_id: Some("proj-1"),
+                thread_id: None,
+                cwd: &cwd,
+                command: &exec,
+                size: TerminalSize {
+                    columns: std::num::NonZeroU16::new(80).unwrap(),
+                    rows: std::num::NonZeroU16::new(24).unwrap(),
+                },
+                palette: None,
+            },
+        );
+        assert_eq!(
+            spec.env_remove
+                .iter()
+                .filter(|key| key.as_str() == "PI_CODING_AGENT_DIR")
+                .count(),
+            1
+        );
+        assert_eq!(
+            spec.env_remove
+                .iter()
+                .filter(|key| key.as_str() == "TMUX")
+                .count(),
+            1
+        );
+        assert_eq!(
+            spec.env.get("TERM_PROGRAM").map(String::as_str),
+            Some("stead")
+        );
+        assert_eq!(
+            spec.env.get("STEAD_TERMINAL").map(String::as_str),
+            Some("term-1")
+        );
+        assert_eq!(
+            spec.env.get("STEAD_PROJECT").map(String::as_str),
+            Some("proj-1")
+        );
+        assert_eq!(spec.env.get("CUSTOM").map(String::as_str), Some("yes"));
+
+        for command in [
+            TerminalCommand::Shell,
+            TerminalCommand::ShellCommand {
+                command: "echo hi".to_owned(),
+            },
+        ] {
+            let shell_spec = build_spawn_spec(
+                0,
+                SpawnLaunch {
+                    shell: PathBuf::from("/bin/sh"),
+                    terminal_id: &terminal_id,
+                    project_id: None,
+                    thread_id: None,
+                    cwd: &cwd,
+                    command: &command,
+                    size: TerminalSize {
+                        columns: std::num::NonZeroU16::new(80).unwrap(),
+                        rows: std::num::NonZeroU16::new(24).unwrap(),
+                    },
+                    palette: None,
+                },
+            );
+            assert!(
+                !shell_spec
+                    .env_remove
+                    .iter()
+                    .any(|k| k == "PI_CODING_AGENT_DIR")
+            );
+        }
     }
 }

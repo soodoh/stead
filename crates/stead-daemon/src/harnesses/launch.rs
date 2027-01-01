@@ -849,13 +849,16 @@ fn ensure_home_files(home_dir: Option<&Path>, home_files: &[HomeFile]) -> Result
     write_home_files(home_dir, home_files)
 }
 
-/// Builds a direct [`std::process::Command`] for a non-holder Harness launch (such as version or
-/// usage probes). Writes any `home_files` atomically into `home_dir`, removes
-/// [`crate::MULTIPLEXER_ENV_VARS`], sets non-empty `HOME` and `PATH` from `variables`, and applies
-/// `spec.env`. Direct probes do not take a `state_dir`, so `spec.state_files` is ignored.
+/// Builds a direct [`std::process::Command`] for a non-holder Harness launch (such as version,
+/// model-list, or usage probes). Writes any `home_files` atomically into `home_dir`, removes
+/// [`crate::MULTIPLEXER_ENV_VARS`], sets non-empty `HOME` and `PATH` from `variables`, applies
+/// `spec.env`, and isolates `home_var` identically to [`spawn_spec`] (forwarding non-empty `OsStr`
+/// values directly from `variables`, or removing `home_var` when neither `spec.env` nor `variables`
+/// supplies one). Direct probes do not take a `state_dir`, so `spec.state_files` is ignored.
 pub(crate) fn direct_command(
     spec: &LaunchSpec,
     home_dir: Option<&Path>,
+    home_var: Option<&str>,
     variables: &Variables,
 ) -> Result<std::process::Command, LaunchError> {
     let LaunchSpec {
@@ -881,11 +884,47 @@ pub(crate) fn direct_command(
         }
     }
     command.envs(env);
+    if let Some(var) = home_var
+        && !env.contains_key(var)
+    {
+        match variables(var).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                command.env(var, value);
+            }
+            None => {
+                command.env_remove(var);
+            }
+        }
+    }
     Ok(command)
 }
 
-fn home_variable(harness: &Harness) -> Option<&'static str> {
+pub(crate) fn home_variable(harness: &Harness) -> Option<&'static str> {
     harness.home.as_ref().and_then(|home| home.variable)
+}
+
+/// Applies the `home_var` isolation rule to a [`SpawnSpec`] after `spec.env` has been inserted.
+///
+/// When `home_var` is `Some(var)` and `spawn.env` does not already contain `var` (including an
+/// explicit empty string), forwards a non-empty UTF-8 value from `variables`, leaves non-UTF-8
+/// values to be inherited verbatim, and otherwise adds `var` to `spawn.env_remove`.
+pub(crate) fn apply_spawn_home_var(
+    spawn: &mut SpawnSpec,
+    home_var: Option<&str>,
+    variables: &Variables,
+) {
+    if let Some(var) = home_var
+        && !spawn.env.contains_key(var)
+    {
+        match variables(var).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                if let Some(value) = value.to_str() {
+                    spawn.env.insert(var.to_owned(), value.to_owned());
+                }
+            }
+            None => spawn.env_remove.push(var.to_owned()),
+        }
+    }
 }
 
 /// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
@@ -921,18 +960,7 @@ fn spawn_spec(
     {
         spawn.env.entry("HOME".to_owned()).or_insert(home);
     }
-    if let Some(var) = home_var
-        && !spawn.env.contains_key(var)
-    {
-        match variables(var).filter(|value| !value.is_empty()) {
-            Some(value) => {
-                if let Some(value) = value.to_str() {
-                    spawn.env.insert(var.to_owned(), value.to_owned());
-                }
-            }
-            None => spawn.env_remove.push(var.to_owned()),
-        }
-    }
+    apply_spawn_home_var(&mut spawn, home_var, variables);
     Ok(spawn)
 }
 
@@ -1085,7 +1113,7 @@ mod tests {
             "PATH" => Some("/vars/bin".into()),
             _ => None,
         });
-        let mut command = direct_command(&launch, None, &vars).expect("build direct command");
+        let mut command = direct_command(&launch, None, None, &vars).expect("build direct command");
         assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -1130,12 +1158,12 @@ mod tests {
             _ => None,
         });
         let plain = LaunchSpec::new("agy", "/repo");
-        let plain_envs = env_map(&direct_command(&plain, None, &empty_vars).expect("plain"));
+        let plain_envs = env_map(&direct_command(&plain, None, None, &empty_vars).expect("plain"));
         assert!(!plain_envs.contains_key("HOME"));
         assert!(!plain_envs.contains_key("PATH"));
 
         // Non-empty HOME/PATH values from `variables` are forwarded when `spec.env` omits them.
-        let vars_envs = env_map(&direct_command(&plain, None, &vars).expect("vars"));
+        let vars_envs = env_map(&direct_command(&plain, None, None, &vars).expect("vars"));
         assert_eq!(vars_envs.get("HOME"), Some(&Some("/user/home".into())));
         assert_eq!(vars_envs.get("PATH"), Some(&Some("/vars/bin".into())));
 
@@ -1143,6 +1171,82 @@ mod tests {
         // and the configured environment reaches the child process.
         let status = command.spawn().expect("spawn sh").wait().expect("wait sh");
         assert!(status.success(), "child check failed: {status}");
+    }
+
+    #[test]
+    fn direct_command_isolates_home_var_matching_spawn_spec() {
+        let env_map = |cmd: &std::process::Command| -> BTreeMap<_, _> {
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
+                .collect()
+        };
+
+        // Unset `home_var` in `variables` removes it.
+        let empty = empty_variables();
+        let plain = LaunchSpec::new("claude", "/repo");
+        let envs = env_map(
+            &direct_command(&plain, None, Some("CLAUDE_CONFIG_DIR"), &empty).expect("unset"),
+        );
+        assert_eq!(envs.get("CLAUDE_CONFIG_DIR"), Some(&None));
+
+        // `home_var = None` removes nothing extra.
+        let envs = env_map(&direct_command(&plain, None, None, &empty).expect("none"));
+        assert!(!envs.contains_key("CLAUDE_CONFIG_DIR"));
+
+        // Explicit `spec.env` override (including empty string) wins without removal.
+        let vars: Variables = std::sync::Arc::new(|name| match name {
+            "CLAUDE_CONFIG_DIR" => Some("/host/claude".into()),
+            _ => None,
+        });
+        let mut overridden = LaunchSpec::new("claude", "/repo");
+        overridden
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
+        let envs = env_map(
+            &direct_command(&overridden, None, Some("CLAUDE_CONFIG_DIR"), &vars)
+                .expect("overridden"),
+        );
+        assert_eq!(
+            envs.get("CLAUDE_CONFIG_DIR"),
+            Some(&Some("/custom/claude".into()))
+        );
+
+        let mut cleared = LaunchSpec::new("claude", "/repo");
+        cleared
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        let envs = env_map(
+            &direct_command(&cleared, None, Some("CLAUDE_CONFIG_DIR"), &vars).expect("cleared"),
+        );
+        assert_eq!(envs.get("CLAUDE_CONFIG_DIR"), Some(&Some("".into())));
+
+        // Non-empty `home_var` in `variables` (including non-UTF-8 OsStr) is forwarded directly.
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = std::ffi::OsString::from_vec(vec![0x2f, 0xff]);
+        let non_utf8_expected = non_utf8.clone();
+        let host_vars: Variables = std::sync::Arc::new(move |name| match name {
+            "PI_CODING_AGENT_DIR" => Some(non_utf8.clone()),
+            _ => None,
+        });
+        let envs = env_map(
+            &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &host_vars)
+                .expect("non-utf8 forwarded"),
+        );
+        assert_eq!(
+            envs.get("PI_CODING_AGENT_DIR"),
+            Some(&Some(non_utf8_expected))
+        );
+
+        // Empty `home_var` in `variables` is removed.
+        let blank_vars: Variables = std::sync::Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some("".into()),
+            _ => None,
+        });
+        let envs = env_map(
+            &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &blank_vars)
+                .expect("blank removed"),
+        );
+        assert_eq!(envs.get("PI_CODING_AGENT_DIR"), Some(&None));
     }
 
     #[test]
@@ -1159,10 +1263,10 @@ mod tests {
             .with_mode(0o600),
         );
 
-        let err = direct_command(&launch, None, &vars).expect_err("home_files need home_dir");
+        let err = direct_command(&launch, None, None, &vars).expect_err("home_files need home_dir");
         assert!(matches!(err, LaunchError::InvalidRequest(_)));
 
-        let _command = direct_command(&launch, Some(home), &vars).expect("write home_files");
+        let _command = direct_command(&launch, Some(home), None, &vars).expect("write home_files");
         let target = home.join("antigravity-cli/settings.json");
         let contents: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(contents["auth"]["type"], "oauth-personal");

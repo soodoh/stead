@@ -16,7 +16,7 @@ use stead_harness::launch::{ProbeKind, ProbeLaunchRequest, ProbeReport};
 use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo};
 
 use crate::harnesses::adapter::{self, HarnessAdapter};
-use crate::harnesses::direct_command;
+use crate::harnesses::{direct_command, home_variable};
 use crate::profile::{HarnessProfile, ProfileError, ProfileSource, Profiles, Variables};
 use crate::projects::git;
 use crate::upgrade::Upgrader;
@@ -53,7 +53,10 @@ pub fn list(
     for (_, on_path, its_profiles) in &harnesses {
         let lookups = iter::once(on_path).chain(its_profiles.iter().map(|(_, lookup)| lookup));
         for probe in lookups.filter_map(BinaryLookup::probe) {
-            if !probes.iter().any(|other| other.spec == probe.spec) {
+            if !probes
+                .iter()
+                .any(|other| other.spec == probe.spec && other.home_var == probe.home_var)
+            {
                 probes.push(probe);
             }
         }
@@ -171,7 +174,9 @@ impl BinaryLookup {
             Self::Found { path, probe } => {
                 let version = probe.as_ref().and_then(|probe| {
                     let mut answers = versions.iter();
-                    answers.find(|answer| *answer.spec == probe.spec)
+                    answers.find(|answer| {
+                        answer.probe.spec == probe.spec && answer.probe.home_var == probe.home_var
+                    })
                 });
                 let version = version.map(|answer| answer.version.clone());
                 HarnessBinary::Found {
@@ -189,9 +194,9 @@ impl BinaryLookup {
     }
 }
 
-/// The version that a Harness said it is when it was launched with `spec`.
+/// The version that a Harness said it is when it was launched with `probe`.
 struct Version<'a> {
-    spec: &'a LaunchSpec,
+    probe: &'a Probe,
     version: String,
 }
 
@@ -213,7 +218,7 @@ fn ask_all<'a>(
         let answers = asking.into_iter().filter_map(|(probe, answer)| {
             let spec = &probe.spec;
             match answer.join() {
-                Ok(Ok(version)) => Some(Version { spec, version }),
+                Ok(Ok(version)) => Some(Version { probe, version }),
                 Ok(Err(error)) => {
                     let binary = spec.binary.display();
                     tracing::debug!(%binary, %error, "a Harness didn't say its version");
@@ -234,6 +239,7 @@ struct Probe {
     adapter: HarnessAdapter,
     spec: LaunchSpec,
     home_dir: Option<PathBuf>,
+    home_var: Option<&'static str>,
 }
 
 impl Probe {
@@ -259,6 +265,7 @@ impl Probe {
             adapter,
             spec,
             home_dir,
+            home_var: home_variable(profile.harness),
         })
     }
 
@@ -269,7 +276,7 @@ impl Probe {
         is_stopping: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         let spec = &self.spec;
-        let command = direct_command(spec, self.home_dir.as_deref(), variables)
+        let command = direct_command(spec, self.home_dir.as_deref(), self.home_var, variables)
             .map_err(|error| error.to_string())?;
         let stdout = git::run_cancellable(
             command,
