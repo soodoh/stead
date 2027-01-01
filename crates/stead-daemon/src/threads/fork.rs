@@ -147,7 +147,8 @@ pub fn fork(
         }
         _ => false,
     };
-    let inherit_instructions_fp = native_plan.is_some() && !cut_before_compaction;
+    let inherit_instructions_fp =
+        native_plan.is_some() && parent_instructions_fp.is_some() && !cut_before_compaction;
     if inherit_instructions_fp && let Some(fingerprint) = parent_instructions_fp.as_deref() {
         harness_sessions::set_instructions_fingerprint(tx, &thread.id, Some(fingerprint))?;
     }
@@ -167,6 +168,14 @@ pub fn fork(
     let keep_anchors = native_plan.is_some();
     let mut open_turn: Option<TurnId> = None;
     let mut last_copied_seq = 0_u64;
+    let pre_compaction_item_ids = match (inherit_instructions_fp, parent_compacted_at_seq) {
+        (true, Some(parent_cseq)) => Some(thread_log::created_item_ids_up_to(
+            tx,
+            parent_id,
+            parent_cseq,
+        )?),
+        _ => None,
+    };
     let mut copied_compacted_at_seq: Option<u64> = None;
     let mut copied_prompt_instructions: Option<PromptInstructions> = None;
     let mut kept_turn_work: std::collections::BTreeSet<TurnId> = std::collections::BTreeSet::new();
@@ -247,11 +256,9 @@ pub fn fork(
                 body: EntryBody::Create { item: copied },
             },
         )?;
-        if inherit_instructions_fp
-            && orig.session_index == fork_session_index
-            && let Some(parent_cseq) = parent_compacted_at_seq
-            && thread_log::created_seq(tx, parent_id, &orig.id)?
-                .is_some_and(|seq| seq <= parent_cseq)
+        if orig.session_index == fork_session_index
+            && let Some(pre_compaction) = &pre_compaction_item_ids
+            && pre_compaction.contains(&orig.id)
         {
             copied_compacted_at_seq = Some(entry.seq);
         }

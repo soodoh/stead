@@ -247,7 +247,8 @@ fn repair_last_anchor(
         if !state.is_between_turns(&waiting) {
             return Ok(());
         }
-        harness_sessions::set_last_anchor(tx, &thread_id, &repaired)
+        harness_sessions::set_last_anchor(tx, &thread_id, &repaired)?;
+        harness_sessions::set_instructions_fingerprint(tx, &thread_id, None)
     })
 }
 
