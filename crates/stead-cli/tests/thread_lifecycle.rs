@@ -1956,6 +1956,30 @@ fn command_palette_executes_thread_lifecycle_actions() {
     wait_result(&mut driver, ResponseBody::ThreadPinned);
     assert_shows(&driver, "Pinned the Thread");
 
+    steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "cwd": CWD,
+            "title": "Fix the build",
+            "profile": "claude",
+            "project_id": "stead",
+            "pinned": true,
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+
+    run_palette(&mut driver, ">Unpin Thread");
+    steady.wait_for_request(|body| {
+        *body
+            == RequestBody::ThreadUnpin {
+                thread_id: thread_id(),
+            }
+    });
+    wait_result(&mut driver, ResponseBody::ThreadUnpinned);
+    assert_shows(&driver, "Unpinned the Thread");
+
     run_palette(&mut driver, ">Regenerate title");
     steady.wait_for_request(|body| {
         *body
@@ -1972,4 +1996,252 @@ fn command_palette_executes_thread_lifecycle_actions() {
 
     run_palette(&mut driver, ">Delete Thread");
     assert_shows(&driver, "Delete the Thread permanently?");
+}
+
+#[test]
+fn empty_draft_shows_notices_alongside_setup_chips_and_keeps_hit_testing_in_sync() {
+    use ratatui::layout::Size;
+
+    let steady = FakeSteady::new();
+    steady.upsert_index_record("project", "stead", json!({ "path": CWD, "title": "stead" }));
+    let draft = "01KCRT000000000000000000N1";
+    let make_entry = |seq: u64, body: Value| -> Entry {
+        serde_json::from_value(json!({
+            "seq": seq,
+            "timestamp": "2026-12-22T10:00:00.000Z",
+            "turn_id": null,
+            "body": body,
+        }))
+        .unwrap()
+    };
+    steady.append_thread_log(
+        &ThreadId::new(draft),
+        [make_entry(
+            1,
+            notice(
+                "n1",
+                "warning",
+                "Option `fast` in threads.default_model.options isn't offered by this Harness.",
+            ),
+        )],
+    );
+    steady.upsert_index_record(
+        "thread",
+        draft,
+        json!({
+            "cwd": CWD,
+            "profile": "claude",
+            "project_id": "stead",
+            "empty": true,
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+
+    // Initial warning notice (e.g. unusable threads.default_model.options) shows with all 4 chips.
+    assert_shows(&driver, "What should we work on in stead?");
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
+    assert_shows(&driver, "profile: claude");
+    assert_shows(&driver, "model: default");
+    assert_shows(
+        &driver,
+        "! Option `fast` in threads.default_model.options isn't offered by this Harness.",
+    );
+
+    // Streaming additional Info (dropped speed on billing-account switch) and Error (Worktree
+    // setup failure) notices keeps all four chips visible alongside every notice.
+    steady.append_thread_log(
+        &ThreadId::new(draft),
+        [
+            make_entry(
+                2,
+                notice(
+                    "n2",
+                    "info",
+                    "The Harness profile `work` bills another account, so speed was dropped.",
+                ),
+            ),
+            make_entry(
+                3,
+                notice(
+                    "n3",
+                    "error",
+                    "The Worktree's setup command failed: exit status 1",
+                ),
+            ),
+        ],
+    );
+    driver.wait_for(|e| matches!(e, ClientEvent::ThreadLogEntry { cursor, .. } if cursor.seq == 3));
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
+    assert_shows(&driver, "profile: claude");
+    assert_shows(&driver, "model: default");
+    assert_shows(&driver, "! Option `fast`");
+    assert_shows(
+        &driver,
+        "i The Harness profile `work` bills another account",
+    );
+    assert_shows(
+        &driver,
+        "✗ The Worktree's setup command failed: exit status 1",
+    );
+
+    // Clicking a setup chip still hits the right chip rectangle after notices shift the layout.
+    click_on(&mut driver, "workspace: checkout");
+    assert_shows(&driver, "New worktree…");
+    driver.key(KeyCode::Esc);
+
+    // Tight height drops the static hint first and keeps heading, all 4 chips, and the newest
+    // notice visible and clickable without overflowing.
+    driver.resize(Size::new(60, 11));
+    assert_shows(&driver, "What should we work on in stead?");
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
+    assert_shows(&driver, "profile: claude");
+    assert_shows(&driver, "model: default");
+    assert_shows(&driver, "✗ The Worktree's setup command failed");
+    click_on(&mut driver, "workspace: checkout");
+    assert_shows(&driver, "New worktree…");
+    driver.key(KeyCode::Esc);
+}
+
+#[test]
+fn stale_workspace_switch_after_old_draft_starts_preserves_followup_composer() {
+    let steady = a_steady();
+    let draft_1 = "01KCRT000000000000000000S3";
+    let draft_2 = "01KCRT000000000000000000S4";
+    steady.append_thread_log(&ThreadId::new(draft_1), []);
+    steady.append_thread_log(&ThreadId::new(draft_2), []);
+    steady.upsert_index_record(
+        "thread",
+        draft_1,
+        json!({
+            "cwd": CWD,
+            "profile": "claude",
+            "project_id": "stead",
+            "empty": true,
+            "updated_at": "2026-12-24T12:00:00.000Z",
+        }),
+    );
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ViewClose { .. } => Some(Outcome::Result(ResponseBody::ViewClosed)),
+        RequestBody::ThreadCreate { cwd, .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(a_thread(draft_2, cwd, None, ThreadState::Idle)),
+            }))
+        }
+        RequestBody::ThreadSetDraft { .. } => Some(Outcome::Result(ResponseBody::ThreadDraftSet)),
+        RequestBody::ThreadDelete { .. } => Some(Outcome::Result(ResponseBody::ThreadDeleted)),
+        _ => None,
+    });
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Draft · local");
+    driver.wait_for(is_snapshot);
+
+    // Start a slow NewWorktree switch from draft_1, leaving ThreadCreated unpumped.
+    click_on(&mut driver, "workspace: checkout");
+    click_on(&mut driver, "New worktree…");
+    type_text(&mut driver, "main");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|body| matches!(body, RequestBody::ThreadCreate { .. }));
+
+    // Leave draft_1, return to draft_1, mark it started (empty: false) before ThreadCreated
+    // arrives, type a follow-up draft, then switch away to `Fix the build`.
+    click_on(&mut driver, "Fix the build");
+    click_on(&mut driver, "Draft · local");
+    driver.client_event(ClientEvent::EnvironmentIndexChange {
+        subscription_id: 1,
+        cursor: Cursor {
+            epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+            seq: 999,
+        },
+        change: stead_protocol::environment_index::IndexChange::Upsert {
+            record: IndexRecord {
+                kind: "thread".to_owned(),
+                key: draft_1.to_owned(),
+                value: json!({
+                    "cwd": CWD,
+                    "title": "Started draft",
+                    "profile": "claude",
+                    "project_id": "stead",
+                    "empty": false,
+                    "updated_at": "2026-12-24T12:01:00.000Z",
+                }),
+            },
+        },
+    });
+    type_text(&mut driver, "follow-up on started thread");
+    click_on(&mut driver, "Fix the build");
+
+    // Deliver ThreadCreated(draft_2) while `Fix the build` is open.
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "The new Thread is in the sidebar");
+    assert_hides(&driver, "Updated workspace");
+    assert!(
+        !asked(&steady).iter().any(|body| {
+            matches!(
+                body,
+                RequestBody::ThreadDelete { thread_id, .. } if thread_id.as_str() == draft_1
+            )
+        }),
+        "started Thread must not be deleted by a stale workspace switch"
+    );
+
+    // draft_1 kept its follow-up composer text, and draft_2 did not steal it.
+    click_on(&mut driver, "Started draft");
+    assert_shows(&driver, "follow-up on started thread");
+    click_on(&mut driver, "Draft · local");
+    assert_hides(&driver, "follow-up on started thread");
+}
+
+#[test]
+fn empty_project_path_does_not_list_checkout_threads_as_worktrees() {
+    let steady = FakeSteady::new();
+    // Partial project record without `path` deserializes to path == "".
+    steady.upsert_index_record("project", "partial", json!({ "title": "partial" }));
+    let draft = "01KCRT000000000000000000P1";
+    steady.append_thread_log(&ThreadId::new(draft), []);
+    steady.upsert_index_record(
+        "thread",
+        draft,
+        json!({
+            "cwd": CWD,
+            "profile": "claude",
+            "project_id": "partial",
+            "empty": true,
+            "updated_at": "2026-12-24T12:00:00.000Z",
+        }),
+    );
+    steady.upsert_index_record(
+        "thread",
+        "other-in-partial",
+        json!({
+            "cwd": CWD,
+            "title": "Existing checkout thread",
+            "profile": "claude",
+            "project_id": "partial",
+            "updated_at": "2026-12-24T11:00:00.000Z",
+        }),
+    );
+    steady.append_thread_log(&ThreadId::new("other-in-partial"), []);
+    answer_thread_actions(&steady);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Draft · local");
+    driver.wait_for(is_snapshot);
+
+    click_on(&mut driver, "workspace: checkout");
+    assert_shows(&driver, "Checkout");
+    assert_shows(&driver, "New worktree…");
+    assert_hides(&driver, "Worktree (stead)");
 }

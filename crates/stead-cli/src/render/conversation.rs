@@ -12,8 +12,8 @@ use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use stead_protocol::thread_log::{
-    HandoffReason, Item, ItemId, ItemKind, Items, NoticeLevel, Origin, ProfileSwitch, ThreadId,
-    ThreadRelation, ToolKind, TurnId, TurnOutcome,
+    HandoffReason, Item, ItemId, ItemKind, Items, Origin, ProfileSwitch, ThreadId, ThreadRelation,
+    ToolKind, TurnId, TurnOutcome,
 };
 
 use super::folding::{
@@ -22,7 +22,7 @@ use super::folding::{
 };
 use super::highlight::Colors;
 use super::item_text::item_text;
-use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain};
+use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, notice, plain};
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown, match_style};
@@ -1043,14 +1043,7 @@ impl<'a> Conversation<'a> {
                 thread_id,
                 relation: ThreadRelation::Delegated,
             } => vec![self.thread_link("⇢", "Delegated to ", thread_id, text_width)],
-            ItemKind::Notice { level, text } => {
-                let (mark, style) = match level {
-                    NoticeLevel::Info => ("i".blue(), dim),
-                    NoticeLevel::Warning => ("!".yellow().bold(), Style::new().yellow()),
-                    NoticeLevel::Error => ("✗".red().bold(), Style::new().red()),
-                };
-                in_gutter(mark, plain(text.trim(), style, text_width))
-            }
+            ItemKind::Notice { level, text } => notice(*level, text, width),
             ItemKind::Unknown { name, .. } => {
                 let text = format!("Unknown item: {name}");
                 vec![cut(&text, dim, text_width).after(gutter_of("?".dim()))]

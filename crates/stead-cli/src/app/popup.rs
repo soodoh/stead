@@ -1470,8 +1470,7 @@ impl App {
 
     /// Opens the rename prompt for the open Thread, prefilled with its current title.
     pub(super) fn ask_thread_rename(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
         self.ask_thread_rename_for(thread_id)
@@ -1479,8 +1478,7 @@ impl App {
 
     /// Opens the rename prompt for the target Thread (selected in sidebar or open).
     pub(super) fn ask_thread_rename_selected(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.target_thread() else {
-            self.inform("No Thread is selected".to_owned());
+        let Some(thread_id) = self.require_target_thread() else {
             return Vec::new();
         };
         self.ask_thread_rename_for(thread_id)
@@ -1499,8 +1497,7 @@ impl App {
 
     /// Pins or unpins the open Thread from the Command Palette.
     fn pin_or_unpin_open_thread(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
         self.pin_or_unpin_for(thread_id)
@@ -1508,8 +1505,7 @@ impl App {
 
     /// Regenerates the open Thread's title from the Command Palette.
     fn regenerate_open_thread_title(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
         self.regenerate_title_for(thread_id)
@@ -1517,8 +1513,7 @@ impl App {
 
     /// Opens the mandatory Delete confirmation for the open Thread from the Command Palette.
     fn ask_thread_delete(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
         self.open_delete_confirm(thread_id);
@@ -1527,8 +1522,7 @@ impl App {
 
     /// Archives the open Thread, or unarchives it if it is already archived.
     pub(super) fn archive_or_unarchive_thread(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
         self.archive_or_unarchive_target(thread_id)
@@ -1536,8 +1530,7 @@ impl App {
 
     /// Opens and focuses the diff panel for the open Thread.
     pub(super) fn open_diff_from_palette(&mut self) -> Vec<Effect> {
-        if self.view().open_thread().is_none() {
-            self.inform("No Thread is open".to_owned());
+        if self.require_open_thread().is_none() {
             return Vec::new();
         }
         self.open_diff_panel().into_iter().collect()

@@ -578,10 +578,27 @@ impl App {
         }
     }
 
+    /// Returns the open Thread's id, or informs the user when none is open.
+    pub(super) fn require_open_thread(&mut self) -> Option<ThreadId> {
+        let id = self.view().open_thread().cloned();
+        if id.is_none() {
+            self.inform("No Thread is open".to_owned());
+        }
+        id
+    }
+
+    /// Returns the target Thread's id, or informs the user when none is selected.
+    pub(super) fn require_target_thread(&mut self) -> Option<ThreadId> {
+        let id = self.target_thread();
+        if id.is_none() {
+            self.inform("No Thread is selected".to_owned());
+        }
+        id
+    }
+
     /// Pins or unpins the target Thread.
     pub(super) fn pin_or_unpin_thread(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.target_thread() else {
-            self.inform("No Thread is selected".to_owned());
+        let Some(thread_id) = self.require_target_thread() else {
             return Vec::new();
         };
         self.pin_or_unpin_for(thread_id)
@@ -603,8 +620,7 @@ impl App {
 
     /// Requests regenerating the title of the target Thread.
     pub(super) fn regenerate_thread_title(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.target_thread() else {
-            self.inform("No Thread is selected".to_owned());
+        let Some(thread_id) = self.require_target_thread() else {
             return Vec::new();
         };
         self.regenerate_title_for(thread_id)
@@ -626,8 +642,7 @@ impl App {
 
     /// Archives or unarchives the target Thread (from sidebar `a`).
     pub(super) fn archive_or_unarchive_selected(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.target_thread() else {
-            self.inform("No Thread is selected".to_owned());
+        let Some(thread_id) = self.require_target_thread() else {
             return Vec::new();
         };
         self.archive_or_unarchive_target(thread_id)
@@ -657,8 +672,7 @@ impl App {
 
     /// Opens the Archive/Delete close dialog for the target Thread (`D` in sidebar).
     pub(super) fn open_close_thread_dialog(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.target_thread() else {
-            self.inform("No Thread is selected".to_owned());
+        let Some(thread_id) = self.require_target_thread() else {
             return Vec::new();
         };
         self.open_close_thread_dialog_for(thread_id)

@@ -576,7 +576,8 @@ impl App {
     }
 
     /// Records the workspace strategy on `new_thread_id`, carries over any draft written on the
-    /// old empty Draft, and deletes the replaced blank Draft unless the user returned to it.
+    /// old empty Draft, and deletes the replaced blank Draft unless the user returned to it or it
+    /// is no longer empty.
     pub(super) fn finish_workspace_switch(
         &mut self,
         switch: PendingWorkspaceSwitch,
@@ -585,18 +586,19 @@ impl App {
         self.new_thread
             .workspaces
             .insert(new_thread_id.clone(), switch.strategy);
+        let is_open = self.view().open_thread() == Some(new_thread_id);
         if self.view().open_thread() == Some(&switch.old_thread_id) {
             self.inform("The new Thread is in the sidebar".to_owned());
             return None;
-        }
-        if let Some(old_composer) = self.composers.remove(&switch.old_thread_id) {
-            super::add_before(self.composer_of(new_thread_id.clone()), old_composer);
         }
         if self
             .index
             .thread(&switch.old_thread_id)
             .is_some_and(|record| record.empty)
         {
+            if let Some(old_composer) = self.composers.remove(&switch.old_thread_id) {
+                super::add_before(self.composer_of(new_thread_id.clone()), old_composer);
+            }
             let remove_worktree = matches!(
                 self.new_thread.workspaces.get(&switch.old_thread_id),
                 Some(WorkspaceStrategy::NewWorktree { .. })
@@ -604,13 +606,21 @@ impl App {
             self.new_thread
                 .replaced_drafts
                 .insert(switch.old_thread_id.clone());
-            self.inform("Updated workspace".to_owned());
+            self.inform(if is_open {
+                "Updated workspace".to_owned()
+            } else {
+                "The new Thread is in the sidebar".to_owned()
+            });
             return Some(Effect::Request(RequestBody::ThreadDelete {
                 thread_id: switch.old_thread_id,
                 remove_worktree,
             }));
         }
-        self.inform("Updated workspace".to_owned());
+        self.inform(if is_open {
+            "Updated workspace".to_owned()
+        } else {
+            "The new Thread is in the sidebar".to_owned()
+        });
         None
     }
 

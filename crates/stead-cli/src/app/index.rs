@@ -480,6 +480,9 @@ impl Index {
         let Some(project_path) = self.project_path(project_id) else {
             return Vec::new();
         };
+        if trim_trailing_slash(&project_path).is_empty() {
+            return Vec::new();
+        }
         let mut worktrees: Vec<String> = self
             .threads
             .values()
