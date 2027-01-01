@@ -291,6 +291,35 @@ fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initi
         Ok(ProbeReport::Models { models, default_model })
             if models.len() == 6 && default_model.as_deref() == Some("claude-haiku-4-5-20251001")
     ));
+    // Claude appends a configured `opusplan`, which resolves to the same model as `sonnet`.
+    for plan in ["opusplan", "opusplan[1m]"] {
+        let mut appended = compact.clone();
+        appended["response"]["response"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .splice(
+                5..,
+                [json!({
+                    "value": plan,
+                    "resolvedModel": "claude-sonnet-5-5",
+                    "displayName": "Opus Plan Mode"
+                })],
+            );
+        let settings = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "stead-settings",
+                "response": {"applied": {"model": "claude-sonnet-5-5"}}
+            }
+        });
+        let output = format!("{appended}\n{settings}\n");
+        let report = adapter().parse_probe(ProbeKind::Models, output.as_bytes());
+        let Ok(ProbeReport::Models { default_model, .. }) = report else {
+            panic!("expected Models probe report, got {report:?}");
+        };
+        assert_eq!(default_model.as_deref(), Some(plan));
+    }
     // Unlisted `applied.model` or failed `get_settings` falls back to `default_model: None`.
     assert!(matches!(
         adapter().parse_probe(ProbeKind::Models, with_settings("claude-unknown-9").as_bytes()),

@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1525,6 +1526,83 @@ ANTHROPIC_MODEL = ""
             .as_deref(),
         Some("claude-haiku-4-5-20251001")
     );
+}
+
+#[test]
+fn a_refresh_does_not_share_the_list_of_a_read_that_started_before_it() {
+    let home = Home::new();
+    let fake = fake_harness_bin();
+    let probes = home.root().join("probes");
+    let release = home.root().join("probe-release");
+    let scenario_file = home.root().join("claude-scenario.json");
+    let write_scenario = |model_id: &str| {
+        let scenario = json!({
+            "wire": "claude",
+            "claude_code_version": "2.1.348",
+            "model": model_id,
+            "initialize": {"models": [{"value": model_id, "displayName": model_id}]}
+        });
+        fs::write(&scenario_file, scenario.to_string()).unwrap();
+    };
+    write_scenario("m-before");
+    install_script(
+        &home,
+        "claude",
+        &format!(
+            r#"case "$*" in
+  *--version*) echo "2.1.348 (Claude Code)"; exit 0 ;;
+esac
+# Load the scenario before waiting, as a Harness that has already read its own settings.
+loaded=$(mktemp)
+cp "{scenario}" "$loaded"
+echo probe >> "{probes}"
+while [ ! -f "{release}" ]; do sleep 0.02; done
+"{fake}" --scenario "$loaded" "$@"
+rc=$?
+rm -f "$loaded"
+exit $rc"#,
+            scenario = scenario_file.display(),
+            probes = probes.display(),
+            release = release.display(),
+            fake = fake.display(),
+        ),
+    );
+    home.configure("[profiles.work]\nharness = \"claude\"\n");
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let request = |refresh| {
+        client.request(RequestBody::ModelList {
+            profile: "work".to_owned(),
+            refresh,
+            thread_id: None,
+        })
+    };
+
+    let plain = request(false);
+    wait_for("the plain read's probe to start", || {
+        probes.exists().then_some(())
+    });
+    write_scenario("m-after");
+    let refreshes = [request(true), request(true)];
+    // Give the refreshes time to wait behind the plain read before it finishes.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&release, "go").unwrap();
+
+    let mut listed = HashMap::new();
+    while listed.len() < 3 {
+        if let ClientEvent::Response {
+            request_id,
+            outcome: Outcome::Result(ResponseBody::ModelList { models, error, .. }),
+        } = next_event(&client)
+        {
+            assert_eq!(error, None);
+            listed.insert(request_id, models[0].id.clone());
+        }
+    }
+    assert_eq!(listed[&plain], "m-before");
+    for refresh in refreshes {
+        assert_eq!(listed[&refresh], "m-after");
+    }
 }
 
 #[test]

@@ -129,7 +129,8 @@ fn acquire_or_share<'a>(
         state.in_flight = true;
         return GateOutcome::Run(GateGuard { gate, result: None });
     }
-    let mut waited_from = state.completed;
+    let joined_at = state.completed;
+    let mut waited_from = joined_at;
     loop {
         if is_stopping() {
             return GateOutcome::Stopping;
@@ -144,9 +145,12 @@ fn acquire_or_share<'a>(
             .unwrap_or_else(PoisonError::into_inner);
         state = next;
         if state.completed != waited_from {
+            // The read that was already running may have loaded its list before this request came,
+            // so a refresh shares its failure but not its success.
+            let started_before = state.completed == joined_at.wrapping_add(1);
             if let Some(shared) = &state.last_result
                 && shared.fingerprint == fingerprint
-                && (!refresh || shared.probed)
+                && (!refresh || (shared.probed && (shared.error.is_some() || !started_before)))
                 && shared.sign_in_generation >= waiter_generation
                 && (shared.probed || waiter_active_sign_ins == 0)
             {

@@ -1204,8 +1204,10 @@ mod tests {
         );
     }
 
-    /// Every committed recording went through the scrubber, so scrubbing it again changes
-    /// nothing. This catches a hand-edited or unscrubbed fixture.
+    /// The committed `.jsonl` transcripts, and the Claude, Gemini CLI and Copilot session file
+    /// sets, went through the scrubber, so scrubbing them again changes nothing. This catches a
+    /// hand-edited or unscrubbed fixture. Codex's files have their own test. The model-list
+    /// answers (`models.json` and `models.txt`) and agy's `.sql` files have none.
     #[test]
     fn committed_fixtures_are_scrubbed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

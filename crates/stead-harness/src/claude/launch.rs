@@ -422,21 +422,21 @@ fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
         });
         resolved_models.push(resolved);
     }
-    // Map `applied.model` to a listed id: prefer an exact `value` match (such as a pinned model
-    // id appended by Claude for the current model), otherwise match `resolvedModel` in Claude's
-    // list order (so when `"default"` and an alias share the same `resolvedModel`, `"default"` is
-    // chosen since `applied.model` carries only the resolved id).
+    // Map `applied.model`, which carries only the resolved id, to a listed id:
+    // 1. An exact `value` match, such as a pinned model id.
+    // 2. The last entry, if it resolves to that model: Claude appends the configured model when
+    //    it isn't a standard entry, and `opusplan` resolves to the same model as `sonnet`.
+    // 3. The first entry that resolves to it, so `"default"` wins over an alias of the same model.
     let default_model = applied_model.as_deref().and_then(|applied| {
         models
             .iter()
             .find(|model| model.id == applied)
             .or_else(|| {
-                models
-                    .iter()
-                    .zip(resolved_models.iter())
-                    .find_map(|(model, resolved)| {
-                        (resolved.as_deref() == Some(applied)).then_some(model)
-                    })
+                let resolves = |resolved: &Option<String>| resolved.as_deref() == Some(applied);
+                if resolved_models.last().is_some_and(resolves) {
+                    return models.last();
+                }
+                models.get(resolved_models.iter().position(resolves)?)
             })
             .map(|model| model.id.clone())
     });
