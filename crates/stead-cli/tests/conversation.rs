@@ -1341,7 +1341,7 @@ fn markdown_local_images_read_in_place_and_urls_stay_links() {
     let before = steady.requests().len();
     click_on(&mut driver, &expected_chart);
     assert_eq!(steady.requests().len(), before);
-    assert_eq!(driver.opened_paths(), [chart.clone()]);
+    assert_eq!(driver.opened_paths(), std::slice::from_ref(&chart));
 
     // Enter on the assistant message opens the one found local image directly.
     driver.key(KeyCode::Esc);
