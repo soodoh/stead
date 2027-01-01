@@ -2,17 +2,15 @@ import { describe, expect, test } from "bun:test";
 import {
 	Client,
 	type ClientEvent,
+	createInMemoryTransport,
 	DEAD_AFTER_MS,
+	type InMemorySteadyEnd,
 	localClientConfig,
 	PING_AFTER_MS,
 	PROTOCOL_MAJOR,
 	type TransportDialer,
 } from "../src/index.ts";
 import { ManualClock } from "./manual-clock.ts";
-import {
-	createInMemoryTransport,
-	type InMemorySteadyEnd,
-} from "./memory-transport.ts";
 
 const BUILD = {
 	version: "0.1.0",

@@ -1248,6 +1248,10 @@ fn row(
             });
             (name, right)
         }
+        Choice::AllProjects => (
+            crate::app::pages::projects::ALL_PROJECTS_NAME.to_owned(),
+            "every project".to_owned(),
+        ),
         Choice::NewThreadProject(id) => (
             view.index.project_name(id),
             view.index.project_path(id).unwrap_or_default(),
