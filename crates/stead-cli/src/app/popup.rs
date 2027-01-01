@@ -249,6 +249,8 @@ pub(crate) enum PickerKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
     Thread(ThreadId),
+    /// The All Projects pseudo-Project.
+    AllProjects,
     /// The Project with this id.
     Project(String),
     /// The Project to create a new Thread Draft in.
@@ -719,7 +721,10 @@ impl ViewState<'_> {
                 let entries = self.index.project_entries(&self.loaded.config.sidebar);
                 return pages::projects::picker_rows(&entries, query)
                     .into_iter()
-                    .map(|entry| Choice::Project(entry.id))
+                    .map(|row| match row {
+                        pages::projects::PickerRow::AllProjects => Choice::AllProjects,
+                        pages::projects::PickerRow::Project(entry) => Choice::Project(entry.id),
+                    })
                     .collect();
             }
             PickerKind::NewThreadProjects => self
@@ -803,6 +808,7 @@ impl App {
         let selected = match kind {
             PickerKind::Threads => self.view().open_thread().cloned().map(Choice::Thread),
             PickerKind::Projects => match &self.project {
+                Some(ProjectKey::All) => Some(Choice::AllProjects),
                 Some(ProjectKey::One { project_id, .. }) => {
                     Some(Choice::Project(project_id.clone()))
                 }
@@ -1289,6 +1295,7 @@ impl App {
         self.close_popup();
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
+            Choice::AllProjects => self.switch_to_all_projects(),
             Choice::Project(id) => self.switch_project(&id),
             Choice::NewThreadProject(id) => self.new_thread_in_project(&id),
             Choice::Environment(env) => {
