@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/thread_lifecycle.rs
+---
+" ≡ stead / New thread                            i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"              What should we work on in stead?              "
+"                                                            "
+"     env: local   workspace: checkout   profile: claude     "
+"                       model: default                       "
+"                                                            "
+"         Tab selects · Enter changes · click a chip         "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+" connected · idle                                   C-d quit"
+" stead  ● local  1/2   1 󰍪                          F1 keys "

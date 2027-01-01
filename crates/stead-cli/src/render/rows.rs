@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget as _};
+use stead_protocol::thread_log::NoticeLevel;
 use unicode_width::UnicodeWidthStr;
 
 use super::gutter;
@@ -573,6 +574,17 @@ pub(super) fn marked(mark: Span<'static>, rows: Vec<Row>) -> Vec<Row> {
         .zip(marks)
         .map(|(row, mark)| row.after(mark))
         .collect()
+}
+
+/// Rows of a Thread log notice with its level gutter mark and style, wrapped to `width`.
+pub(super) fn notice(level: NoticeLevel, text: &str, width: usize) -> Vec<Row> {
+    let text_width = width.saturating_sub(usize::from(super::GUTTER)).max(1);
+    let (mark, style) = match level {
+        NoticeLevel::Info => ("i".blue(), Style::new().dim()),
+        NoticeLevel::Warning => ("!".yellow().bold(), Style::new().yellow()),
+        NoticeLevel::Error => ("✗".red().bold(), Style::new().red()),
+    };
+    marked(gutter_of(mark), plain(text.trim(), style, text_width))
 }
 
 /// A rule across `width` columns that says `label`.

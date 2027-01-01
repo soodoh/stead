@@ -10,14 +10,20 @@ use stead_protocol::request::{
     FileSearchMatch, Outcome, RequestBody, ResponseBody, SearchItemKind, ThreadSearchHit,
 };
 use stead_protocol::terminal::TerminalId;
+use stead_protocol::thread::WorkspaceStrategy;
 use stead_protocol::thread_log::{Origin, ThreadId};
 
 use super::index::Index;
+use super::new_thread::{WorkspaceChoice, WorkspaceInputKind};
 use super::open_thread::Sought;
 use super::outline::Move;
 use super::pages::{self, route::PageRoute};
-use super::{App, Effect, Focus, Form, REWIND_MODES, Rewinding, Sidebar, ViewState};
+use super::{
+    App, ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, Effect, Focus, Form,
+    REWIND_MODES, Rewinding, Sidebar, ViewState,
+};
 use crate::config::ProjectKey;
+use crate::connect::EnvironmentName;
 use crate::keymap::{Action, Context, Pending, Resolution};
 use crate::render;
 use crate::text::one_line;
@@ -91,8 +97,27 @@ impl PaletteCommand {
 /// Built-in Command Palette actions that have no `/` composer command.
 pub(super) fn default_palette_commands() -> Vec<PaletteCommand> {
     vec![
+        PaletteCommand::new("pin_thread", "Pin Thread", App::pin_or_unpin_open_thread)
+            .with_keywords("pin unpin top thread")
+            .with_label(|view| {
+                let is_pinned = view
+                    .open_thread()
+                    .and_then(|id| view.index.thread(id))
+                    .is_some_and(|thread| thread.pinned);
+                if is_pinned {
+                    "Unpin Thread"
+                } else {
+                    "Pin Thread"
+                }
+            }),
         PaletteCommand::new("rename_thread", "Rename Thread", App::ask_thread_rename)
             .with_keywords("rename title thread"),
+        PaletteCommand::new(
+            "regenerate_thread_title",
+            "Regenerate title",
+            App::regenerate_open_thread_title,
+        )
+        .with_keywords("regenerate title retitle thread"),
         PaletteCommand::new(
             "archive_thread",
             "Archive Thread",
@@ -110,6 +135,13 @@ pub(super) fn default_palette_commands() -> Vec<PaletteCommand> {
                 "Archive Thread"
             }
         }),
+        PaletteCommand::new("delete_thread", "Delete Thread", App::ask_thread_delete)
+            .with_keywords("delete remove close thread"),
+        PaletteCommand::new("copy_thread_id", "Copy Thread id", |app| {
+            app.copy_thread_id().into_iter().collect()
+        })
+        .with_keywords("copy id ulid thread")
+        .with_action(Action::CopyThreadId),
         PaletteCommand::new("open_diff", "Open diff", App::open_diff_from_palette)
             .with_keywords("diff changes patch"),
         PaletteCommand::new("thread_options", "Thread options", |app| {
@@ -162,6 +194,30 @@ pub(crate) enum Popup {
     ConversationSettings,
     /// What to rewind.
     Rewind(Box<Rewinding>),
+    /// Archive (preselected) or Delete close dialog for a Thread.
+    CloseThread(CloseThreadDialog),
+    /// Plain confirmation before archiving a Thread with running work.
+    ConfirmArchive(ArchiveConfirm),
+    /// Mandatory second confirmation before permanently deleting a Thread.
+    ConfirmDelete(DeleteConfirm),
+    /// Single-line prompt for a new Worktree base ref or an existing Worktree path.
+    WorkspaceInput {
+        kind: WorkspaceInputKind,
+        value: String,
+    },
+}
+
+impl Popup {
+    /// The Thread id targeted by a Thread lifecycle popup, if any.
+    pub(super) fn target_thread(&self) -> Option<&ThreadId> {
+        match self {
+            Self::CloseThread(dialog) => Some(&dialog.thread_id),
+            Self::ConfirmArchive(confirm) => Some(&confirm.thread_id),
+            Self::ConfirmDelete(confirm) => Some(&confirm.thread_id),
+            Self::RenameThread { thread_id, .. } => Some(thread_id),
+            _ => None,
+        }
+    }
 }
 
 /// What a picker lists.
@@ -169,6 +225,14 @@ pub(crate) enum Popup {
 pub(crate) enum PickerKind {
     Threads,
     Projects,
+    /// Project picker fallback when New thread runs in All Projects without #132's hook.
+    NewThreadProjects,
+    /// Connected Environment picker for New thread's env chip.
+    Environments,
+    /// Workspace strategy picker for New thread's workspace chip.
+    Workspaces,
+    /// Model picker backed by `model_list` for New thread's model chip.
+    Models,
     /// What the Command Palette can do: commands, pages, and Thread search.
     Commands,
     /// Fuzzy Project file picker opened from `@` or `prefix F`.
@@ -183,6 +247,16 @@ pub(crate) enum Choice {
     Thread(ThreadId),
     /// The Project with this id.
     Project(String),
+    /// The Project to create a new Thread Draft in.
+    NewThreadProject(String),
+    /// A connected Environment.
+    Environment(EnvironmentName),
+    /// A workspace strategy choice for New thread.
+    Workspace(WorkspaceChoice),
+    /// A model id from `model_list`, or `""` for the Harness default.
+    Model(String),
+    /// A typed model id not present in `model_list`.
+    ModelCustom(String),
     /// A page, or a tab of it.
     Page(PageRoute),
     /// A registered Command Palette entry, by its [`PaletteCommand::id`].
@@ -569,7 +643,7 @@ fn strip_inline_filter(query: &str, filter: PaletteFilter) -> String {
 
 /// How well `name` answers `query`, where less is better: it has the query in one piece, or else
 /// its letters in order.
-fn rank(name: &str, query: &str) -> Option<u8> {
+pub(super) fn rank(name: &str, query: &str) -> Option<u8> {
     let name = one_line(name).to_lowercase();
     let query = query.to_lowercase();
     if name.contains(&query) {
@@ -644,6 +718,23 @@ impl ViewState<'_> {
                     (Choice::Project(id), name)
                 })
                 .collect(),
+            PickerKind::NewThreadProjects => self
+                .index
+                .projects()
+                .into_iter()
+                .map(|id| {
+                    let name = self.index.project_name(&id);
+                    (Choice::NewThreadProject(id), name)
+                })
+                .collect(),
+            PickerKind::Environments => {
+                vec![(
+                    Choice::Environment(self.environment.clone()),
+                    self.environment.to_string(),
+                )]
+            }
+            PickerKind::Workspaces => return self.workspace_choices(query),
+            PickerKind::Models => return self.model_choices(query),
             PickerKind::Commands => {
                 if self.command_palette.is_thread_search(kind, query) {
                     return (0..self.command_palette.search.items.len())
@@ -707,7 +798,13 @@ impl App {
                 }
                 _ => None,
             },
-            PickerKind::Commands | PickerKind::Files | PickerKind::Profiles => None,
+            PickerKind::Commands
+            | PickerKind::Files
+            | PickerKind::Profiles
+            | PickerKind::NewThreadProjects
+            | PickerKind::Environments
+            | PickerKind::Workspaces
+            | PickerKind::Models => None,
         };
         self.open_popup(Popup::Picker {
             kind,
@@ -890,6 +987,27 @@ impl App {
                 (_, Some('n' | 'N')) => self.close_popup(),
                 _ => {}
             },
+            Some(Popup::CloseThread(_)) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('j')) => self.move_in_popup(1),
+                (_, Some('k')) => self.move_in_popup(-1),
+                (_, Some('a' | 'A')) => return self.confirm_close_thread(CloseAction::Archive),
+                (_, Some('d' | 'D')) => return self.confirm_close_thread(CloseAction::Delete),
+                _ => {}
+            },
+            Some(Popup::ConfirmArchive(_)) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('y' | 'Y')) => return self.confirm_archive_thread(),
+                (_, Some('n' | 'N')) => self.close_popup(),
+                _ => {}
+            },
+            Some(Popup::ConfirmDelete(_)) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('y' | 'Y')) => return self.confirm_delete_thread(),
+                (_, Some('n' | 'N')) => self.close_popup(),
+                (_, Some(' ' | 'w' | 'W')) => self.toggle_delete_worktree(),
+                _ => {}
+            },
             Some(Popup::Form(_)) if control && key.code == KeyCode::Char('c') => self.leave_popup(),
             Some(Popup::Form(form)) => form.key(key),
             Some(Popup::ConversationSettings) => {
@@ -906,17 +1024,19 @@ impl App {
                     _ => {}
                 }
             }
-            Some(Popup::RenameTab { name, .. } | Popup::RenameThread { title: name, .. }) => {
-                match (key.code, typed) {
-                    (KeyCode::Char('c'), _) if control => self.close_popup(),
-                    (KeyCode::Char('u'), _) if control => name.clear(),
-                    (KeyCode::Backspace, _) => {
-                        name.pop();
-                    }
-                    (_, Some(typed)) => name.push(typed),
-                    _ => {}
+            Some(
+                Popup::RenameTab { name, .. }
+                | Popup::RenameThread { title: name, .. }
+                | Popup::WorkspaceInput { value: name, .. },
+            ) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (KeyCode::Char('u'), _) if control => name.clear(),
+                (KeyCode::Backspace, _) => {
+                    name.pop();
                 }
-            }
+                (_, Some(typed)) => name.push(typed),
+                _ => {}
+            },
             None => {}
         }
         Vec::new()
@@ -977,9 +1097,11 @@ impl App {
                 self.command_palette.focused_filter = None;
                 return self.sync_palette_query();
             }
-            Some(Popup::RenameTab { name, .. } | Popup::RenameThread { title: name, .. }) => {
-                name.push_str(one_line(text).trim())
-            }
+            Some(
+                Popup::RenameTab { name, .. }
+                | Popup::RenameThread { title: name, .. }
+                | Popup::WorkspaceInput { value: name, .. },
+            ) => name.push_str(one_line(text).trim()),
             Some(Popup::Form(form)) => form.paste(text),
             _ => {}
         }
@@ -1028,11 +1150,19 @@ impl App {
                     rewinding.at = moved(rewinding.at, last);
                 }
             }
+            Some(Popup::CloseThread(_)) => {
+                if let Some(Popup::CloseThread(dialog)) = &mut self.popup {
+                    dialog.selected = dialog.selected.step(by);
+                }
+            }
             Some(
                 Popup::ClosePane(_)
                 | Popup::RenameTab { .. }
                 | Popup::RenameThread { .. }
-                | Popup::CloseTab(_),
+                | Popup::CloseTab(_)
+                | Popup::ConfirmArchive(_)
+                | Popup::ConfirmDelete(_)
+                | Popup::WorkspaceInput { .. },
             )
             | None => {}
         }
@@ -1043,6 +1173,19 @@ impl App {
     fn choose_selected(&mut self) -> Vec<Effect> {
         if let Some(Popup::ClosePane(_) | Popup::CloseTab(_)) = self.popup {
             return self.confirm_close();
+        }
+        if let Some(Popup::CloseThread(dialog)) = &self.popup {
+            return self.confirm_close_thread(dialog.selected);
+        }
+        if let Some(Popup::ConfirmArchive(_)) = self.popup {
+            return self.confirm_archive_thread();
+        }
+        if let Some(Popup::ConfirmDelete(_)) = self.popup {
+            return self.confirm_delete_thread();
+        }
+        if let Some(Popup::WorkspaceInput { kind, value }) = &self.popup {
+            let (kind, value) = (*kind, value.clone());
+            return self.confirm_workspace_input(kind, value);
         }
         if let Some(Popup::RenameTab { .. } | Popup::RenameThread { .. }) = self.popup {
             return self.confirm_name();
@@ -1113,6 +1256,26 @@ impl App {
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
             Choice::Project(id) => self.switch_project(&id),
+            Choice::NewThreadProject(id) => self.new_thread_in_project(&id),
+            Choice::Environment(env) => {
+                self.inform(format!("Using Environment {env}"));
+                Vec::new()
+            }
+            Choice::Workspace(WorkspaceChoice::Checkout) => {
+                self.apply_workspace_strategy(WorkspaceStrategy::Checkout)
+            }
+            Choice::Workspace(WorkspaceChoice::NewWorktree) => {
+                self.open_workspace_input(WorkspaceInputKind::NewWorktreeBase);
+                Vec::new()
+            }
+            Choice::Workspace(WorkspaceChoice::ExistingWorktree(path)) => {
+                self.apply_workspace_strategy(WorkspaceStrategy::ExistingWorktree { path })
+            }
+            Choice::Workspace(WorkspaceChoice::ExistingWorktreePrompt) => {
+                self.open_workspace_input(WorkspaceInputKind::ExistingWorktreePath);
+                Vec::new()
+            }
+            Choice::Model(model) | Choice::ModelCustom(model) => self.choose_model(model),
             Choice::Page(route) => self.open_page(route),
             Choice::Command(id) => self
                 .palette_commands
@@ -1307,10 +1470,21 @@ impl App {
 
     /// Opens the rename prompt for the open Thread, prefilled with its current title.
     pub(super) fn ask_thread_rename(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
+        self.ask_thread_rename_for(thread_id)
+    }
+
+    /// Opens the rename prompt for the target Thread (selected in sidebar or open).
+    pub(super) fn ask_thread_rename_selected(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_target_thread() else {
+            return Vec::new();
+        };
+        self.ask_thread_rename_for(thread_id)
+    }
+
+    fn ask_thread_rename_for(&mut self, thread_id: ThreadId) -> Vec<Effect> {
         let title = self
             .index
             .thread(&thread_id)
@@ -1321,28 +1495,42 @@ impl App {
         Vec::new()
     }
 
-    /// Archives the open Thread, or unarchives it if it is already archived.
-    pub(super) fn archive_or_unarchive_thread(&mut self) -> Vec<Effect> {
-        let Some(thread_id) = self.view().open_thread().cloned() else {
-            self.inform("No Thread is open".to_owned());
+    /// Pins or unpins the open Thread from the Command Palette.
+    fn pin_or_unpin_open_thread(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_open_thread() else {
             return Vec::new();
         };
-        let is_archived = self
-            .index
-            .thread(&thread_id)
-            .is_some_and(|thread| thread.archived);
-        let body = if is_archived {
-            stead_protocol::request::RequestBody::ThreadUnarchive { thread_id }
-        } else {
-            stead_protocol::request::RequestBody::ThreadArchive { thread_id }
+        self.pin_or_unpin_for(thread_id)
+    }
+
+    /// Regenerates the open Thread's title from the Command Palette.
+    fn regenerate_open_thread_title(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_open_thread() else {
+            return Vec::new();
         };
-        vec![Effect::Request(body)]
+        self.regenerate_title_for(thread_id)
+    }
+
+    /// Opens the mandatory Delete confirmation for the open Thread from the Command Palette.
+    fn ask_thread_delete(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_open_thread() else {
+            return Vec::new();
+        };
+        self.open_delete_confirm(thread_id);
+        Vec::new()
+    }
+
+    /// Archives the open Thread, or unarchives it if it is already archived.
+    pub(super) fn archive_or_unarchive_thread(&mut self) -> Vec<Effect> {
+        let Some(thread_id) = self.require_open_thread() else {
+            return Vec::new();
+        };
+        self.archive_or_unarchive_target(thread_id)
     }
 
     /// Opens and focuses the diff panel for the open Thread.
     pub(super) fn open_diff_from_palette(&mut self) -> Vec<Effect> {
-        if self.view().open_thread().is_none() {
-            self.inform("No Thread is open".to_owned());
+        if self.require_open_thread().is_none() {
             return Vec::new();
         }
         self.open_diff_panel().into_iter().collect()

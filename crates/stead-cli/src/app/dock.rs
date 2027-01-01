@@ -2018,10 +2018,17 @@ impl App {
             }
             (
                 RequestBody::ThreadSetOptions { options, .. },
-                Outcome::Result(ResponseBody::ThreadOptionsSet { .. }),
+                Outcome::Result(ResponseBody::ThreadOptionsSet { thread }),
             ) => {
+                self.index.apply_options(&thread);
                 if let Some(profile) = options.profile {
                     self.inform(format!("Switched profile to {profile}"));
+                } else if let Some(model) = options.model {
+                    if model.is_empty() {
+                        self.inform("Reset model to default".to_owned());
+                    } else {
+                        self.inform(format!("Switched model to {model}"));
+                    }
                 }
             }
             (RequestBody::ThreadSetOptions { .. }, Outcome::Error(error)) => {

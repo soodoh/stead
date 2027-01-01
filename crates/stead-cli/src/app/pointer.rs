@@ -12,6 +12,8 @@ use stead_protocol::thread_log::{ItemId, ThreadId, TurnId};
 use stead_vt::MouseTracking;
 
 use super::dock::{ApprovalChoice, DockHit};
+use super::lifecycle::CloseAction;
+use super::new_thread::NewThreadChip;
 use super::outline::Move;
 use super::popup::{Choice, PaletteFilter, PickerKind};
 use super::sidebar::Entry;
@@ -45,6 +47,12 @@ pub(crate) enum Hit {
     Tip,
     /// A choice of what to rewind, by its place in the popup.
     Rewind(usize),
+    /// A choice in the Close Thread dialog (`Archive` or `Delete`).
+    CloseThread(CloseAction),
+    /// The remove-unused-Worktree checkbox in the Delete Thread confirmation dialog.
+    DeleteWorktreeToggle,
+    /// A New thread empty-state setup chip.
+    NewThreadChip(NewThreadChip),
     Conversation,
     /// A block of the conversation, which doesn't open or fold there.
     Block(BlockId),
@@ -586,6 +594,9 @@ impl App {
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,
             Hit::Rewind(at) => return self.choose_rewind(at),
+            Hit::CloseThread(action) => return self.confirm_close_thread(action),
+            Hit::DeleteWorktreeToggle => self.toggle_delete_worktree(),
+            Hit::NewThreadChip(chip) => return self.activate_new_thread_chip(chip),
             Hit::Conversation => self.set_focus(Focus::Conversation),
             Hit::Block(block) => self.put_cursor_on(block),
             Hit::OpenOrFold(block) => {
