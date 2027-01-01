@@ -83,10 +83,10 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
 /// entry in `models`. Returns compact JSON, so compare parsed `serde_json::Value`s when checking
 /// a pretty-printed file.
 #[cfg(test)]
-pub fn model_list(raw: &str, literals: &[Literal]) -> Result<String, String> {
+fn model_list(raw: &str) -> Result<String, String> {
     let record: &RawValue = serde_json::from_str(raw).map_err(|err| err.to_string())?;
-    let mut scrubber = Scrubber::new(literals);
-    scrubber.keep_placeholders(&[(String::new(), raw.to_owned())]);
+    let mut scrubber = Scrubber::new(&[]);
+    scrubber.keep_placeholders_in(raw);
     scrubber
         .rewrite(record, &mut Vec::new(), 0, &model_list_blanked)
         .map_err(|err| err.to_string())
@@ -95,9 +95,9 @@ pub fn model_list(raw: &str, literals: &[Literal]) -> Result<String, String> {
 /// Scrubs a plain-text or SQL fixture (`models.txt`, `agy/**/*.sql`), keeping placeholder uuids
 /// and clocks. Does not decode hex blobs in SQL.
 #[cfg(test)]
-pub fn plain_text(raw: &str, literals: &[Literal]) -> String {
-    let mut scrubber = Scrubber::new(literals);
-    scrubber.keep_placeholders(&[(String::new(), raw.to_owned())]);
+fn plain_text(raw: &str) -> String {
+    let mut scrubber = Scrubber::new(&[]);
+    scrubber.keep_placeholders_in(raw);
     scrubber.redacted(raw)
 }
 
@@ -347,14 +347,19 @@ impl<'a> Scrubber<'a> {
         }
     }
 
+    /// Keeps the uuid placeholders in `text`, so that no new identifier is given one of them.
+    fn keep_placeholders_in(&mut self, text: &str) {
+        for (at, _) in text.match_indices(UUID_PLACEHOLDER) {
+            if let Some(found) = uuid_at(text, at) {
+                self.kept_uuids.insert(text[found].to_owned());
+            }
+        }
+    }
+
     /// Keeps the uuid placeholders in `files`, so that no new identifier is given one of them.
     fn keep_placeholders(&mut self, files: &[(String, String)]) {
         for text in files.iter().flat_map(|(name, text)| [name, text]) {
-            for (at, _) in text.match_indices(UUID_PLACEHOLDER) {
-                if let Some(found) = uuid_at(text, at) {
-                    self.kept_uuids.insert(text[found].to_owned());
-                }
-            }
+            self.keep_placeholders_in(text);
         }
     }
 
@@ -1132,9 +1137,9 @@ mod tests {
 		}
 	}
 }"#;
-        let scrubbed = super::model_list(dirty, &[]).unwrap();
+        let scrubbed = super::model_list(dirty).unwrap();
         assert_eq!(
-            super::model_list(&scrubbed, &[]).unwrap(),
+            super::model_list(&scrubbed).unwrap(),
             scrubbed,
             "scrubbing is a fixed point"
         );
@@ -1177,7 +1182,7 @@ mod tests {
                 .len(),
             2
         );
-        assert!(super::model_list("{not json", &[]).is_err());
+        assert!(super::model_list("{not json").is_err());
 
         let pi_dirty = r#"{
 	"id": "stead-models",
@@ -1191,7 +1196,7 @@ mod tests {
 	}
 }"#;
         let pi_scrubbed: serde_json::Value =
-            serde_json::from_str(&super::model_list(pi_dirty, &[]).unwrap()).unwrap();
+            serde_json::from_str(&super::model_list(pi_dirty).unwrap()).unwrap();
         assert_eq!(
             pi_scrubbed["data"]["models"][0]["note"],
             "/home/user/x <secret> user@example.com"
@@ -1202,8 +1207,8 @@ mod tests {
     fn plain_text_redacts_private_values_and_keeps_placeholder_uuids_and_clocks() {
         let models = "gemini-4-neon-high\tGemini 4 Neon (High)\n\
                       sk-ant-api03-abcdefgh12345678 alice@corp.example.org /home/alice/x\n";
-        let scrubbed_models = super::plain_text(models, &[]);
-        assert_eq!(super::plain_text(&scrubbed_models, &[]), scrubbed_models);
+        let scrubbed_models = super::plain_text(models);
+        assert_eq!(super::plain_text(&scrubbed_models), scrubbed_models);
         assert_eq!(
             scrubbed_models,
             "gemini-4-neon-high\tGemini 4 Neon (High)\n\
@@ -1215,8 +1220,8 @@ mod tests {
                    '2026-12-20 18:05:08.25+00:00', 'file:///home/alice/project', \
                    'alice@corp.example.org', 'sk-ant-api03-abcdefgh12345678', \
                    'arn:aws:bedrock:us-east-1:123456789012:profile/acme');\n";
-        let scrubbed_sql = super::plain_text(sql, &[]);
-        assert_eq!(super::plain_text(&scrubbed_sql, &[]), scrubbed_sql);
+        let scrubbed_sql = super::plain_text(sql);
+        assert_eq!(super::plain_text(&scrubbed_sql), scrubbed_sql);
         assert_eq!(
             scrubbed_sql,
             "INSERT INTO conversation_summaries VALUES \
@@ -1235,10 +1240,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum FixtureKind {
         Allowlisted,
-        ClaudeSession,
-        GeminiSession,
-        CopilotSession,
-        CodexSession,
+        SessionSet,
         ModelListJson,
         PlainText,
         Transcript,
@@ -1266,12 +1268,11 @@ mod tests {
             return FixtureKind::Allowlisted;
         }
         match parts.as_slice() {
-            ["claude-sessions", _, "home", _, ..] => FixtureKind::ClaudeSession,
-            ["gemini", _, _, _, ..] => FixtureKind::GeminiSession,
-            ["copilot", _, "session-state", _, _] => FixtureKind::CopilotSession,
-            ["codex", _, _, "session_index.jsonl"] | ["codex", _, _, "sessions", _, ..] => {
-                FixtureKind::CodexSession
-            }
+            ["claude-sessions", _, "home", _, ..]
+            | ["gemini", _, _, _, ..]
+            | ["copilot", _, "session-state", _, _]
+            | ["codex", _, _, "session_index.jsonl"]
+            | ["codex", _, _, "sessions", _, ..] => FixtureKind::SessionSet,
             ["claude" | "pi", _, "models.json"] => FixtureKind::ModelListJson,
             ["agy", _, "models.txt"] => FixtureKind::PlainText,
             ["agy", ..] if name.ends_with(".sql") => FixtureKind::PlainText,
@@ -1421,12 +1422,6 @@ mod tests {
         );
     }
 
-    /// Every committed fixture under `crates/stead-harness/fixtures/` is either verified by a
-    /// scrubber check (transcripts, Claude/Gemini CLI/Copilot/Codex session sets, `models.json`,
-    /// `models.txt`, and agy's `.sql` files — without decoding hex blobs inside `.sql`) or in
-    /// the allowlist (`README.md`, `*.events.jsonl`, and `copilot/<ver>/events/*.jsonl`).
-    /// Scrubbing a fixture again changes nothing, catching hand-edited or unscrubbed files, and
-    /// any unclassified file fails the test.
     #[test]
     fn fixture_classifier_covers_known_layouts_and_flags_unhandled_files() {
         let cases = [
@@ -1454,35 +1449,35 @@ mod tests {
             ),
             (
                 "claude-sessions/2.1.353/home/projects/-work/00000000-0000-4000-8000-000000000001.jsonl",
-                FixtureKind::ClaudeSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "claude-sessions/2.1.353/home/projects/-work/00000000-0000-4000-8000-000000000001/subagents/agent-a4b558905d96ef54e.meta.json",
-                FixtureKind::ClaudeSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "gemini/0.74.1/session/tmp/work/.project_root",
-                FixtureKind::GeminiSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "gemini/0.74.1/session/tmp/work/chats/session-2026-12-23T07-57-00000000.jsonl",
-                FixtureKind::GeminiSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "copilot/1.0.129/session-state/00000000-0000-4000-8000-000000000001/events.jsonl",
-                FixtureKind::CopilotSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "copilot/1.0.129/session-state/00000000-0000-4000-8000-000000000001/workspace.yaml",
-                FixtureKind::CopilotSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "codex/0.180.0/session/session_index.jsonl",
-                FixtureKind::CodexSession,
+                FixtureKind::SessionSet,
             ),
             (
                 "codex/0.180.0/session/sessions/2026/12/23/rollout-2026-12-23T08-35-11-00000000-0000-4000-8000-000000000001.jsonl",
-                FixtureKind::CodexSession,
+                FixtureKind::SessionSet,
             ),
             ("claude/2.1.348/models.json", FixtureKind::ModelListJson),
             ("pi/1.10.0/models.json", FixtureKind::ModelListJson),
@@ -1528,6 +1523,12 @@ mod tests {
         }
     }
 
+    /// Every committed fixture under `crates/stead-harness/fixtures/` is either verified by a
+    /// scrubber check (transcripts, Claude/Gemini CLI/Copilot/Codex session sets, `models.json`,
+    /// `models.txt`, and agy's `.sql` files — without decoding hex blobs inside `.sql`) or in
+    /// the allowlist (`README.md`, `*.events.jsonl`, and `copilot/<ver>/events/*.jsonl`).
+    /// Scrubbing a fixture again changes nothing, catching hand-edited or unscrubbed files, and
+    /// any unclassified file fails the test.
     #[test]
     fn committed_fixtures_are_scrubbed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1599,25 +1600,22 @@ mod tests {
         let mut uncovered = Vec::new();
         for path in paths_under(&root) {
             let relative = path.strip_prefix(&root).unwrap();
+            let read = || std::fs::read_to_string(&path).unwrap();
             match classify_fixture(relative) {
-                FixtureKind::Allowlisted
-                | FixtureKind::ClaudeSession
-                | FixtureKind::GeminiSession
-                | FixtureKind::CopilotSession
-                | FixtureKind::CodexSession => {}
+                FixtureKind::Allowlisted | FixtureKind::SessionSet => {}
                 FixtureKind::Transcript => {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = read();
                     assert_eq!(transcript(&text, &[]).unwrap(), text, "{}", path.display());
                     checked_transcripts += 1;
                 }
                 FixtureKind::ModelListJson => {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = read();
                     let expected: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    let scrubbed = super::model_list(&text, &[]).unwrap();
+                    let scrubbed = super::model_list(&text).unwrap();
                     let actual: serde_json::Value = serde_json::from_str(&scrubbed).unwrap();
                     assert_eq!(actual, expected, "{}", path.display());
                     assert_eq!(
-                        super::model_list(&scrubbed, &[]).unwrap(),
+                        super::model_list(&scrubbed).unwrap(),
                         scrubbed,
                         "scrubbing is a fixed point: {}",
                         path.display()
@@ -1625,8 +1623,8 @@ mod tests {
                     checked_models_json += 1;
                 }
                 FixtureKind::PlainText => {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    assert_eq!(super::plain_text(&text, &[]), text, "{}", path.display());
+                    let text = read();
+                    assert_eq!(super::plain_text(&text), text, "{}", path.display());
                     checked_plain += 1;
                 }
                 FixtureKind::Uncovered => uncovered.push(relative.display().to_string()),
