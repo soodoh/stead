@@ -345,15 +345,12 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             "tool_images" => {
                 // The agent reads it, and then its Subagent.
                 let returned = returned_images(&events);
-                let [(None, own, _), (Some(_), of_subagent, _)] = &returned[..] else {
-                    panic!("{name}: {returned:?}");
-                };
-                assert_eq!(
-                    (&own[..], &of_subagent[..]),
-                    (&[RED_PNG][..], &[RED_PNG][..])
-                );
-                for (_, _, result) in &returned {
-                    assert!(!result.contains("iVBOR"), "{name}: {result}");
+                let is_scoped: Vec<bool> =
+                    returned.iter().map(|call| call.scope.is_some()).collect();
+                assert_eq!(is_scoped, [false, true], "{name}");
+                for call in &returned {
+                    assert_eq!(call.images, [RED_PNG], "{name}");
+                    assert!(!call.result.contains("iVBOR"), "{name}: {}", call.result);
                 }
             }
             "streaming" => {

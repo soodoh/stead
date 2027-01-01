@@ -3614,9 +3614,9 @@ mod tests {
             "type": "image", "mimeType": "image/png",
         } });
         assert_eq!(loggable(&message), logged);
-        let cut_off = &message.to_string()[..60];
+        let cut_off = &message.to_string()[..80];
         assert!(cut_off.contains("iVBOR"), "{cut_off}");
-        assert_eq!(loggable(&json!(cut_off)), json!("60 bytes, with an image"));
+        assert_eq!(loggable(&json!(cut_off)), json!("80 bytes, with an image"));
         assert_eq!(loggable(&json!("not JSON")), json!("not JSON"));
     }
 }
