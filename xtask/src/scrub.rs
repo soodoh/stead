@@ -79,6 +79,28 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
     scrub(raw, literals, Clocks::Blanked)
 }
 
+/// Scrubs a model-list JSON answer (`models.json`), keeping placeholder uuids, clocks, and every
+/// entry in `models`. Returns compact JSON, so compare parsed `serde_json::Value`s when checking
+/// a pretty-printed file.
+#[cfg(test)]
+pub fn model_list(raw: &str, literals: &[Literal]) -> Result<String, String> {
+    let record: &RawValue = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+    let mut scrubber = Scrubber::new(literals);
+    scrubber.keep_placeholders(&[(String::new(), raw.to_owned())]);
+    scrubber
+        .rewrite(record, &mut Vec::new(), 0, &model_list_blanked)
+        .map_err(|err| err.to_string())
+}
+
+/// Scrubs a plain-text or SQL fixture (`models.txt`, `agy/**/*.sql`), keeping placeholder uuids
+/// and clocks. Does not decode hex blobs in SQL.
+#[cfg(test)]
+pub fn plain_text(raw: &str, literals: &[Literal]) -> String {
+    let mut scrubber = Scrubber::new(literals);
+    scrubber.keep_placeholders(&[(String::new(), raw.to_owned())]);
+    scrubber.redacted(raw)
+}
+
 /// Scrubs the files of one recorded session, each given by its relative path and contents, and
 /// returns them in path order. A `.jsonl` file holds one record per line, and any other file
 /// is one string.
@@ -560,6 +582,30 @@ fn replace(text: &str, range: Range<usize>, redactions: &[(Range<usize>, String)
     new
 }
 
+/// The blank for a member of a Claude catalogue object (`CATALOGUES` or `pid`), if it is one.
+fn catalogue_blank(key: &str, value: &str) -> Option<&'static str> {
+    if CATALOGUES.contains(&key) {
+        return match value.as_bytes().first()? {
+            b'[' => Some("[]"),
+            b'{' => Some("{}"),
+            _ => Some("\"\""),
+        };
+    }
+    let is_number = value.starts_with(|first: char| first.is_ascii_digit());
+    (key == "pid" && is_number).then_some("0")
+}
+
+/// The blank for a member of a Claude `models.json` answer, if it gets one. The `models` array
+/// is kept intact rather than collapsed to one entry.
+#[cfg(test)]
+fn model_list_blanked(_: &Value, path: &[String], key: &str, value: &str) -> Option<String> {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    if path != ["response", "response"] {
+        return None;
+    }
+    catalogue_blank(key, value).map(str::to_owned)
+}
+
 /// The blank for a member that only describes the recording, if it is one. `object` holds the
 /// member, and `path` leads to the object.
 fn blanked(
@@ -574,14 +620,15 @@ fn blanked(
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let catalogue =
         (path == ["stdout"] && kind == "system") || path == ["stdout", "response", "response"];
+    if catalogue {
+        if let Some(blank) = catalogue_blank(key, value) {
+            return Some(blank.to_owned());
+        }
+        if key == "models" {
+            return Some(one_model(value));
+        }
+    }
     let blank = match key {
-        _ if catalogue && CATALOGUES.contains(&key) => match value.as_bytes().first()? {
-            b'[' => "[]",
-            b'{' => "{}",
-            _ => "\"\"",
-        },
-        "models" if catalogue => return Some(one_model(value)),
-        "pid" if catalogue && is_number => "0",
         // The account's usage limits.
         "rate_limit_info" if kind == "rate_limit_event" => "{}",
         "signature" if kind == "thinking" || kind == "signature_delta" => "\"signature\"",
@@ -770,7 +817,7 @@ fn user_name_at(text: &str, at: usize) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Component, Path, PathBuf};
 
     use super::{Literal, codex_files, copilot_files, transcript};
 
@@ -1061,32 +1108,202 @@ mod tests {
     }
 
     #[test]
+    fn model_list_redacts_private_values_and_catalogues_but_keeps_all_models() {
+        let dirty = r#"{
+	"type": "control_response",
+	"response": {
+		"subtype": "success",
+		"request_id": "stead-models",
+		"response": {
+			"commands": [{"name": "mine"}],
+			"user_output_styles_dir": "/home/alice/.claude/output-styles",
+			"models": [
+				{
+					"value": "default",
+					"description": "sk-ant-api03-abcdefgh12345678 alice@corp.example.org arn:aws:bedrock:us-east-1:123456789012:profile/acme e5d18f9b-c993-4e60-91b3-803f7b0531cd"
+				},
+				{
+					"value": "haiku",
+					"description": "kept entry"
+				}
+			],
+			"account": {"organization": "Acme", "email": "alice@corp.example.org"},
+			"pid": 42
+		}
+	}
+}"#;
+        let scrubbed = super::model_list(dirty, &[]).unwrap();
+        assert_eq!(
+            super::model_list(&scrubbed, &[]).unwrap(),
+            scrubbed,
+            "scrubbing is a fixed point"
+        );
+        let actual: serde_json::Value = serde_json::from_str(&scrubbed).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(
+            r#"{
+	"type": "control_response",
+	"response": {
+		"subtype": "success",
+		"request_id": "stead-models",
+		"response": {
+			"commands": [],
+			"user_output_styles_dir": "/home/user/.claude/output-styles",
+			"models": [
+				{
+					"value": "default",
+					"description": "<secret> user@example.com <arn> 00000000-0000-4000-8000-000000000001"
+				},
+				{
+					"value": "haiku",
+					"description": "kept entry"
+				}
+			],
+			"account": {},
+			"pid": 0
+		}
+	}
+}"#,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            serde_json::from_str::<serde_json::Value>(dirty).unwrap()
+        );
+        assert_eq!(
+            actual["response"]["response"]["models"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(super::model_list("{not json", &[]).is_err());
+
+        let pi_dirty = r#"{
+	"id": "stead-models",
+	"type": "response",
+	"command": "get_available_models",
+	"success": true,
+	"data": {
+		"models": [
+			{"id": "a", "baseUrl": "https://api.example.com", "note": "/home/alice/x sk-ant-api03-abcdefgh12345678 alice@corp.example.org"}
+		]
+	}
+}"#;
+        let pi_scrubbed: serde_json::Value =
+            serde_json::from_str(&super::model_list(pi_dirty, &[]).unwrap()).unwrap();
+        assert_eq!(
+            pi_scrubbed["data"]["models"][0]["note"],
+            "/home/user/x <secret> user@example.com"
+        );
+    }
+
+    #[test]
+    fn plain_text_redacts_private_values_and_keeps_placeholder_uuids_and_clocks() {
+        let models = "gemini-4-neon-high\tGemini 4 Neon (High)\n\
+                      sk-ant-api03-abcdefgh12345678 alice@corp.example.org /home/alice/x\n";
+        let scrubbed_models = super::plain_text(models, &[]);
+        assert_eq!(super::plain_text(&scrubbed_models, &[]), scrubbed_models);
+        assert_eq!(
+            scrubbed_models,
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n\
+             <secret> user@example.com /home/user/x\n"
+        );
+
+        let sql = "INSERT INTO conversation_summaries VALUES \
+                   ('00000000-0000-4000-8000-000000000001', 'e5d18f9b-c993-4e60-91b3-803f7b0531cd', \
+                   '2026-12-20 18:05:08.25+00:00', 'file:///home/alice/project', \
+                   'alice@corp.example.org', 'sk-ant-api03-abcdefgh12345678', \
+                   'arn:aws:bedrock:us-east-1:123456789012:profile/acme');\n";
+        let scrubbed_sql = super::plain_text(sql, &[]);
+        assert_eq!(super::plain_text(&scrubbed_sql, &[]), scrubbed_sql);
+        assert_eq!(
+            scrubbed_sql,
+            "INSERT INTO conversation_summaries VALUES \
+             ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002', \
+             '2026-12-20 18:05:08.25+00:00', 'file:///home/user/project', \
+             'user@example.com', '<secret>', '<arn>');\n"
+        );
+    }
+
+    #[test]
     fn a_line_that_cannot_be_read_is_an_error_rather_than_written_unscrubbed() {
         assert!(transcript("{\"stdout\":oops}\n", &[]).is_err());
         assert!(transcript("{\"stdout\":\"\\ud83d\"}\n", &[]).is_err());
     }
 
-    /// The `.events.jsonl` files beside the transcripts are derived from them.
-    fn is_transcript(path: &Path) -> bool {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        name.ends_with(".jsonl") && !name.ends_with(".events.jsonl")
+    #[derive(Debug, PartialEq, Eq)]
+    enum FixtureKind {
+        Allowlisted,
+        ClaudeSession,
+        GeminiSession,
+        CopilotSession,
+        CodexSession,
+        ModelListJson,
+        PlainText,
+        Transcript,
+        Uncovered,
+    }
+
+    fn classify_fixture(relative: &Path) -> FixtureKind {
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return FixtureKind::Uncovered;
+            };
+            let Some(part) = part.to_str() else {
+                return FixtureKind::Uncovered;
+            };
+            parts.push(part);
+        }
+        let Some(&name) = parts.last() else {
+            return FixtureKind::Uncovered;
+        };
+        if name == "README.md"
+            || name.ends_with(".events.jsonl")
+            || matches!(parts.as_slice(), ["copilot", _, "events", file] if file.ends_with(".jsonl"))
+        {
+            return FixtureKind::Allowlisted;
+        }
+        match parts.as_slice() {
+            ["claude-sessions", _, "home", _, ..] => FixtureKind::ClaudeSession,
+            ["gemini", _, _, _, ..] => FixtureKind::GeminiSession,
+            ["copilot", _, "session-state", _, _] => FixtureKind::CopilotSession,
+            ["codex", _, _, "session_index.jsonl"] | ["codex", _, _, "sessions", _, ..] => {
+                FixtureKind::CodexSession
+            }
+            ["claude" | "pi", _, "models.json"] => FixtureKind::ModelListJson,
+            ["agy", _, "models.txt"] => FixtureKind::PlainText,
+            ["agy", ..] if name.ends_with(".sql") => FixtureKind::PlainText,
+            _ if name.ends_with(".jsonl") => FixtureKind::Transcript,
+            _ => FixtureKind::Uncovered,
+        }
+    }
+
+    /// Every file path under `dir`, sorted.
+    fn paths_under(dir: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                paths.extend(paths_under(&path));
+            } else {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
     }
 
     /// The files under `dir`, by their path relative to `base`.
     fn files_under(dir: &Path, base: &Path) -> Vec<(String, String)> {
-        let mut files = Vec::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                files.extend(files_under(&path, base));
-            } else {
+        let mut files: Vec<(String, String)> = paths_under(dir)
+            .into_iter()
+            .map(|path| {
                 let relative = path.strip_prefix(base).unwrap().to_str().unwrap();
-                files.push((relative.to_owned(), std::fs::read_to_string(&path).unwrap()));
-            }
-        }
+                (relative.to_owned(), std::fs::read_to_string(&path).unwrap())
+            })
+            .collect();
         files.sort();
         files
     }
@@ -1204,10 +1421,113 @@ mod tests {
         );
     }
 
-    /// The committed `.jsonl` transcripts, and the Claude, Gemini CLI and Copilot session file
-    /// sets, went through the scrubber, so scrubbing them again changes nothing. This catches a
-    /// hand-edited or unscrubbed fixture. Codex's files have their own test. The model-list
-    /// answers (`models.json` and `models.txt`) and agy's `.sql` files have none.
+    /// Every committed fixture under `crates/stead-harness/fixtures/` is either verified by a
+    /// scrubber check (transcripts, Claude/Gemini CLI/Copilot/Codex session sets, `models.json`,
+    /// `models.txt`, and agy's `.sql` files — without decoding hex blobs inside `.sql`) or in
+    /// the allowlist (`README.md`, `*.events.jsonl`, and `copilot/<ver>/events/*.jsonl`).
+    /// Scrubbing a fixture again changes nothing, catching hand-edited or unscrubbed files, and
+    /// any unclassified file fails the test.
+    #[test]
+    fn fixture_classifier_covers_known_layouts_and_flags_unhandled_files() {
+        let cases = [
+            ("agy/README.md", FixtureKind::Allowlisted),
+            ("pi/1.10.0/reader/README.md", FixtureKind::Allowlisted),
+            (
+                "claude/2.1.348/fresh_session.events.jsonl",
+                FixtureKind::Allowlisted,
+            ),
+            (
+                "claude-sessions/2.1.353/session.events.jsonl",
+                FixtureKind::Allowlisted,
+            ),
+            (
+                "codex/0.180.0/session.events.jsonl",
+                FixtureKind::Allowlisted,
+            ),
+            (
+                "gemini/0.74.1/session.events.jsonl",
+                FixtureKind::Allowlisted,
+            ),
+            (
+                "copilot/1.0.129/events/00000000-0000-4000-8000-000000000001.jsonl",
+                FixtureKind::Allowlisted,
+            ),
+            (
+                "claude-sessions/2.1.353/home/projects/-work/00000000-0000-4000-8000-000000000001.jsonl",
+                FixtureKind::ClaudeSession,
+            ),
+            (
+                "claude-sessions/2.1.353/home/projects/-work/00000000-0000-4000-8000-000000000001/subagents/agent-a4b558905d96ef54e.meta.json",
+                FixtureKind::ClaudeSession,
+            ),
+            (
+                "gemini/0.74.1/session/tmp/work/.project_root",
+                FixtureKind::GeminiSession,
+            ),
+            (
+                "gemini/0.74.1/session/tmp/work/chats/session-2026-12-23T07-57-00000000.jsonl",
+                FixtureKind::GeminiSession,
+            ),
+            (
+                "copilot/1.0.129/session-state/00000000-0000-4000-8000-000000000001/events.jsonl",
+                FixtureKind::CopilotSession,
+            ),
+            (
+                "copilot/1.0.129/session-state/00000000-0000-4000-8000-000000000001/workspace.yaml",
+                FixtureKind::CopilotSession,
+            ),
+            (
+                "codex/0.180.0/session/session_index.jsonl",
+                FixtureKind::CodexSession,
+            ),
+            (
+                "codex/0.180.0/session/sessions/2026/12/23/rollout-2026-12-23T08-35-11-00000000-0000-4000-8000-000000000001.jsonl",
+                FixtureKind::CodexSession,
+            ),
+            ("claude/2.1.348/models.json", FixtureKind::ModelListJson),
+            ("pi/1.10.0/models.json", FixtureKind::ModelListJson),
+            ("agy/1.6.4/models.txt", FixtureKind::PlainText),
+            (
+                "agy/1.6.1/home/conversation_summaries.sql",
+                FixtureKind::PlainText,
+            ),
+            (
+                "agy/1.6.1/home/conversations/00000000-0000-4000-8000-000000000001.sql",
+                FixtureKind::PlainText,
+            ),
+            (
+                "claude/2.1.348/fresh_session.jsonl",
+                FixtureKind::Transcript,
+            ),
+            (
+                "pi/1.10.0/reader/get_entries.jsonl",
+                FixtureKind::Transcript,
+            ),
+            (
+                "agy/1.6.4/home/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl",
+                FixtureKind::Transcript,
+            ),
+            ("claude/2.1.348/notes.txt", FixtureKind::Uncovered),
+            ("agy/1.6.4/dump.bin", FixtureKind::Uncovered),
+            ("claude/2.1.348/extra.meta.json", FixtureKind::Uncovered),
+            ("claude/2.1.348/workspace.yaml", FixtureKind::Uncovered),
+            ("claude/2.1.348/.project_root", FixtureKind::Uncovered),
+            ("claude/2.1.348/notes.sql", FixtureKind::Uncovered),
+            ("codex/0.180.0/session/extra.txt", FixtureKind::Uncovered),
+            ("gemini/0.74.1/extra.json", FixtureKind::Uncovered),
+            (
+                "copilot/1.0.129/session-state/00000000-0000-4000-8000-000000000001/sub/extra.txt",
+                FixtureKind::Uncovered,
+            ),
+            ("copilot/1.0.129/events/notes.txt", FixtureKind::Uncovered),
+            ("other/1.0/models.json", FixtureKind::Uncovered),
+            ("other/1.0/models.txt", FixtureKind::Uncovered),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(classify_fixture(Path::new(path)), expected, "{path}");
+        }
+    }
+
     #[test]
     fn committed_fixtures_are_scrubbed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1273,27 +1593,62 @@ mod tests {
             checked += files.len();
         }
         assert!(checked >= 5, "found only {checked} session files");
-        checked = 0;
-        let mut dirs = vec![root];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path == copilot || path == gemini {
-                    continue;
-                }
-                if path.is_dir() {
-                    // Codex's files are scrubbed together, which
-                    // `committed_codex_fixtures_are_scrubbed` checks.
-                    if path != sessions && !path.ends_with("fixtures/codex") {
-                        dirs.push(path);
-                    }
-                } else if is_transcript(&path) {
+        let mut checked_transcripts = 0;
+        let mut checked_models_json = 0;
+        let mut checked_plain = 0;
+        let mut uncovered = Vec::new();
+        for path in paths_under(&root) {
+            let relative = path.strip_prefix(&root).unwrap();
+            match classify_fixture(relative) {
+                FixtureKind::Allowlisted
+                | FixtureKind::ClaudeSession
+                | FixtureKind::GeminiSession
+                | FixtureKind::CopilotSession
+                | FixtureKind::CodexSession => {}
+                FixtureKind::Transcript => {
                     let text = std::fs::read_to_string(&path).unwrap();
                     assert_eq!(transcript(&text, &[]).unwrap(), text, "{}", path.display());
-                    checked += 1;
+                    checked_transcripts += 1;
                 }
+                FixtureKind::ModelListJson => {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let expected: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let scrubbed = super::model_list(&text, &[]).unwrap();
+                    let actual: serde_json::Value = serde_json::from_str(&scrubbed).unwrap();
+                    assert_eq!(actual, expected, "{}", path.display());
+                    assert_eq!(
+                        super::model_list(&scrubbed, &[]).unwrap(),
+                        scrubbed,
+                        "scrubbing is a fixed point: {}",
+                        path.display()
+                    );
+                    checked_models_json += 1;
+                }
+                FixtureKind::PlainText => {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert_eq!(super::plain_text(&text, &[]), text, "{}", path.display());
+                    checked_plain += 1;
+                }
+                FixtureKind::Uncovered => uncovered.push(relative.display().to_string()),
             }
         }
-        assert!(checked >= 3, "found only {checked} fixtures");
+        assert!(
+            uncovered.is_empty(),
+            "uncovered files under {}: {}",
+            root.display(),
+            uncovered.join(", ")
+        );
+        assert!(
+            checked_transcripts >= 3,
+            "found only {checked_transcripts} fixtures"
+        );
+        assert!(
+            checked_models_json >= 2,
+            "found only {checked_models_json} model-list JSON fixtures"
+        );
+        assert!(
+            checked_plain >= 6,
+            "found only {checked_plain} plain-text/SQL fixtures"
+        );
     }
 }
