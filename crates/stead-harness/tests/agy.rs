@@ -26799,3 +26799,135 @@ fn agy_does_not_auto_approve_after_stead_mcp_server_is_rejected() {
         }
     }
 }
+
+#[test]
+fn agy_sends_meta_system_prompt_append_on_new_load_resume_and_fork_when_advertised() {
+    let stead = stead_harness::instructions::build();
+    let expected_meta = json!({
+        "antigravity": { "systemPrompt": { "append": stead } }
+    });
+
+    let caps = |resume: bool, load: bool, advertise: bool| {
+        let mut agent_caps = json!({
+            "loadSession": load,
+            "sessionCapabilities": { "fork": {} },
+        });
+        if resume {
+            agent_caps["sessionCapabilities"]["resume"] = json!({});
+        }
+        if advertise {
+            agent_caps["_meta"] = json!({
+                "antigravity": { "systemPrompt": { "append": true } }
+            });
+        }
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": agent_caps,
+            "agentInfo": { "name": "Antigravity ACP Server", "version": "1.6.4" },
+            "authMethods": [],
+        })
+    };
+
+    for (session, init_result, with_inst, method, expect_meta) in [
+        (
+            HeadlessSession::New { session_id: None },
+            caps(true, false, true),
+            true,
+            "session/new",
+            true,
+        ),
+        (
+            HeadlessSession::Resume {
+                session_id: NativeSessionId::new("s1"),
+            },
+            caps(true, false, true),
+            true,
+            "session/resume",
+            true,
+        ),
+        (
+            HeadlessSession::Resume {
+                session_id: NativeSessionId::new("s1"),
+            },
+            caps(false, true, true),
+            true,
+            "session/load",
+            true,
+        ),
+        (
+            HeadlessSession::Fork {
+                parent_session_id: NativeSessionId::new("s1"),
+                at: None,
+                session_id: None,
+            },
+            caps(true, false, true),
+            true,
+            "session/fork",
+            true,
+        ),
+        (
+            HeadlessSession::New { session_id: None },
+            caps(true, false, false),
+            true,
+            "session/new",
+            false,
+        ),
+        (
+            HeadlessSession::New { session_id: None },
+            caps(true, false, true),
+            false,
+            "session/new",
+            false,
+        ),
+    ] {
+        let mut adapter = AgyAdapter::new(Path::new("/work"), session).unwrap();
+        if with_inst {
+            adapter = adapter.with_instructions(&stead);
+        }
+        let init = drain_writes(&mut adapter);
+        feed_json(
+            &mut adapter,
+            &json!({ "jsonrpc": "2.0", "id": init[0]["id"], "result": init_result }),
+        );
+        let open = drain_writes(&mut adapter);
+        assert_eq!(open[0]["method"], method);
+        assert!(
+            open[0]["params"].get("systemPrompt").is_none(),
+            "agy uses _meta, never generic systemPrompt"
+        );
+        if expect_meta {
+            assert_eq!(open[0]["params"]["_meta"], expected_meta, "{method}");
+        } else {
+            assert!(open[0]["params"].get("_meta").is_none(), "{method}");
+        }
+    }
+
+    // When agy does not advertise `_meta.antigravity.systemPrompt.append`, it falls back to the
+    // trailing `<stead_instructions>` prompt block.
+    let mut fallback = AgyAdapter::new(
+        Path::new("/work"),
+        HeadlessSession::New { session_id: None },
+    )
+    .unwrap()
+    .with_instructions(&stead);
+    let init = drain_writes(&mut fallback);
+    feed_json(
+        &mut fallback,
+        &json!({ "jsonrpc": "2.0", "id": init[0]["id"], "result": caps(true, false, false) }),
+    );
+    let open = drain_writes(&mut fallback);
+    feed_json(
+        &mut fallback,
+        &json!({ "jsonrpc": "2.0", "id": open[0]["id"], "result": { "sessionId": "s-fb" } }),
+    );
+    let _ = drain_events(&mut fallback);
+    fallback.handle_command(Command::prompt_text(CommandId::new("c1"), "Hello"));
+    let prompt_writes = drain_writes(&mut fallback);
+    assert_eq!(
+        prompt_writes[0]["params"]["prompt"],
+        json!([
+            { "type": "text", "text": "Hello" },
+            { "type": "text", "text": stead_harness::instructions::wrap_prompt_block(&stead) },
+        ])
+    );
+}

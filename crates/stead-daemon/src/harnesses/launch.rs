@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 use stead_harness::agy::AgyReader;
-use stead_harness::catalogue::Harness;
+use stead_harness::catalogue::{Harness, Protocol};
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, SignInLaunchRequest, StateFile,
 };
@@ -30,7 +30,7 @@ use super::replacement::RunsWith;
 use super::runner::{Error, Process};
 use super::{Context, ingest};
 use crate::database::harness_sessions::{
-    self, HarnessSession, SessionProcess, SessionStart, SteadMcpState,
+    self, HarnessSession, PromptInstructions, SessionProcess, SessionStart, SteadMcpState,
 };
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
@@ -65,6 +65,8 @@ struct PendingClaim {
     opening_events: Vec<stead_harness::Event>,
     opening_saves_session: bool,
     stead_mcp: SteadMcpState,
+    session_instructions_fingerprint: Option<String>,
+    process_instructions_fingerprint: String,
 }
 
 /// Whether `thread_id` still exists, is active (not archived), and wants a Harness process.
@@ -99,6 +101,8 @@ fn claim_slot(
         || current.native_id != claim.expected_session.native_id
         || current.last_anchor != claim.expected_session.last_anchor
         || current.pending_rewind != claim.expected_session.pending_rewind
+        || current.instructions_fingerprint != claim.expected_session.instructions_fingerprint
+        || current.prompt_instructions != claim.expected_session.prompt_instructions
     {
         return Ok(Claim::Retry);
     }
@@ -109,6 +113,14 @@ fn claim_slot(
         claim.native_id.as_ref(),
         &claim.continuation_key,
         &claim.session_process,
+    )?;
+    if let Some(fingerprint) = &claim.session_instructions_fingerprint {
+        harness_sessions::set_instructions_fingerprint(tx, thread_id, Some(fingerprint))?;
+    }
+    harness_sessions::set_process_instructions_fingerprint(
+        tx,
+        thread_id,
+        &claim.process_instructions_fingerprint,
     )?;
     match (&claim.stead_mcp, &current.stead_mcp) {
         (SteadMcpState::Disabled, _)
@@ -169,6 +181,8 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                     opening: bodies,
                     launched_with,
                     stead_mcp,
+                    session_instructions_fingerprint,
+                    process_instructions_fingerprint,
                 },
             native_id,
             continuation_key,
@@ -228,6 +242,8 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             opening_events: opening.events,
             opening_saves_session: opening.saves_session,
             stead_mcp,
+            session_instructions_fingerprint,
+            process_instructions_fingerprint,
         };
         let claimed = database.write({
             let thread_id = thread_id.clone();
@@ -310,6 +326,8 @@ struct ExpectedSession {
     native_id: Option<NativeSessionId>,
     last_anchor: Option<Anchor>,
     pending_rewind: Option<Anchor>,
+    instructions_fingerprint: Option<String>,
+    prompt_instructions: Option<PromptInstructions>,
 }
 
 /// What a launch needs.
@@ -337,6 +355,10 @@ struct Built {
     launched_with: BTreeMap<String, ModelOptionValue>,
     /// Initial Stead MCP availability tracking state for this process launch.
     stead_mcp: SteadMcpState,
+    /// Instructions fingerprint to persist on the session row when starting a new session.
+    session_instructions_fingerprint: Option<String>,
+    /// Effective instructions fingerprint the running process is launched with.
+    process_instructions_fingerprint: String,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -402,7 +424,11 @@ fn prepare(
         native_id: session.native_id.clone(),
         last_anchor: session.last_anchor.clone(),
         pending_rewind: session.pending_rewind.clone(),
+        instructions_fingerprint: session.instructions_fingerprint.clone(),
+        prompt_instructions: session.prompt_instructions.clone(),
     };
+    let stored_instructions_fp = session.instructions_fingerprint.clone();
+    let stored_prompt_instructions = session.prompt_instructions.clone();
     let pending_rewind = match (&session.native_id, session.resumable) {
         (Some(_), true) => session.pending_rewind.clone(),
         _ => None,
@@ -581,6 +607,40 @@ fn prepare(
         } else {
             SteadMcpState::Disabled
         };
+        let resolved_profile = profiles.resolve(&profile)?;
+        let stead_instructions = profile.stead_instructions();
+        let effective_instructions_fp = if protocol == Protocol::Claude {
+            let effective = stead_harness::claude::effective_append_system_prompt(
+                &resolved_profile.extra_args,
+                stead_instructions.as_deref(),
+            );
+            stead_harness::instructions::fingerprint(effective.as_deref())
+        } else {
+            stead_harness::instructions::fingerprint(stead_instructions.as_deref())
+        };
+        if let Some(instructions) = &stead_instructions {
+            adapter = adapter.with_instructions(instructions.clone());
+        }
+        let is_existing = matches!(
+            session,
+            HeadlessSession::Resume { .. } | HeadlessSession::Fork { .. }
+        );
+        if is_existing {
+            if protocol == Protocol::Claude
+                && stored_instructions_fp.as_deref() != Some(effective_instructions_fp.as_str())
+            {
+                adapter = adapter.without_system_prompt_snapshot();
+            }
+            if let Some(delivered) = &stored_prompt_instructions {
+                adapter = adapter.with_prompt_instructions_delivered(
+                    delivered.fingerprint.clone(),
+                    delivered.anchor.clone(),
+                );
+            }
+        }
+        let session_instructions_fingerprint =
+            (!is_existing).then(|| effective_instructions_fp.clone());
+        let process_instructions_fingerprint = effective_instructions_fp;
         let request = HeadlessLaunchRequest {
             session: session.clone(),
             access_level,
@@ -589,7 +649,8 @@ fn prepare(
             model_options: launched_with.clone(),
             state_dir: Some(context.paths.state.clone()),
             mcp_server,
-            profile: profiles.resolve(&profile)?,
+            instructions: stead_instructions,
+            profile: resolved_profile,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
         let home_dir = request.profile.home_dir.clone();
@@ -618,6 +679,8 @@ fn prepare(
             opening,
             launched_with,
             stead_mcp,
+            session_instructions_fingerprint,
+            process_instructions_fingerprint,
         })
     };
     Ok(build().map(|built| Prepared {
@@ -3941,6 +4004,8 @@ mod tests {
                         opening: bodies,
                         launched_with,
                         stead_mcp,
+                        session_instructions_fingerprint,
+                        process_instructions_fingerprint,
                         ..
                     },
                 native_id,
@@ -3986,6 +4051,8 @@ mod tests {
                 opening_events: opening.events,
                 opening_saves_session: opening.saves_session,
                 stead_mcp,
+                session_instructions_fingerprint,
+                process_instructions_fingerprint,
             }
         };
 

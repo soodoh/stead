@@ -13,8 +13,8 @@ use super::modes::ConfigChange;
 use super::subagents::{Activity, SubagentPatch};
 use super::usage::TokenUsage;
 use super::wire::{
-    self, Agent, Background, Change, ConfigOption, Opened, Outgoing, Patch, Permission,
-    PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
+    self, Agent, Background, Change, ConfigOption, OpenInstructions, Opened, Outgoing, Patch,
+    Permission, PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
     ToolCallPatch, ToolCallProgress, Update, Work,
 };
 use crate::blocks::BlockKind;
@@ -83,17 +83,34 @@ fn to_mcp_server(spec: &McpServerSpec) -> acp::McpServer {
     )
 }
 
-pub(super) fn open(cwd: &Path, setup: &Setup<'_>, mcp_server: Option<&McpServerSpec>) -> Outgoing {
+pub(super) fn open(
+    cwd: &Path,
+    setup: &Setup<'_>,
+    mcp_server: Option<&McpServerSpec>,
+    instructions: Option<OpenInstructions<'_>>,
+) -> Outgoing {
     let mcp_servers: Vec<acp::McpServer> = mcp_server.map(to_mcp_server).into_iter().collect();
+    let system_prompt = match instructions {
+        Some(OpenInstructions::Acp(text)) => {
+            Some(acp::SystemPrompt::new(vec![acp::ContentBlock::from(
+                text.to_owned(),
+            )]))
+        }
+        _ => None,
+    };
     match setup {
         Setup::New => Outgoing::new(
             METHODS.session_new,
-            acp::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
+            acp::NewSessionRequest::new(cwd)
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt),
         ),
         // Without `replayFrom` the agent doesn't replay the conversation.
         Setup::Existing(id, _) => Outgoing::new(
             METHODS.session_resume,
-            acp::ResumeSessionRequest::new(id.to_string(), cwd).mcp_servers(mcp_servers),
+            acp::ResumeSessionRequest::new(id.to_string(), cwd)
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt),
         ),
         Setup::Replayed(id) => Outgoing::new(
             METHODS.session_resume,
@@ -104,7 +121,8 @@ pub(super) fn open(cwd: &Path, setup: &Setup<'_>, mcp_server: Option<&McpServerS
             METHODS.session_fork,
             acp::ForkSessionRequest::new(id.to_string(), cwd)
                 .cursor_id(cursor_id.map(acp::CursorId::new))
-                .mcp_servers(mcp_servers),
+                .mcp_servers(mcp_servers)
+                .system_prompt(system_prompt),
         ),
     }
 }
@@ -292,11 +310,19 @@ fn update(update: acp::SessionUpdate, params: &Value) -> serde_json::Result<Upda
                 .map_or(Update::Unknown(other.session_update), Update::TokenUsage),
             _ => Update::Unknown(other.session_update),
         },
+        acp::SessionUpdate::CompactionUpdate(update) => {
+            if update.status == MaybeUndefined::Value(acp::CompactionStatus::Completed) {
+                Update::Compacted {
+                    id: update.compaction_id.to_string(),
+                }
+            } else {
+                Update::Ignored
+            }
+        }
         // The answer to the request for the replay says the same.
         acp::SessionUpdate::ReplayComplete(_)
-        // These have no Harness event: compactions, and messages between an agent and its
-        // Subagents.
-        | acp::SessionUpdate::CompactionUpdate(_)
+        // These have no Harness event: compaction summary chunks, and messages between an agent
+        // and its Subagents.
         | acp::SessionUpdate::CompactionSummaryChunk(_)
         | acp::SessionUpdate::SessionMessage(_)
         | acp::SessionUpdate::SessionMessageChunk(_) => Update::Ignored,

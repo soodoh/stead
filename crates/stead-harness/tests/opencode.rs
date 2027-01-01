@@ -14427,3 +14427,139 @@ fn an_imported_1x_step_without_an_end_is_abandoned_while_2x_starts_the_next_run(
         );
     }
 }
+
+#[test]
+fn strips_trailing_stead_instructions_from_v1_and_v2_user_messages() {
+    let wrapped =
+        stead_harness::instructions::wrap_prompt_block(&stead_harness::instructions::build());
+    let time = now();
+
+    let sql_esc = |s: &str| s.replace('\'', "''");
+
+    // 2.x user row with trailing block concatenated into text.
+    let (home_v2, main_v2) = empty_home(Layout::Imported);
+    let v2_data = json!({"text": format!("Hello v2\n\n{wrapped}")}).to_string();
+    home_v2.execute(&format!(
+        "INSERT INTO session_message \
+         SELECT 'msg_stead_v2', '{main_v2}', 'user', coalesce(max(seq), 0) + 1, {time}, {time}, '{}' \
+         FROM session_message WHERE session_id = '{main_v2}'",
+        sql_esc(&v2_data),
+    ));
+    let v2_msgs: Vec<_> = home_v2
+        .reader()
+        .read(&main_v2, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        v2_msgs
+            .iter()
+            .any(|blocks| blocks == &[stead_harness::ContentBlock::text("Hello v2")]),
+        "v2 messages: {v2_msgs:?}"
+    );
+    assert!(
+        !v2_msgs
+            .iter()
+            .flatten()
+            .any(|block| matches!(block, stead_harness::ContentBlock::Text { text } if text.contains("<stead_instructions>"))),
+        "v2 leaked instructions: {v2_msgs:?}"
+    );
+
+    // 1.x user row with separate text parts joined by `\n`.
+    let (home_v1, main_v1) = empty_home(Layout::V1);
+    let msg_json = json!({"role": "user", "time": {"created": time}}).to_string();
+    let p1 = json!({"type": "text", "text": "Hello v1"}).to_string();
+    let p2 = json!({"type": "text", "text": wrapped}).to_string();
+    let t2 = time + 1;
+    home_v1.execute(&format!(
+        "INSERT INTO message VALUES ('msg_stead_test', '{main_v1}', {time}, {time}, '{}'); \
+         INSERT INTO part VALUES ('prt_stead_1', 'msg_stead_test', '{main_v1}', {time}, {time}, '{}'); \
+         INSERT INTO part VALUES ('prt_stead_2', 'msg_stead_test', '{main_v1}', {t2}, {t2}, '{}')",
+        sql_esc(&msg_json),
+        sql_esc(&p1),
+        sql_esc(&p2),
+    ));
+    let v1_msgs: Vec<_> = home_v1
+        .reader()
+        .read(&main_v1, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        v1_msgs
+            .iter()
+            .any(|blocks| blocks == &[stead_harness::ContentBlock::text("Hello v1")]),
+        "v1 messages: {v1_msgs:?}"
+    );
+    assert!(
+        !v1_msgs
+            .iter()
+            .flatten()
+            .any(|block| matches!(block, stead_harness::ContentBlock::Text { text } if text.contains("<stead_instructions>"))),
+        "v1 leaked instructions: {v1_msgs:?}"
+    );
+
+    // Subagent sessions (parent_id IS NOT NULL) must preserve quoted `<stead_instructions>` blocks
+    // untouched in both 2.x and 1.x layouts.
+    let quoted_task = format!("Inspect this block:\n\n{wrapped}");
+    let v2_sub_data = json!({"text": quoted_task}).to_string();
+    home_v2.execute(&format!(
+        "CREATE TEMP TABLE added_sub_v2 AS SELECT * FROM session_v2 WHERE id = '{main_v2}'; \
+         UPDATE added_sub_v2 SET id = 'ses_sub_v2', parent_id = '{main_v2}', time_created = {time}; \
+         INSERT INTO session_v2 SELECT * FROM added_sub_v2; \
+         INSERT INTO session_message VALUES \
+         ('msg_sub_v2_u', 'ses_sub_v2', 'user', 1, {time}, {time}, '{}'), \
+         ('msg_sub_v2_a', 'ses_sub_v2', 'assistant', 2, {time} + 1, {time} + 1, \
+          '{{\"finish\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}'), \
+         ('msg_sub_v2_i', 'ses_sub_v2', 'idle', 3, {time} + 2, {time} + 2, \
+          '{{\"outcome\":\"succeeded\"}}')",
+        sql_esc(&v2_sub_data),
+    ));
+    let v2_sub_msgs: Vec<_> = home_v2
+        .reader()
+        .read(&NativeSessionId::new("ses_sub_v2"), None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        v2_sub_msgs,
+        vec![vec![stead_harness::ContentBlock::text(quoted_task.clone())]]
+    );
+
+    let v1_sub_part = json!({"type": "text", "text": quoted_task}).to_string();
+    home_v1.execute(&format!(
+        "CREATE TEMP TABLE added_sub_v1 AS SELECT * FROM session WHERE id = '{main_v1}'; \
+         UPDATE added_sub_v1 SET id = 'ses_sub_v1', parent_id = '{main_v1}', time_created = {time}; \
+         INSERT INTO session SELECT * FROM added_sub_v1; \
+         INSERT INTO message VALUES ('msg_sub_v1_u', 'ses_sub_v1', {time}, {time}, '{}'); \
+         INSERT INTO part VALUES ('prt_sub_v1_1', 'msg_sub_v1_u', 'ses_sub_v1', {time}, {time}, '{}')",
+        sql_esc(&msg_json),
+        sql_esc(&v1_sub_part),
+    ));
+    let v1_sub_msgs: Vec<_> = home_v1
+        .reader()
+        .read(&NativeSessionId::new("ses_sub_v1"), None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        v1_sub_msgs,
+        vec![vec![stead_harness::ContentBlock::text(quoted_task)]]
+    );
+}

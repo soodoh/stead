@@ -153,6 +153,7 @@ pub fn check_thread(
         if has_entries {
             outbox::remove_rewinds(tx, &thread_id)?;
             harness_sessions::set_suggested_reply(tx, &thread_id, None)?;
+            harness_sessions::set_instructions_fingerprint(tx, &thread_id, None)?;
             if session.pending_rewind.is_some() {
                 harness_sessions::set_pending_rewind(tx, &thread_id, None)?;
             }
@@ -246,7 +247,8 @@ fn repair_last_anchor(
         if !state.is_between_turns(&waiting) {
             return Ok(());
         }
-        harness_sessions::set_last_anchor(tx, &thread_id, &repaired)
+        harness_sessions::set_last_anchor(tx, &thread_id, &repaired)?;
+        harness_sessions::set_instructions_fingerprint(tx, &thread_id, None)
     })
 }
 
@@ -768,6 +770,12 @@ mod tests {
                 )?;
                 harness_sessions::set_resumable(tx, &thread_id)?;
                 harness_sessions::set_last_anchor(tx, &thread_id, &Anchor::claude_uuid("a1"))?;
+                harness_sessions::set_instructions_fingerprint(
+                    tx,
+                    &thread_id,
+                    Some("prior-stead-fingerprint"),
+                )?;
+                harness_sessions::set_instructions_compacted_at_seq(tx, &thread_id, Some(4))?;
                 harness_sessions::set_suggested_reply(tx, &thread_id, Some("Obsolete suggestion"))?;
                 crate::threads::index::publish(tx, &thread_id, &profiles, now)?;
                 let before = crate::database::environment_index::get(
@@ -812,6 +820,11 @@ mod tests {
         assert!(claude_session.process.as_ref().unwrap().stale);
         assert_eq!(claude_session.pending_rewind, None);
         assert_eq!(claude_session.suggested_reply, None);
+        assert_eq!(
+            claude_session.instructions_fingerprint, None,
+            "external catch-up must invalidate Claude's snapshotted instructions fingerprint"
+        );
+        assert_eq!(claude_session.instructions_compacted_at_seq, None);
         let rec = db
             .read(|conn| {
                 crate::database::environment_index::get(

@@ -843,6 +843,25 @@ pub enum EventKind {
         /// Why the server is unavailable.
         reason: String,
     },
+    /// The Harness compacted the conversation context.
+    ///
+    /// For Claude this updates the session's recorded instructions fingerprint to the running
+    /// process's text so later launches can drop `--system-prompt-snapshot off`. For ACP agents
+    /// without native system-prompt support, the next ordinary prompt carries Stead's instructions
+    /// again.
+    Compacted,
+    /// Prompt-borne Stead instructions were accepted by an ACP agent without native system-prompt
+    /// support, on the user message sent by `command_id`.
+    ///
+    /// Emitted immediately before the corresponding [`UserMessage`](Self::UserMessage) echo so
+    /// Steady can persist the delivered fingerprint, Thread log item id, and optional native
+    /// anchor across restarts and Rewinds.
+    PromptInstructionsDelivered {
+        /// The [`Command`] that carried the instructions block.
+        command_id: CommandId,
+        /// Fingerprint of the instructions text that was delivered.
+        fingerprint: String,
+    },
     /// What a Turn used, reported once per Turn.
     ///
     /// Every number is for this Turn alone. An adapter whose Harness reports running totals has

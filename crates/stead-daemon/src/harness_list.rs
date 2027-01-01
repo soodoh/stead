@@ -85,8 +85,7 @@ pub fn list(
                             configured: profiles.is_configured(&profile.slug),
                             enabled: profile.settings.enabled,
                             binary: binary(lookup),
-                            // Stead's instructions come with #498.
-                            instructions: None,
+                            instructions: profile.stead_instructions(),
                             continuation_key: Some(key.to_string()),
                             billing_account: Some(profiles.billing_account(profile)),
                         }

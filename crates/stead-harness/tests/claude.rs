@@ -146,6 +146,177 @@ fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
 }
 
 #[test]
+fn launch_merges_profile_append_system_prompt_and_leaves_file_form_alone() {
+    let stead = stead_harness::instructions::build();
+
+    // Without profile args, Stead's text is passed directly.
+    let request = HeadlessLaunchRequest::new_session("/work").with_instructions(stead.clone());
+    let spec = adapter().headless_launch_spec(&request).unwrap();
+    let flags: Vec<_> = spec
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| {
+            arg.as_str() == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+        })
+        .collect();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(spec.args[flags[0].0 + 1], stead);
+
+    // Profile `--append-system-prompt X` merges profile first, Stead after, into one flag.
+    let mut separate = HeadlessLaunchRequest::new_session("/work").with_instructions(stead.clone());
+    separate.profile.extra_args = vec![
+        "--debug".to_owned(),
+        "--append-system-prompt".to_owned(),
+        "Profile rules".to_owned(),
+        "--append-system-prompt-file".to_owned(),
+        "/etc/prompt.md".to_owned(),
+    ];
+    let spec = adapter().headless_launch_spec(&separate).unwrap();
+    let count = spec
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+        })
+        .count();
+    assert_eq!(count, 1);
+    let pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .unwrap();
+    assert_eq!(spec.args[pos + 1], format!("Profile rules\n\n{stead}"));
+    // `--append-system-prompt-file` stays untouched.
+    let file_pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt-file")
+        .unwrap();
+    assert_eq!(spec.args[file_pos + 1], "/etc/prompt.md");
+
+    // Profile `--append-system-prompt=X` (and multiple flags where only the last wins) merges too,
+    // leaving `--append-system-prompt-file=Y` untouched.
+    let mut equals = HeadlessLaunchRequest::new_session("/work").with_instructions(stead.clone());
+    equals.profile.extra_args = vec![
+        "--append-system-prompt".to_owned(),
+        "Ignored earlier".to_owned(),
+        "--append-system-prompt=Winning profile".to_owned(),
+        "--append-system-prompt-file=/etc/file.md".to_owned(),
+    ];
+    let spec = adapter().headless_launch_spec(&equals).unwrap();
+    let count = spec
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+        })
+        .count();
+    assert_eq!(count, 1);
+    let pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .unwrap();
+    assert_eq!(spec.args[pos + 1], format!("Winning profile\n\n{stead}"));
+    assert!(
+        spec.args
+            .iter()
+            .any(|arg| arg == "--append-system-prompt-file=/etc/file.md")
+    );
+
+    // Turning instructions off leaves profile args untouched.
+    let mut off = HeadlessLaunchRequest::new_session("/work");
+    off.profile.extra_args = vec!["--append-system-prompt=Only profile".to_owned()];
+    let spec = adapter().headless_launch_spec(&off).unwrap();
+    assert_eq!(spec.args[0], "--append-system-prompt=Only profile");
+    assert!(!spec.args.iter().any(|arg| arg == "--append-system-prompt"));
+
+    // `effective_append_system_prompt` matches launch behavior in all forms.
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(&[], Some(&stead)),
+        Some(stead.clone())
+    );
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(
+            &[
+                "--append-system-prompt=First".to_owned(),
+                "--append-system-prompt".to_owned(),
+                "Second".to_owned()
+            ],
+            Some(&stead),
+        ),
+        Some(format!("Second\n\n{stead}"))
+    );
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(
+            &["--append-system-prompt=Only profile".to_owned()],
+            None,
+        ),
+        Some("Only profile".to_owned())
+    );
+    assert_eq!(
+        stead_harness::claude::effective_append_system_prompt(
+            &["--append-system-prompt-file=/etc/file.md".to_owned()],
+            None,
+        ),
+        None
+    );
+}
+
+#[test]
+fn system_prompt_snapshot_off_applies_to_resume_and_fork_only() {
+    let parent = NativeSessionId::new("37c2b62f-d1c5-41dd-899f-248a883587b9");
+
+    // New sessions never pass `--system-prompt-snapshot off`.
+    let new_spec = adapter()
+        .without_system_prompt_snapshot()
+        .headless_launch_spec(&HeadlessLaunchRequest::new_session("/work"))
+        .unwrap();
+    assert!(
+        !new_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--system-prompt-snapshot")
+    );
+
+    // Resume passes `--system-prompt-snapshot off` only when requested.
+    let resume_req = HeadlessLaunchRequest::resume("/work", NativeSessionId::new(SESSION));
+    let default_resume = adapter().headless_launch_spec(&resume_req).unwrap();
+    assert!(
+        !default_resume
+            .args
+            .iter()
+            .any(|arg| arg == "--system-prompt-snapshot")
+    );
+    let off_resume = adapter()
+        .without_system_prompt_snapshot()
+        .headless_launch_spec(&resume_req)
+        .unwrap();
+    let pos = off_resume
+        .args
+        .iter()
+        .position(|arg| arg == "--system-prompt-snapshot")
+        .unwrap();
+    assert_eq!(off_resume.args[pos + 1], "off");
+
+    // Fork passes `--system-prompt-snapshot off` when requested.
+    let fork_req = HeadlessLaunchRequest::fork("/work", parent.clone(), None)
+        .with_session_id(NativeSessionId::new(SESSION));
+    let off_fork = adapter()
+        .with_fork_origin(parent)
+        .without_system_prompt_snapshot()
+        .headless_launch_spec(&fork_req)
+        .unwrap();
+    let pos = off_fork
+        .args
+        .iter()
+        .position(|arg| arg == "--system-prompt-snapshot")
+        .unwrap();
+    assert_eq!(off_fork.args[pos + 1], "off");
+}
+
+#[test]
 fn the_version_probe_runs_claude_version_and_reads_its_answer() {
     let mut request = ProbeLaunchRequest {
         cwd: "/tmp".into(),

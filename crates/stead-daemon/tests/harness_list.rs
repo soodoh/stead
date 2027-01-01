@@ -103,6 +103,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             name = "Work"
             enabled = false
             binary_path = "{}"
+            instructions.stead = false
 
             [profiles.gone]
             harness = "pi"
@@ -143,12 +144,12 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
         serde_json::to_value(harness.unwrap()).unwrap()
     };
 
+    let stead_instructions = stead_harness::instructions::build();
     let user_home = (home.variables())("HOME").map(PathBuf::from).unwrap();
     let claude_key = format!("claude:{}", user_home.join(".claude").display());
     let pi_key = format!("pi:{}", user_home.join(".pi/agent").display());
     let gemini_key = format!("gemini:{}", user_home.display());
     let acp_key = format!("acp:{}", user_home.display());
-
     let tested = json!({ "type": "found", "path": claude, "version": "2.1.348", "tested": true });
     assert_eq!(
         json("claude"),
@@ -164,6 +165,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                     "configured": false,
                     "enabled": true,
                     "binary": tested,
+                    "instructions": stead_instructions,
                     "continuation_key": claude_key,
                     "billing_account": claude_key,
                 },
@@ -194,6 +196,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                     "configured": false,
                     "enabled": true,
                     "binary": { "type": "missing", "looked_for": "pi" },
+                    "instructions": stead_instructions,
                     "continuation_key": pi_key,
                     "billing_account": pi_key,
                 },
@@ -202,6 +205,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                     "configured": true,
                     "enabled": true,
                     "binary": { "type": "missing", "looked_for": "/nowhere/pi" },
+                    "instructions": stead_instructions,
                     "continuation_key": pi_key,
                     "billing_account": pi_key,
                 },
@@ -222,6 +226,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                 "configured": false,
                 "enabled": true,
                 "binary": untested,
+                "instructions": stead_instructions,
                 "continuation_key": gemini_key,
                 "billing_account": gemini_key,
             }],
@@ -239,6 +244,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                 "configured": false,
                 "enabled": true,
                 "binary": { "type": "missing" },
+                "instructions": stead_instructions,
                 "continuation_key": acp_key,
                 "billing_account": acp_key,
             },
@@ -247,6 +253,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                 "configured": true,
                 "enabled": true,
                 "binary": at_binary_path,
+                "instructions": stead_instructions,
                 "continuation_key": acp_key,
                 "billing_account": acp_key,
             },
@@ -282,6 +289,7 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
     assert_eq!(claude["binary"]["version"], "2.1.348");
     assert_eq!(claude["profiles"], json!([]));
     let binary = json!({ "type": "found", "path": pi, "version": "1.10.0", "tested": true });
+    let stead_instructions = stead_harness::instructions::build();
     let user_home = (home.variables())("HOME").map(PathBuf::from).unwrap();
     let pi_key = format!("pi:{}", user_home.join(".pi/agent").display());
     assert_eq!(
@@ -293,6 +301,7 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
                 "configured": true,
                 "enabled": true,
                 "binary": binary,
+                "instructions": stead_instructions,
                 "continuation_key": pi_key,
                 "billing_account": pi_key,
             },
@@ -301,6 +310,7 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
                 "configured": true,
                 "enabled": true,
                 "binary": binary,
+                "instructions": stead_instructions,
                 "continuation_key": pi_key,
                 "billing_account": pi_key,
             },

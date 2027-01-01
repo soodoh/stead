@@ -122,6 +122,15 @@ pub(super) enum Setup<'a> {
     Fork(&'a NativeSessionId, Option<&'a str>),
 }
 
+/// Native system-prompt append instructions to include on a session open request.
+#[derive(Clone, Copy)]
+pub(super) enum OpenInstructions<'a> {
+    /// Standard ACP `systemPrompt` (`mode: "append"`).
+    Acp(&'a str),
+    /// Antigravity `_meta.antigravity.systemPrompt.append`.
+    Agy(&'a str),
+}
+
 /// The answer to the request that opened the session.
 #[derive(Default)]
 pub(super) struct Opened {
@@ -232,6 +241,10 @@ pub(super) enum Update {
     /// The session went back to a cursor.
     Rewound {
         cursor_id: String,
+    },
+    /// A compaction completed on the session.
+    Compacted {
+        id: String,
     },
     Subagent(SubagentPatch),
     Notice {
@@ -433,9 +446,9 @@ pub(super) fn agent(answer: &Value) -> Result<(Protocol, Agent), String> {
 }
 
 impl Protocol {
-    pub(super) fn initialize(self) -> Outgoing {
+    pub(super) fn initialize(self, request_compaction: bool) -> Outgoing {
         match self {
-            Self::V1 => v1::initialize(),
+            Self::V1 => v1::initialize(request_compaction),
             Self::V2 => v2::initialize(),
         }
     }
@@ -445,10 +458,11 @@ impl Protocol {
         cwd: &Path,
         setup: &Setup<'_>,
         mcp_server: Option<&McpServerSpec>,
+        instructions: Option<OpenInstructions<'_>>,
     ) -> Outgoing {
         match self {
-            Self::V1 => v1::open(cwd, setup, mcp_server),
-            Self::V2 => v2::open(cwd, setup, mcp_server),
+            Self::V1 => v1::open(cwd, setup, mcp_server, instructions),
+            Self::V2 => v2::open(cwd, setup, mcp_server, instructions),
         }
     }
 
