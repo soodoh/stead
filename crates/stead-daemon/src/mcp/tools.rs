@@ -12,6 +12,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use stead_protocol::Timestamp;
+use stead_protocol::thread_log::ThreadId;
 
 use super::CallContext;
 use super::policy::{WriteIntent, v1_tool_policy};
@@ -20,6 +22,7 @@ use super::registry::{
     ToolHandler, ToolRegistry, fn_handler,
 };
 use super::result::{MAX_RESULT_BYTES, ToolResult};
+use crate::database::WriteTx;
 use crate::database::links::{self, LinkedBy, UnlinkOutcome};
 use crate::database::threads as db_threads;
 use crate::database::workflows;
@@ -464,18 +467,54 @@ fn v1_tool_with_handler(
     }
 }
 
+enum CallerWrite<T> {
+    Missing,
+    Archived,
+    Done(T),
+}
+
+fn write_for_live_caller<T: Send + 'static>(
+    ctx: &CallContext,
+    tool_name: &str,
+    operation: impl FnOnce(&mut WriteTx<'_>, &ThreadId, Timestamp) -> rusqlite::Result<T>
+    + Send
+    + 'static,
+) -> Result<T, ToolResult> {
+    let Some(services) = ctx.services.as_ref() else {
+        return Err(ToolResult::error(format!(
+            "Steady services are unavailable for `{tool_name}`"
+        )));
+    };
+    let thread_id = ctx.thread_id.clone();
+    let now = (services.clock)();
+    let outcome = services.database.write(move |tx| {
+        if db_threads::state(tx, &thread_id)?.is_none() {
+            return Ok(CallerWrite::Missing);
+        }
+        if db_threads::is_archived(tx, &thread_id)? {
+            return Ok(CallerWrite::Archived);
+        }
+        operation(tx, &thread_id, now).map(CallerWrite::Done)
+    });
+    match outcome {
+        Ok(CallerWrite::Done(value)) => Ok(value),
+        Ok(CallerWrite::Missing) => Err(ToolResult::error("calling Thread no longer exists")),
+        Ok(CallerWrite::Archived) => {
+            Err(ToolResult::error("archived Threads cannot call MCP tools"))
+        }
+        Err(err) => Err(ToolResult::error(format!(
+            "failed to run `{tool_name}`: {err}"
+        ))),
+    }
+}
+
 fn handle_submit_output(ctx: &CallContext, arguments: Value) -> ToolResult {
     let Some(value) = arguments.get("value") else {
         return ToolResult::error("missing required argument `value`");
     };
-    let Some(services) = ctx.services.as_ref() else {
-        return ToolResult::error("Steady services are unavailable for `submit_output`");
-    };
-    let thread_id = ctx.thread_id.clone();
-    let now = (services.clock)();
     let value = value.clone();
-    let outcome = services.database.write(move |tx| {
-        let Some(waiting) = workflows::waiting_agent_output(tx, &thread_id)? else {
+    let outcome = match write_for_live_caller(ctx, "submit_output", move |tx, thread_id, now| {
+        let Some(waiting) = workflows::waiting_agent_output(tx, thread_id)? else {
             return Ok(SubmitOutcome::NoWaitingStep);
         };
         let mismatches = match stead_engine::validate(&waiting.output_schema, &value) {
@@ -485,24 +524,26 @@ fn handle_submit_output(ctx: &CallContext, arguments: Value) -> ToolResult {
         if !mismatches.is_empty() {
             return Ok(SubmitOutcome::Mismatches(mismatches));
         }
-        workflows::record_agent_output(tx, &thread_id, &value, now)?;
+        workflows::record_agent_output(tx, thread_id, &value, now)?;
         Ok(SubmitOutcome::Accepted)
-    });
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => return err,
+    };
     match outcome {
-        Ok(SubmitOutcome::Accepted) => {
+        SubmitOutcome::Accepted => {
             ToolResult::text("Output accepted; it will be used when this Turn ends.")
         }
-        Ok(SubmitOutcome::NoWaitingStep) => {
+        SubmitOutcome::NoWaitingStep => {
             ToolResult::error("no workflow step is waiting for output on this Thread")
         }
-        Ok(SubmitOutcome::UnusableSchema(err)) => ToolResult::error(format!(
+        SubmitOutcome::UnusableSchema(err) => ToolResult::error(format!(
             "cannot validate output because the step has an {err}; do not retry—explain this \
              error in your reply"
         )),
-        Ok(SubmitOutcome::Mismatches(mismatches)) => {
+        SubmitOutcome::Mismatches(mismatches) => {
             ToolResult::error(format_mismatches(&mismatches, MAX_RESULT_BYTES))
         }
-        Err(err) => ToolResult::error(format!("failed to record submitted output: {err}")),
     }
 }
 
@@ -554,7 +595,7 @@ fn format_mismatches(mismatches: &[stead_engine::Mismatch], max_bytes: usize) ->
         let footer = if total > 1 {
             omitted_footer(total - 1)
         } else {
-            String::new()
+            "\n... (truncated to stay within the 8 KB limit)".to_owned()
         };
         let prefix = "\n- ";
         let ellipsis = "…";
@@ -599,27 +640,16 @@ fn handle_link(ctx: &CallContext, arguments: Value) -> ToolResult {
         Ok(reference) => reference,
         Err(err) => return err,
     };
-    let Some(services) = ctx.services.as_ref() else {
-        return ToolResult::error("Steady services are unavailable for `link`");
-    };
-    let thread_id = ctx.thread_id.clone();
-    let now = (services.clock)();
     let write_ref = reference.clone();
-    let outcome = services.database.write(move |tx| {
-        if db_threads::state(tx, &thread_id)?.is_none() {
-            return Ok(false);
-        }
-        links::link(tx, &thread_id, &write_ref, LinkedBy::Agent, now)?;
-        Ok(true)
-    });
-    match outcome {
-        Ok(true) => ToolResult::text(format!(
+    match write_for_live_caller(ctx, "link", move |tx, thread_id, now| {
+        links::link(tx, thread_id, &write_ref, LinkedBy::Agent, now)
+    }) {
+        Ok(()) => ToolResult::text(format!(
             "Linked {} {}",
             link_kind_label(reference.kind),
             reference.url()
         )),
-        Ok(false) => ToolResult::error("calling Thread no longer exists"),
-        Err(err) => ToolResult::error(format!("failed to link {}: {err}", reference.url())),
+        Err(err) => err,
     }
 }
 
@@ -628,38 +658,31 @@ fn handle_unlink(ctx: &CallContext, arguments: Value) -> ToolResult {
         Ok(reference) => reference,
         Err(err) => return err,
     };
-    let Some(services) = ctx.services.as_ref() else {
-        return ToolResult::error("Steady services are unavailable for `unlink`");
-    };
-    let thread_id = ctx.thread_id.clone();
-    let now = (services.clock)();
     let write_ref = reference.clone();
-    let outcome = services.database.write(move |tx| {
-        if db_threads::state(tx, &thread_id)?.is_none() {
-            return Ok(None);
-        }
-        links::unlink(tx, &thread_id, &write_ref, now).map(Some)
-    });
+    let outcome = match write_for_live_caller(ctx, "unlink", move |tx, thread_id, now| {
+        links::unlink(tx, thread_id, &write_ref, now)
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => return err,
+    };
     match outcome {
-        Ok(Some(UnlinkOutcome::Unlinked)) => ToolResult::text(format!(
+        UnlinkOutcome::Unlinked => ToolResult::text(format!(
             "Unlinked {} {}",
             link_kind_label(reference.kind),
             reference.url()
         )),
-        Ok(Some(UnlinkOutcome::NotLinked)) => ToolResult::text(format!(
+        UnlinkOutcome::NotLinked => ToolResult::text(format!(
             "No link to {} {} on this Thread",
             link_kind_label(reference.kind),
             reference.url()
         )),
-        Ok(Some(UnlinkOutcome::OnBranch)) => ToolResult::error(format!(
+        UnlinkOutcome::OnBranch => ToolResult::error(format!(
             "cannot unlink {}: it comes from this Thread's current branch and would be found again",
             reference.url()
         )),
-        Ok(Some(UnlinkOutcome::Owned)) => ToolResult::error(format!(
+        UnlinkOutcome::Owned => ToolResult::error(format!(
             "cannot unlink {}: this Thread owns this pull request",
             reference.url()
         )),
-        Ok(None) => ToolResult::error("calling Thread no longer exists"),
-        Err(err) => ToolResult::error(format!("failed to unlink {}: {err}", reference.url())),
     }
 }

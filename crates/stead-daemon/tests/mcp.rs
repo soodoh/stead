@@ -2789,7 +2789,7 @@ fn submit_output_validates_schemas_caps_mismatches_and_refuses_no_step_or_archiv
     // Turn 3: many mismatches (> 8 KB) -> capped with exact omitted count.
     // Turn 4: single huge mismatch (> 8 KB) -> capped cleanly without `offset=`.
     // Turn 5: unusable schema (`minimum`) -> schema error, not a value mismatch.
-    // Turn 6: archived caller -> submit_output, link, and unlink all refused.
+    // Afterward, archive the Thread and check submit_output, link, and unlink via the holder relay.
     let scenario = Scenario::claude()
         .with_turn(
             TurnSpec::new()
@@ -2950,8 +2950,8 @@ fn submit_output_validates_schemas_caps_mismatches_and_refuses_no_step_or_archiv
     assert!(results[5].1);
     assert!(results[5].2.len() <= MAX_RESULT_BYTES);
     assert!(
-        !results[5].2.contains("offset="),
-        "submit_output has no offset parameter: {}",
+        results[5].2.contains("truncated") && !results[5].2.contains("offset="),
+        "single huge mismatch must say it was truncated without offset=: {}",
         results[5].2
     );
 
@@ -2987,7 +2987,8 @@ fn submit_output_validates_schemas_caps_mismatches_and_refuses_no_step_or_archiv
         results[6].2
     );
 
-    // Archived caller refusal for submit_output, link, and unlink via the live holder relay.
+    // Archived caller refusal for submit_output, link, and unlink via the live holder relay
+    // (sent directly so no new Turn unarchives the Thread).
     let mut shim = LinkClient::connect(holder_socket(&steady, &wf_id)).unwrap();
     let ServerMessage::ToolsCache { .. } = next_server_message(&mut shim) else {
         panic!("expected tools_cache");
