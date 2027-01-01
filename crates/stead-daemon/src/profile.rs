@@ -110,6 +110,17 @@ pub struct ContinuationKey {
     pub home_dir: PathBuf,
 }
 
+impl fmt::Display for ContinuationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.harness,
+            self.home_dir.components().collect::<PathBuf>().display()
+        )
+    }
+}
+
 impl Profiles {
     /// All the settings.
     pub fn settings(&self) -> &Settings {
@@ -224,10 +235,7 @@ impl Profiles {
     pub fn billing_account(&self, profile: &HarnessProfile) -> String {
         match &profile.settings.usage.account {
             Some(account) => account.clone(),
-            None => {
-                let key = self.continuation_key(profile);
-                format!("{}:{}", key.harness, key.home_dir.display())
-            }
+            None => self.continuation_key(profile).to_string(),
         }
     }
 

@@ -87,11 +87,7 @@ pub fn list(
                             binary: binary(lookup),
                             // Stead's instructions come with #498.
                             instructions: None,
-                            continuation_key: Some(format!(
-                                "{}:{}",
-                                key.harness,
-                                key.home_dir.display()
-                            )),
+                            continuation_key: Some(key.to_string()),
                             billing_account: Some(profiles.billing_account(profile)),
                         }
                     })

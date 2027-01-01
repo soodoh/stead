@@ -10,6 +10,7 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Size;
 use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo, ModelInfo};
@@ -574,4 +575,393 @@ fn shift_tab_cycles_modes_skipping_unsupported_and_implement_plan_exits_plan_mod
         })
         .expect("implement message sent");
     assert!(off_idx < send_idx);
+}
+
+#[test]
+fn pi_running_thread_keeps_model_and_effort_and_slash_model_focuses_model() {
+    let steady = FakeSteady::new();
+    let mut driver = open_with_record(
+        &steady,
+        json!({
+            "cwd": CWD,
+            "title": "Pi thread",
+            "profile": "pi",
+            "harness": "pi",
+            "capabilities": ["streaming", "interrupt", "full_access"],
+            "model_at_launch": true,
+            "effort_at_launch": true,
+            "access_level": "full_access",
+            "plan_mode": false,
+            "state": "idle",
+            "project_id": "stead",
+            "empty": false,
+            "updated_at": "2026-12-24T12:00:00.000Z"
+        }),
+    );
+
+    // `/model` focuses `Model` immediately before `HarnessList` returns.
+    type_text(&mut driver, "/model");
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Thread options");
+    assert_shows(&driver, "Profile");
+    assert_shows(&driver, "Model");
+    assert_shows(&driver, "Effort");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Thread options · Model");
+    wait_for_metadata(&mut driver, &steady);
+    assert_shows(&driver, "Known Model");
+}
+
+#[test]
+fn edit_view_pins_query_and_warnings_when_scrolling_at_60x20() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([user("m1", "Hello"), started(), completed("f1")]);
+    let mut claude_profiles = vec![HarnessProfileInfo {
+        slug: "claude".to_owned(),
+        name: Some("Personal".to_owned()),
+        configured: true,
+        enabled: true,
+        binary: found_binary("/usr/bin/claude"),
+        instructions: None,
+        continuation_key: Some("claude:/home/me/.claude".to_owned()),
+        billing_account: Some("acct-personal".to_owned()),
+    }];
+    for idx in 1..=13 {
+        claude_profiles.push(HarnessProfileInfo {
+            slug: format!("claude-{idx:02}"),
+            name: Some(format!("Profile {idx:02}")),
+            configured: true,
+            enabled: true,
+            binary: found_binary("/usr/bin/claude"),
+            instructions: None,
+            continuation_key: Some("claude:/home/me/.claude".to_owned()),
+            billing_account: Some("acct-personal".to_owned()),
+        });
+    }
+    let harnesses = vec![
+        HarnessInfo {
+            id: "claude".to_owned(),
+            name: "Claude Code".to_owned(),
+            binary: found_binary("/usr/bin/claude"),
+            tested_versions: None,
+            signs_in: true,
+            profiles: claude_profiles,
+        },
+        HarnessInfo {
+            id: "codex".to_owned(),
+            name: "Codex".to_owned(),
+            binary: found_binary("/usr/bin/codex"),
+            tested_versions: None,
+            signs_in: true,
+            profiles: vec![HarnessProfileInfo {
+                slug: "codex".to_owned(),
+                name: Some("Codex Team".to_owned()),
+                configured: true,
+                enabled: true,
+                binary: found_binary("/usr/bin/codex"),
+                instructions: None,
+                continuation_key: Some("codex:/home/me/.codex".to_owned()),
+                billing_account: Some("acct-codex".to_owned()),
+            }],
+        },
+    ];
+    let models: Vec<ModelInfo> = (1..=18)
+        .map(|idx| ModelInfo {
+            id: format!("model-{idx:02}"),
+            name: format!("Model {idx:02}"),
+            description: None,
+            effort_levels: None,
+            default_effort: None,
+            hidden: false,
+            favorite: false,
+            custom: false,
+        })
+        .collect();
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ViewClose { .. } => Some(Outcome::Result(ResponseBody::ViewClosed)),
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses.clone(),
+        })),
+        RequestBody::ModelList { profile, .. } => Some(Outcome::Result(ResponseBody::ModelList {
+            profile: profile.clone(),
+            models: models.clone(),
+            default_model: Some("model-01".to_owned()),
+            read_at: None,
+            error: None,
+        })),
+        RequestBody::ThreadSetOptions { thread_id, .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadOptionsSet {
+                thread: Box::new(a_thread(thread_id.as_str(), CWD, Some("Fix the build"))),
+            }))
+        }
+        _ => None,
+    });
+    steady.upsert_index_record("project", "stead", json!({ "path": CWD, "title": "stead" }));
+    steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "cwd": CWD,
+            "title": "Fix the build",
+            "profile": "claude",
+            "harness": "claude",
+            "access_level": "supervised",
+            "plan_mode": false,
+            "state": "idle",
+            "project_id": "stead",
+            "empty": false,
+            "updated_at": "2026-12-24T12:00:00.000Z"
+        }),
+    );
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.resize(Size::new(60, 20));
+    driver.wait_for(is_snapshot);
+
+    driver.key(control('o'));
+    wait_for_metadata(&mut driver, &steady);
+    driver.key(KeyCode::Enter); // Profile editor
+    for _ in 0..14 {
+        driver.key(KeyCode::Down);
+    }
+    let screen = driver.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(
+        rows[2].contains('›'),
+        "query row should stay pinned:\n{screen}"
+    );
+    assert_eq!(driver.cursor().map(|(pos, _)| pos.y), Some(2));
+    assert_shows(&driver, "Continues by Handoff");
+    assert_shows(&driver, "Drops model, effort and model options");
+    assert_shows(&driver, "Drops speed");
+    assert_shows(&driver, "Codex Team");
+
+    // Clicking the scrolled `codex` row resolves through pinned hit-testing.
+    click_on(&mut driver, "Codex Team");
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSetOptions { options, .. }
+                if options.profile.as_deref() == Some("codex")
+        )
+    });
+
+    // Model editor also keeps its query prompt and cursor pinned when scrolled.
+    driver.key(KeyCode::Down); // Model
+    driver.key(KeyCode::Enter);
+    for _ in 0..18 {
+        driver.key(KeyCode::Down);
+    }
+    let model_screen = driver.screen();
+    let model_rows: Vec<&str> = model_screen.lines().collect();
+    assert!(
+        model_rows[2].contains('›'),
+        "model query row should stay pinned:\n{model_screen}"
+    );
+    assert_eq!(driver.cursor().map(|(pos, _)| pos.y), Some(2));
+    assert_shows(&driver, "Model 18");
+}
+
+#[test]
+fn effort_editor_populates_known_and_empty_levels_when_model_list_arrives() {
+    let steady = FakeSteady::new();
+    let mut driver = open_with_record(
+        &steady,
+        json!({
+            "cwd": CWD,
+            "title": "Fix the build",
+            "profile": "claude",
+            "harness": "claude",
+            "model": "model-known",
+            "effort": "medium",
+            "access_level": "supervised",
+            "plan_mode": false,
+            "state": "idle",
+            "project_id": "stead",
+            "empty": false,
+            "updated_at": "2026-12-24T12:00:00.000Z"
+        }),
+    );
+
+    // Open Thread options and enter Effort while `ModelList` is still in flight.
+    driver.key(control('o'));
+    driver.key(KeyCode::Down); // Model
+    driver.key(KeyCode::Down); // Effort
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Effort levels unknown");
+
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ModelList { .. }),
+                ..
+            }
+        )
+    });
+    assert_hides(&driver, "Effort levels unknown");
+    assert_shows(&driver, "low");
+    assert_shows(&driver, "medium");
+    assert_shows(&driver, "high");
+
+    // Typing an unlisted effort cannot be submitted once levels are known.
+    type_text(&mut driver, "bogus");
+    assert_shows(&driver, "No matching effort levels");
+    driver.key(KeyCode::Enter);
+    assert!(
+        !asked(&steady)
+            .iter()
+            .any(|body| matches!(body, RequestBody::ThreadSetOptions { .. }))
+    );
+
+    for _ in 0..5 {
+        driver.key(KeyCode::Backspace);
+    }
+    type_text(&mut driver, "high");
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSetOptions { options, .. }
+                if options.effort.as_deref() == Some("high")
+        )
+    });
+
+    // When `ModelList` returns `Some([])`, the open Effort editor rejects unlisted input too.
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([user("m1", "Hello"), started(), completed("f1")]);
+    let harnesses = harness_fixture();
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ViewClose { .. } => Some(Outcome::Result(ResponseBody::ViewClosed)),
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses.clone(),
+        })),
+        RequestBody::ModelList { profile, .. } => Some(Outcome::Result(ResponseBody::ModelList {
+            profile: profile.clone(),
+            models: vec![ModelInfo {
+                id: "model-no-effort".to_owned(),
+                name: "No Effort Model".to_owned(),
+                description: None,
+                effort_levels: Some(Vec::new()),
+                default_effort: None,
+                hidden: false,
+                favorite: false,
+                custom: false,
+            }],
+            default_model: Some("model-no-effort".to_owned()),
+            read_at: None,
+            error: None,
+        })),
+        RequestBody::ThreadSetOptions { thread_id, .. } => {
+            Some(Outcome::Result(ResponseBody::ThreadOptionsSet {
+                thread: Box::new(a_thread(thread_id.as_str(), CWD, Some("Fix the build"))),
+            }))
+        }
+        _ => None,
+    });
+    steady.upsert_index_record("project", "stead", json!({ "path": CWD, "title": "stead" }));
+    steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "cwd": CWD,
+            "title": "Fix the build",
+            "profile": "claude",
+            "harness": "claude",
+            "model": "model-no-effort",
+            "effort": "medium",
+            "access_level": "supervised",
+            "plan_mode": false,
+            "state": "idle",
+            "project_id": "stead",
+            "empty": false,
+            "updated_at": "2026-12-24T12:00:00.000Z"
+        }),
+    );
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    driver.key(control('o'));
+    driver.key(KeyCode::Down); // Model
+    driver.key(KeyCode::Down); // Effort
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "Effort levels unknown");
+    driver.wait_for(|e| {
+        matches!(
+            e,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ModelList { .. }),
+                ..
+            }
+        )
+    });
+    assert_shows(&driver, "This model takes no effort level");
+    type_text(&mut driver, "high");
+    assert_shows(&driver, "No matching effort levels");
+    driver.key(KeyCode::Enter);
+    assert!(
+        !asked(&steady)
+            .iter()
+            .any(|body| matches!(body, RequestBody::ThreadSetOptions { .. }))
+    );
+}
+
+#[test]
+fn shift_tab_exits_plan_mode_on_plan_only_acp_capabilities() {
+    let steady = FakeSteady::new();
+    let mut driver = open_with_record(
+        &steady,
+        json!({
+            "cwd": CWD,
+            "title": "ACP thread",
+            "profile": "claude",
+            "harness": "acp",
+            "access_level": "full_access",
+            "plan_mode": false,
+            "capabilities": ["full_access", "plan_mode"],
+            "state": "idle",
+            "project_id": "stead",
+            "empty": false,
+            "updated_at": "2026-12-24T12:00:00.000Z"
+        }),
+    );
+
+    driver.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSetOptions { options, .. } if options.plan_mode == Some(true)
+        )
+    });
+    driver.wait_for(is_response);
+
+    steady.upsert_index_record(
+        "thread",
+        THREAD,
+        json!({
+            "cwd": CWD,
+            "title": "ACP thread",
+            "profile": "claude",
+            "harness": "acp",
+            "access_level": "full_access",
+            "plan_mode": true,
+            "capabilities": ["full_access", "plan_mode"],
+            "state": "idle",
+            "project_id": "stead",
+            "empty": false,
+            "updated_at": "2026-12-24T12:00:00.000Z"
+        }),
+    );
+    driver.wait_for(is_index_change);
+
+    driver.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ThreadSetOptions { options, .. } if options.plan_mode == Some(false)
+        )
+    });
 }

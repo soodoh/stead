@@ -313,6 +313,8 @@ fn profiles_report_custom_home_continuation_key_and_billing_account() {
     let home = Home::new();
     let custom = home.paths().data.join("custom-claude");
     fs::create_dir_all(&custom).unwrap();
+    let custom_slash = home.paths().data.join("custom-slash");
+    fs::create_dir_all(&custom_slash).unwrap();
     install(&home, "claude", "echo 2.1.348");
     set_up(
         &home,
@@ -323,25 +325,29 @@ fn profiles_report_custom_home_continuation_key_and_billing_account() {
             home = "{}"
             [profiles.alt.usage]
             account = "team-acct"
+            [profiles.slash]
+            harness = "claude"
+            home = "{}/"
             "#,
-            custom.display()
+            custom.display(),
+            custom_slash.display(),
         ),
     );
     let _steady = home.start(home.options());
     let (client, _) = home.connect();
 
     let claude = listed(&client, "claude");
-    let alt = claude["profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["slug"] == "alt")
-        .unwrap();
+    let profiles = claude["profiles"].as_array().unwrap();
+    let alt = profiles.iter().find(|p| p["slug"] == "alt").unwrap();
     assert_eq!(
         alt["continuation_key"],
         format!("claude:{}", custom.display())
     );
     assert_eq!(alt["billing_account"], "team-acct");
+    let slash = profiles.iter().find(|p| p["slug"] == "slash").unwrap();
+    let normalized = format!("claude:{}", custom_slash.display());
+    assert_eq!(slash["continuation_key"], normalized);
+    assert_eq!(slash["billing_account"], normalized);
 }
 
 #[test]

@@ -82,6 +82,10 @@ pub(crate) struct ThreadRecord {
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
     pub(crate) capabilities: Vec<String>,
+    /// Whether `model` can be changed at launch when live capabilities omit `set_model`.
+    pub(crate) model_at_launch: bool,
+    /// Whether `effort` can be changed at launch when live capabilities omit `set_effort`.
+    pub(crate) effort_at_launch: bool,
     /// Slash commands and skills advertised by the running Harness.
     pub(crate) commands: Vec<HarnessCommand>,
     /// The latest Suggested reply offered by the Harness, if any.
@@ -118,6 +122,8 @@ impl Default for ThreadRecord {
             draft_attachments: Vec::new(),
             tags: Vec::new(),
             capabilities: Vec::new(),
+            model_at_launch: false,
+            effort_at_launch: false,
             commands: Vec::new(),
             suggested_reply: None,
             resets_at: None,

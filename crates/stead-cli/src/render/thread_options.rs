@@ -24,6 +24,7 @@ struct LaidOut {
     title: String,
     footer: &'static str,
     lines: Vec<(Line<'static>, Option<ThreadOptionHit>)>,
+    header_count: usize,
     first: usize,
     cursor: Option<(u16, u16)>,
 }
@@ -38,14 +39,18 @@ pub(super) fn draw(
     let laid = layout(view, state, area);
     draw_frame(frame, laid.outer, &laid.title, laid.footer);
     let inner = inside(laid.outer);
-    let lines: Vec<Line<'static>> = laid
-        .lines
+    let mut lines = laid.lines;
+    let pinned = laid.header_count.min(inner.height.into());
+    let header_end = laid.header_count.min(lines.len());
+    let body = lines.split_off(header_end);
+    lines.truncate(pinned);
+    let choice_room = usize::from(inner.height).saturating_sub(pinned);
+    let visible_lines: Vec<Line<'static>> = lines
         .into_iter()
-        .skip(laid.first)
-        .take(inner.height.into())
+        .chain(body.into_iter().skip(laid.first).take(choice_room))
         .map(|(line, _)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(visible_lines), inner);
     if let Some((col, row)) = laid.cursor
         && inner.height > row
     {
@@ -69,7 +74,13 @@ pub(super) fn hit(
     let laid = layout(view, state, area);
     let inner = inside(laid.outer);
     if inner.contains(at) {
-        let idx = laid.first + usize::from(at.y - inner.y);
+        let row = usize::from(at.y - inner.y);
+        let pinned = laid.header_count.min(inner.height.into());
+        let idx = if row < pinned {
+            row
+        } else {
+            laid.header_count + laid.first + (row - pinned)
+        };
         if let Some((_, Some(target))) = laid.lines.get(idx) {
             return (laid.outer, Some(target.clone()));
         }
@@ -93,6 +104,7 @@ fn overview(view: &ViewState<'_>, state: &ThreadOptionsState, area: Rect, width:
             title: "Thread options".to_owned(),
             footer: "Esc closes",
             lines: vec![(Line::from(" No Thread is open").dim(), None)],
+            header_count: 0,
             first: 0,
             cursor: None,
         };
@@ -243,6 +255,7 @@ fn overview(view: &ViewState<'_>, state: &ThreadOptionsState, area: Rect, width:
         title: "Thread options".to_owned(),
         footer: "Enter edits · Space toggles · Esc closes",
         lines,
+        header_count: 0,
         first,
         cursor: None,
     }
@@ -257,6 +270,7 @@ fn edit_view(view: &ViewState<'_>, editor: &OptionEditor, area: Rect, width: u16
             title: "Thread options".to_owned(),
             footer: "Esc back",
             lines: vec![(Line::from(" No Thread is open").dim(), None)],
+            header_count: 0,
             first: 0,
             cursor: None,
         };
@@ -400,11 +414,9 @@ fn edit_view(view: &ViewState<'_>, editor: &OptionEditor, area: Rect, width: u16
                 "Enter picks · type any model · Esc back",
             )
         }
-        OptionEditor::Effort {
-            query,
-            selected,
-            free_text,
-        } => {
+        OptionEditor::Effort { query, selected } => {
+            let levels = effort_levels(view);
+            let free_text = levels.is_none();
             let shown_query = truncate_start(query, room);
             lines.push((
                 Line::from(vec![gutter("›").fg(ACCENT), shown_query.clone().into()]),
@@ -414,53 +426,58 @@ fn edit_view(view: &ViewState<'_>, editor: &OptionEditor, area: Rect, width: u16
                 2 + u16::try_from(shown_query.width()).unwrap_or(u16::MAX),
                 0,
             ));
-            if *free_text {
+            if free_text {
                 lines.push((
                     Line::from(" Effort levels unknown; type a value (empty for default)").dim(),
                     None,
                 ));
+            } else if matches!(levels, Some([])) {
+                lines.push((Line::from(" This model takes no effort level").dim(), None));
             }
             lines.push((Line::default(), None));
             header_count = lines.len();
-            let choices = effort_choices(view, query, *free_text);
+            let choices = effort_choices(view, query);
             let at = (*selected).min(choices.len().saturating_sub(1));
             let current = record.effort.as_deref().unwrap_or_default();
             let default = default_effort(view);
-            let has_known = effort_levels(view).is_some();
-            for (index, level) in choices.iter().enumerate() {
-                let is_selected = index == at;
-                if is_selected {
-                    selected_line = lines.len();
-                }
-                let (label, right) = if level.is_empty() {
-                    let right = match (default, current.is_empty()) {
-                        (Some(def), true) => format!("{def} · current"),
-                        (Some(def), false) => def.to_owned(),
-                        (None, true) => "current".to_owned(),
-                        (None, false) => "harness default".to_owned(),
-                    };
-                    ("Default".to_owned(), right)
-                } else {
-                    let mut tags = Vec::new();
-                    if default == Some(level.as_str()) {
-                        tags.push("default");
+            if choices.is_empty() {
+                lines.push((Line::from("  No matching effort levels").dim(), None));
+            } else {
+                for (index, level) in choices.iter().enumerate() {
+                    let is_selected = index == at;
+                    if is_selected {
+                        selected_line = lines.len();
                     }
-                    if level == current {
-                        tags.push("current");
-                    }
-                    let label = if *free_text && !has_known {
-                        format!("Use \"{}\"", one_line(level))
+                    let (label, right) = if level.is_empty() {
+                        let right = match (default, current.is_empty()) {
+                            (Some(def), true) => format!("{def} · current"),
+                            (Some(def), false) => def.to_owned(),
+                            (None, true) => "current".to_owned(),
+                            (None, false) => "harness default".to_owned(),
+                        };
+                        ("Default".to_owned(), right)
                     } else {
-                        one_line(level)
+                        let mut tags = Vec::new();
+                        if default == Some(level.as_str()) {
+                            tags.push("default");
+                        }
+                        if level == current {
+                            tags.push("current");
+                        }
+                        let label = if free_text {
+                            format!("Use \"{}\"", one_line(level))
+                        } else {
+                            one_line(level)
+                        };
+                        (label, tags.join(" · "))
                     };
-                    (label, tags.join(" · "))
-                };
-                lines.push((
-                    choice_line(&label, &right, is_selected, width),
-                    Some(ThreadOptionHit::Choice(index)),
-                ));
+                    lines.push((
+                        choice_line(&label, &right, is_selected, width),
+                        Some(ThreadOptionHit::Choice(index)),
+                    ));
+                }
             }
-            let footer = if *free_text {
+            let footer = if free_text {
                 "Enter sets · Esc back"
             } else {
                 "Enter picks · Esc back"
@@ -479,6 +496,7 @@ fn edit_view(view: &ViewState<'_>, editor: &OptionEditor, area: Rect, width: u16
                     title: "Thread options".to_owned(),
                     footer: "Esc back",
                     lines: vec![(Line::from(" Option is no longer offered").dim(), None)],
+                    header_count: 0,
                     first: 0,
                     cursor: None,
                 };
@@ -551,17 +569,24 @@ fn edit_view(view: &ViewState<'_>, editor: &OptionEditor, area: Rect, width: u16
 
     let outer = frame_of(area, lines.len());
     let visible = usize::from(inside(outer).height);
-    let first = if selected_line < header_count || visible >= lines.len() {
+    let pinned = header_count.min(visible);
+    let choice_room = visible.saturating_sub(pinned);
+    let total_choices = lines.len().saturating_sub(header_count);
+    let first = if selected_line < header_count || choice_room == 0 || total_choices <= choice_room
+    {
         0
     } else {
-        (selected_line + 1).saturating_sub(visible)
+        let selected_choice = selected_line - header_count;
+        (selected_choice + 1)
+            .saturating_sub(choice_room)
+            .min(total_choices.saturating_sub(choice_room))
     };
-    let cursor = if first == 0 { cursor } else { None };
     LaidOut {
         outer,
         title,
         footer,
         lines,
+        header_count,
         first,
         cursor,
     }

@@ -42,26 +42,11 @@ pub(crate) enum ThreadOptionField {
 /// Active sub-editor inside the Thread options popup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OptionEditor {
-    Profile {
-        query: String,
-        selected: usize,
-    },
-    Model {
-        query: String,
-        selected: usize,
-    },
-    Effort {
-        query: String,
-        selected: usize,
-        free_text: bool,
-    },
-    ModelOptionChoice {
-        id: String,
-        selected: usize,
-    },
-    AccessLevel {
-        selected: usize,
-    },
+    Profile { query: String, selected: usize },
+    Model { query: String, selected: usize },
+    Effort { query: String, selected: usize },
+    ModelOptionChoice { id: String, selected: usize },
+    AccessLevel { selected: usize },
 }
 
 /// Open state of the Thread options popup.
@@ -129,7 +114,7 @@ pub(crate) fn thread_option_fields(view: &ViewState<'_>) -> Vec<ThreadOptionFiel
         return Vec::new();
     };
     let mut fields = vec![ThreadOptionField::Profile];
-    if supports_capability(record, CAP_SET_MODEL) {
+    if record.model_at_launch || supports_capability(record, CAP_SET_MODEL) {
         fields.push(ThreadOptionField::Model);
     }
     for option in &record.offered_model_options {
@@ -137,7 +122,7 @@ pub(crate) fn thread_option_fields(view: &ViewState<'_>) -> Vec<ThreadOptionFiel
             fields.push(ThreadOptionField::ModelOption(option.id.clone()));
         }
     }
-    if supports_capability(record, CAP_SET_EFFORT) {
+    if record.effort_at_launch || supports_capability(record, CAP_SET_EFFORT) {
         let no_efforts = matches!(effort_levels(view), Some([]))
             && record.effort.as_deref().is_none_or(|e| e.trim().is_empty());
         if !no_efforts {
@@ -266,16 +251,9 @@ pub(crate) fn profile_switch_warnings(
     warnings
 }
 
-/// Effort choices filtered by `query`, offering a typed custom value when `free_text` is true.
-pub(crate) fn effort_choices(view: &ViewState<'_>, query: &str, free_text: bool) -> Vec<String> {
+/// Effort choices filtered by `query`, offering a typed custom value when levels are unknown.
+pub(crate) fn effort_choices(view: &ViewState<'_>, query: &str) -> Vec<String> {
     let trimmed = query.trim();
-    if free_text {
-        return if trimmed.is_empty() {
-            vec![String::new()]
-        } else {
-            vec![trimmed.to_owned()]
-        };
-    }
     let Some(levels) = effort_levels(view) else {
         return if trimmed.is_empty() {
             vec![String::new()]
@@ -343,12 +321,12 @@ pub(crate) fn next_cycled_mode(record: &ThreadRecord) -> Option<(AccessLevel, bo
         let (cap, target) = candidates[(current + offset) % candidates.len()];
         if supports_capability(record, cap) {
             if target == (record.access_level, record.plan_mode) {
-                return None;
+                return record.plan_mode.then_some((record.access_level, false));
             }
             return Some(target);
         }
     }
-    None
+    record.plan_mode.then_some((record.access_level, false))
 }
 
 impl App {
@@ -482,12 +460,8 @@ impl App {
                     *selected = next;
                 }
             }
-            Some(OptionEditor::Effort {
-                query,
-                selected,
-                free_text,
-            }) => {
-                let len = effort_choices(&view, query, *free_text).len();
+            Some(OptionEditor::Effort { query, selected }) => {
+                let len = effort_choices(&view, query).len();
                 let next = moved(*selected, len);
                 if let Some(Popup::ThreadOptions(state)) = &mut self.popup
                     && let Some(OptionEditor::Effort { selected, .. }) = &mut state.editing
@@ -581,9 +555,7 @@ impl App {
         match &mut state.editing {
             Some(OptionEditor::Profile { query, selected })
             | Some(OptionEditor::Model { query, selected })
-            | Some(OptionEditor::Effort {
-                query, selected, ..
-            }) => match (key.code, typed) {
+            | Some(OptionEditor::Effort { query, selected }) => match (key.code, typed) {
                 (KeyCode::Char('u'), _) if control => {
                     query.clear();
                     *selected = 0;
@@ -647,9 +619,7 @@ impl App {
         if let Some(
             OptionEditor::Profile { query, selected }
             | OptionEditor::Model { query, selected }
-            | OptionEditor::Effort {
-                query, selected, ..
-            },
+            | OptionEditor::Effort { query, selected },
         ) = &mut state.editing
         {
             query.push_str(one_line(text).trim());
@@ -703,20 +673,24 @@ impl App {
                     return Vec::new();
                 }
                 let free_text = levels.is_none();
+                let loading = view.model_list_state(&profile).is_some_and(|s| s.loading);
                 let current = record.effort.as_deref().unwrap_or_default().to_owned();
                 let selected = if free_text {
                     0
                 } else {
-                    effort_choices(&view, "", false)
+                    effort_choices(&view, "")
                         .iter()
                         .position(|level| level == &current)
                         .unwrap_or(0)
                 };
                 if let Some(Popup::ThreadOptions(state)) = &mut self.popup {
                     state.editing = Some(OptionEditor::Effort {
-                        query: if free_text { current } else { String::new() },
+                        query: if free_text && !loading {
+                            current
+                        } else {
+                            String::new()
+                        },
                         selected,
-                        free_text,
                     });
                 }
                 self.request_model_list_if_needed(profile)
@@ -915,22 +889,13 @@ impl App {
                     on_background_work: None,
                 })]
             }
-            OptionEditor::Effort {
-                query,
-                selected,
-                free_text,
-            } => {
-                let effort = if free_text {
-                    query.trim().to_owned()
-                } else {
-                    let choices = effort_choices(&view, &query, false);
-                    let Some(chosen) = choices
-                        .get(selected.min(choices.len().saturating_sub(1)))
-                        .cloned()
-                    else {
-                        return Vec::new();
-                    };
-                    chosen
+            OptionEditor::Effort { query, selected } => {
+                let choices = effort_choices(&view, &query);
+                let Some(effort) = choices
+                    .get(selected.min(choices.len().saturating_sub(1)))
+                    .cloned()
+                else {
+                    return Vec::new();
                 };
                 close_editor(self);
                 vec![Effect::Request(RequestBody::ThreadSetOptions {
