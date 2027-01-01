@@ -1,5 +1,5 @@
-//! `cargo xtask record-harness copilot <scenario>`: runs a short real Copilot CLI session and
-//! commits its scrubbed session files under
+//! `cargo xtask record-harness [--bin <path>] copilot <scenario>`: runs a short real Copilot CLI
+//! session and commits its scrubbed session files under
 //! `crates/stead-harness/fixtures/copilot/<version>/session-state/`, which is the layout of a
 //! Copilot home. A scenario replaces only the sessions it recorded before.
 //!
@@ -15,11 +15,12 @@
 //! `COPILOT_HOME`. Each runs in a directory of its own name, which is how the reader's tests
 //! and a later recording find its sessions.
 //!
-//! The `copilot` on `PATH` is recorded. To record a version that isn't installed:
+//! The `copilot` on `PATH` is recorded, unless `--bin <path>` names another executable. To
+//! record a version that isn't installed:
 //!
 //! ```text
 //! npm install --prefix /tmp/copilot @github/copilot@<version>
-//! PATH=/tmp/copilot/node_modules/.bin:$PATH cargo xtask record-harness copilot <scenario>
+//! cargo xtask record-harness --bin /tmp/copilot/node_modules/.bin/copilot copilot <scenario>
 //! ```
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -102,7 +103,7 @@ const SCENARIOS: &[Scenario] = &[
     },
 ];
 
-pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
+pub fn run(root: &Path, scenario: &str, bin: Option<&Path>) -> Result<(), String> {
     let Some(scenario) = SCENARIOS.iter().find(|known| known.name == scenario) else {
         let known: Vec<&str> = SCENARIOS.iter().map(|known| known.name).collect();
         return Err(format!(
@@ -110,9 +111,10 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
             known.join(", ")
         ));
     };
-    let version = version()?;
+    let binary = bin.unwrap_or_else(|| Path::new("copilot"));
+    let version = version(binary)?;
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record(root, &scratch, &version, scenario);
+    let recorded = record(root, &scratch, &version, scenario, binary);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     recorded?;
@@ -125,22 +127,23 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
 }
 
 /// The version `copilot --version` reports, such as `1.0.129`.
-fn version() -> Result<String, String> {
-    let output = Process::new("copilot")
+fn version(binary: &Path) -> Result<String, String> {
+    let output = Process::new(binary)
         .arg("--version")
         .output()
-        .map_err(|err| format!("copilot --version: {err}"))?;
+        .map_err(|err| format!("{} --version: {err}", binary.display()))?;
     let printed = String::from_utf8_lossy(&output.stdout);
     printed
         .split_whitespace()
         .map(|word| word.trim_end_matches('.'))
         .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
-        .ok_or_else(|| format!("copilot --version printed {printed:?}"))
+        .ok_or_else(|| format!("{} --version printed {printed:?}", binary.display()))
 }
 
 /// The directories one recording works in.
 struct Scratch {
+    binary: PathBuf,
     work: PathBuf,
     /// `COPILOT_HOME`, so that the recording stays out of the user's own sessions.
     home: PathBuf,
@@ -152,7 +155,7 @@ struct Scratch {
 
 impl Scratch {
     fn copilot(&self) -> Process {
-        let mut command = Process::new("copilot");
+        let mut command = Process::new(&self.binary);
         if let Some(url) = &self.scripted {
             // Nothing of the user's own setup: no login, provider, proxy or settings.
             command.env_clear();
@@ -179,7 +182,13 @@ impl Scratch {
     }
 }
 
-fn record(root: &Path, scratch: &Path, version: &str, scenario: &Scenario) -> Result<(), String> {
+fn record(
+    root: &Path,
+    scratch: &Path,
+    version: &str,
+    scenario: &Scenario,
+    binary: &Path,
+) -> Result<(), String> {
     let io = |err: std::io::Error| format!("{}: {err}", scratch.display());
     for dir in ["work", "copilot", "user"] {
         std::fs::create_dir_all(scratch.join(dir)).map_err(io)?;
@@ -187,6 +196,7 @@ fn record(root: &Path, scratch: &Path, version: &str, scenario: &Scenario) -> Re
     // Copilot reports the resolved path, which differs where the temporary directory is a link.
     let scratch = scratch.canonicalize().map_err(io)?;
     let mut dirs = Scratch {
+        binary: binary.to_owned(),
         work: scratch.join("work"),
         // Not `home`: the scrubber takes what follows `/home/` for a user's name.
         home: scratch.join("copilot"),
