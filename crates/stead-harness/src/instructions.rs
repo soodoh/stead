@@ -168,7 +168,7 @@ fn trailing_text_ends_with(blocks: &[ContentBlock], suffix: &[u8]) -> bool {
             continue;
         }
         let take = bytes.len().min(need);
-        if &bytes[bytes.len() - take..] != &suffix[need - take..need] {
+        if bytes[bytes.len() - take..] != suffix[need - take..need] {
             return false;
         }
         need -= take;
