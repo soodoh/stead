@@ -41,6 +41,13 @@ Run the stdio MCP shim over the holder socket named by STEAD_HOLDER_SOCKET.";
 /// (2 minutes, ADR 0012).
 pub const DEFAULT_HOLD_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Upper bound applied to `hold_timeout` (including [`HOLD_TIMEOUT_ENV`]) so deadline arithmetic
+/// can never overflow `Instant` or `Timestamp`.
+const MAX_HOLD_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Maximum Unix millisecond value accepted by [`Timestamp::from_unix_millis`] (`9999-12-31T23:59:59.999Z`).
+const MAX_TIMESTAMP_UNIX_MILLIS: i64 = 253_402_300_799_999;
+
 /// Optional environment variable overriding [`DEFAULT_HOLD_TIMEOUT`] in milliseconds (used by
 /// integration tests).
 pub const HOLD_TIMEOUT_ENV: &str = "STEAD_MCP_HOLD_TIMEOUT_MS";
@@ -91,11 +98,17 @@ impl ShimConfig {
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .filter(|&ms| ms > 0)
-            .map_or(DEFAULT_HOLD_TIMEOUT, Duration::from_millis);
+            .map_or(DEFAULT_HOLD_TIMEOUT, |ms| {
+                Duration::from_millis(ms).min(MAX_HOLD_TIMEOUT)
+            });
         Ok(Self {
             socket_path,
             hold_timeout,
         })
+    }
+
+    fn effective_hold_timeout(&self) -> Duration {
+        self.hold_timeout.min(MAX_HOLD_TIMEOUT)
     }
 }
 
@@ -236,21 +249,34 @@ struct CachedTools {
 
 #[derive(Clone, Debug)]
 struct PendingCall {
+    nonce: u64,
     id: Value,
     deadline: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedCall {
+    nonce: u64,
+    key: RpcIdKey,
+    frame: Vec<u8>,
 }
 
 #[derive(Default)]
 struct ShimState {
     cache: Option<CachedTools>,
     initialized: bool,
-    tools_listed_sent: bool,
-    tools_listed_pending: bool,
+    /// Whether the Harness has asked for `tools/list` at least once.
+    tools_listed_requested: bool,
+    /// Whether the holder has confirmed (`LinkMessage::Queued`) spooling `ShimMessage::ToolsListed`.
+    tools_listed_acked: bool,
+    /// Target `queued_acks` count on the current `conn_generation` for an in-flight `ToolsListed`.
+    tools_listed_ack_target: Option<u64>,
     writer: Option<LinkWriter>,
     conn_generation: u64,
     sent_on_conn: u64,
     queued_acks: u64,
-    unsent_calls: VecDeque<(RpcIdKey, Vec<u8>)>,
+    next_call_nonce: u64,
+    unsent_calls: VecDeque<QueuedCall>,
     pending: BTreeMap<RpcIdKey, PendingCall>,
     shutdown: bool,
 }
@@ -261,6 +287,11 @@ struct Shared<W> {
     stdout_broken: AtomicBool,
     state: Mutex<ShimState>,
     changed: Condvar,
+}
+
+enum FlushItem {
+    ToolsListed,
+    Call(QueuedCall),
 }
 
 impl<W: Write> Shared<W> {
@@ -298,9 +329,10 @@ impl<W: Write> Shared<W> {
         }
     }
 
-    /// Waits up to `self.config.hold_timeout` for Steady's `tools_cache` to arrive from the holder.
+    /// Waits up to `self.config.effective_hold_timeout()` for Steady's `tools_cache` to arrive
+    /// from the holder.
     fn wait_for_cache(&self) -> Option<CachedTools> {
-        let deadline = Instant::now() + self.config.hold_timeout;
+        let deadline = deadline_instant(self.config.effective_hold_timeout());
         let mut state = self
             .state
             .lock()
@@ -324,9 +356,23 @@ impl<W: Write> Shared<W> {
         }
     }
 
-    /// Removes `key` from pending calls, corrects `sent_on_conn` if `conn_gen` is still current
-    /// (since `LinkFrameTooLarge` fails before writing to the socket), and emits an MCP tool error.
-    fn fail_frame_too_large(&self, key: &RpcIdKey, conn_gen: u64, len: usize) {
+    /// Clears the live writer on `state` when `conn_gen` is still current. Returns `true` if
+    /// `conn_gen` matched (so the caller should shut down `writer` after dropping the lock to wake
+    /// `holder_loop` immediately).
+    fn detach_if_current(&self, state: &mut ShimState, conn_gen: u64) -> bool {
+        if state.conn_generation == conn_gen {
+            state.writer = None;
+            self.changed.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes `key` (matching `nonce`) from pending calls, corrects `sent_on_conn` if `conn_gen`
+    /// is still current (since `LinkFrameTooLarge` fails before writing to the socket), and emits
+    /// an MCP tool error.
+    fn fail_frame_too_large(&self, key: &RpcIdKey, nonce: u64, conn_gen: u64, len: usize) {
         let removed = {
             let mut state = self
                 .state
@@ -336,7 +382,10 @@ impl<W: Write> Shared<W> {
                 state.sent_on_conn = state.sent_on_conn.saturating_sub(1);
                 self.changed.notify_all();
             }
-            state.pending.remove(key)
+            match state.pending.get(key) {
+                Some(pending) if pending.nonce == nonce => state.pending.remove(key),
+                _ => None,
+            }
         };
         if let Some(pending) = removed {
             self.write_json(&tool_error_json(
@@ -346,86 +395,147 @@ impl<W: Write> Shared<W> {
         }
     }
 
-    /// Sends `ShimMessage::ToolsListed` once per shim process, waiting briefly for the holder's
-    /// local `LinkQueued` confirmation when connected so the spooled record precedes the Harness's
-    /// subsequent stdout output.
+    /// Sends `ShimMessage::ToolsListed` once per shim process (retrying across disconnects until
+    /// confirmed by `LinkMessage::Queued`), waiting briefly for the holder's local confirmation
+    /// when connected so the spooled record precedes the Harness's subsequent stdout output.
     fn notify_tools_listed(&self) {
         let Ok(encoded) = encode_shim_frame(&ShimMessage::ToolsListed) else {
             return;
         };
+        let wait_gen = loop {
+            let send_info = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.tools_listed_requested = true;
+                if state.shutdown || state.tools_listed_acked {
+                    return;
+                }
+                if state.tools_listed_ack_target.is_some() {
+                    break state.writer.is_some().then_some(state.conn_generation);
+                }
+                if let Some(writer) = state.writer.clone() {
+                    state.sent_on_conn += 1;
+                    state.tools_listed_ack_target = Some(state.sent_on_conn);
+                    Some((writer, state.conn_generation))
+                } else {
+                    break None;
+                }
+            };
+
+            let Some((writer, conn_gen)) = send_info else {
+                return;
+            };
+            if writer.send_frame(&encoded).is_err() {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.detach_if_current(&mut state, conn_gen) {
+                    state.tools_listed_ack_target = None;
+                    drop(state);
+                    writer.shutdown();
+                    return;
+                }
+                // `holder_loop` already tore down or replaced `conn_gen`; loop to inspect the new
+                // connection (or return if disconnected so `holder_loop` flushes on reconnect).
+                continue;
+            }
+            break Some(conn_gen);
+        };
+
+        let Some(conn_gen) = wait_gen else {
+            return;
+        };
+
+        // Wait briefly for the holder's local durable spool acknowledgement so `ToolsListed`
+        // lands at a lower spool seq than any TurnFinished the Harness writes next.
+        let ack_deadline = Instant::now() + TOOLS_LISTED_ACK_TIMEOUT;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.shutdown
+            && !state.tools_listed_acked
+            && state.conn_generation == conn_gen
+            && state.writer.is_some()
+        {
+            let Some(remaining) = ack_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Sends a pending `tools/call` frame on the current writer, or queues it in `unsent_calls`
+    /// while disconnected/reconnecting.
+    fn send_call(&self, call: QueuedCall) {
         loop {
             let send_info = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.shutdown || state.tools_listed_sent || state.tools_listed_pending {
+                let still_pending = state
+                    .pending
+                    .get(&call.key)
+                    .is_some_and(|pending| pending.nonce == call.nonce);
+                if state.shutdown || !still_pending {
                     return;
                 }
                 if let Some(writer) = state.writer.clone() {
-                    state.tools_listed_sent = true;
-                    state.tools_listed_pending = false;
                     state.sent_on_conn += 1;
-                    Some((writer, state.conn_generation, state.sent_on_conn))
+                    Some((writer, state.conn_generation))
                 } else {
-                    state.tools_listed_pending = true;
-                    None
+                    state.unsent_calls.push_back(call);
+                    self.changed.notify_all();
+                    return;
                 }
             };
 
-            let Some((writer, conn_gen, target_ack)) = send_info else {
+            let Some((writer, conn_gen)) = send_info else {
                 return;
             };
-            if writer.send_frame(&encoded).is_err() {
-                let retry = {
+            match writer.send_frame(&call.frame) {
+                Ok(()) => return,
+                Err(ClientError::LinkFrameTooLarge { len }) => {
+                    self.fail_frame_too_large(&call.key, call.nonce, conn_gen, len);
+                    return;
+                }
+                Err(_) => {
                     let mut state = self
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.tools_listed_sent = false;
-                    if state.conn_generation != conn_gen {
-                        // `holder_loop` already tore down or replaced `conn_gen`; loop to either
-                        // send on the new writer or queue for the pending reconnect.
-                        true
-                    } else {
-                        state.writer = None;
-                        state.tools_listed_pending = true;
-                        self.changed.notify_all();
-                        false
+                    let detached = self.detach_if_current(&mut state, conn_gen);
+                    let still_pending = state
+                        .pending
+                        .get(&call.key)
+                        .is_some_and(|pending| pending.nonce == call.nonce);
+                    if detached {
+                        if still_pending {
+                            state.unsent_calls.push_back(call);
+                            self.changed.notify_all();
+                        }
+                        drop(state);
+                        writer.shutdown();
+                        return;
                     }
-                };
-                if retry {
-                    continue;
+                    if !still_pending {
+                        return;
+                    }
+                    // `holder_loop` already tore down or replaced `conn_gen`; retry on the new
+                    // connection (or queue if currently disconnected).
                 }
-                writer.shutdown();
-                return;
             }
-
-            // Wait briefly for the holder's local durable spool acknowledgement so `ToolsListed`
-            // lands at a lower spool seq than any TurnFinished the Harness writes next.
-            let ack_deadline = Instant::now() + TOOLS_LISTED_ACK_TIMEOUT;
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while !state.shutdown
-                && state.conn_generation == conn_gen
-                && state.writer.is_some()
-                && state.queued_acks < target_ack
-            {
-                let Some(remaining) = ack_deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                if remaining.is_zero() {
-                    break;
-                }
-                let (guard, _) = self
-                    .changed
-                    .wait_timeout(state, remaining)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state = guard;
-            }
-            return;
         }
     }
 }
@@ -449,8 +559,10 @@ fn holder_loop<W: Write>(shared: &Shared<W>) {
         };
         let (mut reader, writer) = client.split();
 
-        // Install writer and collect any frames queued while disconnected.
-        let (this_gen, send_listed, queued_calls) = {
+        // Start a fresh connection generation while keeping `state.writer == None` until all
+        // queued frames are flushed, so concurrent callers append in FIFO order and no drained
+        // call can ever be lost on a mid-flush error.
+        let this_gen = {
             let mut state = shared
                 .state
                 .lock()
@@ -461,64 +573,92 @@ fn holder_loop<W: Write>(shared: &Shared<W>) {
                 return;
             }
             state.conn_generation += 1;
-            let this_gen = state.conn_generation;
             state.sent_on_conn = 0;
             state.queued_acks = 0;
-            state.writer = Some(writer.clone());
-            let now = Instant::now();
-            let mut to_send = Vec::new();
-            while let Some((key, frame)) = state.unsent_calls.pop_front() {
-                if state
-                    .pending
-                    .get(&key)
-                    .is_some_and(|pending| pending.deadline > now)
-                {
-                    to_send.push((key, frame));
-                }
-            }
-            let send_listed = state.tools_listed_pending && !state.tools_listed_sent;
-            if send_listed {
-                state.tools_listed_sent = true;
-                state.tools_listed_pending = false;
-                state.sent_on_conn += 1;
-            }
-            state.sent_on_conn += to_send.len() as u64;
-            shared.changed.notify_all();
-            (this_gen, send_listed, to_send)
+            state.tools_listed_ack_target = None;
+            state.conn_generation
         };
 
         let mut flush_failed = false;
-        if send_listed
-            && let Ok(encoded) = encode_shim_frame(&ShimMessage::ToolsListed)
-            && writer.send_frame(&encoded).is_err()
-        {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.tools_listed_sent = false;
-            state.tools_listed_pending = true;
-            flush_failed = true;
-        }
-        if !flush_failed {
-            for (idx, (key, frame)) in queued_calls.iter().enumerate() {
-                match writer.send_frame(frame) {
+        let mut tools_listed_sent_here = false;
+        loop {
+            let next_item = {
+                let mut state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.shutdown {
+                    flush_failed = true;
+                    break;
+                }
+                if !tools_listed_sent_here
+                    && state.tools_listed_requested
+                    && !state.tools_listed_acked
+                {
+                    tools_listed_sent_here = true;
+                    state.sent_on_conn += 1;
+                    state.tools_listed_ack_target = Some(state.sent_on_conn);
+                    Some(FlushItem::ToolsListed)
+                } else {
+                    let now = Instant::now();
+                    let mut next_call = None;
+                    while let Some(call) = state.unsent_calls.pop_front() {
+                        if state.pending.get(&call.key).is_some_and(|pending| {
+                            pending.nonce == call.nonce && pending.deadline > now
+                        }) {
+                            state.sent_on_conn += 1;
+                            next_call = Some(FlushItem::Call(call));
+                            break;
+                        }
+                    }
+                    if next_call.is_none() {
+                        // Queue is completely drained; expose the live writer atomically so later
+                        // sends preserve FIFO ordering behind everything flushed above.
+                        state.writer = Some(writer.clone());
+                        shared.changed.notify_all();
+                    }
+                    next_call
+                }
+            };
+
+            let Some(item) = next_item else {
+                break;
+            };
+            match item {
+                FlushItem::ToolsListed => {
+                    if let Ok(encoded) = encode_shim_frame(&ShimMessage::ToolsListed)
+                        && writer.send_frame(&encoded).is_err()
+                    {
+                        let mut state = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.tools_listed_ack_target = None;
+                        flush_failed = true;
+                        break;
+                    }
+                }
+                FlushItem::Call(call) => match writer.send_frame(&call.frame) {
                     Ok(()) => {}
                     Err(ClientError::LinkFrameTooLarge { len }) => {
-                        shared.fail_frame_too_large(key, this_gen, len);
+                        shared.fail_frame_too_large(&call.key, call.nonce, this_gen, len);
                     }
                     Err(_) => {
                         let mut state = shared
                             .state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        for (rem_key, rem_frame) in queued_calls.into_iter().skip(idx) {
-                            state.unsent_calls.push_back((rem_key, rem_frame));
+                        if state
+                            .pending
+                            .get(&call.key)
+                            .is_some_and(|pending| pending.nonce == call.nonce)
+                        {
+                            state.unsent_calls.push_front(call);
                         }
                         flush_failed = true;
                         break;
                     }
-                }
+                },
             }
         }
 
@@ -531,6 +671,13 @@ fn holder_loop<W: Write>(shared: &Shared<W>) {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         state.queued_acks += 1;
+                        if state
+                            .tools_listed_ack_target
+                            .is_some_and(|target| state.queued_acks >= target)
+                        {
+                            state.tools_listed_acked = true;
+                            state.tools_listed_ack_target = None;
+                        }
                         shared.changed.notify_all();
                     }
                     Ok(Some(LinkMessage::Frame(bytes))) => handle_server_frame(shared, &bytes),
@@ -539,7 +686,9 @@ fn holder_loop<W: Write>(shared: &Shared<W>) {
             }
         }
 
-        // Clear the dead writer and reconnect (unless stdin closed).
+        // Clear the dead writer and reconnect (unless stdin closed). Leaving
+        // `tools_listed_requested == true` with `tools_listed_acked == false` ensures an unacked
+        // `ToolsListed` is re-sent on the next connection.
         {
             let mut state = shared
                 .state
@@ -549,6 +698,7 @@ fn holder_loop<W: Write>(shared: &Shared<W>) {
             state.conn_generation += 1;
             state.sent_on_conn = 0;
             state.queued_acks = 0;
+            state.tools_listed_ack_target = None;
             shared.changed.notify_all();
         }
         writer.shutdown();
@@ -633,6 +783,9 @@ fn reaper_loop<W: Write>(shared: &Shared<W>) {
                     .map(|(key, _)| key.clone())
                     .collect();
                 if !expired_keys.is_empty() {
+                    state
+                        .unsent_calls
+                        .retain(|call| !expired_keys.contains(&call.key));
                     break expired_keys
                         .into_iter()
                         .filter_map(|key| state.pending.remove(&key))
@@ -708,6 +861,7 @@ fn handle_stdin_line<W: Write>(shared: &Shared<W>, line: &str) {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.pending.remove(&key).is_some() {
+                state.unsent_calls.retain(|call| call.key != key);
                 shared.changed.notify_all();
             }
         }
@@ -777,8 +931,9 @@ fn handle_stdin_line<W: Write>(shared: &Shared<W>, line: &str) {
 
 fn handle_tools_call<W: Write>(shared: &Shared<W>, id: Value, request: Value) {
     let key = RpcIdKey::from_value(&id);
-    let deadline_instant = Instant::now() + shared.config.hold_timeout;
-    let deadline_ts = deadline_timestamp(shared.config.hold_timeout);
+    let hold_timeout = shared.config.effective_hold_timeout();
+    let deadline = deadline_instant(hold_timeout);
+    let deadline_ts = deadline_timestamp(hold_timeout);
     let frame = match encode_shim_frame(&ShimMessage::ToolsCall {
         deadline: deadline_ts,
         request,
@@ -792,8 +947,18 @@ fn handle_tools_call<W: Write>(shared: &Shared<W>, id: Value, request: Value) {
             return;
         }
     };
+    if frame.len() > stead_holder::spool::MAX_LINK_FRAME_LEN {
+        shared.write_json(&tool_error_json(
+            id,
+            format!(
+                "MCP request of {} bytes exceeds the holder frame limit.",
+                frame.len()
+            ),
+        ));
+        return;
+    }
 
-    {
+    let nonce = {
         let mut state = shared
             .state
             .lock()
@@ -807,75 +972,42 @@ fn handle_tools_call<W: Write>(shared: &Shared<W>, id: Value, request: Value) {
             ));
             return;
         }
+        state.next_call_nonce += 1;
+        let nonce = state.next_call_nonce;
         state.pending.insert(
             key.clone(),
             PendingCall {
-                id: id.clone(),
-                deadline: deadline_instant,
+                nonce,
+                id,
+                deadline,
             },
         );
         shared.changed.notify_all();
-    }
+        nonce
+    };
 
-    loop {
-        let send_info = {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.shutdown || !state.pending.contains_key(&key) {
-                return;
-            }
-            if let Some(writer) = state.writer.clone() {
-                state.sent_on_conn += 1;
-                Some((writer, state.conn_generation))
-            } else {
-                state.unsent_calls.push_back((key, frame));
-                shared.changed.notify_all();
-                return;
-            }
-        };
+    shared.send_call(QueuedCall { nonce, key, frame });
+}
 
-        let Some((writer, conn_gen)) = send_info else {
-            return;
-        };
-        match writer.send_frame(&frame) {
-            Ok(()) => return,
-            Err(ClientError::LinkFrameTooLarge { len }) => {
-                shared.fail_frame_too_large(&key, conn_gen, len);
-                return;
-            }
-            Err(_) => {
-                let mut state = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !state.pending.contains_key(&key) {
-                    return;
-                }
-                if state.conn_generation != conn_gen {
-                    // `holder_loop` already tore down or replaced `conn_gen`; loop to either
-                    // send on the new writer or queue for the pending reconnect.
-                    continue;
-                }
-                state.writer = None;
-                state.unsent_calls.push_back((key, frame));
-                shared.changed.notify_all();
-                drop(state);
-                writer.shutdown();
-                return;
-            }
-        }
-    }
+fn deadline_instant(hold_timeout: Duration) -> Instant {
+    let timeout = hold_timeout.min(MAX_HOLD_TIMEOUT);
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now)
 }
 
 fn deadline_timestamp(hold_timeout: Duration) -> Timestamp {
+    let timeout = hold_timeout.min(MAX_HOLD_TIMEOUT);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let deadline_ms = now_ms.saturating_add(hold_timeout.as_millis());
-    let millis = i64::try_from(deadline_ms).unwrap_or(i64::MAX);
-    Timestamp::from_unix_millis(millis).expect("deadline timestamp within range")
+    let deadline_ms = now_ms.saturating_add(timeout.as_millis());
+    let millis = i64::try_from(deadline_ms)
+        .unwrap_or(MAX_TIMESTAMP_UNIX_MILLIS)
+        .min(MAX_TIMESTAMP_UNIX_MILLIS);
+    Timestamp::from_unix_millis(millis).unwrap_or_else(|| {
+        Timestamp::from_unix_millis(MAX_TIMESTAMP_UNIX_MILLIS).expect("max timestamp valid")
+    })
 }
 
 fn is_shutdown<W>(shared: &Shared<W>) -> bool {
@@ -1111,6 +1243,7 @@ mod tests {
 
         let cache_clone = initial_cache.clone();
         let updated_clone = updated_cache.clone();
+        let (push_update_tx, push_update_rx) = mpsc::channel();
         let holder_thread = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             handshake_link_shim(&mut stream, Some(&cache_clone));
@@ -1122,7 +1255,9 @@ mod tests {
                 ShimMessage::ToolsListed
             );
 
-            // 2. Push an updated tools_cache -> shim emits notifications/tools/list_changed.
+            // 2. Wait until the test has observed the initial tools/list reply, then push an
+            //    updated tools_cache -> shim emits notifications/tools/list_changed.
+            push_update_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let bytes = encode_server_frame(&updated_clone).unwrap();
             stream
                 .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes }).unwrap())
@@ -1213,6 +1348,7 @@ mod tests {
         assert_eq!(list["result"]["tools"][0]["name"], "link");
 
         // Holder pushes updated tools_cache -> shim notifies list_changed and serves new list.
+        let _ = push_update_tx.send(());
         let changed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(changed["method"], "notifications/tools/list_changed");
         send_line(
@@ -1412,5 +1548,288 @@ mod tests {
         drop(stdin_tx);
         shim_thread.join().unwrap().unwrap();
         holder_thread.join().unwrap();
+    }
+
+    fn read_shim_frame_without_ack(
+        stream: &mut UnixStream,
+        dec: &mut Decoder<ClientMessage>,
+    ) -> ShimMessage {
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(ClientMessage::LinkFrame { bytes }) = dec.next_message().unwrap() {
+                return decode_shim_frame(&bytes).unwrap();
+            }
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "shim closed holder socket unexpectedly");
+            dec.push(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn tools_listed_is_resent_after_pre_ack_disconnect_and_preserves_queued_calls_in_fifo_order() {
+        let (holder, listener) = FakeHolder::bind();
+        let cache = ServerMessage::ToolsCache {
+            initialize: json!({ "protocolVersion": "2025-03-26" }),
+            tools_list: json!({ "tools": [{ "name": "link", "description": "Link", "inputSchema": {"type": "object"} }] }),
+        };
+
+        let (conn1_dropped_tx, conn1_dropped_rx) = mpsc::channel();
+        let (allow_conn2_tx, allow_conn2_rx) = mpsc::channel();
+        let cache_clone = cache.clone();
+        let holder_thread = thread::spawn(move || {
+            // 1. First connection delivers cache, reads ToolsListed, and drops BEFORE sending
+            //    LinkQueued (pre-ack disconnect).
+            let (mut stream1, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream1, Some(&cache_clone));
+            let mut dec1 = Decoder::new();
+            assert_eq!(
+                read_shim_frame_without_ack(&mut stream1, &mut dec1),
+                ShimMessage::ToolsListed
+            );
+            drop(stream1);
+            let _ = conn1_dropped_tx.send(());
+
+            // Wait until both tools/call frames have been queued while disconnected, then accept
+            // conn2, read Hello, shut down its read side BEFORE sending Welcome so the very first
+            // flush write (`ToolsListed`) deterministically hits EPIPE, and drop it.
+            allow_conn2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (mut stream2, _) = listener.accept().unwrap();
+            let mut dec2 = Decoder::<ClientMessage>::new();
+            let mut buf2 = [0u8; 4096];
+            loop {
+                let n = stream2.read(&mut buf2).unwrap();
+                assert!(n > 0);
+                dec2.push(&buf2[..n]);
+                if let Some(msg) = dec2.next_message().unwrap() {
+                    assert!(matches!(
+                        msg,
+                        ClientMessage::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            ..
+                        }
+                    ));
+                    break;
+                }
+            }
+            stream2.shutdown(std::net::Shutdown::Read).unwrap();
+            stream2
+                .write_all(
+                    &protocol::encode(&HolderMessage::Welcome {
+                        protocol_version: PROTOCOL_VERSION,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            drop(stream2);
+
+            // 3. Third connection must receive ToolsListed again AND both queued calls in exact
+            //    FIFO order (id=10 then id=11).
+            let (mut stream3, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream3, Some(&cache_clone));
+            let mut dec3 = Decoder::new();
+            assert_eq!(
+                read_shim_frame(&mut stream3, &mut dec3),
+                ShimMessage::ToolsListed
+            );
+            let ShimMessage::ToolsCall { request: first, .. } =
+                read_shim_frame(&mut stream3, &mut dec3)
+            else {
+                panic!("expected first queued ToolsCall");
+            };
+            let ShimMessage::ToolsCall {
+                request: second, ..
+            } = read_shim_frame(&mut stream3, &mut dec3)
+            else {
+                panic!("expected second queued ToolsCall");
+            };
+            assert_eq!(first["id"], 10);
+            assert_eq!(second["id"], 11);
+
+            for (id, text) in [(10, "first-ok"), (11, "second-ok")] {
+                let bytes = encode_server_frame(&ServerMessage::ToolsCallResponse {
+                    response: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": text }], "isError": false }
+                    }),
+                })
+                .unwrap();
+                stream3
+                    .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes }).unwrap())
+                    .unwrap();
+            }
+            let mut eof = [0u8; 16];
+            let _ = stream3.read(&mut eof);
+        });
+
+        let (stdin_tx, stdin_reader) = PipeReader::new();
+        let (sink, stdout_rx) = LineSink::new();
+        let config = ShimConfig {
+            socket_path: holder.socket.clone(),
+            hold_timeout: Duration::from_secs(5),
+        };
+        let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
+
+        // tools/list triggers ToolsListed on conn1, which drops pre-ack.
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        );
+        let listed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(listed["id"], 1);
+        conn1_dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        // Give holder_loop a moment to tear down conn1 and enter backoff while disconnected.
+        thread::sleep(Duration::from_millis(20));
+
+        // Queue two calls while disconnected; conn2 drops right after Welcome, conn3 must deliver
+        // ToolsListed + id=10 + id=11 in FIFO order.
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "link", "arguments": {"seq": 1}}}),
+        );
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "link", "arguments": {"seq": 2}}}),
+        );
+        thread::sleep(Duration::from_millis(30));
+        let _ = allow_conn2_tx.send(());
+
+        let r1 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r2 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(r1["id"], 10);
+        assert_eq!(r1["result"]["content"][0]["text"], "first-ok");
+        assert_eq!(r2["id"], 11);
+        assert_eq!(r2["result"]["content"][0]["text"], "second-ok");
+
+        drop(stdin_tx);
+        shim_thread.join().unwrap().unwrap();
+        holder_thread.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_or_expired_unsent_call_is_not_sent_when_id_is_reused() {
+        let (holder, listener) = FakeHolder::bind();
+        let cache = ServerMessage::ToolsCache {
+            initialize: json!({ "protocolVersion": "2025-03-26" }),
+            tools_list: json!({ "tools": [] }),
+        };
+
+        let (allow_connect_tx, allow_connect_rx) = mpsc::channel();
+        let cache_clone = cache.clone();
+        let holder_thread = thread::spawn(move || {
+            // Wait until the shim has cancelled id=1 and timed out id=2, then re-sent new calls
+            // reusing both ids before connecting.
+            allow_connect_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake_link_shim(&mut stream, Some(&cache_clone));
+            let mut dec = Decoder::new();
+            let ShimMessage::ToolsCall { request: first, .. } =
+                read_shim_frame(&mut stream, &mut dec)
+            else {
+                panic!("expected first surviving ToolsCall");
+            };
+            let ShimMessage::ToolsCall {
+                request: second, ..
+            } = read_shim_frame(&mut stream, &mut dec)
+            else {
+                panic!("expected second surviving ToolsCall");
+            };
+            // Neither stale frame ("stale-cancel" or "stale-expired") may ever be delivered.
+            assert_eq!(first["id"], 1);
+            assert_eq!(first["params"]["arguments"]["tag"], "fresh-after-cancel");
+            assert_eq!(second["id"], 2);
+            assert_eq!(second["params"]["arguments"]["tag"], "fresh-after-expire");
+
+            for (id, text) in [(1, "fresh-1"), (2, "fresh-2")] {
+                let bytes = encode_server_frame(&ServerMessage::ToolsCallResponse {
+                    response: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": text }], "isError": false }
+                    }),
+                })
+                .unwrap();
+                stream
+                    .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes }).unwrap())
+                    .unwrap();
+            }
+            let mut eof = [0u8; 16];
+            let _ = stream.read(&mut eof);
+        });
+
+        // Start the shim before calling `listener.accept()` so `LinkClient::connect` waits in
+        // handshake for `Welcome` and `state.writer` stays `None` while calls are queued.
+        let (stdin_tx, stdin_reader) = PipeReader::new();
+        let (sink, stdout_rx) = LineSink::new();
+        let config = ShimConfig {
+            socket_path: holder.socket.clone(),
+            hold_timeout: Duration::from_millis(400),
+        };
+        let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
+
+        // 1. Queue id=2 (will expire at 400 ms while holder is not accepting yet).
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "link", "arguments": {"tag": "stale-expired"}}}),
+        );
+        let expired = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(expired["id"], 2);
+        assert_eq!(expired["result"]["isError"], true);
+
+        // 2. Queue id=1, immediately cancel it, then reuse both id=1 and id=2 right before
+        //    letting the holder accept the connection.
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "link", "arguments": {"tag": "stale-cancel"}}}),
+        );
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+        );
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "link", "arguments": {"tag": "fresh-after-cancel"}}}),
+        );
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "link", "arguments": {"tag": "fresh-after-expire"}}}),
+        );
+        // Round-trip a ping on the same stdin thread to guarantee all four lines above were
+        // processed before releasing the holder accept.
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": "sync", "method": "ping"}),
+        );
+        let sync = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sync["id"], "sync");
+        let _ = allow_connect_tx.send(());
+
+        let r1 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r2 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(r1["id"], 1);
+        assert_eq!(r1["result"]["content"][0]["text"], "fresh-1");
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["result"]["content"][0]["text"], "fresh-2");
+
+        drop(stdin_tx);
+        shim_thread.join().unwrap().unwrap();
+        holder_thread.join().unwrap();
+    }
+
+    #[test]
+    fn huge_hold_timeout_clamps_without_panicking() {
+        let cfg = ShimConfig {
+            socket_path: PathBuf::from("/tmp/unused.sock"),
+            hold_timeout: Duration::MAX,
+        };
+        assert_eq!(cfg.effective_hold_timeout(), MAX_HOLD_TIMEOUT);
+        let ts = deadline_timestamp(Duration::MAX);
+        assert!(ts.unix_millis() > 0 && ts.unix_millis() <= MAX_TIMESTAMP_UNIX_MILLIS);
+        let inst = deadline_instant(Duration::MAX);
+        assert!(inst >= Instant::now());
     }
 }

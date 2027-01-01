@@ -265,13 +265,13 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn maybe_probe_stead_mcp(&mut self) {
-        if self.probed_stead_mcp
-            || self.scenario.skip_mcp_tools_list
-            || !self.env.contains_key("STEAD_HOLDER_SOCKET")
-        {
+        if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
             return;
         }
-        if let Some(cfg) = self.mcp_servers.get("stead").cloned() {
+        if let Some(cfg) = self.mcp_servers.get("stead").cloned()
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
             self.probed_stead_mcp = true;
             let _ = mcp::probe_tools_list(&cfg, self.env);
         }

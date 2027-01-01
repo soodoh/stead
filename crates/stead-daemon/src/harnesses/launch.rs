@@ -177,7 +177,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             profile_slug,
             harness,
             expected_session,
-        } = match prepare(context, thread_id, &holder_id)? {
+        } = match prepare(context, thread_id, &holder_id, &paths.socket)? {
             Ok(prepared) => prepared,
             Err(problem) => {
                 if !database.read(|connection| should_launch(connection, thread_id))? {
@@ -344,6 +344,7 @@ fn prepare(
     context: &Context,
     thread_id: &ThreadId,
     holder_id: &HolderId,
+    holder_socket: &Path,
 ) -> Result<Result<Prepared, Error>, Error> {
     let profiles = context.profiles.current();
     let (thread, mut session) = context.database.read(|connection| {
@@ -547,22 +548,33 @@ fn prepare(
         if thread.plan_mode {
             opening.push(CommandBody::SetPlanMode { enabled: true });
         }
-        let mcp_server =
-            (profile.settings.mcp.stead && adapter.supports_mcp_injection()).then(|| {
-                stead_harness::McpServerSpec {
-                    name: crate::mcp::SERVER_NAME.to_owned(),
-                    command: context.steady_binary.clone(),
-                    args: vec!["mcp".to_owned()],
-                    env: BTreeMap::new(),
-                    pre_approved_tools: context
-                        .mcp
-                        .registry()
-                        .pre_approved_tool_names()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                }
-            });
+        let mcp_server = if profile.settings.mcp.stead && adapter.supports_mcp_injection() {
+            let socket_utf8 = holder_socket.to_str().ok_or_else(|| {
+                LaunchError::InvalidRequest(format!(
+                    "holder socket {holder_socket:?} is not valid UTF-8"
+                ))
+            })?;
+            let mut env = BTreeMap::new();
+            env.insert(
+                stead_holder::paths::SOCKET_ENV.to_owned(),
+                socket_utf8.to_owned(),
+            );
+            Some(stead_harness::McpServerSpec {
+                name: crate::mcp::SERVER_NAME.to_owned(),
+                command: context.steady_binary.clone(),
+                args: vec!["mcp".to_owned()],
+                env,
+                pre_approved_tools: context
+                    .mcp
+                    .registry()
+                    .pre_approved_tool_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        } else {
+            None
+        };
         let stead_mcp = if let Some(spec) = &mcp_server {
             adapter = adapter.with_mcp_server(spec.clone());
             SteadMcpState::Pending
@@ -2196,7 +2208,11 @@ mod tests {
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let holder_socket =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+            .unwrap()
+            .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
@@ -2504,7 +2520,11 @@ mod tests {
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let holder_socket =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+            .unwrap()
+            .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
@@ -2962,7 +2982,11 @@ mod tests {
         let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
         let context = Context::for_test(db, profile_source, paths, lock, now);
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_id).unwrap().unwrap();
+        let holder_socket =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+            .unwrap()
+            .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
             panic!("expected Agy adapter");
         };
@@ -3734,7 +3758,9 @@ mod tests {
 
         // 1. Resumable native Fork whose home changed must get a Recovery Handoff from session 0.
         let holder_1 = HolderId::new("01JFQ0000000000000000000R1").unwrap();
-        let _ = prepare(&context, &resumable_fork_id, &holder_1).unwrap();
+        let socket_1 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
+        let _ = prepare(&context, &resumable_fork_id, &holder_1, &socket_1).unwrap();
         let (session_r, items_r) = context
             .database
             .read(|conn| {
@@ -3763,7 +3789,9 @@ mod tests {
 
         // 2. Unresumable native Fork whose home changed still gets a Fork fallback Handoff.
         let holder_2 = HolderId::new("01JFQ0000000000000000000R2").unwrap();
-        let _ = prepare(&context, &unresumable_fork_id, &holder_2).unwrap();
+        let socket_2 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
+        let _ = prepare(&context, &unresumable_fork_id, &holder_2, &socket_2).unwrap();
         let (session_u, items_u) = context
             .database
             .read(|conn| {
@@ -3963,7 +3991,9 @@ mod tests {
 
         // 1. Prepare succeeds while the Thread is active and has a Prompt in outbox.
         let holder_1 = HolderId::new("01JFQ0000000000000000000A1").unwrap();
-        let prepared = prepare(&context, &thread_id, &holder_1)
+        let socket_1 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
+        let prepared = prepare(&context, &thread_id, &holder_1, &socket_1)
             .unwrap()
             .expect("prepare succeeds on active Thread");
 
@@ -4049,7 +4079,9 @@ mod tests {
             "wants_process must return false on an archived Thread even with outbox rows"
         );
         let holder_2 = HolderId::new("01JFQ0000000000000000000A2").unwrap();
-        let prepared_2 = prepare(&context, &thread_id, &holder_2)
+        let socket_2 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
+        let prepared_2 = prepare(&context, &thread_id, &holder_2, &socket_2)
             .unwrap()
             .expect("prepare builds spec");
         let claim_2 = build_pending_claim(prepared_2, holder_2);
@@ -4091,7 +4123,9 @@ mod tests {
                 .unwrap()
         );
         let holder_3 = HolderId::new("01JFQ0000000000000000000A3").unwrap();
-        let prepared_3 = prepare(&context, &thread_id, &holder_3)
+        let socket_3 =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_3).socket;
+        let prepared_3 = prepare(&context, &thread_id, &holder_3, &socket_3)
             .unwrap()
             .expect("prepare builds spec");
         let claim_3 = build_pending_claim(prepared_3, holder_3);

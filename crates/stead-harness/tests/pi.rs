@@ -4291,4 +4291,69 @@ fn pi_surfaces_mcp_rejection_from_extension_report_and_mcp_banner() {
             text: demoted.to_owned(),
         })]
     );
+
+    // 5. `extension_error` with `event: "register_mcp_server"` (emitted when `--no-mcp` /
+    //    `-builtin:mcp` disables pi's built-in MCP handler) emits McpServerRejected for Stead's
+    //    server without a duplicate generic extension warning, while unrelated servers stay warnings.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let unhandled_msg = "MCP server \"stead\" is registered, but no loaded extension connects MCP servers; another extension may have replaced the built-in MCP support";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_error",
+            "extensionPath": "/state/pi/stead.ts",
+            "event": "register_mcp_server",
+            "error": unhandled_msg,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: unhandled_msg.to_owned(),
+        })]
+    );
+
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    let other_msg =
+        "MCP server \"other\" is registered, but no loaded extension connects MCP servers";
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_error",
+            "extensionPath": "/user/other-ext.ts",
+            "event": "register_mcp_server",
+            "error": other_msg,
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: format!("A pi extension failed (/user/other-ext.ts): {other_msg}"),
+        })]
+    );
+
+    // 6. `"MCP failed to load: <err>"` notify emits McpServerRejected without a duplicate notice.
+    let mut adapter = PiAdapter::new(new_session()).with_mcp_server("stead");
+    let _ = adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "extension_ui_request",
+            "id": "u5",
+            "method": "notify",
+            "notifyType": "error",
+            "message": "MCP failed to load: missing native transport",
+        })],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        vec![Event::new(EventKind::McpServerRejected {
+            server: "stead".to_owned(),
+            reason: "pi MCP runtime failed to load: missing native transport".to_owned(),
+        })]
+    );
 }

@@ -143,12 +143,14 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         if self.probed_stead_mcp
             || self.scenario.skip_mcp_tools_list
             || self.scenario.pi.mcp_rejected.is_some()
-            || !self.env.contains_key("STEAD_HOLDER_SOCKET")
         {
             return;
         }
-        self.probed_stead_mcp = true;
-        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new()) {
+        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
             let _ = mcp::probe_tools_list(&cfg, self.env);
         }
     }

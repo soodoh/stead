@@ -1978,13 +1978,17 @@ fn additive_mcp_injection_profile_deny_and_disable_work_across_claude_pi_and_acp
     .unwrap();
     let acp_bin = home.root().join("fake-acp");
     let acp_args_log = home.root().join("acp-launches.log");
+    let acp_stdin_log = home.root().join("acp-stdin.jsonl");
+    // Unset inherited STEAD_HOLDER_SOCKET to simulate @modelcontextprotocol/sdk's
+    // StdioClientTransport env allowlist and prove `steady mcp` gets it via mcpServers[].env.
     common::write_script(
         &acp_bin,
         &format!(
-            "printf '%s\\n' \"$*\" >> '{}'\nexec '{}' --scenario '{}' \"$@\"",
+            "printf '%s\\n' \"$*\" >> '{}'\nunset STEAD_HOLDER_SOCKET\nexec '{}' --scenario '{}' --stdin-log '{}' \"$@\"",
             acp_args_log.display(),
             fake_harness_bin().display(),
-            acp_scenario_path.display()
+            acp_scenario_path.display(),
+            acp_stdin_log.display(),
         ),
     );
 
@@ -2072,6 +2076,13 @@ fn additive_mcp_injection_profile_deny_and_disable_work_across_claude_pi_and_acp
     assert!(launches[0].1.contains("--allowedTools Read"));
     assert!(launches[0].1.contains("mcp__stead__thread_read"));
     assert!(!launches[0].1.contains("mcp__stead__*"));
+    let claude_socket = holder_socket(&steady, &claude_on.thread_id);
+    assert!(
+        launches[0].1.contains("STEAD_HOLDER_SOCKET")
+            && launches[0].1.contains(claude_socket.to_str().unwrap()),
+        "Claude --mcp-config must pass STEAD_HOLDER_SOCKET in env: {}",
+        launches[0].1
+    );
 
     // --- Claude disabled (mcp.stead = false) ---
     claude.script(&Scenario::claude().with_turn(says("No MCP")));
@@ -2128,6 +2139,13 @@ fn additive_mcp_injection_profile_deny_and_disable_work_across_claude_pi_and_acp
         harness_sessions::SteadMcpState::Available
     );
     assert!(pi_bin.launches()[0].1.contains("--stead-mcp"));
+    let pi_socket = holder_socket(&steady, &pi_on.thread_id);
+    assert!(
+        pi_bin.launches()[0].1.contains("STEAD_HOLDER_SOCKET")
+            && pi_bin.launches()[0].1.contains(pi_socket.to_str().unwrap()),
+        "pi --stead-mcp must pass STEAD_HOLDER_SOCKET in env: {}",
+        pi_bin.launches()[0].1
+    );
 
     // --- pi disabled (mcp.stead = false) ---
     pi_bin.script(&Scenario::pi().with_turn(TurnSpec::new().with_action(Action::text(["pi-off"]))));
@@ -2175,6 +2193,7 @@ fn additive_mcp_injection_profile_deny_and_disable_work_across_claude_pi_and_acp
             .unwrap(),
         harness_sessions::SteadMcpState::Available
     );
+    let acp_socket = holder_socket(&steady, &acp_on.thread_id);
     assert_eq!(read_calls.load(Ordering::SeqCst), 3);
 
     // --- ACP disabled (mcp.stead = false) ---
@@ -2201,6 +2220,43 @@ fn additive_mcp_injection_profile_deny_and_disable_work_across_claude_pi_and_acp
             .read(|c| harness_sessions::stead_mcp(c, &acp_off.thread_id))
             .unwrap(),
         harness_sessions::SteadMcpState::Disabled
+    );
+
+    // Verify on the ACP wire that `acp-on` sent `stead` with STEAD_HOLDER_SOCKET in
+    // `session/new.mcpServers[].env`, while `acp-off` omitted `mcpServers` entirely.
+    let acp_stdin = fs::read_to_string(&acp_stdin_log).unwrap();
+    let session_news: Vec<Value> = acp_stdin
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("raw").cloned())
+        .filter(|raw| raw.get("method").and_then(Value::as_str) == Some("session/new"))
+        .collect();
+    assert_eq!(
+        session_news.len(),
+        2,
+        "expected 2 session/new calls: {session_news:?}"
+    );
+    let on_servers = session_news[0]["params"]["mcpServers"]
+        .as_array()
+        .expect("acp-on mcpServers array");
+    assert_eq!(on_servers.len(), 1, "{on_servers:?}");
+    assert_eq!(on_servers[0]["name"], "stead");
+    let on_env = on_servers[0]["env"]
+        .as_array()
+        .expect("mcpServers[0].env array");
+    assert!(
+        on_env.iter().any(|var| {
+            var["name"] == "STEAD_HOLDER_SOCKET" && var["value"] == acp_socket.to_str().unwrap()
+        }),
+        "ACP session/new must carry STEAD_HOLDER_SOCKET in mcpServers[].env: {on_env:?}"
+    );
+    let off_servers = session_news[1]["params"]
+        .get("mcpServers")
+        .and_then(Value::as_array);
+    assert!(
+        off_servers.is_none_or(Vec::is_empty),
+        "acp-off (mcp.stead = false) must omit Stead from session/new.mcpServers: {:?}",
+        session_news[1]["params"]
     );
 
     let _ = claude_on.stop_with(steady);

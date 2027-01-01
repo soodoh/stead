@@ -1002,12 +1002,7 @@ impl AcpAdapter {
             } => match result {
                 Ok(answer) => self.start_session(&answer, raw),
                 Err(error) if with_mcp && self.mcp_server.is_some() => {
-                    let server = self
-                        .mcp_server
-                        .as_ref()
-                        .expect("checked above")
-                        .name
-                        .clone();
+                    let server = self.mcp_server.take().expect("checked above").name;
                     let reason = format!(
                         "{} rejected MCP server \"{server}\": {}",
                         self.name(),
@@ -1167,7 +1162,10 @@ impl AcpAdapter {
     /// Whether this permission request is for one of Stead's pre-approved MCP tools, on a flavor
     /// that can reliably identify both server and tool name (`Flavor::Agy`).
     fn should_auto_approve_mcp(&self, call_name: Option<&str>, input: &Value) -> bool {
-        if self.flavor != Flavor::Agy {
+        if self.flavor != Flavor::Agy
+            || self.mcp_rejected_reported
+            || self.pending_mcp_rejection.is_some()
+        {
             return false;
         }
         let Some(mcp) = &self.mcp_server else {
@@ -1199,7 +1197,7 @@ impl AcpAdapter {
     fn mcp_for_open(&mut self) -> Option<McpServerSpec> {
         let spec = self.mcp_server.as_ref()?;
         if !self.agent.supports_stdio_mcp {
-            let server = spec.name.clone();
+            let server = self.mcp_server.take().expect("checked above").name;
             let reason = format!(
                 "{} does not advertise stdio MCP server support",
                 self.name()

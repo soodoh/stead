@@ -247,9 +247,14 @@ function registerSteadMcp(
 		: [];
 	let env: Record<string, string> | undefined;
 	if (isRecord(parsed.env)) {
-		const entries = Object.entries(parsed.env).filter(
-			(entry): entry is [string, string] => typeof entry[1] === "string",
-		);
+		const entries = Object.entries(parsed.env)
+			.filter(
+				(entry): entry is [string, string] => typeof entry[1] === "string",
+			)
+			.map(([key, value]): [string, string] => [
+				key,
+				escapePiConfigValue(value),
+			]);
 		if (entries.length > 0) {
 			env = Object.fromEntries(entries);
 		}
@@ -277,6 +282,15 @@ function registerSteadMcp(
 			reason: error instanceof Error ? error.message : String(error),
 		});
 	}
+}
+
+/**
+ * Escapes a literal string for pi's `resolveConfigValue`, which executes a leading `!` as a shell
+ * command and expands `$VAR` / `${VAR}` templates (`$$` -> `$`, `$!` -> `!`).
+ */
+function escapePiConfigValue(value: string): string {
+	const escaped = value.replaceAll("$", () => "$$");
+	return escaped.startsWith("!") ? `$${escaped}` : escaped;
 }
 
 function hasFastMode(model: ModelInfo | undefined): boolean {

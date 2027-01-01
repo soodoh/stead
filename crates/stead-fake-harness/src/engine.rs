@@ -537,10 +537,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
     }
 
     fn maybe_probe_stead_mcp(&mut self) {
-        if self.probed_stead_mcp
-            || self.scenario.skip_mcp_tools_list
-            || !self.env.contains_key("STEAD_HOLDER_SOCKET")
-        {
+        if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
             return;
         }
         let stead_rejected = self
@@ -559,8 +556,11 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         if stead_rejected {
             return;
         }
-        self.probed_stead_mcp = true;
-        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new()) {
+        if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
+            && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
+                || self.env.contains_key("STEAD_HOLDER_SOCKET"))
+        {
+            self.probed_stead_mcp = true;
             let _ = mcp::probe_tools_list(&cfg, self.env);
         }
     }

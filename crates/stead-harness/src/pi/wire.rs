@@ -77,6 +77,8 @@ pub(super) enum WireEvent {
     },
     ExtensionError {
         extension_path: String,
+        #[serde(default)]
+        event: Option<String>,
         error: String,
     },
     /// A [`Dialog`] or a [`UiRequest`].

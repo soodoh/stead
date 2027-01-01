@@ -853,6 +853,44 @@ test("registers Stead MCP server with direct exposure and 3-minute timeout in RP
 	]);
 });
 
+test("escapes literal $ and leading ! in Stead MCP env values for pi config resolution", async () => {
+	const pi = start(new Session("s1"), "rpc", {
+		flags: {
+			"stead-mcp": JSON.stringify({
+				name: "stead",
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+				env: {
+					STEAD_HOLDER_SOCKET: `/tmp/$USER/\${STEAD_HOME}/h.sock`,
+					LEADING_BANG: "!rm -rf /",
+					BANG_AND_DOLLAR: `!$HOME/\${X}`,
+					DOLLAR_BANG: "$!literal",
+					PLAIN: "/var/run/stead/h.sock",
+				},
+			}),
+		},
+	});
+	await pi.emit("session_start");
+	expect(pi.mcpServers).toEqual([
+		{
+			name: "stead",
+			config: {
+				command: "/usr/local/bin/steady",
+				args: ["mcp"],
+				env: {
+					STEAD_HOLDER_SOCKET: `/tmp/$$USER/$\${STEAD_HOME}/h.sock`,
+					LEADING_BANG: "$!rm -rf /",
+					BANG_AND_DOLLAR: `$!$$HOME/$\${X}`,
+					DOLLAR_BANG: "$$!literal",
+					PLAIN: "/var/run/stead/h.sock",
+				},
+				exposure: "direct",
+				timeout: 180,
+			},
+		},
+	]);
+});
+
 test("skips MCP registration when flag is absent or outside RPC mode", async () => {
 	const noFlag = start(new Session("s1"), "rpc");
 	await noFlag.emit("session_start");
