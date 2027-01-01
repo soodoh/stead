@@ -23,7 +23,7 @@ pub(super) const LINK: Style = Style::new().fg(Color::Blue).underlined();
 pub(crate) struct Row {
     pub(super) line: Line<'static>,
     pub(super) links: Vec<Link>,
-    pub(super) click: Option<(Range<usize>, Hit)>,
+    pub(super) clicks: Vec<(Range<usize>, Hit)>,
     /// What of it says something of its item, as opposed to marks, borders and labels, from the
     /// left. It is what find looks through.
     said: Vec<Said>,
@@ -63,9 +63,11 @@ impl Row {
         self.line.spans.insert(0, prefix);
         let shifted = self.links.into_iter().map(|link| link.shifted(by));
         self.links = shifted.collect();
-        self.click = self
-            .click
-            .map(|(columns, hit)| (columns.start + by..columns.end + by, hit));
+        self.clicks = self
+            .clicks
+            .into_iter()
+            .map(|(columns, hit)| (columns.start + by..columns.end + by, hit))
+            .collect();
         let inside = self.inside;
         self.inside = inside.map(|columns| columns.start + by..columns.end + by);
         self
@@ -174,16 +176,21 @@ impl Row {
         self.line.spans.extend(other.line.spans);
         let links = other.links.into_iter().map(|link| link.shifted(by));
         self.links.extend(links);
-        let click = other.click;
-        let click = click.map(|(columns, hit)| (columns.start + by..columns.end + by, hit));
-        self.click = self.click.or(click);
+        let clicks = other
+            .clicks
+            .into_iter()
+            .map(|(columns, hit)| (columns.start + by..columns.end + by, hit));
+        self.clicks.extend(clicks);
         self
     }
 
     /// The row, which does this when it is clicked.
     pub(super) fn on_click(self, hit: Option<Hit>) -> Self {
-        let click = hit.map(|hit| (0..self.line.width(), hit));
-        Self { click, ..self }
+        let clicks = hit
+            .map(|hit| (0..self.line.width(), hit))
+            .into_iter()
+            .collect();
+        Self { clicks, ..self }
     }
 
     /// The row with `style` under the styles of its text.
@@ -254,8 +261,9 @@ impl Row {
 
     /// What a click in this column does.
     pub(super) fn hit(&self, column: usize) -> Option<&Hit> {
-        let (columns, hit) = self.click.as_ref()?;
-        columns.contains(&column).then_some(hit)
+        self.clicks
+            .iter()
+            .find_map(|(columns, hit)| columns.contains(&column).then_some(hit))
     }
 }
 
@@ -583,6 +591,18 @@ pub(super) fn boxed(
     border: Style,
     width: usize,
 ) -> Vec<Row> {
+    boxed_with_footer(title, label, &[], rows, border, width)
+}
+
+/// Same as [`boxed`], with optional clickable action items in the bottom border.
+pub(super) fn boxed_with_footer(
+    title: Span<'static>,
+    label: Option<(Span<'static>, Option<Hit>)>,
+    footer: &[(Span<'static>, Option<Hit>)],
+    rows: Vec<Row>,
+    border: Style,
+    width: usize,
+) -> Vec<Row> {
     // A border and a space on each side, and something between them.
     if width < 5 {
         return rows;
@@ -595,9 +615,43 @@ pub(super) fn boxed(
             .then(" ".repeat(fill).into())
             .then(Span::styled(" │", border))
     }));
-    let bottom = format!("╰{}╯", "─".repeat(width - 2));
-    boxed.push(Row::from(Line::from(Span::styled(bottom, border))).all_frame());
+    boxed.push(bottom_border(footer, border, width).all_frame());
     boxed
+}
+
+fn bottom_border(footer: &[(Span<'static>, Option<Hit>)], border: Style, width: usize) -> Row {
+    let room = width - 2;
+    let sep = " · ";
+    let content_w: usize = footer.iter().map(|(s, _)| s.width()).sum::<usize>()
+        + footer.len().saturating_sub(1) * sep.width();
+    if footer.is_empty() || content_w + 3 > room {
+        let bottom = format!("╰{}╯", "─".repeat(room));
+        return Row::from(Line::from(Span::styled(bottom, border)));
+    }
+    let mut spans = vec![Span::styled("╰─ ", border)];
+    let mut col = 3usize;
+    let mut clicks = Vec::new();
+    for (idx, (span, hit)) in footer.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(sep, Style::new().dim()));
+            col += sep.width();
+        }
+        let end = col + span.width();
+        spans.push(span.clone());
+        if let Some(hit) = hit {
+            clicks.push((col..end, hit.clone()));
+        }
+        col = end;
+    }
+    spans.push(Span::styled(" ", border));
+    col += 1;
+    let rest = width.saturating_sub(col + 1);
+    spans.push(Span::styled("─".repeat(rest), border));
+    spans.push(Span::styled("╯", border));
+    Row {
+        clicks,
+        ..Row::from(Line::from(spans))
+    }
 }
 
 fn top_border(
@@ -623,15 +677,17 @@ fn top_border(
         .as_ref()
         .map_or(0, |(label, _)| label.width() + AROUND);
     spans.push(Span::styled("─".repeat(left - label_width), border));
-    let mut click = None;
+    let mut clicks = Vec::new();
     if let Some((label, hit)) = label {
         let end = width - 3;
-        click = hit.map(|hit| (end - label.width()..end, hit));
+        if let Some(hit) = hit {
+            clicks.push((end - label.width()..end, hit));
+        }
         spans.extend([" ".into(), label, Span::styled(" ─", border)]);
     }
     spans.push(Span::styled("╮", border));
     Row {
-        click,
+        clicks,
         ..Row::from(Line::from(spans))
     }
 }

@@ -761,7 +761,7 @@ impl<'a> Conversation<'a> {
         for row in rows.iter_mut().take(clickable) {
             let hit = Hit::OpenOrFold(self.id(block.level, block.at));
             // The space after the text too.
-            row.click = Some((0..width - indent, hit));
+            row.clicks = vec![(0..width - indent, hit)];
         }
         if indent > 0 {
             let indented = |row: Row| row.after(" ".repeat(indent).into());
@@ -955,9 +955,25 @@ impl<'a> Conversation<'a> {
                 let (text, grows) = self.so_far(item, text, all);
                 in_gutter("".into(), markdown::render(text, grows, colors, text_width))
             }
-            ItemKind::ApprovalRequest { .. } => {
+            ItemKind::ApprovalRequest {
+                reason,
+                options,
+                can_always_allow,
+                ..
+            } => {
                 let resolution = item.resolution.as_ref();
-                let approval = |call| cards::approval(call, resolution, all, width);
+                let approval = |call| {
+                    cards::approval(
+                        &item.id,
+                        call,
+                        reason.as_deref(),
+                        options,
+                        *can_always_allow,
+                        resolution,
+                        all,
+                        width,
+                    )
+                };
                 Call::of(item).map_or_else(Vec::new, approval)
             }
             ItemKind::Question { prompts, .. } => {
@@ -1098,7 +1114,7 @@ fn origin_bar() -> Span<'static> {
 /// A row of an item that a Rewind left behind: its text is dimmed and struck through, and a click
 /// on it does nothing.
 fn left_behind(mut row: Row) -> Row {
-    row.click = None;
+    row.clicks.clear();
     for span in &mut row.line.spans {
         span.style = span.style.dim();
         if span.content.chars().any(char::is_alphanumeric) {

@@ -290,17 +290,24 @@ impl App {
                 let written = self.subagent_composers.get(&key);
                 written.unwrap_or(&self.no_composer)
             }
-            None => self.pending_messages.composer().unwrap_or(&self.composer),
+            None => self
+                .pending_messages
+                .composer()
+                .or_else(|| self.question_composer())
+                .unwrap_or(&self.composer),
         }
     }
 
     pub(super) fn composer_mut(&mut self) -> &mut Composer {
-        match self.composer_key() {
-            Some(key) => self.subagent_composers.entry(key).or_default(),
-            None => match self.pending_messages.composer_mut() {
-                Some(composer) => composer,
-                None => &mut self.composer,
-            },
+        if let Some(key) = self.composer_key() {
+            return self.subagent_composers.entry(key).or_default();
         }
+        if self.pending_messages.composer().is_some() {
+            return self.pending_messages.composer_mut().expect("checked Some");
+        }
+        if self.question_composer().is_some() {
+            return self.question_composer_mut().expect("checked Some");
+        }
+        &mut self.composer
     }
 }

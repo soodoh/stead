@@ -1,0 +1,1853 @@
+//! Docked questions, approval card keys, and Thread recovery banners above the composer.
+//!
+//! When the open Thread has an open Question, it docks above the composer and each prompt keeps
+//! its own [`Composer`] for its "Other" free-text answer (so the Thread's Draft stays untouched).
+//! Otherwise, if the Thread is stopped on `setup_failed`, `waiting_for_reset`, or `interrupted`,
+//! the corresponding status banner docks above the composer.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_protocol::Timestamp;
+use stead_protocol::layout::TabKind;
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::thread::{ThreadOptions, UsageLimitResume};
+use stead_protocol::thread_log::{
+    ApprovalOption, ApprovalOptionId, ApprovalOptionKind, ChoiceId, HarnessRequestId,
+    InterruptReason, Item, ItemId, ItemKind, Items, Origin, PromptAnswer, PromptDefault,
+    QuestionPrompt, ThreadId, TurnOutcome,
+};
+
+use super::index::Activity;
+use super::popup::{PickerKind, Popup};
+use super::{App, Effect, Focus, ThreadStatus, ViewState};
+use crate::composer::Composer;
+use crate::keymap::{ComposerMode, Preset};
+use crate::render::folding::{BlockId, Folds, Level};
+use crate::text::{one_line, printable};
+
+/// The message sent when continuing an interrupted Turn from its banner.
+const CONTINUE_INTERRUPTED: &str = "Continue where you left off.";
+
+/// The name Steady gives a Worktree setup Terminal's Tab (`worktrees.rs:SETUP_TAB`).
+const SETUP_TAB: &str = "setup";
+
+/// Which approval button/key was triggered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalChoice {
+    Approve,
+    AlwaysAllow,
+    Deny,
+}
+
+/// An action button on a docked status banner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BannerAction {
+    ResumeNow,
+    ResumeAtReset,
+    SwitchProfile,
+    SetupRetry,
+    SetupContinue,
+    OpenSetupTerminal,
+    ContinueInterrupted,
+}
+
+impl BannerAction {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ResumeNow => "Resume now",
+            Self::ResumeAtReset => "Resume at reset",
+            Self::SwitchProfile => "Switch profile",
+            Self::SetupRetry => "Retry",
+            Self::SetupContinue => "Continue anyway",
+            Self::OpenSetupTerminal => "Open setup Terminal",
+            Self::ContinueInterrupted => "Continue",
+        }
+    }
+}
+
+/// Click target inside the dock area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DockHit {
+    Choice(usize),
+    Back,
+    Skip,
+    Dismiss,
+    Banner(BannerAction),
+}
+
+/// Saved state when a single digit temporarily selected a choice in an empty free-text composer,
+/// so typing on turns the digit into text (e.g., `"3 retries"`).
+#[derive(Clone, Debug)]
+struct DigitPending {
+    digit: char,
+    prev_selected: Vec<ChoiceId>,
+    prev_focused: usize,
+    prev_show_detail: bool,
+}
+
+/// User's work-in-progress answer to one [`QuestionPrompt`].
+#[derive(Debug)]
+pub(crate) struct PromptDraft {
+    pub(crate) selected: Vec<ChoiceId>,
+    pub(crate) focused_choice: usize,
+    pub(crate) show_detail: bool,
+    pub(crate) composer: Composer,
+    had_text_default: bool,
+    digit_pending: Option<DigitPending>,
+    multi_toggled_chain: bool,
+    pub(crate) skipped: bool,
+}
+
+impl PromptDraft {
+    fn from_prompt(prompt: &QuestionPrompt, preset: Preset) -> Self {
+        let mut selected = Vec::new();
+        let mut focused_choice = 0;
+        let mut show_detail = false;
+        let mut composer = Composer::new(preset);
+        let mut had_text_default = false;
+
+        match &prompt.default {
+            Some(PromptDefault::Choices { choices }) => {
+                for id in choices {
+                    if prompt.choices.iter().any(|c| c.id == *id) && !selected.contains(id) {
+                        selected.push(id.clone());
+                        if !prompt.multi_select {
+                            break;
+                        }
+                    }
+                }
+                if let Some(first) = selected.first()
+                    && let Some(pos) = prompt.choices.iter().position(|c| c.id == *first)
+                {
+                    focused_choice = pos;
+                    show_detail = true;
+                }
+            }
+            Some(PromptDefault::Text { text }) => {
+                let cleaned = printable(text);
+                composer = Composer::with_text(preset, &cleaned);
+                had_text_default = true;
+            }
+            None => {}
+        }
+
+        Self {
+            selected,
+            focused_choice,
+            show_detail,
+            composer,
+            had_text_default,
+            digit_pending: None,
+            multi_toggled_chain: false,
+            skipped: false,
+        }
+    }
+
+    /// The [`PromptAnswer`] this draft currently represents.
+    fn to_answer(&self, prompt: &QuestionPrompt) -> PromptAnswer {
+        if self.skipped {
+            return PromptAnswer {
+                prompt_id: prompt.id.clone(),
+                choices: Vec::new(),
+                other: None,
+            };
+        }
+        let other = if prompt.free_text {
+            let text = self.composer.text();
+            if !text.trim().is_empty() {
+                Some(text.to_owned())
+            } else if self.had_text_default && self.selected.is_empty() && prompt.choices.is_empty()
+            {
+                Some(String::new())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let choices = if !prompt.multi_select && other.is_some() {
+            Vec::new()
+        } else {
+            self.selected.clone()
+        };
+        PromptAnswer {
+            prompt_id: prompt.id.clone(),
+            choices,
+            other,
+        }
+    }
+}
+
+/// Work-in-progress state for one open [`ItemKind::Question`].
+#[derive(Debug)]
+pub(crate) struct QuestionDraft {
+    pub(crate) step: usize,
+    pub(crate) prompts: Vec<PromptDraft>,
+    pub(crate) error: Option<String>,
+    pub(crate) submitting: bool,
+}
+
+impl QuestionDraft {
+    fn new(prompts: &[QuestionPrompt], preset: Preset) -> Self {
+        Self {
+            step: 0,
+            prompts: prompts
+                .iter()
+                .map(|p| PromptDraft::from_prompt(p, preset))
+                .collect(),
+            error: None,
+            submitting: false,
+        }
+    }
+
+    fn current(&self) -> Option<&PromptDraft> {
+        self.prompts.get(self.step)
+    }
+
+    fn current_mut(&mut self) -> Option<&mut PromptDraft> {
+        self.prompts.get_mut(self.step)
+    }
+
+    fn set_preset(&mut self, preset: Preset) {
+        for prompt in &mut self.prompts {
+            prompt.composer.set_preset(preset);
+        }
+    }
+}
+
+/// All dock and request-answering state kept by [`App`].
+#[derive(Debug, Default)]
+pub(crate) struct DockState {
+    questions: BTreeMap<(ThreadId, HarnessRequestId), QuestionDraft>,
+    /// Requests already answered/dismissed locally, awaiting `Patch::Resolve` in the log.
+    settled: BTreeSet<(ThreadId, HarnessRequestId)>,
+    /// Approvals currently in flight to Steady.
+    in_flight_approvals: BTreeSet<(ThreadId, HarnessRequestId)>,
+    /// Latest error from a banner recovery action, keyed by Thread.
+    banner_errors: BTreeMap<ThreadId, String>,
+    /// Optimistic `resume_at` timestamp after `ThreadResumeScheduled` arrives before the index
+    /// record updates.
+    scheduled_resume: BTreeMap<ThreadId, Timestamp>,
+}
+
+impl DockState {
+    pub(crate) fn set_preset(&mut self, preset: Preset) {
+        for draft in self.questions.values_mut() {
+            draft.set_preset(preset);
+        }
+    }
+
+    pub(crate) fn forget_thread(&mut self, thread_id: &ThreadId) {
+        self.questions.retain(|(tid, _), _| tid != thread_id);
+        self.settled.retain(|(tid, _)| tid != thread_id);
+        self.in_flight_approvals.retain(|(tid, _)| tid != thread_id);
+        self.banner_errors.remove(thread_id);
+        self.scheduled_resume.remove(thread_id);
+    }
+
+    pub(crate) fn is_settled(&self, thread_id: &ThreadId, request_id: &HarnessRequestId) -> bool {
+        self.settled
+            .contains(&(thread_id.clone(), request_id.clone()))
+    }
+}
+
+/// What currently renders in the dock above the composer.
+#[derive(Clone, Debug)]
+pub(crate) enum Docked<'a> {
+    Question(DockedQuestion<'a>),
+    UsageLimit(UsageLimitBanner<'a>),
+    SetupFailed(SetupFailedBanner<'a>),
+    Interrupted(InterruptedBanner<'a>),
+}
+
+/// Snapshot of the docked question for rendering and hit-testing.
+#[derive(Clone, Debug)]
+pub(crate) struct DockedQuestion<'a> {
+    pub(crate) request_id: &'a HarnessRequestId,
+    pub(crate) prompt: &'a QuestionPrompt,
+    pub(crate) step: usize,
+    pub(crate) total: usize,
+    pub(crate) selected: Vec<ChoiceId>,
+    pub(crate) focused_choice: usize,
+    pub(crate) show_detail: bool,
+    pub(crate) error: Option<&'a str>,
+    pub(crate) submitting: bool,
+}
+
+impl DockedQuestion<'_> {
+    pub(crate) fn is_last(&self) -> bool {
+        self.step + 1 >= self.total
+    }
+
+    /// Choice currently expanded in the detail/preview pane, if any.
+    pub(crate) fn detail_choice(&self) -> Option<&stead_protocol::thread_log::QuestionChoice> {
+        if !self.show_detail {
+            return None;
+        }
+        self.prompt.choices.get(self.focused_choice)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UsageLimitBanner<'a> {
+    pub(crate) resets_at: Option<Timestamp>,
+    pub(crate) resume: Option<UsageLimitResume>,
+    pub(crate) error: Option<&'a str>,
+}
+
+impl UsageLimitBanner<'_> {
+    pub(crate) fn actions(&self) -> Vec<BannerAction> {
+        let mut actions = vec![BannerAction::ResumeNow];
+        if self.resets_at.is_some() && self.resume.is_none() {
+            actions.push(BannerAction::ResumeAtReset);
+        }
+        actions.push(BannerAction::SwitchProfile);
+        actions
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SetupFailedBanner<'a> {
+    pub(crate) error: Option<&'a str>,
+}
+
+impl SetupFailedBanner<'_> {
+    pub(crate) fn actions(&self) -> Vec<BannerAction> {
+        vec![
+            BannerAction::SetupRetry,
+            BannerAction::SetupContinue,
+            BannerAction::OpenSetupTerminal,
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InterruptedBanner<'a> {
+    pub(crate) reason: Option<InterruptReason>,
+    pub(crate) error: Option<&'a str>,
+}
+
+impl InterruptedBanner<'_> {
+    pub(crate) fn actions(&self) -> Vec<BannerAction> {
+        vec![BannerAction::ContinueInterrupted]
+    }
+}
+
+impl Docked<'_> {
+    pub(crate) fn banner_actions(&self) -> Vec<BannerAction> {
+        match self {
+            Self::Question(_) => Vec::new(),
+            Self::UsageLimit(b) => b.actions(),
+            Self::SetupFailed(b) => b.actions(),
+            Self::Interrupted(b) => b.actions(),
+        }
+    }
+}
+
+/// Cleans an untrusted single-line string from a Harness, treating empty/blank as absent.
+pub(crate) fn clean_inline(text: &str) -> Option<String> {
+    let cleaned = one_line(text);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Cleans an untrusted multi-line string from a Harness, treating empty/blank as absent.
+pub(crate) fn clean_multiline(text: &str) -> Option<String> {
+    let cleaned = printable(text);
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
+/// Whether `item` is an open, unanswered, live, non-rewound approval request.
+fn is_open_approval(item: &Item, dock: &DockState, thread_id: &ThreadId) -> bool {
+    match &item.kind {
+        ItemKind::ApprovalRequest { request_id, .. } => {
+            item.origin == Origin::Live
+                && item.rewound_by.is_none()
+                && item.resolution.is_none()
+                && !dock.is_settled(thread_id, request_id)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `item` is an open, unanswered, live, non-rewound question with at least one prompt.
+fn is_open_question(item: &Item, dock: &DockState, thread_id: &ThreadId) -> bool {
+    match &item.kind {
+        ItemKind::Question {
+            request_id,
+            prompts,
+            ..
+        } => {
+            item.origin == Origin::Live
+                && item.rewound_by.is_none()
+                && item.resolution.is_none()
+                && !prompts.is_empty()
+                && !dock.is_settled(thread_id, request_id)
+        }
+        _ => false,
+    }
+}
+
+/// Picks the option id matching `choice` for an approval request, if offered.
+pub(crate) fn approval_option_id(
+    options: &[ApprovalOption],
+    can_always_allow: bool,
+    choice: ApprovalChoice,
+) -> Option<ApprovalOptionId> {
+    if !options.is_empty() {
+        let opt = match choice {
+            ApprovalChoice::Approve => options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::AllowOnce),
+            ApprovalChoice::AlwaysAllow => options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::AllowAlways),
+            ApprovalChoice::Deny => options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::DenyOnce)
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|o| o.kind == ApprovalOptionKind::DenyAlways)
+                }),
+        };
+        return opt.map(|o| o.id.clone());
+    }
+    // Minimal or legacy approval items without explicit options.
+    match choice {
+        ApprovalChoice::Approve => Some(ApprovalOptionId::new("allow")),
+        ApprovalChoice::AlwaysAllow => {
+            can_always_allow.then(|| ApprovalOptionId::new("allow_always"))
+        }
+        ApprovalChoice::Deny => Some(ApprovalOptionId::new("deny")),
+    }
+}
+
+/// Whether an approval offers `AlwaysAllow`.
+pub(crate) fn approval_offers_always(options: &[ApprovalOption], can_always_allow: bool) -> bool {
+    approval_option_id(options, can_always_allow, ApprovalChoice::AlwaysAllow).is_some()
+}
+
+/// Shared lookup for the open question item that should dock above the composer.
+/// Must not call `App::view()` so `App::shown_composer()` can query it without re-entering.
+fn find_open_question<'a>(
+    thread_id: &ThreadId,
+    items: &'a Items,
+    folds: &Folds,
+    dock: &DockState,
+) -> Option<&'a Item> {
+    if let Some(BlockId {
+        level: Level::Item,
+        item,
+    }) = &folds.cursor
+        && let Some(focused) = items.get(item)
+        && is_open_question(focused, dock, thread_id)
+    {
+        return Some(focused);
+    }
+    let open = || {
+        items
+            .as_slice()
+            .iter()
+            .filter(|item| is_open_question(item, dock, thread_id))
+    };
+    open()
+        .find(|item| matches!(item.kind, ItemKind::Question { blocking: true, .. }))
+        .or_else(|| open().next())
+}
+
+impl<'a> ViewState<'a> {
+    /// The open question item that should dock above the composer, if any.
+    fn open_question_item(&self) -> Option<&'a Item> {
+        let thread_id = self.open_thread()?;
+        if self.open_subagent().is_some() {
+            return None;
+        }
+        find_open_question(thread_id, self.items, self.folds, self.dock)
+    }
+
+    /// What currently docks above the composer (a Question or a status banner), if anything.
+    pub(crate) fn dock(&self) -> Option<Docked<'a>> {
+        let thread_id = self.open_thread()?;
+        if self.open_subagent().is_some() {
+            return None;
+        }
+        if let Some(item) = self.open_question_item()
+            && let ItemKind::Question {
+                request_id,
+                prompts,
+                ..
+            } = &item.kind
+        {
+            let draft = self
+                .dock
+                .questions
+                .get(&(thread_id.clone(), request_id.clone()));
+            let step = draft
+                .map(|d| d.step.min(prompts.len().saturating_sub(1)))
+                .unwrap_or(0);
+            let prompt = &prompts[step];
+            let (selected, focused_choice, show_detail) =
+                match draft.and_then(|d| d.prompts.get(step)) {
+                    Some(pd) => (pd.selected.clone(), pd.focused_choice, pd.show_detail),
+                    None => {
+                        let temp = PromptDraft::from_prompt(prompt, self.loaded.keymap.preset());
+                        (temp.selected, temp.focused_choice, temp.show_detail)
+                    }
+                };
+            return Some(Docked::Question(DockedQuestion {
+                request_id,
+                prompt,
+                step,
+                total: prompts.len(),
+                selected,
+                focused_choice,
+                show_detail,
+                error: draft.and_then(|d| d.error.as_deref()),
+                submitting: draft.is_some_and(|d| d.submitting),
+            }));
+        }
+
+        let record = self.index.thread(thread_id)?;
+        let error = self.dock.banner_errors.get(thread_id).map(String::as_str);
+        match record.state {
+            Activity::SetupFailed => Some(Docked::SetupFailed(SetupFailedBanner { error })),
+            Activity::WaitingForReset => {
+                let resume = record.usage_limit_resume.clone().or_else(|| {
+                    self.dock.scheduled_resume.get(thread_id).map(|&resume_at| {
+                        UsageLimitResume::Scheduled {
+                            resume_at,
+                            retry: 0,
+                        }
+                    })
+                });
+                Some(Docked::UsageLimit(UsageLimitBanner {
+                    resets_at: record.resets_at,
+                    resume,
+                    error,
+                }))
+            }
+            Activity::Interrupted if self.status == ThreadStatus::Idle => {
+                let reason = self.items.as_slice().iter().rev().find_map(|item| {
+                    if item.scope.is_some() || item.rewound_by.is_some() {
+                        return None;
+                    }
+                    match item.kind {
+                        ItemKind::TurnFinished {
+                            outcome: TurnOutcome::Interrupted { reason },
+                        } => Some(reason),
+                        _ => None,
+                    }
+                });
+                Some(Docked::Interrupted(InterruptedBanner { reason, error }))
+            }
+            _ => None,
+        }
+    }
+
+    /// The docked question snapshot, if a question is currently docked.
+    pub(crate) fn docked_question(&self) -> Option<DockedQuestion<'a>> {
+        match self.dock()? {
+            Docked::Question(q) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Whether the composer is currently editing a docked question's "Other" answer.
+    pub(crate) fn is_answering_question(&self) -> bool {
+        !self.is_editing_pending() && self.docked_question().is_some()
+    }
+
+    /// The open approval card targeted by `y` / `Y` / `n`: the focused approval card when the
+    /// conversation cursor is on one, else the oldest open approval in this View.
+    pub(crate) fn target_approval(&self) -> Option<&'a Item> {
+        let thread_id = self.open_thread()?;
+        if self.focus == Focus::Conversation
+            && let Some(BlockId {
+                level: Level::Item,
+                item,
+            }) = &self.folds.cursor
+            && let Some(focused) = self.items.get(item)
+            && is_open_approval(focused, self.dock, thread_id)
+        {
+            return Some(focused);
+        }
+        self.view_items()
+            .find(|item| is_open_approval(item, self.dock, thread_id))
+    }
+
+    /// Whether an approval card is currently open in this View.
+    pub(crate) fn has_open_approval(&self) -> bool {
+        self.target_approval().is_some()
+    }
+
+    /// Formats a future/reset timestamp in the client's time zone, with relative countdown when
+    /// `self.now` is known.
+    pub(crate) fn format_reset_time(&self, ts: Timestamp) -> String {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let tz = jiff::tz::TimeZone::get(&self.usage.time_zone).unwrap_or(jiff::tz::TimeZone::UTC);
+        let clock = jiff::Timestamp::from_millisecond(ts.unix_millis())
+            .ok()
+            .map(|jt| {
+                let dt = tz.to_datetime(jt);
+                let same_day = self
+                    .now
+                    .and_then(|now| jiff::Timestamp::from_millisecond(now.unix_millis()).ok())
+                    .is_some_and(|now| tz.to_datetime(now).date() == dt.date());
+                if same_day {
+                    format!("{:02}:{:02}", dt.hour(), dt.minute())
+                } else {
+                    let month = MONTHS
+                        .get(usize::from(dt.month().unsigned_abs().saturating_sub(1)))
+                        .copied()
+                        .unwrap_or("???");
+                    format!(
+                        "{month} {:02} {:02}:{:02}",
+                        dt.day(),
+                        dt.hour(),
+                        dt.minute()
+                    )
+                }
+            })
+            .unwrap_or_else(|| ts.to_string());
+        if let Some(now) = self.now {
+            let diff_ms = ts.unix_millis() - now.unix_millis();
+            if diff_ms > 0 {
+                return format!("{clock} (in {})", crate::text::duration(diff_ms));
+            }
+        }
+        clock
+    }
+}
+
+/// Whether `body` is a dock or approval request handled by [`App::dock_answered`].
+pub(super) fn is_request(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::QuestionAnswer { .. }
+            | RequestBody::QuestionDismiss { .. }
+            | RequestBody::ApprovalAnswer { .. }
+            | RequestBody::ThreadResumeNow { .. }
+            | RequestBody::ThreadResumeAtReset { .. }
+            | RequestBody::ThreadSetupRetry { .. }
+            | RequestBody::ThreadSetupContinue { .. }
+            | RequestBody::ThreadSetOptions { .. }
+    )
+}
+
+impl App {
+    /// Active `(ThreadId, HarnessRequestId)` and prompt list for the currently docked question,
+    /// read directly from `self.thread` so it never re-enters `App::view()`.
+    fn active_question(&self) -> Option<(&ThreadId, &HarnessRequestId, &[QuestionPrompt])> {
+        let thread = self.thread.as_ref()?;
+        if !thread.subagents.is_empty() {
+            return None;
+        }
+        let item = find_open_question(
+            &thread.id,
+            &thread.items,
+            &thread.reading().folds,
+            &self.dock,
+        )?;
+        match &item.kind {
+            ItemKind::Question {
+                request_id,
+                prompts,
+                ..
+            } => Some((&thread.id, request_id, prompts)),
+            _ => None,
+        }
+    }
+
+    /// Active `(ThreadId, HarnessRequestId)` for the currently docked question, if any.
+    fn active_question_key(&self) -> Option<(ThreadId, HarnessRequestId)> {
+        let (thread_id, request_id, _) = self.active_question()?;
+        Some((thread_id.clone(), request_id.clone()))
+    }
+
+    /// Whether a docked question currently owns the composer (and we aren't editing a Pending
+    /// message or viewing a Subagent).
+    pub(super) fn is_answering_question(&self) -> bool {
+        self.subagent_views() == 0 && !self.is_editing_pending() && self.active_question().is_some()
+    }
+
+    /// Whether the currently docked question's active prompt allows free text.
+    pub(super) fn question_allows_free_text(&self) -> bool {
+        let Some((thread_id, request_id, prompts)) = self.active_question() else {
+            return false;
+        };
+        let step = self
+            .dock
+            .questions
+            .get(&(thread_id.clone(), request_id.clone()))
+            .map(|d| d.step.min(prompts.len().saturating_sub(1)))
+            .unwrap_or(0);
+        prompts.get(step).is_some_and(|p| p.free_text)
+    }
+
+    /// The current docked question prompt's composer, if a question is docked.
+    pub(super) fn question_composer(&self) -> Option<&Composer> {
+        let key = self.active_question_key()?;
+        self.dock
+            .questions
+            .get(&key)?
+            .current()
+            .map(|p| &p.composer)
+    }
+
+    /// Mutable reference to the current docked question prompt's composer, if a question is docked.
+    pub(super) fn question_composer_mut(&mut self) -> Option<&mut Composer> {
+        let key = self.active_question_key()?;
+        self.dock
+            .questions
+            .get_mut(&key)?
+            .current_mut()
+            .map(|p| &mut p.composer)
+    }
+
+    /// Reconciles dock drafts with the open Thread's log and index state.
+    pub(super) fn sync_dock(&mut self) {
+        let Some(thread) = &self.thread else {
+            return;
+        };
+        let thread_id = thread.id.clone();
+        let preset = self.loaded.keymap.preset();
+
+        // Collect all currently open questions in this Thread.
+        let mut open_ids: BTreeSet<HarnessRequestId> = BTreeSet::new();
+        let mut to_init: Vec<(HarnessRequestId, Vec<QuestionPrompt>)> = Vec::new();
+        for item in thread.items.as_slice() {
+            if let ItemKind::Question {
+                request_id,
+                prompts,
+                ..
+            } = &item.kind
+                && item.origin == Origin::Live
+                && item.rewound_by.is_none()
+                && item.resolution.is_none()
+                && !prompts.is_empty()
+                && !self.dock.is_settled(&thread_id, request_id)
+            {
+                open_ids.insert(request_id.clone());
+                let key = (thread_id.clone(), request_id.clone());
+                if !self.dock.questions.contains_key(&key) {
+                    to_init.push((request_id.clone(), prompts.clone()));
+                }
+            }
+        }
+        for (request_id, prompts) in to_init {
+            let mut draft = QuestionDraft::new(&prompts, preset);
+            let known = self.compute_known_chips_for(&thread_id, true);
+            for pd in &mut draft.prompts {
+                pd.composer.recognize_chips(&known, false);
+            }
+            self.dock
+                .questions
+                .insert((thread_id.clone(), request_id), draft);
+        }
+
+        // Remove question drafts that are resolved/rewound (or absent once full log is loaded).
+        let fully_loaded = thread.loaded && !thread.older.possible;
+        let items = &thread.items;
+        self.dock.questions.retain(|(tid, req_id), _| {
+            if *tid != thread_id {
+                return true;
+            }
+            if open_ids.contains(req_id) {
+                return true;
+            }
+            if fully_loaded {
+                return false;
+            }
+            // Keep only if not yet present in loaded items (might live in unloaded older page).
+            !items.as_slice().iter().any(|item| {
+                matches!(&item.kind, ItemKind::Question { request_id, .. } if request_id == req_id)
+            })
+        });
+
+        // Clean settled entries whose log items are now actually resolved/gone.
+        let mut still_open_in_log: BTreeSet<HarnessRequestId> = BTreeSet::new();
+        for item in items.as_slice() {
+            if item.resolution.is_none() && item.rewound_by.is_none() {
+                match &item.kind {
+                    ItemKind::ApprovalRequest { request_id, .. }
+                    | ItemKind::Question { request_id, .. } => {
+                        still_open_in_log.insert(request_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.dock
+            .settled
+            .retain(|(tid, req_id)| *tid != thread_id || still_open_in_log.contains(req_id));
+
+        // Clear optimistic scheduled resume or stale banner errors once the record catches up.
+        if let Some(record) = self.index.thread(&thread_id) {
+            if record.state != Activity::WaitingForReset || record.usage_limit_resume.is_some() {
+                self.dock.scheduled_resume.remove(&thread_id);
+            }
+            if !matches!(
+                record.state,
+                Activity::WaitingForReset | Activity::SetupFailed | Activity::Interrupted
+            ) {
+                self.dock.banner_errors.remove(&thread_id);
+            }
+        }
+    }
+
+    /// Handles dock-specific keys before keymap resolution (choice digits, digit-to-text,
+    /// arrow choice navigation, `Left` to go back when empty, choices-only guard, banner `1..3`).
+    pub(super) fn handle_dock_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        if self.popup.is_some()
+            || self.pending != crate::keymap::Pending::default()
+            || self.is_covered()
+            || self.copying.is_some()
+            || self.resizing
+            || self.is_editing_pending()
+            || self.tab_id().is_some()
+            || self.subagent_views() > 0
+        {
+            return None;
+        }
+        enum Kind {
+            Question(HarnessRequestId),
+            Banner(Vec<BannerAction>),
+        }
+        let kind = match self.view().dock()? {
+            Docked::Question(q) => Kind::Question(q.request_id.clone()),
+            docked => Kind::Banner(docked.banner_actions()),
+        };
+        match kind {
+            Kind::Question(request_id) => self.handle_question_key(request_id, key),
+            Kind::Banner(actions) => self.handle_banner_key(&actions, key),
+        }
+    }
+
+    fn handle_question_key(
+        &mut self,
+        request_id: HarnessRequestId,
+        key: KeyEvent,
+    ) -> Option<Vec<Effect>> {
+        if !matches!(self.focus, Focus::Composer | Focus::Conversation) {
+            return None;
+        }
+        let thread_id = self.thread.as_ref()?.id.clone();
+        let prompt = self.view().docked_question()?.prompt.clone();
+        let step = self.view().docked_question()?.step;
+        let is_in_composer = self.focus == Focus::Composer;
+        let in_writing = is_in_composer && self.shown_composer().mode() != ComposerMode::Normal;
+        let has_choices = !prompt.choices.is_empty();
+
+        // Ensure draft exists before mutating.
+        let key_pair = (thread_id.clone(), request_id);
+        let draft = self.dock.questions.get_mut(&key_pair)?;
+        let pd = draft.prompts.get_mut(step)?;
+        let is_empty = pd.composer.text().is_empty();
+
+        // 1. Digit 1..=9 selects/toggles a choice when composer is empty, in Conversation/NORMAL,
+        //    or when free text is disallowed.
+        if let (KeyCode::Char(ch @ '1'..='9'), KeyModifiers::NONE) = (key.code, key.modifiers) {
+            let idx = (ch as usize) - ('1' as usize);
+            if idx < prompt.choices.len() && (!in_writing || is_empty || !prompt.free_text) {
+                let prev_selected = pd.selected.clone();
+                let prev_focused = pd.focused_choice;
+                let prev_show_detail = pd.show_detail;
+                let choice_id = prompt.choices[idx].id.clone();
+
+                if prompt.multi_select {
+                    if let Some(pos) = pd.selected.iter().position(|id| *id == choice_id) {
+                        pd.selected.remove(pos);
+                    } else {
+                        pd.selected.push(choice_id);
+                        // Keep selected choices in the prompt's order.
+                        pd.selected.sort_by_key(|id| {
+                            prompt
+                                .choices
+                                .iter()
+                                .position(|c| c.id == *id)
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
+                } else {
+                    pd.selected = vec![choice_id];
+                }
+                pd.focused_choice = idx;
+                pd.show_detail = true;
+                pd.skipped = false;
+
+                if in_writing && prompt.free_text && is_empty {
+                    if prompt.multi_select {
+                        if pd.digit_pending.is_none() && !pd.multi_toggled_chain {
+                            pd.digit_pending = Some(DigitPending {
+                                digit: ch,
+                                prev_selected,
+                                prev_focused,
+                                prev_show_detail,
+                            });
+                        } else {
+                            pd.digit_pending = None;
+                            pd.multi_toggled_chain = true;
+                        }
+                    } else {
+                        let (base_selected, base_focused, base_show) = match pd.digit_pending.take()
+                        {
+                            Some(prev) => {
+                                (prev.prev_selected, prev.prev_focused, prev.prev_show_detail)
+                            }
+                            None => (prev_selected, prev_focused, prev_show_detail),
+                        };
+                        pd.digit_pending = Some(DigitPending {
+                            digit: ch,
+                            prev_selected: base_selected,
+                            prev_focused: base_focused,
+                            prev_show_detail: base_show,
+                        });
+                    }
+                } else {
+                    pd.digit_pending = None;
+                    pd.multi_toggled_chain = false;
+                }
+                return Some(Vec::new());
+            }
+        }
+
+        // 2. Backspace right after a pending digit reverts the choice selection.
+        if in_writing
+            && prompt.free_text
+            && is_empty
+            && (key.code, key.modifiers) == (KeyCode::Backspace, KeyModifiers::NONE)
+            && let Some(pending) = pd.digit_pending.take()
+        {
+            pd.selected = pending.prev_selected;
+            pd.focused_choice = pending.prev_focused;
+            pd.show_detail = pending.prev_show_detail;
+            pd.multi_toggled_chain = false;
+            return Some(Vec::new());
+        }
+
+        // 3. Typing any other printable character after a digit in INSERT/EMACS turns the digit
+        //    into text (e.g., "3 retries" or "30").
+        if in_writing
+            && prompt.free_text
+            && matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Char(_), KeyModifiers::NONE | KeyModifiers::SHIFT)
+            )
+        {
+            if let Some(pending) = pd.digit_pending.take() {
+                if prompt.multi_select {
+                    pd.selected = pending.prev_selected;
+                    pd.focused_choice = pending.prev_focused;
+                    pd.show_detail = pending.prev_show_detail;
+                } else {
+                    pd.selected.clear();
+                    pd.show_detail = false;
+                }
+                let mut buf = [0u8; 4];
+                pd.composer.insert(pending.digit.encode_utf8(&mut buf));
+            } else if !prompt.multi_select {
+                pd.selected.clear();
+                pd.show_detail = false;
+            }
+            pd.multi_toggled_chain = false;
+            pd.skipped = false;
+            return None;
+        }
+
+        // 4. Space toggles the focused choice in multi-select when not typing free text.
+        if (key.code, key.modifiers) == (KeyCode::Char(' '), KeyModifiers::NONE)
+            && prompt.multi_select
+            && has_choices
+            && (!in_writing || !prompt.free_text)
+        {
+            let idx = pd.focused_choice.min(prompt.choices.len() - 1);
+            let choice_id = prompt.choices[idx].id.clone();
+            if let Some(pos) = pd.selected.iter().position(|id| *id == choice_id) {
+                pd.selected.remove(pos);
+            } else {
+                pd.selected.push(choice_id);
+                pd.selected.sort_by_key(|id| {
+                    prompt
+                        .choices
+                        .iter()
+                        .position(|c| c.id == *id)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            pd.show_detail = true;
+            pd.skipped = false;
+            pd.digit_pending = None;
+            pd.multi_toggled_chain = false;
+            return Some(Vec::new());
+        }
+
+        // 5. Up/Down navigates choices in the dock when composer is empty or choices-only.
+        if is_in_composer
+            && has_choices
+            && (is_empty || !prompt.free_text)
+            && matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE)
+            )
+        {
+            let len = prompt.choices.len();
+            let next = if !pd.show_detail {
+                if key.code == KeyCode::Up { len - 1 } else { 0 }
+            } else if key.code == KeyCode::Up {
+                pd.focused_choice.checked_sub(1).unwrap_or(len - 1)
+            } else {
+                (pd.focused_choice + 1) % len
+            };
+            pd.focused_choice = next;
+            pd.show_detail = true;
+            pd.digit_pending = None;
+            pd.multi_toggled_chain = false;
+            if !prompt.multi_select {
+                pd.selected = vec![prompt.choices[next].id.clone()];
+                pd.skipped = false;
+            }
+            return Some(Vec::new());
+        }
+
+        // 6. Left goes back to the previous prompt when composer is empty or choices-only.
+        if is_in_composer
+            && step > 0
+            && (is_empty || !prompt.free_text)
+            && (key.code, key.modifiers) == (KeyCode::Left, KeyModifiers::NONE)
+        {
+            pd.digit_pending = None;
+            pd.multi_toggled_chain = false;
+            draft.step -= 1;
+            return Some(Vec::new());
+        }
+
+        // 7. Block plain text input in choices-only prompts while focused in the composer.
+        if in_writing
+            && !prompt.free_text
+            && matches!(
+                (key.code, key.modifiers),
+                (
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete,
+                    KeyModifiers::NONE | KeyModifiers::SHIFT
+                )
+            )
+        {
+            pd.digit_pending = None;
+            return Some(Vec::new());
+        }
+
+        // Any other key (Esc, Enter, arrows, chords) settles pending digit state.
+        pd.digit_pending = None;
+        pd.multi_toggled_chain = false;
+        None
+    }
+
+    fn handle_banner_key(
+        &mut self,
+        actions: &[BannerAction],
+        key: KeyEvent,
+    ) -> Option<Vec<Effect>> {
+        let can_act = self.focus == Focus::Conversation
+            || (self.focus == Focus::Composer
+                && self.shown_composer().mode() == ComposerMode::Normal);
+        if !can_act {
+            return None;
+        }
+        let (KeyCode::Char(ch @ '1'..='9'), KeyModifiers::NONE) = (key.code, key.modifiers) else {
+            return None;
+        };
+        let idx = (ch as usize) - ('1' as usize);
+        let action = actions.get(idx).copied()?;
+        Some(self.run_banner_action(action))
+    }
+
+    /// Pastes text into the docked question's "Other" composer, if allowed.
+    /// Returns `true` if handled (including blocked on a choices-only prompt).
+    pub(super) fn paste_in_question(&mut self, text: &str) -> bool {
+        if !self.is_answering_question() {
+            return false;
+        }
+        if !matches!(self.focus, Focus::Composer | Focus::Conversation) {
+            return false;
+        }
+        let Some((thread_id, request_id)) = self.active_question_key() else {
+            return false;
+        };
+        let Some(q) = self.view().docked_question() else {
+            return false;
+        };
+        let free_text = q.prompt.free_text;
+        let multi_select = q.prompt.multi_select;
+        let step = q.step;
+        if !free_text {
+            self.inform("This question only accepts the listed choices".to_owned());
+            return true;
+        }
+        if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
+            && let Some(pd) = draft.prompts.get_mut(step)
+        {
+            if let Some(pending) = pd.digit_pending.take() {
+                if multi_select {
+                    pd.selected = pending.prev_selected;
+                    pd.focused_choice = pending.prev_focused;
+                    pd.show_detail = pending.prev_show_detail;
+                } else {
+                    pd.selected.clear();
+                    pd.show_detail = false;
+                }
+                let mut buf = [0u8; 4];
+                pd.composer.insert(pending.digit.encode_utf8(&mut buf));
+            } else if !multi_select {
+                pd.selected.clear();
+                pd.show_detail = false;
+            }
+            pd.multi_toggled_chain = false;
+            pd.skipped = false;
+            pd.composer.paste(text);
+        }
+        if self.focus == Focus::Conversation {
+            self.set_focus(Focus::Composer);
+        }
+        true
+    }
+
+    /// Handles `Action::PreviousQuestion`.
+    pub(super) fn question_back(&mut self) {
+        if !self.is_answering_question() {
+            return;
+        }
+        let Some(key) = self.active_question_key() else {
+            return;
+        };
+        if let Some(draft) = self.dock.questions.get_mut(&key)
+            && draft.step > 0
+            && !draft.submitting
+        {
+            if let Some(pd) = draft.current_mut() {
+                pd.digit_pending = None;
+                pd.multi_toggled_chain = false;
+            }
+            draft.step -= 1;
+        }
+    }
+
+    /// Handles `Action::SkipQuestion`.
+    pub(super) fn skip_question(&mut self) -> Vec<Effect> {
+        if !self.is_answering_question() {
+            return Vec::new();
+        }
+        let Some(q) = self.view().docked_question() else {
+            return Vec::new();
+        };
+        let required = q.prompt.required;
+        let is_last = q.is_last();
+        let request_id = q.request_id.clone();
+        let Some(thread_id) = self.thread.as_ref().map(|t| t.id.clone()) else {
+            return Vec::new();
+        };
+        let key = (thread_id, request_id);
+        let Some(draft) = self.dock.questions.get_mut(&key) else {
+            return Vec::new();
+        };
+        if draft.submitting {
+            return Vec::new();
+        }
+        if required {
+            draft.error = Some("This question is required and cannot be skipped".to_owned());
+            return Vec::new();
+        }
+        draft.error = None;
+        if let Some(pd) = draft.current_mut() {
+            pd.selected.clear();
+            pd.show_detail = false;
+            pd.composer.take();
+            pd.digit_pending = None;
+            pd.multi_toggled_chain = false;
+            pd.skipped = true;
+        }
+        if !is_last {
+            draft.step += 1;
+            return Vec::new();
+        }
+        self.submit_question(key)
+    }
+
+    /// Handles `Action::DismissQuestion`.
+    pub(super) fn dismiss_question(&mut self) -> Vec<Effect> {
+        if !self.is_answering_question() {
+            return Vec::new();
+        }
+        let Some((thread_id, request_id)) = self.active_question_key() else {
+            return Vec::new();
+        };
+        let key = (thread_id.clone(), request_id.clone());
+        let Some(draft) = self.dock.questions.get_mut(&key) else {
+            return Vec::new();
+        };
+        if draft.submitting {
+            return Vec::new();
+        }
+        draft.submitting = true;
+        draft.error = None;
+        vec![Effect::Request(RequestBody::QuestionDismiss {
+            thread_id,
+            request_id,
+        })]
+    }
+
+    /// Confirms the current prompt in the docked question, moving on or submitting on the last.
+    pub(super) fn confirm_question(&mut self) -> Vec<Effect> {
+        let Some((thread_id, request_id)) = self.active_question_key() else {
+            return Vec::new();
+        };
+        let Some(q) = self.view().docked_question() else {
+            return Vec::new();
+        };
+        let prompt = q.prompt.clone();
+        let is_last = q.is_last();
+        let key = (thread_id, request_id);
+        let Some(draft) = self.dock.questions.get_mut(&key) else {
+            return Vec::new();
+        };
+        if draft.submitting {
+            return Vec::new();
+        }
+        let Some(pd) = draft.current_mut() else {
+            return Vec::new();
+        };
+        pd.digit_pending = None;
+        pd.multi_toggled_chain = false;
+        pd.skipped = false;
+
+        let answer = pd.to_answer(&prompt);
+        if let Some(problem) = validate_prompt_answer(&prompt, &answer) {
+            draft.error = Some(problem);
+            return Vec::new();
+        }
+        draft.error = None;
+        if !is_last {
+            draft.step += 1;
+            return Vec::new();
+        }
+        self.submit_question(key)
+    }
+
+    fn submit_question(&mut self, key: (ThreadId, HarnessRequestId)) -> Vec<Effect> {
+        let prompts: Vec<QuestionPrompt> = match self
+            .thread
+            .as_ref()
+            .and_then(|thread| {
+                thread.items.as_slice().iter().find(|item| {
+                    matches!(&item.kind, ItemKind::Question { request_id, .. } if *request_id == key.1)
+                })
+            })
+            .map(|item| &item.kind)
+        {
+            Some(ItemKind::Question { prompts, .. }) => prompts.clone(),
+            _ => return Vec::new(),
+        };
+        let Some(draft) = self.dock.questions.get_mut(&key) else {
+            return Vec::new();
+        };
+        let answers: Vec<PromptAnswer> = prompts
+            .iter()
+            .zip(&draft.prompts)
+            .map(|(prompt, pd)| pd.to_answer(prompt))
+            .collect();
+        draft.submitting = true;
+        draft.error = None;
+        vec![Effect::Request(RequestBody::QuestionAnswer {
+            thread_id: key.0,
+            request_id: key.1,
+            answers,
+        })]
+    }
+
+    /// Selects or toggles choice `idx` in the docked question (used by mouse clicks).
+    fn click_question_choice(&mut self, idx: usize) {
+        let Some((thread_id, request_id)) = self.active_question_key() else {
+            return;
+        };
+        let Some(q) = self.view().docked_question() else {
+            return;
+        };
+        let prompt = q.prompt.clone();
+        let step = q.step;
+        let Some(choice) = prompt.choices.get(idx) else {
+            return;
+        };
+        let choice_id = choice.id.clone();
+        if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id))
+            && let Some(pd) = draft.prompts.get_mut(step)
+        {
+            pd.digit_pending = None;
+            pd.multi_toggled_chain = false;
+            pd.skipped = false;
+            if prompt.multi_select {
+                if let Some(pos) = pd.selected.iter().position(|id| *id == choice_id) {
+                    pd.selected.remove(pos);
+                } else {
+                    pd.selected.push(choice_id);
+                    pd.selected.sort_by_key(|id| {
+                        prompt
+                            .choices
+                            .iter()
+                            .position(|c| c.id == *id)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+            } else {
+                pd.selected = vec![choice_id];
+                if !pd.composer.text().is_empty() {
+                    pd.composer.take();
+                }
+            }
+            pd.focused_choice = idx;
+            pd.show_detail = true;
+        }
+    }
+
+    /// Whether pressing `Enter` in the conversation should confirm the docked question instead of
+    /// opening/folding the block under the cursor.
+    pub(super) fn cursor_confirms_question(&self) -> bool {
+        match self.block_at_cursor() {
+            None => true,
+            Some(block) => {
+                block.id.level != Level::PullRequest
+                    && !self.is_subagent(&block.id)
+                    && block.open.is_none()
+            }
+        }
+    }
+
+    /// The open approval item currently under the conversation cursor, if focus is on the
+    /// conversation and the cursor is on an open approval card.
+    fn focused_open_approval(&self) -> Option<ItemId> {
+        if self.focus != Focus::Conversation {
+            return None;
+        }
+        let thread_id = self.thread.as_ref().map(|t| &t.id)?;
+        let block = self.block_at_cursor()?;
+        if block.id.level != Level::Item {
+            return None;
+        }
+        self.view()
+            .items
+            .get(&block.id.item)
+            .filter(|item| is_open_approval(item, &self.dock, thread_id))
+            .map(|item| item.id.clone())
+    }
+
+    /// Whether the conversation cursor is currently on an open approval card.
+    pub(super) fn cursor_is_on_open_approval(&self) -> bool {
+        self.focused_open_approval().is_some()
+    }
+
+    /// Answers the targeted open approval card (focused or oldest) with `choice`.
+    pub(super) fn answer_approval(&mut self, choice: ApprovalChoice) -> Vec<Effect> {
+        let Some(item_id) = self
+            .focused_open_approval()
+            .or_else(|| self.view().target_approval().map(|item| item.id.clone()))
+        else {
+            return Vec::new();
+        };
+        self.answer_approval_item(&item_id, choice)
+    }
+
+    /// Answers a specific approval card by `item_id` (used by both keys and card button clicks).
+    pub(super) fn answer_approval_item(
+        &mut self,
+        item_id: &ItemId,
+        choice: ApprovalChoice,
+    ) -> Vec<Effect> {
+        let Some(thread_id) = self.thread.as_ref().map(|t| t.id.clone()) else {
+            return Vec::new();
+        };
+        let Some(item) = self.thread.as_ref().and_then(|t| t.items.get(item_id)) else {
+            return Vec::new();
+        };
+        let ItemKind::ApprovalRequest {
+            request_id,
+            can_always_allow,
+            options,
+            ..
+        } = &item.kind
+        else {
+            return Vec::new();
+        };
+        if item.resolution.is_some()
+            || item.rewound_by.is_some()
+            || self.dock.is_settled(&thread_id, request_id)
+        {
+            return Vec::new();
+        }
+        let key = (thread_id.clone(), request_id.clone());
+        if self.dock.in_flight_approvals.contains(&key) {
+            return Vec::new();
+        }
+        let Some(option_id) = approval_option_id(options, *can_always_allow, choice) else {
+            let what = match choice {
+                ApprovalChoice::Approve => "Approve",
+                ApprovalChoice::AlwaysAllow => "Always allow",
+                ApprovalChoice::Deny => "Deny",
+            };
+            self.inform(format!("{what} isn't offered for this approval"));
+            return Vec::new();
+        };
+        let request_id = request_id.clone();
+        self.dock.in_flight_approvals.insert(key);
+        vec![Effect::Request(RequestBody::ApprovalAnswer {
+            thread_id,
+            request_id,
+            option_id,
+            message: None,
+        })]
+    }
+
+    /// Runs a banner recovery action on the open Thread.
+    pub(super) fn run_banner_action(&mut self, action: BannerAction) -> Vec<Effect> {
+        let Some(thread_id) = self.thread.as_ref().map(|t| t.id.clone()) else {
+            return Vec::new();
+        };
+        self.dock.banner_errors.remove(&thread_id);
+        match action {
+            BannerAction::ResumeNow => {
+                vec![Effect::Request(RequestBody::ThreadResumeNow { thread_id })]
+            }
+            BannerAction::ResumeAtReset => {
+                vec![Effect::Request(RequestBody::ThreadResumeAtReset {
+                    thread_id,
+                })]
+            }
+            BannerAction::SwitchProfile => self.open_profile_picker(),
+            BannerAction::SetupRetry => {
+                vec![Effect::Request(RequestBody::ThreadSetupRetry { thread_id })]
+            }
+            BannerAction::SetupContinue => {
+                vec![Effect::Request(RequestBody::ThreadSetupContinue {
+                    thread_id,
+                })]
+            }
+            BannerAction::OpenSetupTerminal => {
+                self.open_setup_terminal();
+                Vec::new()
+            }
+            BannerAction::ContinueInterrupted => {
+                self.send_message(CONTINUE_INTERRUPTED.to_owned(), Vec::new(), None)
+            }
+        }
+    }
+
+    /// Switches to the last Tab named `setup` in the open Thread's layout.
+    fn open_setup_terminal(&mut self) {
+        let tab_id = self.view().layout().and_then(|layout| {
+            layout.tabs.iter().rev().find_map(|tab| match &tab.kind {
+                TabKind::Terminal {
+                    name: Some(name), ..
+                } if name == SETUP_TAB => Some(tab.id.clone()),
+                _ => None,
+            })
+        });
+        match tab_id {
+            Some(id) => self.open_tab(Some(id)),
+            None => self.inform("No setup Terminal Tab is open for this Thread".to_owned()),
+        }
+    }
+
+    /// Opens the Switch profile picker popup for the open Thread, fetching `HarnessList` if
+    /// needed.
+    fn open_profile_picker(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() {
+            return Vec::new();
+        }
+        self.open_popup(Popup::Picker {
+            kind: PickerKind::Profiles,
+            query: String::new(),
+            selected: None,
+        });
+        self.request_harnesses_if_needed().into_iter().collect()
+    }
+
+    /// Switches the open Thread to the Harness profile `slug`.
+    pub(super) fn switch_profile(&mut self, slug: String) -> Vec<Effect> {
+        let Some(thread_id) = self.thread.as_ref().map(|t| t.id.clone()) else {
+            return Vec::new();
+        };
+        if self
+            .index
+            .thread(&thread_id)
+            .is_some_and(|t| t.profile == slug)
+        {
+            self.inform(format!("Already using profile `{slug}`"));
+            return Vec::new();
+        }
+        vec![Effect::Request(RequestBody::ThreadSetOptions {
+            thread_id,
+            options: ThreadOptions {
+                profile: Some(slug),
+                ..ThreadOptions::default()
+            },
+            on_background_work: None,
+        })]
+    }
+
+    /// Handles clicks on the dock.
+    pub(super) fn click_dock(&mut self, hit: DockHit) -> Vec<Effect> {
+        match hit {
+            DockHit::Choice(idx) => {
+                self.click_question_choice(idx);
+                Vec::new()
+            }
+            DockHit::Back => {
+                self.question_back();
+                Vec::new()
+            }
+            DockHit::Skip => self.skip_question(),
+            DockHit::Dismiss => self.dismiss_question(),
+            DockHit::Banner(action) => self.run_banner_action(action),
+        }
+    }
+
+    /// Handles Steady's responses to dock and approval requests.
+    pub(super) fn dock_answered(&mut self, body: RequestBody, outcome: Outcome) -> Vec<Effect> {
+        match (body, outcome) {
+            (
+                RequestBody::QuestionAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                },
+                Outcome::Result(ResponseBody::QuestionAnswered),
+            ) => {
+                let key = (thread_id, request_id);
+                self.dock.questions.remove(&key);
+                self.dock.settled.insert(key);
+                self.popover.clear_open();
+            }
+            (
+                RequestBody::QuestionAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::AlreadyAnswered,
+                    message,
+                    ..
+                }),
+            ) => {
+                let key = (thread_id, request_id);
+                self.dock.questions.remove(&key);
+                self.dock.settled.insert(key);
+                self.popover.clear_open();
+                self.inform(message);
+            }
+            (
+                RequestBody::QuestionAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                },
+                Outcome::Error(error),
+            ) => {
+                if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id)) {
+                    draft.submitting = false;
+                    draft.error = Some(error.message.clone());
+                }
+                self.fail(error.message);
+            }
+            (
+                RequestBody::QuestionDismiss {
+                    thread_id,
+                    request_id,
+                },
+                Outcome::Result(ResponseBody::QuestionDismissed),
+            ) => {
+                let key = (thread_id, request_id);
+                self.dock.questions.remove(&key);
+                self.dock.settled.insert(key);
+                self.popover.clear_open();
+                self.set_focus(Focus::Composer);
+                self.inform("Dismissed the question; reply in chat".to_owned());
+            }
+            (
+                RequestBody::QuestionDismiss {
+                    thread_id,
+                    request_id,
+                },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::AlreadyAnswered,
+                    message,
+                    ..
+                }),
+            ) => {
+                let key = (thread_id, request_id);
+                self.dock.questions.remove(&key);
+                self.dock.settled.insert(key);
+                self.popover.clear_open();
+                self.inform(message);
+            }
+            (
+                RequestBody::QuestionDismiss {
+                    thread_id,
+                    request_id,
+                },
+                Outcome::Error(error),
+            ) => {
+                if let Some(draft) = self.dock.questions.get_mut(&(thread_id, request_id)) {
+                    draft.submitting = false;
+                    draft.error = Some(error.message.clone());
+                }
+                self.fail(error.message);
+            }
+            (
+                RequestBody::ApprovalAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                },
+                Outcome::Result(ResponseBody::ApprovalAnswered),
+            ) => {
+                let key = (thread_id, request_id);
+                self.dock.in_flight_approvals.remove(&key);
+                self.dock.settled.insert(key);
+            }
+            (
+                RequestBody::ApprovalAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::AlreadyAnswered,
+                    message,
+                    ..
+                }),
+            ) => {
+                let key = (thread_id, request_id);
+                self.dock.in_flight_approvals.remove(&key);
+                self.dock.settled.insert(key);
+                self.inform(message);
+            }
+            (
+                RequestBody::ApprovalAnswer {
+                    thread_id,
+                    request_id,
+                    ..
+                },
+                Outcome::Error(error),
+            ) => {
+                self.dock
+                    .in_flight_approvals
+                    .remove(&(thread_id, request_id));
+                self.fail(error.message);
+            }
+            (
+                RequestBody::ThreadResumeNow { thread_id },
+                Outcome::Result(ResponseBody::ThreadResumed),
+            ) => {
+                self.dock.banner_errors.remove(&thread_id);
+                self.dock.scheduled_resume.remove(&thread_id);
+                self.inform("Resuming Thread now".to_owned());
+            }
+            (
+                RequestBody::ThreadResumeAtReset { thread_id },
+                Outcome::Result(ResponseBody::ThreadResumeScheduled { resume_at }),
+            ) => {
+                self.dock.banner_errors.remove(&thread_id);
+                self.dock.scheduled_resume.insert(thread_id, resume_at);
+                let when = self.view().format_reset_time(resume_at);
+                self.inform(format!("Scheduled to resume at {when}"));
+            }
+            (
+                RequestBody::ThreadResumeNow { thread_id }
+                | RequestBody::ThreadResumeAtReset { thread_id },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::NotWaitingForReset,
+                    ..
+                }),
+            ) => {
+                self.dock.banner_errors.remove(&thread_id);
+                self.dock.scheduled_resume.remove(&thread_id);
+            }
+            (
+                RequestBody::ThreadResumeNow { thread_id }
+                | RequestBody::ThreadResumeAtReset { thread_id },
+                Outcome::Error(error),
+            ) => {
+                self.dock
+                    .banner_errors
+                    .insert(thread_id, error.message.clone());
+                self.fail(error.message);
+            }
+            (
+                RequestBody::ThreadSetupRetry { thread_id },
+                Outcome::Result(ResponseBody::ThreadSetupRetried),
+            ) => {
+                self.dock.banner_errors.remove(&thread_id);
+                self.inform("Retrying Worktree setup".to_owned());
+            }
+            (
+                RequestBody::ThreadSetupContinue { thread_id },
+                Outcome::Result(ResponseBody::ThreadSetupContinued),
+            ) => {
+                self.dock.banner_errors.remove(&thread_id);
+                self.inform("Continuing without Worktree setup".to_owned());
+            }
+            (
+                RequestBody::ThreadSetupRetry { thread_id }
+                | RequestBody::ThreadSetupContinue { thread_id },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::SetupNotFailed,
+                    ..
+                }),
+            ) => {
+                // Another Device already resolved the failed setup; treat as already done.
+                self.dock.banner_errors.remove(&thread_id);
+            }
+            (
+                RequestBody::ThreadSetupRetry { thread_id }
+                | RequestBody::ThreadSetupContinue { thread_id },
+                Outcome::Error(error),
+            ) => {
+                self.dock
+                    .banner_errors
+                    .insert(thread_id, error.message.clone());
+                self.fail(error.message);
+            }
+            (
+                RequestBody::ThreadSetOptions { options, .. },
+                Outcome::Result(ResponseBody::ThreadOptionsSet { .. }),
+            ) => {
+                if let Some(profile) = options.profile {
+                    self.inform(format!("Switched profile to {profile}"));
+                }
+            }
+            (RequestBody::ThreadSetOptions { .. }, Outcome::Error(error)) => {
+                self.fail(error.message);
+            }
+            (_, Outcome::Result(_)) => {}
+            (_, Outcome::Error(error)) => self.fail(error.message),
+        }
+        Vec::new()
+    }
+}
+
+/// Local validation of a single prompt answer before advancing/submitting, matching Steady's
+/// `stead_harness::request::Question::check`.
+fn validate_prompt_answer(prompt: &QuestionPrompt, answer: &PromptAnswer) -> Option<String> {
+    if answer.choices.is_empty() {
+        if prompt.required && answer.other.is_none() {
+            return Some(if prompt.choices.is_empty() {
+                "Type an answer before submitting".to_owned()
+            } else if prompt.free_text {
+                "Select a choice or type an answer".to_owned()
+            } else {
+                "Select a choice before continuing".to_owned()
+            });
+        }
+        return None;
+    }
+    let count = u32::try_from(answer.choices.len()).unwrap_or(u32::MAX);
+    if let Some(min) = prompt.min_choices
+        && count < min
+    {
+        return Some(format!("Select at least {min} choices"));
+    }
+    let max = if prompt.multi_select {
+        prompt.max_choices
+    } else {
+        Some(1)
+    };
+    if let Some(max) = max
+        && count > max
+    {
+        return Some(format!("Select at most {max} choices"));
+    }
+    None
+}
+
+/// Help lines for the currently active dock/approval in `F1` help.
+pub(crate) fn help_group(view: &ViewState<'_>) -> Option<(String, Vec<crate::keymap::HelpEntry>)> {
+    use crate::keymap::unnamed_keys;
+    if let Some(docked) = view.dock() {
+        match docked {
+            Docked::Question(q) => {
+                let mut rows: Vec<(&[&str], &str)> = Vec::new();
+                if !q.prompt.choices.is_empty() {
+                    rows.push((
+                        &["1-9"],
+                        if q.prompt.multi_select {
+                            "Toggle a choice (empty composer)"
+                        } else {
+                            "Select a choice (empty composer)"
+                        },
+                    ));
+                    rows.push((&["Up", "Down"], "Browse choices and previews"));
+                }
+                rows.push((
+                    &["Enter"],
+                    if q.is_last() {
+                        "Submit all answers"
+                    } else {
+                        "Confirm and next question"
+                    },
+                ));
+                if q.step > 0 {
+                    rows.push((&["Left", "A-Left"], "Back to the previous question"));
+                }
+                if !q.prompt.required {
+                    rows.push((&["Tab"], "Skip this optional question"));
+                }
+                rows.push((&["C-g"], "Dismiss the question to reply in chat"));
+                return Some(("question".to_owned(), unnamed_keys(&rows)));
+            }
+            _ => {
+                let actions = docked.banner_actions();
+                if !actions.is_empty() {
+                    let entries = actions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, action)| crate::keymap::HelpEntry {
+                            keys: vec![(i + 1).to_string()],
+                            description: action.label().to_owned(),
+                        })
+                        .collect();
+                    let label = if view.focus == Focus::Composer
+                        && view.composer.mode() != ComposerMode::Normal
+                    {
+                        "banner (NORMAL or conversation)"
+                    } else {
+                        "banner"
+                    };
+                    return Some((label.to_owned(), entries));
+                }
+            }
+        }
+    }
+    if let Some(item) = view.target_approval()
+        && let ItemKind::ApprovalRequest {
+            can_always_allow,
+            options,
+            ..
+        } = &item.kind
+    {
+        let mut rows: Vec<(&[&str], &str)> = vec![(&["y"], "Approve the open request")];
+        if approval_offers_always(options, *can_always_allow) {
+            rows.push((&["Y"], "Always allow the open request"));
+        }
+        rows.push((&["n"], "Deny the open request"));
+        let label = if view.focus == Focus::Composer && view.composer.mode() != ComposerMode::Normal
+        {
+            "approval (NORMAL or conversation)"
+        } else {
+            "approval"
+        };
+        return Some((label.to_owned(), unnamed_keys(&rows)));
+    }
+    None
+}

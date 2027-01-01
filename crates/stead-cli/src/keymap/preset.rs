@@ -90,6 +90,7 @@ const GLOBAL: &[(&str, Action)] = &[
     ("prefix u", Action::EditPending),
     ("prefix U", Action::EditNewerPending),
     ("prefix q", Action::SendOtherWay),
+    ("prefix Backspace", Action::PreviousQuestion),
 ];
 
 /// What emacs has instead of some of [`GLOBAL`]: emacs's own window keys. They take the keys of
@@ -219,6 +220,13 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Conversation], "f", Action::ForkThread),
     (&[Context::Conversation], "r", Action::RewindThread),
     (&[Context::Conversation], "e", Action::EditFromHere),
+    (&[Context::Conversation], "Left", Action::PreviousQuestion),
+    (&[NORMAL, Context::Pending], "y", Action::Approve),
+    (&[NORMAL, Context::Pending], "Y", Action::AlwaysAllow),
+    (&[NORMAL, Context::Pending], "n", Action::Deny),
+    (THREAD, "Tab", Action::SkipQuestion),
+    (THREAD, "C-g", Action::DismissQuestion),
+    (THREAD, "A-Left", Action::PreviousQuestion),
     (COMPOSER, "Enter", Action::Send),
     (MESSAGES, "A-Enter", Action::SendOtherWay),
     (MESSAGES, "C-Enter", Action::SendOtherWay),

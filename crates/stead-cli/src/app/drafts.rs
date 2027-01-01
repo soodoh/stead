@@ -119,6 +119,8 @@ impl App {
             && self.copying.is_none()
             && !self.is_covered()
             && self.subagent_views() == 0
+            && !self.is_editing_pending()
+            && !self.is_answering_question()
     }
 
     /// What Steady has as a Thread's Draft once it has done all it was asked, if there is such a
@@ -425,8 +427,10 @@ impl App {
             composer.chipify_before_cursor(&known);
         }
         // Not every message to a Subagent is the user's, so there is nothing to recall there. In the
-        // edit of a Pending message, it would take that one's place.
-        let recalls = self.subagent_views() == 0 && !self.is_editing_pending();
+        // edit of a Pending message or a docked question, it would take that one's place.
+        let recalls = self.subagent_views() == 0
+            && !self.is_editing_pending()
+            && !self.is_answering_question();
         let thread = self.thread.as_ref().filter(|_| recalls);
         let history = thread.map(|thread| thread.sent_messages());
         let context = KeyContext {

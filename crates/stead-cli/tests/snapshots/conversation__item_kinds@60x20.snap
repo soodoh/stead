@@ -5,19 +5,32 @@ source: crates/stead-cli/tests/conversation.rs
 
  ╭─ Approval ──────────────────────────── waiting for you ─╮
  │ $ cargo test                                            │
- ╰─────────────────────────────────────────────────────────╯
+ ╰─ y Approve · Y Always allow · n Deny ───────────────────╯
 
  ╭─ Question ──────────────────────────── waiting for you ─╮
  │ Database  Which databases?                              │
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+~~~ next page ~~~
  │ ☐ SQLite  In memory                                     │
  │ ☐ Postgres                                              │
  │                                                         │
  │ Which name?                                             │
  │ Answer in your own words                                │
  ╰─────────────────────────────────────────────────────────╯
-~~~ next page ~~~
 
  ╭─ Plan ──────────────────────────────────────────────────╮
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+~~~ next page ~~~
  │ 1. Fix it                                               │
  ╰─────────────────────────────────────────────────────────╯
 
@@ -26,32 +39,43 @@ source: crates/stead-cli/tests/conversation.rs
  │ ○ Fix it                                                │
  ╰─────────────────────────────────────────────────────────╯
 
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+~~~ next page ~~~
  ⠋ Review the diff  Waiting for Review the tests
    ⠋ Review the tests  Waiting for Run the tests
      ⠋ Run the tests  Writing its reply
  ⇢ Delegated to Review the diff
-~~~ next page ~~~
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
 
  ── Another program wrote to the Harness session ───────────
-
- ┆ External: from another program
- ┆                              ╭──────────────────────────╮
- ┆                              │ From another program     │
- ┆                              │ attached: screenshot.png │
- ┆                              │ attached: report.pdf     │
- ┆                              ╰──────────────────────────╯
-
- ── Harness profile: claude → pi, with a Handoff ───────────
-
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
 ~~~ next page ~~~
+
  ┆ External: from another program
  ┆                              ╭──────────────────────────╮
  ┆                              │ From another program     │
  ┆                              │ attached: screenshot.png │
  ┆                              │ attached: report.pdf     │
  ┆                              ╰──────────────────────────╯
+
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+~~~ next page ~~~
 
  ── Harness profile: claude → pi, with a Handoff ───────────
 
@@ -60,3 +84,9 @@ source: crates/stead-cli/tests/conversation.rs
  ── Fresh session: the agent knows nothing from before ─────
 
  ? Unknown item: recipe
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:

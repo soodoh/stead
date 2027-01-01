@@ -520,6 +520,7 @@ fn a_request_that_is_answered_while_the_user_reads_back_keeps_its_rows() {
     let mut driver = open(&steady);
     driver.resize(SIZES[2]);
     driver.key(KeyCode::PageUp);
+    driver.key(KeyCode::PageUp);
     let two = find(&driver, "two");
     let that = find(&driver, "○ That");
     let resolve = |id, answer| {

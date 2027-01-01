@@ -4,8 +4,8 @@
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, Attachment, PromptAnswer, QuestionAnswer, QuestionPrompt,
-    Resolution, Todo, TodoStatus,
+    ApprovalAnswer, ApprovalDecision, ApprovalOption, Attachment, ItemId, PromptAnswer,
+    QuestionAnswer, QuestionPrompt, Resolution, Todo, TodoStatus,
 };
 
 use super::GUTTER;
@@ -13,14 +13,14 @@ use super::composer::chip_style;
 use super::highlight::Colors;
 use super::hyperlink::Link;
 use super::markdown;
-use super::rows::{Piece, Row, boxed, cut, gutter_of, marked, plain, wrapped};
+use super::rows::{Piece, Row, boxed, boxed_with_footer, cut, gutter_of, marked, plain, wrapped};
 use super::sidebar::pull_request_color;
 use super::tool_calls::Call;
-use crate::app::{Hit, PullRequestCard, PullRequestState};
+use crate::app::{Hit, PullRequestCard, PullRequestState, approval_offers_always, clean_inline};
 use crate::composer::{Composer, KnownChips, chip_ranges};
 use crate::config::Chips;
 use crate::keymap::Preset;
-use crate::text::counted;
+use crate::text::{counted, printable};
 
 /// The columns that a box takes up around its text.
 const BORDERS: usize = 4;
@@ -93,7 +93,13 @@ fn bubble_with_chips(text: &str, known: &KnownChips, chips: &Chips, width: usize
 }
 
 /// Something that the user has been asked, and how it was answered.
-fn request(title: &'static str, outcome: Option<String>, rows: Vec<Row>, width: usize) -> Vec<Row> {
+fn request(
+    title: &'static str,
+    outcome: Option<String>,
+    footer: &[(Span<'static>, Option<Hit>)],
+    rows: Vec<Row>,
+    width: usize,
+) -> Vec<Row> {
     let (color, label) = match outcome {
         Some(outcome) => (Color::Reset, outcome.dim()),
         None => (WAITING, "waiting for you".fg(WAITING).bold()),
@@ -102,9 +108,10 @@ fn request(title: &'static str, outcome: Option<String>, rows: Vec<Row>, width: 
         Color::Reset => Style::new().dim(),
         color => Style::new().fg(color),
     };
-    boxed(
+    boxed_with_footer(
         title.fg(color).bold(),
         Some((label, None)),
+        footer,
         rows,
         border,
         width,
@@ -187,15 +194,35 @@ fn state_of(card: &PullRequestCard) -> Option<Span<'static>> {
 
 /// An approval request. What it would do shows in full until it is answered, or longer if it is
 /// `held`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "card details come straight from the item"
+)]
 pub(super) fn approval(
+    item_id: &ItemId,
     call: Call<'_>,
+    reason: Option<&str>,
+    options: &[ApprovalOption],
+    can_always_allow: bool,
     resolution: Option<&Resolution>,
     held: bool,
     width: usize,
 ) -> Vec<Row> {
     let room = width.saturating_sub(BORDERS).max(1);
     let Some(resolution) = resolution else {
-        return request("Approval", None, call.detail(room), width);
+        let mut rows = call.detail(room);
+        if let Some(reason) = reason.and_then(clean_inline) {
+            rows.extend(plain(&reason, Style::new().dim(), room));
+        }
+        let mut footer = vec![("y Approve".green(), Some(Hit::Approve(item_id.clone())))];
+        if approval_offers_always(options, can_always_allow) {
+            footer.push((
+                "Y Always allow".cyan(),
+                Some(Hit::AlwaysAllow(item_id.clone())),
+            ));
+        }
+        footer.push(("n Deny".red(), Some(Hit::Deny(item_id.clone()))));
+        return request("Approval", None, &footer, rows, width);
     };
     let answer = serde_json::from_value::<ApprovalAnswer>(resolution.answer.clone());
     let outcome = match answer.map(|answer| answer.decision) {
@@ -210,7 +237,7 @@ pub(super) fn approval(
     } else {
         vec![call.summary(room)]
     };
-    request("Approval", Some(outcome.to_owned()), rows, width)
+    request("Approval", Some(outcome.to_owned()), &[], rows, width)
 }
 
 /// A question. `by` names the Thread that answered it, if one did instead of the user. What can be
@@ -240,9 +267,9 @@ pub(super) fn question(
         if !rows.is_empty() {
             rows.push(Row::default());
         }
-        let header = prompt.header.as_deref().filter(|it| !it.trim().is_empty());
+        let header = prompt.header.as_deref().and_then(clean_inline);
         let header = header.map(|header| Piece::new(&format!("{header}  "), Style::new().dim()));
-        let text = Piece::new(prompt.text.trim(), Style::new().bold());
+        let text = Piece::new(printable(&prompt.text).trim(), Style::new().bold());
         let asked: Vec<_> = header.into_iter().chain([text]).collect();
         rows.extend(wrapped(&asked, room));
         if held || outcome.is_none() {
@@ -253,7 +280,7 @@ pub(super) fn question(
             rows.extend(answered(prompt, answer, room));
         }
     }
-    request("Question", outcome, rows, width)
+    request("Question", outcome, &[], rows, width)
 }
 
 /// What can be answered to `prompt`.
@@ -261,13 +288,11 @@ fn choices(prompt: &QuestionPrompt, width: usize) -> Vec<Row> {
     let mark = if prompt.multi_select { "☐" } else { "○" };
     let mut rows = Vec::new();
     for choice in &prompt.choices {
-        let mut pieces = vec![Piece::new(choice.label.trim(), Style::new())];
-        let description = choice.description.as_deref().map(str::trim);
-        pieces.extend(
-            description
-                .filter(|it| !it.is_empty())
-                .map(|it| Piece::new(&format!("  {it}"), Style::new().dim())),
-        );
+        let label = clean_inline(&choice.label).unwrap_or_else(|| choice.id.as_str().to_owned());
+        let mut pieces = vec![Piece::new(&label, Style::new())];
+        if let Some(desc) = choice.description.as_deref().and_then(clean_inline) {
+            pieces.push(Piece::new(&format!("  {desc}"), Style::new().dim()));
+        }
         rows.extend(in_list(mark.dim(), &pieces, width));
     }
     if prompt.free_text {

@@ -147,9 +147,14 @@ fn answered_nothing(steady: &FakeSteady) -> bool {
     })
 }
 
+/// The text of the conversation block marked by the `█` cursor gutter.
 fn at_cursor(driver: &mut Driver) -> String {
-    driver.key(KeyCode::Char('y'));
-    driver.app().copied.borrow().last().unwrap().clone()
+    driver
+        .screen()
+        .lines()
+        .filter_map(|line| line.split_once('█').map(|(_, rest)| rest))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]

@@ -254,6 +254,29 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// The Harnesses Steady knows, once fetched.
+    pub(crate) fn harnesses(&self) -> Option<&[HarnessInfo]> {
+        self.harnesses.as_deref()
+    }
+
+    /// Whether a `HarnessList` request is currently in flight.
+    pub(crate) fn is_loading_harnesses(&self) -> bool {
+        self.asked.harnesses
+    }
+}
+
+impl App {
+    /// Fetches `HarnessList` if not already loaded or in flight.
+    pub(super) fn request_harnesses_if_needed(&mut self) -> Option<Effect> {
+        if self.settings.harnesses.is_some() || self.settings.asked.harnesses {
+            return None;
+        }
+        self.settings.asked.harnesses = true;
+        Some(Effect::Request(RequestBody::HarnessList))
+    }
+}
+
 fn as_json(config: &Config) -> Json {
     serde_json::to_value(config).expect("the settings are maps with texts for keys")
 }

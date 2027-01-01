@@ -192,10 +192,14 @@ fn replies(numbers: std::ops::RangeInclusive<usize>) -> impl Iterator<Item = Val
     })
 }
 
-/// What `y` copies, which is what the block at the cursor says.
+/// The text of the conversation block marked by the `█` cursor gutter.
 fn at_cursor(driver: &mut Driver) -> String {
-    driver.key(KeyCode::Char('y'));
-    driver.app().copied.borrow().last().unwrap().clone()
+    driver
+        .screen()
+        .lines()
+        .filter_map(|line| line.split_once('█').map(|(_, rest)| rest))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Whether nothing was asked of Steady but what showing a View asks.
