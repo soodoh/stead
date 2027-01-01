@@ -53,10 +53,7 @@ pub fn list(
     for (_, on_path, its_profiles) in &harnesses {
         let lookups = iter::once(on_path).chain(its_profiles.iter().map(|(_, lookup)| lookup));
         for probe in lookups.filter_map(BinaryLookup::probe) {
-            if !probes
-                .iter()
-                .any(|other| other.spec == probe.spec && other.home_var == probe.home_var)
-            {
+            if !probes.iter().any(|other| other.same_launch(probe)) {
                 probes.push(probe);
             }
         }
@@ -174,9 +171,7 @@ impl BinaryLookup {
             Self::Found { path, probe } => {
                 let version = probe.as_ref().and_then(|probe| {
                     let mut answers = versions.iter();
-                    answers.find(|answer| {
-                        answer.probe.spec == probe.spec && answer.probe.home_var == probe.home_var
-                    })
+                    answers.find(|answer| answer.probe.same_launch(probe))
                 });
                 let version = version.map(|answer| answer.version.clone());
                 HarnessBinary::Found {
@@ -267,6 +262,10 @@ impl Probe {
             home_dir,
             home_var: home_variable(profile.harness),
         })
+    }
+
+    fn same_launch(&self, other: &Self) -> bool {
+        self.spec == other.spec && self.home_var == other.home_var
     }
 
     fn ask(

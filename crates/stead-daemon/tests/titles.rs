@@ -1974,30 +1974,23 @@ fn one_shot_title_generation_isolates_ambient_home_var() {
     let default_seen = home.root().join("default-gen.env");
     let custom_seen = home.root().join("custom-gen.env");
     let custom_claude_home = home.root().join("custom-claude");
-    let default_bin = home.root().join("default-gen/claude");
-    let custom_bin = home.root().join("custom-gen/claude");
-    fs::create_dir_all(default_bin.parent().unwrap()).unwrap();
-    fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
-    write_script(
-        &default_bin,
-        &format!(
-            r#"PATH=/usr/bin:/bin
+    let install_gen = |dir: &str, seen: &Path, title: &str| {
+        let bin = home.root().join(dir).join("claude");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        write_script(
+            &bin,
+            &format!(
+                r#"PATH=/usr/bin:/bin
 printf '%s\n' "${{CLAUDE_CONFIG_DIR-unset}}" > '{seen}.part'
 mv '{seen}.part' '{seen}'
-printf '{{"type":"result","subtype":"success","is_error":false,"result":"Default gen title"}}\n'"#,
-            seen = default_seen.display(),
-        ),
-    );
-    write_script(
-        &custom_bin,
-        &format!(
-            r#"PATH=/usr/bin:/bin
-printf '%s\n' "${{CLAUDE_CONFIG_DIR-unset}}" > '{seen}.part'
-mv '{seen}.part' '{seen}'
-printf '{{"type":"result","subtype":"success","is_error":false,"result":"Custom gen title"}}\n'"#,
-            seen = custom_seen.display(),
-        ),
-    );
+printf '{{"type":"result","subtype":"success","is_error":false,"result":"{title}"}}\n'"#,
+                seen = seen.display(),
+            ),
+        );
+        bin
+    };
+    let default_bin = install_gen("default-gen", &default_seen, "Default gen title");
+    let custom_bin = install_gen("custom-gen", &custom_seen, "Custom gen title");
     home.configure(&format!(
         r#"
 text_generation = {{ profile = "default-gen", model = "haiku" }}

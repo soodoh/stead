@@ -657,17 +657,17 @@ mod tests {
         );
 
         // Explicit `spec.env` override (including empty string) wins without removal.
-        let host_vars: Variables = Arc::new(|name| match name {
+        let env_vars: Variables = Arc::new(|name| match name {
             "HOME" => Some("/user/home".into()),
             "PATH" => Some("/vars/bin".into()),
-            "CLAUDE_CONFIG_DIR" => Some("/host/claude".into()),
+            "CLAUDE_CONFIG_DIR" => Some("/vars/claude".into()),
             _ => None,
         });
         let mut overridden = LaunchSpec::new("claude", "/repo");
         overridden
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
-        let spawn = build_spawn_spec(overridden, Some("CLAUDE_CONFIG_DIR"), &host_vars, 0);
+        let spawn = build_spawn_spec(overridden, Some("CLAUDE_CONFIG_DIR"), &env_vars, 0);
         assert_eq!(
             spawn.env.get("HOME").map(String::as_str),
             Some("/user/home")
@@ -688,7 +688,7 @@ mod tests {
         cleared
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
-        let spawn = build_spawn_spec(cleared, Some("CLAUDE_CONFIG_DIR"), &host_vars, 0);
+        let spawn = build_spawn_spec(cleared, Some("CLAUDE_CONFIG_DIR"), &env_vars, 0);
         assert_eq!(
             spawn.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
             Some("")
@@ -701,10 +701,10 @@ mod tests {
         );
 
         // Non-empty UTF-8 `home_var` in `variables` is forwarded.
-        let spawn = build_spawn_spec(spec.clone(), Some("CLAUDE_CONFIG_DIR"), &host_vars, 0);
+        let spawn = build_spawn_spec(spec.clone(), Some("CLAUDE_CONFIG_DIR"), &env_vars, 0);
         assert_eq!(
             spawn.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
-            Some("/host/claude")
+            Some("/vars/claude")
         );
         assert!(
             !spawn

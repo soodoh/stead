@@ -1643,16 +1643,8 @@ impl Terminals {
             .map(|guard| guard.path().to_path_buf());
 
         let initial_palette = self.inner.palettes().current();
-        let oom_score_adj = self
-            .inner
-            .context
-            .profiles
-            .settings
-            .current()
-            .get::<HarnessSettings>()
-            .oom_score_adj;
         let spawn_spec = build_spawn_spec(
-            oom_score_adj,
+            self.oom_score_adj(),
             SpawnLaunch {
                 shell,
                 terminal_id: &terminal_id,
@@ -2088,16 +2080,8 @@ impl Terminals {
         }
 
         let initial_palette = self.inner.palettes().current();
-        let oom_score_adj = self
-            .inner
-            .context
-            .profiles
-            .settings
-            .current()
-            .get::<HarnessSettings>()
-            .oom_score_adj;
         let spawn_spec = build_spawn_spec(
-            oom_score_adj,
+            self.oom_score_adj(),
             SpawnLaunch {
                 shell: current_shell(&self.inner.context),
                 terminal_id,
@@ -2470,6 +2454,16 @@ impl Terminals {
 
     fn wait_while_starting(&self, terminal_id: &TerminalId) {
         self.inner.wait_while_starting(terminal_id);
+    }
+
+    fn oom_score_adj(&self) -> u16 {
+        self.inner
+            .context
+            .profiles
+            .settings
+            .current()
+            .get::<HarnessSettings>()
+            .oom_score_adj
     }
 
     fn record_outcome(

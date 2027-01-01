@@ -1953,53 +1953,38 @@ fn model_list_probes_isolate_ambient_home_var() {
     let pi_custom_ver = home.root().join("pi-custom-version.env");
     let pi_custom_mod = home.root().join("pi-custom-models.env");
 
-    install_script(
-        &home,
+    let install_probe = |name: &str, var: &str, ver: &Path, models: &Path, scenario: &Path| {
+        install_script(
+            &home,
+            name,
+            &format!(
+                r#"if [ "$*" = --version ]; then
+    printf '%s\n' "${{{var}-unset}}" >> "{ver}"
+else
+    printf '%s\n' "${{{var}-unset}}" >> "{models}"
+fi
+exec "{fake}" --scenario "{scenario}" "$@""#,
+                ver = ver.display(),
+                models = models.display(),
+                fake = fake.display(),
+                scenario = scenario.display(),
+            ),
+        )
+    };
+    install_probe(
         "claude",
-        &format!(
-            r#"if [ "$*" = --version ]; then
-    printf '%s\n' "${{CLAUDE_CONFIG_DIR-unset}}" >> "{ver}"
-else
-    printf '%s\n' "${{CLAUDE_CONFIG_DIR-unset}}" >> "{models}"
-fi
-exec "{fake}" --scenario "{scenario}" "$@""#,
-            ver = claude_ver.display(),
-            models = claude_mod.display(),
-            fake = fake.display(),
-            scenario = claude_scenario.display(),
-        ),
+        "CLAUDE_CONFIG_DIR",
+        &claude_ver,
+        &claude_mod,
+        &claude_scenario,
     );
-    install_script(
-        &home,
-        "pi",
-        &format!(
-            r#"if [ "$*" = --version ]; then
-    printf '%s\n' "${{PI_CODING_AGENT_DIR-unset}}" >> "{ver}"
-else
-    printf '%s\n' "${{PI_CODING_AGENT_DIR-unset}}" >> "{models}"
-fi
-exec "{fake}" --scenario "{scenario}" "$@""#,
-            ver = pi_ver.display(),
-            models = pi_mod.display(),
-            fake = fake.display(),
-            scenario = pi_scenario.display(),
-        ),
-    );
-    let pi_custom_bin = install_script(
-        &home,
+    install_probe("pi", "PI_CODING_AGENT_DIR", &pi_ver, &pi_mod, &pi_scenario);
+    let pi_custom_bin = install_probe(
         "pi-custom",
-        &format!(
-            r#"if [ "$*" = --version ]; then
-    printf '%s\n' "${{PI_CODING_AGENT_DIR-unset}}" >> "{ver}"
-else
-    printf '%s\n' "${{PI_CODING_AGENT_DIR-unset}}" >> "{models}"
-fi
-exec "{fake}" --scenario "{scenario}" "$@""#,
-            ver = pi_custom_ver.display(),
-            models = pi_custom_mod.display(),
-            fake = fake.display(),
-            scenario = pi_scenario.display(),
-        ),
+        "PI_CODING_AGENT_DIR",
+        &pi_custom_ver,
+        &pi_custom_mod,
+        &pi_scenario,
     );
     home.configure(&format!(
         r#"

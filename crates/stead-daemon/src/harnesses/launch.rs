@@ -884,19 +884,38 @@ pub(crate) fn direct_command(
         }
     }
     command.envs(env);
-    if let Some(var) = home_var
-        && !env.contains_key(var)
-    {
-        match variables(var).filter(|value| !value.is_empty()) {
-            Some(value) => {
+    if let Some((var, action)) = resolve_home_var(env, home_var, variables) {
+        match action {
+            HomeVarAction::Forward(value) => {
                 command.env(var, value);
             }
-            None => {
+            HomeVarAction::Remove => {
                 command.env_remove(var);
             }
         }
     }
     Ok(command)
+}
+
+enum HomeVarAction {
+    Forward(std::ffi::OsString),
+    Remove,
+}
+
+fn resolve_home_var<'a>(
+    env: &BTreeMap<String, String>,
+    home_var: Option<&'a str>,
+    variables: &Variables,
+) -> Option<(&'a str, HomeVarAction)> {
+    let var = home_var?;
+    if env.contains_key(var) {
+        return None;
+    }
+    let action = match variables(var).filter(|value| !value.is_empty()) {
+        Some(value) => HomeVarAction::Forward(value),
+        None => HomeVarAction::Remove,
+    };
+    Some((var, action))
 }
 
 pub(crate) fn home_variable(harness: &Harness) -> Option<&'static str> {
@@ -913,16 +932,14 @@ pub(crate) fn apply_spawn_home_var(
     home_var: Option<&str>,
     variables: &Variables,
 ) {
-    if let Some(var) = home_var
-        && !spawn.env.contains_key(var)
-    {
-        match variables(var).filter(|value| !value.is_empty()) {
-            Some(value) => {
+    if let Some((var, action)) = resolve_home_var(&spawn.env, home_var, variables) {
+        match action {
+            HomeVarAction::Forward(value) => {
                 if let Some(value) = value.to_str() {
                     spawn.env.insert(var.to_owned(), value.to_owned());
                 }
             }
-            None => spawn.env_remove.push(var.to_owned()),
+            HomeVarAction::Remove => spawn.env_remove.push(var.to_owned()),
         }
     }
 }
@@ -1121,12 +1138,7 @@ mod tests {
         );
         assert_eq!(command.get_current_dir(), Some(Path::new("/tmp")));
 
-        let env_map = |cmd: &std::process::Command| -> BTreeMap<_, _> {
-            cmd.get_envs()
-                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
-                .collect()
-        };
-        let envs = env_map(&command);
+        let envs = command_env_map(&command);
         for removed in [
             "TMUX",
             "TMUX_PANE",
@@ -1158,12 +1170,13 @@ mod tests {
             _ => None,
         });
         let plain = LaunchSpec::new("agy", "/repo");
-        let plain_envs = env_map(&direct_command(&plain, None, None, &empty_vars).expect("plain"));
+        let plain_envs =
+            command_env_map(&direct_command(&plain, None, None, &empty_vars).expect("plain"));
         assert!(!plain_envs.contains_key("HOME"));
         assert!(!plain_envs.contains_key("PATH"));
 
         // Non-empty HOME/PATH values from `variables` are forwarded when `spec.env` omits them.
-        let vars_envs = env_map(&direct_command(&plain, None, None, &vars).expect("vars"));
+        let vars_envs = command_env_map(&direct_command(&plain, None, None, &vars).expect("vars"));
         assert_eq!(vars_envs.get("HOME"), Some(&Some("/user/home".into())));
         assert_eq!(vars_envs.get("PATH"), Some(&Some("/vars/bin".into())));
 
@@ -1173,36 +1186,38 @@ mod tests {
         assert!(status.success(), "child check failed: {status}");
     }
 
+    fn command_env_map(
+        cmd: &std::process::Command,
+    ) -> BTreeMap<String, Option<std::ffi::OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
+            .collect()
+    }
+
     #[test]
     fn direct_command_isolates_home_var_matching_spawn_spec() {
-        let env_map = |cmd: &std::process::Command| -> BTreeMap<_, _> {
-            cmd.get_envs()
-                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
-                .collect()
-        };
-
         // Unset `home_var` in `variables` removes it.
         let empty = empty_variables();
         let plain = LaunchSpec::new("claude", "/repo");
-        let envs = env_map(
+        let envs = command_env_map(
             &direct_command(&plain, None, Some("CLAUDE_CONFIG_DIR"), &empty).expect("unset"),
         );
         assert_eq!(envs.get("CLAUDE_CONFIG_DIR"), Some(&None));
 
         // `home_var = None` removes nothing extra.
-        let envs = env_map(&direct_command(&plain, None, None, &empty).expect("none"));
+        let envs = command_env_map(&direct_command(&plain, None, None, &empty).expect("none"));
         assert!(!envs.contains_key("CLAUDE_CONFIG_DIR"));
 
         // Explicit `spec.env` override (including empty string) wins without removal.
         let vars: Variables = std::sync::Arc::new(|name| match name {
-            "CLAUDE_CONFIG_DIR" => Some("/host/claude".into()),
+            "CLAUDE_CONFIG_DIR" => Some("/vars/claude".into()),
             _ => None,
         });
         let mut overridden = LaunchSpec::new("claude", "/repo");
         overridden
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
-        let envs = env_map(
+        let envs = command_env_map(
             &direct_command(&overridden, None, Some("CLAUDE_CONFIG_DIR"), &vars)
                 .expect("overridden"),
         );
@@ -1215,7 +1230,7 @@ mod tests {
         cleared
             .env
             .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
-        let envs = env_map(
+        let envs = command_env_map(
             &direct_command(&cleared, None, Some("CLAUDE_CONFIG_DIR"), &vars).expect("cleared"),
         );
         assert_eq!(envs.get("CLAUDE_CONFIG_DIR"), Some(&Some("".into())));
@@ -1224,12 +1239,12 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let non_utf8 = std::ffi::OsString::from_vec(vec![0x2f, 0xff]);
         let non_utf8_expected = non_utf8.clone();
-        let host_vars: Variables = std::sync::Arc::new(move |name| match name {
+        let env_vars: Variables = std::sync::Arc::new(move |name| match name {
             "PI_CODING_AGENT_DIR" => Some(non_utf8.clone()),
             _ => None,
         });
-        let envs = env_map(
-            &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &host_vars)
+        let envs = command_env_map(
+            &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &env_vars)
                 .expect("non-utf8 forwarded"),
         );
         assert_eq!(
@@ -1242,7 +1257,7 @@ mod tests {
             "PI_CODING_AGENT_DIR" => Some("".into()),
             _ => None,
         });
-        let envs = env_map(
+        let envs = command_env_map(
             &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &blank_vars)
                 .expect("blank removed"),
         );
