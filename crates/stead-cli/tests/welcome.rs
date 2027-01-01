@@ -242,7 +242,9 @@ fn start_wizard(steady: &FakeSteady) -> Driver {
             }
         })
         .with_dir_lister(|path| {
-            if path == HOME {
+            if path == "/home" {
+                Err("permission denied".to_owned())
+            } else if path == HOME {
                 Ok(vec![
                     DirEntry {
                         name: "Projects".to_owned(),
@@ -613,4 +615,41 @@ fn step_3_projects_root_preview_save_add_clone_and_finish() {
     });
     assert_shows(&driver, "owner");
     assert_shows(&driver, "Command Palette");
+}
+
+#[test]
+fn directory_picker_clears_stale_entries_on_error() {
+    let steady = FakeSteady::new();
+    let _settings = install_settings(&steady, "");
+    steady.respond_with(|body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        _ => None,
+    });
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('3'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::SettingsText { .. })
+    });
+    assert_shows(&driver, "notes-repo/");
+
+    driver.key(KeyCode::Tab); // RootDepth
+    driver.key(KeyCode::Tab); // BrowseRepos
+    driver.key(KeyCode::Char('h')); // /home fails to list
+    assert_shows(&driver, "permission denied");
+    assert_hides(&driver, "notes-repo/");
+
+    driver.key(KeyCode::Char('j'));
+    driver.key(KeyCode::Char('a'));
+    assert!(
+        !steady
+            .requests()
+            .iter()
+            .any(|req| matches!(req.body, RequestBody::ProjectAdd { .. })),
+        "must not send project_add for stale entries after a directory error"
+    );
 }

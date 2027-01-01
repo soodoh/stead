@@ -39,7 +39,7 @@ pub struct DirEntry {
     pub name: String,
     /// Full absolute path to the directory.
     pub path: String,
-    /// Whether this directory directly contains a `.git` directory.
+    /// Whether this directory directly contains a `.git` directory or file.
     pub is_git_repo: bool,
 }
 
@@ -532,6 +532,8 @@ impl App {
                 welcome.browse_error = None;
             }
             Err(err) => {
+                welcome.browse_entries.clear();
+                welcome.browse_selected = 0;
                 welcome.browse_error = Some(err);
             }
         }
@@ -864,6 +866,7 @@ impl App {
                         welcome.set_info(format!("Saved Project root {path} (depth {depth})"));
                     }
                     self.changed = true;
+                    self.settings.mark_steadys_text_requested();
                     vec![Effect::Request(RequestBody::SettingsText)]
                 }
                 Outcome::Error(error) if error.code == ErrorCode::SettingsConflict => {

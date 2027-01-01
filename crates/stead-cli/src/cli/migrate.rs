@@ -47,8 +47,8 @@ pub(super) fn run(
         t3_overlay: !args.no_t3,
         dry_run: args.dry_run,
     };
-    // Large transcript directories can take minutes; `Link::call` waits as long as the connection
-    // stays up.
+    // Large Harness session directories can take minutes; `Link::call` waits as long as the
+    // connection stays up.
     let ResponseBody::MigrationRan { dry_run, report } = link.call(body, |_| {})? else {
         return Err(unexpected_response());
     };

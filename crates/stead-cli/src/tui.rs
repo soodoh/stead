@@ -313,14 +313,11 @@ pub fn list_directories(path: &str, home: Option<&str>) -> Result<Vec<DirEntry>,
         if name.as_encoded_bytes().starts_with(b".") {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
+        let entry_path = entry.path();
+        if !fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        let entry_path = entry.path();
-        let is_git_repo = fs::symlink_metadata(entry_path.join(".git")).is_ok_and(|m| m.is_dir());
+        let is_git_repo = fs::symlink_metadata(entry_path.join(".git")).is_ok();
         entries.push(DirEntry {
             name: name.to_string_lossy().into_owned(),
             path: entry_path.to_string_lossy().into_owned(),
@@ -494,5 +491,52 @@ pub(crate) fn run(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::list_directories;
+
+    #[test]
+    fn list_directories_includes_symlink_dirs_and_git_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("stead-list-dirs-{}-{nanos}", std::process::id()));
+        let real_target = root.join("real-target");
+        let worktree = root.join("linked-worktree");
+        let link = root.join("symlink-repo");
+        fs::create_dir_all(real_target.join(".git")).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            "gitdir: /elsewhere/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        symlink(&real_target, &link).unwrap();
+
+        let entries = list_directories(root.to_str().unwrap(), None).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        let by_name: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_git_repo))
+            .collect();
+        assert_eq!(
+            by_name,
+            vec![
+                ("linked-worktree", true),
+                ("real-target", true),
+                ("symlink-repo", true),
+            ]
+        );
     }
 }

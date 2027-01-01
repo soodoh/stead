@@ -30,6 +30,36 @@ pub(super) struct Workspace {
     pub(super) has_t3_worktree: bool,
 }
 
+/// Directory and Project metadata resolved for a migrated session before database lookup.
+struct WorkspaceTarget {
+    cwd: Option<String>,
+    project_dir: Option<String>,
+    project_title: Option<String>,
+    has_t3_worktree: bool,
+}
+
+fn resolve_workspace_target(t3: Option<&T3Thread>, session: &DiscoveredSession) -> WorkspaceTarget {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let worktree = t3.and_then(|t3| t3.worktree.as_ref());
+    let t3_project = t3.and_then(|t3| t3.project.as_ref());
+    let cwd = worktree
+        .map(|worktree| worktree.path.as_path())
+        .or(t3_project.map(|project| project.root.as_path()))
+        .or(session.cwd.as_deref())
+        .map(text);
+    let (project_dir, project_title) = match (t3_project, &cwd) {
+        (Some(project), _) => (Some(text(&project.root)), one_line(&project.title)),
+        (None, Some(cwd)) => (Some(cwd.clone()), None),
+        (None, None) => (None, None),
+    };
+    WorkspaceTarget {
+        cwd,
+        project_dir,
+        project_title,
+        has_t3_worktree: worktree.is_some(),
+    }
+}
+
 impl Migrator<'_> {
     /// Where a new Thread works. T3 knows better than the session's own directory.
     pub(super) fn workspace(
@@ -37,30 +67,27 @@ impl Migrator<'_> {
         t3: Option<&T3Thread>,
         session: &DiscoveredSession,
     ) -> rusqlite::Result<Workspace> {
-        let text = |path: &Path| path.to_string_lossy().into_owned();
-        let worktree = t3.and_then(|t3| t3.worktree.as_ref());
-        let t3_project = t3.and_then(|t3| t3.project.as_ref());
-        let cwd = worktree
-            .map(|worktree| worktree.path.as_path())
-            .or(t3_project.map(|project| project.root.as_path()))
-            .or(session.cwd.as_deref())
-            .map(text);
-        let (project, created_project) = match (t3_project, &cwd) {
-            (Some(project), _) => {
-                self.project_at(&text(&project.root), one_line(&project.title))?
-            }
-            (None, Some(cwd)) => self.project_at(cwd, None)?,
-            (None, None) => {
+        let target = resolve_workspace_target(t3, session);
+        let (project, created_project) = match target.project_dir {
+            Some(dir) => self.project_at(&dir, target.project_title)?,
+            None => {
                 let (project, created) = projects::ensure_missing(self.ctx, self.now)?;
                 (Some(project), created)
             }
         };
         Ok(Workspace {
             // Nobody knows where it ran, and a Harness has to start somewhere.
-            cwd: cwd.unwrap_or_else(|| text(&self.ctx.profiles.current().user_home())),
+            cwd: target.cwd.unwrap_or_else(|| {
+                self.ctx
+                    .profiles
+                    .current()
+                    .user_home()
+                    .to_string_lossy()
+                    .into_owned()
+            }),
             project,
             created_project,
-            has_t3_worktree: worktree.is_some(),
+            has_t3_worktree: target.has_t3_worktree,
         })
     }
 
@@ -70,31 +97,10 @@ impl Migrator<'_> {
         t3: Option<&T3Thread>,
         session: &DiscoveredSession,
     ) -> rusqlite::Result<bool> {
-        let text = |path: &Path| path.to_string_lossy().into_owned();
-        let worktree = t3.and_then(|t3| t3.worktree.as_ref());
-        let t3_project = t3.and_then(|t3| t3.project.as_ref());
-        let cwd = worktree
-            .map(|worktree| worktree.path.as_path())
-            .or(t3_project.map(|project| project.root.as_path()))
-            .or(session.cwd.as_deref())
-            .map(text);
-        let path = match (t3_project, &cwd) {
-            (Some(project), _) => {
-                let dir = text(&project.root);
-                if Path::new(&dir).is_dir() {
-                    projects::repo_path(&dir)
-                } else {
-                    Some(MISSING_PROJECT_PATH.to_owned())
-                }
-            }
-            (None, Some(cwd)) => {
-                if Path::new(cwd).is_dir() {
-                    projects::repo_path(cwd)
-                } else {
-                    Some(MISSING_PROJECT_PATH.to_owned())
-                }
-            }
-            (None, None) => Some(MISSING_PROJECT_PATH.to_owned()),
+        let target = resolve_workspace_target(t3, session);
+        let path = match target.project_dir {
+            Some(dir) if Path::new(&dir).is_dir() => projects::repo_path(&dir),
+            Some(_) | None => Some(MISSING_PROJECT_PATH.to_owned()),
         };
         let Some(path) = path else {
             return Ok(false);

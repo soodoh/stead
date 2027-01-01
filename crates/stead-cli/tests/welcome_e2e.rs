@@ -237,3 +237,83 @@ fn migrate_cli_migrates_pinned_claude_sessions_end_to_end() {
     assert!(titles.contains(&"First migrated thread"), "{titles:#?}");
     assert!(titles.contains(&"Second migrated thread"), "{titles:#?}");
 }
+
+#[test]
+fn migrate_cli_migrates_pinned_pi_fixture_end_to_end() {
+    let e2e = E2e::new("migrate-pi-e2e");
+    e2e.steady_settings("[archive]\nafter_days = 0\n");
+    let user_home = e2e.home().parent().unwrap().join("user");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../stead-harness/fixtures/pi/1.10.0/reader/home/sessions/--work--/2026-12-23T17-26-36-883Z_pi-tools.jsonl",
+    );
+    let dest_dir = user_home.join(".pi/agent/sessions/--work--");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("2026-12-23T17-26-36-883Z_pi-tools.jsonl");
+    fs::copy(&fixture, &dest).unwrap();
+    File::options()
+        .write(true)
+        .open(&dest)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+
+    let dry_out = e2e
+        .stead()
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .args(["migrate", "--harness", "pi", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry["dry_run"], json!(true), "{dry:#}");
+    assert_eq!(dry["report"]["sources"][0]["sessions"], json!(1), "{dry:#}");
+    assert_eq!(
+        dry["report"]["sources"][0]["new_threads"],
+        json!(1),
+        "{dry:#}"
+    );
+
+    let real_out = e2e
+        .stead()
+        .env_remove("PI_CODING_AGENT_SESSION_DIR")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .args(["migrate", "--harness", "pi", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        real_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&real_out.stderr)
+    );
+    let real: Value = serde_json::from_slice(&real_out.stdout).unwrap();
+    assert_eq!(real["dry_run"], json!(false), "{real:#}");
+    assert_eq!(
+        real["report"]["sources"][0]["sessions"],
+        json!(1),
+        "{real:#}"
+    );
+    assert_eq!(
+        real["report"]["sources"][0]["new_threads"],
+        json!(1),
+        "{real:#}"
+    );
+
+    let list_after = e2e
+        .stead()
+        .args(["thread", "list", "--json"])
+        .output()
+        .unwrap();
+    let threads_after: Value = serde_json::from_slice(&list_after.stdout).unwrap();
+    let titles: Vec<&str> = threads_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["title"].as_str())
+        .collect();
+    assert!(titles.contains(&"Try the tools"), "{titles:#?}");
+}
