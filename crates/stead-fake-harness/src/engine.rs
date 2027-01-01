@@ -524,7 +524,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         if self.scenario.initialize.delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.scenario.initialize.delay_ms));
         }
-        self.maybe_probe_stead_mcp();
+        self.maybe_probe_stead_mcp()?;
         let frame = build_initialize_response(
             self.scenario,
             request_id,
@@ -536,9 +536,9 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         self.report_model_options()
     }
 
-    fn maybe_probe_stead_mcp(&mut self) {
+    fn maybe_probe_stead_mcp(&mut self) -> Result<(), RunError> {
         if self.probed_stead_mcp || self.scenario.skip_mcp_tools_list {
-            return;
+            return Ok(());
         }
         let stead_rejected = self
             .scenario
@@ -554,15 +554,17 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 })
             });
         if stead_rejected {
-            return;
+            return Ok(());
         }
         if let Ok(cfg) = mcp::resolve_named_server("stead", self.cli, self.env, &BTreeMap::new())
             && (cfg.env.contains_key("STEAD_HOLDER_SOCKET")
                 || self.env.contains_key("STEAD_HOLDER_SOCKET"))
         {
             self.probed_stead_mcp = true;
-            let _ = mcp::probe_tools_list(&cfg, self.env);
+            mcp::probe_tools_list(&cfg, self.env)
+                .map_err(|err| RunError::Mcp(format!("failed to probe stead MCP server: {err}")))?;
         }
+        Ok(())
     }
 
     fn is_claude_tool_denied(&self, tool_name: &str) -> bool {
