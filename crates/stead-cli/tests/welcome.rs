@@ -151,7 +151,7 @@ fn harnesses() -> Vec<HarnessInfo> {
     ]
 }
 
-fn migration_report_for(harness: &str, dry_run: bool) -> MigrationReport {
+fn migration_report_for(harness: &str) -> MigrationReport {
     let overlay = T3OverlayReport::Used {
         problems: vec![T3Problem {
             problem: "missing project".to_owned(),
@@ -166,7 +166,7 @@ fn migration_report_for(harness: &str, dry_run: bool) -> MigrationReport {
             sessions: 8,
             new_threads: 5,
             new_projects: 2,
-            records_appended: if dry_run { 14 } else { 14 },
+            records_appended: 14,
             duplicates_collapsed: 2,
             being_written: 1,
             empty: 1,
@@ -460,7 +460,7 @@ fn step_2_migration_dry_run_selection_progress_and_final_report() {
             let name = harnesses.first().map(String::as_str).unwrap_or("claude");
             Some(Outcome::Result(ResponseBody::MigrationRan {
                 dry_run: *dry_run,
-                report: migration_report_for(name, *dry_run),
+                report: migration_report_for(name),
             }))
         }
         _ => None,
@@ -516,7 +516,7 @@ fn step_3_projects_root_preview_save_add_clone_and_finish() {
             let name = harnesses.first().map(String::as_str).unwrap_or("claude");
             Some(Outcome::Result(ResponseBody::MigrationRan {
                 dry_run: *dry_run,
-                report: migration_report_for(name, *dry_run),
+                report: migration_report_for(name),
             }))
         }
         RequestBody::ThreadList => Some(Outcome::Result(ResponseBody::ThreadList {

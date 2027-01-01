@@ -58,6 +58,9 @@ pub trait HeadlessApp {
     fn render(&self, frame: &mut Frame<'_>);
 }
 
+type RootScannerFn = dyn Fn(&str, u8) -> Result<Vec<String>, String>;
+type DirListerFn = dyn Fn(&str) -> Result<Vec<DirEntry>, String>;
+
 /// `stead`'s own TUI, with a `config.toml` and client state of its own, which remembers why it is
 /// done.
 pub struct SteadTui {
@@ -83,9 +86,9 @@ pub struct SteadTui {
     /// Why the system viewer can't be opened, if it can't.
     pub no_viewer: Option<String>,
     /// Deterministic root scanner for welcome wizard tests.
-    root_scanner: Box<dyn Fn(&str, u8) -> Result<Vec<String>, String>>,
+    root_scanner: Box<RootScannerFn>,
     /// Deterministic directory lister for welcome wizard tests.
-    dir_lister: Box<dyn Fn(&str) -> Result<Vec<DirEntry>, String>>,
+    dir_lister: Box<DirListerFn>,
     pub exit: Option<Exit>,
 }
 

@@ -38,6 +38,9 @@ const POLL: Duration = Duration::from_millis(16);
 /// How many client state events are taken in before the screen is drawn again.
 const BATCH: usize = 1000;
 
+/// Callback scanning a directory for git repositories up to `depth` (1–3).
+pub type RootScanner<'a> = dyn Fn(&str, u8) -> Result<Vec<String>, String> + 'a;
+
 /// What the app's effects act on.
 #[derive(Clone, Copy)]
 pub struct Outside<'a> {
@@ -54,7 +57,7 @@ pub struct Outside<'a> {
     /// Inspects a local markdown image path in place without copying it.
     pub inspect_image: &'a dyn Fn(&Path) -> LocalImage,
     /// Scans a directory for git repositories up to `depth` (1–3) for the welcome wizard.
-    pub scan_root: &'a dyn Fn(&str, u8) -> Result<Vec<String>, String>,
+    pub scan_root: &'a RootScanner<'a>,
     /// Lists immediate subdirectories of a directory for the welcome wizard.
     pub list_dirs: &'a dyn Fn(&str) -> Result<Vec<DirEntry>, String>,
     /// Raises the terminal app after routing a notification click.

@@ -946,14 +946,15 @@ impl App {
             match outcome {
                 Outcome::Result(ResponseBody::MigrationRan { report, .. }) => {
                     // Keep Used over NotFound across per-Harness calls.
-                    let replace_overlay = match (&welcome.t3_overlay, &report.overlay) {
-                        (None, _) => true,
-                        (Some(T3OverlayReport::NotFound), _) => true,
-                        (Some(T3OverlayReport::Skipped { .. }), T3OverlayReport::Used { .. }) => {
-                            true
-                        }
-                        _ => false,
-                    };
+                    let replace_overlay = matches!(
+                        (&welcome.t3_overlay, &report.overlay),
+                        (None, _)
+                            | (Some(T3OverlayReport::NotFound), _)
+                            | (
+                                Some(T3OverlayReport::Skipped { .. }),
+                                T3OverlayReport::Used { .. }
+                            )
+                    );
                     if replace_overlay {
                         welcome.t3_overlay = Some(report.overlay.clone());
                     }
@@ -1409,10 +1410,10 @@ impl App {
                             if let Some(welcome) = &mut self.welcome {
                                 welcome.editing_input = true;
                             }
-                        } else if key.code == KeyCode::Char('j') || key.code == KeyCode::Down {
-                            if let Some(welcome) = &mut self.welcome {
-                                welcome.project_section = ProjectSection::RootDepth;
-                            }
+                        } else if matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
+                            && let Some(welcome) = &mut self.welcome
+                        {
+                            welcome.project_section = ProjectSection::RootDepth;
                         }
                     }
                     ProjectSection::RootDepth => match key.code {
@@ -1458,10 +1459,10 @@ impl App {
                             if let Some(welcome) = &mut self.welcome {
                                 welcome.editing_input = true;
                             }
-                        } else if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
-                            if let Some(welcome) = &mut self.welcome {
-                                welcome.project_section = ProjectSection::BrowseRepos;
-                            }
+                        } else if matches!(key.code, KeyCode::Up | KeyCode::Char('k'))
+                            && let Some(welcome) = &mut self.welcome
+                        {
+                            welcome.project_section = ProjectSection::BrowseRepos;
                         }
                     }
                 }
