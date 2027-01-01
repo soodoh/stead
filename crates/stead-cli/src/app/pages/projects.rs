@@ -53,7 +53,14 @@ pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<PickerRow> {
     let query_lower: Vec<char> = query.to_lowercase().chars().collect();
     let all_name = ALL_PROJECTS_NAME.to_lowercase();
     let mut ranked: Vec<_> = fuzzy_rank(&query_lower, &all_name)
-        .map(|score| (score, all_name.clone(), false, "", PickerRow::AllProjects))
+        .map(|score| {
+            (
+                score,
+                all_name.clone(),
+                None::<&str>,
+                PickerRow::AllProjects,
+            )
+        })
         .into_iter()
         .chain(projects.iter().filter_map(|entry| {
             let name_lower = one_line(&entry.name).to_lowercase();
@@ -61,16 +68,13 @@ pub fn picker_rows(projects: &[ProjectEntry], query: &str) -> Vec<PickerRow> {
             Some((
                 score,
                 name_lower,
-                true,
-                entry.id.as_str(),
+                Some(entry.id.as_str()),
                 PickerRow::Project(entry.clone()),
             ))
         }))
         .collect();
-    ranked.sort_by(|(sa, na, pa, ia, _), (sb, nb, pb, ib, _)| {
-        (sa, na, pa, ia).cmp(&(sb, nb, pb, ib))
-    });
-    ranked.into_iter().map(|(_, _, _, _, row)| row).collect()
+    ranked.sort_by(|(sa, na, ia, _), (sb, nb, ib, _)| (sa, na, ia).cmp(&(sb, nb, ib)));
+    ranked.into_iter().map(|(_, _, _, row)| row).collect()
 }
 
 /// Ranks a case-insensitive match of `query` against `name_lower`: lower is better.

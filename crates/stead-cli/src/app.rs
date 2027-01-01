@@ -731,7 +731,7 @@ impl ViewState<'_> {
     /// What the open Project is called.
     pub(crate) fn project_name(&self) -> Option<String> {
         Some(match self.project? {
-            ProjectKey::All => "All Projects".to_owned(),
+            ProjectKey::All => pages::projects::ALL_PROJECTS_NAME.to_owned(),
             ProjectKey::One { project_id, .. } => self.index.project_name(project_id),
         })
     }

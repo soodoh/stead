@@ -104,7 +104,7 @@ fn query_ranks_all_projects_alongside_projects_ignoring_active_part() {
         ids(picker_rows(&entries, "all")),
         ["All Projects", "all-dup", "my-all", "small"]
     );
-    // Word-boundary match on "Projects" matches All Projects and the concrete "all projects" repo.
+    // Word-boundary match on "Projects" matches All Projects and the concrete "all projects" Project.
     assert_eq!(
         ids(picker_rows(&entries, "proj")),
         ["All Projects", "all-dup"]
@@ -847,46 +847,49 @@ fn switching_to_all_projects_restores_remembered_page_and_blank_draft_and_restar
 
 #[test]
 fn archiving_last_active_thread_switches_to_all_projects_and_skips_archived_memory() {
-    let steady = FakeSteady::new();
-    add_project(&steady, "stead", "Stead", false);
-    add_project(&steady, "blog", "blog", false);
-    add_thread(&steady, "stead", "only", "Only thread", "11:00", json!({}));
-    add_thread(&steady, "blog", "b-1", "Write post", "10:00", json!({}));
-    steady.respond_with(|body, _| {
-        matches!(body, RequestBody::ThreadArchive { .. })
-            .then_some(Outcome::Result(ResponseBody::ThreadArchived))
-    });
+    fn archive_only_thread(last_all_view: View) -> Driver {
+        let steady = FakeSteady::new();
+        add_project(&steady, "stead", "Stead", false);
+        add_project(&steady, "blog", "blog", false);
+        add_thread(&steady, "stead", "only", "Only thread", "11:00", json!({}));
+        add_thread(&steady, "blog", "b-1", "Write post", "10:00", json!({}));
+        steady.respond_with(|body, _| {
+            matches!(body, RequestBody::ThreadArchive { .. })
+                .then_some(Outcome::Result(ResponseBody::ThreadArchived))
+        });
+
+        let mut state = ClientState::default();
+        state.last_views.insert(ProjectKey::All, last_all_view);
+        let mut driver = AppDriver::new(SteadTui::on_device("/work/stead", state), steady.client());
+        driver.tick();
+        driver.wait_for(is_index);
+        driver.wait_for(is_log);
+        driver.key(KeyCode::Esc);
+        driver.key(KeyCode::Esc);
+        driver.key(control('w'));
+        driver.key(KeyCode::Char('w'));
+        driver.key(KeyCode::Char('D'));
+        driver.key(KeyCode::Enter);
+        steady.wait_for_request(|body| {
+            *body
+                == RequestBody::ThreadArchive {
+                    thread_id: ThreadId::new("only"),
+                }
+        });
+        driver.wait_for(|event| {
+            matches!(
+                event,
+                ClientEvent::Response {
+                    outcome: Outcome::Result(ResponseBody::ThreadArchived),
+                    ..
+                }
+            )
+        });
+        driver
+    }
 
     // When All Projects remembered the Thread being archived, fallback picks another active Thread.
-    let mut state = ClientState::default();
-    state
-        .last_views
-        .insert(ProjectKey::All, thread_view("only"));
-    let mut driver = AppDriver::new(SteadTui::on_device("/work/stead", state), steady.client());
-    driver.tick();
-    driver.wait_for(is_index);
-    driver.wait_for(is_log);
-    driver.key(KeyCode::Esc);
-    driver.key(KeyCode::Esc);
-    driver.key(control('w'));
-    driver.key(KeyCode::Char('w'));
-    driver.key(KeyCode::Char('D'));
-    driver.key(KeyCode::Enter);
-    steady.wait_for_request(|body| {
-        *body
-            == RequestBody::ThreadArchive {
-                thread_id: ThreadId::new("only"),
-            }
-    });
-    driver.wait_for(|event| {
-        matches!(
-            event,
-            ClientEvent::Response {
-                outcome: Outcome::Result(ResponseBody::ThreadArchived),
-                ..
-            }
-        )
-    });
+    let driver = archive_only_thread(thread_view("only"));
     assert_open(&driver, "blog / Write post");
     assert_shows(&driver, "All Projects ▾");
     assert_eq!(
@@ -896,39 +899,7 @@ fn archiving_last_active_thread_switches_to_all_projects_and_skips_archived_memo
     assert!(bottom_bar(&driver).contains("Archived the Thread; switched to All Projects"));
 
     // When All Projects remembered a page View, archiving the last active Thread restores it.
-    let steady = FakeSteady::new();
-    add_project(&steady, "stead", "Stead", false);
-    add_project(&steady, "blog", "blog", false);
-    add_thread(&steady, "stead", "only", "Only thread", "11:00", json!({}));
-    add_thread(&steady, "blog", "b-1", "Write post", "10:00", json!({}));
-    steady.respond_with(|body, _| {
-        matches!(body, RequestBody::ThreadArchive { .. })
-            .then_some(Outcome::Result(ResponseBody::ThreadArchived))
-    });
-    let mut page_state = ClientState::default();
-    page_state.last_views.insert(ProjectKey::All, View::Usage);
-    let mut page_driver = AppDriver::new(
-        SteadTui::on_device("/work/stead", page_state),
-        steady.client(),
-    );
-    page_driver.tick();
-    page_driver.wait_for(is_index);
-    page_driver.wait_for(is_log);
-    page_driver.key(KeyCode::Esc);
-    page_driver.key(KeyCode::Esc);
-    page_driver.key(control('w'));
-    page_driver.key(KeyCode::Char('w'));
-    page_driver.key(KeyCode::Char('D'));
-    page_driver.key(KeyCode::Enter);
-    page_driver.wait_for(|event| {
-        matches!(
-            event,
-            ClientEvent::Response {
-                outcome: Outcome::Result(ResponseBody::ThreadArchived),
-                ..
-            }
-        )
-    });
+    let page_driver = archive_only_thread(View::Usage);
     assert_open(&page_driver, "All Projects / Usage");
     assert_eq!(
         page_driver.app().remembered().last_project,
@@ -1086,6 +1057,10 @@ fn all_projects_sidebar_shows_sections_with_project_chips_and_unscoped_page_rout
     ];
     for (page, route) in routes {
         driver.open_page(route);
+        assert_open(
+            &driver,
+            &format!("All Projects / {}", View::of_page(page).title()),
+        );
         steady.wait_for_request(|body| {
             matches!(
                 body,

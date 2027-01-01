@@ -184,18 +184,7 @@ impl App {
             self.announce_project();
             return effects;
         }
-        let view = startup::project_landing(
-            &self.index,
-            environment_id,
-            &project,
-            &self.state,
-            &self.loaded.config.sidebar,
-        );
-        let mut effects = self.go_to(view.clone());
-        // Remembered even where the View is the same page, since the Project isn't.
-        effects.push(self.remember(Memory::Opened { project, view }));
-        self.announce_project();
-        effects
+        self.open_project_landing(environment_id, project)
     }
 
     /// Navigates to All Projects on the View last used there, or else the newest active Thread or
@@ -209,6 +198,14 @@ impl App {
             return Vec::new();
         }
         self.project = Some(project.clone());
+        self.open_project_landing(environment_id, project)
+    }
+
+    fn open_project_landing(
+        &mut self,
+        environment_id: stead_protocol::Ulid,
+        project: ProjectKey,
+    ) -> Vec<Effect> {
         let view = startup::project_landing(
             &self.index,
             environment_id,
@@ -217,6 +214,7 @@ impl App {
             &self.loaded.config.sidebar,
         );
         let mut effects = self.go_to(view.clone());
+        // Remembered even where the View is the same page, since the Project isn't.
         effects.push(self.remember(Memory::Opened { project, view }));
         self.announce_project();
         effects

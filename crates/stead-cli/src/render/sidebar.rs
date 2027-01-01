@@ -290,6 +290,13 @@ impl Painter<'_> {
         self.select(&Entry::Archived, spread(left, right, self.width))
     }
 
+    fn project_chip(&self, thread: &ThreadRecord) -> Option<String> {
+        (self.view.project == Some(&ProjectKey::All))
+            .then(|| self.view.index.project_id(thread))
+            .flatten()
+            .map(|project| format!(" · {}", one_line(&self.view.index.project_name(project))))
+    }
+
     /// An archived Thread. It is quiet unless it has a Draft.
     fn archived_thread(&self, id: &ThreadId, thread: &ThreadRecord) -> Line<'static> {
         let entry = Entry::View(self.view.view_of(id));
@@ -307,11 +314,7 @@ impl Painter<'_> {
         left.extend(badge_spans(&badge, quiet));
         let right = vec![self.age(thread)];
         let title = one_line(thread.name());
-        let chip = (self.view.project == Some(&ProjectKey::All))
-            .then(|| self.view.index.project_id(thread))
-            .flatten()
-            .map(|project| format!(" · {}", one_line(&self.view.index.project_name(project))));
-        if let Some(chip) = chip {
+        if let Some(chip) = self.project_chip(thread) {
             let prefix_width: usize = left.iter().map(Span::width).sum();
             let right_width: usize = right.iter().map(Span::width).sum();
             let room = usize::from(self.width).saturating_sub(prefix_width + right_width);
@@ -353,11 +356,8 @@ impl Painter<'_> {
             Span::styled(format!("{sign} {word}"), color),
         ];
         left.push(format!(" · {}", self.view.environment).dim());
-        if self.view.project == Some(&ProjectKey::All)
-            && let Some(project) = self.view.index.project_id(thread)
-        {
-            let project = one_line(&self.view.index.project_name(project));
-            left.push(format!(" · {project}").dim());
+        if let Some(chip) = self.project_chip(thread) {
+            left.push(chip.dim());
         }
         let second = spread(left, self.badges(id), self.width);
         let lines = vec![first, second];
