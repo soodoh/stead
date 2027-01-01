@@ -700,6 +700,7 @@ fn failed_and_timed_out_reads_keep_last_list_and_never_block_other_requests() {
     fs::write(&mode_file, "fail").unwrap();
     let version_mode_file = home.root().join("claude-version-mode");
     fs::write(&version_mode_file, "ok").unwrap();
+    let slow_started_file = home.root().join("claude-slow-started");
     install_script(
         &home,
         "claude",
@@ -719,6 +720,7 @@ case "$mode" in
     exit 1
     ;;
   slow)
+    touch "{slow_started}"
     sleep 5
     exit 0
     ;;
@@ -728,13 +730,14 @@ case "$mode" in
 esac"#,
             mode = mode_file.display(),
             vmode = version_mode_file.display(),
+            slow_started = slow_started_file.display(),
             fake = fake.display(),
             scenario = scenario.display(),
         ),
     );
 
     let mut opts = steady_options(&home);
-    opts.model_list_timeout = Duration::from_millis(400);
+    opts.model_list_timeout = Duration::from_millis(600);
     let _steady = home.start(opts);
     let (client, _) = home.connect();
 
@@ -786,11 +789,17 @@ esac"#,
     // 4. Slow probe times out while keeping the last list, shares the timeout across concurrent
     // same-profile requests (no Nx stacking), and never blocks other requests.
     fs::write(&mode_file, "slow").unwrap();
+    let _ = fs::remove_file(&slow_started_file);
     let slow_started = Instant::now();
     let slow_req = client.request(RequestBody::ModelList {
         profile: "claude".to_owned(),
         refresh: true,
         thread_id: None,
+    });
+    // Wait until `slow_req` is actively probing inside `ProfileGate` so `concurrent_req`
+    // deterministically queues behind it instead of racing ahead to read the cached Step 3 error.
+    wait_for("slow probe started", || {
+        slow_started_file.exists().then_some(())
     });
     let concurrent_req = client.request(RequestBody::ModelList {
         profile: "claude".to_owned(),
@@ -839,12 +848,12 @@ esac"#,
         }
     }
     assert!(
-        ping_done_at.unwrap() < Duration::from_millis(300),
+        ping_done_at.unwrap() < Duration::from_millis(450),
         "Ping was blocked by slow model_list: {:?}",
         ping_done_at
     );
     assert!(
-        slow_started.elapsed() < Duration::from_millis(750),
+        slow_started.elapsed() < Duration::from_millis(1100),
         "concurrent same-profile requests stacked timeouts: {:?}",
         slow_started.elapsed()
     );

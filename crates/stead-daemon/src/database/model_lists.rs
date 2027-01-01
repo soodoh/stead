@@ -231,6 +231,14 @@ pub fn sign_in_ended(tx: &mut WriteTx<'_>, profile: &str) -> rusqlite::Result<()
 /// Invalidates every profile that still had an active sign-in Terminal when Steady last stopped
 /// unexpectedly, resetting `active_sign_ins` back to `0`.
 pub fn invalidate_active_sign_ins(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_lists')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
+    }
     tx.prepare_cached(
         "UPDATE model_lists
          SET sign_in_generation = sign_in_generation + 1,
