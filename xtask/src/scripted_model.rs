@@ -898,6 +898,15 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> std::io::Result<Vec<u
         let size = line.trim().split(';').next().unwrap_or_default();
         let len = usize::from_str_radix(size, 16).map_err(std::io::Error::other)?;
         if len == 0 {
+            // Drain optional trailer headers and the terminating empty line (RFC 9112 §7.1)
+            // before replying and closing the socket.
+            let mut trailer = String::new();
+            loop {
+                trailer.clear();
+                if reader.read_line(&mut trailer)? == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
             break;
         }
         let mut chunk = vec![0; len];
@@ -1355,6 +1364,27 @@ mod tests {
             kill.contains(r#""ConversationIds":["conv-child"]"#),
             "{kill}"
         );
+        model.finish().unwrap();
+    }
+
+    #[test]
+    fn chunked_request_drains_trailers_and_terminating_crlf() {
+        let model = ScriptedModel::start(vec![Reply::text("one"), Reply::text("two")]).unwrap();
+        let host = model.gemini_url().strip_prefix("http://").unwrap();
+        for trailer in ["", "X-Checksum: abc\r\n"] {
+            let payload = r#"{"stream":false}"#;
+            let mut stream = TcpStream::connect(host).unwrap();
+            write!(
+                stream,
+                "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 {:x}\r\n{payload}\r\n0\r\n{trailer}\r\n",
+                payload.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        }
         model.finish().unwrap();
     }
 }

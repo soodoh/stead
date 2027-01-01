@@ -17,7 +17,7 @@ use stead_harness::agy::AgyAdapter;
 use stead_harness::capabilities::{TestedVersionRange, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
-use stead_harness::event::{Event, EventKind, NativeSessionId, TurnOutcome};
+use stead_harness::event::{Event, EventKind, NativeSessionId, NoticeLevel, TurnOutcome};
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
 use stead_harness::pi::PiAdapter;
 use uuid::Uuid;
@@ -281,7 +281,9 @@ fn run_claude() -> (Option<String>, TestedVersionRange, Result<(), String>) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (version, res) = drive_turn(ContractHarness::Claude, adapter, cmd, None);
+    let (version, res) = drive_turn(ContractHarness::Claude, adapter, cmd, None, || {
+        record::harness_version(&spec.binary).ok()
+    });
     let _ = std::fs::remove_dir_all(&scratch);
     (version, tested, res)
 }
@@ -325,7 +327,9 @@ fn run_pi() -> (Option<String>, TestedVersionRange, Result<(), String>) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (version, res) = drive_turn(ContractHarness::Pi, adapter, cmd, None);
+    let (version, res) = drive_turn(ContractHarness::Pi, adapter, cmd, None, || {
+        record::harness_version(&spec.binary).ok()
+    });
     let _ = std::fs::remove_dir_all(&scratch);
     (version, tested, res)
 }
@@ -372,7 +376,9 @@ fn run_agy() -> (Option<String>, TestedVersionRange, Result<(), String>) {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let model = std::env::var("STEAD_CONTRACT_AGY_MODEL").ok();
-    let (version, res) = drive_turn(ContractHarness::Agy, adapter, cmd, model.as_deref());
+    let (version, res) = drive_turn(ContractHarness::Agy, adapter, cmd, model.as_deref(), || {
+        record_agy::agy_version(&copied, &scratch).ok()
+    });
     record_agy::kill_marked_processes(&scratch);
     let _ = std::fs::remove_dir_all(&scratch);
     (version, tested, res)
@@ -402,7 +408,7 @@ fn run_acp(harness: ContractHarness) -> (Option<String>, TestedVersionRange, Res
         ),
         _ => std::env::var("STEAD_CONTRACT_PI_ACP_MODEL").ok(),
     };
-    let (version, res) = drive_turn(harness, adapter, cmd, model.as_deref());
+    let (version, res) = drive_turn(harness, adapter, cmd, model.as_deref(), || None);
     let _ = std::fs::remove_dir_all(&scratch);
     (version, tested, res)
 }
@@ -412,12 +418,13 @@ fn drive_turn<A: Adapter>(
     mut adapter: A,
     mut command: Process,
     model: Option<&str>,
+    fallback_version: impl FnOnce() -> Option<String>,
 ) -> (Option<String>, Result<(), String>) {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             return (
-                None,
+                fallback_version(),
                 Err(format!("{}: {err}", command.get_program().display())),
             );
         }
@@ -436,25 +443,31 @@ fn drive_turn<A: Adapter>(
     let mut events = Vec::new();
     let mut version = None;
     let outcome = (|| -> Result<(), String> {
-        let flush =
-            |adapter: &mut A, stdin: &mut Option<ChildStdin>| -> Result<Vec<Event>, String> {
-                let mut batch = Vec::new();
-                for output in adapter.drain_outputs() {
-                    match output {
-                        AdapterOutput::Event { event } => batch.push(event),
-                        AdapterOutput::WriteBytes(write) => {
-                            if let Some(stdin) = stdin.as_mut() {
-                                stdin
-                                    .write_all(&write.bytes)
-                                    .and_then(|()| stdin.flush())
-                                    .map_err(|err| format!("writing to {}: {err}", harness.id()))?;
+        let flush = |adapter: &mut A,
+                     stdin: &mut Option<ChildStdin>|
+         -> Result<(Vec<Event>, Vec<String>), String> {
+            let mut batch = Vec::new();
+            let mut written = Vec::new();
+            for output in adapter.drain_outputs() {
+                match output {
+                    AdapterOutput::Event { event } => batch.push(event),
+                    AdapterOutput::WriteBytes(write) => {
+                        if let Some(stdin) = stdin.as_mut() {
+                            stdin
+                                .write_all(&write.bytes)
+                                .and_then(|()| stdin.flush())
+                                .map_err(|err| format!("writing to {}: {err}", harness.id()))?;
+                            if let Ok(text) = std::str::from_utf8(&write.bytes) {
+                                written.extend(text.lines().map(str::to_owned));
                             }
                         }
-                        _ => {}
                     }
+                    AdapterOutput::RequestExit(exit) => return Err(exit.reason),
+                    _ => {}
                 }
-                Ok(batch)
-            };
+            }
+            Ok((batch, written))
+        };
         let deadline = Instant::now() + TURN_TIMEOUT;
         let read_next = |rx: &Receiver<std::io::Result<String>>| -> Result<String, String> {
             let remaining = deadline
@@ -468,14 +481,16 @@ fn drive_turn<A: Adapter>(
             }
         };
 
-        events.extend(flush(&mut adapter, &mut stdin)?);
+        let (initial, _) = flush(&mut adapter, &mut stdin)?;
+        events.extend(initial);
         while !events
             .iter()
             .any(|e| matches!(e.kind, EventKind::SessionStarted { .. }))
         {
             let line = read_next(&rx)?;
             adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
-            events.extend(flush(&mut adapter, &mut stdin)?);
+            let (batch, _) = flush(&mut adapter, &mut stdin)?;
+            events.extend(batch);
         }
         version = events.iter().find_map(|e| match &e.kind {
             EventKind::SessionStarted {
@@ -490,20 +505,82 @@ fn drive_turn<A: Adapter>(
                     model: model.to_owned(),
                 },
             ));
-            events.extend(flush(&mut adapter, &mut stdin)?);
+            let (batch, written) = flush(&mut adapter, &mut stdin)?;
+            let wrote = !written.is_empty();
+            let set_model_id = written.iter().rev().find_map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                let method = value.get("method")?.as_str()?;
+                matches!(method, "session/set_config_option" | "session/set_model")
+                    .then(|| value.get("id").cloned())
+                    .flatten()
+            });
+            if let Some(text) = batch.iter().find_map(|e| match &e.kind {
+                EventKind::Notice {
+                    level: NoticeLevel::Error | NoticeLevel::Warning,
+                    text,
+                } if !wrote => Some(text.clone()),
+                EventKind::Notice {
+                    level: NoticeLevel::Error,
+                    text,
+                } => Some(text.clone()),
+                _ => None,
+            }) {
+                return Err(format!("setting model failed: {text}"));
+            }
+            let mut model_settled = batch
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::ModelChanged { .. }));
+            events.extend(batch);
+            if wrote {
+                while !model_settled {
+                    let line = read_next(&rx)?;
+                    let response_err = set_model_id.as_ref().and_then(|expected_id| {
+                        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+                        if value.get("method").is_none() && value.get("id") == Some(expected_id) {
+                            let err = value.get("error").filter(|err| !err.is_null());
+                            return Some(err.cloned());
+                        }
+                        None
+                    });
+                    adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+                    let (batch, _) = flush(&mut adapter, &mut stdin)?;
+                    if let Some(text) = batch.iter().find_map(|e| match &e.kind {
+                        EventKind::Notice {
+                            level: NoticeLevel::Error,
+                            text,
+                        } => Some(text.clone()),
+                        _ => None,
+                    }) {
+                        return Err(format!("setting model failed: {text}"));
+                    }
+                    if let Some(err) = response_err {
+                        if let Some(err) = err {
+                            return Err(format!("setting model failed: {err}"));
+                        }
+                        model_settled = true;
+                    } else {
+                        model_settled = batch
+                            .iter()
+                            .any(|e| matches!(e.kind, EventKind::ModelChanged { .. }));
+                    }
+                    events.extend(batch);
+                }
+            }
         }
         adapter.handle_command(Command::prompt(
             CommandId::new("contract-1"),
             vec![ContentBlock::text(PROMPT)],
         ));
-        events.extend(flush(&mut adapter, &mut stdin)?);
+        let (batch, _) = flush(&mut adapter, &mut stdin)?;
+        events.extend(batch);
         while !events
             .iter()
             .any(|e| matches!(e.kind, EventKind::TurnFinished { .. }))
         {
             let line = read_next(&rx)?;
             adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
-            events.extend(flush(&mut adapter, &mut stdin)?);
+            let (batch, _) = flush(&mut adapter, &mut stdin)?;
+            events.extend(batch);
         }
         verify_turn_events(harness, &events)
     })();
@@ -511,6 +588,9 @@ fn drive_turn<A: Adapter>(
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
+    if version.is_none() {
+        version = fallback_version();
+    }
     (version, outcome)
 }
 
@@ -640,5 +720,238 @@ mod tests {
             report.contains(r#""version_status":"untested""#),
             "{report}"
         );
+    }
+
+    mod drive_turn_tests {
+        use std::collections::VecDeque;
+        use std::process::{Command as Process, Stdio};
+
+        use stead_harness::adapter::{
+            Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError,
+        };
+        use stead_harness::capabilities::{Capabilities, TestedVersionRange};
+        use stead_harness::command::{Command, CommandBody};
+        use stead_harness::event::{
+            Event, EventKind, MessageId, NativeSessionId, NoticeLevel, TurnCause, TurnOutcome,
+        };
+        use stead_harness::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+
+        use super::super::{ContractHarness, drive_turn};
+
+        enum Mode {
+            ExitOnStart,
+            SetModelThenPrompt { fail_model: bool },
+            SetModelRpcSameModel,
+        }
+
+        struct FakeAdapter {
+            mode: Mode,
+            out: VecDeque<AdapterOutput>,
+        }
+
+        impl FakeAdapter {
+            fn new(mode: Mode) -> Self {
+                Self {
+                    mode,
+                    out: VecDeque::new(),
+                }
+            }
+        }
+
+        impl Adapter for FakeAdapter {
+            const ID: &'static str = "fake";
+            const STATE_VERSION: u32 = 1;
+
+            fn static_capabilities(&self) -> Capabilities {
+                Capabilities::empty()
+            }
+
+            fn tested_versions(&self) -> TestedVersionRange {
+                TestedVersionRange::Untested
+            }
+
+            fn headless_launch_spec(
+                &self,
+                _request: &HeadlessLaunchRequest,
+            ) -> Result<LaunchSpec, LaunchError> {
+                Err(LaunchError::Unsupported("fake".to_owned()))
+            }
+
+            fn open_requests(&self) -> Vec<Event> {
+                Vec::new()
+            }
+
+            fn feed_output(&mut self, _stream: OutputStream, bytes: &[u8]) {
+                let line = String::from_utf8_lossy(bytes);
+                match line.trim() {
+                    "ready" => match self.mode {
+                        Mode::ExitOnStart => {
+                            self.out
+                                .push_back(AdapterOutput::request_exit("init boom", false));
+                        }
+                        Mode::SetModelThenPrompt { .. } | Mode::SetModelRpcSameModel => {
+                            self.out.push_back(AdapterOutput::event(Event::new(
+                                EventKind::SessionStarted {
+                                    session_id: NativeSessionId::new("s1"),
+                                    harness_version: Some("1.0.0".to_owned()),
+                                    capabilities: Capabilities::empty(),
+                                },
+                            )));
+                        }
+                    },
+                    "model_reply" => match self.mode {
+                        Mode::SetModelThenPrompt { fail_model: true } => {
+                            self.out.push_back(AdapterOutput::event(Event::new(
+                                EventKind::Notice {
+                                    level: NoticeLevel::Error,
+                                    text: "bad model".to_owned(),
+                                },
+                            )));
+                        }
+                        Mode::SetModelThenPrompt { fail_model: false } => {
+                            self.out.push_back(AdapterOutput::event(Event::new(
+                                EventKind::ModelChanged {
+                                    model: "haiku".to_owned(),
+                                    effort: None,
+                                },
+                            )));
+                        }
+                        Mode::ExitOnStart | Mode::SetModelRpcSameModel => {}
+                    },
+                    "prompt_reply" => {
+                        self.out.push_back(AdapterOutput::event(Event::new(
+                            EventKind::TurnStarted {
+                                cause: TurnCause::Message,
+                            },
+                        )));
+                        self.out.push_back(AdapterOutput::event(Event::new(
+                            EventKind::AssistantTextDelta {
+                                message_id: MessageId::new("m1"),
+                                delta: "ok".to_owned(),
+                            },
+                        )));
+                        self.out.push_back(AdapterOutput::event(Event::new(
+                            EventKind::TurnFinished {
+                                outcome: TurnOutcome::Completed,
+                            },
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            fn handle_command(&mut self, command: Command) {
+                match command.body {
+                    CommandBody::SetModel { .. } => {
+                        let bytes: &[u8] = match self.mode {
+                            Mode::SetModelRpcSameModel => {
+                                br#"{"jsonrpc":"2.0","id":9,"method":"session/set_config_option","params":{}}"#
+                            }
+                            _ => b"set_model",
+                        };
+                        let mut line = bytes.to_vec();
+                        line.push(b'\n');
+                        self.out
+                            .push_back(AdapterOutput::write_for_command(command.id, line));
+                    }
+                    CommandBody::Prompt { .. } => {
+                        self.out
+                            .push_back(AdapterOutput::write_for_command(command.id, b"prompt\n"));
+                    }
+                    _ => {}
+                }
+            }
+
+            fn tick(&mut self, _now: ClockTick) {}
+
+            fn poll_output(&mut self) -> Option<AdapterOutput> {
+                self.out.pop_front()
+            }
+
+            fn save_state(&self) -> Result<StateBlob, StateError> {
+                Err(StateError::EncodeFailed("unsupported".to_owned()))
+            }
+
+            fn restore_state(_blob: &StateBlob) -> Result<Self, StateError> {
+                Err(StateError::InvalidFormat("unsupported".to_owned()))
+            }
+        }
+
+        fn shell(script: &str) -> Process {
+            let mut cmd = Process::new("sh");
+            cmd.args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            cmd
+        }
+
+        #[test]
+        fn request_exit_fails_fast_and_uses_fallback_version() {
+            let cmd = shell("echo ready; sleep 60");
+            let (version, res) = drive_turn(
+                ContractHarness::PiAcp,
+                FakeAdapter::new(Mode::ExitOnStart),
+                cmd,
+                None,
+                || Some("1.2.3".to_owned()),
+            );
+            assert_eq!(version.as_deref(), Some("1.2.3"));
+            assert_eq!(res.unwrap_err(), "init boom");
+        }
+
+        #[test]
+        fn set_model_waits_for_model_changed_before_prompt_and_fails_on_error() {
+            let script = concat!(
+                "echo ready\n",
+                "read -r first\n",
+                "[ \"$first\" = set_model ] || exit 1\n",
+                "echo model_reply\n",
+                "read -r second\n",
+                "[ \"$second\" = prompt ] || exit 2\n",
+                "echo prompt_reply\n",
+                "sleep 1\n"
+            );
+            let (version, ok) = drive_turn(
+                ContractHarness::PiAcp,
+                FakeAdapter::new(Mode::SetModelThenPrompt { fail_model: false }),
+                shell(script),
+                Some("haiku"),
+                || Some("fallback".to_owned()),
+            );
+            assert_eq!(version.as_deref(), Some("1.0.0"));
+            assert!(ok.is_ok(), "{ok:?}");
+
+            let err_script = "echo ready; read -r first; echo model_reply; sleep 60";
+            let (_, err) = drive_turn(
+                ContractHarness::PiAcp,
+                FakeAdapter::new(Mode::SetModelThenPrompt { fail_model: true }),
+                shell(err_script),
+                Some("haiku"),
+                || None,
+            );
+            assert!(err.unwrap_err().contains("bad model"));
+        }
+
+        #[test]
+        fn set_model_settles_on_matching_jsonrpc_response_even_without_model_changed() {
+            let script = concat!(
+                "echo ready\n",
+                "read -r _set_model\n",
+                "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}'\n",
+                "read -r second\n",
+                "[ \"$second\" = prompt ] || exit 2\n",
+                "echo prompt_reply\n",
+                "sleep 1\n"
+            );
+            let (_, res) = drive_turn(
+                ContractHarness::PiAcp,
+                FakeAdapter::new(Mode::SetModelRpcSameModel),
+                shell(script),
+                Some("haiku"),
+                || None,
+            );
+            assert!(res.is_ok(), "{res:?}");
+        }
     }
 }

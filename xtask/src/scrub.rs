@@ -392,20 +392,24 @@ impl<'a> Scrubber<'a> {
             } else if message["type"] == "message_update" {
                 let event = &message["assistantMessageEvent"];
                 let kind = event["type"].as_str().unwrap_or_default();
-                let key = (
-                    format!("pi:{kind}"),
-                    event["contentIndex"].as_u64().unwrap_or_default(),
-                );
-                if kind.ends_with("_start") {
-                    blocks.extend(open.remove(&key));
-                    continue;
-                }
-                if matches!(kind, "thinking_delta" | "text_delta" | "toolcall_delta")
-                    && let Some(fragment) = event["delta"].as_str()
-                {
-                    open.entry(key)
-                        .or_default()
-                        .push((number, fragment.to_owned()));
+                let (family, phase) = kind
+                    .strip_suffix("_start")
+                    .map(|family| (family, "start"))
+                    .or_else(|| kind.strip_suffix("_delta").map(|family| (family, "delta")))
+                    .or_else(|| kind.strip_suffix("_end").map(|family| (family, "end")))
+                    .unwrap_or_default();
+                if matches!(family, "thinking" | "text" | "toolcall") {
+                    let key = (
+                        format!("pi:{family}"),
+                        event["contentIndex"].as_u64().unwrap_or_default(),
+                    );
+                    if matches!(phase, "start" | "end") {
+                        blocks.extend(open.remove(&key));
+                    } else if let Some(fragment) = event["delta"].as_str() {
+                        open.entry(key)
+                            .or_default()
+                            .push((number, fragment.to_owned()));
+                    }
                 }
             }
         }
@@ -1087,6 +1091,38 @@ mod tests {
                 delta(2, "toolcall_delta", r#"/b.txt\"}"#),
             ]
         );
+    }
+
+    #[test]
+    fn pi_message_updates_flush_at_block_boundaries_so_adjacent_messages_stay_separate() {
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let event = |index: u32, kind: &str, extra: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"message_update","assistantMessageEvent":{{"type":"{kind}","contentIndex":{index}{extra}}}}}}}"#
+            )
+        };
+        let delta = |index: u32, kind: &str, text: &str| {
+            event(index, kind, &format!(r#","delta":"{text}""#))
+        };
+        // Each message ends with "/tm" and the next begins with "p/rec-1/work"; flushing on
+        // *_end and *_start must keep them from merging into a false path match across turns.
+        let lines = [
+            event(0, "thinking_start", ""),
+            delta(0, "thinking_delta", "prefix /tm"),
+            event(0, "thinking_end", ""),
+            event(0, "thinking_start", ""),
+            delta(0, "thinking_delta", "p/rec-1/work"),
+            event(0, "thinking_end", ""),
+            delta(0, "text_delta", "prefix /tm"),
+            event(0, "text_end", ""),
+            delta(0, "text_delta", "p/rec-1/work"),
+            delta(0, "toolcall_delta", "prefix /tm"),
+            event(0, "toolcall_start", ""),
+            delta(0, "toolcall_delta", "p/rec-1/work"),
+            event(0, "toolcall_end", ""),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(scrubbed(&lines, &literals), lines);
     }
 
     #[test]

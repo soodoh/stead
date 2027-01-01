@@ -605,18 +605,44 @@ impl<'a> Recording<'a> {
         id: CommandId,
         target: stead_harness::event::Anchor,
     ) -> Result<(), String> {
+        let start = self.transcript.len();
         let mut events = self.send(Command::new(id, CommandBody::RewindTo { anchor: target }))?;
+        let rewind_id = self.transcript[start..]
+            .lines()
+            .rev()
+            .find(|line| {
+                line.starts_with("{\"stdin\":") && line.contains(r#""method":"session/rewind""#)
+            })
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .and_then(|value| value["stdin"].get("id").cloned());
         loop {
             for event in events {
                 if matches!(event.kind, EventKind::Notice { .. }) {
                     return Err(format!("rewind notice: {:?}", event.kind));
                 }
             }
-            if !self.adapter.held_commands().is_empty() {
-                events = self.read()?.ok_or("agent exited during rewind")?;
-            } else {
-                return Ok(());
+            let Some(ref expected_id) = rewind_id else {
+                return Err("session/rewind was not written to agent stdin".to_owned());
+            };
+            let settled = self.transcript[start..]
+                .lines()
+                .rev()
+                .filter(|line| line.starts_with("{\"stdout\":"))
+                .find_map(|line| {
+                    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+                    let msg = &value["stdout"];
+                    if msg.get("method").is_none() && msg.get("id") == Some(expected_id) {
+                        return Some(msg.get("error").filter(|error| !error.is_null()).cloned());
+                    }
+                    None
+                });
+            if let Some(error) = settled {
+                return match error {
+                    Some(err) => Err(format!("session/rewind error: {err}")),
+                    None => Ok(()),
+                };
             }
+            events = self.read()?.ok_or("agent exited during rewind")?;
         }
     }
 
@@ -687,5 +713,111 @@ mod tests {
         assert!(out.contains(r#""version":"$VERSION""#), "{out}");
         assert!(out.contains(r#""cwd":"/work""#), "{out}");
         assert!(out.contains(r#""url":"http://127.0.0.1:18156""#), "{out}");
+    }
+
+    #[test]
+    fn rewind_waits_for_session_rewind_response_and_fails_on_rpc_error() {
+        use std::process::{Command as Process, Stdio};
+
+        use stead_harness::acp::AcpAdapter;
+        use stead_harness::command::CommandId;
+        use stead_harness::launch::HeadlessSession;
+
+        use super::Recording;
+
+        let make_script = |rewind_reply: &str| {
+            format!(
+                concat!(
+                    r#"read -r _init"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":2,"info":{{"name":"agent","version":"1.0.0"}},"capabilities":{{"session":{{"fork":{{}}}}}}}}}}'"#,
+                    "\n",
+                    r#"read -r _new"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"s1"}}}}'"#,
+                    "\n",
+                    r#"read -r _prompt1"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"user_message","messageId":"u1","content":[{{"type":"text","text":"one"}}]}}}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"messageId":"u1"}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"state_update","state":"running","background":[]}}}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","messageId":"a1","content":{{"type":"text","text":"r1"}}}}}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}}}}'"#,
+                    "\n",
+                    r#"read -r _prompt2"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"user_message","messageId":"u2","content":[{{"type":"text","text":"two"}}]}}}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"cursor_update","cursorId":"before:u2","capabilities":{{"rewind":{{}}}},"anchor":{{"type":"user_message","messageId":"u2","position":"before"}}}}}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"messageId":"u2"}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"state_update","state":"running","background":[]}}}}}}'"#,
+                    "\n",
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}}}}'"#,
+                    "\n",
+                    r#"read -r _rewind"#,
+                    "\n",
+                    "{rewind_reply}\n",
+                ),
+                rewind_reply = rewind_reply
+            )
+        };
+
+        let run_case = |rewind_reply: &str| {
+            let mut transcript = String::new();
+            let adapter =
+                AcpAdapter::new("/work", HeadlessSession::New { session_id: None }).unwrap();
+            let mut proc = Process::new("sh");
+            proc.args(["-c", &make_script(rewind_reply)])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut rec = Recording::start(adapter, proc, &mut transcript).unwrap();
+            rec.wait_ready().unwrap();
+            let mut seq = 1usize;
+            let anchor = rec
+                .prompt(CommandId::new("cmd-1"), "one", &[], &mut seq)
+                .unwrap()
+                .unwrap();
+            let _ = rec
+                .prompt(CommandId::new("cmd-2"), "two", &[], &mut seq)
+                .unwrap();
+            let res = rec.rewind(CommandId::new("cmd-3"), anchor);
+            let after_rewind = rec.transcript.clone();
+            let _ = rec.finish();
+            (res, after_rewind)
+        };
+
+        let (ok, after_rewind) = run_case(
+            r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"session_rewound","cursorId":"before:u2"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{}}'"#,
+        );
+        assert!(ok.is_ok(), "{ok:?}\n{after_rewind}");
+        assert!(
+            after_rewind.contains(r#""session_rewound""#),
+            "{after_rewind}"
+        );
+        assert!(
+            after_rewind.contains(r#""id":4,"result":{}"#),
+            "{after_rewind}"
+        );
+
+        let (null_err_ok, _) =
+            run_case(r#"printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{},"error":null}'"#);
+        assert!(null_err_ok.is_ok(), "{null_err_ok:?}");
+
+        let (err, _) = run_case(
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"nope"}}'"#,
+        );
+        let err = err.unwrap_err();
+        assert!(
+            err.contains("nope") || err.contains("rewind"),
+            "unexpected err: {err}"
+        );
     }
 }

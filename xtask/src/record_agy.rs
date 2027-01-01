@@ -685,6 +685,9 @@ impl Drop for Recording<'_> {
 /// separate sessions that outlive its process group).
 pub(crate) fn kill_marked_processes(scratch: &Path) {
     let marker = scratch.to_string_lossy();
+    if marker.is_empty() {
+        return;
+    }
     let self_pid = std::process::id();
     #[cfg(target_os = "linux")]
     {

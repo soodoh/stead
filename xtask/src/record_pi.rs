@@ -776,6 +776,7 @@ fn record(scenario: &Scenario, scratch: &Path, binary: &Path) -> Result<String, 
     let utf8 = home.to_str().ok_or("the scratch directory is not UTF-8")?;
     let mut transcript = String::new();
     let mut commands = 0usize;
+    let mut next_fork_id = 2usize;
     let mut anchors: Vec<Anchor> = Vec::new();
 
     for (proc_idx, steps) in scenario.processes.iter().enumerate() {
@@ -799,11 +800,15 @@ fn record(scenario: &Scenario, scratch: &Path, binary: &Path) -> Result<String, 
                         .get(*anchor_index)
                         .cloned()
                         .ok_or("missing anchor for Fork")?;
+                    // Use a placeholder UUID so pi's `<timestamp>_<uuid>.jsonl` session filename
+                    // stays deterministic even though scrub.rs skips UUIDs after `_`.
+                    let fork_id = format!("00000000-0000-4000-8000-{next_fork_id:012}");
+                    next_fork_id += 1;
                     (
                         HeadlessSession::Fork {
                             parent_session_id: NativeSessionId::new(SESSION_ID),
                             at: Some(at),
-                            session_id: None,
+                            session_id: Some(NativeSessionId::new(fork_id)),
                         },
                         &steps[1..],
                     )
@@ -915,6 +920,12 @@ fn session_dir_name(cwd: &str) -> String {
 }
 
 type RecordedEvent = (EventKind, Option<Anchor>);
+
+enum Poll {
+    Line(String),
+    Events(Vec<RecordedEvent>),
+    Eof,
+}
 
 /// One running pi and the adapter that drives it.
 struct Recording<'a> {
@@ -1085,22 +1096,22 @@ impl<'a> Recording<'a> {
                 |event| matches!(event, EventKind::ToolCallStarted { .. }),
                 anchors,
             ),
-            Step::Wait(Wait::CompactionStart) => loop {
-                let line = self.recv_line()?;
+            Step::Wait(Wait::CompactionStart) => {
+                let line = self.wait_raw_line(
+                    |line| line.contains(r#""type":"compaction_start""#),
+                    anchors,
+                )?;
                 let events = self.feed_line(&line)?;
                 self.capture(events, anchors);
-                if line.contains(r#""type":"compaction_start""#) {
-                    return Ok(());
-                }
-            },
-            Step::Wait(Wait::CompactionEnd) => loop {
-                let line = self.recv_line()?;
+                Ok(())
+            }
+            Step::Wait(Wait::CompactionEnd) => {
+                let line = self
+                    .wait_raw_line(|line| line.contains(r#""type":"compaction_end""#), anchors)?;
                 let events = self.feed_line(&line)?;
                 self.capture(events, anchors);
-                if line.contains(r#""type":"compaction_end""#) {
-                    return Ok(());
-                }
-            },
+                Ok(())
+            }
             Step::Wait(Wait::Question) => {
                 if self.open_request.is_some() {
                     return Ok(());
@@ -1112,14 +1123,8 @@ impl<'a> Recording<'a> {
             }
             Step::Wait(Wait::TurnFinished) => self.wait_turn(Vec::new(), anchors),
             Step::WithdrawAtTurnEnd(target) => {
-                let buffered = loop {
-                    let line = self.recv_line()?;
-                    if line.contains(r#""type":"turn_end""#) {
-                        break line;
-                    }
-                    let events = self.feed_line(&line)?;
-                    self.capture(events, anchors);
-                };
+                let buffered =
+                    self.wait_raw_line(|line| line.contains(r#""type":"turn_end""#), anchors)?;
                 let events = self.send(
                     Self::next_id(commands),
                     CommandBody::WithdrawSteer {
@@ -1348,28 +1353,69 @@ impl<'a> Recording<'a> {
         Ok(events)
     }
 
-    fn recv_line(&mut self) -> Result<String, String> {
+    /// Waits for a raw stdout line matching `predicate`, feeding earlier lines and any tick
+    /// events along the way, while leaving the matched line un-fed for the caller.
+    fn wait_raw_line(
+        &mut self,
+        predicate: impl Fn(&str) -> bool,
+        anchors: &mut Vec<Anchor>,
+    ) -> Result<String, String> {
+        loop {
+            match self.next_line_or_ticks()? {
+                Poll::Line(line) => {
+                    if predicate(&line) {
+                        return Ok(line);
+                    }
+                    let events = self.feed_line(&line)?;
+                    self.capture(events, anchors);
+                }
+                Poll::Events(events) => self.capture(events, anchors),
+                Poll::Eof => return Err("pi's output ended".to_owned()),
+            }
+        }
+    }
+
+    /// Waits for the next stdout line while firing due adapter ticks under a single cumulative
+    /// `SILENCE_LIMIT` deadline. Returns tick events immediately when a tick emits any.
+    fn next_line_or_ticks(&mut self) -> Result<Poll, String> {
+        let deadline = Instant::now() + record::SILENCE_LIMIT;
         loop {
             let now_ms = i64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| format!("pi was silent for {:?}", record::SILENCE_LIMIT))?;
             let timeout = match self.adapter.next_tick() {
                 Some(next) if next.0 <= now_ms => {
                     self.adapter.tick(ClockTick(now_ms));
-                    let _ = self.drain()?;
+                    let events = self.drain()?;
+                    if !events.is_empty() {
+                        return Ok(Poll::Events(events));
+                    }
                     continue;
                 }
                 Some(next) => Duration::from_millis(u64::try_from(next.0 - now_ms).unwrap_or(0))
-                    .min(record::SILENCE_LIMIT),
-                None => record::SILENCE_LIMIT,
+                    .min(remaining),
+                None => remaining,
             };
             match self.stdout.recv_timeout(timeout) {
-                Ok(line) => return line.map_err(|err| format!("reading from pi: {err}")),
-                Err(RecvTimeoutError::Disconnected) => return Err("pi's output ended".to_owned()),
+                Ok(line) => {
+                    return line
+                        .map(Poll::Line)
+                        .map_err(|err| format!("reading from pi: {err}"));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(Poll::Eof),
                 Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("pi was silent for {:?}", record::SILENCE_LIMIT));
+                    }
                     if self.adapter.next_tick().is_some() {
                         let elapsed = i64::try_from(self.started_at.elapsed().as_millis())
                             .unwrap_or(i64::MAX);
                         self.adapter.tick(ClockTick(elapsed));
-                        let _ = self.drain()?;
+                        let events = self.drain()?;
+                        if !events.is_empty() {
+                            return Ok(Poll::Events(events));
+                        }
                     } else {
                         return Err(format!("pi was silent for {:?}", record::SILENCE_LIMIT));
                     }
@@ -1385,22 +1431,29 @@ impl<'a> Recording<'a> {
         self.drain()
     }
 
-    /// Reads one line from pi. `None` once its output has ended.
+    /// Reads one line or tick-emitted event batch from pi. `None` once its output has ended.
     fn read(&mut self) -> Result<Option<Vec<RecordedEvent>>, String> {
-        let line = match self.stdout.recv_timeout(record::SILENCE_LIMIT) {
-            Ok(line) => line.map_err(|err| format!("reading from pi: {err}"))?,
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(format!("pi was silent for {:?}", record::SILENCE_LIMIT));
-            }
-        };
-        self.feed_line(&line).map(Some)
+        match self.next_line_or_ticks()? {
+            Poll::Line(line) => self.feed_line(&line).map(Some),
+            Poll::Events(events) => Ok(Some(events)),
+            Poll::Eof => Ok(None),
+        }
     }
 
-    /// Closes stdin, records what pi still writes, and waits for it to exit.
+    /// Closes stdin, records what pi still writes without ticking timers that could emit writes,
+    /// and waits for it to exit.
     fn finish(mut self) -> Result<(), String> {
         self.stdin = None;
-        while self.read()?.is_some() {}
+        loop {
+            let line = match self.stdout.recv_timeout(record::SILENCE_LIMIT) {
+                Ok(line) => line.map_err(|err| format!("reading from pi: {err}"))?,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!("pi was silent for {:?}", record::SILENCE_LIMIT));
+                }
+            };
+            self.feed_line(&line)?;
+        }
         record::push(self.transcript, "eof", "true");
         self.adapter.finish_output(OutputStream::Stdout);
         self.drain()?;
