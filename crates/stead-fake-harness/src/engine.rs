@@ -388,9 +388,6 @@ struct EngineContext<'a, W, E> {
     effort: Option<String>,
     /// The model options that were set, by their ids.
     model_options: BTreeMap<String, Value>,
-    /// For each change of the model or effort that no `get_settings` has followed yet, whether it
-    /// was of the model. The options are reported again for each that was.
-    settings_applied: VecDeque<bool>,
     permission_mode: String,
     active_subagent: Option<SubagentScopeFrame>,
     turn_usage: Option<TurnUsageSpec>,
@@ -822,10 +819,6 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         if let Some(effort) = set("effortLevel") {
                             self.effort = Some(effort.to_owned());
                         }
-                        // The adapter asks what applies after each of these, and after no other.
-                        if set("model").or(set("effortLevel")).is_some() {
-                            self.settings_applied.push_back(set("model").is_some());
-                        }
                         self.persist_state()?;
                         json!({})
                     }
@@ -839,9 +832,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     }
                 }))?;
                 // The adapter says which model it is once it has `list_models` after a model switch.
-                if subtype == "get_settings" {
-                    let _ = self.settings_applied.pop_front();
-                } else if subtype == "list_models" {
+                if subtype == "list_models" {
                     self.report_model_options()?;
                 }
                 Ok(ControlOutcome::Handled)
@@ -2336,7 +2327,6 @@ where
         model,
         effort,
         model_options: cli.model_options.clone(),
-        settings_applied: VecDeque::new(),
         permission_mode,
         active_subagent: None,
         turn_usage: None,

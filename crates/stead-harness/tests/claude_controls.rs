@@ -3695,9 +3695,118 @@ fn model_switch_and_fast_toggle_during_a_turn_defer_when_fast_is_involved() {
         json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
     );
     assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+    // Complete fast-ON -> non-fast after Turn end: `fastMode: false` -> `model: haiku` ->
+    // `get_settings` -> `list_models` -> `initialize` (no `fastMode: true`), then prompt goes out.
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "haiku"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [model_changed("claude-haiku-5-5", None), no_options()]
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
 
-    // 2. With fast mode OFF during a Turn: `SetModel` runs immediately (non-fast -> fast and
-    // fast-capable -> non-fast) without waiting for Turn end or sending `initialize` mid-Turn.
+    // 1b. With fast mode ON during a Turn, fast -> fast (Opus 5.5 -> Fable 5.2) also waits for
+    // Turn end, then sends `fastMode: false`, `model`, `get_settings`, `list_models`,
+    // `fastMode: true`, and `initialize` before releasing any queued prompt.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(
+        &mut adapter,
+        &[common::replay("u-1b", json!("running fast turn"))],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "next"));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes[0]["request"]["settings"], json!({"fastMode": false}));
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "fable"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, restore_req) = written(&mut adapter);
+    assert_eq!(
+        restore_req["request"]["settings"],
+        json!({"fastMode": true})
+    );
+    feed(&mut adapter, &[accepted(&restore_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p2")]);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [
+            model_changed("claude-fable-5-2", Some("high")),
+            fast_reported(true, None),
+        ]
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "user");
+
+    // 2. With fast mode OFF during a Turn: `SetModel` runs immediately both ways (non-fast -> fast
+    // and fast-capable -> non-fast) without waiting for Turn end or sending `initialize` mid-Turn.
     let mut adapter = ready_fast("claude-haiku-5-5", fast_models_348(), "off");
     feed(&mut adapter, &[common::replay("u-2", json!("std turn"))]);
     adapter.drain_outputs();
@@ -3733,6 +3842,61 @@ fn model_switch_and_fast_toggle_during_a_turn_defer_when_fast_is_involved() {
             fast_reported(false, None),
         ]
     );
+
+    // Fast-capable (fast OFF) -> non-fast during the same Turn also runs immediately.
+    adapter.handle_command(command(
+        "cmd-back-haiku",
+        CommandBody::SetModel {
+            model: "haiku".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "haiku"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-haiku-5-5", None), no_options()]
+    );
+    // Switch back to Opus 5.5 for step 3 below.
+    adapter.handle_command(command(
+        "cmd-opus-again",
+        CommandBody::SetModel {
+            model: "opus".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    adapter.drain_outputs();
 
     // 3. `SetModelOption("fast", ...)` during a Turn waits for Turn end (even behind an in-flight
     // `SetEffort` that finishes mid-Turn).
@@ -4116,5 +4280,214 @@ fn next_turn_that_runs_fast_clears_out_of_usage_credits() {
     assert!(
         events(&mut adapter).contains(&fast_reported(true, None)),
         "next Turn that runs fast must clear Out of usage credits"
+    );
+}
+
+#[test]
+fn silent_fast_refusal_option_answer_ordering_legacy_blob_and_stale_state_resets() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames covering silent fast-mode refusal, concurrent option answer ordering,
+    // pre-fast v1 state restoration, and leaving a fast model when `initialize` fails.
+
+    // 1. Silent refusal: `apply_flag_settings` succeeds for `fastMode: false` and `true`, while
+    // follow-up `initialize` reports `fast_mode_state: "off"` + `preference`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    adapter.handle_command(command(
+        "cmd-silent-refusal",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, reset_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    let (_, on_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&on_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            Some("preference"),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [fast_reported(
+            false,
+            Some(
+                "Claude reports fast mode as turned off by the organisation; a gateway can cause \
+                 this too."
+            ),
+        )]
+    );
+
+    // 2. While `SetModelOption("ultracode", ...)` is in flight and ends as a refusal/no-op, an
+    // async fast-mode update (`cooldown`) must not replace the `ultracode` answer with a single
+    // `fast`-only diff: repeat the prior report first to answer `ultracode`, then report `fast`.
+    let mut adapter = common::adapter();
+    let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            initialize_with_fast(&init_req["request_id"], fast_models_348(), Some("on"), None),
+            common::settings_response(
+                &settings_req["request_id"],
+                json!({
+                    "model": "claude-opus-5-5",
+                    "effort": "high",
+                    "ultracode": false,
+                    "ultracodeRequested": false,
+                    "ultracodeAvailable": true,
+                }),
+            ),
+        ],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-ultra",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, ultra_req) = written(&mut adapter);
+    let mut init_cooldown = common::init();
+    init_cooldown["fast_mode_state"] = json!("cooldown");
+    feed(
+        &mut adapter,
+        &[init_cooldown, accepted(&ultra_req, json!({}))],
+    );
+    let ultra_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &ultra_settings["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::ModelOptionsChanged {
+                options: vec![
+                    ultracode_option_reported(false),
+                    fast_option_reported(true, None),
+                ],
+            }),
+            Event::new(EventKind::ModelOptionsChanged {
+                options: vec![
+                    ultracode_option_reported(false),
+                    fast_option_reported(
+                        false,
+                        Some("Rate limited. Replies run at standard speed until it resets."),
+                    ),
+                ],
+            }),
+        ]
+    );
+
+    // 3. A legacy `v1` state blob saved before `ultracode_available` existed must not drop
+    // `ultracode` when `init` reports `fast_mode_state`.
+    let adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    let mut blob = adapter.save_state().unwrap();
+    blob.payload["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ultracode_available");
+    let mut restored = ClaudeAdapter::restore_state(&blob).unwrap();
+    let mut init_off = common::init();
+    init_off["fast_mode_state"] = json!("off");
+    feed(&mut restored, &[init_off]);
+    assert_eq!(events(&mut restored), []);
+
+    // 4. Leaving a fast model when `RefreshFastMode` fails must clear `fast_state` so a later
+    // switch to another fast model does not send `fastMode: true` unasked.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(command(
+        "cmd-haiku",
+        CommandBody::SetModel {
+            model: "haiku".to_owned(),
+        },
+    ));
+    let (_, clear_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&clear_req, json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    feed(&mut adapter, &[refused(&refresh_req, "init failed")]);
+    adapter.drain_outputs();
+
+    // Switching back to Fable 5.2 must send `model` directly (no `fastMode: false` or `true`).
+    adapter.handle_command(command(
+        "cmd-fable-off",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    assert_eq!(req["request"]["settings"], json!({"model": "fable"}));
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-fable-5-2", Some("high")),
+            fast_reported(false, None),
+        ]
     );
 }
