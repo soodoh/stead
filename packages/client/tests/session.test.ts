@@ -38,6 +38,27 @@ function serverHello(): Frame {
 	});
 }
 
+function expectCleanOpen(outputs: SessionOutput[]): void {
+	expect(outputs).toEqual([
+		{ kind: "connect" },
+		{
+			kind: "send",
+			frame: control({
+				type: "hello",
+				protocol_major: PROTOCOL_MAJOR,
+				build: BUILD,
+				capabilities: [],
+				client_kind: "web",
+				auth: { type: "local" },
+			}),
+		},
+		{
+			kind: "event",
+			event: { type: "connected", environment_id: ENV_ID },
+		},
+	]);
+}
+
 function openSession(session: ClientSession): SessionOutput[] {
 	session.start();
 	session.transportConnected();
@@ -152,8 +173,7 @@ describe("ClientSession (sans-IO core)", () => {
 					},
 				},
 			]);
-			openSession(disconnected);
-			expect(disconnected.drainOutputs()).toEqual([]);
+			expectCleanOpen(openSession(disconnected));
 		}
 
 		// Oversized attachment_upload while disconnected still returns attachment_too_large.
@@ -176,8 +196,7 @@ describe("ClientSession (sans-IO core)", () => {
 				},
 			},
 		]);
-		openSession(session);
-		expect(session.drainOutputs()).toEqual([]);
+		expectCleanOpen(openSession(session));
 	});
 
 	test("counts envelope and length-prefixed kind byte when enforcing frame limit", () => {
@@ -291,7 +310,7 @@ describe("ClientSession (sans-IO core)", () => {
 		).toHaveLength(1);
 
 		// A borderline attachment_upload that fails the loose 1024-byte heuristic yet fits in
-		// MAX_FRAME_LEN is still sent.
+		// MAX_FRAME_LEN is still sent; one byte over MAX_FRAME_LEN returns attachment_too_large.
 		const name = "a".repeat(200);
 		const uploadBaseLen =
 			1 +
@@ -311,6 +330,24 @@ describe("ClientSession (sans-IO core)", () => {
 		});
 		expect(borderline.drainOutputs().map((output) => output.kind)).toEqual([
 			"send",
+		]);
+
+		const overUpload = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(overUpload);
+		const overUploadId = overUpload.request({
+			type: "attachment_upload",
+			name,
+			bytes: "A".repeat(MAX_FRAME_LEN - uploadBaseLen + 1),
+		});
+		expect(overUpload.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "response",
+					request_id: overUploadId,
+					error: { code: "attachment_too_large", message: expect.any(String) },
+				},
+			},
 		]);
 
 		// Non-base64 bytes strings containing escapable characters are still caught in TS.

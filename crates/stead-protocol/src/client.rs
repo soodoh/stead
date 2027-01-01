@@ -59,7 +59,10 @@ use crate::stream::{
     Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
     ThreadLogSnapshotEnd,
 };
-use crate::terminal::{NewTabPosition, TerminalId, TerminalOpenPlacement, TerminalSize};
+use crate::terminal::{
+    NewTabPosition, TerminalId, TerminalInputFile, TerminalOpen, TerminalOpenPlacement,
+    TerminalSize,
+};
 use crate::thread_log::{ContentRef, Entry, Item, Items, ThreadId, fold};
 use crate::{CloseReason, ControlFrame, Ulid, UuidV7};
 
@@ -282,7 +285,9 @@ pub enum ClientEvent {
         /// Why, and what the user can do about it, in words for them.
         reason: String,
     },
-    /// The server answered a request made through [`ClientSession::request`].
+    /// The server answered a request made through [`ClientSession::request`], or the session
+    /// refused it locally because its encoded frame would exceed
+    /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN).
     Response {
         /// The request.
         request_id: RequestId,
@@ -1512,8 +1517,8 @@ fn request_size_bounds(body: &RequestBody) -> Option<(usize, usize)> {
         RequestBody::ThreadSend {
             thread_id,
             text,
+            follow_up: _,
             attachments,
-            ..
         }
         | RequestBody::ThreadInterruptAndSend {
             thread_id,
@@ -1567,35 +1572,48 @@ fn request_size_bounds(body: &RequestBody) -> Option<(usize, usize)> {
             Some((text.len(), upper))
         }
         RequestBody::TerminalOpen(open) => {
-            let placement_upper = match &open.placement {
+            let TerminalOpen {
+                project_id,
+                thread_id,
+                cwd,
+                command,
+                on_exit: _,
+                input_file,
+                ephemeral: _,
+                placement,
+            } = open.as_ref();
+            let placement_upper = match placement {
                 None | Some(TerminalOpenPlacement::ConversationPane) => 0,
                 Some(TerminalOpenPlacement::NewTab { position }) => match position {
                     NewTabPosition::AfterConversation | NewTabPosition::End => 0,
                     NewTabPosition::After { tab_id } => escaped_upper_bound(tab_id.as_str()),
                 },
-                Some(TerminalOpenPlacement::Split { terminal_id, .. }) => {
-                    escaped_upper_bound(terminal_id.as_str())
-                }
+                Some(TerminalOpenPlacement::Split {
+                    terminal_id,
+                    direction: _,
+                }) => escaped_upper_bound(terminal_id.as_str()),
             };
-            let input_lower = open
-                .input_file
-                .as_ref()
-                .map_or(0, |file| base64_len(&file.bytes));
-            let input_upper = open.input_file.as_ref().map_or(0, |file| {
-                escaped_upper_bound(&file.name).saturating_add(base64_len(&file.bytes))
-            });
-            let lower = open
-                .cwd
+            let (input_lower, input_upper) =
+                input_file
+                    .as_ref()
+                    .map_or((0, 0), |TerminalInputFile { name, bytes }| {
+                        let bytes_len = base64_len(bytes);
+                        (
+                            bytes_len,
+                            escaped_upper_bound(name).saturating_add(bytes_len),
+                        )
+                    });
+            let lower = cwd
                 .as_deref()
                 .map_or(0, str::len)
-                .saturating_add(open.command.as_deref().map_or(0, str::len))
+                .saturating_add(command.as_deref().map_or(0, str::len))
                 .saturating_add(input_lower);
-            let upper = opt_escaped_upper_bound(open.project_id.as_ref().map(|id| id.as_str()))
+            let upper = opt_escaped_upper_bound(project_id.as_ref().map(|id| id.as_str()))
                 .saturating_add(opt_escaped_upper_bound(
-                    open.thread_id.as_ref().map(|id| id.as_str()),
+                    thread_id.as_ref().map(|id| id.as_str()),
                 ))
-                .saturating_add(opt_escaped_upper_bound(open.cwd.as_deref()))
-                .saturating_add(opt_escaped_upper_bound(open.command.as_deref()))
+                .saturating_add(opt_escaped_upper_bound(cwd.as_deref()))
+                .saturating_add(opt_escaped_upper_bound(command.as_deref()))
                 .saturating_add(input_upper)
                 .saturating_add(placement_upper);
             Some((lower, upper))

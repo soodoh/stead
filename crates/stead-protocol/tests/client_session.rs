@@ -110,6 +110,19 @@ fn assert_request_too_large(outputs: &[Output], expected_id: stead_protocol::cli
     );
 }
 
+fn assert_clean_handshake(outputs: &[Output], context: &str) {
+    assert!(
+        matches!(
+            outputs,
+            [
+                Output::Send(Frame::Control(ControlFrame::Hello(_))),
+                Output::Event(ClientEvent::Connected { .. }),
+            ]
+        ),
+        "{context}: expected only Hello and Connected, got {outputs:?}"
+    );
+}
+
 #[test]
 fn oversized_non_attachment_requests_are_refused_without_tracking_or_sending() {
     let bodies = [
@@ -136,15 +149,19 @@ fn oversized_non_attachment_requests_are_refused_without_tracking_or_sending() {
         let refused = session.request(body.clone(), None);
         assert_request_too_large(&drain(&mut session), refused);
         session.disconnected();
-        connect(&mut session);
-        assert_eq!(drain(&mut session), [], "body {index} connected reconnect");
+        assert_eq!(
+            drain(&mut session),
+            [Output::Event(ClientEvent::Disconnected)]
+        );
+        let outputs = connect(&mut session);
+        assert_clean_handshake(&outputs, &format!("body {index} connected reconnect"));
 
         // Disconnected: refused immediately, nothing sent when connecting.
         let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
         let refused = session.request(body, None);
         assert_request_too_large(&drain(&mut session), refused);
-        connect(&mut session);
-        assert_eq!(drain(&mut session), [], "body {index} disconnected connect");
+        let outputs = connect(&mut session);
+        assert_clean_handshake(&outputs, &format!("body {index} disconnected connect"));
     }
 
     // Oversized attachment_upload while disconnected still returns attachment_too_large.
@@ -167,8 +184,8 @@ fn oversized_non_attachment_requests_are_refused_without_tracking_or_sending() {
         ),
         "{outputs:?}"
     );
-    connect(&mut session);
-    assert_eq!(drain(&mut session), []);
+    let outputs = connect(&mut session);
+    assert_clean_handshake(&outputs, "attachment_upload disconnected connect");
 }
 
 #[test]
@@ -256,16 +273,51 @@ fn request_frame_limit_counts_envelope_and_kind_byte_exactly() {
         },
     );
     let raw_bytes_len = (MAX_FRAME_LEN - base_upload) / 4 * 3;
-    let fitting_upload = RequestBody::AttachmentUpload {
-        name: "a".repeat(200),
-        bytes: vec![0; raw_bytes_len],
-    };
+    let exact_name_len = 200
+        + (MAX_FRAME_LEN
+            - frame_len_with_kind_byte(
+                1,
+                None,
+                RequestBody::AttachmentUpload {
+                    name: "a".repeat(200),
+                    bytes: vec![0; raw_bytes_len],
+                },
+            ));
     let mut session = open_session();
-    session.request(fitting_upload, None);
+    session.request(
+        RequestBody::AttachmentUpload {
+            name: "a".repeat(exact_name_len),
+            bytes: vec![0; raw_bytes_len],
+        },
+        None,
+    );
     let outputs = drain(&mut session);
     assert!(
         matches!(outputs.as_slice(), [Output::Send(_)]),
         "borderline attachment_upload that fits should be sent"
+    );
+
+    let mut session = open_session();
+    let refused = session.request(
+        RequestBody::AttachmentUpload {
+            name: "a".repeat(exact_name_len + 1),
+            bytes: vec![0; raw_bytes_len],
+        },
+        None,
+    );
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [Output::Event(ClientEvent::Response {
+                request_id,
+                outcome: Outcome::Error(RequestError {
+                    code: ErrorCode::AttachmentTooLarge,
+                    ..
+                }),
+            })] if *request_id == refused
+        ),
+        "attachment_upload one byte over MAX_FRAME_LEN should return AttachmentTooLarge"
     );
 }
 
@@ -365,11 +417,11 @@ fn open_session() -> ClientSession {
     session
 }
 
-fn connect(session: &mut ClientSession) {
+fn connect(session: &mut ClientSession) -> Vec<Output> {
     session.connected();
     session.handle_frame(server_hello());
     session.handle_frame(Frame::Control(ControlFrame::Welcome { device_id: None }));
-    drain(session);
+    drain(session)
 }
 
 /// Feeds the session one control frame, and returns the events it emits for it.
