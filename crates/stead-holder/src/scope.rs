@@ -477,6 +477,7 @@ mod tests {
             runtime_dir: std::path::PathBuf,
             calls: Arc<Mutex<Vec<TransientCall>>>,
             stop: Arc<AtomicBool>,
+            streams: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
             thread: Option<thread::JoinHandle<()>>,
         }
 
@@ -497,14 +498,19 @@ mod tests {
 
                 let calls = Arc::new(Mutex::new(Vec::new()));
                 let stop = Arc::new(AtomicBool::new(false));
+                let streams = Arc::new(Mutex::new(Vec::new()));
                 let thread_calls = Arc::clone(&calls);
                 let thread_stop = Arc::clone(&stop);
+                let thread_streams = Arc::clone(&streams);
                 let thread = thread::spawn(move || {
                     let mut conn_threads = Vec::new();
                     while !thread_stop.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(false);
+                                if let Ok(handle) = stream.try_clone() {
+                                    thread_streams.lock().unwrap().push(handle);
+                                }
                                 let mode = mode.clone();
                                 let calls = Arc::clone(&thread_calls);
                                 let stop_conn = Arc::clone(&thread_stop);
@@ -550,6 +556,7 @@ mod tests {
                     runtime_dir,
                     calls,
                     stop,
+                    streams,
                     thread: Some(thread),
                 }
             }
@@ -558,6 +565,9 @@ mod tests {
         impl Drop for FakeUserManager {
             fn drop(&mut self) {
                 self.stop.store(true, Ordering::SeqCst);
+                for stream in self.streams.lock().unwrap().drain(..) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
                 if let Some(thread) = self.thread.take() {
                     let _ = thread.join();
                 }

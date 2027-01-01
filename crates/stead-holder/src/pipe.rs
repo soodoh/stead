@@ -357,14 +357,16 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
         drop(ready_tx);
         reap_child(first_pid);
 
-        let mut pid_file = fs::File::from(pid_rx);
-        let mut pid_buf = String::new();
-        pid_file.read_to_string(&mut pid_buf)?;
-        let grandchild_pid: u32 = match pid_buf.trim().parse() {
-            Ok(pid) => pid,
-            Err(_) => {
-                drop(go_tx);
-                return Err(read_startup_error(ready_rx));
+        let grandchild_pid: u32 = {
+            let mut pid_file = fs::File::from(pid_rx);
+            let mut pid_buf = String::new();
+            pid_file.read_to_string(&mut pid_buf)?;
+            match pid_buf.trim().parse() {
+                Ok(pid) => pid,
+                Err(_) => {
+                    drop(go_tx);
+                    return Err(read_startup_error(ready_rx));
+                }
             }
         };
 
@@ -381,9 +383,6 @@ pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldErro
             let pid: u32 = pid_str
                 .parse()
                 .map_err(|_| HoldError::Startup(format!("invalid holder pid: {pid_str:?}")))?;
-            if let Some(warning) = &outcome.warning {
-                eprintln!("steady hold: warning: {warning}");
-            }
             return Ok(HoldStarted {
                 pid,
                 socket: config.paths.socket,

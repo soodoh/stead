@@ -380,20 +380,7 @@ jobs:
 
       - name: Start systemd user manager
         if: runner.os == 'Linux'
-        run: |
-          uid="$(id -u)"
-          if [ ! -S "/run/user/${uid}/systemd/private" ]; then
-            sudo loginctl enable-linger "$USER"
-            sudo systemctl start "user@${uid}.service"
-            for _ in $(seq 1 50); do
-              [ -S "/run/user/${uid}/systemd/private" ] &&
-                env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null 2>&1 &&
-                break
-              sleep 0.1
-            done
-          fi
-          test -S "/run/user/${uid}/systemd/private"
-          env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null
+        run: bash scripts/start-systemd-user.sh
 
       # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
       - name: Run tests
@@ -433,20 +420,7 @@ jobs:
           save-if: false
 
       - name: Start systemd user manager
-        run: |
-          uid="$(id -u)"
-          if [ ! -S "/run/user/${uid}/systemd/private" ]; then
-            sudo loginctl enable-linger "$USER"
-            sudo systemctl start "user@${uid}.service"
-            for _ in $(seq 1 50); do
-              [ -S "/run/user/${uid}/systemd/private" ] &&
-                env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null 2>&1 &&
-                break
-              sleep 0.1
-            done
-          fi
-          test -S "/run/user/${uid}/systemd/private"
-          env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null
+        run: bash scripts/start-systemd-user.sh
 
       - name: Stress-run changed tests
         env:
@@ -478,20 +452,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Start systemd user manager
-        run: |
-          uid="$(id -u)"
-          if [ ! -S "/run/user/${uid}/systemd/private" ]; then
-            sudo loginctl enable-linger "$USER"
-            sudo systemctl start "user@${uid}.service"
-            for _ in $(seq 1 50); do
-              [ -S "/run/user/${uid}/systemd/private" ] &&
-                env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null 2>&1 &&
-                break
-              sleep 0.1
-            done
-          fi
-          test -S "/run/user/${uid}/systemd/private"
-          env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/${uid}" systemctl --user show-environment >/dev/null
+        run: bash scripts/start-systemd-user.sh
 
       # cargo nextest against musl, with Zig as the C compiler. See mise.toml.
       - name: Run tests

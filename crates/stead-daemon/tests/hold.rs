@@ -337,6 +337,7 @@ mod systemd_scope {
         runtime_dir: PathBuf,
         calls: Arc<Mutex<Vec<RecordedScopeCall>>>,
         stop: Arc<AtomicBool>,
+        streams: Arc<Mutex<Vec<UnixStream>>>,
         thread: Option<thread::JoinHandle<()>>,
     }
 
@@ -351,14 +352,19 @@ mod systemd_scope {
 
             let calls = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
+            let streams = Arc::new(Mutex::new(Vec::new()));
             let thread_calls = Arc::clone(&calls);
             let thread_stop = Arc::clone(&stop);
+            let thread_streams = Arc::clone(&streams);
             let thread = thread::spawn(move || {
                 let mut conn_threads = Vec::new();
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(false);
+                            if let Ok(handle) = stream.try_clone() {
+                                thread_streams.lock().unwrap().push(handle);
+                            }
                             let behavior = behavior.clone();
                             let calls = Arc::clone(&thread_calls);
                             let stop_conn = Arc::clone(&thread_stop);
@@ -404,6 +410,7 @@ mod systemd_scope {
                 runtime_dir,
                 calls,
                 stop,
+                streams,
                 thread: Some(thread),
             }
         }
@@ -412,6 +419,9 @@ mod systemd_scope {
     impl Drop for FakeUserManager {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
+            for stream in self.streams.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
