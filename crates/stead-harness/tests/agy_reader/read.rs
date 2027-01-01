@@ -182,3 +182,46 @@ fn an_anchor_the_conversation_does_not_hold_is_not_found() {
         );
     }
 }
+
+#[test]
+fn strips_trailing_stead_instructions_from_user_messages() {
+    let home = Home::empty();
+    let wrapped =
+        stead_harness::instructions::wrap_prompt_block(&stead_harness::instructions::build());
+    let quoted = format!("Check this:\n\n{wrapped}\n\nThoughts?");
+    home.write_transcript(
+        MAIN,
+        &[
+            serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:00Z",
+                "content": format!("<USER_REQUEST>\nFix it\n\n{wrapped}\n</USER_REQUEST>")
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-20T18:00:05Z",
+                "content": format!("<USER_REQUEST>\n{quoted}\n</USER_REQUEST>")
+            }),
+        ],
+    );
+    let messages: Vec<_> = read(&home, MAIN, None)
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![
+            vec![stead_harness::ContentBlock::text("Fix it")],
+            vec![stead_harness::ContentBlock::text(quoted)],
+        ]
+    );
+}

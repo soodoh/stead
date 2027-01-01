@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::events::{OpenTurn, open_turn_at_compaction};
 use crate::command::{Attachment, ContentBlock};
 use crate::event::TurnOutcome;
+use crate::instructions;
 use crate::reader::{FlagReason, ReaderError};
 use crate::sqlite;
 
@@ -2404,8 +2405,9 @@ fn wire_type(value: &Value) -> Option<String> {
 /// The blocks of a user message: its text, and its files as opencode keeps them.
 fn content(text: String, files: Vec<Value>) -> Body {
     let mut content = Vec::new();
-    if !text.is_empty() {
-        content.push(ContentBlock::text(text));
+    let stripped = instructions::strip_prompt_block_str(&text);
+    if !stripped.is_empty() {
+        content.push(ContentBlock::text(stripped));
     }
     for file in files {
         let attachment = match file["mime"].as_str().map(str::to_owned) {

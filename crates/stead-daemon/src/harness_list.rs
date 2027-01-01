@@ -83,8 +83,11 @@ pub fn list(
                         configured: profiles.is_configured(&profile.slug),
                         enabled: profile.settings.enabled,
                         binary: binary(lookup),
-                        // Stead's instructions come with #498.
-                        instructions: None,
+                        instructions: profile
+                            .settings
+                            .instructions
+                            .stead
+                            .then(stead_harness::instructions::build),
                     })
                     .collect(),
             }

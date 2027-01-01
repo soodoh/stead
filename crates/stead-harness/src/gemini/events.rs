@@ -12,6 +12,7 @@ use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, TurnCause, TurnOutcome,
 };
+use crate::instructions;
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
@@ -752,7 +753,7 @@ fn continues(message: &Value, prompt: Option<&Value>) -> bool {
 
 /// What the user sent, or nothing for a message that Gemini CLI wrote itself.
 fn user_content(message: &Value) -> Vec<ContentBlock> {
-    parts(shown(message))
+    let mut content: Vec<ContentBlock> = parts(shown(message))
         .into_iter()
         .filter_map(|part| {
             if let Some(text) = part["text"].as_str() {
@@ -767,14 +768,19 @@ fn user_content(message: &Value) -> Vec<ContentBlock> {
             };
             Some(ContentBlock::attachment(block))
         })
-        .collect()
+        .collect();
+    instructions::strip_prompt_block(&mut content);
+    content
 }
 
 /// The text of a session's first user message.
 fn prompt(chat: &Chat) -> Option<String> {
     chat.messages()
         .filter(|message| message["type"] == "user")
-        .map(|message| text(&message["content"]))
+        .map(|message| {
+            let raw = text(&message["content"]);
+            instructions::strip_prompt_block_str(&raw).to_owned()
+        })
         .find(|text| !text.is_empty())
 }
 

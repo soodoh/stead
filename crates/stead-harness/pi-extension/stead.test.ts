@@ -952,3 +952,80 @@ test("reports mcp_rejected when registerMcpServer is missing or throws", async (
 		{ type: "fast_mode", available: false, enabled: false },
 	]);
 });
+
+// --- Stead instructions section -----------------------------------------------------------
+
+test("adds stead section via systemPromptOptions.sections without returning systemPrompt", async () => {
+	const text = "# Stead\n\nYou are running in Stead.";
+	const pi = start(new Session("s1"), "rpc", {
+		flags: { "stead-instructions": text },
+	});
+	expect(pi.flags.get("stead-instructions")).toEqual({
+		description: "Stead's instructions section text (used by Stead)",
+		type: "string",
+	});
+	await pi.emit("session_start");
+
+	const event = {
+		type: "before_agent_start",
+		prompt: "hello",
+		systemPrompt: "base prompt",
+		systemPromptOptions: {
+			sections: { addendum: "Profile --append-system-prompt text" } as Record<
+				string,
+				string
+			>,
+		},
+	};
+	const returned = await pi.emitResult("before_agent_start", event);
+	expect(returned).toBeUndefined();
+	expect(event.systemPrompt).toBe("base prompt");
+	expect(event.systemPromptOptions.sections).toEqual({
+		addendum: "Profile --append-system-prompt text",
+		stead: text,
+	});
+
+	// Turning the flag off stops adding the section on the next session_start.
+	pi.setFlag("stead-instructions", "");
+	await pi.emit("session_start");
+	const second = {
+		type: "before_agent_start",
+		prompt: "hi",
+		systemPrompt: "base prompt",
+		systemPromptOptions: {
+			sections: { addendum: "Profile text" } as Record<string, string>,
+		},
+	};
+	expect(await pi.emitResult("before_agent_start", second)).toBeUndefined();
+	expect(second.systemPromptOptions.sections).toEqual({
+		addendum: "Profile text",
+	});
+});
+
+test("other modes and unset flag leave before_agent_start untouched", async () => {
+	for (const mode of ["tui", "json", "print"] as const) {
+		const pi = start(new Session("s1"), mode, {
+			flags: { "stead-instructions": "# Stead" },
+		});
+		await pi.emit("session_start");
+		const event = {
+			type: "before_agent_start",
+			prompt: "hi",
+			systemPrompt: "base",
+			systemPromptOptions: { sections: {} as Record<string, string> },
+		};
+		expect(await pi.emitResult("before_agent_start", event)).toBeUndefined();
+		expect(event.systemPromptOptions.sections).toEqual({});
+	}
+
+	const unset = start(new Session("s1"), "rpc");
+	await unset.emit("session_start");
+	const event = {
+		type: "before_agent_start",
+		prompt: "hi",
+		systemPrompt: "base",
+		systemPromptOptions: { sections: {} as Record<string, string> },
+	};
+	expect(await unset.emitResult("before_agent_start", event)).toBeUndefined();
+	expect(event.systemPromptOptions.sections).toEqual({});
+});

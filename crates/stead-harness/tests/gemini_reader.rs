@@ -3156,3 +3156,35 @@ fn a_file_that_names_no_session_says_so_once() {
         })
     );
 }
+
+#[test]
+fn strips_trailing_stead_instructions_from_user_messages() {
+    let wrapped =
+        stead_harness::instructions::wrap_prompt_block(&stead_harness::instructions::build());
+    let home = Home::new();
+    let msg = json!({
+        "id": "1",
+        "timestamp": "2026-12-23T10:00:01.000Z",
+        "type": "user",
+        "content": [
+            { "text": "Hello Gemini" },
+            { "text": wrapped },
+        ],
+    });
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[header("a"), msg, gemini("2", "ok")],
+    );
+    let messages: Vec<_> = home
+        .read("a")
+        .into_iter()
+        .filter_map(|ev| match ev.event.kind {
+            EventKind::UserMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![vec![stead_harness::ContentBlock::text("Hello Gemini")]]
+    );
+}

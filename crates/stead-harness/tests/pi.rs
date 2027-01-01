@@ -104,6 +104,69 @@ fn a_launch_applies_the_profile_without_letting_it_override_the_wire() {
 }
 
 #[test]
+fn headless_launch_passes_stead_instructions_and_keeps_profile_append_system_prompt() {
+    let stead = stead_harness::instructions::build();
+    let mut req = request(new_session()).with_instructions(stead.clone());
+    req.profile.extra_args = vec![
+        "--append-system-prompt".to_owned(),
+        "Profile prompt".to_owned(),
+    ];
+    let spec = PiAdapter::new(new_session())
+        .headless_launch_spec(&req)
+        .unwrap();
+    let pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--stead-instructions")
+        .expect("passes --stead-instructions");
+    assert_eq!(spec.args[pos + 1], stead);
+    // Profile's own `--append-system-prompt` stays untouched.
+    let profile_pos = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .expect("keeps profile --append-system-prompt");
+    assert_eq!(spec.args[profile_pos + 1], "Profile prompt");
+
+    // Without instructions, the flag is omitted.
+    let off = PiAdapter::new(new_session())
+        .headless_launch_spec(&request(new_session()))
+        .unwrap();
+    assert!(!off.args.iter().any(|arg| arg == "--stead-instructions"));
+
+    // Sign-in, one-shot, and probe never pass `--stead-instructions`.
+    let sign_in = PiAdapter::new(new_session())
+        .sign_in_launch_spec(&SignInLaunchRequest {
+            cwd: "/work".into(),
+            profile: LaunchProfile::default(),
+        })
+        .unwrap();
+    assert!(!sign_in.args.iter().any(|arg| arg == "--stead-instructions"));
+    let one_shot_spec = PiAdapter::new(new_session())
+        .one_shot_launch_spec(&one_shot("hi"))
+        .unwrap();
+    assert!(
+        !one_shot_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--stead-instructions")
+    );
+    let probe_spec = PiAdapter::new(new_session())
+        .probe_launch_spec(&ProbeLaunchRequest {
+            cwd: "/tmp".into(),
+            probe: ProbeKind::Models,
+            profile: LaunchProfile::default(),
+        })
+        .unwrap();
+    assert!(
+        !probe_spec
+            .args
+            .iter()
+            .any(|arg| arg == "--stead-instructions")
+    );
+}
+
+#[test]
 fn a_launch_needs_steadys_state_directory_and_the_adapters_own_session() {
     let adapter = PiAdapter::new(new_session());
     let mut no_state_dir = request(new_session());

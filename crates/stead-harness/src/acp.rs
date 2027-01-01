@@ -47,6 +47,7 @@ mod v1;
 mod v2;
 mod wire;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -67,6 +68,7 @@ use crate::event::{
     Event, EventKind, HarnessCommand, NativeSessionId, NoticeLevel, SubagentScope, SwitchCause,
     ToolCallId, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
+use crate::instructions;
 use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, McpServerSpec,
     OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
@@ -82,8 +84,8 @@ use subagents::{Activity, SubagentPatch, Subagents};
 use transcript::{AnchorMode, CallSummary, Transcript};
 use usage::{Meter, TokenUsage};
 use wire::{
-    Agent, Background, Change, Opened, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Subject,
-    Update, Work,
+    Agent, Background, Change, OpenInstructions, Opened, Outgoing, PromptAnswer, Protocol, Reopen,
+    Setup, Subject, Update, Work,
 };
 
 /// Which Harness-specific rules [`AcpAdapter`] applies on top of generic ACP.
@@ -211,7 +213,51 @@ pub struct AcpAdapter {
     /// the session starts.
     #[serde(default)]
     pending_mcp_rejection: Option<(String, String)>,
+    /// Stead's fixed instructions text for this process, if enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
+    /// Delivery state for prompt-borne `<stead_instructions>` on agents without native
+    /// `Capability::SystemPrompt`.
+    #[serde(default, skip_serializing_if = "PromptInstructionsState::is_empty")]
+    prompt_instructions: PromptInstructionsState,
+    /// Compaction ids already reported for this session, so repeated `Completed` updates emit
+    /// [`EventKind::Compacted`] once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    completed_compactions: BTreeSet<String>,
     outputs: VecDeque<AdapterOutput>,
+}
+
+/// Tracks prompt-borne `<stead_instructions>` delivery on ACP agents without native
+/// `Capability::SystemPrompt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct PromptInstructionsState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_message_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    delivered_in_this_process: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_flight_command: Option<CommandId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_flight_fingerprint: Option<String>,
+}
+
+impl PromptInstructionsState {
+    fn is_empty(&self) -> bool {
+        self.delivered_fingerprint.is_none()
+            && self.delivered_message_id.is_none()
+            && !self.delivered_in_this_process
+            && self.in_flight_command.is_none()
+            && self.in_flight_fingerprint.is_none()
+    }
+
+    fn clear_delivered(&mut self) {
+        self.delivered_fingerprint = None;
+        self.delivered_message_id = None;
+        self.delivered_in_this_process = false;
+    }
 }
 
 /// The session that another one starts from.
@@ -415,9 +461,16 @@ impl AcpAdapter {
             mcp_server: None,
             mcp_rejected_reported: false,
             pending_mcp_rejection: None,
+            instructions: None,
+            prompt_instructions: PromptInstructionsState::default(),
+            completed_compactions: BTreeSet::new(),
             outputs: VecDeque::new(),
         };
-        adapter.request(initial_protocol.initialize(), Request::Initialize);
+        let request_compaction = flavor == Flavor::Generic;
+        adapter.request(
+            initial_protocol.initialize(request_compaction),
+            Request::Initialize,
+        );
         Ok(adapter)
     }
 
@@ -501,6 +554,34 @@ impl AcpAdapter {
     #[must_use]
     pub fn with_mcp_server(mut self, mcp_server: McpServerSpec) -> Self {
         self.mcp_server = Some(mcp_server);
+        self
+    }
+
+    /// Configures Stead's fixed instructions text for this process.
+    ///
+    /// Sent natively on `session/new`, `session/load`, `session/resume`, and `session/fork` when
+    /// the agent advertises support (`_meta.antigravity.systemPrompt.append` on agy, or
+    /// `systemPrompt` on generic ACP), and otherwise appended as a `<stead_instructions>` prompt
+    /// block on the first ordinary user message and after compactions, rewinds before it, or text
+    /// changes.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        let text = instructions.into();
+        self.instructions = (!text.is_empty()).then_some(text);
+        self
+    }
+
+    /// Seeds prompt-borne instructions already delivered in an earlier process of this Harness
+    /// session so resuming does not send them again unless the text changed, compacted, or rewound.
+    #[must_use]
+    pub fn with_prompt_instructions_delivered(
+        mut self,
+        fingerprint: impl Into<String>,
+        message_id: Option<String>,
+    ) -> Self {
+        self.prompt_instructions.delivered_fingerprint = Some(fingerprint.into());
+        self.prompt_instructions.delivered_message_id = message_id;
+        self.prompt_instructions.delivered_in_this_process = false;
         self
     }
 
@@ -982,7 +1063,11 @@ impl AcpAdapter {
                     // An older agent may answer an offer it doesn't understand with anything.
                     Err(_) if self.protocol == Protocol::V2 => {
                         self.protocol = Protocol::V1;
-                        self.request(Protocol::V1.initialize(), Request::Initialize);
+                        let request_compaction = self.flavor == Flavor::Generic;
+                        self.request(
+                            Protocol::V1.initialize(request_compaction),
+                            Request::Initialize,
+                        );
                     }
                     Err(error) => self.fail(format!("can't be driven: {error}")),
                 }
@@ -1208,6 +1293,20 @@ impl AcpAdapter {
         Some(spec.clone())
     }
 
+    /// Native system-prompt append instructions to include on session open, when enabled and
+    /// advertised by the agent.
+    fn open_instructions(&self) -> Option<OpenInstructions<'_>> {
+        let text = self
+            .instructions
+            .as_deref()
+            .filter(|text| !text.is_empty())?;
+        match self.flavor {
+            Flavor::Agy if self.agent.takes_agy_instructions => Some(OpenInstructions::Agy(text)),
+            Flavor::Generic if self.agent.takes_instructions => Some(OpenInstructions::Acp(text)),
+            _ => None,
+        }
+    }
+
     fn open_session(&mut self) {
         if let Some(fork) = &self.fork {
             if !self.agent.forks {
@@ -1222,7 +1321,7 @@ impl AcpAdapter {
             }
             let replay = self
                 .protocol
-                .open(&self.cwd, &Setup::Replayed(&fork.parent), None);
+                .open(&self.cwd, &Setup::Replayed(&fork.parent), None, None);
             self.phase = Phase::FindingForkPoint;
             self.cursors = Cursors::of_a_replay();
             return self.request(replay, Request::ReplayParent);
@@ -1238,7 +1337,9 @@ impl AcpAdapter {
             (Some(_), None) => return self.fail("can't resume a session".to_owned()),
         };
         let replays = matches!(setup, Setup::Existing(_, Reopen::Load));
-        let open = self.protocol.open(&self.cwd, &setup, mcp);
+        let open = self
+            .protocol
+            .open(&self.cwd, &setup, mcp, self.open_instructions());
         self.phase = Phase::Opening { replays };
         self.request(
             open,
@@ -1266,7 +1367,9 @@ impl AcpAdapter {
     fn open_fork_with(&mut self, cursor: Option<&str>, mcp: Option<&McpServerSpec>) {
         if let Some(fork) = &self.fork {
             let setup = Setup::Fork(&fork.parent, cursor);
-            let open = self.protocol.open(&self.cwd, &setup, mcp);
+            let open = self
+                .protocol
+                .open(&self.cwd, &setup, mcp, self.open_instructions());
             // The new session has cursors of its own.
             self.cursors = Cursors::default();
             self.phase = Phase::Opening { replays: false };
@@ -1536,23 +1639,85 @@ impl AcpAdapter {
         self.notice(NoticeLevel::Warning, text);
     }
 
+    /// Appends `<stead_instructions>…</stead_instructions>` as a separate trailing block when this
+    /// ACP agent lacks native system-prompt support, the instructions are enabled and not yet
+    /// delivered with the same fingerprint, and the prompt does not start with a slash command.
+    fn prepare_prompt_content<'a>(
+        &self,
+        content: &'a [ContentBlock],
+    ) -> (Cow<'a, [ContentBlock]>, Option<String>) {
+        if self.open_instructions().is_some() {
+            return (Cow::Borrowed(content), None);
+        }
+        let Some(text) = self.instructions.as_deref().filter(|text| !text.is_empty()) else {
+            return (Cow::Borrowed(content), None);
+        };
+        if instructions::is_slash_command(content) {
+            return (Cow::Borrowed(content), None);
+        }
+        let fingerprint = instructions::fingerprint(Some(text));
+        if self.prompt_instructions.delivered_fingerprint.as_deref() == Some(fingerprint.as_str())
+            || self.prompt_instructions.in_flight_fingerprint.as_deref()
+                == Some(fingerprint.as_str())
+        {
+            return (Cow::Borrowed(content), None);
+        }
+        let mut wire = Vec::with_capacity(content.len() + 1);
+        wire.extend_from_slice(content);
+        wire.push(ContentBlock::text(instructions::wrap_prompt_block(text)));
+        (Cow::Owned(wire), Some(fingerprint))
+    }
+
+    fn confirm_prompt_instructions(&mut self, command_id: &CommandId, message_id: Option<&str>) {
+        if self.prompt_instructions.in_flight_command.as_ref() != Some(command_id) {
+            return;
+        }
+        self.prompt_instructions.in_flight_command = None;
+        let Some(fingerprint) = self.prompt_instructions.in_flight_fingerprint.take() else {
+            return;
+        };
+        self.prompt_instructions.delivered_fingerprint = Some(fingerprint.clone());
+        self.prompt_instructions.delivered_message_id = message_id.map(str::to_owned);
+        self.prompt_instructions.delivered_in_this_process = true;
+        let mut event = Event::new(EventKind::PromptInstructionsDelivered {
+            command_id: command_id.clone(),
+            fingerprint,
+        });
+        if let Some(id) = message_id {
+            event = event.with_anchor(Anchor::acp_message_id(id));
+        }
+        self.emit(event);
+    }
+
+    fn rollback_prompt_instructions(&mut self, command_id: &CommandId) {
+        if self.prompt_instructions.in_flight_command.as_ref() == Some(command_id) {
+            self.prompt_instructions.in_flight_command = None;
+            self.prompt_instructions.in_flight_fingerprint = None;
+        }
+    }
+
     /// Sends a user message.
     fn prompt(&mut self, command_id: CommandId, content: Vec<ContentBlock>) {
         let Some(session_id) = &self.session_id else {
             return;
         };
         let allowed = self.agent.takes;
+        let (wire_content, pending_fp) = self.prepare_prompt_content(&content);
+        let message = self
+            .protocol
+            .prompt(session_id, &command_id, &wire_content, allowed);
         let prompt = Prompt {
             command_id: command_id.clone(),
             content,
             starts_turn: !self.turn_active,
         };
-        let message = self
-            .protocol
-            .prompt(session_id, &command_id, &prompt.content, allowed);
         match message {
             Ok(message) => {
                 self.is_cancelled = false;
+                if let Some(fingerprint) = pending_fp {
+                    self.prompt_instructions.in_flight_command = Some(command_id.clone());
+                    self.prompt_instructions.in_flight_fingerprint = Some(fingerprint);
+                }
                 self.in_flight.push(prompt);
                 self.open_prompts.push(command_id.clone());
                 let request = Request::Prompt {
@@ -1636,6 +1801,7 @@ impl AcpAdapter {
                 self.cursors
                     .name_prompt(command_id.as_str(), Some(message_id.clone()));
                 self.report_capabilities();
+                self.confirm_prompt_instructions(command_id, Some(&message_id));
                 if let Some(prompt) = unreported {
                     self.report_prompt(prompt, Some(&message_id));
                 }
@@ -1649,6 +1815,11 @@ impl AcpAdapter {
                         self.start_turn();
                     }
                     if let Some(prompt) = unreported {
+                        if outcome == TurnOutcome::Completed {
+                            self.confirm_prompt_instructions(&prompt.command_id, None);
+                        } else {
+                            self.rollback_prompt_instructions(&prompt.command_id);
+                        }
                         self.report_prompt(prompt, None);
                     }
                     if let Some(usage) = usage {
@@ -1677,6 +1848,7 @@ impl AcpAdapter {
             }
             (PromptAnswer::Refused(outcome), protocol) => {
                 self.cursors.name_prompt(command_id.as_str(), None);
+                self.rollback_prompt_instructions(command_id);
                 let refused_interrupted = self.interrupted || outcome == TurnOutcome::Interrupted;
                 match unreported {
                     // The agent did nothing about it, so a running Turn is another prompt's.
@@ -1733,6 +1905,11 @@ impl AcpAdapter {
             self.start_turn();
         }
         if let Some(prompt) = unreported {
+            if outcome == TurnOutcome::Completed {
+                self.confirm_prompt_instructions(&prompt.command_id, None);
+            } else {
+                self.rollback_prompt_instructions(&prompt.command_id);
+            }
             self.report_prompt(prompt, None);
         }
         self.finish_turn(Ending::unspecified(outcome, usage));
@@ -2102,7 +2279,20 @@ impl AcpAdapter {
             }
             Update::Rewound { cursor_id } => {
                 self.transcribe(Transcript::close_text);
-                self.cursors.rewound_to(&cursor_id);
+                let known_cursor = self.cursors.rewound_to(&cursor_id);
+                if self.prompt_instructions.delivered_fingerprint.is_some() {
+                    let kept = if self.prompt_instructions.delivered_in_this_process {
+                        self.prompt_instructions
+                            .delivered_message_id
+                            .as_deref()
+                            .is_some_and(|id| self.cursors.contains_user_message(id))
+                    } else {
+                        known_cursor
+                    };
+                    if !kept {
+                        self.prompt_instructions.clear_delivered();
+                    }
+                }
                 let is_ours = |request: &Request| matches!(request, Request::Rewind);
                 if !self.connection.is_waiting_for(is_ours) {
                     let text = format!(
@@ -2114,6 +2304,12 @@ impl AcpAdapter {
                 }
                 self.report_capabilities();
             }
+            Update::Compacted { id } => {
+                if self.completed_compactions.insert(id) {
+                    self.prompt_instructions.clear_delivered();
+                    self.emit(Event::new(EventKind::Compacted));
+                }
+            }
             // The others are the same for every session.
             _ => {}
         }
@@ -2124,6 +2320,7 @@ impl AcpAdapter {
         if self.protocol == Protocol::V1 && !self.turn_active && !self.in_flight.is_empty() {
             self.start_turn();
             let prompt = self.in_flight.remove(0);
+            self.confirm_prompt_instructions(&prompt.command_id, None);
             self.report_prompt(prompt, None);
         }
     }
@@ -2170,7 +2367,8 @@ impl AcpAdapter {
         if !self.in_flight.is_empty() {
             return;
         }
-        for message in std::mem::take(&mut self.unmatched) {
+        for mut message in std::mem::take(&mut self.unmatched) {
+            instructions::strip_prompt_block(&mut message.content);
             self.emit(Event {
                 scope: None,
                 anchor: Some(Anchor::acp_message_id(&message.id)),

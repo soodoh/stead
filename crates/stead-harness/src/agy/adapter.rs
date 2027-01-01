@@ -5286,6 +5286,28 @@ impl AgyAdapter {
         self
     }
 
+    /// Configures Stead's fixed instructions text for this process (`_meta.antigravity.systemPrompt.append`
+    /// when advertised, or prompt-borne fallback otherwise).
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.inner = self.inner.with_instructions(instructions);
+        self
+    }
+
+    /// Seeds prompt-borne instructions already delivered in an earlier process of this session
+    /// (used only when agy does not advertise `_meta.antigravity.systemPrompt.append`).
+    #[must_use]
+    pub fn with_prompt_instructions_delivered(
+        mut self,
+        fingerprint: impl Into<String>,
+        message_id: Option<String>,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_prompt_instructions_delivered(fingerprint, message_id);
+        self
+    }
+
     /// Seeds per-conversation step anchors when resuming a session in a new process so
     /// [`poll_child_work`](Self::poll_child_work) only reads events newer than what Steady
     /// already recorded.

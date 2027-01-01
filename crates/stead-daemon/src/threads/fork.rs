@@ -21,7 +21,7 @@ use stead_protocol::thread_log::{
 };
 
 use super::{add_item, fresh_id, index, refuse, unknown_thread};
-use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
+use crate::database::harness_sessions::{self, HarnessSession, PromptInstructions, SessionStart};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, threads};
 use crate::handoff;
@@ -80,6 +80,12 @@ pub fn fork(
 
     let parent_session = harness_sessions::get(tx, parent_id, fork_item.session_index)?;
     let native_plan = plan_native_fork(&parent, parent_session.as_ref(), slice, fork_pos, profiles);
+    let parent_instructions_fp = parent_session
+        .as_ref()
+        .and_then(|session| session.instructions_fingerprint.clone());
+    let parent_prompt_instructions = parent_session
+        .as_ref()
+        .and_then(|session| session.prompt_instructions.clone());
     let inherited_model_options = harness_sessions::current_optional(tx, parent_id)?
         .and_then(|session| session.model_options)
         .or_else(|| parent_session.and_then(|session| session.model_options));
@@ -128,6 +134,11 @@ pub fn fork(
         continuation_key,
         inherited_model_options.as_ref(),
     )?;
+    if native_plan.is_some()
+        && let Some(fingerprint) = parent_instructions_fp.as_deref()
+    {
+        harness_sessions::set_instructions_fingerprint(tx, &thread.id, Some(fingerprint))?;
+    }
 
     add_item(
         tx,
@@ -144,6 +155,7 @@ pub fn fork(
     let keep_anchors = native_plan.is_some();
     let mut open_turn: Option<TurnId> = None;
     let mut last_copied_seq = 0_u64;
+    let mut copied_prompt_instructions: Option<PromptInstructions> = None;
     let mut kept_turn_work: std::collections::BTreeSet<TurnId> = std::collections::BTreeSet::new();
     let mut copied_turn_diffs: std::collections::BTreeSet<TurnId> =
         std::collections::BTreeSet::new();
@@ -189,8 +201,20 @@ pub fn fork(
                 .then(|| orig.anchor.clone())
                 .flatten();
         let (kind, resolution) = settle_copied_item(orig);
+        let copied_id = ItemId::new(fresh_id(now)?.to_string());
+        if keep_anchors
+            && orig.session_index == fork_session_index
+            && let Some(pi) = &parent_prompt_instructions
+            && pi.item_id.as_ref() == Some(&orig.id)
+        {
+            copied_prompt_instructions = Some(PromptInstructions {
+                fingerprint: pi.fingerprint.clone(),
+                item_id: Some(copied_id.clone()),
+                anchor: pi.anchor.clone(),
+            });
+        }
         let copied = Item {
-            id: ItemId::new(fresh_id(now)?.to_string()),
+            id: copied_id,
             // `fold` sets `Item.turn_id` from `Entry.turn_id` and ignores one inside `Create`.
             turn_id: None,
             scope: orig.scope.clone(),
@@ -297,6 +321,9 @@ pub fn fork(
     }
 
     if let Some(plan) = &native_plan {
+        if let Some(delivered) = copied_prompt_instructions.as_ref() {
+            harness_sessions::set_prompt_instructions(tx, &thread.id, Some(delivered))?;
+        }
         if plan.needs_anchor_translation && last_copied_seq > 0 {
             harness_sessions::set_fork_anchor_limit(tx, &thread.id, Some(last_copied_seq))?;
         }
@@ -1040,6 +1067,8 @@ mod tests {
                 pending_rewind: None,
                 fork_anchor_limit: None,
                 stead_mcp: crate::database::harness_sessions::SteadMcpState::Unknown,
+                instructions_fingerprint: None,
+                prompt_instructions: None,
                 process: None,
             }
         };

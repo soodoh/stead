@@ -435,8 +435,16 @@ impl Deaf {
         let program = home.claude();
         let script = fs::read_to_string(&program).unwrap();
         let deaf = Self { program, script };
+        let log_launch = common::sh_log_launch(
+            "$PPID",
+            &deaf
+                .program
+                .with_file_name("fake/launches")
+                .display()
+                .to_string(),
+        );
         deaf.replace(&format!(
-            r#"echo "$PPID $*" >> "{}"
+            r#"{log_launch}
             while IFS= read -r line; do
                 printf '%s\n' "$line" >> "{}"
                 id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -447,7 +455,6 @@ impl Deaf {
                         printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"applied":{{"model":"claude-haiku-5-5","effort":"high"}}}}}}}}\n' "$id";;
                 esac
             done"#,
-            deaf.program.with_file_name("fake/launches").display(),
             deaf.heard().display(),
         ));
         deaf

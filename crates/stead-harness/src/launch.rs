@@ -153,6 +153,9 @@ pub struct HeadlessLaunchRequest {
     /// Optional stdio MCP server Stead injects alongside the profile's own MCP servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<McpServerSpec>,
+    /// Stead's fixed instructions text to add to the Harness's own prompt, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -196,6 +199,7 @@ impl HeadlessLaunchRequest {
             model_options: BTreeMap::new(),
             state_dir: None,
             mcp_server: None,
+            instructions: None,
             profile: LaunchProfile::default(),
         }
     }
@@ -245,6 +249,13 @@ impl HeadlessLaunchRequest {
     #[must_use]
     pub fn with_mcp_server(mut self, mcp_server: McpServerSpec) -> Self {
         self.mcp_server = Some(mcp_server);
+        self
+    }
+
+    /// Sets Stead's instructions text to add to the Harness's own prompt.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
         self
     }
 

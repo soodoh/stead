@@ -103,6 +103,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             name = "Work"
             enabled = false
             binary_path = "{}"
+            instructions.stead = false
 
             [profiles.gone]
             harness = "pi"
@@ -143,6 +144,7 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
         serde_json::to_value(harness.unwrap()).unwrap()
     };
 
+    let stead_instructions = stead_harness::instructions::build();
     let tested = json!({ "type": "found", "path": claude, "version": "2.1.348", "tested": true });
     assert_eq!(
         json("claude"),
@@ -153,7 +155,13 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             "tested_versions": "2.1.348",
             "signs_in": true,
             "profiles": [
-                { "slug": "claude", "configured": false, "enabled": true, "binary": tested },
+                {
+                    "slug": "claude",
+                    "configured": false,
+                    "enabled": true,
+                    "binary": tested,
+                    "instructions": stead_instructions,
+                },
                 {
                     "slug": "work",
                     "name": "Work",
@@ -179,12 +187,14 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                     "configured": false,
                     "enabled": true,
                     "binary": { "type": "missing", "looked_for": "pi" },
+                    "instructions": stead_instructions,
                 },
                 {
                     "slug": "gone",
                     "configured": true,
                     "enabled": true,
                     "binary": { "type": "missing", "looked_for": "/nowhere/pi" },
+                    "instructions": stead_instructions,
                 },
             ],
         })
@@ -198,8 +208,13 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
             "name": "Gemini CLI",
             "binary": untested,
             "signs_in": false,
-            "profiles":
-                [{ "slug": "gemini", "configured": false, "enabled": true, "binary": untested }],
+            "profiles": [{
+                "slug": "gemini",
+                "configured": false,
+                "enabled": true,
+                "binary": untested,
+                "instructions": stead_instructions,
+            }],
         })
     );
     // Only the profile says where it is, and its own arguments are needed to run it.
@@ -214,8 +229,15 @@ fn every_harness_is_listed_with_its_binary_its_version_and_its_profiles() {
                 "configured": false,
                 "enabled": true,
                 "binary": { "type": "missing" },
+                "instructions": stead_instructions,
             },
-            { "slug": "agent", "configured": true, "enabled": true, "binary": at_binary_path },
+            {
+                "slug": "agent",
+                "configured": true,
+                "enabled": true,
+                "binary": at_binary_path,
+                "instructions": stead_instructions,
+            },
         ])
     );
     assert_eq!(
@@ -248,6 +270,7 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
     assert_eq!(claude["binary"]["version"], "2.1.348");
     assert_eq!(claude["profiles"], json!([]));
     let binary = json!({ "type": "found", "path": pi, "version": "1.10.0", "tested": true });
+    let stead_instructions = stead_harness::instructions::build();
     assert_eq!(
         listed(&client, "pi")["profiles"],
         json!([
@@ -257,8 +280,15 @@ fn a_profile_with_a_harnesss_id_takes_the_place_of_its_own() {
                 "configured": true,
                 "enabled": true,
                 "binary": binary,
+                "instructions": stead_instructions,
             },
-            { "slug": "claude", "configured": true, "enabled": true, "binary": binary },
+            {
+                "slug": "claude",
+                "configured": true,
+                "enabled": true,
+                "binary": binary,
+                "instructions": stead_instructions,
+            },
         ])
     );
 }

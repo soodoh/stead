@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use stead_fake_harness::Scenario;
 
 use super::claude::{read_complete_stdin_log, says};
-use super::{Home, write_script};
+use super::{Home, sh_log_launch, write_script};
 
 /// `stead-fake-harness` as the `pi` that Steady runs, noting each launch.
 pub struct FakePi {
@@ -25,11 +25,12 @@ impl FakePi {
         );
         let dir = home.claude().with_file_name("fake-pi");
         fs::create_dir_all(&dir).unwrap();
+        let log_launch = sh_log_launch("$PPID", &format!("{}/launches", dir.display()));
         write_script(
             &home.claude().with_file_name("pi"),
             &format!(
                 r#"env > "{dir}/env"
-echo "$PPID $*" >> "{dir}/launches"
+{log_launch}
 exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
                 dir = dir.display(),
                 binary = binary.display(),

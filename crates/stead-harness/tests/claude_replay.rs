@@ -704,6 +704,12 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     contexts.windows(2).any(|pair| pair[1] < pair[0]),
                     "{name}: {contexts:?}"
                 );
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::Compacted)),
+                    "{name}: expected Compacted event"
+                );
             }
             "subagent" => {
                 // The same Subagent ran twice, under one scope.

@@ -2186,6 +2186,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.updates.mcp_rejected = Some(reason.clone());
                 }
             }
+            EventKind::Compacted | EventKind::PromptInstructionsDelivered { .. } => {}
             // The session a Fork starts in is the one the Thread has already.
             EventKind::SessionSwitched {
                 cause: SwitchCause::Fork,
@@ -2273,7 +2274,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             | EventKind::UsageLimit { .. }
             | EventKind::RateLimits { .. }
             | EventKind::TurnUsage { .. }
-            | EventKind::McpServerRejected { .. } => {}
+            | EventKind::McpServerRejected { .. }
+            | EventKind::Compacted
+            | EventKind::PromptInstructionsDelivered { .. } => {}
             EventKind::TurnStarted { cause } => {
                 if self.state.turn_id.is_some() {
                     self.close_open_items();

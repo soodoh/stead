@@ -1099,6 +1099,18 @@ pub const MIGRATIONS: &[&str] = &[
     -- as JSON), readable by Steady and workflow steps (#171).
     ALTER TABLE harness_sessions ADD COLUMN stead_mcp TEXT;
 ",
+    "
+    -- Stead's instructions tracking per Harness session (#498):
+    -- `instructions_fingerprint` holds the fingerprint of the text Claude snapshotted
+    -- for this session (`NULL` when unknown, such as migrated or pre-migration sessions).
+    -- `process_instructions_fingerprint` holds the effective fingerprint of the currently running
+    -- process, so compaction and live session switches can update `instructions_fingerprint`.
+    -- `prompt_instructions` holds JSON `PromptInstructions` for ACP sessions without native
+    -- `Capability::SystemPrompt` so prompt-borne delivery is not repeated across restarts.
+    ALTER TABLE harness_sessions ADD COLUMN instructions_fingerprint TEXT;
+    ALTER TABLE harness_sessions ADD COLUMN process_instructions_fingerprint TEXT;
+    ALTER TABLE harness_sessions ADD COLUMN prompt_instructions TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

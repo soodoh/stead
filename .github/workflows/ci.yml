@@ -177,6 +177,7 @@ jobs:
             crates/stead-daemon/tests/harness_list.rs
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
+            crates/stead-daemon/tests/instructions.rs
             crates/stead-daemon/tests/lifecycle.rs
             crates/stead-daemon/tests/mcp.rs
             crates/stead-daemon/tests/messages.rs

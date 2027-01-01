@@ -602,6 +602,13 @@
 						"default": {
 							"stead": true
 						}
+					},
+					"instructions": {
+						"$ref": "#/$defs/ProfileInstructions",
+						"description": "What Stead tells the agent.",
+						"default": {
+							"stead": true
+						}
 					}
 				},
 				"description": "`[profiles.<slug>]`: a Harness profile."
@@ -1082,6 +1089,17 @@
 				}
 			},
 			"description": "`[profiles.<slug>.mcp]`: MCP servers Stead provides to a Harness profile."
+		},
+		"ProfileInstructions": {
+			"type": "object",
+			"properties": {
+				"stead": {
+					"type": "boolean",
+					"description": "Tell the agent that it runs in Stead, and how to use it.",
+					"default": true
+				}
+			},
+			"description": "`[profiles.<slug>.instructions]`: what Stead tells the agent."
 		}
 	}
 }

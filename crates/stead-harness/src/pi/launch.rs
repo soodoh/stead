@@ -25,6 +25,8 @@ const EXTENSION_PATH: &str = "pi/stead.ts";
 const FAST_FLAG: &str = "--stead-fast";
 /// The extension flag carrying Stead's injected MCP server configuration JSON.
 const MCP_FLAG: &str = "--stead-mcp";
+/// The extension flag carrying Stead's instructions text for `systemPromptOptions.sections`.
+const INSTRUCTIONS_FLAG: &str = "--stead-instructions";
 
 /// Flags that keep a one-shot to answering its prompt. The profile's extensions stay on, because
 /// they can provide the model.
@@ -70,6 +72,14 @@ pub(super) fn headless(
     }
     if let Some(mcp) = &request.mcp_server {
         append_mcp_flag(&mut spec.args, mcp)?;
+    }
+    if let Some(instructions) = request
+        .instructions
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        spec.args
+            .extend([INSTRUCTIONS_FLAG.to_owned(), instructions.to_owned()]);
     }
     let session_flags = match own {
         HeadlessSession::New { session_id } => vec![("--session-id", session_id.as_ref())],

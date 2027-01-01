@@ -28,7 +28,7 @@ use crate::checkpoints::git::{self as checkpoint_git, RefOp};
 use crate::database::checkpoints::{
     self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
 };
-use crate::database::harness_sessions::{SessionStart, SteadMcpState};
+use crate::database::harness_sessions::{PromptInstructions, SessionStart, SteadMcpState};
 use crate::database::holders::{self, HolderState};
 use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
@@ -523,6 +523,20 @@ fn record_events_with_checkpoints(
                 };
                 harness_sessions::follow_as(tx, thread_id, start, to, state.is_in_turn())?;
                 is_record_changed = true;
+            }
+            EventKind::Compacted if event.scope.is_none() => {
+                harness_sessions::on_compacted(tx, thread_id)?;
+            }
+            EventKind::PromptInstructionsDelivered {
+                command_id,
+                fingerprint,
+            } if event.scope.is_none() => {
+                let delivered = PromptInstructions {
+                    fingerprint: fingerprint.clone(),
+                    item_id: state.accepted_item(command_id).cloned(),
+                    anchor: event.anchor.clone(),
+                };
+                harness_sessions::set_prompt_instructions(tx, thread_id, Some(&delivered))?;
             }
             _ => {}
         }

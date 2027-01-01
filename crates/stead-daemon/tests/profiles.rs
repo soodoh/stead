@@ -792,8 +792,9 @@ impl Scripted {
 
     /// Changes `answers` for every process launched from here on.
     fn script(&self, answers: &str) {
+        let log_launch = common::sh_log_launch("", "$0.launches");
         let script = format!(
-            r#"echo "$*" >> "$0.launches"
+            r#"{log_launch}
             say() {{ printf '%s\n' "$1"; }}
             while IFS= read -r line; do
                 printf '%s\n' "$line" >> "$0.stdin"

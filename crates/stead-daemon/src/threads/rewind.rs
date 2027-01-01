@@ -541,6 +541,15 @@ fn apply_conversation_rewind(
     }
 
     if (!to_mark.is_empty() && !stays_in_pending_session) || crosses_session {
+        if let Some(delivered) = &current_session.prompt_instructions
+            && (crosses_session
+                || delivered
+                    .item_id
+                    .as_ref()
+                    .is_none_or(|id| to_mark.contains(id)))
+        {
+            harness_sessions::set_prompt_instructions(tx, thread_id, None)?;
+        }
         // Supersede any queued Rewind command from an earlier `thread_rewind` before pushing a new
         // native Rewind or falling back to a Handoff session.
         outbox::remove_rewinds(tx, thread_id)?;

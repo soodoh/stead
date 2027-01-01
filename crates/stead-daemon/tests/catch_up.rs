@@ -1063,9 +1063,10 @@ fn a_live_harness_self_started_turn_records_live_and_updates_last_anchor() {
     let transcript_dir = user_home(&home).join(".claude/projects/-work");
     // A minimal scripted Claude process that completes Turn 1, then starts Turn 2 on its own
     // (simulating finished Background work) and writes both Turns to Claude's JSONL transcript.
+    let log_launch = common::sh_log_launch("", &launches_log.display().to_string());
     let script = format!(
         r#"
-echo "$*" >> "{launches}"
+{log_launch}
 case " $* " in
     *" --mcp-config "*)
         if [ -n "${{STEAD_HOLDER_SOCKET:-}}" ]; then
@@ -1116,7 +1117,6 @@ while IFS= read -r line; do
     esac
 done
 "#,
-        launches = launches_log.display(),
         dir = transcript_dir.display(),
         steady = env!("CARGO_BIN_EXE_steady"),
     );
@@ -1456,10 +1456,11 @@ fn lose_background_work_to_an_external_writer(is_found_by_message: bool) {
         r#"[{"task_id":"bg-1","task_type":"local_bash","description":"cargo watch"}]"#,
     )
     .unwrap();
+    let log_launch = common::sh_log_launch("$PPID", &launches_file.display().to_string());
     let script = format!(
         r#"
 trap 'exit 143' TERM
-echo "$PPID $*" >> "{launches}"
+{log_launch}
 session_id="s-ext"
 prev=""
 for arg in "$@"; do
@@ -1496,7 +1497,6 @@ while IFS= read -r line; do
     esac
 done
 "#,
-        launches = launches_file.display(),
         stdin = stdin_file.display(),
         tasks = tasks_file.display(),
     );

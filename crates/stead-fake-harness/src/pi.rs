@@ -1033,6 +1033,15 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 Action::McpCall(spec) => {
                     self.run_mcp_call(spec, turn)?;
                 }
+                Action::Compact { .. } => {
+                    self.write_json(&json!({ "type": "compaction_start", "reason": "manual" }))?;
+                    self.write_json(&json!({
+                        "type": "compaction_end",
+                        "reason": "manual",
+                        "aborted": false,
+                        "willRetry": false,
+                    }))?;
+                }
                 Action::RawJson { value } => self.write_json(value)?,
                 Action::Stderr { text } => {
                     self.stderr.write_all(text.as_bytes())?;

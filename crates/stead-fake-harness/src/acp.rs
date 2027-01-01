@@ -182,19 +182,32 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 if self.scenario.acp.supports_fork {
                     session_caps["fork"] = json!({});
                 }
+                if self.scenario.acp.supports_system_prompt {
+                    session_caps["systemPrompt"] = json!({});
+                }
+                let mut agent_caps = json!({
+                    "loadSession": self.scenario.acp.supports_load,
+                    "promptCapabilities": {
+                        "image": self.scenario.acp.supports_image,
+                        "audio": self.scenario.acp.supports_audio,
+                        "embeddedContext": self.scenario.acp.supports_embedded_context,
+                    },
+                    "sessionCapabilities": session_caps,
+                });
+                if self.scenario.acp.supports_agy_system_prompt {
+                    agent_caps["_meta"] = json!({
+                        "antigravity": {
+                            "systemPrompt": {
+                                "append": true,
+                            }
+                        }
+                    });
+                }
                 self.respond_result(
                     id,
                     json!({
                         "protocolVersion": 1,
-                        "agentCapabilities": {
-                            "loadSession": self.scenario.acp.supports_load,
-                            "promptCapabilities": {
-                                "image": self.scenario.acp.supports_image,
-                                "audio": self.scenario.acp.supports_audio,
-                                "embeddedContext": self.scenario.acp.supports_embedded_context,
-                            },
-                            "sessionCapabilities": session_caps,
-                        },
+                        "agentCapabilities": agent_caps,
                         "agentInfo": {
                             "name": self.scenario.acp.name,
                             "title": self.scenario.acp.title,
@@ -226,6 +239,12 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 }
                 if self.scenario.acp.supports_fork {
                     session_caps["fork"] = json!({});
+                }
+                if self.scenario.acp.supports_system_prompt {
+                    session_caps["systemPrompt"] = json!({});
+                }
+                if self.scenario.acp.emit_rewind_cursors {
+                    session_caps["rewind"] = json!({});
                 }
                 self.respond_result(
                     id,
@@ -365,14 +384,25 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         let Some(target) = params.get("cursorId").and_then(Value::as_str) else {
             return self.respond_error(id, -32602, "missing cursorId");
         };
-        let Some(pos) = self
-            .history
-            .iter()
-            .position(|h| h.get("messageId").and_then(Value::as_str) == Some(target))
-        else {
-            return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
-        };
-        self.history.truncate(pos + 1);
+        if let Some(msg_id) = target.strip_prefix("before-") {
+            let Some(pos) = self
+                .history
+                .iter()
+                .position(|h| h.get("messageId").and_then(Value::as_str) == Some(msg_id))
+            else {
+                return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
+            };
+            self.history.truncate(pos);
+        } else {
+            let Some(pos) = self
+                .history
+                .iter()
+                .position(|h| h.get("messageId").and_then(Value::as_str) == Some(target))
+            else {
+                return self.respond_error(id, -32602, format!("unknown cursorId {target}"));
+            };
+            self.history.truncate(pos + 1);
+        }
         self.persist_state()?;
         if self.version == AcpVersion::V2 {
             self.emit_update(json!({
@@ -664,6 +694,21 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 "messageId": msg_id,
                 "content": [{ "type": "text", "text": full }],
             }))?;
+            if kind.record_history() && self.scenario.acp.emit_rewind_cursors {
+                self.emit_update(json!({
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": msg_id,
+                    "anchor": {
+                        "type": "agent_message",
+                        "messageId": msg_id,
+                        "position": "after",
+                    },
+                    "capabilities": {
+                        "rewind": {},
+                        "fork": {},
+                    },
+                }))?;
+            }
         }
         if kind.record_history() {
             self.history.push(json!({
@@ -923,6 +968,16 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     }))?;
                 }
                 Action::McpCall(spec) => self.run_mcp_call(spec)?,
+                Action::Compact { compaction_id } => {
+                    let cid = compaction_id
+                        .clone()
+                        .unwrap_or_else(|| self.next_id("cmp"));
+                    self.emit_update(json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": cid,
+                        "status": "completed",
+                    }))?;
+                }
                 Action::ConsumeSteers => {}
                 Action::RawJson { value } => self.write_json(value)?,
                 Action::Stderr { text } => {
@@ -991,6 +1046,21 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 "messageId": msg_id,
                 "content": [{ "type": "text", "text": prompt }],
             }))?;
+            if self.scenario.acp.emit_rewind_cursors {
+                self.emit_update(json!({
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": format!("before-{msg_id}"),
+                    "anchor": {
+                        "type": "user_message",
+                        "messageId": msg_id,
+                        "position": "before",
+                    },
+                    "capabilities": {
+                        "rewind": {},
+                        "fork": {},
+                    },
+                }))?;
+            }
             self.respond_result(req_id, json!({ "messageId": msg_id }))?;
         }
 
