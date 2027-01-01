@@ -766,7 +766,7 @@ impl Runner {
             })?;
         }
         // Only what the adapter gets has the files in it, not what waits in the outbox.
-        attachments::embed(&process.adapter, &mut commands);
+        let attachment_notices = attachments::embed(&process.adapter, &mut commands);
         let mut batch = process.digest(records, commands, now, agy)?;
         if let Some(before) = state_before
             && batch.events.is_empty()
@@ -790,6 +790,7 @@ impl Runner {
                 &current_profiles,
                 &delivers,
                 batch,
+                &attachment_notices,
                 now,
                 auto_titles,
             )
@@ -1470,13 +1471,21 @@ fn apply_batch(
     now: Timestamp,
 ) -> rusqlite::Result<IngestTx> {
     apply_batch_with_auto_titles(
-        tx, thread_id, holder_id, profiles, delivers, batch, now, true,
+        tx,
+        thread_id,
+        holder_id,
+        profiles,
+        delivers,
+        batch,
+        &[],
+        now,
+        true,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "ingest transaction context plus delivery guards and auto-titles flag"
+    reason = "ingest transaction context plus delivery guards, attachment notices and auto-titles flag"
 )]
 fn apply_batch_with_auto_titles(
     tx: &mut WriteTx<'_>,
@@ -1485,6 +1494,7 @@ fn apply_batch_with_auto_titles(
     profiles: &Profiles,
     delivers: &Delivers,
     mut batch: Batch,
+    attachment_notices: &[String],
     now: Timestamp,
     auto_titles: bool,
 ) -> rusqlite::Result<IngestTx> {
@@ -1518,7 +1528,9 @@ fn apply_batch_with_auto_titles(
             return Ok(IngestTx::Aborted(current_process.adapter_state));
         }
     }
-    if !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping() {
+    let cleared_for_stop =
+        !batch.inputs.is_empty() && harness_sessions::mapping(tx, thread_id)?.is_stopping();
+    if cleared_for_stop {
         // The adapter can still hold a message that the Stop ended, and the Harness mustn't get it
         // before its process is gone.
         batch.inputs.clear();
@@ -1532,6 +1544,17 @@ fn apply_batch_with_auto_titles(
         now,
         auto_titles,
     )?;
+    if !cleared_for_stop {
+        for text in attachment_notices {
+            crate::threads::add_notice(
+                tx,
+                thread_id,
+                stead_protocol::thread_log::NoticeLevel::Warning,
+                text,
+                now,
+            )?;
+        }
+    }
     Ok(IngestTx::Committed(Box::new(batch), ref_syncs))
 }
 
