@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
-use common::diagnostics::NoProcess;
+use common::diagnostics::WaitForNoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, PATIENCE, wait_for};
 use serde_json::{Value, json};

@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::claude::{
     FakeClaude, Follower, outcomes, read_complete_stdin_log, says, session_after, shape,
 };
-use common::diagnostics::NoProcess;
+use common::diagnostics::WaitForNoProcess;
 use common::pi::FakePi;
 use common::{Home, PATIENCE, wait_for};
 use serde_json::json;

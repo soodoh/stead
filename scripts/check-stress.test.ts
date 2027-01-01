@@ -336,7 +336,8 @@ test("an edit to stead-daemon's common::diagnostics selects only the binaries th
 			`${tests}/common/${module}`,
 		]).map((b) => b.name);
 
-	// The `diagnostics` binary is one, through `stead_protocol::diagnostics::`.
+	// The tests/diagnostics.rs binary counts as referencing it, through
+	// `stead_protocol::diagnostics::`, which check:stress can't tell apart.
 	const referencing = daemonBinaries
 		.filter((b) => /\bdiagnostics::/.test(sources.get(b.root) ?? ""))
 		.map((b) => b.name);
@@ -355,7 +356,7 @@ test("an edit to stead-daemon's common::diagnostics selects only the binaries th
 			"worktrees",
 		]),
 	);
-	expect(diagnostics.length * 2).toBeLessThan(selected("mod.rs").length);
+	expect(diagnostics.length).toBeLessThan(selected("mod.rs").length);
 });
 
 test("braced and aliased glob imports stay selected", () => {

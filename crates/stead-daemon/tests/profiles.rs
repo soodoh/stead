@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, says, session_after, shape, turns,
 };
-use common::diagnostics::{NoProcess, describe_pid};
+use common::diagnostics::{WaitForNoProcess, describe_pid};
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use serde_json::{Value, json};

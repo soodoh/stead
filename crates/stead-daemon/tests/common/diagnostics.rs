@@ -1,7 +1,8 @@
-//! What a timed-out test says about the holders, processes and paths it was waiting on.
+//! Waiting for a home's Harnesses to end, and what a timed-out test says about the holders,
+//! processes and paths it was waiting on.
 //!
-//! `common/mod.rs` must not refer to this module, or `check:stress` would stress every binary
-//! that imports `common` after each edit here, and not only those that use it.
+//! `common/mod.rs` must only declare this module and never use it, or `check:stress` would stress
+//! every binary that imports `common` after each edit here, and not only those that use it.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::{Home, PATIENCE, wait_for_or};
 
 /// Waiting for the Harnesses on a [`Home`] to end.
-pub trait NoProcess {
+pub trait WaitForNoProcess {
     /// Waits until no Harness runs on this home.
     #[track_caller]
     fn wait_for_no_process(&self);
@@ -24,7 +25,7 @@ pub trait NoProcess {
     fn wait_for_no_process_with(&self, context: &str, details: impl FnOnce() -> String);
 }
 
-impl NoProcess for Home {
+impl WaitForNoProcess for Home {
     #[track_caller]
     fn wait_for_no_process(&self) {
         wait(self, None, String::new);
@@ -129,7 +130,7 @@ pub fn describe_holder_socket(socket: &Path) -> String {
 /// Whether the process `pid` exists, and what the OS says of it if it does.
 pub fn describe_pid(pid: Option<u32>) -> String {
     let Some(pid) = pid else {
-        return "none".to_owned();
+        return "pid=none".to_owned();
     };
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return format!("pid={pid} (out of pid_t range)");
