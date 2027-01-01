@@ -1,12 +1,12 @@
 {"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
 {"type":"model_options_changed","options":[]}
 {"type":"turn_started"}
-{"anchor":{"kind":"pi_entry_id","value":"4c17cf40"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Which color is red.png?"}]}
-{"anchor":{"kind":"pi_entry_id","value":"7155d4b2"},"type":"tool_call_started","call_id":"call_a","tool_name":"read","tool_kind":"read","input":{"path":"red.png"},"title":"red.png"}
-{"type":"tool_output_delta","call_id":"call_a","delta":"Read image file [image/png]"}
-{"type":"tool_call_finished","call_id":"call_a","status":"completed","result":{"content":[{"type":"text","text":"Read image file [image/png]"},{"type":"image","mimeType":"image/png"}],"structuredContent":{"type":"image","note":"Read image file [image/png]","mimeType":"image/png"}},"images":[{"data":"iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC"}]}
-{"type":"assistant_message_started","message_id":"1798773539668:0"}
-{"type":"assistant_text_delta","message_id":"1798773539668:0","delta":"Red"}
-{"anchor":{"kind":"pi_entry_id","value":"5ab63832"},"type":"assistant_message_finished","message_id":"1798773539668:0"}
-{"anchor":{"kind":"pi_entry_id","value":"5ab63832"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
-{"anchor":{"kind":"pi_entry_id","value":"5ab63832"},"type":"turn_finished","outcome":{"type":"completed"}}
+{"anchor":{"kind":"pi_entry_id","value":"53f6e0d1"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Which color is red.png?"}]}
+{"anchor":{"kind":"pi_entry_id","value":"76e7f204"},"type":"tool_call_started","call_id":"call_1","tool_name":"read","tool_kind":"read","input":{"path":"red.png"},"title":"red.png"}
+{"type":"tool_output_delta","call_id":"call_1","delta":"Read image file [image/png]"}
+{"type":"tool_call_finished","call_id":"call_1","status":"completed","result":{"content":[{"type":"text","text":"Read image file [image/png]"},{"type":"image","mimeType":"image/png"}],"structuredContent":{"type":"image","note":"Read image file [image/png]","mimeType":"image/png"}},"images":[{"data":"iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC"}]}
+{"type":"assistant_message_started","message_id":"1798807864140:0"}
+{"type":"assistant_text_delta","message_id":"1798807864140:0","delta":"Red"}
+{"anchor":{"kind":"pi_entry_id","value":"4ea93b25"},"type":"assistant_message_finished","message_id":"1798807864140:0"}
+{"anchor":{"kind":"pi_entry_id","value":"4ea93b25"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"4ea93b25"},"type":"turn_finished","outcome":{"type":"completed"}}
