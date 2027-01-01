@@ -312,9 +312,6 @@ enum Defect {
     ///   starter with no intervening starter resume (indistinguishable from the child answering
     ///   before the starter).
     UntellableOrder,
-    /// Found with this test, and reported as "agy: a stop of a run that Stead reads only after it is
-    /// lost or told twice".
-    RunAfterStop,
     /// After `Parent` has already flushed an `Interrupt`'s stop boundary (`CANCELED`, `USER_INPUT`,
     /// or `STOPPED_NOTICE`), a subagent transcript flushes a post-resume `Start` or `Message`
     /// ahead of the unread caller `send_message` (either `Child` ahead of a left-out/unread
@@ -353,7 +350,6 @@ rules! {
     StoppedRunWokenUntellably => UntellableOrder,
     ParentMessagedRunStoppedInChildTranscript => UntellableOrder,
     IdleStopAfterAnswersReadTogether => UntellableOrder,
-    StopBeforeUnreadStarterMessage => RunAfterStop,
     AnswerNotReadBeforeLaterParentMessage => MessagedNestedAnswer,
     IdleStopBeforeParentMessageAcrossTranscripts => UntellableOrder,
     LiveStopAfterUnreadIdleStop => UntellableOrder,
@@ -367,8 +363,6 @@ rules! {
     PostStopCallBeforeUnreadResume => UnreadResumeReadLate,
     LateInterruptNestedCallUnproven => UntellableOrder,
     LateInterruptNestedCallBeforeUnreadResume => UnreadResumeReadLate,
-    StoppedRunUndone => RunAfterStop,
-    LiveStopOvertakesUnreadLines => RunAfterStop,
 }
 
 /// How live output deals with an action.
@@ -440,10 +434,6 @@ impl Act {
 
     fn is_unread(self, read: Cursors) -> bool {
         !self.is_read(read)
-    }
-
-    fn is_ahead(self, read: Cursors) -> bool {
-        self.start >= read[self.transcript]
     }
 
     fn is_newly_read(self, before: Cursors, after: Cursors) -> bool {
@@ -816,14 +806,6 @@ impl World {
                 continue;
             }
             let starter = who.starter();
-            if !is_direct_child_of_caller {
-                // The message begins a run that the stop ends, or seems to begin one after it.
-                if has(before, Message(starter, who), |sent| {
-                    sent.is_unread(read) && !sent.was_running[who as usize]
-                }) {
-                    defects.insert(Rule::StopBeforeUnreadStarterMessage);
-                }
-            }
             // The parent's transcript is read first, so the answer seems to end the later run.
             let answers = || before.iter().filter(|act| act.action == Answer(who));
             if !is_live
@@ -1143,85 +1125,10 @@ impl World {
                     }
                 }
             }
-            match (act.action, act.live) {
-                (_, LiveReport::Reported) if act.is_ahead(read) => {
-                    self.defects_of_overtaking(act, defects);
-                }
-                (_, LiveReport::None | LiveReport::LeftOut)
-                    if self.is_stop_newly_read(act, before, read) =>
-                {
-                    self.defects_of_stop(act, before, false, defects);
-                }
-                _ => {}
-            }
-            if (act.live == LiveReport::Reported
-                || (act.live == LiveReport::LeftOut && self.is_stop_read(act, read)))
-                && SUBAGENTS
-                    .into_iter()
-                    .any(|who| self.is_undone(act, before, who))
+            if matches!(act.live, LiveReport::None | LiveReport::LeftOut)
+                && self.is_stop_newly_read(act, before, read)
             {
-                defects.insert(Rule::StoppedRunUndone);
-            }
-        }
-    }
-
-    /// Whether Stead hadn't read all that made `who` work before this poll (`before_poll`), and
-    /// now knows of a later message from `Parent` that undoes the stop (either `Message(Parent,
-    /// Child)` resuming `Child`, or `Message(Parent, Nested|Deep)` read in a later poll after
-    /// `stop` already put `Child` in `stopped_subagents` while `Start(to)` was still unread, so
-    /// `register_messaged_starts` misses cutting off `to`).
-    fn is_undone(&self, stop: &Act, before_poll: Cursors, who: Actor) -> bool {
-        let (before, after) = self.acts.split_at(stop.index);
-        let is_unread = |act: &Act| act.live == LiveReport::None && act.is_unread(before_poll);
-        let is_known = |act: &Act| act.live == LiveReport::Reported || act.is_read(self.read());
-        let stop_settled_before = self.is_stop_read(stop, before_poll)
-            || (stop.action == Interrupt
-                && stop.live == LiveReport::Reported
-                && self
-                    .stop_notice_prompt(stop)
-                    .is_some_and(|p| before_poll[Parent] > p.start));
-        let run_stopped = |act: &Act| {
-            stop.was_running[who as usize]
-                || before[act.index + 1..].iter().any(|mid| {
-                    mid.action.stops(who)
-                        && mid.was_running[who as usize]
-                        && !self.is_stop_read(mid, before_poll)
-                })
-        };
-        stop.action.stops(who)
-            && before
-                .iter()
-                .any(|act| act.action.begins() == Some(who) && is_unread(act) && run_stopped(act))
-            && after.iter().any(|act| match act.action {
-                Message(Parent, Child) => is_known(act),
-                Message(Parent, to) if to <= who => {
-                    stop_settled_before
-                        && act.is_read(self.read())
-                        && has(before, Start(to), |s| s.is_unread(before_poll))
-                }
-                _ => false,
-            })
-    }
-
-    /// Collects the rules for the defects that a poll runs into that has yet to read lines from
-    /// before `stop`, which live output reported.
-    fn defects_of_overtaking(&self, stop: &Act, defects: &mut BTreeSet<Rule>) {
-        let before = &self.acts[..stop.index];
-        let read = self.read();
-        for who in SUBAGENTS.into_iter().filter(|who| stop.action.stops(*who)) {
-            let is_started = has(before, Start(who), |act| act.is_read(read));
-            let is_unread = |action| has(before, action, |act| act.is_unread(read));
-            let is_interrupt = stop.action == Interrupt;
-            // The adapter is done with an interrupt when it finds no unread call before it.
-            let is_run_left_out = before.iter().any(|act| {
-                act.action.begins() == Some(who)
-                    && act.live == LiveReport::LeftOut
-                    && act.is_unread(read)
-            });
-            // The message seems to begin another run, which the stop then ends too.
-            let is_message_unread = who != Child && is_unread(Message(Parent, who));
-            if is_interrupt && is_run_left_out || is_started && is_message_unread {
-                defects.insert(Rule::LiveStopOvertakesUnreadLines);
+                self.defects_of_stop(act, before, false, defects);
             }
         }
     }
@@ -4556,6 +4463,845 @@ fn messaged_with_start_excess_answer_before_next_poll_starter_message_reports_st
         Do(Message(Child, Nested)),
         Do(KillAll(Parent)),
         Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_live_interrupt_after_a_left_out_start_still_stops_child_when_read_later() {
+    play(&[
+        Do(Start(Child)),
+        LeaveOut,
+        Do(Interrupt),
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_live_interrupt_after_a_left_out_parent_message_still_stops_child_after_earlier_answer() {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        Do(Answer(Child)),
+        Poll,
+        Write(Child),
+        Poll,
+        Do(Message(Parent, Child)),
+        Do(Interrupt),
+        Live,
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Poll,
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn nested_second_answer_and_second_stop_before_pre_stop_starter_message_reports_stopped() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Nested)),
+        Do(Answer(Deep)),
+        Do(Answer(Nested)),
+        Do(Message(Child, Nested)),
+        Do(KillAll(Parent)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        Live,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Poll,
+    ]);
+}
+
+#[test]
+fn messaged_with_start_pre_stop_starter_message_after_answer_still_stops_nested() {
+    play(&[
+        Do(Interrupt),
+        Do(Prompt),
+        LeaveOut,
+        Live,
+        Do(Start(Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Do(Message(Child, Nested)),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Kill(Parent, Child)),
+        Write(Child),
+        Do(Prompt),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Write(Parent),
+        Do(Message(Parent, Nested)),
+        Live,
+        Write(Parent),
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn an_unread_nested_start_before_interrupt_is_still_stopped_after_child_resumes() {
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_post_interrupt_starter_message_and_answer_before_second_stop_preserves_first_interrupt_stop() {
+    play(&[
+        Do(Start(Child)),
+        Write(Child),
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Do(Start(Nested)),
+        Write(Nested),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Live,
+        Write(Nested),
+        LeaveOut,
+        Write(Child),
+        DoIdleAnswer(Nested),
+        Write(Parent),
+        Write(Parent),
+        DoCanceled,
+        Write(Child),
+        LeaveOut,
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_post_interrupt_starter_message_and_answer_before_second_live_interrupt_does_not_emit_second_stop()
+ {
+    play(&[
+        Do(Start(Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        DoIdleAnswer(Nested),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Nested),
+        Do(Message(Parent, Nested)),
+        Write(Parent),
+        Live,
+        Write(Nested),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Child),
+        Do(Message(Child, Nested)),
+        Write(Nested),
+        LeaveOut,
+        Write(Parent),
+        Write(Parent),
+        Do(Answer(Nested)),
+        Write(Child),
+        Write(Parent),
+        Do(Interrupt),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Live,
+        Poll,
+    ]);
+}
+
+#[test]
+fn an_unread_nested_start_before_interrupt_is_cut_off_even_when_child_resumes_in_same_poll() {
+    play(&[
+        Do(Start(Child)),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Nested),
+        Do(Message(Parent, Nested)),
+        Write(Child),
+        Live,
+        Live,
+        Do(Interrupt),
+        Write(Parent),
+        Live,
+        Write(Parent),
+        Write(Nested),
+        Write(Child),
+        Write(Parent),
+        Do(Prompt),
+        Do(Message(Parent, Nested)),
+        Write(Parent),
+        Live,
+        Live,
+        Do(Message(Parent, Child)),
+        Write(Parent),
+        LeaveOut,
+        Write(Child),
+        Do(KillAll(Parent)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_pre_stop_starter_message_after_earlier_interrupt_clears_cut_off_for_later_parent_message() {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        DoCanceled,
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Live,
+        Live,
+        Poll,
+        Live,
+        LeaveOut,
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Message(Parent, Nested)),
+        LeaveOut,
+        Write(Parent),
+        Do(KillAll(Parent)),
+        Live,
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Poll,
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn an_unread_nested_start_before_interrupt_followed_by_child_resume_and_nested_resume_reports_stopped()
+ {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        LeaveOut,
+        Write(Child),
+        Do(Start(Nested)),
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Write(Nested),
+        Poll,
+        Write(Child),
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Do(Message(Child, Nested)),
+        LeaveOut,
+        Poll,
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn a_live_interrupt_after_a_left_out_nested_message_does_not_emit_a_second_stop() {
+    play(&[
+        Do(Start(Child)),
+        Do(Start(Nested)),
+        Write(Child),
+        Poll,
+        Live,
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        Write(Child),
+        DoCanceled,
+        Do(Prompt),
+        Do(Message(Parent, Nested)),
+        LeaveOut,
+        Live,
+        Do(KillAll(Parent)),
+        Write(Parent),
+        Live,
+        Live,
+        LeaveOut,
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Nested),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Nested),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn child_kill_after_pre_stop_starter_message_in_later_epoch_does_not_duplicate_stop() {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        LeaveOut,
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Write(Child),
+        Write(Nested),
+        Write(Parent),
+        Do(Message(Parent, Nested)),
+        DoCanceled,
+        Write(Nested),
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Poll,
+        Do(Message(Child, Nested)),
+        Write(Parent),
+        Live,
+        LeaveOut,
+        Poll,
+        Live,
+        LeaveOut,
+        Do(Kill(Child, Nested)),
+        Write(Nested),
+        Poll,
+        Write(Child),
+        DoIdleAnswer(Child),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Do(KillAll(Parent)),
+        Live,
+        Write(Child),
+        Poll,
+        Write(Child),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn post_interrupt_nested_start_of_deep_and_canceled_answer_does_not_duplicate_stop() {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Do(Start(Nested)),
+        DoIdleAnswer(Nested),
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        Live,
+        Write(Child),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Child),
+        Poll,
+        Write(Nested),
+        Do(Prompt),
+        Live,
+        Do(Interrupt),
+        Write(Parent),
+        Live,
+        Write(Nested),
+        Write(Parent),
+        Write(Deep),
+        Poll,
+        Do(Prompt),
+        Write(Parent),
+        Poll,
+        Live,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Do(Message(Child, Nested)),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Nested),
+        DoCanceled,
+        Poll,
+        Write(Child),
+        LeaveOut,
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn idle_answer_of_nested_in_later_epoch_before_second_stop_does_not_duplicate_stop() {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        Write(Parent),
+        Poll,
+        LeaveOut,
+        Write(Child),
+        Do(Start(Nested)),
+        DoIdleAnswer(Nested),
+        Poll,
+        Write(Child),
+        Write(Nested),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Message(Parent, Nested)),
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Write(Child),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        LeaveOut,
+        DoIdleAnswer(Nested),
+        Poll,
+        DoCanceled,
+        Poll,
+        Write(Nested),
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Poll,
+        LeaveOut,
+        Write(Parent),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Nested),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Child),
+        Poll,
+    ]);
+}
+
+#[test]
+fn live_interrupt_after_left_out_resume_and_canceled_does_not_duplicate_child_stop() {
+    play(&[
+        Do(Start(Child)),
+        Poll,
+        Do(Start(Nested)),
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Parent),
+        Write(Nested),
+        Live,
+        DoIdleAnswer(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Do(Interrupt),
+        Live,
+        Write(Child),
+        Write(Child),
+        Poll,
+        Do(Prompt),
+        Do(Message(Parent, Nested)),
+        Write(Parent),
+        Poll,
+        Do(Message(Parent, Child)),
+        Do(Message(Parent, Child)),
+        Live,
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Child),
+        DoCanceled,
+        LeaveOut,
+        LeaveOut,
+        LeaveOut,
+        Poll,
+        Write(Child),
+        Poll,
+        Do(Prompt),
+        Poll,
+        Write(Parent),
+        Do(Interrupt),
+        Live,
+        Live,
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn post_canceled_child_resume_and_deep_start_before_parent_message_and_kill_all_reports_nested_stopped_once()
+ {
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        Write(Child),
+        Live,
+        Do(Start(Nested)),
+        DoCanceled,
+        Write(Child),
+        Do(Prompt),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Do(Message(Child, Nested)),
+        Poll,
+        Write(Nested),
+        Write(Child),
+        Do(Start(Deep)),
+        Write(Deep),
+        Write(Nested),
+        Do(Message(Parent, Nested)),
+        Live,
+        Poll,
+        Write(Nested),
+        Do(KillAll(Parent)),
+        Write(Child),
+        Write(Nested),
+        Live,
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn ticket_case_1_and_case_2_and_three_level_unread_starter_message_before_kill_all() {
+    // Ticket #834 Case 1: `child` messages idle `nested`, and `kill_all` comes before a poll reads
+    // the message.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Answer(Nested)),
+        Write(Child),
+        Poll,
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(KillAll(Parent)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // Ticket #834 Case 1 two levels down: `nested` messages idle `deep`, and `parent` kills
+    // `child` before a poll reads the message (with and without an answer in the same poll).
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Poll,
+        Do(Message(Nested, Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Do(Kill(Parent, Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Poll,
+        Do(Message(Nested, Deep)),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Deep),
+        Write(Nested),
+        Do(Kill(Parent, Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // Ticket #834 Case 2: `parent` messages `nested`, then `kill_all`, before a poll reads
+    // `Start(nested)`.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Start(Nested)),
+        Do(Message(Parent, Nested)),
+        Live,
+        Do(KillAll(Parent)),
+        Live,
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Nested),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // Excess `messaged_with_start` answer under a left-out `KillAll(Parent)` before a next-poll
+    // pre-stop starter `send_message` still reports `Nested` stopped.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Do(Answer(Nested)),
+        Do(Answer(Deep)),
+        Do(Answer(Nested)),
+        Do(Message(Parent, Nested)),
+        LeaveOut,
+        Do(Answer(Nested)),
+        Do(Message(Child, Nested)),
+        Do(KillAll(Parent)),
+        LeaveOut,
         Write(Parent),
         Write(Parent),
         Write(Parent),

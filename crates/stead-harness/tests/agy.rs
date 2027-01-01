@@ -25044,9 +25044,10 @@ fn dropping_pending_clear_on_stop_clears_stale_post_clear_flag() {
     );
     append_steps(&temp, "parent", &LiveStop::KillAll.steps());
     assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
-    // Poll 5 reads lagged pre-KillAll `nested: [Send(deep)]`.
+    // Poll 5 reads lagged pre-KillAll `nested: [Send(deep)]`, reporting `deep stopped` even
+    // though `deep` had an earlier unawaited answer before Turn 1's Interrupt.
     append_steps(&temp, "nested", &send_deep);
-    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["deep stopped"]);
     // Poll 6 reads `child: [Nested 2]` (`nested` becomes idle in `stopped_while_idle`), then
     // Poll 7 reads `nested: [Deep 2]` -> `Deep 2` must wake `nested` and re-emit `nested stopped`
     // (not blocked by a stale `stopped_nested_runs[nested].post_clear = true`).
@@ -26930,4 +26931,165 @@ fn agy_sends_meta_system_prompt_append_on_new_load_resume_and_fork_when_advertis
             { "type": "text", "text": stead_harness::instructions::wrap_prompt_block(&stead) },
         ])
     );
+}
+
+#[test]
+fn same_poll_child_kill_of_nested_keeps_deep_answer_and_stops_second_run() {
+    let more_deep = json!({ "Recipient": "deep", "Message": "Run 2" });
+    let kill_nested = json!({ "Action": "kill", "ConversationIds": ["nested"] });
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_deep(&temp, true);
+
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("manage_subagents", &kill_nested, "Killed."),
+    );
+    append_steps(&temp, "nested", &[message_step("deep", "Deep 1")]);
+    append_steps(
+        &temp,
+        "nested",
+        &tool_steps("send_message", &more_deep, "Sent."),
+    );
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["deep completed: Deep 1", "deep stopped", "nested stopped"]
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "stop"),
+        ["child stopped"]
+    );
+    append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    assert_nothing_runs(
+        &mut adapter,
+        &reader,
+        &temp,
+        "same-poll child kill + deep run 2",
+    );
+}
+
+#[test]
+fn state_blob_persists_stop_watermarks_and_popped_interrupt_fields() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more_child = json!({ "Recipient": "child", "Message": "More child" });
+    let more_nested = json!({ "Recipient": "nested", "Message": "More nested" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+
+    // Start `child` and `nested` (`running_nested_watermarks["nested"] = 0`).
+    let p1 = send_prompt(&mut adapter, "p1", "Start");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &[prompt_step("Start")]);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("invoke_subagent", &start, &started_output("nested")),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "Go")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child started", "nested started"]
+    );
+
+    let blob_running = adapter.save_state().unwrap();
+    assert_eq!(
+        blob_running.payload["running_nested_watermarks"]["nested"],
+        0
+    );
+
+    // Advance `live_step`, fire a live `Interrupt` (`had_live_step = true`), and pop it into
+    // `popped_interrupts` (`had_live_step = true`, `stopped_nested = ["nested"]`).
+    feed_live_text(&mut adapter, "parent", 20);
+    assert_eq!(
+        interrupt_prompts(&mut adapter, &[p1]),
+        ["nested stopped", "child stopped"]
+    );
+    let blob_unread = adapter.save_state().unwrap();
+    assert_eq!(
+        blob_unread.payload["unread_live"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["had_live_step"],
+        true
+    );
+
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    let blob_popped = adapter.save_state().unwrap();
+    assert_eq!(
+        blob_popped.payload["popped_interrupts"][0]["had_live_step"],
+        true
+    );
+    assert_eq!(
+        blob_popped.payload["popped_interrupts"][0]["stopped_nested"],
+        json!(["nested"])
+    );
+
+    // Reaching `STOPPED_NOTICE` consumes `popped_interrupts`, recording `stop_watermarks["child"]`
+    // and stamping `stopped_nested_runs["nested"]["stop_watermark"] = 0`.
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+    let blob_stamped = adapter.save_state().unwrap();
+    assert_eq!(blob_stamped.payload["stop_watermarks"]["child"], json!([0]));
+    assert_eq!(
+        blob_stamped.payload["stopped_nested_runs"]["nested"]["stop_watermark"],
+        0
+    );
+
+    // Round-tripping preserves every new field verbatim and continues cleanly into Turn 2.
+    let mut restored = AgyAdapter::restore_state(&blob_stamped).unwrap();
+    assert_eq!(restored.save_state().unwrap().payload, blob_stamped.payload);
+
+    // Legacy payloads without the new fields still deserialize cleanly.
+    let mut legacy = blob_stamped.clone();
+    let obj = legacy.payload.as_object_mut().unwrap();
+    obj.remove("stop_watermarks");
+    obj.remove("running_nested_watermarks");
+    obj["stopped_nested_runs"]["nested"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stop_watermark");
+    let _ = AgyAdapter::restore_state(&legacy).unwrap();
+
+    // Post-restore Turn 2 resume + message + answer still settles cleanly.
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("nested", "Run 2")]);
+    assert_eq!(
+        poll_and_restore(&mut restored, &reader),
+        ["nested completed: Run 2"]
+    );
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut restored, "kill-end"),
+        ["child stopped"]
+    );
+    append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+    assert_eq!(poll_and_restore(&mut restored, &reader), [""; 0]);
+    assert_nothing_runs(&mut restored, &reader, &temp, "stop_watermarks state blob");
 }
