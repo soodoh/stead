@@ -1446,6 +1446,7 @@ fn the_needs_you_keys_go_to_the_threads_that_wait_wherever_they_are() {
 #[test]
 fn the_project_keys_step_through_the_projects_from_any_region() {
     let steady = a_busy_steady();
+    answer_create(&steady);
     let mut driver = open(&steady);
     driver.key(alt('5'));
     press(&mut driver, "Half a");
@@ -1467,14 +1468,13 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     prefixed(&mut driver, '(');
     assert_open(&driver, "stead / Harden CI");
 
-    // A Project with nothing to open shows Needs you, and creates nothing.
+    // Inactive Projects come after active ones (blog, stead, empty) and open a new Draft.
     add_project(&steady, "empty");
     driver.wait_for(is_index_change);
     driver.key(alt('L'));
-    driver.key(alt('L'));
-    assert_open(&driver, "empty / Needs you");
-    let is_draft = |body: &RequestBody| matches!(body, RequestBody::ThreadSetDraft { .. });
-    assert!(asked(&steady).iter().all(is_draft), "nothing is created");
+    driver.wait_for(is_response);
+    assert_open(&driver, "empty / New thread");
+    assert!(asked(&steady).contains(&create("/work/empty")));
 }
 
 #[test]
