@@ -3,7 +3,8 @@
 //! The Thread log says when each Turn starts and ends and which one takes each message, which is
 //! sooner than the Thread's record does.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use stead_protocol::Timestamp;
@@ -16,6 +17,7 @@ use stead_protocol::thread_log::{
 use super::find::Find;
 use super::pace::Pace;
 use super::subagent_view::RELAY;
+use crate::opener::LocalImage;
 use crate::render::folding::{Folds, has_ended, is_done, running_turn};
 
 /// How many items a Thread opens with, and how many one page back loads.
@@ -63,6 +65,10 @@ pub(super) struct OpenThread {
     /// Whether its log has arrived.
     pub(super) loaded: bool,
     pub(super) items: Items,
+    /// Cached metadata for local markdown images in this Thread's loaded items.
+    pub(super) local_images: BTreeMap<PathBuf, LocalImage>,
+    /// Working directory against which relative local markdown image paths were resolved.
+    pub(super) image_cwd: String,
     /// How much of the text that streams in shows.
     pub(super) pace: Pace,
     /// The items that aren't loaded, which are older than the ones held.
@@ -126,6 +132,8 @@ impl OpenThread {
             retired_subscription: None,
             loaded: false,
             items: Items::new(),
+            local_images: BTreeMap::new(),
+            image_cwd: String::new(),
             pace: Pace::default(),
             older: Older::default(),
             main: Reading::default(),
@@ -204,6 +212,7 @@ impl OpenThread {
             .collect();
         self.sent.retain(|sent| !logged.contains(&**sent));
         self.pace.clear();
+        self.local_images.clear();
         self.loaded = true;
         self.stop_seeking();
         // Any of the items may say something else now.

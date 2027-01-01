@@ -505,6 +505,8 @@ fn main() {
 			rmSync(buildDir, { recursive: true, force: true });
 		}
 	},
+	// Compiling the Rust probe with rustc can exceed Bun's default 5s timeout under CPU contention.
+	30_000,
 );
 
 test.skipIf(process.platform !== "linux")(

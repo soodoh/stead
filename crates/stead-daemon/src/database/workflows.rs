@@ -12,13 +12,17 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
+use serde_json::Value;
 use stead_engine::{
     CallKind, CallRecord, ClockKey, ClockRead, ClockSource, ConcurrencyPlace, DeletedKeyReceipt,
     JournalStore, LoadedEntry, LoadedFolder, MetadataUpdate, PoolPlace, RegisteredWorkflow, Run,
     RunId, RunState, RunsFilter, StoreEntry, Timer, TimerTarget, VersionHash, VersionSource,
     WorkflowDefinition,
 };
+use stead_protocol::Timestamp;
+use stead_protocol::thread_log::ThreadId;
 
+use super::threads::get_optional_timestamp;
 use super::{WriteTx, json};
 
 /// Selects the columns that [`decode_registered_workflow`] reads.
@@ -416,6 +420,99 @@ pub fn due_timers(connection: &Connection, now: i64) -> rusqlite::Result<Vec<Tim
         .collect()
 }
 
+/// Output slot for a Workflow agent step currently waiting on a Thread's `submit_output` call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingAgentOutput {
+    /// Thread running the waiting agent step.
+    pub thread_id: ThreadId,
+    /// Run waiting on this step.
+    pub run_id: RunId,
+    /// Step name within `run_id`.
+    pub step: String,
+    /// JSON Schema that `submit_output({value})` validates against.
+    pub output_schema: Value,
+    /// Last accepted JSON value (`Some(Value::Null)` is a valid `null` submission), or `None`
+    /// before any valid submission.
+    pub submitted_value: Option<Value>,
+    /// When `submitted_value` was accepted, if any.
+    pub submitted_at: Option<Timestamp>,
+}
+
+/// Sets or replaces the waiting agent output slot for `thread_id`, clearing any prior submission.
+pub fn set_waiting_agent_output(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+    step: &str,
+    output_schema: &Value,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO workflow_agent_outputs (
+             thread_id, run_id, step, output_schema, submitted_value, submitted_at
+         ) VALUES (?1, ?2, ?3, ?4, NULL, NULL)
+         ON CONFLICT (thread_id) DO UPDATE SET
+             run_id = excluded.run_id,
+             step = excluded.step,
+             output_schema = excluded.output_schema,
+             submitted_value = NULL,
+             submitted_at = NULL",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        run_id.as_str(),
+        step,
+        json::encode(output_schema)?,
+    ])?;
+    Ok(())
+}
+
+/// Reads the waiting agent output slot for `thread_id`, if any step awaits output on it.
+pub fn waiting_agent_output(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<WaitingAgentOutput>> {
+    connection
+        .prepare_cached(
+            "SELECT thread_id, run_id, step, output_schema, submitted_value, submitted_at
+             FROM workflow_agent_outputs
+             WHERE thread_id = ?1",
+        )?
+        .query_row([thread_id.as_str()], decode_waiting_agent_output)
+        .optional()
+}
+
+/// Records an accepted `submit_output` value on `thread_id`'s waiting agent step, returning `true`
+/// when a waiting slot existed and was updated.
+pub fn record_agent_output(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    value: &Value,
+    now: Timestamp,
+) -> rusqlite::Result<bool> {
+    let changed = tx
+        .prepare_cached(
+            "UPDATE workflow_agent_outputs
+             SET submitted_value = ?2, submitted_at = ?3
+             WHERE thread_id = ?1",
+        )?
+        .execute(params![
+            thread_id.as_str(),
+            json::encode(value)?,
+            now.unix_millis(),
+        ])?;
+    Ok(changed > 0)
+}
+
+/// Removes the waiting agent output slot for `thread_id`, if any.
+pub fn clear_waiting_agent_output(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM workflow_agent_outputs WHERE thread_id = ?1")?
+        .execute([thread_id.as_str()])?;
+    Ok(())
+}
+
 impl JournalStore for WriteTx<'_> {
     type Error = rusqlite::Error;
 
@@ -500,6 +597,8 @@ impl JournalStore for WriteTx<'_> {
             "DELETE FROM workflow_timers WHERE kind IN ('call', 'resume') AND owner = ?1",
         )?
         .execute([run_id])?;
+        self.prepare_cached("DELETE FROM workflow_agent_outputs WHERE run_id = ?1")?
+            .execute([run_id])?;
         self.prepare_cached("DELETE FROM workflow_runs WHERE id = ?1")?
             .execute([run_id])?;
         Ok(())
@@ -1050,4 +1149,15 @@ fn decode_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
         }
     };
     Ok(Timer { target, due_at })
+}
+
+fn decode_waiting_agent_output(row: &Row<'_>) -> rusqlite::Result<WaitingAgentOutput> {
+    Ok(WaitingAgentOutput {
+        thread_id: ThreadId::new(row.get::<_, String>(0)?),
+        run_id: RunId::new(row.get::<_, String>(1)?),
+        step: row.get(2)?,
+        output_schema: json::get(row, 3)?,
+        submitted_value: json::get_optional(row, 4)?,
+        submitted_at: get_optional_timestamp(row, 5)?,
+    })
 }
