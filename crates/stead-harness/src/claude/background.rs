@@ -81,6 +81,11 @@ impl Background {
         self.finished_cause()
     }
 
+    /// Whether any announced scheduled wake-up is still pending its Turn.
+    pub(super) fn has_wake_ups(&self) -> bool {
+        !self.wake_ups.is_empty()
+    }
+
     /// Notes that Claude announced a scheduled wake-up.
     pub(super) fn announce_wake_up(&mut self, uuid: String) {
         self.wake_ups.insert(uuid);

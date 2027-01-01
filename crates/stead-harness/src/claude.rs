@@ -132,6 +132,9 @@ pub struct ClaudeAdapter {
     /// What else is known about the `pending_prompts`, by the same uuids.
     #[serde(default)]
     sent_messages: BTreeMap<String, SentMessage>,
+    /// Whether Claude has emitted `system/init` for a Turn whose `result` has not arrived yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    turn_initialized: bool,
     /// Which sent user messages belong to the Turn currently starting or running, cleared when
     /// the Turn's `result` arrives.
     #[serde(default, skip_serializing_if = "TurnPrompts::is_unknown")]
@@ -554,9 +557,6 @@ impl TurnPrompts {
     fn record_messages(&mut self, incoming: impl IntoIterator<Item = String>) {
         let mut iter = incoming.into_iter().peekable();
         if iter.peek().is_none() {
-            if matches!(self, Self::Unknown) {
-                *self = Self::NoMessages;
-            }
             return;
         }
         match self {
@@ -675,6 +675,7 @@ impl ClaudeAdapter {
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
+            turn_initialized: false,
             turn_prompts: TurnPrompts::Unknown,
             cancelled_read_messages: BTreeMap::new(),
             background: Background::spared_by_interrupts(),
@@ -828,9 +829,10 @@ impl ClaudeAdapter {
         })
     }
 
-    /// Whether a Turn is running or a sent message is waiting for Claude to echo it and start one.
+    /// Whether a Turn is running, initialized (`system/init` seen before `result`), or a sent
+    /// message is waiting for Claude to echo it and start one.
     pub(super) fn turn_in_progress(&self) -> bool {
-        self.turn_active || !self.pending_prompts.is_empty()
+        self.turn_active || self.turn_initialized || !self.pending_prompts.is_empty()
     }
 
     fn waits_for_turn_end(&self, body: &CommandBody) -> bool {
@@ -858,10 +860,15 @@ impl ClaudeAdapter {
             && self.turn_in_progress()
             && !self.settings.is_waiting_for_startup()
             && !self.has_settings_command_in_flight()
-            && !self
-                .deferred_commands
-                .iter()
-                .any(|command| matches!(command.body, CommandBody::Steer { .. }))
+            && !self.deferred_commands.iter().any(|command| {
+                matches!(
+                    command.body,
+                    CommandBody::Steer { .. }
+                        | CommandBody::Prompt { .. }
+                        | CommandBody::Compact { .. }
+                        | CommandBody::FreshSession
+                )
+            })
         {
             return false;
         }
@@ -1179,29 +1186,19 @@ impl ClaudeAdapter {
                 wire::LifecycleState::Started if wakeup_source.is_some() => {
                     if !self.turn_active {
                         self.background.announce_wake_up(command_uuid);
-                        if self.turn_prompts.is_unknown() {
+                        if !self.turn_initialized && self.turn_prompts.is_unknown() {
                             self.turn_prompts = TurnPrompts::NoMessages;
                         }
                     }
                 }
                 wire::LifecycleState::Started => self.mark_read(&command_uuid),
                 wire::LifecycleState::Completed => {
-                    if self.background.end_wake_up(&command_uuid)
-                        && !self.turn_active
-                        && matches!(self.turn_prompts, TurnPrompts::NoMessages)
-                    {
-                        self.turn_prompts = TurnPrompts::Unknown;
-                    }
+                    self.end_wake_up(&command_uuid);
                     self.complete_message(&command_uuid);
                 }
                 // Claude doesn't have to repeat the `wakeup_source`.
                 wire::LifecycleState::Cancelled => {
-                    if self.background.end_wake_up(&command_uuid)
-                        && !self.turn_active
-                        && matches!(self.turn_prompts, TurnPrompts::NoMessages)
-                    {
-                        self.turn_prompts = TurnPrompts::Unknown;
-                    }
+                    self.end_wake_up(&command_uuid);
                     self.drop_message(&command_uuid);
                 }
                 wire::LifecycleState::Other => {}
@@ -1700,19 +1697,26 @@ impl ClaudeAdapter {
 
     fn handle_init(&mut self, init: wire::Init) {
         self.session_saved = true;
+        self.turn_initialized = true;
         self.follow_session(init.session_id);
+        let takes_messages = !init.user_message_uuids.is_empty();
         if !self.turn_active {
-            let takes_messages = !init.user_message_uuids.is_empty();
             self.background.begin_turn(takes_messages);
             self.turn_prompts = if takes_messages {
                 TurnPrompts::Messages {
                     uuids: init.user_message_uuids.into_iter().collect(),
                 }
-            } else {
+            } else if self.background.has_wake_ups() || !self.has_read_pending_prompt() {
                 TurnPrompts::NoMessages
+            } else {
+                TurnPrompts::Unknown
             };
-        } else {
+        } else if takes_messages {
             self.turn_prompts.record_messages(init.user_message_uuids);
+        } else if self.turn_prompts.is_unknown()
+            && (self.background.has_wake_ups() || !self.has_read_pending_prompt())
+        {
+            self.turn_prompts = TurnPrompts::NoMessages;
         }
         if let Some(model) = init.model {
             self.usage.start_turn(model);
@@ -2019,13 +2023,33 @@ impl ClaudeAdapter {
         true
     }
 
+    /// Whether any prompt still in `pending_prompts` has already been marked `started` by Claude.
+    fn has_read_pending_prompt(&self) -> bool {
+        self.pending_prompts.keys().any(|uuid| {
+            self.sent_messages
+                .get(uuid)
+                .is_some_and(|message| message.is_read)
+        })
+    }
+
+    /// Ends an announced scheduled wake-up if `uuid` names one, clearing `TurnPrompts::NoMessages`
+    /// only when no Turn is active or initialized and no other wake-up remains pending.
+    fn end_wake_up(&mut self, uuid: &str) {
+        if self.background.end_wake_up(uuid)
+            && !self.turn_active
+            && !self.turn_initialized
+            && !self.background.has_wake_ups()
+            && matches!(self.turn_prompts, TurnPrompts::NoMessages)
+        {
+            self.turn_prompts = TurnPrompts::Unknown;
+        }
+    }
+
     /// Stops waiting for a prompt that Claude marked `completed` without echoing it.
     fn complete_message(&mut self, uuid: &str) {
         if self.settle_read_message(uuid) {
-            if self.turn_active || !self.pending_prompts.is_empty() {
+            if self.turn_active || self.turn_initialized {
                 self.turn_prompts.record_message(uuid.to_owned());
-            } else {
-                self.turn_prompts = TurnPrompts::Unknown;
             }
             self.flush_idle();
         }
@@ -2051,9 +2075,6 @@ impl ClaudeAdapter {
     /// command id and content until the next Turn ends in case a late `user` replay arrives.
     fn drop_message(&mut self, uuid: &str) {
         if self.drop_unread_message(uuid) {
-            if !self.turn_active && self.pending_prompts.is_empty() {
-                self.turn_prompts = TurnPrompts::Unknown;
-            }
             self.flush_idle();
             return;
         }
@@ -2071,18 +2092,14 @@ impl ClaudeAdapter {
                 content: message.content,
             },
         );
-        if self.turn_active || !self.pending_prompts.is_empty() {
+        if self.turn_active || self.turn_initialized {
             self.turn_prompts.record_message(uuid.to_owned());
-        } else {
-            self.turn_prompts = TurnPrompts::Unknown;
         }
         self.flush_idle();
     }
 
-    /// Clears prompts that failed before Claude started a Turn, so they don't keep Turn-end
-    /// commands or Rewind exit blocked forever. When Claude already marked some pending prompts
-    /// as `started`, only those belonged to the failing Turn and unread queued steers stay pending.
-    fn clear_unstarted_prompts(&mut self) {
+    /// Settles every pending prompt Claude already marked `started`, returning whether any existed.
+    fn settle_read_pending_prompts(&mut self) -> bool {
         let read_uuids: Vec<String> = self
             .pending_prompts
             .keys()
@@ -2093,10 +2110,20 @@ impl ClaudeAdapter {
             })
             .cloned()
             .collect();
-        if !read_uuids.is_empty() {
-            for uuid in read_uuids {
-                self.settle_read_message(&uuid);
-            }
+        if read_uuids.is_empty() {
+            return false;
+        }
+        for uuid in read_uuids {
+            self.settle_read_message(&uuid);
+        }
+        true
+    }
+
+    /// Clears prompts that failed before Claude started a Turn, so they don't keep Turn-end
+    /// commands or Rewind exit blocked forever. When Claude already marked some pending prompts
+    /// as `started`, only those belonged to the failing Turn and unread queued steers stay pending.
+    fn clear_unstarted_prompts(&mut self) {
+        if self.settle_read_pending_prompts() {
             return;
         }
         for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
@@ -2305,6 +2332,7 @@ impl ClaudeAdapter {
             self.usage.clear_turn_speed();
             self.settings.out_of_credits_this_turn = false;
             self.background.discard_empty_turn();
+            self.turn_initialized = false;
             self.turn_prompts = TurnPrompts::Unknown;
             self.cancelled_read_messages.clear();
             self.flush_idle();
@@ -2317,7 +2345,9 @@ impl ClaudeAdapter {
                 self.usage.clear_turn_speed();
                 self.settings.out_of_credits_this_turn = false;
                 self.background.discard_empty_turn();
+                self.turn_initialized = false;
                 self.turn_prompts = TurnPrompts::Unknown;
+                self.flush_idle();
                 return;
             }
             self.background.refine_from_result(&result);
@@ -2352,12 +2382,16 @@ impl ClaudeAdapter {
             turn_prompts.record_messages(result_uuids);
         }
         self.turn_active = false;
+        self.turn_initialized = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
         match turn_prompts {
             TurnPrompts::Messages { uuids } => {
                 for uuid in uuids {
                     self.settle_read_message(&uuid);
+                }
+                if is_unstarted_error && !from_task {
+                    self.settle_read_pending_prompts();
                 }
             }
             TurnPrompts::NoMessages => {}
@@ -2891,6 +2925,7 @@ impl Adapter for ClaudeAdapter {
         }
         self.fail_open_calls(|_| true);
         self.fail_subagents();
+        self.turn_initialized = false;
         if std::mem::take(&mut self.turn_active) {
             let outcome = TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned(),

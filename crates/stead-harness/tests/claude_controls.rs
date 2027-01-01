@@ -3686,14 +3686,10 @@ fn model_switch_and_fast_toggle_during_a_turn_defer_when_fast_is_involved() {
             model: "haiku".to_owned(),
         },
     ));
-    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "next turn"));
     assert_eq!(adapter.drain_outputs(), []);
-    assert_eq!(
-        adapter.held_commands(),
-        [CommandId::new("cmd-haiku"), CommandId::new("cmd-p")]
-    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-haiku")]);
 
-    // Steer and Interrupt still reach the running Turn immediately.
+    // Steer reaches the running Turn immediately past deferred Turn-end settings changes.
     adapter.handle_command(command(
         "cmd-steer",
         CommandBody::Steer {
@@ -3704,6 +3700,15 @@ fn model_switch_and_fast_toggle_during_a_turn_defer_when_fast_is_involved() {
     assert_eq!(cmd_id, Some(CommandId::new("cmd-steer")));
     assert_eq!(steer_msg["priority"], "next");
     let steer_uuid = steer_msg["uuid"].as_str().expect("steer uuid").to_owned();
+
+    // A following Prompt waits behind SetModel for Turn end, while Interrupt still reaches the
+    // running Turn immediately.
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "next turn"));
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-haiku"), CommandId::new("cmd-p")]
+    );
 
     adapter.handle_command(Command::interrupt(CommandId::new("cmd-int")));
     let (cmd_id, int_req) = written(&mut adapter);
@@ -5451,4 +5456,622 @@ fn un_echoed_turn_end_and_lifecycle_paths_unblock_fast_changes_while_keeping_unr
             content,
         } if *id == CommandId::new("cmd-p1") && content == &[ContentBlock::text("late echo")]
     )));
+}
+
+#[test]
+fn turn_initialized_and_turn_prompts_transitions_stay_consistent() {
+    use stead_harness::event::WithdrawalOutcome;
+    use stead_harness::model_option::ModelOptionValue;
+
+    let api_retry = || {
+        json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": 1,
+            "max_retries": 3,
+            "retry_delay_ms": 500,
+            "error_status": 529,
+            "error": "overloaded",
+        })
+    };
+    let lifecycle = |uuid: &str, state: &str| {
+        json!({
+            "type": "command_lifecycle",
+            "command_uuid": uuid,
+            "state": state,
+        })
+    };
+    let unstarted_error = || {
+        json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "errors": ["failed before start"],
+        })
+    };
+
+    // 1. When `p1` ends via `completed` or `cancelled` without `init`/`result` while unread steer
+    // `s1` is queued, `turn_prompts` stays `Unknown` so a subsequent unstarted error `result` for
+    // `s1` clears `s1` instead of deadlocking `turn_in_progress()`.
+    for terminal_state in ["completed", "cancelled"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        feed(&mut adapter, &[lifecycle(&p1_uuid, "started")]);
+        adapter.handle_command(steer_text("cmd-s1", "queued unread"));
+        let _ = written(&mut adapter);
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(&mut adapter, &[lifecycle(&p1_uuid, terminal_state)]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "unread s1 must keep SetModel deferred after p1 {terminal_state}: {writes:?}"
+        );
+
+        feed(&mut adapter, &[unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(
+            writes.len(),
+            1,
+            "s1 unstarted error after p1 {terminal_state} must flush SetModel: {writes:?}"
+        );
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+    }
+
+    // 2a. When `init(user_message_uuids: [p1])` already arrived (`turn_initialized == true`),
+    // `cancelled` or `completed` for sole prompt `p1` before `result` must NOT prematurely flush
+    // deferred `SetModel`/`SetModelOption("fast", ...)` or staged `RewindTo` (including across
+    // `StateBlob` restore), and must flush once `result` arrives.
+    for terminal_state in ["cancelled", "completed"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "sole"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        let mut turn_init = common::init();
+        turn_init["user_message_uuids"] = json!([p1_uuid]);
+        feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), turn_init]);
+        adapter.drain_outputs();
+
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        adapter.handle_command(command(
+            "cmd-fast-off",
+            CommandBody::SetModelOption {
+                option: "fast".to_owned(),
+                value: ModelOptionValue::Switch(false),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        let mut adapter = restart(&adapter);
+        feed(&mut adapter, &[lifecycle(&p1_uuid, terminal_state)]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "{terminal_state} before result must not flush fast changes mid-Turn: {writes:?}"
+        );
+
+        feed(&mut adapter, &[unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+
+        // Same ordering must also hold back a staged `RewindTo` until `result`.
+        let mut rewind_adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        rewind_adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "rewind"));
+        let (_, p1_write) = written(&mut rewind_adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        let mut turn_init = common::init();
+        turn_init["user_message_uuids"] = json!([p1_uuid]);
+        feed(
+            &mut rewind_adapter,
+            &[lifecycle(&p1_uuid, "started"), turn_init],
+        );
+        rewind_adapter.drain_outputs();
+        rewind_adapter.handle_command(command(
+            "cmd-rewind",
+            CommandBody::RewindTo {
+                anchor: Anchor::claude_uuid("u-anchor"),
+            },
+        ));
+        assert_eq!(rewind_adapter.drain_outputs(), []);
+
+        feed(&mut rewind_adapter, &[lifecycle(&p1_uuid, terminal_state)]);
+        assert_eq!(
+            rewind_adapter.drain_outputs(),
+            [],
+            "{terminal_state} before result must not emit RequestExit mid-Turn"
+        );
+        feed(&mut rewind_adapter, &[unstarted_error()]);
+        let outputs = rewind_adapter.drain_outputs();
+        assert!(
+            matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
+            "{outputs:?}"
+        );
+    }
+
+    // 2b. If a new message `p2` enters `pending_prompts` after `init([p1])` + `p1` `cancelled`
+    // and before `p1`'s `num_turns: 0` error `result`, `p1`'s `result` must keep `p2` intact
+    // (preserving both `CommandId` correlation on replay and `WithdrawSteer`).
+    for terminal_state in ["cancelled", "completed"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        let mut turn_init = common::init();
+        turn_init["user_message_uuids"] = json!([p1_uuid]);
+        feed(
+            &mut adapter,
+            &[
+                lifecycle(&p1_uuid, "started"),
+                turn_init,
+                lifecycle(&p1_uuid, terminal_state),
+            ],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "second"));
+        let (_, p2_write) = written(&mut adapter);
+        let p2_uuid = p2_write["uuid"].as_str().expect("p2 uuid").to_owned();
+
+        feed(&mut adapter, &[unstarted_error()]);
+        adapter.drain_outputs();
+
+        // Clone to check both `WithdrawSteer` and `CommandId` replay correlation on `p2`.
+        let mut withdraw_adapter = adapter.clone();
+        withdraw_adapter.handle_command(command(
+            "cmd-withdraw-p2",
+            CommandBody::WithdrawSteer {
+                steer: CommandId::new("cmd-p2"),
+            },
+        ));
+        let (_, cancel_req) = written(&mut withdraw_adapter);
+        assert_eq!(cancel_req["request"]["subtype"], "cancel_async_message");
+        assert_eq!(cancel_req["request"]["message_uuid"], p2_uuid);
+        feed(
+            &mut withdraw_adapter,
+            &[accepted(
+                &cancel_req,
+                json!({"cancelled": true, "message_uuid": p2_uuid}),
+            )],
+        );
+        assert_eq!(
+            events(&mut withdraw_adapter),
+            [Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-p2"),
+                outcome: WithdrawalOutcome::Withdrawn,
+            })]
+        );
+
+        feed(
+            &mut adapter,
+            &[common::replay(&p2_uuid, json!("second")), common::success()],
+        );
+        assert!(events(&mut adapter).iter().any(|e| matches!(
+            &e.kind,
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } if *id == CommandId::new("cmd-p2")
+        )));
+    }
+
+    // 2c. An empty task result (`num_turns: 0`, `origin.kind: "task-notification"`, `is_error: false`)
+    // clears `turn_initialized` and flushes commands deferred after its `init`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    let mut task_init = common::init();
+    task_init["user_message_uuids"] = json!([]);
+    feed(&mut adapter, &[task_init]);
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "num_turns": 0,
+            "origin": {"kind": "task-notification", "runId": "run-1"},
+        })],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 3. Withdrawing an unrelated unread prompt `p1` while `!turn_active` after a wake-up or
+    // background-work `init` must not overwrite `TurnPrompts::NoMessages` to `Unknown`: a later
+    // unread prompt `p2` must survive that Turn's `api_retry` -> `num_turns: 0` error `result`.
+    for start_with_init in [false, true] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "withdraw"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("p1 uuid").to_owned();
+        if start_with_init {
+            let mut bg_init = common::init();
+            bg_init["user_message_uuids"] = json!([]);
+            feed(&mut adapter, &[bg_init]);
+        } else {
+            feed(
+                &mut adapter,
+                &[json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-1",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                })],
+            );
+        }
+        adapter.drain_outputs();
+
+        adapter.handle_command(command(
+            "cmd-withdraw-p1",
+            CommandBody::WithdrawSteer {
+                steer: CommandId::new("cmd-p1"),
+            },
+        ));
+        let (_, cancel_req) = written(&mut adapter);
+        feed(
+            &mut adapter,
+            &[accepted(
+                &cancel_req,
+                json!({"cancelled": true, "message_uuid": p1_uuid}),
+            )],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "keep me"));
+        let (_, p2_write) = written(&mut adapter);
+        let p2_uuid = p2_write["uuid"].as_str().expect("p2 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(&mut adapter, &[api_retry(), unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "withdrawing unrelated p1 must not wipe p2 (start_with_init={start_with_init}): {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&p2_uuid, json!("keep me")),
+                common::success(),
+            ],
+        );
+        let (writes, emitted) = requested(&mut adapter);
+        assert!(emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } if *id == CommandId::new("cmd-p2")
+        )));
+        assert_eq!(writes.len(), 1, "{writes:?}");
+    }
+
+    // 4a. Wake-up `completed`/`cancelled` arriving after `system/init` (while `!turn_active`)
+    // must keep `TurnPrompts::NoMessages` so an unread steer survives `num_turns: 0` error `result`.
+    for terminal_state in ["completed", "cancelled"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        let mut wake_init = common::init();
+        wake_init["user_message_uuids"] = json!([]);
+        feed(
+            &mut adapter,
+            &[
+                json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-1",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                }),
+                wake_init,
+            ],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "keep unread"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("s1 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(
+            &mut adapter,
+            &[lifecycle("wake-1", terminal_state), unstarted_error()],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "wake-up {terminal_state} after init must not wipe unread steer: {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("keep unread")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+    }
+
+    // 4b. Ending one wake-up while a second wake-up remains pending keeps `NoMessages` so an
+    // unread steer survives the second wake-up's `api_retry` -> `num_turns: 0` error `result`.
+    for terminal_state in ["completed", "cancelled"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        feed(
+            &mut adapter,
+            &[
+                json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-1",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                }),
+                json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-2",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                }),
+                lifecycle("wake-1", terminal_state),
+            ],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "keep unread"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("s1 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(&mut adapter, &[api_retry(), unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "ending wake-1 ({terminal_state}) with wake-2 pending must not wipe s1: {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("keep unread")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+    }
+
+    // 4c. Cancelling the sole pending wake-up before `init` resets `NoMessages -> Unknown`, so a
+    // subsequent user prompt failing before `init` still clears and flushes deferred commands.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(
+        &mut adapter,
+        &[
+            json!({
+                "type": "command_lifecycle",
+                "command_uuid": "wake-1",
+                "state": "started",
+                "wakeup_source": "loop_wakeup",
+            }),
+            lifecycle("wake-1", "cancelled"),
+        ],
+    );
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "fail"));
+    let _ = written(&mut adapter);
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[unstarted_error()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+
+    // 5. An `init` that omits `user_message_uuids` (older Claude CLIs / fake harness) while `p1`
+    // is already `is_read` and no wake-up is pending must NOT set `NoMessages`: a `num_turns: 0`
+    // error `result` before `user` replay clears `p1` while keeping any unread steer `s1` (both
+    // before `turn_active` and after `api_retry`, and also when `p1` is cancelled before `result`).
+    // 5a: sole `is_read` prompt unblocks `SetModel`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "legacy"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("p1 uuid").to_owned();
+    feed(
+        &mut adapter,
+        &[lifecycle(&p1_uuid, "started"), common::init()],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[unstarted_error()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(
+        writes.len(),
+        1,
+        "legacy init without user_message_uuids must not leak read prompt: {writes:?}"
+    );
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 5b: `is_read` `p1` + unread `s1` across direct `init` error, `api_retry` -> `init` error,
+    // and `init` -> `p1 cancelled` -> error.
+    for variant in ["direct", "api_retry_before_init", "cancelled_before_result"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "legacy"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("p1 uuid").to_owned();
+        if variant == "api_retry_before_init" {
+            feed(
+                &mut adapter,
+                &[lifecycle(&p1_uuid, "started"), api_retry(), common::init()],
+            );
+        } else {
+            feed(
+                &mut adapter,
+                &[lifecycle(&p1_uuid, "started"), common::init()],
+            );
+        }
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "unread steer"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("s1 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        if variant == "cancelled_before_result" {
+            feed(&mut adapter, &[lifecycle(&p1_uuid, "cancelled")]);
+            let (writes, _) = requested(&mut adapter);
+            assert!(writes.is_empty(), "{writes:?}");
+        }
+        feed(&mut adapter, &[unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "unread steer must stay pending ({variant}): {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        // `p1` is already cleared, so finishing `s1` alone unblocks `SetModel`.
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("unread steer")),
+                common::success(),
+            ],
+        );
+        let (writes, emitted) = requested(&mut adapter);
+        assert!(emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } if *id == CommandId::new("cmd-s1")
+        )));
+        assert_eq!(writes.len(), 1, "variant={variant}: {writes:?}");
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+    }
+}
+
+#[test]
+fn steer_does_not_bypass_deferred_prompt_compact_or_fresh_session() {
+    // Hand-written frames verifying that when `deferred_commands` contains `[SetModel, <barrier>]`
+    // (`Prompt`, `Compact`, or `FreshSession`) during a running Turn, an incoming `Steer` waits
+    // behind the barrier instead of jumping ahead, whereas a `Steer` behind `[SetModel]` alone
+    // still steers the running Turn immediately.
+    let barriers = [
+        (
+            "prompt",
+            CommandBody::Prompt {
+                content: vec![ContentBlock::text("next turn")],
+            },
+        ),
+        ("compact", CommandBody::Compact { instructions: None }),
+        ("fresh_session", CommandBody::FreshSession),
+    ];
+
+    for (label, barrier) in barriers {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        feed(&mut adapter, &[common::replay("u-1", json!("working"))]);
+        adapter.drain_outputs();
+
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        // Behind `[SetModel]` alone, a `Steer` still reaches the running Turn immediately.
+        adapter.handle_command(steer_text("cmd-s0", "mid-turn"));
+        let (id, steer_write) = written(&mut adapter);
+        assert_eq!(id, Some(CommandId::new("cmd-s0")), "{label}");
+        assert_eq!(steer_write["priority"], "next", "{label}");
+
+        // Once `Prompt` / `Compact` / `FreshSession` is queued behind `SetModel`, a subsequent
+        // `Steer` must wait behind that barrier instead of jumping ahead.
+        adapter.handle_command(command("cmd-barrier", barrier));
+        adapter.handle_command(steer_text("cmd-s1", "after barrier"));
+        assert_eq!(
+            adapter.drain_outputs(),
+            [],
+            "Steer must defer behind {label}"
+        );
+        assert_eq!(
+            adapter.held_commands(),
+            [
+                CommandId::new("cmd-fable"),
+                CommandId::new("cmd-barrier"),
+                CommandId::new("cmd-s1"),
+            ],
+            "{label}"
+        );
+    }
 }
