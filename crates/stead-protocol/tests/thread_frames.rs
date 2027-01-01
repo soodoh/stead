@@ -338,29 +338,7 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
 
 #[test]
 fn thread_send_and_related_constructors_match_full_literals_on_the_wire() {
-    let thread_id = ThreadId::new(THREAD_ID);
-    let plain = RequestBody::ThreadSend {
-        thread_id: thread_id.clone(),
-        text: "Hello".to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    };
-    let constructed = RequestBody::thread_send(thread_id.clone(), "Hello");
-    assert_eq!(constructed, plain);
-    assert_eq!(
-        serde_json::to_value(&constructed).unwrap(),
-        serde_json::to_value(&plain).unwrap()
-    );
-
-    for follow_up in [None, Some(FollowUp::Steer), Some(FollowUp::Queue)] {
-        let full = RequestBody::ThreadSend {
-            thread_id: thread_id.clone(),
-            text: "Hello".to_owned(),
-            follow_up,
-            attachments: Vec::new(),
-        };
-        let constructed =
-            RequestBody::thread_send_with_follow_up(thread_id.clone(), "Hello", follow_up);
+    fn assert_same_wire_value<T: Serialize + PartialEq + Debug>(constructed: T, full: T) {
         assert_eq!(constructed, full);
         assert_eq!(
             serde_json::to_value(&constructed).unwrap(),
@@ -368,43 +346,56 @@ fn thread_send_and_related_constructors_match_full_literals_on_the_wire() {
         );
     }
 
-    let interrupt_full = RequestBody::ThreadInterruptAndSend {
-        thread_id: thread_id.clone(),
-        text: "Instead".to_owned(),
-        attachments: Vec::new(),
-    };
-    let interrupt_constructed =
-        RequestBody::thread_interrupt_and_send(thread_id.clone(), "Instead");
-    assert_eq!(interrupt_constructed, interrupt_full);
-    assert_eq!(
-        serde_json::to_value(&interrupt_constructed).unwrap(),
-        serde_json::to_value(&interrupt_full).unwrap()
+    let thread_id = ThreadId::new(THREAD_ID);
+    assert_same_wire_value(
+        RequestBody::thread_send(thread_id.clone(), "Hello"),
+        RequestBody::ThreadSend {
+            thread_id: thread_id.clone(),
+            text: "Hello".to_owned(),
+            follow_up: None,
+            attachments: Vec::new(),
+        },
     );
 
-    for text in [None, Some("Draft".to_owned()), Some(String::new())] {
-        let draft_full = RequestBody::ThreadSetDraft {
-            thread_id: thread_id.clone(),
-            text: text.clone(),
-            attachments: None,
-        };
-        let draft_constructed = RequestBody::thread_set_draft(thread_id.clone(), text);
-        assert_eq!(draft_constructed, draft_full);
-        assert_eq!(
-            serde_json::to_value(&draft_constructed).unwrap(),
-            serde_json::to_value(&draft_full).unwrap()
+    for follow_up in [None, Some(FollowUp::Steer), Some(FollowUp::Queue)] {
+        assert_same_wire_value(
+            RequestBody::thread_send_with_follow_up(thread_id.clone(), "Hello", follow_up),
+            RequestBody::ThreadSend {
+                thread_id: thread_id.clone(),
+                text: "Hello".to_owned(),
+                follow_up,
+                attachments: Vec::new(),
+            },
         );
     }
 
-    let queued_full = QueuedMessage {
-        id: ItemId::new(ITEM_ID),
-        text: "Later".to_owned(),
-        attachments: Vec::new(),
-    };
-    let queued_constructed = QueuedMessage::new(ItemId::new(ITEM_ID), "Later");
-    assert_eq!(queued_constructed, queued_full);
-    assert_eq!(
-        serde_json::to_value(&queued_constructed).unwrap(),
-        serde_json::to_value(&queued_full).unwrap()
+    assert_same_wire_value(
+        RequestBody::thread_interrupt_and_send(thread_id.clone(), "Instead"),
+        RequestBody::ThreadInterruptAndSend {
+            thread_id: thread_id.clone(),
+            text: "Instead".to_owned(),
+            attachments: Vec::new(),
+        },
+    );
+
+    for text in [None, Some("Draft".to_owned()), Some(String::new())] {
+        assert_same_wire_value(
+            RequestBody::thread_set_draft(thread_id.clone(), text.clone()),
+            RequestBody::ThreadSetDraft {
+                thread_id: thread_id.clone(),
+                text,
+                attachments: None,
+            },
+        );
+    }
+
+    assert_same_wire_value(
+        QueuedMessage::new(ItemId::new(ITEM_ID), "Later"),
+        QueuedMessage {
+            id: ItemId::new(ITEM_ID),
+            text: "Later".to_owned(),
+            attachments: Vec::new(),
+        },
     );
 }
 
