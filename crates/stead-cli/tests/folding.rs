@@ -68,7 +68,7 @@ fn press(driver: &mut AppDriver<SteadTui>, keys: &str) {
 fn rows(driver: &AppDriver<SteadTui>) -> Vec<String> {
     let screen = driver.screen();
     let rows: Vec<&str> = screen.lines().collect();
-    let rows = rows[2..rows.len() - 4].iter();
+    let rows = rows[2..rows.len() - 6].iter();
     let rows = rows.map(|row| row.trim_matches('"').trim_end().to_owned());
     rows.filter(|row| !row.is_empty()).collect()
 }
@@ -354,7 +354,7 @@ fn a_call_that_is_open_opens_the_run_it_joins_although_that_was_folded() {
             append_output("t2", "Cargo.toml"),
         ]);
         let mut driver = open(&steady);
-        driver.resize(SIZES[2]);
+        driver.resize(Size::new(60, 22));
         click_on(&mut driver, "Read 1 file ›");
         click_on(&mut driver, "Read 1 file ⌄");
         click_on(&mut driver, "⠋ $ ls");
@@ -518,7 +518,7 @@ fn a_request_that_is_answered_while_the_user_reads_back_keeps_its_rows() {
         text("a1", "assistant_message", &lines.join("  \n")),
     ]);
     let mut driver = open(&steady);
-    driver.resize(SIZES[2]);
+    driver.resize(Size::new(60, 22));
     driver.key(KeyCode::PageUp);
     driver.key(KeyCode::PageUp);
     let two = find(&driver, "two");
@@ -597,7 +597,7 @@ fn a_click_on_any_row_opens_what_is_folded() {
 fn what_opens_stays_on_its_row_of_the_screen() {
     let steady = FakeSteady::new();
     let mut driver = open_after(&steady, ALL);
-    driver.resize(SIZES[1]);
+    driver.resize(Size::new(80, 26));
     let line = "Worked for 38s";
     let before = find(&driver, line);
     click_on(&mut driver, line);
