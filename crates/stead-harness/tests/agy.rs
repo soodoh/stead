@@ -27093,3 +27093,185 @@ fn state_blob_persists_stop_watermarks_and_popped_interrupt_fields() {
     assert_eq!(poll_and_restore(&mut restored, &reader), [""; 0]);
     assert_nothing_runs(&mut restored, &reader, &temp, "stop_watermarks state blob");
 }
+
+#[test]
+fn finish_child_work_stops_left_out_start_under_popped_interrupt_without_live_step() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+
+    let p1 = send_prompt(&mut adapter, "p1", "Start");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &[prompt_step("Start")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    // Left-out `Start(child)` with `live_step == None`, followed by a live `Interrupt` that pops
+    // into `popped_interrupts` (`had_live_step == false`) before `Start(child)` flushes.
+    assert_eq!(interrupt_prompts(&mut adapter, &[p1]), [""; 0]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    assert_eq!(
+        lifecycle_with_answers(&adapter.finish_child_work(&reader).unwrap()),
+        ["child started", "child stopped"]
+    );
+}
+
+#[test]
+fn turn_2_starter_message_after_popped_interrupt_pre_stop_starter_message_reports_stopped() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more_child = json!({ "Recipient": "child", "Message": "More child" });
+    let more_nested = json!({ "Recipient": "nested", "Message": "More nested" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+
+    let p1 = send_prompt(&mut adapter, "p1", "Turn 1");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &[prompt_step("Turn 1")]);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+    // Turn 1 live Interrupt pops before `Start(nested)` is read (`popped.stopped_nested == {}`).
+    assert_eq!(interrupt_prompts(&mut adapter, &[p1]), ["child stopped"]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    // Poll 2 reads `child`'s pre-interrupt `[Start(nested), Done, Send(nested)]`, emitting
+    // `nested stopped` for Turn 1 while `STOPPED_NOTICE` is still unread.
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("invoke_subagent", &start, &started_output("nested")),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "Go")]);
+    append_steps(&temp, "child", &[message_step("nested", "Done")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "More nested")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested started", "nested completed: Done", "nested stopped"]
+    );
+
+    // Turn 2: `Prompt 2` + `STOPPED_NOTICE`, `Send(child)` + `KillAll(parent)`, and `child`
+    // receives `More child` (`0 -> 1`) then sends Turn 2's `Send(nested)`.
+    let _p2 = send_prompt(&mut adapter, "p2", "Go on");
+    let _ = drain_events(&mut adapter);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-send-child",
+        "send_message",
+        &more_child,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    assert_eq!(
+        LiveStop::KillAll.feed(&mut adapter, "kill-t2"),
+        ["child stopped"]
+    );
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    append_steps(&temp, "parent", &LiveStop::KillAll.steps());
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "More nested")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested stopped"],
+        "Turn 2 pre-KillAll starter send must emit nested stopped"
+    );
+    assert_nothing_runs(
+        &mut adapter,
+        &reader,
+        &temp,
+        "turn 2 starter send after popped interrupt",
+    );
+}
+
+#[test]
+fn two_popped_interrupts_still_stop_left_out_turn_2_direct_resume() {
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more_child = json!({ "Recipient": "child", "Message": "Turn 2" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+
+    let p1 = send_prompt(&mut adapter, "p1", "Turn 1");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &[prompt_step("Turn 1")]);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+    // Turn 1 live Interrupt pops into `popped_interrupts[0]`, setting `interrupted_subagents = {child}`.
+    assert_eq!(interrupt_prompts(&mut adapter, &[p1]), ["child stopped"]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    // Turn 2: `Prompt 2` + left-out `Send(child)` + live Interrupt 2 (advancing `live_step`),
+    // which pops into `popped_interrupts[1]` before Turn 1 or Turn 2 flushes to `parent`.
+    let p2 = send_prompt(&mut adapter, "p2", "Go on");
+    let _ = drain_events(&mut adapter);
+    feed_live_text(&mut adapter, "parent", 20);
+    assert_eq!(interrupt_prompts(&mut adapter, &[p2]), [""; 0]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
+
+    // Now Turn 1's `STOPPED_NOTICE` + Turn 2's `Go on` + left-out `Send(child)` flush.
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Turn 2")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["child stopped"],
+        "Turn 2 left-out direct resume under second popped interrupt must emit child stopped"
+    );
+    assert_nothing_runs(&mut adapter, &reader, &temp, "two popped interrupts");
+}
