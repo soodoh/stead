@@ -2037,22 +2037,18 @@ impl App {
                     }
                 } else if !options.model_options.is_empty() {
                     self.inform("Updated model option".to_owned());
-                } else if let Some(plan_mode) = options.plan_mode {
-                    if let Some(level) = options.access_level {
-                        self.inform(if plan_mode {
-                            "Plan mode on".to_owned()
-                        } else {
-                            format!("Mode: {}", super::access_level_label(level))
-                        });
-                    } else {
-                        self.inform(if plan_mode {
-                            "Plan mode on".to_owned()
-                        } else {
-                            "Plan mode off".to_owned()
-                        });
+                } else {
+                    let message = match (options.plan_mode, options.access_level) {
+                        (Some(true), _) => Some("Plan mode on".to_owned()),
+                        (Some(false), Some(level)) | (None, Some(level)) => {
+                            Some(format!("Mode: {}", super::access_level_label(level)))
+                        }
+                        (Some(false), None) => Some("Plan mode off".to_owned()),
+                        (None, None) => None,
+                    };
+                    if let Some(message) = message {
+                        self.inform(message);
                     }
-                } else if let Some(level) = options.access_level {
-                    self.inform(format!("Mode: {}", super::access_level_label(level)));
                 }
             }
             (RequestBody::ThreadSetOptions { .. }, Outcome::Error(error)) => {

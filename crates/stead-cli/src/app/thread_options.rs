@@ -21,7 +21,7 @@ use crate::text::one_line;
 /// Live capability names matching `stead_harness::Capability` serde values.
 const CAP_SET_MODEL: &str = "set_model";
 const CAP_SET_EFFORT: &str = "set_effort";
-const CAP_PLAN_MODE: &str = "plan_mode";
+pub(crate) const CAP_PLAN_MODE: &str = "plan_mode";
 const CAP_SUPERVISED: &str = "supervised_access";
 const CAP_AUTO_ACCEPT_EDITS: &str = "auto_accept_edits_access";
 const CAP_AUTO: &str = "auto_access";
@@ -158,26 +158,27 @@ pub(crate) fn thread_option_fields(view: &ViewState<'_>) -> Vec<ThreadOptionFiel
     fields
 }
 
-/// Returns the known effort levels for the open Thread's active (or default) model, if known.
-pub(crate) fn effort_levels<'a>(view: &'a ViewState<'a>) -> Option<&'a [String]> {
+/// Returns the `ModelInfo` for the open Thread's active (or default) model, if known.
+fn active_model_info<'a>(
+    view: &'a ViewState<'a>,
+) -> Option<&'a stead_protocol::harness::ModelInfo> {
     let (_, record) = view.open_thread_record()?;
     let model_id = record
         .model
         .as_deref()
         .filter(|m| !m.trim().is_empty())
         .or_else(|| view.default_model_id())?;
-    view.model_info(model_id)?.effort_levels.as_deref()
+    view.model_info(model_id)
+}
+
+/// Returns the known effort levels for the open Thread's active (or default) model, if known.
+pub(crate) fn effort_levels<'a>(view: &'a ViewState<'a>) -> Option<&'a [String]> {
+    active_model_info(view)?.effort_levels.as_deref()
 }
 
 /// Default effort reported by `model_list` for the open Thread's active (or default) model.
 pub(crate) fn default_effort<'a>(view: &'a ViewState<'a>) -> Option<&'a str> {
-    let (_, record) = view.open_thread_record()?;
-    let model_id = record
-        .model
-        .as_deref()
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| view.default_model_id())?;
-    view.model_info(model_id)?.default_effort.as_deref()
+    active_model_info(view)?.default_effort.as_deref()
 }
 
 /// Returns enabled profile slugs matching `query` (keeping the Thread's current profile visible).
@@ -308,13 +309,17 @@ pub(crate) fn format_option_value(option: &ModelOption, value: &ModelOptionValue
     match value {
         ModelOptionValue::Switch(true) => "on".to_owned(),
         ModelOptionValue::Switch(false) => "off".to_owned(),
-        ModelOptionValue::Choice(raw) => option
-            .choices
-            .iter()
-            .find(|choice| choice.value == *raw)
-            .map(|choice| one_line(&choice.name))
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| one_line(raw)),
+        ModelOptionValue::Choice(raw) => {
+            crate::render::statusline::choice_display_name(option, raw)
+        }
+    }
+}
+
+fn wrap_index(at: usize, len: usize, back: bool) -> usize {
+    if back {
+        (at + len - 1) % len
+    } else {
+        (at + 1) % len
     }
 }
 
@@ -816,11 +821,7 @@ impl App {
                         .unwrap_or(0),
                     _ => 0,
                 };
-                let next = if back {
-                    (at + len - 1) % len
-                } else {
-                    (at + 1) % len
-                };
+                let next = wrap_index(at, len, back);
                 let mut map = BTreeMap::new();
                 map.insert(
                     id,
@@ -844,12 +845,7 @@ impl App {
                     .iter()
                     .position(|level| *level == record.access_level)
                     .unwrap_or(0);
-                let len = levels.len();
-                let next = if back {
-                    (at + len - 1) % len
-                } else {
-                    (at + 1) % len
-                };
+                let next = wrap_index(at, levels.len(), back);
                 vec![Effect::Request(RequestBody::ThreadSetOptions {
                     thread_id,
                     options: ThreadOptions {

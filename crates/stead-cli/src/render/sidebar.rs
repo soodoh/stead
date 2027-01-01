@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::thread_log::ThreadId;
 
-use super::statusline::harness_badge;
+use super::statusline::{badge_spans, harness_badge};
 use super::{ACCENT, age, draw_vertical, horizontal, spread};
 use crate::app::{
     Activity, Entry, Focus, Hit, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ViewState,
@@ -298,18 +298,13 @@ impl Painter<'_> {
             left.push(format!("{DRAFT} ").yellow());
         }
         let badge = self.badge(thread);
-        let quiet = |style: Style| {
-            if is_draft {
-                style
-            } else {
-                Style::new().add_modifier(Modifier::DIM)
-            }
+        let quiet = if is_draft {
+            Style::new()
+        } else {
+            Style::new().add_modifier(Modifier::DIM)
         };
-        left.push(Span::styled(format!("{} ", badge.icon), quiet(badge.color)));
-        if let Some(label) = badge.label {
-            left.push(Span::styled(format!("{label} "), quiet(badge.color)));
-        }
-        left.push(Span::styled(one_line(thread.name()), quiet(Style::new())));
+        left.extend(badge_spans(&badge, quiet));
+        left.push(Span::styled(one_line(thread.name()), quiet));
         let line = spread(left, vec![self.age(thread)], self.width);
         self.select(&entry, line)
     }
@@ -324,13 +319,8 @@ impl Painter<'_> {
         }
         right.push(self.age(thread));
         let title = one_line(thread.name());
-        let mut left = vec![
-            self.mark(&entry),
-            Span::styled(format!("{} ", badge.icon), badge.color),
-        ];
-        if let Some(label) = badge.label {
-            left.push(Span::styled(format!("{label} "), badge.color));
-        }
+        let mut left = vec![self.mark(&entry)];
+        left.extend(badge_spans(&badge, Style::new()));
         left.push(title.bold());
         let first = spread(left, right, self.width);
 

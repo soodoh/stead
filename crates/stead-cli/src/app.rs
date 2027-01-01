@@ -145,9 +145,10 @@ pub(crate) use terminal::{FullScreen, PaneState};
 pub use terminal_popup::PopupPlace;
 pub(crate) use terminal_popup::TerminalPopup;
 pub(crate) use thread_options::{
-    OptionEditor, ThreadOptionField, ThreadOptionHit, ThreadOptionsState, access_level_label,
-    default_effort, effort_choices, effort_levels, format_option_value, profile_candidates,
-    profile_switch_warnings, supported_access_levels, supports_capability, thread_option_fields,
+    CAP_PLAN_MODE, OptionEditor, ThreadOptionField, ThreadOptionHit, ThreadOptionsState,
+    access_level_label, default_effort, effort_choices, effort_levels, format_option_value,
+    profile_candidates, profile_switch_warnings, supported_access_levels, supports_capability,
+    thread_option_fields,
 };
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
@@ -3288,7 +3289,7 @@ impl App {
         let mut effects = Vec::new();
         if let Some((thread_id, record)) = self.view().open_thread_record()
             && record.plan_mode
-            && supports_capability(record, "plan_mode")
+            && supports_capability(record, CAP_PLAN_MODE)
         {
             effects.push(Effect::Request(RequestBody::ThreadSetOptions {
                 thread_id: thread_id.clone(),

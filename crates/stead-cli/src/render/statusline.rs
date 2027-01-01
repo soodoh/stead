@@ -54,6 +54,38 @@ pub(crate) fn harness_badge(looks: &BTreeMap<String, HarnessLook>, harness: &str
     HarnessBadge { icon, label, color }
 }
 
+/// Formats a Harness badge's icon and optional label spans with `style` applied on top of the
+/// Harness color (use `Style::new()` for normal, or `Style::new().dim()` for quiet rows).
+pub(crate) fn badge_spans(badge: &HarnessBadge, extra: Style) -> Vec<Span<'static>> {
+    let style = badge.color.patch(extra);
+    let mut spans = vec![Span::styled(format!("{} ", badge.icon), style)];
+    if let Some(label) = &badge.label {
+        spans.push(Span::styled(format!("{label} "), style));
+    }
+    spans
+}
+
+/// Non-empty display name for a [`ModelOption`], falling back to its id.
+pub(crate) fn option_display_name(option: &ModelOption) -> String {
+    let name = one_line(&option.name);
+    if name.trim().is_empty() {
+        one_line(&option.id)
+    } else {
+        name
+    }
+}
+
+/// Display label for one value of a choice [`ModelOption`], falling back to the raw value.
+pub(crate) fn choice_display_name(option: &ModelOption, raw: &str) -> String {
+    option
+        .choices
+        .iter()
+        .find(|choice| choice.value == raw)
+        .map(|choice| one_line(&choice.name))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| one_line(raw))
+}
+
 /// Returns the [`ModeLook`] for the Thread's current mode (plan overrides access level).
 pub(crate) fn mode_look(
     indicator: &ModeIndicator,
@@ -260,7 +292,7 @@ pub fn format_segment(
                 UsageFigure::Left => (left_pct, "left"),
                 UsageFigure::Used => (used_pct, "used"),
             };
-            let (icon, _provider_color) = provider_icon(config, &quota.source);
+            let icon = quota_source_icon(config, &quota.source);
             let stale = if quota.stale { " (stale)" } else { "" };
             let text = if icon.is_empty() {
                 format!("{percent}% {label}{stale}")
@@ -431,31 +463,24 @@ pub fn format_options(
         let effective = chosen.get(&option.id).or(option.value.as_ref());
         let label = if option.choices.is_empty() {
             match effective {
-                Some(ModelOptionValue::Switch(true)) => {
-                    let name = one_line(&option.name);
-                    if name.trim().is_empty() {
-                        Some(one_line(&option.id))
-                    } else {
-                        Some(name)
-                    }
-                }
+                Some(ModelOptionValue::Switch(true)) => Some(option_display_name(option)),
                 _ => None,
             }
         } else {
             let first = option.choices[0].value.as_str();
             match effective {
-                Some(ModelOptionValue::Choice(value)) if value != first => option
-                    .choices
-                    .iter()
-                    .find(|choice| choice.value == *value)
-                    .map(|choice| one_line(&choice.name))
-                    .filter(|name| !name.trim().is_empty())
-                    .or_else(|| Some(one_line(value))),
+                Some(ModelOptionValue::Choice(value)) if value != first => {
+                    Some(choice_display_name(option, value))
+                }
                 _ => None,
             }
         };
         if let Some(mut label) = label.filter(|label| !label.trim().is_empty()) {
-            if option.held_back.is_some() {
+            if option
+                .held_back
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty())
+            {
                 label.push_str(" (paused)");
             }
             parts.push(label);
@@ -486,18 +511,12 @@ pub fn tightest_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
         .map(|(_, window)| window)
 }
 
-fn provider_icon(config: &Config, source: &QuotaSource) -> (String, Option<Color>) {
+fn quota_source_icon(config: &Config, source: &QuotaSource) -> String {
     match source {
-        QuotaSource::Harness { harness } => {
-            let badge = harness_badge(&config.harness, harness);
-            (badge.icon, badge.color.fg)
-        }
-        QuotaSource::AgyUsage => {
-            let badge = harness_badge(&config.harness, "agy");
-            (badge.icon, badge.color.fg)
-        }
-        QuotaSource::Http { .. } => ("◈".to_owned(), None),
-        _ => (String::new(), None),
+        QuotaSource::Harness { harness } => harness_badge(&config.harness, harness).icon,
+        QuotaSource::AgyUsage => harness_badge(&config.harness, "agy").icon,
+        QuotaSource::Http { .. } => "◈".to_owned(),
+        _ => String::new(),
     }
 }
 

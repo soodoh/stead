@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::popup::{draw_frame, frame_of, inside, mark};
+use super::statusline::{choice_display_name, option_display_name};
 use super::{ACCENT, gutter, spread};
 use crate::app::{
     Choice, OptionEditor, ThreadOptionField, ThreadOptionHit, ThreadOptionsState, ViewState,
@@ -156,61 +157,50 @@ fn overview(view: &ViewState<'_>, state: &ThreadOptionsState, area: Rect, width:
                 else {
                     continue;
                 };
-                let name = {
-                    let n = one_line(&option.name);
-                    if n.trim().is_empty() {
-                        one_line(&option.id)
-                    } else {
-                        n
-                    }
-                };
+                let name = option_display_name(option);
                 let chosen = record.model_options.get(&option.id);
                 let in_force = option.value.as_ref();
-                let mut status_note: Option<(&str, String, Color)> = None;
+                let held_back = option
+                    .held_back
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+                    .map(one_line);
+                let mut status_notes: Vec<(String, Color)> = Vec::new();
                 let value_text = match (in_force, chosen) {
                     (Some(force), Some(ch)) if force != ch => {
                         let f = format_option_value(option, force);
                         let c = format_option_value(option, ch);
-                        if let Some(reason) =
-                            option.held_back.as_deref().filter(|r| !r.trim().is_empty())
-                        {
-                            status_note = Some(("held back: ", one_line(reason), Color::Yellow));
-                            f
+                        if let Some(reason) = held_back {
+                            status_notes.push((format!("held back: {reason}"), Color::Yellow));
                         } else {
-                            status_note =
-                                Some(("", "from the next message".to_owned(), Color::Yellow));
-                            format!("{f} → {c}")
+                            status_notes.push(("from the next message".to_owned(), Color::Yellow));
                         }
+                        format!("{f} → {c}")
                     }
                     (Some(force), _) => {
-                        if let Some(reason) =
-                            option.held_back.as_deref().filter(|r| !r.trim().is_empty())
-                        {
-                            status_note = Some(("held back: ", one_line(reason), Color::Yellow));
+                        if let Some(reason) = held_back {
+                            status_notes.push((format!("held back: {reason}"), Color::Yellow));
                         }
                         format_option_value(option, force)
                     }
                     (None, Some(ch)) => {
-                        if let Some(reason) =
-                            option.held_back.as_deref().filter(|r| !r.trim().is_empty())
-                        {
-                            status_note = Some(("held back: ", one_line(reason), Color::Yellow));
-                        } else {
-                            status_note = Some((
-                                "",
-                                "not checked for this model".to_owned(),
-                                Color::DarkGray,
-                            ));
+                        status_notes
+                            .push(("not checked for this model".to_owned(), Color::DarkGray));
+                        if let Some(reason) = held_back {
+                            status_notes.push((format!("held back: {reason}"), Color::Yellow));
                         }
                         format_option_value(option, ch)
                     }
                     (None, None) => {
-                        status_note =
-                            Some(("", "not checked for this model".to_owned(), Color::DarkGray));
+                        status_notes
+                            .push(("not checked for this model".to_owned(), Color::DarkGray));
+                        if let Some(reason) = held_back {
+                            status_notes.push((format!("held back: {reason}"), Color::Yellow));
+                        }
                         if option.choices.is_empty() {
                             "off".to_owned()
                         } else {
-                            one_line(&option.choices[0].name)
+                            choice_display_name(option, &option.choices[0].value)
                         }
                     }
                 };
@@ -218,9 +208,8 @@ fn overview(view: &ViewState<'_>, state: &ThreadOptionsState, area: Rect, width:
                     kv_line(&name, &value_text, is_focused, width),
                     Some(hit.clone()),
                 ));
-                if let Some((prefix, note, color)) = status_note {
-                    let full = format!("{prefix}{note}");
-                    for wrapped in wrap(&full, desc_room) {
+                for (note, color) in status_notes {
+                    for wrapped in wrap(&note, desc_room) {
                         lines.push((
                             Line::from(vec![
                                 gutter(""),
@@ -523,25 +512,13 @@ fn edit_view(view: &ViewState<'_>, editor: &OptionEditor, area: Rect, width: u16
                 if is_current {
                     tags.push("current");
                 }
-                let name = one_line(&choice.name);
-                let label = if name.trim().is_empty() {
-                    one_line(&choice.value)
-                } else {
-                    name
-                };
+                let label = choice_display_name(option, &choice.value);
                 lines.push((
                     choice_line(&label, &tags.join(" · "), is_selected, width),
                     Some(ThreadOptionHit::Choice(index)),
                 ));
             }
-            let title = {
-                let n = one_line(&option.name);
-                if n.trim().is_empty() {
-                    one_line(&option.id)
-                } else {
-                    n
-                }
-            };
+            let title = option_display_name(option);
             (
                 format!("Thread options · {title}"),
                 "Enter selects · Esc back",

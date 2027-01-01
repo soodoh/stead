@@ -20,12 +20,12 @@ use stead_cli::render::statusline::{
 };
 use stead_client::ClientEvent;
 use stead_protocol::Timestamp;
+use stead_protocol::quota::{QuotaRecord, QuotaSource, QuotaWindow};
+use stead_protocol::thread::{AccessLevel, ModelOption, ModelOptionChoice, ModelOptionValue};
 
 fn is_index_change(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::EnvironmentIndexChange { .. })
 }
-use stead_protocol::quota::{QuotaRecord, QuotaSource, QuotaWindow};
-use stead_protocol::thread::{AccessLevel, ModelOption, ModelOptionChoice, ModelOptionValue};
 
 fn config(toml: &str) -> Config {
     toml.parse::<LoadedConfig>()
@@ -497,12 +497,14 @@ fn mode_indicator_positions_and_supervised_quiet_snapshots() {
     assert_eq!(cursor.x, 34 + 1 + 2 + 16 + 2);
     assert_app_snapshots!(driver, "mode_prefix");
 
-    // Statusline position with custom text and color.
+    // Statusline position with custom text and color (placed on line 2 so it fits at all widths).
     driver.save_config(
         r#"
         [mode_indicator]
         position = "statusline"
         accept_edits = { text = "EDITS", color = "magenta" }
+        [statusline]
+        lines = [["model", "effort", "options"], ["mode", "env", "workspace"]]
         "#,
     );
     assert_shows(&driver, "EDITS");

@@ -12,7 +12,7 @@ source: crates/stead-cli/tests/thread_options.rs
 "│  Style                                    Normal → Terse │"
 "│  from the next message                                   │"
 "│  Controls response verbosity.                            │"
-"│  Burst                                               off │"
+"│  Burst                                          off → on │"
 "│  held back: in cooldown for 5m                           │"
 "│  Runs larger workflows.                                  │"
 "│  Access level                                 supervised │"

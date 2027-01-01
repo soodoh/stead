@@ -13,13 +13,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo, ModelInfo};
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::thread::{AccessLevel, ModelOptionValue, ThreadOptions};
+use stead_protocol::thread_log::ThreadId;
 
 fn is_index_change(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::EnvironmentIndexChange { .. })
 }
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
-use stead_protocol::thread::{AccessLevel, ModelOptionValue, ThreadOptions};
-use stead_protocol::thread_log::ThreadId;
 
 fn found_binary(path: &str) -> HarnessBinary {
     HarnessBinary::Found {
