@@ -254,13 +254,21 @@ pub fn end_holder(socket: &Path) -> Option<()> {
 pub const PATIENCE: Duration = Duration::from_secs(25);
 
 /// Waits until `look` finds something. `what` names it when it never does.
-pub fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+pub fn wait_for<T>(what: &str, look: impl FnMut() -> Option<T>) -> T {
+    wait_for_or(look, || format!("{what} never came"))
+}
+
+/// Like [`wait_for`], but `failure` says what went wrong, from what is there by then.
+#[track_caller]
+pub fn wait_for_or<T>(mut look: impl FnMut() -> Option<T>, failure: impl FnOnce() -> String) -> T {
     let deadline = Instant::now() + PATIENCE;
     loop {
         if let Some(found) = look() {
             return found;
         }
-        assert!(Instant::now() < deadline, "{what} never came");
+        if Instant::now() >= deadline {
+            panic!("{}", failure());
+        }
         thread::sleep(Duration::from_millis(5));
     }
 }
