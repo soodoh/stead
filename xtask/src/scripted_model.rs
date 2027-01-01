@@ -13,9 +13,12 @@ use serde_json::{Value, json};
 /// What one call of the model gets.
 #[derive(Default)]
 pub struct Reply {
-    reasoning: Option<&'static str>,
-    text: Option<&'static str>,
-    tool: Option<(&'static str, Value)>,
+    /// The reasoning and the text, as the pieces a streamed reply has them in.
+    reasoning: Vec<&'static str>,
+    text: Vec<&'static str>,
+    tools: Vec<(&'static str, Value)>,
+    /// What it says was used, if not the usual.
+    usage: Option<Usage>,
     /// Whether the output limit cut it off.
     cut_off: bool,
     /// An HTTP error, instead of a reply.
@@ -26,6 +29,14 @@ pub struct Reply {
     held: Option<Receiver<()>>,
     /// Whether it never comes.
     silent: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Usage {
+    /// All of the prompt, what was read from the cache included.
+    prompt: u32,
+    cached: u32,
+    completion: u32,
 }
 
 struct Refusal {
@@ -52,23 +63,45 @@ enum Api {
 
 impl Reply {
     pub fn text(text: &'static str) -> Self {
-        Self {
-            text: Some(text),
-            ..Self::default()
-        }
+        Self::default().and_text(text)
     }
 
     pub fn reasoning(reasoning: &'static str) -> Self {
-        Self {
-            reasoning: Some(reasoning),
-            ..Self::default()
-        }
+        Self::default().and_reasoning(reasoning)
     }
 
     pub fn tool_call(name: &'static str, arguments: Value) -> Self {
+        Self::default().and_tool_call(name, arguments)
+    }
+
+    /// The same reply, with another piece of text.
+    pub fn and_text(mut self, text: &'static str) -> Self {
+        self.text.push(text);
+        self
+    }
+
+    /// The same reply, with another piece of reasoning.
+    pub fn and_reasoning(mut self, reasoning: &'static str) -> Self {
+        self.reasoning.push(reasoning);
+        self
+    }
+
+    /// The same reply, with another tool call after those it has.
+    pub fn and_tool_call(mut self, name: &'static str, arguments: Value) -> Self {
+        self.tools.push((name, arguments));
+        self
+    }
+
+    /// The same reply to a Chat Completions call, saying it used these tokens. `cached` of the
+    /// `prompt` were read from the cache.
+    pub fn usage(self, prompt: u32, cached: u32, completion: u32) -> Self {
         Self {
-            tool: Some((name, arguments)),
-            ..Self::default()
+            usage: Some(Usage {
+                prompt,
+                cached,
+                completion,
+            }),
+            ..self
         }
     }
 
@@ -125,24 +158,49 @@ impl Reply {
             }
             return json_response(refusal.status, &json!({"error": error}));
         }
-        let mut message = json!({"role": "assistant", "content": self.text});
-        if let Some(reasoning) = self.reasoning {
-            message["reasoning_content"] = json!(reasoning);
-        }
-        if let Some((name, arguments)) = &self.tool {
-            message["tool_calls"] = json!([{
-                "id": format!("call_{number}"),
-                "type": "function",
-                "function": {"name": name, "arguments": arguments.to_string()},
-            }]);
-        }
-        let finish_reason = match (&self.tool, self.cut_off) {
+        let tool_calls: Vec<Value> = self
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                let id = match index {
+                    0 => format!("call_{number}"),
+                    _ => format!("call_{number}_{index}"),
+                };
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()},
+                })
+            })
+            .collect();
+        let finish_reason = match (self.tools.is_empty(), self.cut_off) {
             (_, true) => "length",
-            (Some(_), false) => "tool_calls",
-            (None, false) => "stop",
+            (false, false) => "tool_calls",
+            (true, false) => "stop",
         };
-        let usage = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+        let usage = match self.usage {
+            Some(Usage {
+                prompt,
+                cached,
+                completion,
+            }) => json!({
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+                "prompt_tokens_details": {"cached_tokens": cached},
+            }),
+            None => json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+        };
         if !streams {
+            let text = (!self.text.is_empty()).then(|| self.text.concat());
+            let mut message = json!({"role": "assistant", "content": text});
+            if !self.reasoning.is_empty() {
+                message["reasoning_content"] = json!(self.reasoning.concat());
+            }
+            if !tool_calls.is_empty() {
+                message["tool_calls"] = json!(tool_calls);
+            }
             let body = json!({
                 "id": format!("chatcmpl-{number}"),
                 "object": "chat.completion",
@@ -163,10 +221,26 @@ impl Reply {
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
             })
         };
-        if self.tool.is_some() {
-            message["tool_calls"][0]["index"] = json!(0);
+        // One delta for each piece, and one for all the tool calls.
+        let reasoning = self.reasoning.iter();
+        let mut deltas: Vec<Value> = reasoning
+            .map(|piece| json!({"reasoning_content": piece}))
+            .chain(self.text.iter().map(|piece| json!({"content": piece})))
+            .collect();
+        if !tool_calls.is_empty() {
+            let indexed = tool_calls.into_iter().enumerate().map(|(index, mut call)| {
+                call["index"] = json!(index);
+                call
+            });
+            deltas.push(json!({"tool_calls": indexed.collect::<Vec<_>>()}));
         }
-        let said = chunk(message, None);
+        if let Some(first) = deltas.first_mut() {
+            first["role"] = json!("assistant");
+        }
+        let mut events: String = deltas
+            .into_iter()
+            .map(|delta| format!("data: {}\n\n", chunk(delta, None)))
+            .collect();
         let end = if let Some(message) = self.broken_off {
             json!({"error": {"message": message, "type": "server_error"}})
         } else {
@@ -174,7 +248,8 @@ impl Reply {
             end["usage"] = usage;
             end
         };
-        event_stream(&format!("data: {said}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
+        events.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+        event_stream(&events)
     }
 
     /// The same for a call of Gemini's API, or `None` for a reply that isn't written in its format
@@ -188,14 +263,15 @@ impl Reply {
             });
             return Some(json_response(refusal.status, &json!({"error": error})));
         }
-        let text = self.text?;
-        if self.reasoning.is_some()
-            || self.tool.is_some()
+        if self.text.is_empty()
+            || !self.reasoning.is_empty()
+            || !self.tools.is_empty()
             || self.cut_off
             || self.broken_off.is_some()
         {
             return None;
         }
+        let text = self.text.concat();
         let body = json!({
             "candidates": [{
                 "index": 0,
@@ -447,6 +523,48 @@ mod tests {
         assert_eq!(events[0]["choices"][0]["delta"]["content"], "Hello.");
         assert_eq!(events[1]["choices"][0]["finish_reason"], "stop");
         assert!(model.is_spent());
+        model.finish().unwrap();
+    }
+
+    #[test]
+    fn one_reply_can_stream_in_pieces_and_call_several_tools_with_its_own_usage() {
+        let reply = Reply::reasoning("I need ")
+            .and_reasoning("two tools.")
+            .and_text("Running them.")
+            .and_tool_call("bash", json!({"command": "ls"}))
+            .and_tool_call("read", json!({"path": "a.txt"}))
+            .usage(1000, 600, 20);
+        let model = ScriptedModel::start(vec![reply]).unwrap();
+
+        let events = events(&call(&model, true).1);
+
+        let deltas: Vec<&Value> = events
+            .iter()
+            .map(|event| &event["choices"][0]["delta"])
+            .collect();
+        assert_eq!(deltas[0]["role"], "assistant");
+        assert_eq!(deltas[0]["reasoning_content"], "I need ");
+        assert_eq!(deltas[1]["reasoning_content"], "two tools.");
+        assert_eq!(deltas[2]["content"], "Running them.");
+        let calls = &deltas[3]["tool_calls"];
+        assert_eq!(calls[0]["index"], 0);
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(calls[0]["function"]["name"], "bash");
+        assert_eq!(calls[1]["index"], 1);
+        assert_eq!(calls[1]["id"], "call_1_1");
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"path":"a.txt"}"#);
+        let end = &events[4];
+        assert_eq!(end["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            end["usage"],
+            json!({
+                "prompt_tokens": 1000,
+                "completion_tokens": 20,
+                "total_tokens": 1020,
+                "prompt_tokens_details": {"cached_tokens": 600},
+            })
+        );
+        assert_eq!(events.len(), 5);
         model.finish().unwrap();
     }
 

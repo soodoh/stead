@@ -234,6 +234,8 @@ jobs:
             crates/stead-holder
             crates/stead-notifier
             crates/stead-vt # native code
+            scripts/check-stress.test.ts
+            scripts/check-stress.ts
             scripts/dist-tsc.test.ts
             scripts/dist-tsc.ts
             scripts/ghostty-src.test.ts
@@ -249,6 +251,7 @@ jobs:
             xtask/src/notifier_app.rs
             xtask/src/record.rs
             xtask/src/record/pty.rs
+            xtask/src/record_pi.rs
           )
           # A path that was moved or deleted would silently stop matching.
           for path in "${os_paths[@]}"; do
@@ -269,18 +272,46 @@ jobs:
           fi
           echo "Testing on $test_os"
           echo "test-os=$test_os" >> "$GITHUB_OUTPUT"
+          echo "os-paths=${os_paths[*]}" >> "$GITHUB_OUTPUT"
 
-      - name: Look for changed integration tests
+      - name: Look for changed tests to stress-run
         id: stress
         env:
           EVENT: ${{ github.event_name }}
+          OS_PATHS: ${{ steps.scope.outputs.os-paths }}
         run: |
-          # The same files as TEST_SOURCES in scripts/check-stress.ts. If git can't compare the
-          # commits, the stress jobs run.
+          # The same changes as scripts/check-stress.ts stress-runs: integration test sources, and src/
+          # files in os_paths that have tests, in themselves or in an out-of-line #[cfg(test)] module.
+          # If git can't compare the commits, the stress jobs run.
+          has_tests() {
+            grep -qsE '^[[:space:]]*#\[(tokio::)?test(\]|\()' "$@" /dev/null
+          }
+          # Where a file's out-of-line #[cfg(test)] modules can be.
+          test_modules() {
+            local dir=${1%/*} base=${1%.rs} modules name
+            if [[ $dir == */src/bin || $1 == */lib.rs || $1 == */main.rs || $1 == */mod.rs ]]; then
+              base=$dir
+            fi
+            # From each #[cfg] that names `test` to the end of the item it is on.
+            modules=$(sed -nE '/^[[:space:]]*#\[cfg\((.*[^[:alnum:]_"-])?test[),]/,/^[^/]*;/p' "$1")
+            for name in $(sed -nE 's/^(pub(\([a-z]+\))? )?mod ([A-Za-z0-9_]+);.*/\3/p' <<< "$modules"); do
+              echo "$base/$name.rs $base/$name/mod.rs"
+            done
+            sed -nE "s|^#\[path = \"([^\"]+)\"\].*|$dir/\1|p" <<< "$modules"
+          }
           stress=true
-          if [[ $EVENT != pull_request ]] ||
-            git diff --quiet HEAD^1 HEAD -- ':(glob)crates/*/tests/**/*.rs'; then
+          if [[ $EVENT != pull_request ]]; then
             stress=false
+          elif git diff --quiet HEAD^1 HEAD -- ':(glob)crates/*/tests/**/*.rs' &&
+            read -ra os_paths <<< "$OS_PATHS" &&
+            changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- "${os_paths[@]}"); then
+            stress=false
+            for file in $changed; do
+              if [[ $file == crates/*/src/*.rs && -f $file ]] &&
+                { has_tests "$file" || has_tests $(test_modules "$file"); }; then
+                stress=true
+              fi
+            done
           fi
           echo "Stress run needed: $stress"
           echo "stress=$stress" >> "$GITHUB_OUTPUT"
@@ -350,10 +381,10 @@ jobs:
       - name: Run tests
         run: mise run check:test
 
-  # Runs each changed integration test binary 20 times, so a racy test fails here. One run of them can
-  # use every core for 45 seconds, so the runs are shared out over jobs. macOS stress-runs every night
-  # instead, in macos.yml: its runners are scarce, and 10 passes of every integration test there take
-  # about an hour.
+  # Runs each changed integration test binary, and the unit tests of each changed os_paths src/ file,
+  # 20 times, so a racy test fails here. One run of them can use every core for 45 seconds, so the runs
+  # are shared out over jobs. macOS stress-runs every night instead, in macos.yml: its runners are
+  # scarce, and 10 passes of every integration test there take about an hour.
   stress:
     name: Stress (${{ matrix.shard }}/4)
     needs: scope
@@ -383,9 +414,9 @@ jobs:
           shared-key: test
           save-if: false
 
-      - name: Stress-run changed integration tests
+      - name: Stress-run changed tests
         env:
-          # The base to find the changed binaries against: the merge commit's first parent, the
+          # The base to find the changed tests against: the merge commit's first parent, the
           # commit on main that the PR was merged with. The event's base SHA can be older, which
           # counts main's changes as the PR's.
           STRESS_BASE: HEAD^1
@@ -488,7 +519,7 @@ jobs:
           fi
 
           if [[ $STRESS == skipped && $STRESS_NEEDED == false ]]; then
-            echo "No integration test changed, so there was nothing to stress-run."
+            echo "No test to stress-run changed, so the stress jobs were skipped."
             STRESS=success
           fi
 

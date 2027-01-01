@@ -7,6 +7,7 @@ mod record;
 mod record_codex;
 mod record_copilot;
 mod record_opencode;
+mod record_pi;
 mod scripted_model;
 mod scrub;
 mod update_prices;

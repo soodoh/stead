@@ -1196,6 +1196,37 @@ fn row(
         );
         return if is_selected { line.reversed() } else { line };
     }
+    if let Choice::Project(id) = choice {
+        let active = view
+            .index
+            .has_active_threads(id, &view.loaded.config.sidebar);
+        let missing = view.index.is_project_missing(id);
+        let path = view.index.project_path(id).unwrap_or_default();
+        let right = truncate(&one_line(&path), usize::from(width) / 2);
+        let right = Span::raw(format!(" {right} ")).dim();
+        let mark_span = mark(is_selected);
+        let badge = missing.then_some(" [missing]");
+        let badge_width = badge.map_or(0, str::len);
+        let name_room =
+            usize::from(width).saturating_sub(right.width() + mark_span.width() + badge_width);
+        let name = truncate(&one_line(&view.index.project_name(id)), name_room);
+        let name_style = if active {
+            Style::new()
+        } else {
+            Style::new().dim()
+        };
+        let mut left = vec![mark_span, Span::styled(name, name_style)];
+        if let Some(badge) = badge {
+            let badge_style = if active {
+                Style::new().yellow()
+            } else {
+                Style::new().yellow().dim()
+            };
+            left.push(Span::styled(badge, badge_style));
+        }
+        let line = spread(left, vec![right], width);
+        return if is_selected { line.reversed() } else { line };
+    }
     let (name, right) = match choice {
         Choice::Thread(id) => {
             let thread = view.index.thread(id);
@@ -1214,7 +1245,7 @@ fn row(
             });
             (name, right)
         }
-        Choice::Project(id) | Choice::NewThreadProject(id) => (
+        Choice::NewThreadProject(id) => (
             view.index.project_name(id),
             view.index.project_path(id).unwrap_or_default(),
         ),
@@ -1311,7 +1342,9 @@ fn row(
             };
             (title, right)
         }
-        Choice::SearchHit(_) | Choice::File(_) => (String::new(), String::new()),
+        Choice::SearchHit(_) | Choice::File(_) | Choice::Project(_) => {
+            (String::new(), String::new())
+        }
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);
     let right = Span::raw(format!(" {right} ")).dim();
