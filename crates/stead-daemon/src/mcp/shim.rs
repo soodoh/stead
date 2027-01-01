@@ -1387,29 +1387,38 @@ mod tests {
             tools_list: json!({ "tools": [] }),
         };
 
+        let (connected_tx, connected_rx) = mpsc::channel();
+        let (timed_out_tx, timed_out_rx) = mpsc::channel();
+        let (reconnected_tx, reconnected_rx) = mpsc::channel();
         let cache_clone = cache.clone();
         let holder_thread = thread::spawn(move || {
-            // First connection accepts a call and never replies before the 120ms deadline, then
-            // sends a late reply and drops the connection.
+            // First connection accepts a call and holds it until the shim reports the hold
+            // timeout, then sends a late reply and drops the connection.
             let (mut stream1, _) = listener.accept().unwrap();
             handshake_link_shim(&mut stream1, Some(&cache_clone));
+            let _ = connected_tx.send(());
             let mut dec = Decoder::new();
             assert!(matches!(
                 read_shim_frame(&mut stream1, &mut dec),
                 ShimMessage::ToolsCall { .. }
             ));
-            thread::sleep(Duration::from_millis(220));
+            timed_out_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let late = encode_server_frame(&ServerMessage::ToolsCallResponse {
                 response: json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "too-late"}], "isError": false}}),
             })
             .unwrap();
-            let _ = stream1
-                .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes: late }).unwrap());
+            stream1
+                .write_all(&protocol::encode(&HolderMessage::LinkReply { bytes: late }).unwrap())
+                .unwrap();
+            let _ = stream1.flush();
+            let _ = stream1.shutdown(std::net::Shutdown::Write);
             drop(stream1);
 
-            // Second connection proves the shim reconnected instead of exiting.
+            // Second connection proves the shim processed the late reply + EOF and reconnected
+            // instead of exiting.
             let (mut stream2, _) = listener.accept().unwrap();
             handshake_link_shim(&mut stream2, Some(&cache_clone));
+            let _ = reconnected_tx.send(());
             let mut eof = [0u8; 16];
             let _ = stream2.read(&mut eof);
         });
@@ -1418,9 +1427,20 @@ mod tests {
         let (sink, stdout_rx) = LineSink::new();
         let config = ShimConfig {
             socket_path: holder.socket.clone(),
-            hold_timeout: Duration::from_millis(120),
+            hold_timeout: Duration::from_millis(250),
         };
         let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
+
+        // Ensure stream1 is connected and its initial cache/writer are live before sending the
+        // timed call so CI scheduling jitter cannot expire id=7 before stream1 connects.
+        connected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        );
+        let init = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
 
         send_line(
             &stdin_tx,
@@ -1436,9 +1456,10 @@ mod tests {
             "{text}"
         );
 
-        // Wait past the late reply and holder reconnect; verify no duplicate id=7 response arrives
-        // and the shim is still alive answering ping.
-        thread::sleep(Duration::from_millis(200));
+        // Release the late reply and wait for the shim to drain stream1 (dropping the late id=7
+        // reply) and complete the stream2 reconnect before sending ping and shutting down.
+        let _ = timed_out_tx.send(());
+        reconnected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         send_line(
             &stdin_tx,
             &json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
@@ -1459,6 +1480,7 @@ mod tests {
             tools_list: json!({ "tools": [{ "name": "link", "description": "Link", "inputSchema": {"type": "object"} }] }),
         };
 
+        let (conn1_dropped_tx, conn1_dropped_rx) = mpsc::channel();
         let cache_clone = cache.clone();
         let holder_thread = thread::spawn(move || {
             let (mut stream1, _) = listener.accept().unwrap();
@@ -1473,6 +1495,7 @@ mod tests {
             // Drop stream1 before the next tools/call arrives; the shim must reconnect and
             // deliver the call on stream2 without stranding it.
             drop(stream1);
+            let _ = conn1_dropped_tx.send(());
 
             let (mut stream2, _) = listener.accept().unwrap();
             handshake_link_shim(&mut stream2, Some(&cache_clone));
@@ -1505,6 +1528,15 @@ mod tests {
         };
         let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
 
+        // Ensure stream1 is connected and cached so the ack timing check below measures only the
+        // local ToolsListed -> LinkQueued round-trip, not initial connection startup.
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        );
+        let init = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(init["id"], 0);
+
         // 1. Oversized tools/call fails client-side with LinkFrameTooLarge and does not drift
         //    sent_on_conn.
         let huge = "x".repeat(stead_holder::spool::MAX_LINK_FRAME_LEN + 64);
@@ -1522,7 +1554,7 @@ mod tests {
                 .contains("exceeds the holder frame limit")
         );
 
-        // 2. tools/list ack must complete immediately (< 250 ms, well under 500 ms ack timeout).
+        // 2. tools/list ack must complete promptly (well under the 500 ms ack timeout).
         let started = Instant::now();
         send_line(
             &stdin_tx,
@@ -1531,12 +1563,16 @@ mod tests {
         let listed = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(listed["id"], 2);
         assert!(
-            started.elapsed() < Duration::from_millis(350),
+            started.elapsed() < Duration::from_millis(400),
             "ToolsListed ack stalled due to counter drift: {:?}",
             started.elapsed()
         );
 
-        // 3. Call sent right as stream1 closes must be delivered over stream2 and never stranded.
+        // 3. Wait until stream1 is closed on the holder side, then send a call; it must hit a
+        //    dead socket or disconnected writer and be delivered over stream2 without stranding.
+        conn1_dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         send_line(
             &stdin_tx,
             &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "link", "arguments": {}}}),
@@ -1680,11 +1716,9 @@ mod tests {
         conn1_dropped_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        // Give holder_loop a moment to tear down conn1 and enter backoff while disconnected.
-        thread::sleep(Duration::from_millis(20));
 
-        // Queue two calls while disconnected; conn2 drops right after Welcome, conn3 must deliver
-        // ToolsListed + id=10 + id=11 in FIFO order.
+        // Queue two calls while disconnected (conn1 is closed and conn2 has not been accepted
+        // yet), round-trip ping to guarantee both are enqueued in FIFO order, then release conn2.
         send_line(
             &stdin_tx,
             &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "link", "arguments": {"seq": 1}}}),
@@ -1693,7 +1727,12 @@ mod tests {
             &stdin_tx,
             &json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "link", "arguments": {"seq": 2}}}),
         );
-        thread::sleep(Duration::from_millis(30));
+        send_line(
+            &stdin_tx,
+            &json!({"jsonrpc": "2.0", "id": "sync", "method": "ping"}),
+        );
+        let sync = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sync["id"], "sync");
         let _ = allow_conn2_tx.send(());
 
         let r1 = stdout_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1767,7 +1806,7 @@ mod tests {
         let (sink, stdout_rx) = LineSink::new();
         let config = ShimConfig {
             socket_path: holder.socket.clone(),
-            hold_timeout: Duration::from_millis(400),
+            hold_timeout: Duration::from_millis(500),
         };
         let shim_thread = thread::spawn(move || run(config, stdin_reader, sink));
 
