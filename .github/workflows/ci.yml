@@ -250,7 +250,11 @@ jobs:
             scripts/with-macos-tmpdir.ts
             xtask/src/notifier_app.rs
             xtask/src/record.rs
+            xtask/src/record/gemini.rs
             xtask/src/record/pty.rs
+            xtask/src/record_codex.rs
+            xtask/src/record_copilot.rs
+            xtask/src/record_opencode.rs
             xtask/src/record_pi.rs
           )
           # A path that was moved or deleted would silently stop matching.
