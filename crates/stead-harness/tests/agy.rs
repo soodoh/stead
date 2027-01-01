@@ -3438,8 +3438,9 @@ fn manage_subagents_and_child_send_message_track_nested_descendants() {
             message(0, parent, "Go"),
             invoke(1),
             started(2, grandchild),
+            message(3, parent, "Resume for round 2"),
             json!({
-                "step_index": 3,
+                "step_index": 4,
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "tool_calls": [{ "name": "send_message", "args": { "Recipient": grandchild, "Message": "Round 2" } }]
@@ -3453,14 +3454,15 @@ fn manage_subagents_and_child_send_message_track_nested_descendants() {
             message(0, parent, "Go"),
             invoke(1),
             started(2, grandchild),
+            message(3, parent, "Resume for round 2"),
             json!({
-                "step_index": 3,
+                "step_index": 4,
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "tool_calls": [{ "name": "send_message", "args": { "Recipient": grandchild, "Message": "Round 2" } }]
             }),
             json!({
-                "step_index": 4,
+                "step_index": 5,
                 "type": "GENERIC",
                 "status": "DONE",
                 "content": "Sent."
@@ -3562,38 +3564,40 @@ fn manage_subagents_and_child_send_message_track_nested_descendants() {
             message(0, parent, "Go"),
             invoke(1),
             started(2, grandchild),
+            message(3, parent, "Resume for round 2"),
             json!({
-                "step_index": 3,
+                "step_index": 4,
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "tool_calls": [{ "name": "send_message", "args": { "Recipient": grandchild, "Message": "Round 2" } }]
             }),
             json!({
-                "step_index": 4,
+                "step_index": 5,
                 "type": "GENERIC",
                 "status": "DONE",
                 "content": "Sent."
             }),
+            message(6, parent, "Resume for round 3"),
             json!({
-                "step_index": 5,
+                "step_index": 7,
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "tool_calls": [{ "name": "send_message", "args": { "Recipient": grandchild, "Message": "Round 3" } }]
             }),
             json!({
-                "step_index": 6,
+                "step_index": 8,
                 "type": "GENERIC",
                 "status": "DONE",
                 "content": "Sent."
             }),
             json!({
-                "step_index": 7,
+                "step_index": 9,
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
                 "tool_calls": [{ "name": "manage_subagents", "args": { "Action": "kill", "ConversationIds": [grandchild] } }]
             }),
             json!({
-                "step_index": 8,
+                "step_index": 10,
                 "type": "GENERIC",
                 "status": "DONE",
                 "content": "Killed."
@@ -3606,8 +3610,10 @@ fn manage_subagents_and_child_send_message_track_nested_descendants() {
             message(0, child, "Go"),
             invoke(1),
             started(2, greatgrandchild),
-            invoke(3),
-            started(4, leaf),
+            message(3, child, "Round 2"),
+            message(4, child, "Round 3"),
+            invoke(5),
+            started(6, leaf),
         ],
     );
     let polled_child_kill = adapter.poll_child_work(&reader).unwrap();
@@ -6473,6 +6479,7 @@ fn a_nested_subagent_that_the_parent_resumes_after_an_interrupt_keeps_its_answer
                 feed_live_text(&mut adapter, "parent", 40);
             }
             append_steps(&temp, "parent", &send_child);
+            append_steps(&temp, "child", &[message_step("parent", "More")]);
             append_steps(&temp, "child", &send_steps);
             assert_eq!(poll_and_restore(&mut adapter, &reader), late, "{case}");
             // Once `child` has messaged `nested`, a root `send_message` reaches `nested` again.
@@ -6493,6 +6500,11 @@ fn a_nested_subagent_that_the_parent_resumes_after_an_interrupt_keeps_its_answer
             assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
             let start = json!({ "Role": "W", "Prompt": "Go" });
             let start_steps = tool_steps("invoke_subagent", &start, &started_output("deepest"));
+            append_steps(
+                &temp,
+                "nested",
+                &[message_step("child", "Go"), message_step("child", "More")],
+            );
             append_steps(&temp, "nested", &start_steps);
             assert_eq!(
                 poll_and_restore(&mut adapter, &reader),
@@ -7429,6 +7441,7 @@ fn a_subagent_started_by_a_resumed_subagent_after_an_interrupt_can_resume_its_ch
                     );
                     let _ = drain_events(&mut adapter);
                 }
+                append_steps(&temp, "child", &[message_step("parent", "More")]);
             }
             ResumePath::ChildResumesNested { in_transcript } => {
                 if in_transcript {
@@ -7444,11 +7457,17 @@ fn a_subagent_started_by_a_resumed_subagent_after_an_interrupt_can_resume_its_ch
                     );
                     let _ = drain_events(&mut adapter);
                 }
+                append_steps(&temp, "child", &[message_step("parent", "More")]);
                 let more_nested = json!({ "Recipient": "nested", "Message": "More" });
                 append_steps(
                     &temp,
                     "child",
                     &tool_steps("send_message", &more_nested, "Sent."),
+                );
+                append_steps(
+                    &temp,
+                    "nested",
+                    &[message_step("child", "Go"), message_step("child", "More")],
                 );
             }
         }
@@ -7589,6 +7608,7 @@ fn an_answer_from_after_an_older_stop_of_a_known_nested_subagent_comes_last() {
     for (by, id) in [("parent", "child"), ("child", "nested")] {
         let more = json!({ "Recipient": id, "Message": "More" });
         append_steps(&temp, by, &tool_steps("send_message", &more, "Sent."));
+        append_steps(&temp, id, &[message_step(by, "More")]);
     }
     append_steps(&temp, "child", &[message_step("nested", "New")]);
     feed_live_text(&mut adapter, "parent", 20);
@@ -7656,10 +7676,16 @@ fn a_transcript_stop_of_a_resumed_nested_subagent_ends_what_it_started() {
         let _ = drain_events(&mut adapter);
         append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
         message_from_parent(&mut adapter, &temp, "child");
+        append_steps(&temp, "child", &[message_step("parent", "More")]);
         append_steps(
             &temp,
             "child",
             &tool_steps("send_message", &more_nested, "Sent."),
+        );
+        append_steps(
+            &temp,
+            "nested",
+            &[message_step("child", "Go"), message_step("child", "More")],
         );
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         // Once `child` has resumed `nested`, a root `send_message` reaches `nested` again.
@@ -7691,6 +7717,7 @@ fn a_transcript_stop_of_a_resumed_nested_subagent_ends_what_it_started() {
 fn session_with_deep(temp: &home::Home, is_running: bool) -> (AgyAdapter, AgyReader) {
     let start = json!({ "Role": "W", "Prompt": "Go" });
     let (mut adapter, reader) = session_with_nested(temp, true);
+    append_steps(temp, "nested", &[message_step("child", "Go")]);
     let deep_steps = tool_steps("invoke_subagent", &start, &started_output("deep"));
     append_steps(temp, "nested", &deep_steps);
     let mut expected = vec!["deep started"];
@@ -7858,6 +7885,7 @@ fn a_child_kill_of_an_idle_or_stopped_target_ends_what_it_started_once() {
         let _ = drain_events(&mut adapter);
         append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
         message_from_parent(&mut adapter, &temp, "child");
+        append_steps(&temp, "child", &[message_step("parent", "More")]);
         let more_other = json!({ "Recipient": "other", "Message": "More" });
         append_steps(
             &temp,
@@ -8150,7 +8178,17 @@ fn an_interrupt_stops_nothing_that_a_subagent_resumed_by_its_own_parent_starts()
         let _ = drain_events(&mut adapter);
         append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
         message_from_parent(&mut adapter, &temp, "child");
+        append_steps(&temp, "child", &[message_step("parent", "More")]);
         append_steps(&temp, "child", &tool_steps("send_message", &more, "Sent."));
+        if resumes {
+            append_steps(&temp, "nested", &[message_step("child", "More")]);
+        } else {
+            append_steps(
+                &temp,
+                "nested",
+                &[message_step("child", "Go"), message_step("child", "More")],
+            );
+        }
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
 
         let (steps, expected): (_, &[&str]) = if resumes {
@@ -8330,6 +8368,7 @@ fn session_with_nested_stopped_first(temp: &home::Home, more: &Value) -> (AgyAda
     assert_eq!(LiveStop::Interrupt.feed(&mut adapter, "stop"), [""; 0]);
     let start_steps = tool_steps("invoke_subagent", &start, &started_output("child"));
     append_steps(temp, "parent", &start_steps);
+    append_steps(temp, "child", &[message_step("parent", "Go")]);
     let nested_steps = tool_steps("invoke_subagent", &start, &started_output("nested"));
     append_steps(temp, "child", &nested_steps);
     assert_eq!(
@@ -11245,6 +11284,7 @@ fn starter_message_clears_cut_off_so_later_root_messages_run_again() {
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
 
         // `child` messages `nested`: clears cut-off on `nested`, not on `deep`.
+        append_steps(&temp, "child", &[message_step("parent", "More")]);
         append_steps(&temp, "child", &send_nested);
         append_steps(&temp, "child", &[message_step("nested", "After starter")]);
         assert_eq!(
@@ -11405,6 +11445,14 @@ fn cut_off_nested_handles_transcript_interrupts_double_interrupt_resume_and_prio
     let _ = drain_events(&mut adapter);
     // Keep `pre-stop` + `Interrupt 1` + `Prompt` + `send-child` unread in `parent` while `child`
     // resumes `nested` and `nested` answers `"After child"`.
+    append_steps(
+        &temp,
+        "child",
+        &[
+            message_step("parent", "Pre-stop"),
+            message_step("parent", "Resume"),
+        ],
+    );
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "After child")]);
     assert_eq!(
@@ -11946,6 +11994,14 @@ fn unread_live_cut_off_order_preserved_across_resume_double_interrupt_and_child_
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "child",
+        &[
+            message_step("parent", "Pre-stop"),
+            message_step("parent", "Resume"),
+        ],
+    );
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Run 2")]);
     assert_eq!(
@@ -12017,7 +12073,16 @@ fn unread_live_cut_off_order_preserved_across_resume_double_interrupt_and_child_
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "child",
+        &[
+            message_step("parent", "Pre-stop"),
+            message_step("parent", "Resume"),
+        ],
+    );
     append_steps(&temp, "child", &send_nested);
+    append_steps(&temp, "nested", &[message_step("child", "More")]);
     append_steps(&temp, "nested", &send_deep);
     append_steps(&temp, "nested", &[message_step("deep", "Deep 2")]);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
@@ -12320,6 +12385,7 @@ fn canceled_record_before_stopped_notice_preserves_post_interrupt_nested_and_pre
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(&temp, "child", &[message_step("parent", "Resume")]);
     append_steps(
         &temp,
         "child",
@@ -12393,6 +12459,7 @@ fn canceled_record_before_stopped_notice_preserves_post_interrupt_nested_and_pre
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(&temp, "child", &[message_step("parent", "Resume")]);
     append_steps(
         &temp,
         "child",
@@ -12488,6 +12555,14 @@ fn canceled_record_before_stopped_notice_preserves_post_interrupt_nested_and_pre
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "child",
+        &[
+            message_step("parent", "Pre-stop"),
+            message_step("parent", "Resume"),
+        ],
+    );
     append_steps(
         &temp,
         "child",
@@ -12785,6 +12860,14 @@ fn poll_frontier_preserves_order_for_undelivered_sends_and_double_interrupt_turn
     );
     let _ = drain_events(&mut adapter);
     // In Turn 3, `child` writes `send_message(nested)` + `"After Resume 2"`.
+    append_steps(
+        &temp,
+        "child",
+        &[
+            message_step("parent", "Resume"),
+            message_step("parent", "Resume 2"),
+        ],
+    );
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "After Resume 2")]);
     assert_eq!(
@@ -13151,6 +13234,14 @@ fn turn_1_transcript_interrupt_cannot_steal_turn_2_popped_or_unread_live_interru
             "Sent.",
         );
         let _ = drain_events(&mut adapter);
+        append_steps(
+            &temp,
+            "child",
+            &[
+                message_step("parent", "Pre"),
+                message_step("parent", "Resume"),
+            ],
+        );
         append_steps(
             &temp,
             "child",
@@ -15616,6 +15707,7 @@ fn legacy_v1_stopped_while_idle_migration_avoids_false_positives() {
         "parent",
         &tool_steps("send_message", &more_child, "Sent."),
     );
+    append_steps(&temp, "child", &[message_step("parent", "More")]);
     append_steps(
         &temp,
         "child",
@@ -17653,12 +17745,14 @@ fn state_blob_persists_stopped_while_idle_post_clear_woken_and_prompt_interrupt_
     let _ = drain_events(&mut adapter);
     let send_nb = json!({ "Recipient": nested_b, "Message": "Turn 2 nested" });
     let send_db = json!({ "Recipient": deep_b, "Message": "Turn 2 deep" });
+    append_steps(&temp, child_b, &[message_step(parent, "Turn 2")]);
     append_steps(
         &temp,
         child_b,
         &tool_steps("send_message", &send_nb, "Sent."),
     );
     append_steps(&temp, child_b, &[message_step(nested_b, "NB2")]);
+    append_steps(&temp, nested_b, &[message_step(child_b, "Turn 2 nested")]);
     append_steps(
         &temp,
         nested_b,
@@ -17986,8 +18080,14 @@ fn post_clear_wake_with_earlier_unread_pre_clear_interrupt_routes_to_post_clear_
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "child",
+        &[message_step("parent", "T1"), message_step("parent", "T2")],
+    );
     append_steps(&temp, "child", &send_nested_t2);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+    append_steps(&temp, "nested", &[message_step("child", "T2 nested")]);
     append_steps(&temp, "nested", &send_deep_t2);
     assert_eq!(
         poll_and_restore(&mut adapter, &reader),
@@ -18053,8 +18153,13 @@ fn post_clear_wake_with_earlier_unread_pre_clear_interrupt_routes_to_post_clear_
             "Sent.",
         );
         let _ = drain_events(&mut adapter);
+        if !popped_turn1_interrupt {
+            append_steps(&temp, "child", &[message_step("parent", "T1")]);
+        }
+        append_steps(&temp, "child", &[message_step("parent", "T2")]);
         append_steps(&temp, "child", &send_nested_t2);
         append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+        append_steps(&temp, "nested", &[message_step("child", "T2 nested")]);
         append_steps(&temp, "nested", &send_deep_t2);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
@@ -18263,6 +18368,7 @@ fn pre_clear_root_send_to_nested_superseded_by_post_clear_turn2_emits_no_spuriou
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(&temp, "child", &[message_step("parent", "T2")]);
     append_steps(&temp, "child", &send_nested_t2);
     assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
     assert_eq!(
@@ -18324,8 +18430,10 @@ fn pre_clear_root_send_to_nested_superseded_by_post_clear_turn2_emits_no_spuriou
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(&temp, "child", &[message_step("parent", "T2")]);
     append_steps(&temp, "child", &send_nested_t2);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+    append_steps(&temp, "nested", &[message_step("child", "T2 nested")]);
     append_steps(&temp, "nested", &send_deep_t2);
     assert_eq!(
         poll_and_restore(&mut adapter, &reader),
@@ -18422,6 +18530,10 @@ fn pre_clear_root_send_to_nested_superseded_by_post_clear_turn2_emits_no_spuriou
             "Sent.",
         );
         let _ = drain_events(&mut adapter);
+        if matches!(kind, LeftOutTurn1::UnpoppedLive) {
+            append_steps(&temp, "child", &[message_step("parent", "T1 child")]);
+        }
+        append_steps(&temp, "child", &[message_step("parent", "T2")]);
         append_steps(&temp, "child", &send_nested_t2);
         if matches!(kind, LeftOutTurn1::PoppedLiveWithTurn2KillAll) {
             assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
@@ -20217,6 +20329,15 @@ fn handle_transcript_interrupt_does_not_skip_later_turn_prompt_to_steal_interrup
                 append_steps(
                     &temp,
                     "child",
+                    &[
+                        message_step("parent", "Pre"),
+                        message_step("parent", "Turn 2"),
+                        message_step("parent", "Turn 3"),
+                    ],
+                );
+                append_steps(
+                    &temp,
+                    "child",
                     &tool_steps("invoke_subagent", &start, &started_output("nested2")),
                 );
                 append_steps(&temp, "child", &[message_step("nested2", "New done")]);
@@ -21418,6 +21539,14 @@ fn pre_clear_run_ahead_of_unread_turn_1_stop_does_not_corrupt_turn_2_post_clear_
         "Sent.",
     );
     let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "child",
+        &[
+            message_step("parent", "Pre"),
+            message_step("parent", "Resume"),
+        ],
+    );
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "After")]);
     assert_eq!(
@@ -23151,6 +23280,7 @@ fn deferred_clear_and_prompt_matching_multi_turn_edge_cases() {
             ["child completed: Child 2"]
         );
         // Lagged `child` flushes `send_nested + Nested 2`.
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
         assert_eq!(
@@ -23391,6 +23521,7 @@ fn pending_clear_does_not_outlive_subsequent_stop() {
         );
 
         // Step 3: Next poll reads lagged `child: [Send(nested), Nested 2]`.
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
         assert_eq!(
@@ -24040,6 +24171,7 @@ fn reach_boundary_through_clears_re_cut_off_before_reach_through() {
             "{case}"
         );
         // Poll 3: lagged `child: [Send(nested), Nested 2]` -> `pending_cleared_cut_off_nested`.
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
         assert_eq!(
@@ -24077,6 +24209,7 @@ fn reach_boundary_through_clears_re_cut_off_before_reach_through() {
         );
         // Poll 5: lagged Turn 3 `child: [Send(nested)]` puts `nested` in
         // `pending_cleared_cut_off_nested`.
+        append_steps(&temp, "child", &[message_step("parent", "Turn 3 child")]);
         append_steps(&temp, "child", &send_nested);
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         // Poll 6: parent flushes valid left-out Turn 3 `Send(nested)` while `child` finishes
@@ -24141,6 +24274,7 @@ fn clear_nested_stop_strips_stale_popped_re_cut_off_markers() {
     );
     // Poll 3 reads lagged `child: [Send(nested), Nested 2]`, then `Child 2b` makes `child`
     // idle before Interrupt 2 pops (`re_cut_off_pending_clear = {nested}`).
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
     assert_eq!(
@@ -24178,6 +24312,7 @@ fn clear_nested_stop_strips_stale_popped_re_cut_off_markers() {
         }),
     );
     let _ = drain_events(&mut adapter);
+    append_steps(&temp, "child", &[message_step("parent", "Turn 3 child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 3")]);
     assert_eq!(
@@ -24280,8 +24415,10 @@ fn reach_live_step_removes_re_cut_off_before_stopped_while_idle_check() {
     );
     // Poll 3 reads lagged `child: [Send(nested), Nested 2]` + `nested: [Send(deep)]` ->
     // `nested` is in `pending_cleared_cut_off_nested` and idle while `deep` is running.
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+    append_steps(&temp, "nested", &[message_step("child", "More nested")]);
     append_steps(&temp, "nested", &send_deep);
     assert_eq!(
         poll_and_restore(&mut adapter, &reader),
@@ -24343,6 +24480,7 @@ fn child_killed_pending_clear_blocks_maybe_flush_for_send() {
         poll_and_restore(&mut adapter, &reader),
         ["child completed: Child 2"]
     );
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
     assert_eq!(
@@ -24440,6 +24578,7 @@ fn transcript_only_interrupt_ahead_of_turn_3_send_stops_only_a_turn_2_nested_run
             send_prompt(&mut adapter, "p3", "P3");
             let _ = drain_events(&mut adapter);
         }
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         if !p3_before_nested_send {
@@ -24564,6 +24703,7 @@ fn deferred_clear_of_turn_3_survives_only_the_interrupt_ahead_of_its_prompt() {
         );
         send_prompt(&mut adapter, "p3", "P3");
         let _ = drain_events(&mut adapter);
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0], "{case}");
         if stopped_by_interrupt {
@@ -24685,8 +24825,10 @@ fn live_ended_applies_popped_re_cut_off_pending_clear_for_stopped_while_idle() {
         poll_and_restore(&mut adapter, &reader),
         ["child completed: Child 2"]
     );
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+    append_steps(&temp, "nested", &[message_step("child", "More nested")]);
     append_steps(&temp, "nested", &send_deep);
     assert_eq!(
         poll_and_restore(&mut adapter, &reader),
@@ -24819,6 +24961,7 @@ fn clear_nested_stop_strips_stale_re_cut_off_for_left_out_turn_3_resume() {
         poll_and_restore(&mut adapter, &reader),
         ["child completed: Child 2"]
     );
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
     assert_eq!(
@@ -24846,6 +24989,7 @@ fn clear_nested_stop_strips_stale_re_cut_off_for_left_out_turn_3_resume() {
     );
     let _ = drain_events(&mut adapter);
     // Poll 5 reads Turn 3 `child: [Send(nested, T3), Nested 3]` ahead of `parent`.
+    append_steps(&temp, "child", &[message_step("parent", "Turn 3 child")]);
     append_steps(&temp, "child", &send_nested);
     append_steps(&temp, "child", &[message_step("nested", "Nested 3")]);
     assert_eq!(
@@ -24934,8 +25078,10 @@ fn split_poll_deep_answer_before_kill_all_or_interrupt_flush_stops_nested() {
             ["child completed: Child 2"],
             "{case}"
         );
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+        append_steps(&temp, "nested", &[message_step("child", "More nested")]);
         append_steps(&temp, "nested", &send_deep);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
@@ -25034,6 +25180,7 @@ fn dropping_pending_clear_on_stop_clears_stale_post_clear_flag() {
     );
     // Poll 3 reads lagged `child: [Send(nested)]` (no `Nested 2` yet) -> `pending_cleared` +
     // `running_nested = {nested}`.
+    append_steps(&temp, "child", &[message_step("parent", "More child")]);
     append_steps(&temp, "child", &send_nested);
     assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
     // Live `KillAll` stops `nested` (`stopped_nested_runs[nested].post_clear = true`), then flushes
@@ -25046,6 +25193,7 @@ fn dropping_pending_clear_on_stop_clears_stale_post_clear_flag() {
     assert_eq!(poll_and_restore(&mut adapter, &reader), [""; 0]);
     // Poll 5 reads lagged pre-KillAll `nested: [Send(deep)]`, reporting `deep stopped` even
     // though `deep` had an earlier unawaited answer before Turn 1's Interrupt.
+    append_steps(&temp, "nested", &[message_step("child", "More nested")]);
     append_steps(&temp, "nested", &send_deep);
     assert_eq!(poll_and_restore(&mut adapter, &reader), ["deep stopped"]);
     // Poll 6 reads `child: [Nested 2]` (`nested` becomes idle in `stopped_while_idle`), then
@@ -25181,8 +25329,10 @@ fn popped_re_cut_off_nested_answer_cancels_deep_wake_across_same_split_and_live_
             ["child completed: Child 2"],
             "{case}"
         );
+        append_steps(&temp, "child", &[message_step("parent", "More child")]);
         append_steps(&temp, "child", &send_nested);
         append_steps(&temp, "child", &[message_step("nested", "Nested 2")]);
+        append_steps(&temp, "nested", &[message_step("child", "More nested")]);
         append_steps(&temp, "nested", &send_deep);
         assert_eq!(
             poll_and_restore(&mut adapter, &reader),
@@ -27274,4 +27424,219 @@ fn two_popped_interrupts_still_stop_left_out_turn_2_direct_resume() {
         "Turn 2 left-out direct resume under second popped interrupt must emit child stopped"
     );
     assert_nothing_runs(&mut adapter, &reader, &temp, "two popped interrupts");
+}
+
+#[test]
+fn finish_child_work_stops_pre_stop_nested_read_before_child_resume_receipt() {
+    // Finding 1.3c: Poll 2 reads Parent's Interrupt + Prompt + Send(Parent, Child) and Child's
+    // epoch-0 Start(Nested) before Child's `More` receipt flushes; `finish_child_work` must still
+    // emit `nested stopped` (after `child stopped` was already emitted live on Interrupt).
+    let start = json!({ "Role": "W", "Prompt": "Go" });
+    let more_child = json!({ "Recipient": "child", "Message": "More" });
+    let temp = home::Home::empty();
+    let reader = temp.reader();
+    let (mut adapter, _) = open_session("1.6.4", None, "parent");
+
+    let p1 = send_prompt(&mut adapter, "p1", "Turn 1");
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &[prompt_step("Turn 1")]);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "invoke_subagent",
+        &start,
+        "",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("invoke_subagent", &start, &started_output("child")),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "Go")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["child started"]);
+
+    assert_eq!(interrupt_prompts(&mut adapter, &[p1]), ["child stopped"]);
+    let _p2 = send_prompt(&mut adapter, "p2", "Go on");
+    let _ = drain_events(&mut adapter);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-more",
+        "send_message",
+        &more_child,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    // Child flushes pre-interrupt `Start(nested)` BEFORE `message_step("parent", "More")`.
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("invoke_subagent", &start, &started_output("nested")),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "Go")]);
+    assert_eq!(poll_and_restore(&mut adapter, &reader), ["nested started"]);
+    assert_eq!(
+        lifecycle(&adapter.finish_child_work(&reader).unwrap()),
+        ["nested stopped"]
+    );
+}
+
+#[test]
+fn answered_pre_interrupt_parent_message_with_same_poll_post_interrupt_clear_emits_no_spurious_stop()
+ {
+    // Finding 3a: epoch-0 Message(Parent, Nested) (LeaveOut) + Answer_2 + transcript-only Interrupt
+    // + epoch-1 Prompt + Message(Parent, Child) + Message(Child, Nested) + Answer_3 in one poll.
+    let more_child = json!({ "Recipient": "child", "Message": "More" });
+    let more_nested = json!({ "Recipient": "nested", "Message": "More" });
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, false);
+
+    // Epoch-0 left-out root message to idle `nested` + `Answer 2`, then transcript-only Interrupt.
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(&temp, "nested", &[message_step("parent", "More")]);
+    append_steps(&temp, "child", &[message_step("nested", "Answer 2")]);
+    feed_live_text(&mut adapter, "parent", 20);
+    let _ = drain_events(&mut adapter);
+
+    // Epoch-1 Prompt (Live) + STOPPED_NOTICE + Send(Parent, Child) (Live) + Send(Child, Nested)
+    // + Answer 3.
+    let _p2 = send_prompt(&mut adapter, "p2", "Go on");
+    let _ = drain_events(&mut adapter);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "send_message",
+        &more_child,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "More")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "More")]);
+    append_steps(&temp, "child", &[message_step("nested", "Answer 3")]);
+
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        [
+            "nested completed: Answer 2",
+            "nested completed: Answer 3",
+            "child stopped",
+        ]
+    );
+}
+
+#[test]
+fn answered_pre_interrupt_running_nested_with_same_poll_post_interrupt_clear_emits_no_spurious_stop()
+ {
+    // Finding 3b (sibling in preserve_watermarked_descendant): Nested still running in Poll 1,
+    // answers Answer 1 before transcript-only Interrupt, then resumed by Child + Parent in Poll 2.
+    let more_child = json!({ "Recipient": "child", "Message": "More" });
+    let more_nested = json!({ "Recipient": "nested", "Message": "More" });
+    let temp = home::Home::empty();
+    let (mut adapter, reader) = session_with_nested(&temp, true);
+
+    append_steps(&temp, "child", &[message_step("nested", "Answer 1")]);
+    let _p2 = send_prompt(&mut adapter, "p2", "Go on");
+    let _ = drain_events(&mut adapter);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "send_message",
+        &more_child,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    feed_live_text(&mut adapter, "parent", 40);
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "child", &[message_step("parent", "More")]);
+    append_steps(
+        &temp,
+        "child",
+        &tool_steps("send_message", &more_nested, "Sent."),
+    );
+    append_steps(&temp, "nested", &[message_step("child", "More")]);
+    append_steps(&temp, "child", &[message_step("nested", "Answer 2")]);
+
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        [
+            "nested completed: Answer 1",
+            "nested completed: Answer 2",
+            "child stopped",
+        ]
+    );
+}
+
+#[test]
+fn legacy_v1_running_nested_watermarks_migration_settles_on_stop_crossing() {
+    let more_child = json!({ "Recipient": "child", "Message": "More" });
+    let temp = home::Home::empty();
+    let (adapter, reader) = session_with_nested(&temp, true);
+
+    // Simulate restoring a legacy v1 StateBlob saved before `running_nested_watermarks` existed.
+    let mut blob = adapter.save_state().unwrap();
+    let map = blob.payload.as_object_mut().unwrap();
+    map.remove("running_nested_watermarks");
+    map.remove("stop_watermarks");
+    let mut adapter = AgyAdapter::restore_state(&blob).unwrap();
+
+    // Transcript-only Interrupt + Parent resumes Child; Child's `More` crosses epoch 0 -> 1 and
+    // must still stop the legacy in-flight `nested` run.
+    let _p2 = send_prompt(&mut adapter, "p2", "Go on");
+    let _ = drain_events(&mut adapter);
+    feed_live_tool(
+        &mut adapter,
+        "parent",
+        "c-child",
+        "send_message",
+        &more_child,
+        "Sent.",
+    );
+    let _ = drain_events(&mut adapter);
+    append_steps(&temp, "parent", &LiveStop::Interrupt.steps());
+    append_steps(
+        &temp,
+        "parent",
+        &tool_steps("send_message", &more_child, "Sent."),
+    );
+    append_steps(&temp, "child", &[message_step("parent", "More")]);
+    assert_eq!(
+        poll_and_restore(&mut adapter, &reader),
+        ["nested stopped", "child stopped"]
+    );
 }
