@@ -1,9 +1,19 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path/posix";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path/posix";
 import {
 	loadTestSources,
+	type SourceTarget,
 	selectTestBinaries,
+	selectUnitTests,
 	stressCount,
 	stressFilterset,
 	type TestBinary,
@@ -789,4 +799,291 @@ test("the iteration count defaults to 20 and never falls back from a bad value",
 	for (const bad of ["0", "-1", "5x", "1.5"]) {
 		expect(() => stressCount(bad)).toThrow("STRESS_COUNT");
 	}
+});
+
+const target = (
+	crate: string,
+	kind: "lib" | "bin",
+	root: string,
+	name = crate,
+): SourceTarget => ({
+	package: crate,
+	kind,
+	name,
+	root: `crates/${crate}/${root}`,
+});
+
+const daemonLib = target("daemon", "lib", "src/lib.rs");
+const holderLib = target("holder", "lib", "src/lib.rs");
+const clientLib = target("client", "lib", "src/lib.rs");
+const steady = target("daemon", "bin", "src/main.rs", "steady");
+const sizeEcho = target("fake", "bin", "src/bin/size-echo.rs", "size-echo");
+const targets = [daemonLib, steady, holderLib, clientLib, sizeEcho];
+
+const inlineTests =
+	"fn run() {}\n#[cfg(test)]\nmod tests {\n\t#[test]\n\tfn runs() {}\n}\n";
+
+// The crate roots, whose `mod` declarations give each file its module path.
+const crateRoots: Record<string, string> = {
+	"crates/daemon/src/lib.rs":
+		"mod mcp;\nmod projects;\nmod pure;\nmod plain;\n",
+	"crates/daemon/src/mcp.rs": "pub mod shim;\n",
+	"crates/holder/src/lib.rs": "mod state;\n",
+};
+
+const unitTests = (
+	files: Record<string, string>,
+	osPaths = ["crates/daemon", "crates/holder", "crates/client", "crates/fake"],
+	changed = Object.keys(files),
+) => {
+	const all: Record<string, string> = { ...crateRoots, ...files };
+	return selectUnitTests(
+		targets,
+		osPaths,
+		changed,
+		(file) => all[file] ?? "",
+		(file) => file in all,
+	);
+};
+
+const lib = (crate: string, module: string) => ({
+	package: crate,
+	kind: "lib" as const,
+	name: crate,
+	module,
+});
+
+test("a changed src file with tests selects them by its module path", () => {
+	expect(
+		unitTests({
+			"crates/daemon/src/mcp/shim.rs": inlineTests,
+			"crates/daemon/src/projects/mod.rs":
+				'#[tokio::test(flavor = "multi_thread")]\nasync fn runs() {}\n',
+		}),
+	).toEqual([lib("daemon", "mcp::shim"), lib("daemon", "projects")]);
+});
+
+test("an out-of-line test module is selected from its own file and from its declaration", () => {
+	const files = {
+		"crates/holder/src/state.rs": "#[cfg(test)]\nmod tests;\n",
+		"crates/holder/src/state/tests.rs": "#[test]\nfn runs() {}\n",
+	};
+	expect(unitTests(files, undefined, ["crates/holder/src/state.rs"])).toEqual([
+		lib("holder", "state"),
+	]);
+	expect(
+		unitTests(files, undefined, ["crates/holder/src/state/tests.rs"]),
+	).toEqual([lib("holder", "state::tests")]);
+});
+
+test("a crate root selects its own test modules, not the whole target", () => {
+	expect(unitTests({ "crates/client/src/lib.rs": inlineTests })).toEqual([
+		lib("client", "tests"),
+	]);
+	expect(unitTests({ "crates/daemon/src/main.rs": inlineTests })).toEqual([
+		{ package: "daemon", kind: "bin", name: "steady", module: "tests" },
+	]);
+	expect(
+		unitTests({ "crates/fake/src/bin/size-echo.rs": inlineTests }),
+	).toEqual([
+		{ package: "fake", kind: "bin", name: "size-echo", module: "tests" },
+	]);
+});
+
+test("a crate root with a test outside any module selects its whole target", () => {
+	expect(
+		unitTests({
+			"crates/client/src/lib.rs": `#[test]\nfn loose() {}\n${inlineTests}`,
+		}),
+	).toEqual([lib("client", "")]);
+});
+
+test("a module is filtered by the path it is declared at, not its file's", () => {
+	const files = {
+		"crates/holder/src/lib.rs": "mod pty;\n",
+		"crates/holder/src/pty.rs": '#[path = "pty_cases.rs"]\nmod cases;\n',
+		"crates/holder/src/pty_cases.rs": inlineTests,
+	};
+	expect(
+		unitTests(files, undefined, ["crates/holder/src/pty_cases.rs"]),
+	).toEqual([lib("holder", "pty::cases")]);
+});
+
+test("a module that only main.rs declares is in the bin", () => {
+	const files = {
+		"crates/daemon/src/main.rs": "mod cli;\n",
+		"crates/daemon/src/cli.rs": inlineTests,
+	};
+	expect(unitTests(files, undefined, ["crates/daemon/src/cli.rs"])).toEqual([
+		{ package: "daemon", kind: "bin", name: "steady", module: "cli" },
+	]);
+});
+
+test("src files outside os_paths or without tests select nothing", () => {
+	expect(
+		unitTests({ "crates/daemon/src/pure.rs": inlineTests }, [
+			"crates/daemon/src/mcp",
+		]),
+	).toEqual([]);
+	expect(
+		unitTests({
+			"crates/daemon/src/plain.rs":
+				'// #[test]\n/*\n#[test]\n*/\nconst FIXTURE: &str = "\n#[test]\n";\n',
+			"crates/daemon/tests/hold.rs": inlineTests,
+		}),
+	).toEqual([]);
+	// A test-only helper module holds no tests, so declaring it selects nothing.
+	expect(
+		unitTests(
+			{
+				"crates/holder/src/lib.rs":
+					'#[cfg(test)]\n#[path = "../tests/support/mod.rs"]\nmod support;\n',
+				"crates/holder/tests/support/mod.rs": "pub fn scratch() {}\n",
+			},
+			undefined,
+			["crates/holder/src/lib.rs"],
+		),
+	).toEqual([]);
+	expect(unitTests({}, undefined, ["crates/daemon/src/removed.rs"])).toEqual(
+		[],
+	);
+});
+
+test("the filterset adds each src module to its crate's lib or bin target", () => {
+	const shim = lib("daemon", "mcp::shim");
+	const units = [
+		shim,
+		{ package: "daemon", kind: "bin" as const, name: "steady", module: "" },
+	];
+	expect(stressFilterset([hold], [], units)).toBe(
+		"(binary_id(daemon::hold))" +
+			" + (package(daemon) & kind(lib) & test(/^mcp::shim::/))" +
+			" + (package(daemon) & kind(bin) & binary(steady))",
+	);
+	// Pure integration binaries leave the unit tests to run.
+	expect(stressFilterset([binary("stead-protocol", "codec")], [], [shim])).toBe(
+		"(package(daemon) & kind(lib) & test(/^mcp::shim::/))",
+	);
+});
+
+/** The script of the scope job's `stress` step, as the runner would get it. */
+const stressStep = (): string => {
+	const ciYml = readFileSync(
+		join(import.meta.dir, "../.github/workflows/ci.yml"),
+		"utf8",
+	);
+	const { jobs } = Bun.YAML.parse(ciYml) as {
+		jobs: { scope: { steps: { id?: string; run?: string }[] } };
+	};
+	const script = jobs.scope.steps.find((step) => step.id === "stress")?.run;
+	if (!script) throw new Error("no stress step in ci.yml");
+	return script;
+};
+
+/** Whether the step asks for the stress jobs on a PR that edits `changed` files of `files`. */
+const ciStresses = (
+	files: Record<string, string>,
+	changed: string[],
+	event = "pull_request",
+): boolean => {
+	const repo = mkdtempSync(join(tmpdir(), "check-stress-"));
+	const git = (...args: string[]) => {
+		const { success, stderr } = Bun.spawnSync(
+			[
+				"git",
+				"-c",
+				"user.name=t",
+				"-c",
+				"user.email=t@t",
+				"-c",
+				"commit.gpgsign=false",
+				...args,
+			],
+			{ cwd: repo },
+		);
+		if (!success) throw new Error(stderr.toString());
+	};
+	const write = (file: string, text: string) => {
+		mkdirSync(join(repo, dirname(file)), { recursive: true });
+		writeFileSync(join(repo, file), text);
+	};
+	try {
+		git("init", "--quiet");
+		for (const [file, text] of Object.entries(files)) write(file, text);
+		git("add", "--all");
+		git("commit", "--quiet", "--message=base");
+		for (const file of changed) write(file, `${files[file] ?? ""}// edited\n`);
+		git("commit", "--quiet", "--all", "--message=change");
+		const output = join(repo, "output");
+		// GitHub runs a step with `bash -e`.
+		const { success, stderr } = Bun.spawnSync(
+			["bash", "-e", "-c", stressStep()],
+			{
+				cwd: repo,
+				env: {
+					...process.env,
+					EVENT: event,
+					OS_PATHS: "crates/daemon crates/holder/src crates/notifier",
+					GITHUB_OUTPUT: output,
+				},
+			},
+		);
+		if (!success) throw new Error(stderr.toString());
+		return readFileSync(output, "utf8") === "stress=true\n";
+	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+};
+
+const ciFiles = {
+	"crates/daemon/src/mcp/shim.rs": inlineTests,
+	"crates/daemon/src/plain.rs": "// #[test]\npub fn run() {}\n",
+	"crates/daemon/tests/hold.rs": "fn main() {}\n",
+	"crates/notifier/src/lib.rs": "    #[tokio::test(start_paused = true)]\n",
+	"crates/holder/src/lib.rs":
+		'mod state;\n#[cfg(test)]\n#[path = "../tests/support/mod.rs"]\nmod support;\n',
+	"crates/holder/tests/support/mod.rs": "pub fn scratch() {}\n",
+	"crates/holder/src/state.rs": "#[cfg(test)]\nmod tests;\n",
+	"crates/holder/src/state/tests.rs": "#[test]\nfn runs() {}\n",
+	"crates/holder/src/pty.rs":
+		'#[cfg(test)]\n#[path = "pty_cases.rs"]\nmod tests;\n',
+	"crates/holder/src/pty_cases.rs": "#[test]\nfn runs() {}\n",
+	"crates/holder/src/pipe.rs":
+		"#[cfg(all(test, unix))]\n// Real pipes; Unix only.\n#[allow(unused)]\nmod cases;\n",
+	"crates/holder/src/pipe/cases.rs": "#[test]\nfn runs() {}\n",
+	"crates/holder/src/client.rs":
+		'#[cfg(feature = "test-support")]\nmod fixtures;\n',
+	"crates/holder/src/client/fixtures.rs": "#[test]\nfn runs() {}\n",
+	"crates/daemon/src/bin/tool/run.rs": "#[cfg(test)]\nmod tests;\n",
+	"crates/daemon/src/bin/tool/run/tests.rs": "#[test]\nfn runs() {}\n",
+	"crates/pure/src/lib.rs": inlineTests,
+};
+
+test("ci.yml runs the stress jobs for an os_paths src file with tests", () => {
+	for (const file of [
+		"crates/daemon/src/mcp/shim.rs",
+		"crates/notifier/src/lib.rs",
+		"crates/holder/src/state.rs",
+		"crates/holder/src/state/tests.rs",
+		"crates/holder/src/pty.rs",
+		"crates/holder/src/pipe.rs",
+		"crates/daemon/src/bin/tool/run.rs",
+		"crates/daemon/tests/hold.rs",
+	]) {
+		expect([file, ciStresses(ciFiles, [file])]).toEqual([file, true]);
+	}
+});
+
+test("ci.yml skips the stress jobs for other changes", () => {
+	for (const file of [
+		"crates/daemon/src/plain.rs",
+		"crates/holder/src/lib.rs",
+		"crates/holder/src/client.rs",
+		"crates/pure/src/lib.rs",
+	]) {
+		expect([file, ciStresses(ciFiles, [file])]).toEqual([file, false]);
+	}
+	expect(ciStresses(ciFiles, ["crates/daemon/src/mcp/shim.rs"], "push")).toBe(
+		false,
+	);
 });

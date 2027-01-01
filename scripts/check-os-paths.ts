@@ -61,7 +61,7 @@ export const parseOsPaths = (ciYml: string): string[] => {
 		.map((path) => path.replace(/\/+$/, ""));
 };
 
-const isAtOrUnder = (file: string, path: string): boolean =>
+export const isAtOrUnder = (file: string, path: string): boolean =>
 	file === path || file.startsWith(`${path}/`);
 
 const matchedMarkers = (file: string, source: string): string[] => {
