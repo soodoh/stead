@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	Client,
 	type ClientAuth,
+	createInMemoryTransport,
 	DEAD_AFTER_MS,
 	type DeviceSigner,
 	InMemoryDeviceKeyStore,
@@ -11,7 +12,6 @@ import {
 } from "../src/index.ts";
 import { verifies } from "./ed25519.ts";
 import { ManualClock } from "./manual-clock.ts";
-import { createInMemoryTransport } from "./memory-transport.ts";
 
 const BUILD = {
 	version: "0.1.0",

@@ -1,8 +1,5 @@
-import type {
-	TransportCallbacks,
-	TransportDialer,
-	WireMessage,
-} from "../src/index.ts";
+import type { WireMessage } from "./codec.ts";
+import type { TransportCallbacks, TransportDialer } from "./transport.ts";
 
 class AsyncQueue<T> {
 	private readonly items: T[] = [];
