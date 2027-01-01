@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                                    ╭──────────────────────╮"
+"                                    │ Look                 │"
+"                                    │ Image 1 · PNG · 1 KB │"
+"                                    ╰──────────────────────╯"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · idle                                   C-d quit"
+" stead  ● local  1/1   1 󰍪   Over SSH, copied /rem… F1 keys "

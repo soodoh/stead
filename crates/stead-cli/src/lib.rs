@@ -18,7 +18,7 @@
 //! - [`render`]: draws the TUI;
 //! - [`tab_title`]: what a Tab is called, from `[tabs]`;
 //! - [`tui`]: runs the TUI in a terminal;
-//! - [`opener`]: opens web addresses in the user's browser;
+//! - [`opener`]: opens web addresses and local files, detects SSH, and inspects local image files;
 //! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
 //! - [`outer_palette`]: asks that terminal for its colours, which Steady answers programs with;
 //! - [`terminal_input`]: what a Terminal's program gets for the user's keys, pastes and mouse;
