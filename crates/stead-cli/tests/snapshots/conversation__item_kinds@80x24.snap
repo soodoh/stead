@@ -62,11 +62,11 @@ source: crates/stead-cli/tests/conversation.rs
  ── Another program wrote to the Harness session ───────────────────────────────
 
  ┆ External: from another program
- ┆                                                  ╭──────────────────────────╮
- ┆                                                  │ From another program     │
- ┆                                                  │ attached: screenshot.png │
- ┆                                                  │ attached: report.pdf     │
- ┆                                                  ╰──────────────────────────╯
+ ┆                                         ╭───────────────────────────────────╮
+ ┆                                         │ From another program              │
+ ┆                                         │ Image 1 · PNG · 1512×982 · 340 KB │
+ ┆                                         │ report.pdf · PDF · 50 KB          │
+ ┆                                         ╰───────────────────────────────────╯
 
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
@@ -77,7 +77,7 @@ source: crates/stead-cli/tests/conversation.rs
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━
  ›
 ~~~ next page ~~~
- ┆                                                  ╰──────────────────────────╯
+ ┆                                         ╰───────────────────────────────────╯
 
  ── Harness profile: claude → pi, with a Handoff ───────────────────────────────
 

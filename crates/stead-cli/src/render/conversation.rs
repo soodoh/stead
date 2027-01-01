@@ -25,11 +25,12 @@ use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, notice, plain};
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
-use super::{GUTTER, cards, gutter, markdown, match_style};
-use crate::app::{Hit, ThreadStatus, ViewState, approval_keys};
+use super::{GUTTER, attachment, cards, gutter, markdown, match_style};
+use crate::app::{Hit, OpenableFile, ThreadStatus, ViewState, approval_keys};
 use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::copy_mode::{self, LineSource, Position, Start};
 use crate::keymap::{Action, Context};
+use crate::opener::LocalImage;
 use crate::text::{counted, duration, one_line, outcome_name};
 
 /// How far what is in an open block is from its left.
@@ -261,6 +262,69 @@ pub(crate) fn text_of(view: &ViewState<'_>, id: &BlockId) -> Option<String> {
         }));
     }
     (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// The openable files (stored Attachments and found local images) that show in this block.
+/// Collapsed foldable blocks and rewound items return none.
+pub(crate) fn openable_files(view: &ViewState<'_>, id: &BlockId) -> Vec<OpenableFile> {
+    if id.level != Level::Item {
+        return Vec::new();
+    }
+    let conversation = Conversation::new(view, Size::default());
+    let Some(at) = conversation.find(id) else {
+        return Vec::new();
+    };
+    let block = &conversation.layout.blocks[at];
+    let item = &conversation.items[block.at];
+    if item.rewound_by.is_some() || block.open() == Some(false) {
+        return Vec::new();
+    }
+    let rows = match &item.kind {
+        ItemKind::UserMessage { attachments, .. } => {
+            let mut image_number = 0;
+            attachments
+                .iter()
+                .map(|attachment| {
+                    attachment::message_row(attachment, &mut image_number, usize::MAX)
+                })
+                .collect::<Vec<_>>()
+        }
+        ItemKind::ToolCall { attachments, .. } => attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| attachment::tool_row(attachment, index + 1, usize::MAX))
+            .collect(),
+        ItemKind::AssistantMessage { text } => {
+            let all = view.folds.found.contains(&item.id) || view.folds.is_held(&item.id);
+            let (text, _) = conversation.so_far(item, text, all);
+            markdown::local_images(text)
+                .into_iter()
+                .map(|image| {
+                    let found = view
+                        .local_image(&image.dest)
+                        .cloned()
+                        .unwrap_or(LocalImage::Missing);
+                    attachment::local_image_row(&image.alt, &image.dest, &found, usize::MAX)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let target = row.clicks.into_iter().find_map(|(_, hit)| match hit {
+                Hit::OpenFile(target) => Some(target),
+                _ => None,
+            })?;
+            let label: String = row
+                .line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            Some(OpenableFile { label, target })
+        })
+        .collect()
 }
 
 /// The outermost folded block that hides `item`, or some of what it says, with the items in it.
@@ -703,12 +767,25 @@ impl<'a> Conversation<'a> {
                 let at = self.items.iter().rposition(|it| it.id == item.id);
                 at.map_or_else(Vec::new, |at| self.thought(at, WHOLE, text_width))
             }
-            ItemKind::ToolCall { output, status, .. } => {
+            ItemKind::ToolCall {
+                output,
+                attachments,
+                status,
+                ..
+            } => {
                 let call = Call::of(item);
                 call.map_or_else(Vec::new, |call| {
                     let detail = Detail::Open(usize::MAX);
                     let still = self.view.pulse().still();
-                    tool_call(call, output, *status, detail, still, text_width)
+                    tool_call(
+                        call,
+                        output,
+                        attachments,
+                        *status,
+                        detail,
+                        still,
+                        text_width,
+                    )
                 })
             }
             ItemKind::SubagentStarted { .. } => {
@@ -815,8 +892,15 @@ impl<'a> Conversation<'a> {
                 in_gutter(vec![folded(&summary, ends.collect(), text_width)])
             }
             BlockKind::Call { live, open } => {
-                let (Some(call), ItemKind::ToolCall { output, status, .. }) =
-                    (Call::of(item), &item.kind)
+                let (
+                    Some(call),
+                    ItemKind::ToolCall {
+                        output,
+                        attachments,
+                        status,
+                        ..
+                    },
+                ) = (Call::of(item), &item.kind)
                 else {
                     return Vec::new();
                 };
@@ -833,7 +917,15 @@ impl<'a> Conversation<'a> {
                 };
                 // One that the Harness never ended doesn't run on after its Turn.
                 let pulse = if *live { pulse } else { pulse.still() };
-                tool_call(call, output, *status, detail, pulse, text_width)
+                tool_call(
+                    call,
+                    output,
+                    attachments,
+                    *status,
+                    detail,
+                    pulse,
+                    text_width,
+                )
             }
             BlockKind::Subagent { boxed, peek, .. } => {
                 let ended = self.view.folds.ended.get(&item.id).copied();
@@ -953,7 +1045,15 @@ impl<'a> Conversation<'a> {
             ),
             ItemKind::AssistantMessage { text } => {
                 let (text, grows) = self.so_far(item, text, all);
-                in_gutter("".into(), markdown::render(text, grows, colors, text_width))
+                let lookup = |dest: &str| {
+                    self.view
+                        .local_image(dest)
+                        .cloned()
+                        .unwrap_or(LocalImage::Missing)
+                };
+                let rows =
+                    markdown::render_with_images(text, grows, colors, text_width, Some(&lookup));
+                in_gutter("".into(), rows)
             }
             ItemKind::ApprovalRequest {
                 reason,
