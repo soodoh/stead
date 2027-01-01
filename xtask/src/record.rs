@@ -12,6 +12,7 @@
 //! - `gemini` has no adapter of its own, only a session reader, so the session files it leaves
 //!   are kept (see [`gemini`]).
 //! - `opencode` is recorded from its database, in `record_opencode.rs`.
+//! - `pi` is driven through its adapter against a scripted model, in `record_pi.rs`.
 //!
 //! Pass `--bin <path>` to run an explicit executable instead of looking the Harness up on `PATH`.
 //! Recording Claude spends real tokens, on a cheap model, with the user's own login. Its
@@ -43,6 +44,7 @@ use uuid::Uuid;
 use crate::record_codex;
 use crate::record_copilot;
 use crate::record_opencode;
+use crate::record_pi;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -173,7 +175,7 @@ const fn turn(prompt: &'static str) -> Turn {
 }
 
 /// A red square of 32 by 32 pixels.
-const RED_PNG: &[u8] =
+pub(crate) const RED_PNG: &[u8] =
     b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00 \x00\x00\x00 \x08\x02\x00\
     \x00\x00\xfc\x18\xed\xa3\x00\x00\x00'IDATx\xda\xed\xcd\xb1\x09\x00\x00\x08\xc0\xb0\
     \xfe\xff\xb4^\xe1 \x04\xb2\xa7\xa9S\x09\x04\x02\x81@ \x10\x08\x04\x82/\xc1\x022\xc3\
@@ -777,8 +779,9 @@ pub fn run(root: &Path, harness: &str, scenario: &str, bin: Option<&Path>) -> Re
         "copilot" => record_copilot::run(root, scenario, bin),
         "gemini" => gemini::run(root, scenario, bin),
         "opencode" => record_opencode::run(root, scenario, bin),
+        "pi" => record_pi::run(root, scenario, bin),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, codex, copilot, gemini, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, gemini, opencode, pi"
         )),
     }
 }
@@ -795,7 +798,7 @@ fn resolve_bin(path: &Path) -> Result<PathBuf, String> {
 
 /// A new directory for one recording, resolved because Harnesses report resolved paths, which
 /// differ where the temporary directory is a link.
-fn scratch_dir() -> Result<PathBuf, String> {
+pub(crate) fn scratch_dir() -> Result<PathBuf, String> {
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&scratch)
         .and_then(|()| scratch.canonicalize())
@@ -938,7 +941,7 @@ fn pin_session(root: &Path, version: &str, files: &[(String, String)]) -> Result
 }
 
 /// The version `<binary> --version` reports, such as `2.1.348`.
-fn harness_version(binary: &Path) -> Result<String, String> {
+pub(crate) fn harness_version(binary: &Path) -> Result<String, String> {
     let output = Process::new(binary)
         .arg("--version")
         .output()
@@ -1536,7 +1539,7 @@ impl Answer {
     }
 }
 
-fn push(transcript: &mut String, kind: &str, value: &str) {
+pub(crate) fn push(transcript: &mut String, kind: &str, value: &str) {
     transcript.push_str(&format!("{{\"{kind}\":{value}}}\n"));
 }
 
