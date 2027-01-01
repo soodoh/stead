@@ -52,7 +52,7 @@ use super::ingest::{
 };
 use super::replacement::{self, Agenda, Replacement};
 use super::{Context, incompatible, launch};
-use crate::attachments;
+use crate::attachments::{self, ToolImages};
 use crate::checkpoints::git as checkpoint_git;
 use crate::database::checkpoints::{self as db_checkpoints, PendingStart};
 use crate::database::harness_sessions::SessionStart;
@@ -273,6 +273,7 @@ impl Runner {
                 }
                 catch_up::check_thread(
                     &self.context.database,
+                    &self.context.attachment_files,
                     &self.context.profiles,
                     &self.context.clock,
                     &self.thread_id,
@@ -415,6 +416,10 @@ impl Runner {
         let profiles = self.context.profiles.current();
         let mut batch = process.digest(records, Vec::new(), now, None)?;
         batch.end.get_or_insert(end);
+        batch.tool_images = self
+            .context
+            .attachment_files
+            .store_tool_images(&mut batch.events, now)?;
         batch.checkpoints = self.capture_batch_checkpoints(&Delivers::default(), &batch);
         let auto_titles = self.context.auto_titles;
         let (ref_syncs, changes) = self.context.database.write_unpublished(move |tx| {
@@ -582,6 +587,7 @@ impl Runner {
                 self.replace_without_directory()?;
                 let _ = catch_up::check_thread(
                     &self.context.database,
+                    &self.context.attachment_files,
                     &self.context.profiles,
                     &self.context.clock,
                     &self.thread_id,
@@ -778,6 +784,11 @@ impl Runner {
         {
             return Ok(IngestOutcome::Committed);
         }
+        // Should Steady end before the batch is committed, the next one stores the same again.
+        batch.tool_images = self
+            .context
+            .attachment_files
+            .store_tool_images(&mut batch.events, now)?;
         batch.fork_translation = self.resolve_fork_anchor_translation(&batch)?;
         batch.checkpoints = self.capture_batch_checkpoints(&delivers, &batch);
         let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
@@ -2021,6 +2032,7 @@ impl Process {
             held: self.adapter.held_commands(),
             saves_session: self.adapter.has_saved_session(),
             events,
+            tool_images: ToolImages::default(),
             inputs,
             link_frames,
             adapter_state: self.adapter.save_state()?,
@@ -3345,6 +3357,7 @@ mod tests {
             held: Vec::new(),
             saves_session: false,
             events: Vec::new(),
+            tool_images: ToolImages::default(),
             inputs: Vec::new(),
             link_frames: Vec::new(),
             adapter_state: saved_adapter.clone(),
@@ -3405,6 +3418,7 @@ mod tests {
                     held: Vec::new(),
                     saves_session: false,
                     events: Vec::new(),
+                    tool_images: ToolImages::default(),
                     inputs: Vec::new(),
                     link_frames: Vec::new(),
                     adapter_state: saved_adapter.clone(),
@@ -4489,6 +4503,7 @@ mod tests {
             held: Vec::new(),
             saves_session: false,
             events,
+            tool_images: ToolImages::default(),
             inputs: Vec::new(),
             link_frames: Vec::new(),
             adapter_state: adapter_state.clone(),

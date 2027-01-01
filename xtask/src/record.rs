@@ -47,7 +47,7 @@ use crate::scrub::{self, Literal};
 struct Scenario {
     name: &'static str,
     /// Files put in the working directory, as name and contents.
-    files: &'static [(&'static str, &'static str)],
+    files: &'static [(&'static str, &'static [u8])],
     /// Claude's own tools that it may use.
     tools: &'static str,
     /// Environment variables of its processes, as a profile would set them.
@@ -213,7 +213,7 @@ const SCENARIOS: &[Scenario] = &[
     // Visible reasoning, a tool call and streamed text.
     Scenario {
         name: "streaming",
-        files: &[("notes.txt", "12\n7\n30\n")],
+        files: &[("notes.txt", b"12\n7\n30\n")],
         processes: &[&[turn(
             "Read notes.txt. It lists three numbers. Think carefully: which way of adding, \
              subtracting and multiplying them, using each operation at most once, gets closest \
@@ -249,7 +249,7 @@ const SCENARIOS: &[Scenario] = &[
     // A message sent while the agent works.
     Scenario {
         name: "steer",
-        files: &[("notes.txt", "12\n7\n30\n")],
+        files: &[("notes.txt", b"12\n7\n30\n")],
         processes: &[&[Turn {
             follow_up: Some(FollowUp::Prompt("Also end your reply with the word: heron")),
             ..turn("Read notes.txt, then reply with the sum of its numbers.")
@@ -259,7 +259,7 @@ const SCENARIOS: &[Scenario] = &[
     // The same with a message that asks to be taken at the next step.
     Scenario {
         name: "steer_priority",
-        files: &[("notes.txt", "12\n7\n30\n")],
+        files: &[("notes.txt", b"12\n7\n30\n")],
         processes: &[&[Turn {
             follow_up: Some(FollowUp::Steer("Also end your reply with the word: heron")),
             ..turn("Read notes.txt, then reply with the sum of its numbers.")
@@ -451,6 +451,19 @@ const SCENARIOS: &[Scenario] = &[
         }]],
         ..BASIC
     },
+    // An image that a tool returns to Claude, and then to a Subagent.
+    Scenario {
+        name: "tool_images",
+        files: &[("red.png", RED_PNG)],
+        tools: "Agent,Read",
+        processes: &[&[turn(
+            "Read red.png with the Read tool. Then use the Agent tool once, in the foreground \
+             (run_in_background false), with the description 'name the color'. Tell the subagent \
+             to read red.png with the Read tool and to reply with the color of the image only. \
+             Then reply with the color only.",
+        )]],
+        ..BASIC
+    },
     // A conversation compacted with instructions, which still knows what it was told.
     Scenario {
         name: "compact",
@@ -464,7 +477,7 @@ const SCENARIOS: &[Scenario] = &[
     // A Subagent that reports back, and is then started again with a message.
     Scenario {
         name: "subagent",
-        files: &[("notes.txt", "12\n7\n30\n")],
+        files: &[("notes.txt", b"12\n7\n30\n")],
         tools: "Agent,Read,SendMessage",
         processes: &[&[
             turn(
@@ -683,7 +696,7 @@ const SCENARIOS: &[Scenario] = &[
     // A goal, which Claude works towards in the same Turn.
     Scenario {
         name: "goal",
-        files: &[("notes.txt", "12\n7\n30\n")],
+        files: &[("notes.txt", b"12\n7\n30\n")],
         processes: &[&[turn(
             "/goal The sum of the numbers in notes.txt has been stated in the conversation",
         )]],
@@ -710,7 +723,7 @@ const SCENARIOS: &[Scenario] = &[
     // A session with reasoning, tool calls, a Subagent and a resume, as Claude stores it.
     Scenario {
         name: "session",
-        files: &[("notes.txt", "12\n7\n30\n")],
+        files: &[("notes.txt", b"12\n7\n30\n")],
         tools: "Read,Agent",
         processes: &[
             &[turn(

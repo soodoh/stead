@@ -18,6 +18,7 @@ use stead_harness::{Anchor, EventKind, GrowthCheck, NativeSessionId, ReaderError
 use stead_protocol::thread_log::ThreadId;
 
 use super::ingest::Ids;
+use crate::attachments::AttachmentFiles;
 use crate::connections::Clock;
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{Database, harness_sessions, outbox, threads};
@@ -52,6 +53,7 @@ struct Snapshot {
 /// Thread is still on the same session, at the same anchor, and between Turns before committing.
 pub fn check_thread(
     database: &Database,
+    attachment_files: &AttachmentFiles,
     profiles: &ProfileSource,
     clock: &Clock,
     thread_id: &ThreadId,
@@ -68,7 +70,7 @@ pub fn check_thread(
         return Ok(CatchUpOutcome::NoChange);
     };
 
-    let events = match read_growth(database, thread_id, &snapshot, &*reader)? {
+    let mut events = match read_growth(database, thread_id, &snapshot, &*reader)? {
         GrowthRead::None => return Ok(CatchUpOutcome::NoChange),
         GrowthRead::RepairAnchor(repaired) => {
             repair_last_anchor(database, thread_id, &snapshot, &repaired)?;
@@ -84,6 +86,8 @@ pub fn check_thread(
     }
 
     let now = (clock)();
+    let with_images = events.iter_mut().map(|event| &mut event.event);
+    let images = attachment_files.store_tool_images(with_images, now)?;
     let thread_id = thread_id.clone();
     let expected_index = snapshot.session_index;
     let expected_native_id = snapshot.native_id;
@@ -113,7 +117,7 @@ pub fn check_thread(
         }
 
         let mut ids = Ids::new(now);
-        let mapped = mapper::map_external_events(state, &events, now, || ids.next());
+        let mapped = mapper::map_external_events(state, &events, &images, now, || ids.next());
         ids.check()?;
         let has_entries = !mapped.entries.is_empty();
         let Some(new_anchor) = &mapped.last_anchor else {
@@ -468,6 +472,8 @@ mod tests {
             |_| (),
         )
         .unwrap();
+        let db = Arc::new(db);
+        let attachment_files = AttachmentFiles::new(Arc::clone(&db)).unwrap();
         let files = Arc::new(SettingsFiles::new(
             config_path,
             dir.join("secrets.json"),
@@ -614,7 +620,14 @@ mod tests {
         })
         .unwrap();
 
-        let pi_outcome = check_thread(&db, &profile_source, &clock, &pi_thread_id).unwrap();
+        let pi_outcome = check_thread(
+            &db,
+            &attachment_files,
+            &profile_source,
+            &clock,
+            &pi_thread_id,
+        )
+        .unwrap();
         assert_eq!(pi_outcome, CatchUpOutcome::CaughtUp);
         let pi_session = db
             .read(|conn| harness_sessions::current(conn, &pi_thread_id))
@@ -784,7 +797,14 @@ mod tests {
         })
         .unwrap();
 
-        let claude_outcome = check_thread(&db, &profile_source, &clock, &claude_thread_id).unwrap();
+        let claude_outcome = check_thread(
+            &db,
+            &attachment_files,
+            &profile_source,
+            &clock,
+            &claude_thread_id,
+        )
+        .unwrap();
         assert_eq!(claude_outcome, CatchUpOutcome::CaughtUp);
         let claude_session = db
             .read(|conn| harness_sessions::current(conn, &claude_thread_id))

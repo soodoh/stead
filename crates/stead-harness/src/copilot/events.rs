@@ -429,6 +429,7 @@ impl Mapper {
             call_id,
             status,
             result: output.map(|text| json!(text)),
+            images: Vec::new(),
         };
         self.emit(record, scope, kind);
     }

@@ -748,6 +748,9 @@ impl Recovery for Steady {
             requests: Arc::clone(&self.clones),
         });
         let worktrees = Arc::new(worktrees.map_err(io::Error::other)?);
+        let files = AttachmentFiles::new(Arc::clone(database)).map_err(io::Error::other)?;
+        let files = Arc::new(files);
+        self.attachment_files = Some(Arc::clone(&files));
         let context = harnesses::Context {
             database: Arc::clone(database),
             clock: Arc::clone(&self.options.clock),
@@ -757,6 +760,7 @@ impl Recovery for Steady {
             upgrader: Arc::clone(&self.upgrader),
             worktrees: Arc::clone(&worktrees),
             mcp: Arc::clone(&self.options.mcp),
+            attachment_files: files,
             auto_titles: self.options.auto_titles,
         };
         self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
@@ -876,14 +880,12 @@ impl Recovery for Steady {
             Arc::clone(&self.options.clock),
             self.options.worktree_cleanup_tick,
         )?);
-        let files = AttachmentFiles::new(Arc::clone(database)).map_err(io::Error::other)?;
-        let files = Arc::new(files);
+        let files = self.attachment_files.as_ref();
         self.attachments = Some(attachments::Monitor::start(
-            Arc::clone(&files),
+            Arc::clone(files.expect("the holders are recovered")),
             Arc::clone(&self.options.clock),
             self.options.attachment_sweep_tick,
         )?);
-        self.attachment_files = Some(files);
         let titles_notifications = self
             .titles_notifications
             .take()
@@ -994,7 +996,9 @@ impl Recovery for Steady {
             worktrees: Arc::clone(&worktrees),
             cleaner,
             attachment_files: Arc::clone(
-                self.attachment_files.as_ref().expect("the work is resumed"),
+                self.attachment_files
+                    .as_ref()
+                    .expect("the holders are recovered"),
             ),
             view_activity: Arc::clone(&self.view_activity),
             clicks: Arc::clone(&self.clicks),

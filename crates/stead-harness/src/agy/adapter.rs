@@ -6745,6 +6745,7 @@ impl AgyAdapter {
                     call_id,
                     status,
                     result,
+                    ..
                 } => {
                     if let Some(pending) = self.pending_calls.remove(call_id) {
                         let succeeded = *status == ToolCallStatus::Completed;

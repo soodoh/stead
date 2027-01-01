@@ -64,7 +64,7 @@ use crate::model_option::{
 };
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
-use crate::tool_output::output_text;
+use crate::tool_output::{output_text, take_images};
 use crate::version_notice::SessionVersionNotice;
 
 use background::Background;
@@ -1505,7 +1505,7 @@ impl ClaudeAdapter {
         &mut self,
         call_id: ToolCallId,
         status: ToolCallStatus,
-        result: Option<Value>,
+        mut result: Option<Value>,
         scope: Option<&SubagentScope>,
         anchor: Option<&Anchor>,
     ) -> (Option<TodoCall>, String) {
@@ -1525,10 +1525,12 @@ impl ClaudeAdapter {
             let delta = delta.clone();
             self.emit(scope, anchor, EventKind::ToolOutputDelta { call_id, delta });
         }
+        let images = result.as_mut().map(take_images).unwrap_or_default();
         let finished = EventKind::ToolCallFinished {
             call_id,
             status,
             result,
+            images,
         };
         self.emit(scope, anchor, finished);
         (todo, delta)

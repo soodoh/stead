@@ -26,6 +26,7 @@ use stead_protocol::thread_log::{
 use super::fork::{is_conversation_item, resolve_anchor};
 use super::stead_messages::forget_interrupted_turn;
 use super::{add_item, fresh_command_id, fresh_id, index, leave_session, refuse, unknown_thread};
+use crate::attachments::AttachmentFiles;
 use crate::checkpoints::{self, git as checkpoint_git};
 use crate::connections::Clock;
 use crate::database::harness_sessions::{self, HarnessSession, SessionStart};
@@ -106,10 +107,11 @@ fn rewind_conversation(
 /// any later one; before a message, the `start` of the Turn that it opened), and commits the conversation Rewind—rolling back from `pre-rewind` on any failure.
 #[expect(
     clippy::too_many_arguments,
-    reason = "file rewind coordinates database, clock, profiles, dedupe, and upgrade hold-off"
+    reason = "file rewind coordinates database, attachment files, clock, profiles, dedupe, and upgrade hold-off"
 )]
 pub fn rewind_with_files(
     database: &Database,
+    attachment_files: &AttachmentFiles,
     thread_id: &ThreadId,
     point: &RewindPoint,
     key: DedupeKey,
@@ -127,7 +129,7 @@ pub fn rewind_with_files(
         return Ok(recorded);
     }
 
-    catch_up::check_thread(database, profiles, clock, thread_id)?;
+    catch_up::check_thread(database, attachment_files, profiles, clock, thread_id)?;
 
     // Read all SQLite preflight state in one short read transaction without spawning `git`.
     let db_preflight = database.read(|connection| {

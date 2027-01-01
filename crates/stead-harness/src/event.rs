@@ -6,6 +6,8 @@
 //! catch-up, Fork, and Rewind without coupling `stead-harness` to `stead-protocol`
 //! (ADR 0014).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -259,6 +261,21 @@ pub enum ToolCallStatus {
     Completed,
     /// The tool call failed or returned an error.
     Failed,
+}
+
+/// An image that a tool returned. Its `Debug` output leaves the bytes out, so that they never get
+/// into a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImage {
+    /// The image file's content. It is base64 when this is serialized.
+    #[serde(with = "base64_data")]
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ToolImage({} bytes)", self.data.len())
+    }
 }
 
 /// How a Subagent ended.
@@ -588,9 +605,12 @@ pub enum EventKind {
         call_id: ToolCallId,
         /// Completion status.
         status: ToolCallStatus,
-        /// Optional structured or text result payload.
+        /// Optional structured or text result payload, without the data of the `images`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
+        /// The images in the result, in its order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolImage>,
     },
     /// The Harness waits for the user to allow or deny an action.
     ApprovalRequested {
@@ -846,6 +866,23 @@ pub enum EventKind {
         /// The raw unrecognized wire payload.
         raw: Value,
     },
+}
+
+mod base64_data {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use serde::de::{Deserialize, Deserializer, Error as _};
+    use serde::ser::Serializer;
+
+    pub(super) fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(data))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        BASE64_STANDARD.decode(text).map_err(D::Error::custom)
+    }
 }
 
 fn blocks_by_default() -> bool {

@@ -26,6 +26,7 @@ use stead_protocol::migration::{MigrationReport, T3OverlayReport, T3Problem};
 use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
 use stead_protocol::server::DedupeKey;
 
+use crate::attachments::AttachmentFiles;
 use crate::database::{dedupe, migration as db_migration};
 use crate::projects::ProjectContext;
 use crate::t3_store::{self, Location, Overlay, T3Read};
@@ -48,6 +49,7 @@ pub struct MigrationRequest {
 /// Answers a `migration_run`. It reads files for as long as that takes, so no session waits for it.
 pub fn run(
     ctx: &ProjectContext,
+    attachment_files: &AttachmentFiles,
     key: DedupeKey,
     request: &MigrationRequest,
     now: Timestamp,
@@ -63,7 +65,7 @@ pub fn run(
     }
     let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     let outcome = match wanted(&request.harnesses) {
-        Ok(harnesses) => match migrate(ctx, &harnesses, request, now)? {
+        Ok(harnesses) => match migrate(ctx, attachment_files, &harnesses, request, now)? {
             Some(report) => Outcome::Result(ResponseBody::MigrationRan {
                 dry_run: request.dry_run,
                 report,
@@ -105,6 +107,7 @@ fn wanted(ids: &[String]) -> Result<Vec<&'static str>, &str> {
 /// Brings in everything, or nothing in a dry run. It is `None` when Steady stops first.
 fn migrate(
     ctx: &ProjectContext,
+    attachment_files: &AttachmentFiles,
     harnesses: &[&'static str],
     request: &MigrationRequest,
     now: Timestamp,
@@ -140,6 +143,7 @@ fn migrate(
     };
     let migrator = Migrator::new(
         ctx,
+        attachment_files,
         sources,
         overlay,
         discovery,

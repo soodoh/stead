@@ -62,6 +62,7 @@ fn a_result_goes_to_the_call_at_its_position_when_an_earlier_result_is_missing()
                 call_id,
                 status,
                 result,
+                ..
             } => {
                 let call = tools.iter_mut().find(|(id, ..)| *id == call_id).unwrap();
                 call.2 = Some((status, result));

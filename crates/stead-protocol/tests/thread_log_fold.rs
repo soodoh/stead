@@ -14,7 +14,8 @@ use stead_protocol::thread_log::{
     ItemId, ItemKind, ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug,
     ProfileSwitch, PromptAnswer, PromptId, QuestionAnswer, QuestionChoice, QuestionPrompt,
     Resolution, RewindId, SteadReason, SteadReasonKind, StoredAttachment, SubagentId, ThreadId,
-    ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause, TurnId, TurnOutcome, fold,
+    ThreadRelation, Todo, TodoStatus, ToolAttachment, ToolCallId, ToolKind, TurnCause, TurnId,
+    TurnOutcome, fold,
 };
 
 fn item(id: &str, kind: ItemKind) -> Item {
@@ -45,6 +46,7 @@ fn tool_call(output: &str, status: ItemStatus) -> ItemKind {
         input: json!({ "command": "cargo test" }),
         title: "cargo test".to_owned(),
         output: output.to_owned(),
+        attachments: Vec::new(),
         status,
     }
 }
@@ -148,6 +150,39 @@ fn a_tool_call_streams_output_and_changes_status() {
             "call",
             tool_call("running 3 tests\ntest result: ok\n", ItemStatus::Completed)
         )]
+    );
+}
+
+#[test]
+fn a_tool_call_gains_the_files_it_returned() {
+    let screenshot = ToolAttachment::Content(StoredAttachment {
+        content_ref: ContentRef::new("blob-1"),
+        name: "image.png".to_owned(),
+        media_type: "image/png".to_owned(),
+        size: 348_160,
+        dimensions: None,
+    });
+    let left_out = ToolAttachment::LeftOut {
+        media_type: "image/png".to_owned(),
+        size: 11_534_336,
+    };
+    let add = |attachments: &[ToolAttachment]| Patch::AddAttachments {
+        attachments: attachments.to_vec(),
+    };
+    let items = fold_bodies(vec![
+        create(item("call", tool_call("", ItemStatus::InProgress))),
+        create(item("say", assistant("Hi"))),
+        patch("call", add(std::slice::from_ref(&screenshot))),
+        patch("call", add(std::slice::from_ref(&left_out))),
+        patch("say", add(std::slice::from_ref(&screenshot))),
+    ]);
+    let mut call = tool_call("", ItemStatus::InProgress);
+    if let ItemKind::ToolCall { attachments, .. } = &mut call {
+        *attachments = vec![screenshot, left_out];
+    }
+    assert_eq!(
+        items.as_slice(),
+        [item("call", call), item("say", assistant("Hi"))]
     );
 }
 
@@ -836,18 +871,31 @@ fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
                 ][..]
             ),
             text(),
+            tool_attachments(),
             status(),
         )
-            .prop_map(|(command, tool_kind, output, status)| ItemKind::ToolCall {
-                call_id: ToolCallId::new("call"),
-                tool_name: "Bash".to_owned(),
-                tool_kind,
-                input: json!({ "command": command }),
-                title: command,
-                output,
-                status,
+            .prop_map(|(command, tool_kind, output, attachments, status)| {
+                ItemKind::ToolCall {
+                    call_id: ToolCallId::new("call"),
+                    tool_name: "Bash".to_owned(),
+                    tool_kind,
+                    input: json!({ "command": command }),
+                    title: command,
+                    output,
+                    attachments,
+                    status,
+                }
             }),
     ]
+}
+
+fn tool_attachments() -> impl Strategy<Value = Vec<ToolAttachment>> {
+    let attachment = prop_oneof![
+        stored_attachment().prop_map(ToolAttachment::Content),
+        (text(), 0..99_u64)
+            .prop_map(|(media_type, size)| ToolAttachment::LeftOut { media_type, size }),
+    ];
+    prop::collection::vec(attachment, 0..3)
 }
 
 fn stored_attachment() -> impl Strategy<Value = StoredAttachment> {
@@ -933,6 +981,7 @@ fn generated_patch() -> impl Strategy<Value = Patch> {
     prop_oneof![
         text().prop_map(|text| Patch::AppendText { text }),
         text().prop_map(|output| Patch::AppendOutput { output }),
+        tool_attachments().prop_map(|attachments| Patch::AddAttachments { attachments }),
         status().prop_map(|status| Patch::SetStatus { status }),
         text().prop_map(|text| Patch::SetPlan { text }),
         generated_todos().prop_map(|todos| Patch::SetTodos { todos }),

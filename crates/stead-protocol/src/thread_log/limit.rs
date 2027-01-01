@@ -6,7 +6,8 @@
 //!
 //! - When Steady writes what a Harness did, it keeps each item to [`MAX_ITEM_LEN`]:
 //!   [`cut_new_item`] for what an item starts with, and [`TextBudget`] for what streams into it.
-//!   Every client then folds the same item.
+//!   Every client then folds the same item. The images that a tool returned aren't counted, so a
+//!   call near the limit that gets many of them goes over it, and is cut when it is sent.
 //! - When Steady sends an item or entry that is in the log without having been kept to that
 //!   limit, the [server session](crate::server) cuts what it sends. The log keeps the whole
 //!   of it.
@@ -24,7 +25,8 @@ use crate::codec::{MAX_FRAME_LEN, json_len};
 
 /// The most bytes an item takes as JSON when it is written to a Thread log. The 4 KiB below
 /// [`MAX_FRAME_LEN`] leave room for the frame around the item, and for what later patches add
-/// to it: its Turn, its anchor, a Rewind and the last [`CUT_MARKER`].
+/// to it: its Turn, its anchor, a Rewind, a few images that a tool returned and the last
+/// [`CUT_MARKER`]. With more images than that, the item is cut when it is sent.
 pub const MAX_ITEM_LEN: usize = MAX_FRAME_LEN - 4 * 1024;
 
 /// The most bytes an item or entry takes as JSON when it is sent. The 1 KiB below

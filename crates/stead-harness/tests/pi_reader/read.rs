@@ -2,7 +2,7 @@ use serde_json::json;
 use stead_harness::reader::{GrowthCheck, ReaderError, SessionReader};
 use stead_harness::{
     Anchor, ContentBlock, Cost, EventKind, MessageId, ReasoningId, Timestamp, ToolCallId,
-    ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
+    ToolCallStatus, ToolImage, ToolKind, TurnCause, TurnOutcome,
 };
 
 use crate::home::{
@@ -146,6 +146,7 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
                 call_id: ToolCallId::new("call_bash"),
                 status: ToolCallStatus::Completed,
                 result: Some(json!({"content": [{"type": "text", "text": "hello\n"}]})),
+                images: Vec::new(),
             },
         ],
     );
@@ -163,6 +164,7 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
                     "content": [{"type": "text", "text": missing}],
                     "details": {},
                 })),
+                images: Vec::new(),
             },
         ],
     );
@@ -336,6 +338,33 @@ fn a_steering_message_stays_in_the_turn_it_went_into() {
 }
 
 #[test]
+fn a_stored_result_keeps_its_images() {
+    let home = Home::empty();
+    let mut result = tool_result("t1", "a1", "c1", "Read image file");
+    let blocks = result["message"]["content"].as_array_mut().unwrap();
+    blocks.push(json!({"type": "image", "data": "iVBORw==", "mimeType": "image/png"}));
+    home.write(
+        "s",
+        &[user("u1", None, "Look"), call("a1", "u1", "c1"), result],
+    );
+    let events = home.reader().read(&id("s"), None).unwrap();
+    assert_eq!(
+        kinds(&events).pop().unwrap(),
+        EventKind::ToolCallFinished {
+            call_id: ToolCallId::new("c1"),
+            status: ToolCallStatus::Completed,
+            result: Some(json!({"content": [
+                {"type": "text", "text": "Read image file"},
+                {"type": "image", "mimeType": "image/png"},
+            ]})),
+            images: vec![ToolImage {
+                data: b"\x89PNG".to_vec(),
+            }],
+        }
+    );
+}
+
+#[test]
 fn a_call_pi_died_during_fails_when_the_conversation_goes_on() {
     let home = Home::empty();
     home.write("s", &[user("u1", None, "List"), call("a1", "u1", "c1")]);
@@ -353,6 +382,7 @@ fn a_call_pi_died_during_fails_when_the_conversation_goes_on() {
                 call_id: ToolCallId::new("c1"),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             },
             EventKind::TurnFinished {
                 outcome: TurnOutcome::Interrupted

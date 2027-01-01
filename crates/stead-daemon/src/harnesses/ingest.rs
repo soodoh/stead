@@ -23,7 +23,7 @@ use stead_protocol::thread_log::{
 use stead_protocol::{Timestamp, Ulid};
 
 use super::{Context, adapter, recovery};
-use crate::attachments;
+use crate::attachments::{self, ToolImages};
 use crate::checkpoints::git::{self as checkpoint_git, RefOp};
 use crate::database::checkpoints::{
     self as db_checkpoints, NewTurnStart, PendingStart, TurnEndUpdate,
@@ -125,6 +125,8 @@ pub struct Batch {
     pub saves_session: bool,
     /// What the Harness did.
     pub events: Vec<Event>,
+    /// What became of the images that the `events` had, which are no longer in them.
+    pub tool_images: ToolImages,
     /// What the adapter wants written.
     pub inputs: Vec<Input>,
     /// Link-shim frames spooled in this batch, dispatched to Steady's MCP server after commit.
@@ -220,6 +222,7 @@ pub fn apply_with_auto_titles(
         tx,
         thread_id,
         &batch.events,
+        &batch.tool_images,
         batch.saves_session,
         batch.end.is_some(),
         auto_titles,
@@ -299,7 +302,8 @@ fn apply_fork_anchor_translation(
 
 /// Appends what a batch's `events` map to, and records what they change on the current Harness
 /// session, open requests, Thread metadata, and Environment index. `saves_session` tells
-/// whether a `TurnStarted` means the Harness has a session to resume.
+/// whether a `TurnStarted` means the Harness has a session to resume. None of the `events` may be
+/// a tool's result, whose images would have to be stored first.
 pub fn record_events(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -313,6 +317,7 @@ pub fn record_events(
         tx,
         thread_id,
         events,
+        &ToolImages::default(),
         saves_session,
         false,
         true,
@@ -332,6 +337,7 @@ fn record_events_with_checkpoints(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     events: &[Event],
+    tool_images: &ToolImages,
     saves_session: bool,
     process_ending: bool,
     auto_titles: bool,
@@ -349,11 +355,12 @@ fn record_events_with_checkpoints(
     let mut entries_appended = false;
     let mut interrupt_cancelled_probe = false;
     let mut ids = Ids::new(now);
-    for event in events {
+    for (at, event) in events.iter().enumerate() {
         let turn_was_owner = state.is_owner_turn();
         let work_before = turns::Work::of(&state);
         let had_work = state.has_reported_background_work();
-        let mapped = mapper::map_event(state, event, || ids.next());
+        let images = tool_images.of(at);
+        let mapped = mapper::map_event_with_images(state, event, images, || ids.next());
         state = mapped.state;
         let mut has_completed = false;
         let mut has_failed = false;
@@ -3678,6 +3685,7 @@ mod tests {
             held: vec![],
             saves_session: false,
             events: vec![],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state,
@@ -3776,6 +3784,7 @@ mod tests {
                 wire_type: Some("noop".to_owned()),
                 raw: serde_json::json!({"type": "noop"}),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state,
@@ -4119,6 +4128,7 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-from-stale".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state: adapter_state.clone(),
@@ -4149,6 +4159,7 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-from-stale-exit".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state,
@@ -4191,6 +4202,7 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-pre-rewind".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state: adapter_state.clone(),
@@ -4228,6 +4240,7 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-mismatched-rewind".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state: adapter_state.clone(),
@@ -4281,6 +4294,7 @@ mod tests {
                     text: "fresh-after-rewind".to_owned(),
                 }),
             ],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state,
@@ -4569,6 +4583,7 @@ mod tests {
             events: vec![Event::new(EventKind::SuggestedReply {
                 text: "late-on-profile-switch-exit".to_owned(),
             })],
+            tool_images: ToolImages::default(),
             inputs: vec![],
             link_frames: vec![],
             adapter_state,

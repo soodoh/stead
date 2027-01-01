@@ -460,6 +460,7 @@ impl Transcript {
             call_id: call.id.clone(),
             status,
             result,
+            images: Vec::new(),
         }));
         remember(&mut self.finished_calls, call.id);
     }

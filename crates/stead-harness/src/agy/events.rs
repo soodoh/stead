@@ -247,6 +247,7 @@ impl<'a> Mapper<'a> {
             call_id: call_id.clone(),
             status,
             result: Some(result),
+            images: Vec::new(),
         };
         self.emit(finished);
 
@@ -298,6 +299,7 @@ impl<'a> Mapper<'a> {
             call_id: ToolCallId::new(self.item_id(open.step)),
             status: ToolCallStatus::Failed,
             result: None,
+            images: Vec::new(),
         };
         self.emit(finished);
     }

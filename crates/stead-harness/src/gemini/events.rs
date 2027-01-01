@@ -451,6 +451,7 @@ impl Mapper<'_> {
             call_id: ToolCallId::new(call_id),
             status,
             result,
+            images: Vec::new(),
         };
         self.emit(source, finished);
     }

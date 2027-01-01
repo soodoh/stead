@@ -1068,6 +1068,7 @@ impl Teller<'_> {
             call_id,
             status,
             result: result.map(|result| Value::String(result.clone())),
+            images: Vec::new(),
         });
     }
 
@@ -1090,6 +1091,7 @@ impl Teller<'_> {
             call_id,
             status,
             result: shell.output.clone().map(Value::String),
+            images: Vec::new(),
         });
     }
 }

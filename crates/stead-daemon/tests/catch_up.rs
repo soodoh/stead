@@ -1227,6 +1227,49 @@ fn pi_external_turns_are_imported_and_replace_a_stale_pi_process() {
 }
 
 #[test]
+fn an_image_from_an_external_turn_is_stored_with_its_call() {
+    let home = Home::new();
+    let pi = FakePi::install(&home, &pi_scenario(&["Pi one"]));
+    let _steady = home.start(options(&home));
+    let on_pi = ThreadOptions {
+        profile: Some("pi".to_owned()),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_pi));
+    thread.send("Pi first");
+    let items = thread.wait_for_turns(1);
+    let session_id = session_after(&pi.launches()[0].1, "--session-id").unwrap();
+    let user = anchor_of(&items, |k| matches!(k, ItemKind::UserMessage { .. }));
+    let answer = anchor_of(&items, |k| matches!(k, ItemKind::AssistantMessage { .. }));
+
+    let mut result = pi_tool_result("e-res", "e-call", "call_ext", "Read image file");
+    let blocks = result["message"]["content"].as_array_mut().unwrap();
+    blocks.push(json!({ "type": "image", "data": "iVBORw0KGgoAAAAA", "mimeType": "image/png" }));
+    let lines = [
+        pi_header(&session_id, None),
+        pi_user(&user, None, "Pi first"),
+        pi_assistant_text(&answer, &user, "Pi one"),
+        pi_user("e-user", Some(&answer), "Look"),
+        pi_assistant_tool_call("e-call", "e-user", "call_ext"),
+        result,
+        pi_assistant_text("e-done", "e-res", "Done"),
+    ];
+    write_jsonl(&pi_session_path(&home, &session_id), &lines);
+
+    let viewed = Follower::follow(home.connect().0, thread.thread_id.clone()).wait_for_turns(2);
+    let returned = viewed.iter().find_map(|item| match &item.kind {
+        ItemKind::ToolCall { attachments, .. } => Some(attachments),
+        _ => None,
+    });
+    let image = returned.unwrap()[0].stored().expect("it is stored");
+    assert_eq!((image.media_type.as_str(), image.size), ("image/png", 12));
+    let files = fs::read_dir(home.paths().data.join("attachments")).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"\x89PNG\r\n\x1a\n\0\0\0\0");
+}
+
+#[test]
 fn truncated_session_and_migrated_database_catch_up_cleanly() {
     // 1. Truncation (`ReaderError::AnchorNotFound`): skips already-known anchors and imports only
     //    the genuinely new external Turn.

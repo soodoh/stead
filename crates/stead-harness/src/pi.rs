@@ -97,6 +97,7 @@ use crate::model_option::{
 };
 use crate::request::{QuestionAnswer, RequestId};
 use crate::retry::Retry;
+use crate::tool_output::take_images;
 use crate::version_notice::SessionVersionNotice;
 
 pub use reader::{PiEntries, PiReader};
@@ -1663,7 +1664,7 @@ impl PiAdapter {
         }
     }
 
-    fn finish_call(&mut self, call_id: &str, result: Value, is_error: bool) {
+    fn finish_call(&mut self, call_id: &str, mut result: Value, is_error: bool) {
         let output = tools::output_text(&result);
         if !self.stream_output(call_id, &output) && self.open_calls.contains_key(call_id) {
             // What was streamed was only about its progress.
@@ -1682,10 +1683,12 @@ impl PiAdapter {
         } else {
             ToolCallStatus::Completed
         };
+        let images = take_images(&mut result);
         let finished = EventKind::ToolCallFinished {
             call_id: ToolCallId::new(call_id),
             status,
             result: Some(result),
+            images,
         };
         self.emit(None, finished);
     }
@@ -1697,6 +1700,7 @@ impl PiAdapter {
                 call_id: ToolCallId::new(call_id),
                 status: ToolCallStatus::Failed,
                 result: None,
+                images: Vec::new(),
             };
             self.emit(anchor.cloned(), failed);
         }

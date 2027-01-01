@@ -58,7 +58,6 @@ source: crates/stead-cli/tests/conversation.rs
 │   In memory
 │   sqlite::memory:
 ~~~ next page ~~~
- ┆                                                  │ From another program     │
  ┆                                                  │ attached: screenshot.png │
  ┆                                                  │ attached: report.pdf     │
  ┆                                                  ╰──────────────────────────╯
@@ -70,6 +69,7 @@ source: crates/stead-cli/tests/conversation.rs
  ── Fresh session: the agent knows nothing from before ─────────────────────────
 
  ? Unknown item: recipe
+   Called 1 MCP tool ›
 ── Database · 1 of 2 ──────────────────────────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite

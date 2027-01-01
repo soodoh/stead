@@ -1190,6 +1190,7 @@ fn an_interrupted_wake_turn_ends_at_once_and_what_is_left_over_starts_no_other()
         call_id: ToolCallId::new("call-1"),
         status: ToolCallStatus::Failed,
         result: None,
+        images: Vec::new(),
     };
     assert_eq!(turns_and_results(&mut adapter), [failed, INTERRUPTED]);
 

@@ -19,8 +19,8 @@ use stead_protocol::thread_log::{
     ItemId, ItemKind, ItemStatus, Items, MessageSender, NoticeLevel, Origin, Patch, ProfileSlug,
     ProfileSwitch, PromptAnswer, PromptDefault, PromptId, QuestionAnswer, QuestionChoice,
     QuestionPrompt, Resolution, RewindId, SteadReason, SteadReasonKind, StoredAttachment,
-    SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnCause,
-    TurnId, TurnOutcome,
+    SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolAttachment, ToolCallId, ToolKind,
+    TurnCause, TurnId, TurnOutcome,
 };
 
 fn golden_dir() -> PathBuf {
@@ -345,6 +345,7 @@ fn tool_call() {
             input: json!({ "command": "cargo test", "timeout": 120_000 }),
             title: "cargo test".to_owned(),
             output: String::new(),
+            attachments: Vec::new(),
             status: ItemStatus::Pending,
         },
     );
@@ -353,6 +354,59 @@ fn tool_call() {
     golden(
         "create_tool_call",
         create(5, "2026-12-18T09:30:02.000Z", item),
+    );
+}
+
+/// What a screenshot tool returned, one of them too large to store.
+fn tool_attachments() -> Vec<ToolAttachment> {
+    vec![
+        ToolAttachment::Content(StoredAttachment {
+            content_ref: ContentRef::new("01KCRT0000BLOB000000000003"),
+            name: "image.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            size: 348_160,
+            dimensions: Some(ImageDimensions {
+                width: 1512,
+                height: 982,
+            }),
+        }),
+        ToolAttachment::LeftOut {
+            media_type: "image/png".to_owned(),
+            size: 11_534_336,
+        },
+    ]
+}
+
+/// A Fork's copy of a call has its files from the start.
+#[test]
+fn tool_call_with_attachments() {
+    golden_kind(
+        "create_tool_call_with_attachments",
+        44,
+        ItemKind::ToolCall {
+            call_id: ToolCallId::new("toolu_01SHOT"),
+            tool_name: "mcp__browser__screenshot".to_owned(),
+            tool_kind: ToolKind::Mcp,
+            input: json!({}),
+            title: "mcp__browser__screenshot".to_owned(),
+            output: String::new(),
+            attachments: tool_attachments(),
+            status: ItemStatus::Completed,
+        },
+    );
+}
+
+#[test]
+fn add_attachments() {
+    golden(
+        "patch_add_attachments",
+        patch(
+            7,
+            "01KCRT0000ITEM000000000005",
+            Patch::AddAttachments {
+                attachments: tool_attachments(),
+            },
+        ),
     );
 }
 
