@@ -267,11 +267,10 @@ const reportFailure = (
 	reason: string,
 	stderr: string,
 	stdout: string,
-): number => {
+): void => {
 	console.error(`check-advisories: ${label}: ${reason}`);
 	if (stderr !== "") process.stderr.write(stderr);
 	if (stdout !== "") process.stderr.write(stdout);
-	return 1;
 };
 
 const formatDiagnostic = (diag: AdvisoryDiagnostic): string => {
@@ -351,9 +350,25 @@ const runBaseCompared = (root: string, base: string): number => {
 			console.error(`check-advisories: ${exported.error}`);
 			return 1;
 		}
+		const baseManifestPath = join(exported.repoDir, "Cargo.toml");
+		const fetchResult = Bun.spawnSync(
+			["cargo", "fetch", "--locked", "--manifest-path", baseManifestPath],
+			{ cwd: root },
+		);
+		if (fetchResult.exitCode !== 0) {
+			reportFailure(
+				base,
+				fetchResult.exitCode === null
+					? "failed to spawn cargo fetch"
+					: "cargo fetch --locked failed",
+				fetchResult.stderr.toString(),
+				fetchResult.stdout.toString(),
+			);
+			return 1;
+		}
 		const baseDiagnostics = runCargoDenyJson(root, base, [
 			"--manifest-path",
-			join(exported.repoDir, "Cargo.toml"),
+			baseManifestPath,
 			"--config",
 			join(exported.repoDir, "deny.toml"),
 			"--offline",

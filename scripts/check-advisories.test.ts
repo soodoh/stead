@@ -31,9 +31,16 @@ interface StubCall {
 	args: string[];
 }
 
+interface StubResponse {
+	exitCode: number;
+	stderr?: string;
+	stdout?: string;
+}
+
 interface StubConfig {
-	head?: { exitCode: number; stderr?: string; stdout?: string };
-	base?: { exitCode: number; stderr?: string; stdout?: string };
+	head?: StubResponse;
+	fetch?: StubResponse;
+	base?: StubResponse;
 }
 
 interface RepoRunResult {
@@ -98,8 +105,13 @@ import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(callLog)}, JSON.stringify({ cwd: process.cwd(), args }) + "\\n");
 const cfg = JSON.parse(readFileSync(${JSON.stringify(stubConfigPath)}, "utf8"));
-const isBase = args.includes("--manifest-path");
-const resp = (isBase ? cfg.base : cfg.head) ?? { exitCode: 0, stdout: "", stderr: "" };
+const resp = (
+	args[0] === "fetch"
+		? cfg.fetch
+		: args.includes("--manifest-path")
+			? cfg.base
+			: cfg.head
+) ?? { exitCode: 0, stdout: "", stderr: "" };
 if (resp.stdout) process.stdout.write(resp.stdout);
 if (resp.stderr) process.stderr.write(resp.stderr);
 process.exit(resp.exitCode);
@@ -424,7 +436,7 @@ test("Cargo.lock-only change passes with warning when every head error matches b
 	expect(result.code).toBe(0);
 	expect(result.stderr).toContain("RUSTSEC-2026-0752");
 	expect(result.stderr).toContain("yanked");
-	expect(result.calls).toHaveLength(2);
+	expect(result.calls).toHaveLength(3);
 	expect(result.calls[0]?.args).toEqual([
 		"deny",
 		"--format",
@@ -432,7 +444,9 @@ test("Cargo.lock-only change passes with warning when every head error matches b
 		"check",
 		"advisories",
 	]);
-	const baseCall = result.calls[1];
+	const fetchCall = result.calls[1];
+	const baseCall = result.calls[2];
+	expect(fetchCall?.cwd).toBe(result.realRoot);
 	expect(baseCall?.cwd).toBe(result.realRoot);
 	const manifestIndex = baseCall?.args.indexOf("--manifest-path") ?? -1;
 	const configIndex = baseCall?.args.indexOf("--config") ?? -1;
@@ -440,6 +454,12 @@ test("Cargo.lock-only change passes with warning when every head error matches b
 	const configPath = baseCall?.args[configIndex + 1] ?? "";
 	expect(manifestPath.endsWith("/Cargo.toml")).toBe(true);
 	expect(configPath.endsWith("/deny.toml")).toBe(true);
+	expect(fetchCall?.args).toEqual([
+		"fetch",
+		"--locked",
+		"--manifest-path",
+		manifestPath,
+	]);
 	expect(baseCall?.args).toEqual([
 		"deny",
 		"--manifest-path",
@@ -452,6 +472,33 @@ test("Cargo.lock-only change passes with warning when every head error matches b
 		"check",
 		"advisories",
 	]);
+	expect(existsSync(manifestPath)).toBe(false);
+});
+
+test("fails closed when cargo fetch for base fails", () => {
+	const validHead = `${advisoryDiagnostic({})}\n${advisorySummary(1)}\n`;
+	const result = runInTempRepo({
+		headFiles: { "Cargo.lock": "# lock v2\n" },
+		stub: {
+			head: { exitCode: 1, stderr: validHead },
+			fetch: { exitCode: 101, stderr: "failed to download crate foo 1.0.0\n" },
+			base: { exitCode: 1, stderr: validHead },
+		},
+	});
+	expect(result.code).toBe(1);
+	expect(result.calls).toHaveLength(2);
+	expect(result.calls[1]?.cwd).toBe(result.realRoot);
+	const manifestPath = result.calls[1]?.args[3] ?? "";
+	expect(manifestPath.endsWith("/Cargo.toml")).toBe(true);
+	expect(result.calls[1]?.args).toEqual([
+		"fetch",
+		"--locked",
+		"--manifest-path",
+		manifestPath,
+	]);
+	expect(result.stderr).toContain("check-advisories: HEAD^1:");
+	expect(result.stderr).toContain("cargo fetch --locked failed");
+	expect(result.stderr).toContain("failed to download crate foo 1.0.0");
 	expect(existsSync(manifestPath)).toBe(false);
 });
 
@@ -554,7 +601,7 @@ test.each([
 		},
 	});
 	expect(baseResult.code).toBe(1);
-	expect(baseResult.calls).toHaveLength(2);
+	expect(baseResult.calls).toHaveLength(3);
 	expect(baseResult.stderr).toContain("check-advisories: HEAD^1:");
 });
 
