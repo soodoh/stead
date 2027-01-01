@@ -31,6 +31,7 @@ use stead_protocol::thread::{
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
+use super::pages::projects::ProjectEntry;
 use super::sidebar::is_hidden;
 use crate::config::{self, ProjectKey};
 use crate::text::created_at;
@@ -188,6 +189,8 @@ struct ProjectRecord {
     /// Its repository's directory.
     path: String,
     title: Option<String>,
+    /// Whether the repository's directory is currently missing from disk.
+    missing: bool,
 }
 
 /// A `needs_you` record.
@@ -735,6 +738,33 @@ impl Index {
             Some(project) => Some(project.path.clone()),
             None => self.is_by_directory().then(|| project_id.to_owned()),
         }
+    }
+
+    /// Whether the Project with this id is missing from disk.
+    pub(crate) fn is_project_missing(&self, project_id: &str) -> bool {
+        self.projects
+            .get(project_id)
+            .is_some_and(|project| project.missing)
+    }
+
+    /// The Projects as inputs to [`pages::projects`](super::pages::projects).
+    pub(crate) fn project_entries(&self, settings: &config::Sidebar) -> Vec<ProjectEntry> {
+        self.projects()
+            .into_iter()
+            .map(|id| {
+                let name = self.project_name(&id);
+                let path = self.project_path(&id).unwrap_or_default();
+                let active = self.has_active_threads(&id, settings);
+                let missing = self.is_project_missing(&id);
+                ProjectEntry {
+                    id,
+                    name,
+                    path,
+                    active,
+                    missing,
+                }
+            })
+            .collect()
     }
 
     /// The id of the Project that `directory` is in, and where its Threads run there: in the

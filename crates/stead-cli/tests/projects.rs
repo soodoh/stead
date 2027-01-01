@@ -1,0 +1,494 @@
+//! Golden tests for `pages::projects` and end-to-end project picker tests against the scripted
+//! fake Steady.
+
+mod common;
+
+use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
+use common::fake_steady::{self, ENVIRONMENT_ID, FakeSteady};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::style::{Color, Modifier};
+use serde_json::{Value, json};
+use stead_cli::app::pages::projects::{ProjectEntry, picker_rows};
+use stead_cli::config::{ClientState, ProjectKey, View};
+use stead_client::ClientEvent;
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::thread::ThreadState;
+use stead_protocol::thread_log::ThreadId;
+
+type Driver = AppDriver<SteadTui>;
+
+fn project(id: &str, name: &str, active: bool, missing: bool) -> ProjectEntry {
+    ProjectEntry {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        path: format!("/work/{id}"),
+        active,
+        missing,
+    }
+}
+
+fn ids(rows: Vec<ProjectEntry>) -> Vec<String> {
+    rows.into_iter().map(|row| row.id).collect()
+}
+
+#[test]
+fn empty_query_orders_active_before_inactive_alphabetically_case_insensitive() {
+    let entries = vec![
+        project("z-inact", "Zebra", false, false),
+        project("b-act", "beta", true, false),
+        project("a-inact", "alpha", false, true),
+        project("a-act", "Alpha-Active", true, true),
+        project("c-inact", "Beta-Idle", false, false),
+        project("id-2", "dup", true, false),
+        project("id-1", "Dup", true, false),
+    ];
+
+    let rows = picker_rows(&entries, "");
+    assert_eq!(
+        ids(rows.clone()),
+        [
+            "a-act", "b-act", "id-1", "id-2", "a-inact", "c-inact", "z-inact"
+        ]
+    );
+    assert!(rows[0].active && rows[0].missing);
+    assert!(!rows[4].active && rows[4].missing);
+    assert_eq!(ids(picker_rows(&entries, "   ")), ids(rows));
+}
+
+#[test]
+fn query_ranks_every_row_by_fuzzy_match_ignoring_active_part() {
+    let entries = vec![
+        project("blog", "blog", true, false),
+        project("stead", "stead", true, false),
+        project("studio", "studio", false, false),
+        project("my-std", "my-std", false, true),
+        project("std-app", "Std-App", false, false),
+        project("std-lib", "std-lib", true, false),
+    ];
+
+    // Prefix ("Std-App", "std-lib") > word-boundary substring ("my-std")
+    // > tighter subsequence ("studio", spread 3) > wider subsequence ("stead", spread 4).
+    // Active/inactive status does not affect order or tie-breaking ("Std-App" before "std-lib").
+    assert_eq!(
+        ids(picker_rows(&entries, "STD")),
+        ["std-app", "std-lib", "my-std", "studio", "stead"]
+    );
+    assert!(picker_rows(&entries, "zzz").is_empty());
+
+    // Exact match ignores path segments so querying the parent directory name returns nothing.
+    let in_work = vec![project("alpha", "alpha", true, false)];
+    assert!(picker_rows(&in_work, "work").is_empty());
+}
+
+#[test]
+fn query_ranks_prefix_boundary_substring_and_unicode_names() {
+    let entries = vec![
+        project("subseq", "s_x_t_x_a", true, false),
+        project("substr", "xstax", true, false),
+        project("bound", "my-sta", false, false),
+        project("pref", "Staged", false, false),
+        project("cafe", "café-api", false, false),
+        project("wide", "a-very-long-unrelated-name-with-z", true, false),
+    ];
+
+    assert_eq!(
+        ids(picker_rows(&entries, "sta")),
+        ["pref", "bound", "substr", "subseq"]
+    );
+    assert_eq!(ids(picker_rows(&entries, "CAFÉ")), ["cafe"]);
+    assert!(picker_rows(&entries, "az").is_empty());
+}
+
+fn add_project(steady: &FakeSteady, id: &str, title: &str, missing: bool) {
+    let record = json!({
+        "path": format!("/work/{id}"),
+        "title": title,
+        "missing": missing,
+    });
+    steady.upsert_index_record("project", id, record);
+}
+
+fn add_thread(
+    steady: &FakeSteady,
+    project_id: &str,
+    id: &str,
+    title: &str,
+    updated_at: &str,
+    more: Value,
+) {
+    let mut thread = json!({
+        "cwd": format!("/work/{project_id}"),
+        "title": title,
+        "profile": "claude",
+        "harness": "claude",
+        "state": "idle",
+        "project_id": project_id,
+        "updated_at": format!("2026-12-24T{updated_at}:00.000Z"),
+    });
+    let fields = more.as_object().unwrap().clone();
+    thread.as_object_mut().unwrap().extend(fields);
+    steady.append_thread_log(&ThreadId::new(id), []);
+    steady.upsert_index_record("thread", id, thread);
+}
+
+fn a_picker_steady() -> FakeSteady {
+    let steady = FakeSteady::new();
+    // Active Projects (out of alphabetical order, mixed case, one missing).
+    add_project(&steady, "stead", "Stead", false);
+    add_project(&steady, "gone-active", "Old-API", true);
+    add_project(&steady, "blog", "blog", false);
+    // Inactive Projects (empty or archived-only, one missing).
+    add_project(&steady, "alpha", "Alpha", false);
+    add_project(&steady, "gone-idle", "Archive-Repo", true);
+    add_project(&steady, "zeta", "zeta", false);
+
+    add_thread(&steady, "stead", "s-old", "Older stead", "09:00", json!({}));
+    add_thread(
+        &steady,
+        "stead",
+        "s-new",
+        "Newest stead",
+        "11:55",
+        json!({}),
+    );
+    add_thread(&steady, "blog", "b-1", "Write post", "10:00", json!({}));
+    add_thread(
+        &steady,
+        "gone-active",
+        "g-1",
+        "Legacy fix",
+        "08:00",
+        json!({}),
+    );
+    add_thread(
+        &steady,
+        "alpha",
+        "a-arch",
+        "Archived alpha",
+        "07:00",
+        json!({ "archived": true }),
+    );
+    add_thread(
+        &steady,
+        "gone-idle",
+        "gi-arch",
+        "Archived missing",
+        "06:00",
+        json!({ "archived": true }),
+    );
+    steady
+}
+
+fn is_index(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::EnvironmentIndexSnapshot { .. })
+}
+
+fn is_log(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::ThreadLogSnapshot { .. })
+}
+
+fn is_response(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
+}
+
+fn open(steady: &FakeSteady) -> Driver {
+    let mut driver = AppDriver::new(
+        SteadTui::on_device("/work/stead", ClientState::default()),
+        steady.client(),
+    );
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+    driver
+}
+
+fn control(key: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL)
+}
+
+fn alt(key: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)
+}
+
+fn prefixed(driver: &mut Driver, key: char) {
+    driver.key(control(' '));
+    driver.key(KeyCode::Char(key));
+}
+
+fn press(driver: &mut Driver, keys: &str) {
+    for key in keys.chars() {
+        driver.key(KeyCode::Char(key));
+    }
+}
+
+fn place_of(driver: &Driver, text: &str) -> (u16, u16) {
+    let screen = driver.screen();
+    for (row, line) in screen.lines().enumerate() {
+        let line = line.trim_start_matches('"');
+        if let Some(byte) = line.find(text) {
+            let col = unicode_width::UnicodeWidthStr::width(&line[..byte]);
+            return (u16::try_from(col).unwrap(), u16::try_from(row).unwrap());
+        }
+    }
+    panic!("no {text:?} in:\n{screen}");
+}
+
+fn click_on(driver: &mut Driver, text: &str) {
+    let (column, row) = place_of(driver, text);
+    let kind = MouseEventKind::Down(MouseButton::Left);
+    driver.mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+fn header(driver: &Driver) -> String {
+    driver
+        .screen()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn assert_open(driver: &Driver, text: &str) {
+    let header = header(driver);
+    assert!(
+        header.contains(text),
+        "expected {text:?} in header:\n{header}"
+    );
+}
+
+fn picker_text(driver: &Driver) -> String {
+    let screen = driver.screen();
+    let mut lines = screen.lines();
+    let mut inside = Vec::new();
+    for line in &mut lines {
+        if line.contains("╭ Projects ") {
+            inside.push(line);
+            break;
+        }
+    }
+    for line in lines {
+        inside.push(line);
+        if line.contains("╰ ") {
+            break;
+        }
+    }
+    assert!(!inside.is_empty(), "project picker is not open:\n{screen}");
+    inside.join("\n")
+}
+
+fn row_positions<'a>(driver: &Driver, names: &[&'a str]) -> Vec<&'a str> {
+    let picker = picker_text(driver);
+    let mut found: Vec<_> = names
+        .iter()
+        .filter_map(|name| Some((picker.find(name)?, *name)))
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+fn cell_at(driver: &Driver, text: &str) -> ratatui::buffer::Cell {
+    let (col, row) = place_of(driver, text);
+    driver.buffer()[(col, row)].clone()
+}
+
+fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
+    steady
+        .requests()
+        .into_iter()
+        .map(|request| request.body)
+        .filter(|body| {
+            !matches!(
+                body,
+                RequestBody::Subscribe { .. }
+                    | RequestBody::Unsubscribe { .. }
+                    | RequestBody::ViewActivity { .. }
+                    | RequestBody::ViewClose { .. }
+                    | RequestBody::SettingsSchema
+                    | RequestBody::SettingsText
+            )
+        })
+        .collect()
+}
+
+fn answer_create(steady: &FakeSteady) {
+    steady.append_thread_log(&ThreadId::new("created"), []);
+    steady.respond_with(|body, _| {
+        let RequestBody::ThreadCreate { cwd, .. } = body else {
+            return None;
+        };
+        let thread = fake_steady::a_thread("created", cwd, None, ThreadState::Idle);
+        Some(Outcome::Result(ResponseBody::ThreadCreated {
+            thread: Box::new(thread),
+        }))
+    });
+}
+
+fn one(project_id: &str) -> ProjectKey {
+    ProjectKey::One {
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
+        project_id: project_id.to_owned(),
+    }
+}
+
+fn thread_view(id: &str) -> View {
+    View::Thread {
+        environment_id: ENVIRONMENT_ID.parse().unwrap(),
+        thread_id: ThreadId::new(id),
+    }
+}
+
+#[test]
+fn pill_and_prefix_s_open_picker_with_active_then_dimmed_inactive_and_missing_badge() {
+    let steady = a_picker_steady();
+    let mut driver = open(&steady);
+
+    prefixed(&mut driver, 's');
+    let order = ["blog", "Old-API", "Stead", "Alpha", "Archive-Repo", "zeta"];
+    assert_eq!(row_positions(&driver, &order), order);
+    // Inactive row names are dimmed; missing badges are yellow (dimmed when inactive).
+    assert!(cell_at(&driver, "Alpha").modifier.contains(Modifier::DIM));
+    assert!(!cell_at(&driver, "blog").modifier.contains(Modifier::DIM));
+    let old_api_missing = cell_at(&driver, "Old-API [missing]");
+    assert_eq!(old_api_missing.symbol(), "O");
+    let (old_col, old_row) = place_of(&driver, "Old-API [missing]");
+    let badge_cell = &driver.buffer()[(old_col + "Old-API ".len() as u16, old_row)];
+    assert_eq!(badge_cell.fg, Color::Yellow);
+    assert!(!badge_cell.modifier.contains(Modifier::DIM));
+    let (idle_col, idle_row) = place_of(&driver, "Archive-Repo [missing]");
+    let idle_badge_cell = &driver.buffer()[(idle_col + "Archive-Repo ".len() as u16, idle_row)];
+    assert_eq!(idle_badge_cell.fg, Color::Yellow);
+    assert!(idle_badge_cell.modifier.contains(Modifier::DIM));
+    assert_app_snapshots!(driver, "project_picker");
+
+    driver.key(KeyCode::Esc);
+    assert!(!driver.screen().contains("╭ Projects "));
+
+    // Clicking the Project pill opens the same picker.
+    click_on(&mut driver, "Stead ▾");
+    assert_eq!(row_positions(&driver, &order), order);
+}
+
+#[test]
+fn typing_in_project_picker_ranks_matches_ignoring_parts() {
+    let steady = a_picker_steady();
+    let mut driver = open(&steady);
+
+    prefixed(&mut driver, 's');
+    press(&mut driver, "a");
+    // "Alpha" and "Archive-Repo" (both inactive prefixes) rank above "Old-API" (word-boundary
+    // "API" -> score 90), "Stead" and "zeta" (substring -> score 70, alphabetical).
+    let expected = ["Alpha", "Archive-Repo", "Old-API", "Stead", "zeta"];
+    assert_eq!(row_positions(&driver, &expected), expected);
+    let picker = picker_text(&driver);
+    assert!(!picker.contains("blog"));
+}
+
+#[test]
+fn choosing_projects_opens_last_view_or_newest_thread_or_new_draft_and_keeps_missing_reachable() {
+    let steady = a_picker_steady();
+    answer_create(&steady);
+    // Start in `blog` so `stead`'s remembered `s-old` View isn't overwritten by startup.
+    let mut state = ClientState::default();
+    state.last_views.insert(one("stead"), thread_view("s-old"));
+    let mut driver = AppDriver::new(SteadTui::on_device("/work/blog", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+
+    // Active Project with last View returns to that View.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "stead");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Stead / Older stead");
+
+    // Active Project without last View opens its most recent active Thread.
+    add_project(&steady, "docs", "Docs", false);
+    add_thread(&steady, "docs", "d-old", "Old doc", "08:00", json!({}));
+    add_thread(&steady, "docs", "d-new", "New doc", "11:00", json!({}));
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    prefixed(&mut driver, 's');
+    press(&mut driver, "docs");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Docs / New doc");
+
+    // Missing active Project stays reachable and opens its Thread.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "old-api");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Old-API / Legacy fix");
+
+    // Missing inactive Project does not ask Steady to create a Draft and lands in Needs you.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "archive-repo");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Archive-Repo / Needs you");
+    assert_eq!(asked(&steady), []);
+
+    // Non-missing inactive Project sends ThreadCreate and opens the new Draft.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "alpha");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_open(&driver, "Alpha / New thread");
+    assert_eq!(
+        asked(&steady),
+        [RequestBody::ThreadCreate {
+            cwd: "/work/alpha".to_owned(),
+            title: None,
+            options: None,
+            workspace: None,
+        }]
+    );
+}
+
+#[test]
+fn failing_draft_creation_on_inactive_project_lands_in_its_needs_you() {
+    let steady = a_picker_steady();
+    steady.respond_with(|body, _| {
+        matches!(body, RequestBody::ThreadCreate { .. }).then(|| {
+            Outcome::Error(RequestError {
+                code: ErrorCode::InvalidCwd,
+                message: "directory not found".to_owned(),
+                details: None,
+            })
+        })
+    });
+    let mut driver = open(&steady);
+
+    prefixed(&mut driver, 's');
+    press(&mut driver, "zeta");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_open(&driver, "zeta / Needs you");
+    assert!(driver.screen().contains("directory not found"));
+}
+
+#[test]
+fn alt_h_and_alt_l_step_in_picker_order() {
+    let steady = a_picker_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+
+    // Picker order: blog, Old-API, Stead, Alpha, Archive-Repo, zeta.
+    // Starting on Stead (index 2):
+    driver.key(alt('H'));
+    assert_open(&driver, "Old-API / Legacy fix");
+    driver.key(alt('H'));
+    assert_open(&driver, "blog / Write post");
+    driver.key(alt('L'));
+    assert_open(&driver, "Old-API / Legacy fix");
+    driver.key(alt('L'));
+    assert_open(&driver, "Stead / Newest stead");
+    driver.key(alt('L'));
+    driver.wait_for(is_response);
+    assert_open(&driver, "Alpha / New thread");
+}

@@ -739,7 +739,7 @@ fn source_label(harness: &str, kind: ChipKind) -> String {
 }
 
 /// Case-insensitive fuzzy match returning `(score, matched_char_indices)` in `name`.
-fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
+pub(super) fn fuzzy_match(query: &str, name: &str) -> Option<(i32, Vec<usize>)> {
     fuzzy_match_with_limit(query, name, true)
 }
 

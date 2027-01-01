@@ -6,6 +6,7 @@
 //! builds them itself.
 
 pub mod cost;
+pub mod projects;
 pub mod route;
 pub mod schema_form;
 pub(super) mod usage;
