@@ -6,6 +6,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::thread_log::ThreadId;
+use unicode_width::UnicodeWidthStr;
 
 use super::statusline::{badge_spans, harness_badge};
 use super::{ACCENT, age, draw_vertical, horizontal, spread};
@@ -304,8 +305,25 @@ impl Painter<'_> {
             Style::new().add_modifier(Modifier::DIM)
         };
         left.extend(badge_spans(&badge, quiet));
-        left.push(Span::styled(one_line(thread.name()), quiet));
-        let line = spread(left, vec![self.age(thread)], self.width);
+        let right = vec![self.age(thread)];
+        let title = one_line(thread.name());
+        let chip = (self.view.project == Some(&ProjectKey::All))
+            .then(|| self.view.index.project_id(thread))
+            .flatten()
+            .map(|project| format!(" · {}", one_line(&self.view.index.project_name(project))));
+        if let Some(chip) = chip {
+            let prefix_width: usize = left.iter().map(Span::width).sum();
+            let right_width: usize = right.iter().map(Span::width).sum();
+            let room = usize::from(self.width).saturating_sub(prefix_width + right_width);
+            let chip_max = room.saturating_sub(title.width()).max(room / 2);
+            let chip = truncate(&chip, chip_max);
+            let title = truncate(&title, room.saturating_sub(chip.width()));
+            left.push(Span::styled(title, quiet));
+            left.push(Span::styled(chip, quiet.add_modifier(Modifier::DIM)));
+        } else {
+            left.push(Span::styled(title, quiet));
+        }
+        let line = spread(left, right, self.width);
         self.select(&entry, line)
     }
 

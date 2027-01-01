@@ -137,19 +137,19 @@ impl App {
     /// around the ends.
     pub(super) fn step_project(&mut self, back: bool) -> Vec<Effect> {
         let entries = self.index.project_entries(&self.loaded.config.sidebar);
-        let projects: Vec<String> = pages::projects::picker_rows(&entries, "")
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect();
+        let rows = pages::projects::picker_rows(&entries, "");
         let at = match &self.project {
             None => return Vec::new(),
-            Some(ProjectKey::All) => None,
-            Some(ProjectKey::One { project_id, .. }) => {
-                projects.iter().position(|id| id == project_id)
-            }
+            Some(ProjectKey::All) => rows
+                .iter()
+                .position(|row| matches!(row, pages::projects::PickerRow::AllProjects)),
+            Some(ProjectKey::One { project_id, .. }) => rows.iter().position(|row| {
+                matches!(row, pages::projects::PickerRow::Project(entry) if entry.id == *project_id)
+            }),
         };
-        match step(&projects, at, back) {
-            Some(id) => self.switch_project(&id),
+        match step(&rows, at, back) {
+            Some(pages::projects::PickerRow::AllProjects) => self.switch_to_all_projects(),
+            Some(pages::projects::PickerRow::Project(entry)) => self.switch_project(&entry.id),
             None => Vec::new(),
         }
     }
@@ -205,8 +205,11 @@ impl App {
             return Vec::new();
         };
         let project = ProjectKey::All;
+        if self.project.as_ref() == Some(&project) {
+            return Vec::new();
+        }
         self.project = Some(project.clone());
-        let view = startup::landing(
+        let view = startup::project_landing(
             &self.index,
             environment_id,
             &project,
@@ -215,6 +218,7 @@ impl App {
         );
         let mut effects = self.go_to(view.clone());
         effects.push(self.remember(Memory::Opened { project, view }));
+        self.announce_project();
         effects
     }
 }

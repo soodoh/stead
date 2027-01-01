@@ -10,10 +10,12 @@ use ratatui::crossterm::event::{
 };
 use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
-use stead_cli::app::pages::projects::{ProjectEntry, picker_rows};
+use stead_cli::app::pages::projects::{ALL_PROJECTS_NAME, PickerRow, ProjectEntry, picker_rows};
 use stead_cli::config::{ClientState, ProjectKey, View};
 use stead_client::ClientEvent;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, Page, RequestBody, RequestError, ResponseBody, ViewedObject,
+};
 use stead_protocol::thread::ThreadState;
 use stead_protocol::thread_log::ThreadId;
 
@@ -28,12 +30,26 @@ fn project(id: &str, name: &str, active: bool, missing: bool) -> ProjectEntry {
     }
 }
 
-fn ids(rows: Vec<ProjectEntry>) -> Vec<String> {
-    rows.into_iter().map(|row| row.id).collect()
+fn ids(rows: Vec<PickerRow>) -> Vec<String> {
+    rows.into_iter()
+        .map(|row| match row {
+            PickerRow::AllProjects => ALL_PROJECTS_NAME.to_owned(),
+            PickerRow::Project(entry) => entry.id,
+        })
+        .collect()
+}
+
+fn entries_of(rows: Vec<PickerRow>) -> Vec<ProjectEntry> {
+    rows.into_iter()
+        .filter_map(|row| match row {
+            PickerRow::AllProjects => None,
+            PickerRow::Project(entry) => Some(entry),
+        })
+        .collect()
 }
 
 #[test]
-fn empty_query_orders_active_before_inactive_alphabetically_case_insensitive() {
+fn empty_query_orders_all_projects_then_active_then_inactive_alphabetically() {
     let entries = vec![
         project("z-inact", "Zebra", false, false),
         project("b-act", "beta", true, false),
@@ -48,11 +64,19 @@ fn empty_query_orders_active_before_inactive_alphabetically_case_insensitive() {
     assert_eq!(
         ids(rows.clone()),
         [
-            "a-act", "b-act", "id-1", "id-2", "a-inact", "c-inact", "z-inact"
+            "All Projects",
+            "a-act",
+            "b-act",
+            "id-1",
+            "id-2",
+            "a-inact",
+            "c-inact",
+            "z-inact"
         ]
     );
-    assert!(rows[0].active && rows[0].missing);
-    assert!(!rows[4].active && rows[4].missing);
+    let projects = entries_of(rows.clone());
+    assert!(projects[0].active && projects[0].missing);
+    assert!(!projects[4].active && projects[4].missing);
     assert_eq!(ids(picker_rows(&entries, "   ")), ids(rows));
 
     // Control characters are stripped via `one_line` before alphabetical sorting.
@@ -60,7 +84,36 @@ fn empty_query_orders_active_before_inactive_alphabetically_case_insensitive() {
         project("beta", "beta", true, false),
         project("alpha", "\u{1b}[31malpha", true, false),
     ];
-    assert_eq!(ids(picker_rows(&with_ctrl, "")), ["alpha", "beta"]);
+    assert_eq!(
+        ids(picker_rows(&with_ctrl, "")),
+        ["All Projects", "alpha", "beta"]
+    );
+}
+
+#[test]
+fn query_ranks_all_projects_alongside_projects_ignoring_active_part() {
+    let entries = vec![
+        project("all-dup", "all projects", false, false),
+        project("alpha", "alpha", true, false),
+        project("my-all", "my-all", false, false),
+        project("small", "small", true, false),
+    ];
+
+    // On exact score + name tie, All Projects precedes a concrete Project with the same name.
+    assert_eq!(
+        ids(picker_rows(&entries, "all")),
+        ["All Projects", "all-dup", "my-all", "small"]
+    );
+    // Word-boundary match on "Projects" matches All Projects and the concrete "all projects" repo.
+    assert_eq!(
+        ids(picker_rows(&entries, "proj")),
+        ["All Projects", "all-dup"]
+    );
+    // Subsequence match keeps All Projects searchable.
+    assert_eq!(
+        ids(picker_rows(&entries, "ap")),
+        ["alpha", "All Projects", "all-dup"]
+    );
 }
 
 #[test]
@@ -118,13 +171,14 @@ fn query_ranks_prefix_boundary_substring_slash_titles_and_wide_subsequences() {
     assert_eq!(ids(picker_rows(&greek, "ΑΣ")), ["as"]);
     assert_eq!(ids(picker_rows(&greek, "ας")), ["as"]);
     // Subsequence spread uses the tightest occurrence, not the first greedy match.
+    // "All Projects" also matches "ac" with a wider spread (10), so it ranks last.
     let tight_subseq = vec![
         project("wide-ac", "a-xxx-c", true, false),
         project("tight-ac", "a-xxxx-a-c", false, false),
     ];
     assert_eq!(
         ids(picker_rows(&tight_subseq, "ac")),
-        ["tight-ac", "wide-ac"]
+        ["tight-ac", "wide-ac", "All Projects"]
     );
 }
 
@@ -282,6 +336,20 @@ fn header(driver: &Driver) -> String {
         .to_owned()
 }
 
+fn bottom_bar(driver: &Driver) -> String {
+    driver
+        .screen()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn assert_shows(driver: &Driver, text: &str) {
+    let screen = driver.screen();
+    assert!(screen.contains(text), "no {text:?} in:\n{screen}");
+}
+
 fn assert_open(driver: &Driver, text: &str) {
     let header = header(driver);
     assert!(
@@ -377,9 +445,22 @@ fn pill_and_prefix_s_open_picker_with_active_then_dimmed_inactive_and_missing_ba
     let mut driver = open(&steady);
 
     prefixed(&mut driver, 's');
-    let order = ["blog", "Old-API", "Stead", "Alpha", "Archive-Repo", "zeta"];
+    let order = [
+        "All Projects",
+        "blog",
+        "Old-API",
+        "Stead",
+        "Alpha",
+        "Archive-Repo",
+        "zeta",
+    ];
     assert_eq!(row_positions(&driver, &order), order);
-    // Inactive row names are dimmed; missing badges are yellow (dimmed when inactive).
+    // All Projects and active row names are regular; inactive row names are dimmed.
+    assert!(
+        !cell_at(&driver, "All Projects")
+            .modifier
+            .contains(Modifier::DIM)
+    );
     assert!(cell_at(&driver, "Alpha").modifier.contains(Modifier::DIM));
     assert!(!cell_at(&driver, "blog").modifier.contains(Modifier::DIM));
     let old_api_missing = cell_at(&driver, "Old-API [missing]");
@@ -409,12 +490,34 @@ fn typing_in_project_picker_ranks_matches_ignoring_parts() {
 
     prefixed(&mut driver, 's');
     press(&mut driver, "a");
-    // "Alpha" and "Archive-Repo" (both inactive prefixes, tier 0) rank above "Old-API"
+    // "All Projects", "Alpha", and "Archive-Repo" (prefixes, tier 0) rank above "Old-API"
     // (word-boundary "API", tier 1), "Stead" and "zeta" (substring, tier 2, alphabetical).
-    let expected = ["Alpha", "Archive-Repo", "Old-API", "Stead", "zeta"];
+    let expected = [
+        "All Projects",
+        "Alpha",
+        "Archive-Repo",
+        "Old-API",
+        "Stead",
+        "zeta",
+    ];
     assert_eq!(row_positions(&driver, &expected), expected);
     let picker = picker_text(&driver);
     assert!(!picker.contains("blog"));
+
+    // Selecting All Projects switches to it, and reopening the picker selects row 0.
+    press(&mut driver, "ll");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "All Projects ▾");
+    assert!(bottom_bar(&driver).contains("Switched to All Projects"));
+    assert_eq!(
+        driver.app().remembered().last_project,
+        Some(ProjectKey::All)
+    );
+    prefixed(&mut driver, 's');
+    assert!(picker_text(&driver).contains("› All Projects"));
+    // Confirming All Projects while already on it leaves the View unchanged.
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "All Projects ▾");
 }
 
 #[test]
@@ -505,11 +608,16 @@ fn alt_h_and_alt_l_step_in_picker_order() {
     answer_create(&steady);
     let mut driver = open(&steady);
 
-    // Picker order: blog, Old-API, Stead, Alpha, Archive-Repo, zeta.
-    // Starting on Stead (index 2):
+    // Picker order: All Projects, blog, Old-API, Stead, Alpha, Archive-Repo, zeta.
+    // Starting on Stead (index 3):
     driver.key(alt('H'));
     assert_open(&driver, "Old-API / Legacy fix");
     driver.key(alt('H'));
+    assert_open(&driver, "blog / Write post");
+    driver.key(alt('H'));
+    assert_shows(&driver, "All Projects ▾");
+    assert!(bottom_bar(&driver).contains("Switched to All Projects"));
+    driver.key(alt('L'));
     assert_open(&driver, "blog / Write post");
     driver.key(alt('L'));
     assert_open(&driver, "Old-API / Legacy fix");
@@ -667,14 +775,370 @@ fn wrap_around_narrow_missing_badge_and_archived_thread_of_missing_project() {
     driver.key(KeyCode::Enter);
     assert_open(&driver, "Archive-Repo / Archived missing");
 
-    // `A-H` wraps from the first active Project (`blog`) to the last inactive Project, and `A-L`
-    // wraps back from it to `blog`.
+    // `A-H` steps from `blog` to `All Projects`, then wraps to the last inactive Project;
+    // `A-L` steps back to `All Projects`, then `blog`.
     prefixed(&mut driver, 's');
     press(&mut driver, "blog");
     driver.key(KeyCode::Enter);
     assert_open(&driver, "blog / Write post");
     driver.key(alt('H'));
+    assert_shows(&driver, "All Projects ▾");
+    driver.key(alt('H'));
     assert_open(&driver, "ZZZ-Very-Long-Missing-Project-Name / Needs you");
     driver.key(alt('L'));
+    assert_shows(&driver, "All Projects ▾");
+    driver.key(alt('L'));
     assert_open(&driver, "blog / Write post");
+}
+
+#[test]
+fn switching_to_all_projects_restores_remembered_page_and_blank_draft_and_restarts_there() {
+    let steady = a_picker_steady();
+    let mut state = ClientState::default();
+    state.last_views.insert(ProjectKey::All, View::Usage);
+    let mut driver = AppDriver::new(SteadTui::on_device("/work/blog", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+
+    // Choosing All Projects restores its remembered unscoped page View and records last_project.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "all");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "All Projects / Usage");
+    assert_eq!(
+        driver.app().remembered().last_project,
+        Some(ProjectKey::All)
+    );
+
+    // Restarting outside any Project directory after leaving All Projects selected opens it.
+    let saved = driver.app().remembered();
+    let mut restarted = AppDriver::new(SteadTui::on_device("/tmp", saved), steady.client());
+    restarted.tick();
+    restarted.wait_for(is_index);
+    assert_shows(&restarted, "All Projects ▾");
+    assert!(bottom_bar(&restarted).contains("Opened All Projects"));
+
+    // Switching to All Projects also restores a remembered blank Draft.
+    add_thread(
+        &steady,
+        "blog",
+        "b-blank",
+        "",
+        "11:59",
+        json!({ "title": null, "empty": true }),
+    );
+    let mut blank_state = ClientState::default();
+    blank_state
+        .last_views
+        .insert(ProjectKey::All, thread_view("b-blank"));
+    let mut blank_driver = AppDriver::new(
+        SteadTui::on_device("/work/stead", blank_state),
+        steady.client(),
+    );
+    blank_driver.tick();
+    blank_driver.wait_for(is_index);
+    blank_driver.wait_for(is_log);
+    prefixed(&mut blank_driver, 's');
+    press(&mut blank_driver, "all");
+    blank_driver.key(KeyCode::Enter);
+    assert_open(&blank_driver, "blog / New thread");
+}
+
+#[test]
+fn archiving_last_active_thread_switches_to_all_projects_and_skips_archived_memory() {
+    let steady = FakeSteady::new();
+    add_project(&steady, "stead", "Stead", false);
+    add_project(&steady, "blog", "blog", false);
+    add_thread(&steady, "stead", "only", "Only thread", "11:00", json!({}));
+    add_thread(&steady, "blog", "b-1", "Write post", "10:00", json!({}));
+    steady.respond_with(|body, _| {
+        matches!(body, RequestBody::ThreadArchive { .. })
+            .then_some(Outcome::Result(ResponseBody::ThreadArchived))
+    });
+
+    // When All Projects remembered the Thread being archived, fallback picks another active Thread.
+    let mut state = ClientState::default();
+    state
+        .last_views
+        .insert(ProjectKey::All, thread_view("only"));
+    let mut driver = AppDriver::new(SteadTui::on_device("/work/stead", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Esc);
+    driver.key(control('w'));
+    driver.key(KeyCode::Char('w'));
+    driver.key(KeyCode::Char('D'));
+    driver.key(KeyCode::Enter);
+    steady.wait_for_request(|body| {
+        *body
+            == RequestBody::ThreadArchive {
+                thread_id: ThreadId::new("only"),
+            }
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadArchived),
+                ..
+            }
+        )
+    });
+    assert_open(&driver, "blog / Write post");
+    assert_shows(&driver, "All Projects ▾");
+    assert_eq!(
+        driver.app().remembered().last_project,
+        Some(ProjectKey::All)
+    );
+    assert!(bottom_bar(&driver).contains("Archived the Thread; switched to All Projects"));
+
+    // When All Projects remembered a page View, archiving the last active Thread restores it.
+    let steady = FakeSteady::new();
+    add_project(&steady, "stead", "Stead", false);
+    add_project(&steady, "blog", "blog", false);
+    add_thread(&steady, "stead", "only", "Only thread", "11:00", json!({}));
+    add_thread(&steady, "blog", "b-1", "Write post", "10:00", json!({}));
+    steady.respond_with(|body, _| {
+        matches!(body, RequestBody::ThreadArchive { .. })
+            .then_some(Outcome::Result(ResponseBody::ThreadArchived))
+    });
+    let mut page_state = ClientState::default();
+    page_state.last_views.insert(ProjectKey::All, View::Usage);
+    let mut page_driver = AppDriver::new(
+        SteadTui::on_device("/work/stead", page_state),
+        steady.client(),
+    );
+    page_driver.tick();
+    page_driver.wait_for(is_index);
+    page_driver.wait_for(is_log);
+    page_driver.key(KeyCode::Esc);
+    page_driver.key(KeyCode::Esc);
+    page_driver.key(control('w'));
+    page_driver.key(KeyCode::Char('w'));
+    page_driver.key(KeyCode::Char('D'));
+    page_driver.key(KeyCode::Enter);
+    page_driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadArchived),
+                ..
+            }
+        )
+    });
+    assert_open(&page_driver, "All Projects / Usage");
+    assert_eq!(
+        page_driver.app().remembered().last_project,
+        Some(ProjectKey::All)
+    );
+}
+
+#[test]
+fn all_projects_sidebar_shows_sections_with_project_chips_and_unscoped_page_routes() {
+    let steady = FakeSteady::new();
+    steady.respond_with(|body, _| match body {
+        RequestBody::ViewActivity { .. } => Some(Outcome::Result(ResponseBody::ViewActivityNoted)),
+        RequestBody::ViewClose { .. } => Some(Outcome::Result(ResponseBody::ViewClosed)),
+        _ => None,
+    });
+    add_project(&steady, "stead", "stead", false);
+    add_project(&steady, "blog", "blog", false);
+    add_thread(
+        &steady,
+        "stead",
+        "s-draft",
+        "",
+        "09:00",
+        json!({ "title": null, "empty": true }),
+    );
+    add_thread(
+        &steady,
+        "blog",
+        "b-pinned",
+        "Ship launch",
+        "08:00",
+        json!({ "pinned": true, "state": "waiting_on_user" }),
+    );
+    add_thread(
+        &steady,
+        "stead",
+        "s-active",
+        "Fix the build",
+        "11:00",
+        json!({}),
+    );
+    add_thread(
+        &steady,
+        "stead",
+        "s-arch-draft",
+        "Draft notes",
+        "07:00",
+        json!({ "archived": true, "draft": "Later" }),
+    );
+    add_thread(
+        &steady,
+        "blog",
+        "b-arch-long",
+        "Investigate the flaky network retry timeout",
+        "06:00",
+        json!({ "archived": true }),
+    );
+    steady.upsert_index_record(
+        "needs_you",
+        "n1",
+        json!({
+            "kind": "approval",
+            "thread_id": "b-pinned",
+            "title": "Publish release?",
+            "created_at": "2026-12-24T10:00:00.000Z",
+        }),
+    );
+
+    let mut state = ClientState::default();
+    state.folds.insert("sidebar.archived".to_owned(), false);
+    let mut driver = AppDriver::new(SteadTui::on_device("/work/stead", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ViewActivity {
+                object: ViewedObject::Project { project_id },
+                ..
+            } if project_id.as_str() == "stead"
+        )
+    });
+
+    let before_switch = steady.requests().len();
+    prefixed(&mut driver, 's');
+    press(&mut driver, "all");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "All Projects ▾");
+
+    // Verify Needs you / Drafts / active (pins first) / Archived order and Project chips on
+    // every row (including archived draft and long-title archived non-draft rows).
+    let screen = driver.screen();
+    let sidebar_column: String = screen
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split('│').next())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let positions: Vec<usize> = [
+        "◆ Needs you",
+        "Draft · local · stead",
+        "Ship launch",
+        "Fix the build",
+        "▾ Archived",
+        "Draft notes · stead",
+        "Investigate",
+    ]
+    .into_iter()
+    .map(|needle| {
+        sidebar_column
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in sidebar:\n{sidebar_column}"))
+    })
+    .collect();
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "sidebar order violated in:\n{sidebar_column}"
+        );
+    }
+    assert_shows(&driver, "Draft · local · stead");
+    assert_shows(&driver, "Needs you · local · blog");
+    assert_shows(&driver, "Idle · local · stead");
+    assert_shows(&driver, "Draft notes · stead");
+    let archived_long_line = sidebar_column
+        .lines()
+        .find(|line| line.contains("Investigate"))
+        .expect("long archived row");
+    assert!(
+        archived_long_line.contains("· blog"),
+        "expected Project chip on long archived row:\n{archived_long_line}"
+    );
+    assert_app_snapshots!(driver, "all_projects_sidebar");
+
+    // Opening every page route from All Projects sends unscoped ViewedObject::Page requests with
+    // no ViewedObject::Project scope, and closes the previous Project's view_activity.
+    let routes = [
+        (
+            Page::Workflows,
+            stead_cli::app::pages::route::PageRoute::page(Page::Workflows),
+        ),
+        (
+            Page::PullRequests,
+            stead_cli::app::pages::route::PageRoute::page(Page::PullRequests),
+        ),
+        (
+            Page::Issues,
+            stead_cli::app::pages::route::PageRoute::page(Page::Issues),
+        ),
+        (
+            Page::Usage,
+            stead_cli::app::pages::route::PageRoute::page(Page::Usage),
+        ),
+    ];
+    for (page, route) in routes {
+        driver.open_page(route);
+        steady.wait_for_request(|body| {
+            matches!(
+                body,
+                RequestBody::ViewActivity {
+                    object: ViewedObject::Page { page: seen },
+                    focused: true,
+                    ..
+                } if *seen == page
+            )
+        });
+    }
+    driver.open_page(stead_cli::app::pages::route::PageRoute::page(
+        Page::Workflows,
+    ));
+    assert_open(&driver, "All Projects / Workflows");
+    assert_app_snapshots!(driver, "all_projects_page");
+
+    let after_switch: Vec<RequestBody> = steady
+        .requests()
+        .into_iter()
+        .skip(before_switch)
+        .map(|req| req.body)
+        .collect();
+    assert!(
+        after_switch.iter().any(|body| matches!(
+            body,
+            RequestBody::ViewClose {
+                object: ViewedObject::Project { project_id },
+            } if project_id.as_str() == "stead"
+        )),
+        "expected ViewClose for stead:\n{after_switch:?}"
+    );
+    assert!(
+        !after_switch.iter().any(|body| matches!(
+            body,
+            RequestBody::ViewActivity {
+                object: ViewedObject::Project { .. },
+                ..
+            }
+        )),
+        "unexpected Project-scoped ViewActivity after switching to All Projects:\n{after_switch:?}"
+    );
+    for page in Page::ALL {
+        assert!(
+            after_switch.iter().any(|body| matches!(
+                body,
+                RequestBody::ViewActivity {
+                    object: ViewedObject::Page { page: seen },
+                    focused: true,
+                    ..
+                } if *seen == page
+            )),
+            "expected unscoped ViewActivity for {page:?}:\n{after_switch:?}"
+        );
+    }
 }
