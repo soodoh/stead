@@ -16,7 +16,7 @@ const ROOT = resolve(import.meta.dir, "..");
 let scratch: string;
 let libexec: string;
 
-// Copying the pinned TypeScript package can exceed Bun's 5s default hook timeout under I/O load.
+// Copying the pinned `tsc`, its `lib.*.d.ts` files and `stead.d.ts` can exceed Bun's 5s default hook timeout under I/O load.
 beforeAll(() => {
 	// macOS has a link to its temporary directory, and `tsc` names files relative to the real path.
 	scratch = mkdtempSync(join(realpathSync(tmpdir()), "dist-tsc-"));
