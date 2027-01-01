@@ -8,8 +8,8 @@ source: crates/stead-cli/tests/conversation.rs
                  │                                                             │
                  │ The log is at https://ci.dev/runs/42, and it says more than │
                  │ I could make sense of when I read it this morning.          │
-                 │ attached: /work/stead/build.log                             │
-                 │ attached: screenshot.png                                    │
+                 │ /work/stead/build.log                                       │
+                 │ Image 1 · PNG · 340 KB                                      │
                  ╰─────────────────────────────────────────────────────────────╯
 
    Worked ›

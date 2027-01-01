@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::path::Path;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ use crate::config::{
     ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError, Revision,
 };
 use crate::connect::{Connections, EnvironmentEvent, EnvironmentName};
-use crate::opener::Opener;
+use crate::opener::{self, LocalImage, OpenKind, Opener};
 use crate::outer_palette::OuterPalette;
 use crate::render;
 use crate::render::terminal::ClipboardWrite;
@@ -47,6 +48,10 @@ pub struct Outside<'a> {
     pub config: &'a RefCell<ConfigFile>,
     /// Opens a web address in the user's browser.
     pub open_url: &'a dyn Fn(&str) -> io::Result<()>,
+    /// Opens a local file path in the system's viewer.
+    pub open_path: &'a dyn Fn(&Path) -> io::Result<()>,
+    /// Inspects a local markdown image path in place without copying it.
+    pub inspect_image: &'a dyn Fn(&Path) -> LocalImage,
     /// Raises the terminal app after routing a notification click.
     pub raise_terminal: &'a dyn Fn(Option<&str>) -> io::Result<()>,
     /// Puts text on the user's clipboard.
@@ -70,6 +75,8 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         client_state,
         config,
         open_url,
+        open_path,
+        inspect_image,
         raise_terminal,
         copy,
         copy_for_program,
@@ -128,6 +135,15 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                 if let Err(error) = open_url(&url) {
                     app.not_opened(&error.to_string());
                 }
+            }
+            Effect::OpenPath(path) => {
+                if let Err(error) = open_path(&path) {
+                    app.path_not_opened(&error.to_string());
+                }
+            }
+            Effect::InspectImage(path) => {
+                let image = inspect_image(&path);
+                app.local_image_inspected(path, image);
             }
             Effect::RaiseTerminal { activation_token } => {
                 let _ = raise_terminal(activation_token.as_deref());
@@ -214,7 +230,8 @@ pub(crate) fn run(
     let home = std::env::var("HOME").ok();
     let mut app = App::new(cwd, client_state.load().unwrap_or_default())
         .with_home(home)
-        .with_time_zone(time_zone());
+        .with_time_zone(time_zone())
+        .with_ssh(opener::is_ssh());
 
     let opener = Opener::default();
     let outside = Outside {
@@ -222,6 +239,8 @@ pub(crate) fn run(
         client_state: &client_state,
         config: &config,
         open_url: &|url| opener.open(url),
+        open_path: &|path| opener.open_path(path),
+        inspect_image: &opener::probe_local_image,
         raise_terminal: &|token| {
             opener.raise_with(
                 &config.borrow().current().config.terminal.raise_command,
@@ -339,8 +358,11 @@ pub(crate) fn run(
                     let input = config_input(&config.borrow());
                     feed(&mut app, input, outside);
                 }
-                if let Some(failure) = opener.failure() {
-                    app.not_opened(&failure);
+                if let Some((kind, failure)) = opener.take_failure() {
+                    match kind {
+                        OpenKind::Url => app.not_opened(&failure),
+                        OpenKind::Path => app.path_not_opened(&failure),
+                    }
                 }
                 if let Some(failure) = connections.take_start_failure() {
                     app.not_started(&failure);
