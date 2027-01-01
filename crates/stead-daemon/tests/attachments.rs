@@ -1266,7 +1266,7 @@ fn an_image_that_a_tool_returns_is_stored_with_the_call() {
     // Nothing else beside it has the bytes: not the database, with the Thread log and the search
     // index.
     assert_eq!(
-        files_holding(&home.paths().data, &first),
+        files_holding(&home.paths().data.canonicalize().unwrap(), &first),
         std::slice::from_ref(&path)
     );
 

@@ -36,7 +36,6 @@ source: crates/stead-cli/tests/conversation.rs
 
  ┆ External: from another program
 ~~~ next page ~~~
- ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  ╭─ Plan ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
  │ 1. Fix it                                                                                                           │
@@ -70,3 +69,4 @@ source: crates/stead-cli/tests/conversation.rs
  ── Fresh session: the agent knows nothing from before ─────────────────────────────────────────────────────────────────
 
  ? Unknown item: recipe
+   Called 1 MCP tool ›

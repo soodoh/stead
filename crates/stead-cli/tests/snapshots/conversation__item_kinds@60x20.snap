@@ -46,7 +46,6 @@ source: crates/stead-cli/tests/conversation.rs
  ── Harness profile: claude → pi, with a Handoff ───────────
 
 ~~~ next page ~~~
- ┆ External: from another program
  ┆                              ╭──────────────────────────╮
  ┆                              │ From another program     │
  ┆                              │ attached: screenshot.png │
@@ -60,3 +59,4 @@ source: crates/stead-cli/tests/conversation.rs
  ── Fresh session: the agent knows nothing from before ─────
 
  ? Unknown item: recipe
+   Called 1 MCP tool ›

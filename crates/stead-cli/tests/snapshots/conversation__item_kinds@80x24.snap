@@ -39,7 +39,6 @@ source: crates/stead-cli/tests/conversation.rs
  ┆                                                  ╭──────────────────────────╮
  ┆                                                  │ From another program     │
 ~~~ next page ~~~
- ! Couldn't fetch origin/main.
 
  ── Another program wrote to the Harness session ───────────────────────────────
 
@@ -57,3 +56,4 @@ source: crates/stead-cli/tests/conversation.rs
  ── Fresh session: the agent knows nothing from before ─────────────────────────
 
  ? Unknown item: recipe
+   Called 1 MCP tool ›
