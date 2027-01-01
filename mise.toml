@@ -149,7 +149,7 @@ run = "bun scripts/check-stress.ts"
 description = "Licences, bans and sources, and advisories when the graph changed (CI's Supply chain job)"
 run = [
   "cargo deny check licenses bans sources",
-  "bash scripts/check-advisories.sh",
+  "bun scripts/check-advisories.ts",
 ]
 
 [tasks."deny:advisories"]

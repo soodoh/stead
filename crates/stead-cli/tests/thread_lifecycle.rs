@@ -1148,6 +1148,10 @@ fn archiving_last_active_thread_navigates_to_all_projects() {
     });
     assert_shows(&driver, "All Projects ▾");
     assert_shows(&driver, "Write post");
+    assert_eq!(
+        driver.app().remembered().last_project,
+        Some(stead_cli::config::ProjectKey::All)
+    );
 }
 
 #[test]
