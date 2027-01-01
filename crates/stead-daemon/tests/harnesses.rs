@@ -784,6 +784,82 @@ fn a_holder_that_never_came_up_has_no_effect_on_the_turn() {
     assert_eq!(claude.received(), ["initialize", "Hi"]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn harness_oom_score_adj_raises_child_only_and_zero_disables() {
+    let score = |path: &str| -> i32 { fs::read_to_string(path).unwrap().trim().parse().unwrap() };
+    let inherited = score("/proc/self/oom_score_adj");
+    let custom = (inherited + (1000 - inherited) / 2).clamp(1, 1000);
+
+    for (configured, expected) in [(custom, custom), (0, inherited)] {
+        let home = Home::new();
+        home.configure(&format!("[harness]\noom_score_adj = {configured}\n"));
+        let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("Ready")));
+        let child_score = home.root().join("child-oom");
+        let tmp_score = home.root().join("child-oom.tmp");
+        claude.on_launch(&format!(
+            "cat /proc/self/oom_score_adj > '{}' && mv '{}' '{}'",
+            tmp_score.display(),
+            tmp_score.display(),
+            child_score.display()
+        ));
+
+        let _steady = home.start(options(&home));
+        let thread = Follower::of_a_new_thread(&home);
+        thread.send("Check OOM");
+        thread.wait_for_turns(1);
+
+        let actual: i32 = fs::read_to_string(&child_score)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            actual, expected,
+            "configured harness.oom_score_adj={configured}"
+        );
+        let (holder_pid, _) = claude.launches()[0];
+        assert_eq!(
+            score(&format!("/proc/{holder_pid}/oom_score_adj")),
+            inherited,
+            "holder must keep inherited oom_score_adj"
+        );
+        assert_eq!(
+            score("/proc/self/oom_score_adj"),
+            inherited,
+            "Steady must keep inherited oom_score_adj"
+        );
+    }
+}
+
+#[test]
+fn steady_logs_warning_when_holder_falls_back_to_setsid() {
+    let mut scratch = common::process::Scratch::new();
+    scratch.configure(common::NO_AUTO_TITLES);
+    FakeClaude::install_at(
+        &scratch.bin().join("claude"),
+        &Scenario::claude().with_turn(says("Fallback ok")),
+    );
+    scratch.serve();
+
+    let thread = Follower::of_a_new_thread_on(scratch.connect());
+    thread.send("Hello");
+    thread.wait_for_turns(1);
+
+    let warned = scratch.log_lines().into_iter().any(|line| {
+        line["level"] == "WARN"
+            && line["fields"]["message"] == "holder fell back to setsid"
+            && line["fields"]["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("setsid"))
+    });
+    assert!(
+        warned,
+        "expected WARN entry in steady.log for setsid fallback, got: {:?}",
+        scratch.log_lines()
+    );
+}
+
 #[test]
 fn a_stuck_holder_does_not_keep_clients_out() {
     let home = Home::new();

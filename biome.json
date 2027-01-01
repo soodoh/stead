@@ -25,6 +25,11 @@
 	"formatter": {
 		"enabled": true
 	},
+	"css": {
+		"parser": {
+			"tailwindDirectives": true
+		}
+	},
 	"overrides": [
 		{
 			"includes": ["docs/roadmap.md"],

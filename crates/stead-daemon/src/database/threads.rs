@@ -1137,6 +1137,7 @@ pub fn delete_with_options(
         "harness_sessions",
         "thread_log",
         "turn_ends",
+        "workflow_agent_outputs",
     ] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
             .execute([thread_id.as_str()])?;

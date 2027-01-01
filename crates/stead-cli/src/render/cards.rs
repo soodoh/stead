@@ -9,6 +9,7 @@ use stead_protocol::thread_log::{
 };
 
 use super::GUTTER;
+use super::attachment;
 use super::composer::chip_style;
 use super::highlight::Colors;
 use super::hyperlink::Link;
@@ -50,13 +51,12 @@ pub(super) fn bubble(
             rows.extend(bubble_with_chips(trimmed, known, chips, room));
         }
     }
-    rows.extend(attachments.iter().map(|attachment| {
-        let name = match attachment {
-            Attachment::Path { path } => path.as_str(),
-            Attachment::Content(stored) => stored.name.as_str(),
-        };
-        cut(&format!("attached: {name}"), Style::new().dim(), room)
-    }));
+    let mut image_number = 0;
+    rows.extend(
+        attachments
+            .iter()
+            .map(|attachment| attachment::message_row(attachment, &mut image_number, room)),
+    );
     let text_width = rows.iter().map(|row| row.line.width()).max().unwrap_or(0);
     let bubble_width = text_width + BORDERS;
     let left = " ".repeat(width.saturating_sub(bubble_width));

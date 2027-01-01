@@ -241,12 +241,16 @@ pub(crate) enum PickerKind {
     Files,
     /// Harness profile picker opened from the usage-limit banner's Switch profile action.
     Profiles,
+    /// File picker opened when pressing Enter on a block with multiple openable files.
+    OpenableFiles,
 }
 
 /// A row of a picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
     Thread(ThreadId),
+    /// The All Projects pseudo-Project.
+    AllProjects,
     /// The Project with this id.
     Project(String),
     /// The Project to create a new Thread Draft in.
@@ -269,6 +273,8 @@ pub(crate) enum Choice {
     File(usize),
     /// A Harness profile slug.
     Profile(String),
+    /// An openable file at this index in [`App::picked_files`].
+    OpenableFile(usize),
 }
 
 /// Which filter chip of the Command Palette's Thread search is selected or clicked.
@@ -715,7 +721,10 @@ impl ViewState<'_> {
                 let entries = self.index.project_entries(&self.loaded.config.sidebar);
                 return pages::projects::picker_rows(&entries, query)
                     .into_iter()
-                    .map(|entry| Choice::Project(entry.id))
+                    .map(|row| match row {
+                        pages::projects::PickerRow::AllProjects => Choice::AllProjects,
+                        pages::projects::PickerRow::Project(entry) => Choice::Project(entry.id),
+                    })
                     .collect();
             }
             PickerKind::NewThreadProjects => self
@@ -776,6 +785,12 @@ impl ViewState<'_> {
                     (Choice::Profile(profile.slug.clone()), label)
                 })
                 .collect(),
+            PickerKind::OpenableFiles => self
+                .picked_files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| (Choice::OpenableFile(index), file.label.clone()))
+                .collect(),
         };
         matching(choices, query)
     }
@@ -793,6 +808,7 @@ impl App {
         let selected = match kind {
             PickerKind::Threads => self.view().open_thread().cloned().map(Choice::Thread),
             PickerKind::Projects => match &self.project {
+                Some(ProjectKey::All) => Some(Choice::AllProjects),
                 Some(ProjectKey::One { project_id, .. }) => {
                     Some(Choice::Project(project_id.clone()))
                 }
@@ -801,6 +817,7 @@ impl App {
             PickerKind::Commands
             | PickerKind::Files
             | PickerKind::Profiles
+            | PickerKind::OpenableFiles
             | PickerKind::NewThreadProjects
             | PickerKind::Environments
             | PickerKind::Workspaces
@@ -811,6 +828,12 @@ impl App {
             query: String::new(),
             selected,
         });
+    }
+
+    /// Opens a picker listing the openable files of the block at the cursor.
+    pub(super) fn open_files_picker(&mut self, files: Vec<super::OpenableFile>) {
+        self.picked_files = files;
+        self.open_picker(PickerKind::OpenableFiles);
     }
 
     /// Opens the fuzzy file picker for the open Thread's Project directory or Worktree.
@@ -852,6 +875,7 @@ impl App {
     pub(super) fn close_popup(&mut self) {
         self.command_palette.reset();
         self.picker_environment = None;
+        self.picked_files.clear();
         self.popup = None;
         self.pending = Default::default();
     }
@@ -1253,6 +1277,13 @@ impl App {
                 .map(|m| m.path.clone()),
             _ => None,
         };
+        let openable_file = match &choice {
+            Choice::OpenableFile(index) => self
+                .picked_files
+                .get(*index)
+                .map(|file| file.target.clone()),
+            _ => None,
+        };
         let line = match &self.popup {
             Some(Popup::Picker {
                 kind: PickerKind::Files,
@@ -1264,6 +1295,7 @@ impl App {
         self.close_popup();
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
+            Choice::AllProjects => self.switch_to_all_projects(),
             Choice::Project(id) => self.switch_project(&id),
             Choice::NewThreadProject(id) => self.new_thread_in_project(&id),
             Choice::Environment(env) => {
@@ -1295,6 +1327,10 @@ impl App {
             Choice::SearchHit(_) => hit.map_or_else(Vec::new, |hit| self.open_search_hit(hit)),
             Choice::File(_) => file.map_or_else(Vec::new, |path| self.open_picked_file(path, line)),
             Choice::Profile(slug) => self.switch_profile(slug),
+            Choice::OpenableFile(_) => openable_file
+                .map(|target| self.open_file(target))
+                .into_iter()
+                .collect(),
         }
     }
 
