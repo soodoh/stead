@@ -17,11 +17,28 @@ source: crates/stead-cli/tests/conversation.rs
    The build
 
    It fails in stead-cli, see the run:
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
 
    │ rust
-~~~ next page ~~~
    │ let x: u32 = "no"; // here
 
+   1. Fix the type
+   2. Run it again
+      • with --locked
+
+   Crate     │ State
+   ──────────┼───────
+   stead-cli │ fails
+   stead-vt  │ builds
+
+   ▎ Nothing else is wrong.
+
+                                                                      ╭────────╮
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
    1. Fix the type
    2. Run it again
       • with --locked
@@ -38,3 +55,5 @@ source: crates/stead-cli/tests/conversation.rs
                                                                       ╰────────╯
 
  ⠋ Working
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

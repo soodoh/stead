@@ -17,9 +17,11 @@ source: crates/stead-cli/tests/folding.rs
 
    Thought for 7s ⌄
      The archive path removes the directory before the holder has gone.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
      The holder then writes its spool, which makes the directory again.
      So I should wait for the holder to exit.
-~~~ next page ~~~
      Let me read how it says that it has.
  ✓ Read crates/stead-daemon/src/archive.rs
  ✓ Read crates/stead-daemon/src/holder.rs
@@ -34,13 +36,28 @@ source: crates/stead-cli/tests/folding.rs
  ✓ $ cargo test archive
 
    The test passes now.
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
 
    Worked for 38s · 1 failed
 
                                ╭───────────────────────────────────────────────╮
-~~~ next page ~~~
+                               │ Also have the change reviewed, and commit it. │
+                               ╰───────────────────────────────────────────────╯
 
-                               ╭───────────────────────────────────────────────╮
+ ✓ Review the change  The change is right.                 claude-haiku-5-5 · 7s
+   ✓ Check the tests  They all pass.                       claude-haiku-5-5 · 3s
+ ✓ $ cargo clippy
+
+ ╭─ Approval ─────────────────────────────────────────────────── allowed once ─╮
+ │ $ git commit -am 'Wait for the holder'                                      │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ ✓ $ git commit -am 'Wait for the holder'
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
                                │ Also have the change reviewed, and commit it. │
                                ╰───────────────────────────────────────────────╯
 
@@ -57,3 +74,5 @@ source: crates/stead-cli/tests/folding.rs
    The review found nothing, and the fix is committed.
 
    Worked for 15s · 1 Subagent · 53s in all
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

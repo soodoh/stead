@@ -47,6 +47,14 @@ pub struct HarnessProfileInfo {
     /// people to read. It is left out when Stead adds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Opaque key identifying the Harness and home directory whose sessions this profile shares.
+    /// Switching between profiles with different keys continues by Handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_key: Option<String>,
+    /// The billing account id whose quota this profile draws from, matching
+    /// [`QuotaRecord::account`](crate::quota::QuotaRecord::account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_account: Option<String>,
 }
 
 /// Whether a Harness's binary is on the Environment.

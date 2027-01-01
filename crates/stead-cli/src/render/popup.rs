@@ -259,6 +259,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             let lines = rewind_lines(rewinding, area);
             frame.render_widget(Paragraph::new(lines), inside(outer));
         }
+        Popup::ThreadOptions(state) => super::thread_options::draw(frame, view, state, area),
     }
 }
 
@@ -576,6 +577,13 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             let row = usize::from(at.y.saturating_sub(choices.y));
             if choices.contains(at) && row >= first && row < lines {
                 return Hit::Rewind(row - first);
+            }
+            outer
+        }
+        Popup::ThreadOptions(state) => {
+            let (outer, hit) = super::thread_options::hit(view, state, area, at);
+            if let Some(hit) = hit {
+                return Hit::ThreadOption(hit);
             }
             outer
         }

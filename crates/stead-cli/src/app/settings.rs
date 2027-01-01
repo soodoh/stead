@@ -279,13 +279,27 @@ impl Settings {
 
     /// Harness display name and optional configured profile name for `slug`.
     pub(crate) fn profile_info(&self, slug: &str) -> Option<(&str, Option<&str>)> {
+        let (harness, profile) = self.profile_details(slug)?;
+        Some((harness.name.as_str(), profile.name.as_deref()))
+    }
+
+    /// Full `HarnessInfo` and `HarnessProfileInfo` for `slug`, once `HarnessList` has loaded.
+    pub(crate) fn profile_details(
+        &self,
+        slug: &str,
+    ) -> Option<(&HarnessInfo, &stead_protocol::harness::HarnessProfileInfo)> {
         self.harnesses.as_deref()?.iter().find_map(|harness| {
             harness
                 .profiles
                 .iter()
                 .find(|profile| profile.slug == slug)
-                .map(|profile| (harness.name.as_str(), profile.name.as_deref()))
+                .map(|profile| (harness, profile))
         })
+    }
+
+    /// Billing account id for `slug` from `HarnessList`, if loaded and reported.
+    pub(crate) fn profile_billing_account(&self, slug: &str) -> Option<&str> {
+        self.profile_details(slug)?.1.billing_account.as_deref()
     }
 
     /// Whether a `HarnessList` request is currently in flight.

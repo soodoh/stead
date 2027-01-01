@@ -33,11 +33,9 @@ source: crates/stead-cli/tests/conversation.rs
 ┃  │ + line 4
 ┃  │ + line 5
 ┃  │ + line 6
-┃  │ + line 7
-┃  │ + line 8
+── ⚠ full access ───────────────────────────────────────────────────────────────────────────────────────────────────────
+ ›
 ~~~ next page ~~~
-┃  │   }
-┃✓ Edit src/new.rs +12
 ┃  │ + line 1
 ┃  │ + line 2
 ┃  │ + line 3
@@ -70,3 +68,5 @@ source: crates/stead-cli/tests/conversation.rs
 █○ Skill  tdd
 ┃
 ┃⠋ Working
+── ⚠ full access ───────────────────────────────────────────────────────────────────────────────────────────────────────
+ ›

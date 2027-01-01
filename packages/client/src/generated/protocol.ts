@@ -745,7 +745,17 @@ binary: HarnessBinary,
  * The text that Stead adds to the Harness's own prompt in the Threads that run under it, for
  * people to read. It is left out when Stead adds none.
  */
-instructions?: string | null, };
+instructions?: string | null, 
+/**
+ * Opaque key identifying the Harness and home directory whose sessions this profile shares.
+ * Switching between profiles with different keys continues by Handoff.
+ */
+continuation_key?: string | null, 
+/**
+ * The billing account id whose quota this profile draws from, matching
+ * [`QuotaRecord::account`](crate::quota::QuotaRecord::account).
+ */
+billing_account?: string | null, };
 
 /**
  * The id the Harness gave an approval request or a question. It stays the same when the

@@ -1,14 +1,13 @@
 ---
 source: crates/stead-cli/tests/thread_lifecycle.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "╭ Rewind to here ──────────────────────────────────────────╮"
 "│ cannot rewind files while another live Thread shares     │"
 "│ this workspace                                           │"
 "│› Conversation only                                       │"
 "│  Files too                                               │"
 "╰ Enter rewinds · Esc keeps it ────────────────────────────╯"
-"┃                                                           "
 "┃                               ╭──────────────────────────╮"
 "┃                               │ Now add tests            │"
 "┃                               │ attached: shot.png       │"
@@ -16,8 +15,9 @@ source: crates/stead-cli/tests/thread_lifecycle.rs
 "┃                               ╰──────────────────────────╯"
 "┃                                                           "
 "┃  Tests are added.                                         "
-"┃                                                           "
 "────────────────────────────────────────────────────────────"
 " ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · idle                                           "
 " stead  ● local  1/1   1 󰍪   cannot rewind files w… F1 keys "

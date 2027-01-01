@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/palette.rs
 ---
-" docs ▾                  ● local │ ≡ docs / Docs retry investigation                          details   terminal   diff "
+" docs ▾                  ● local │ ≡  docs / Docs retry investigation                        details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │┃                                                                   ╭────────────────╮"
 " + New thread                A-n │┃                                                                   │ First question │"
@@ -35,9 +35,9 @@ source: crates/stead-cli/tests/palette.rs
 "                                 │┃                                                                                     "
 "                                 │┃                                                                                     "
 "─────────────────────────────────│┃                                                                                     "
-" ▶ Workflows                     │┃                                                                                     "
-" ⇅ Pull requests                 │┃                                                                                     "
-" ◎ Issues                        │──────────────────────────────────────────────────────────────────────────────────────"
-" ▤ Usage                         │ ›                                                                                    "
+" ▶ Workflows                     │──────────────────────────────────────────────────────────────────────────────────────"
+" ⇅ Pull requests                 │ ›                                                                                    "
+" ◎ Issues                        │   claude                                                                            "
+" ▤ Usage                         │  local   checkout                                                                    "
 " ⚙ Settings                      │ connected · idle                                                             C-c quit"
 " docs  ● local  1/1   1 󰍪   Switched to docs                                                                    F1 keys "

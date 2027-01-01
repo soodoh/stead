@@ -13,9 +13,11 @@ source: crates/stead-cli/tests/conversation.rs
  │ $ ls                                                    │
  ╰─────────────────────────────────────────────────────────╯
 
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
  ╭─ Approval ────────────────────────────────── withdrawn ─╮
  │ $ ls                                                    │
-~~~ next page ~~~
  ╰─────────────────────────────────────────────────────────╯
 
  ╭─ Question ─────────────────────────────────── answered ─╮
@@ -26,11 +28,13 @@ source: crates/stead-cli/tests/conversation.rs
  │ What should the crate be called?                        │
  │ → stead-keep                                            │
  ╰─────────────────────────────────────────────────────────╯
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
+~~~ next page ~~~
 
  ╭─ Question ──────────────── answered by Review the diff ─╮
  │ Database  Which databases should the tests use?         │
  │ → Postgres                                              │
-~~~ next page ~~~
  │                                                         │
  │ What should the crate be called?                        │
  │ skipped                                                 │
@@ -39,15 +43,9 @@ source: crates/stead-cli/tests/conversation.rs
  ╭─ Question ────────────────────────────────── dismissed ─╮
  │ Database  Which databases should the tests use?         │
  │                                                         │
- │ What should the crate be called?                        │
- ╰─────────────────────────────────────────────────────────╯
-
- ╭─ Question ─────────────────────────────────── answered ─╮
- │ Database  Which databases should the tests use?         │
- │                                                         │
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›
 ~~~ next page ~~~
-
- ╭─ Question ────────────────────────────────── dismissed ─╮
  │ Database  Which databases should the tests use?         │
  │                                                         │
  │ What should the crate be called?                        │
@@ -60,3 +58,5 @@ source: crates/stead-cli/tests/conversation.rs
  ╰─────────────────────────────────────────────────────────╯
 
  ⠋ Working
+━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ ›

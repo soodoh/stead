@@ -1250,6 +1250,8 @@ fn new_thread_chips_workspace_switch_profile_and_model_list() {
                             tested: true,
                         },
                         instructions: None,
+                        continuation_key: Some("claude:/home/me/.claude".to_owned()),
+                        billing_account: Some("claude:/home/me/.claude".to_owned()),
                     },
                     HarnessProfileInfo {
                         slug: "claude-work".to_owned(),
@@ -1262,6 +1264,8 @@ fn new_thread_chips_workspace_switch_profile_and_model_list() {
                             tested: true,
                         },
                         instructions: None,
+                        continuation_key: Some("claude:/work/.claude".to_owned()),
+                        billing_account: Some("work".to_owned()),
                     },
                 ],
             }],
@@ -2094,8 +2098,8 @@ fn empty_draft_shows_notices_alongside_setup_chips_and_keeps_hit_testing_in_sync
     driver.key(KeyCode::Esc);
 
     // Tight height drops the static hint first and keeps heading, all 4 chips, and the newest
-    // notice visible and clickable without overflowing.
-    driver.resize(Size::new(60, 11));
+    // notice visible and clickable without overflowing (extra 2 rows account for the statusline).
+    driver.resize(Size::new(60, 13));
     assert_shows(&driver, "What should we work on in stead?");
     assert_shows(&driver, "env: local");
     assert_shows(&driver, "workspace: checkout");

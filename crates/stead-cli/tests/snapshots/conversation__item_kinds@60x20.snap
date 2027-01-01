@@ -7,32 +7,45 @@ source: crates/stead-cli/tests/conversation.rs
  │ $ cargo test                                            │
  ╰─ y Approve · Y Always allow · n Deny ───────────────────╯
 
- ╭─ Question ──────────────────────────── waiting for you ─╮
- │ Database  Which databases?                              │
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
 ~~~ next page ~~~
+ ╭─ Question ──────────────────────────── waiting for you ─╮
+ │ Database  Which databases?                              │
  │ ☐ SQLite  In memory                                     │
  │ ☐ Postgres                                              │
  │                                                         │
  │ Which name?                                             │
- │ Answer in your own words                                │
- ╰─────────────────────────────────────────────────────────╯
-
- ╭─ Plan ──────────────────────────────────────────────────╮
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
 ~~~ next page ~~~
+ │ Answer in your own words                                │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Plan ──────────────────────────────────────────────────╮
  │ 1. Fix it                                               │
  ╰─────────────────────────────────────────────────────────╯
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
+~~~ next page ~~~
 
  ╭─ Todos ─────────────────────────────────── 1 of 2 done ─╮
  │ ✓ Read the error                                        │
@@ -45,6 +58,8 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
 ~~~ next page ~~~
  ⠋ Review the diff  Waiting for Review the tests
    ⠋ Review the tests  Waiting for Run the tests
@@ -52,22 +67,35 @@ source: crates/stead-cli/tests/conversation.rs
  ⇢ Delegated to Review the diff
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
-
- ── Another program wrote to the Harness session ───────────
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
 ~~~ next page ~~~
+
+ ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
  ┆                              ╭──────────────────────────╮
  ┆                              │ From another program     │
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
+~~~ next page ~~~
  ┆                              │ attached: screenshot.png │
  ┆                              │ attached: report.pdf     │
  ┆                              ╰──────────────────────────╯
+
+ ── Harness profile: claude → pi, with a Handoff ───────────
 
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
@@ -75,9 +103,9 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
 ~~~ next page ~~~
- ── Harness profile: claude → pi, with a Handoff ───────────
-
  ── Handoff to the new Harness profile ─────────────────────
 
  ── Fresh session: the agent knows nothing from before ─────
@@ -90,3 +118,5 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›

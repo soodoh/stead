@@ -205,6 +205,8 @@ pub(crate) enum Popup {
         kind: WorkspaceInputKind,
         value: String,
     },
+    /// Thread options popup for profile, model, effort, model options, access level, and plan mode.
+    ThreadOptions(Box<super::ThreadOptionsState>),
 }
 
 impl Popup {
@@ -863,6 +865,9 @@ impl App {
             Action::SelectNext => self.move_in_popup(1),
             Action::SelectPrevious => self.move_in_popup(-1),
             Action::Open => return self.choose_selected(),
+            Action::Close if matches!(self.popup, Some(Popup::ThreadOptions(_))) => {
+                self.leave_thread_options();
+            }
             Action::Close => self.leave_popup(),
             Action::Help => self.toggle_help(),
             action => {
@@ -1037,6 +1042,7 @@ impl App {
                 (_, Some(typed)) => name.push(typed),
                 _ => {}
             },
+            Some(Popup::ThreadOptions(_)) => return self.thread_options_key(key),
             None => {}
         }
         Vec::new()
@@ -1103,6 +1109,7 @@ impl App {
                 | Popup::WorkspaceInput { value: name, .. },
             ) => name.push_str(one_line(text).trim()),
             Some(Popup::Form(form)) => form.paste(text),
+            Some(Popup::ThreadOptions(_)) => self.paste_in_thread_options(text),
             _ => {}
         }
         Vec::new()
@@ -1155,6 +1162,7 @@ impl App {
                     dialog.selected = dialog.selected.step(by);
                 }
             }
+            Some(Popup::ThreadOptions(_)) => self.move_in_thread_options(by),
             Some(
                 Popup::ClosePane(_)
                 | Popup::RenameTab { .. }
@@ -1201,6 +1209,9 @@ impl App {
         }
         if let Some(Popup::Filters { at }) = self.popup {
             return self.toggle_filter(at).into_iter().collect();
+        }
+        if let Some(Popup::ThreadOptions(_)) = self.popup {
+            return self.confirm_thread_option();
         }
         let Some(Popup::Picker {
             kind,

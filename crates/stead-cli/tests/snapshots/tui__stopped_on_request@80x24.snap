@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
+" stead ▾                 ● local │ ≡  stead / Fix the build         i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │                                        ╭────╮"
 " + New thread                A-n │                                        │ Go │"
@@ -19,9 +19,9 @@ source: crates/stead-cli/tests/tui.rs
 "                                 │                                              "
 "                                 │                                              "
 "─────────────────────────────────│                                              "
-" ▶ Workflows                     │                                              "
-" ⇅ Pull requests                 │                                              "
-" ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-" ▤ Usage                         │ ›                                            "
+" ▶ Workflows                     │━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ⇅ Pull requests                 │ ›                                            "
+" ◎ Issues                        │   claude                                    "
+" ▤ Usage                         │  local   checkout                            "
 " ⚙ Settings                      │ stopped · idle                       C-d quit"
 "○ Steady stopped on request · C-Space S starts it  1/1   1 󰍪   Opened … F1 keys "

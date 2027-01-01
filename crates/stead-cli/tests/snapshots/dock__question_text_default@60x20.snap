@@ -1,10 +1,8 @@
 ---
 source: crates/stead-cli/tests/dock.rs
 ---
-" ≡ stead / Fix the build                         i   >_   ± "
+" ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"                                           ╰───────────────╯"
-"                                                            "
 " ╭─ Question ──────────────────────────── waiting for you ─╮"
 " │ Commit  Edit the summary                                │"
 " │ Answer in your own words                                │"
@@ -19,5 +17,7 @@ source: crates/stead-cli/tests/dock.rs
 "━━ Answer · Enter next ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " › feat: add dock                                           "
 "   Closes #488                                              "
+"   claude                                                  "
+"  local   checkout                                          "
 " connected · ⠋ working                     C-c C-c interrupt"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/browsing.rs
 ---
-" ≡ stead / Fix the build / Review the change          details   terminal   diff "
+" ≡ · stead / Fix the build / Review the change        details   terminal   diff "
 "────────────────────────────────────────────────────────────────────────────────"
 "┃  Reading the change.                                                          "
 "┃                                                                               "
@@ -19,9 +19,9 @@ source: crates/stead-cli/tests/browsing.rs
 "┃                                                                               "
 "┃                                                                               "
 "┃                                                                               "
-"┃                                                                               "
-"┃                                                                               "
 "── steer ───────────────────────────────────────────────────────────────────────"
 " ›                                                                              "
+"  ·                                                                             "
+"  local   checkout                                                              "
 " connected · running                    x stop · b background · s steer · h back"
 " stead  ● local  1/1   1 󰍪                                              F1 keys "
