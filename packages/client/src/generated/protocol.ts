@@ -1415,7 +1415,7 @@ favorite: boolean,
 custom: boolean, };
 
 /**
- * Why Steady has no list, or why the latest read failed.
+ * Why Steady has no list, why the latest read failed, or why a generic ACP list is stale.
  */
 export type ModelListError = { 
 /**
@@ -1428,11 +1428,12 @@ reason: ModelListReason,
 message: string, };
 
 /**
- * Why Steady has no model list for a profile, or why the latest read failed.
+ * Why Steady has no model list for a profile, why the latest read failed, or why a generic ACP
+ * list predates the profile's current settings.
  *
  * Later work may add reasons, so matches outside this crate need a wildcard arm.
  */
-export type ModelListReason = "no_session_yet" | "profile_unavailable" | "read_failed" | "timed_out";
+export type ModelListReason = "no_session_yet" | "stale" | "profile_unavailable" | "read_failed" | "timed_out";
 
 /**
  * A switch or choice that a Harness offers for some of its models, such as fast mode. A Thread's
@@ -3022,8 +3023,10 @@ default_model?: string | null,
  */
 read_at?: Timestamp | null, 
 /**
- * Set when Steady has no list (with `read_at` omitted) or when the latest read failed
- * (with `read_at` and `models` keeping the last list).
+ * Set when Steady has no list (with `read_at` omitted), when the latest read failed
+ * (with `read_at` and `models` keeping the last list), or when a generic ACP list
+ * predates a settings change or sign-in (with `read_at` and `models` keeping the last
+ * session's list).
  */
 error?: ModelListError | null, } | { "type": "doctor", 
 /**

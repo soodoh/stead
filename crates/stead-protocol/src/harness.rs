@@ -101,7 +101,8 @@ pub struct ModelInfo {
     pub custom: bool,
 }
 
-/// Why Steady has no model list for a profile, or why the latest read failed.
+/// Why Steady has no model list for a profile, why the latest read failed, or why a generic ACP
+/// list predates the profile's current settings.
 ///
 /// Later work may add reasons, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,6 +113,9 @@ pub enum ModelListReason {
     /// Generic ACP profiles only learn their models from an open session, and none has
     /// reported a list yet.
     NoSessionYet,
+    /// Generic ACP profiles cannot be probed without opening a session, so the stored list
+    /// predates a settings change or sign-in and stays in place until a new session opens.
+    Stale,
     /// The profile can't be probed right now (for example its binary is missing or one of its
     /// secrets isn't set).
     ProfileUnavailable,
@@ -121,7 +125,7 @@ pub enum ModelListReason {
     TimedOut,
 }
 
-/// Why Steady has no list, or why the latest read failed.
+/// Why Steady has no list, why the latest read failed, or why a generic ACP list is stale.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModelListError {

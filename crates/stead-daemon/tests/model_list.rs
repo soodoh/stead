@@ -181,10 +181,12 @@ fn claude_pi_and_agy_read_models_with_efforts_and_no_sessions_left_behind() {
         serde_json::to_string_pretty(&json!({
             "wire": "claude",
             "claude_code_version": "2.1.348",
+            "model": "claude-opus-5-5",
             "initialize": {
                 "models": [
                     {
                         "value": "default",
+                        "resolvedModel": "claude-opus-5-5",
                         "displayName": "Default (recommended)",
                         "description": "Opus 5.5",
                         "supportsEffort": true,
@@ -192,6 +194,7 @@ fn claude_pi_and_agy_read_models_with_efforts_and_no_sessions_left_behind() {
                     },
                     {
                         "value": "claude-haiku-4-5-20251001",
+                        "resolvedModel": "claude-haiku-4-5-20251001",
                         "displayName": "Haiku 4.5",
                         "description": "Fast"
                     }
@@ -293,6 +296,8 @@ esac"#,
         r#"
 [profiles.claude]
 home = "{claude_home}"
+[profiles.claude.env]
+ANTHROPIC_MODEL = ""
 
 [profiles.pi]
 home = "{pi_home}"
@@ -530,7 +535,7 @@ binary_path = "{}"
         "reading cached ACP session models must not launch a new process"
     );
 
-    // Overlay-only settings edits (favorite_models) keep the session list without re-launching.
+    // Overlay-only settings edits (favorite_models) keep the session list fresh without re-launching.
     edit_settings(
         &client,
         vec![set_profile_key(
@@ -541,21 +546,74 @@ binary_path = "{}"
     );
     let overlaid = model_list(&client, "custom-acp", false, None);
     assert_eq!(overlaid.error, None);
+    assert_eq!(overlaid.read_at, reply.read_at);
     assert_eq!(overlaid.models.len(), 2);
     assert!(!overlaid.models[0].favorite);
     assert!(overlaid.models[1].favorite);
     assert_eq!(count_lines(&acp_launches), launches_before);
 
-    // Repointing binary_path to another ACP agent invalidates the cached session list back to
-    // no_session_yet without spawning the new binary.
+    // Changing an env var keeps the last reported session list (models, default, read_at) and
+    // marks it `stale` rather than hiding it behind `no_session_yet`, without launching the binary.
+    edit_settings(
+        &client,
+        vec![set_profile_key(
+            "custom-acp",
+            &["env", "EXTRA_FLAG"],
+            json!("1"),
+        )],
+    );
+    let after_env = model_list(&client, "custom-acp", false, None);
+    assert_eq!(after_env.read_at, reply.read_at);
+    assert_eq!(after_env.default_model.as_deref(), Some("alpha"));
+    assert_eq!(after_env.models.len(), 2);
+    assert_eq!(after_env.models[0].id, "alpha");
+    assert_eq!(after_env.models[1].id, "beta");
+    assert_eq!(
+        after_env.error.as_ref().map(|e| e.reason),
+        Some(ModelListReason::Stale)
+    );
+    assert_eq!(
+        count_lines(&acp_launches),
+        launches_before,
+        "changing env on a generic ACP profile must not spawn it to read models"
+    );
+
+    // Repointing binary_path to another ACP agent also keeps the stored session list with `stale`
+    // (never `no_session_yet`) and never spawns the new binary until a Thread opens a session.
+    let other_scenario = home.root().join("acp-other-scenario.json");
     let other_launches = home.root().join("acp-other-launches.log");
+    fs::write(
+        &other_scenario,
+        serde_json::to_string_pretty(&json!({
+            "wire": "acp_v2",
+            "acp": {
+                "name": "fake-acp-other",
+                "version": "2.0.0",
+                "current_model": "gamma",
+                "models": [
+                    { "value": "gamma", "name": "Gamma Model" }
+                ]
+            },
+            "turns": [
+                {
+                    "actions": [
+                        { "type": "text", "chunks": ["hello from other acp"] }
+                    ]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let other_agent = install_script(
         &home,
         "fake-acp-other",
         &format!(
             r#"echo "$*" >> "{log}"
-exit 0"#,
+exec "{fake}" --scenario "{scenario}" "$@""#,
             log = other_launches.display(),
+            fake = fake.display(),
+            scenario = other_scenario.display(),
         ),
     );
     edit_settings(
@@ -567,18 +625,51 @@ exit 0"#,
         )],
     );
     let after_repoint = model_list(&client, "custom-acp", false, None);
-    assert_eq!(after_repoint.read_at, None);
-    assert!(after_repoint.models.is_empty());
-    assert_eq!(after_repoint.default_model, None);
+    assert_eq!(after_repoint.read_at, reply.read_at);
+    assert_eq!(after_repoint.default_model.as_deref(), Some("alpha"));
+    assert_eq!(after_repoint.models.len(), 2);
+    assert_eq!(after_repoint.models[0].id, "alpha");
     assert_eq!(
         after_repoint.error.as_ref().map(|e| e.reason),
-        Some(ModelListReason::NoSessionYet)
+        Some(ModelListReason::Stale)
     );
     assert_eq!(
         count_lines(&other_launches),
         0,
         "repointing a generic ACP binary must not spawn it to read models"
     );
+
+    // Opening a new Thread on the repointed binary replaces the stored list and clears `stale`.
+    let create2 = client.request(RequestBody::ThreadCreate {
+        cwd: work.to_string_lossy().into_owned(),
+        title: Some("ACP session 2".to_owned()),
+        options: Some(Box::new(ThreadOptions {
+            profile: Some("custom-acp".to_owned()),
+            ..ThreadOptions::default()
+        })),
+        workspace: None,
+    });
+    let thread2 = match outcome(&client, create2) {
+        Outcome::Result(ResponseBody::ThreadCreated { thread }) => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+    let send2 = client.request(RequestBody::ThreadSend {
+        thread_id: thread2.clone(),
+        text: "hi again".to_owned(),
+        attachments: Vec::new(),
+        follow_up: None,
+    });
+    assert!(matches!(
+        outcome(&client, send2),
+        Outcome::Result(ResponseBody::ThreadSent { .. })
+    ));
+    wait_for_turn_finished(&client, &thread2);
+
+    let after_new_session = model_list(&client, "custom-acp", false, None);
+    assert_eq!(after_new_session.error, None);
+    assert_eq!(after_new_session.default_model.as_deref(), Some("gamma"));
+    assert_eq!(after_new_session.models.len(), 1);
+    assert_eq!(after_new_session.models[0].id, "gamma");
 }
 
 #[test]
@@ -607,13 +698,20 @@ fn failed_and_timed_out_reads_keep_last_list_and_never_block_other_requests() {
     )
     .unwrap();
     fs::write(&mode_file, "fail").unwrap();
+    let version_mode_file = home.root().join("claude-version-mode");
+    fs::write(&version_mode_file, "ok").unwrap();
     install_script(
         &home,
         "claude",
         &format!(
             r#"mode=$(cat "{mode}")
+vmode=$(cat "{vmode}")
 case "$*" in
-  *--version*) echo "2.1.348 (Claude Code)"; exit 0 ;;
+  *--version*)
+    if [ "$vmode" = "slow" ]; then sleep 5; fi
+    echo "2.1.348 (Claude Code)"
+    exit 0
+    ;;
 esac
 case "$mode" in
   fail)
@@ -629,6 +727,7 @@ case "$mode" in
     ;;
 esac"#,
             mode = mode_file.display(),
+            vmode = version_mode_file.display(),
             fake = fake.display(),
             scenario = scenario.display(),
         ),
@@ -684,11 +783,18 @@ esac"#,
         Some(ModelListReason::ReadFailed)
     );
 
-    // 4. Slow probe times out while keeping the last list AND never blocks concurrent requests.
+    // 4. Slow probe times out while keeping the last list, shares the timeout across concurrent
+    // same-profile requests (no Nx stacking), and never blocks other requests.
     fs::write(&mode_file, "slow").unwrap();
+    let slow_started = Instant::now();
     let slow_req = client.request(RequestBody::ModelList {
         profile: "claude".to_owned(),
         refresh: true,
+        thread_id: None,
+    });
+    let concurrent_req = client.request(RequestBody::ModelList {
+        profile: "claude".to_owned(),
+        refresh: false,
         thread_id: None,
     });
     let ping_started = Instant::now();
@@ -696,7 +802,8 @@ esac"#,
 
     let mut ping_done_at = None;
     let mut slow_reply = None;
-    while ping_done_at.is_none() || slow_reply.is_none() {
+    let mut concurrent_reply = None;
+    while ping_done_at.is_none() || slow_reply.is_none() || concurrent_reply.is_none() {
         match next_event(&client) {
             ClientEvent::Response {
                 request_id,
@@ -716,6 +823,18 @@ esac"#,
             } if request_id == slow_req => {
                 slow_reply = Some((models, read_at, error.map(|error| *error)));
             }
+            ClientEvent::Response {
+                request_id,
+                outcome:
+                    Outcome::Result(ResponseBody::ModelList {
+                        models,
+                        read_at,
+                        error,
+                        ..
+                    }),
+            } if request_id == concurrent_req => {
+                concurrent_reply = Some((models, read_at, error.map(|error| *error)));
+            }
             _ => {}
         }
     }
@@ -724,14 +843,21 @@ esac"#,
         "Ping was blocked by slow model_list: {:?}",
         ping_done_at
     );
-    let (models, read_at, error) = slow_reply.unwrap();
-    assert_eq!(read_at, Some(t1));
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].id, "default");
-    assert_eq!(
-        error.as_ref().map(|e| e.reason),
-        Some(ModelListReason::TimedOut)
+    assert!(
+        slow_started.elapsed() < Duration::from_millis(750),
+        "concurrent same-profile requests stacked timeouts: {:?}",
+        slow_started.elapsed()
     );
+    for reply in [slow_reply.unwrap(), concurrent_reply.unwrap()] {
+        let (models, read_at, error) = reply;
+        assert_eq!(read_at, Some(t1));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "default");
+        assert_eq!(
+            error.as_ref().map(|e| e.reason),
+            Some(ModelListReason::TimedOut)
+        );
+    }
 
     // 4b. Cached read right after timeout returns the kept list + TimedOut immediately without
     // re-blocking on the slow Harness.
@@ -759,6 +885,22 @@ esac"#,
     let cached_recovered = model_list(&client, "claude", false, None);
     assert_eq!(cached_recovered.error, None);
     assert_eq!(cached_recovered.read_at, Some(t2));
+
+    // 6. A single slow `--version` timeout reports TimedOut on that call without sticking on a
+    // subsequent plain read once `--version` succeeds again.
+    fs::write(&version_mode_file, "slow").unwrap();
+    let version_timeout = model_list(&client, "claude", false, None);
+    assert_eq!(version_timeout.read_at, Some(t2));
+    assert_eq!(version_timeout.models.len(), 1);
+    assert_eq!(
+        version_timeout.error.as_ref().map(|e| e.reason),
+        Some(ModelListReason::TimedOut)
+    );
+    fs::write(&version_mode_file, "ok").unwrap();
+    let after_version_ok = model_list(&client, "claude", false, None);
+    assert_eq!(after_version_ok.read_at, Some(t2));
+    assert_eq!(after_version_ok.models.len(), 1);
+    assert_eq!(after_version_ok.error, None);
 }
 
 #[test]
@@ -1234,4 +1376,423 @@ echo ""
         (fp != prev_fp).then_some(fp)
     });
     assert!(!next_fp.contains("SUPER_SECRET_VALUE_ROTATED"));
+}
+
+#[test]
+fn claude_default_model_follows_args_env_and_settings_json() {
+    let home = Home::new();
+    let fake = fake_harness_bin();
+    let bare_home = home.root().join("claude-bare");
+    let settings_home = home.root().join("claude-settings");
+    let pinned_home = home.root().join("claude-pinned");
+    fs::create_dir_all(&bare_home).unwrap();
+    fs::create_dir_all(&settings_home).unwrap();
+    fs::create_dir_all(&pinned_home).unwrap();
+    fs::write(settings_home.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+    fs::write(
+        pinned_home.join("settings.json"),
+        r#"{"model":"claude-haiku-4-5-20251001"}"#,
+    )
+    .unwrap();
+
+    let scenario = home.root().join("claude-defaults.json");
+    fs::write(
+        &scenario,
+        serde_json::to_string_pretty(&json!({
+            "wire": "claude",
+            "claude_code_version": "2.1.348",
+            "model": "claude-opus-5-5",
+            "initialize": {
+                "models": [
+                    {
+                        "value": "default",
+                        "resolvedModel": "claude-opus-5-5",
+                        "displayName": "Default (recommended)",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "high"]
+                    },
+                    {
+                        "value": "sonnet",
+                        "resolvedModel": "claude-sonnet-5-5",
+                        "displayName": "Sonnet",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "high"]
+                    },
+                    {
+                        "value": "haiku",
+                        "resolvedModel": "claude-haiku-5-5",
+                        "displayName": "Haiku",
+                        "supportsEffort": true,
+                        "supportedEffortLevels": ["low", "high"]
+                    },
+                    {
+                        "value": "claude-haiku-4-5-20251001",
+                        "resolvedModel": "claude-haiku-4-5-20251001",
+                        "displayName": "Haiku 4.5"
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    install_script(
+        &home,
+        "claude",
+        &format!(
+            r#"exec "{fake}" --scenario "{scenario}" "$@""#,
+            fake = fake.display(),
+            scenario = scenario.display(),
+        ),
+    );
+
+    home.configure(&format!(
+        r#"
+[profiles.bare]
+harness = "claude"
+home = "{bare}"
+[profiles.bare.env]
+ANTHROPIC_MODEL = ""
+
+[profiles.from-args]
+harness = "claude"
+home = "{bare}"
+args = ["--model", "sonnet"]
+[profiles.from-args.env]
+ANTHROPIC_MODEL = ""
+
+[profiles.from-env]
+harness = "claude"
+home = "{bare}"
+[profiles.from-env.env]
+ANTHROPIC_MODEL = "haiku"
+
+[profiles.from-settings]
+harness = "claude"
+home = "{settings}"
+[profiles.from-settings.env]
+ANTHROPIC_MODEL = ""
+
+[profiles.from-pinned]
+harness = "claude"
+home = "{pinned}"
+[profiles.from-pinned.env]
+ANTHROPIC_MODEL = ""
+"#,
+        bare = bare_home.display(),
+        settings = settings_home.display(),
+        pinned = pinned_home.display(),
+    ));
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+
+    assert_eq!(
+        model_list(&client, "bare", false, None)
+            .default_model
+            .as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        model_list(&client, "from-args", false, None)
+            .default_model
+            .as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(
+        model_list(&client, "from-env", false, None)
+            .default_model
+            .as_deref(),
+        Some("haiku")
+    );
+    assert_eq!(
+        model_list(&client, "from-settings", false, None)
+            .default_model
+            .as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(
+        model_list(&client, "from-pinned", false, None)
+            .default_model
+            .as_deref(),
+        Some("claude-haiku-4-5-20251001")
+    );
+}
+
+#[test]
+fn sign_in_invalidation_survives_in_flight_reads_renames_and_crash_recovery() {
+    let home = Home::new();
+    let fake = fake_harness_bin();
+    let probe_started = home.root().join("probe-started");
+    let probe_release = home.root().join("probe-release");
+    let sign_in_started = home.root().join("sign-in-started");
+    let sign_in_release = home.root().join("sign-in-release");
+    let scenario_file = home.root().join("claude-scenario.json");
+    let write_scenario = |model_id: &str| {
+        fs::write(
+            &scenario_file,
+            serde_json::to_string_pretty(&json!({
+                "wire": "claude",
+                "claude_code_version": "2.1.348",
+                "model": model_id,
+                "initialize": {
+                    "models": [
+                        {
+                            "value": model_id,
+                            "resolvedModel": model_id,
+                            "displayName": model_id
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_scenario("m-first-signed-out");
+    // Start with the sign-in TUI exiting immediately; later we hold it open for the rename test.
+    fs::write(&sign_in_release, "go").unwrap();
+
+    install_script(
+        &home,
+        "claude",
+        &format!(
+            r#"case "$*" in
+  *--version*)
+    echo "2.1.348 (Claude Code)"
+    exit 0
+    ;;
+  *-p*)
+    # Snapshot the scenario BEFORE waiting so an in-flight probe returns the pre-sign-in list.
+    tmp_scenario=$(mktemp)
+    cp "{scenario}" "$tmp_scenario"
+    touch "{pstart}"
+    while [ ! -f "{prel}" ]; do sleep 0.02; done
+    "{fake}" --scenario "$tmp_scenario" "$@"
+    rc=$?
+    rm -f "$tmp_scenario"
+    exit $rc
+    ;;
+  *)
+    touch "{sstart}"
+    while [ ! -f "{srel}" ]; do sleep 0.02; done
+    exit 0
+    ;;
+esac"#,
+            scenario = scenario_file.display(),
+            pstart = probe_started.display(),
+            prel = probe_release.display(),
+            sstart = sign_in_started.display(),
+            srel = sign_in_release.display(),
+            fake = fake.display(),
+        ),
+    );
+
+    home.configure(
+        r#"
+[profiles.work]
+harness = "claude"
+"#,
+    );
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    // 1. First read in flight (no existing row in model_lists): sign-in completes mid-probe.
+    let req1 = client.request(RequestBody::ModelList {
+        profile: "work".to_owned(),
+        refresh: false,
+        thread_id: None,
+    });
+    wait_for("first probe started", || {
+        probe_started.exists().then_some(())
+    });
+    write_scenario("m-first-signed-in");
+    let sign_in1 = client.request(RequestBody::ProfileSignIn {
+        profile: "work".to_owned(),
+    });
+    let term1 = match outcome(&client, sign_in1) {
+        Outcome::Result(ResponseBody::ProfileSignInStarted { terminal_id }) => terminal_id,
+        other => panic!("expected ProfileSignInStarted, got {other:?}"),
+    };
+    wait_for_terminal_record(&client, index, &term1, false);
+    // Release the in-flight first probe: it returns the signed-out list, but must leave the row
+    // invalidated so the next plain read re-probes and gets the signed-in list.
+    fs::write(&probe_release, "go").unwrap();
+    let first_reply = match outcome(&client, req1) {
+        Outcome::Result(ResponseBody::ModelList { models, .. }) => models,
+        other => panic!("expected ModelList, got {other:?}"),
+    };
+    assert_eq!(first_reply[0].id, "m-first-signed-out");
+    let after_first_sign_in = model_list(&client, "work", false, None);
+    assert_eq!(after_first_sign_in.models[0].id, "m-first-signed-in");
+
+    // 2. Read in flight WITH an existing cached row: sign-in completes mid-probe.
+    let _ = fs::remove_file(&probe_started);
+    let _ = fs::remove_file(&probe_release);
+    write_scenario("m-second-pre-sign-in");
+    let req2 = client.request(RequestBody::ModelList {
+        profile: "work".to_owned(),
+        refresh: true,
+        thread_id: None,
+    });
+    wait_for("second probe started", || {
+        probe_started.exists().then_some(())
+    });
+    write_scenario("m-second-signed-in");
+    let sign_in2 = client.request(RequestBody::ProfileSignIn {
+        profile: "work".to_owned(),
+    });
+    let term2 = match outcome(&client, sign_in2) {
+        Outcome::Result(ResponseBody::ProfileSignInStarted { terminal_id }) => terminal_id,
+        other => panic!("expected ProfileSignInStarted, got {other:?}"),
+    };
+    wait_for_terminal_record(&client, index, &term2, false);
+    fs::write(&probe_release, "go").unwrap();
+    let second_reply = match outcome(&client, req2) {
+        Outcome::Result(ResponseBody::ModelList { models, .. }) => models,
+        other => panic!("expected ModelList, got {other:?}"),
+    };
+    assert_eq!(second_reply[0].id, "m-second-pre-sign-in");
+    let after_second_sign_in = model_list(&client, "work", false, None);
+    assert_eq!(after_second_sign_in.models[0].id, "m-second-signed-in");
+
+    // 2b. A post-sign-in request arriving while an earlier pre-sign-in failing probe still holds
+    // the profile gate must NOT receive that pre-sign-in failure via SharedProbeResult.
+    let fail_once = home.root().join("probe-fail-once");
+    fs::write(&fail_once, "1").unwrap();
+    install_script(
+        &home,
+        "claude",
+        &format!(
+            r#"case "$*" in
+  *--version*)
+    echo "2.1.348 (Claude Code)"
+    exit 0
+    ;;
+  *-p*)
+    tmp_scenario=$(mktemp)
+    cp "{scenario}" "$tmp_scenario"
+    touch "{pstart}"
+    while [ ! -f "{prel}" ]; do sleep 0.02; done
+    if [ -f "{fail_once}" ]; then
+      rm -f "{fail_once}"
+      rm -f "$tmp_scenario"
+      exit 1
+    fi
+    "{fake}" --scenario "$tmp_scenario" "$@"
+    rc=$?
+    rm -f "$tmp_scenario"
+    exit $rc
+    ;;
+  *)
+    touch "{sstart}"
+    while [ ! -f "{srel}" ]; do sleep 0.02; done
+    exit 0
+    ;;
+esac"#,
+            scenario = scenario_file.display(),
+            pstart = probe_started.display(),
+            prel = probe_release.display(),
+            fail_once = fail_once.display(),
+            sstart = sign_in_started.display(),
+            srel = sign_in_release.display(),
+            fake = fake.display(),
+        ),
+    );
+    let _ = fs::remove_file(&probe_started);
+    let _ = fs::remove_file(&probe_release);
+    let req_pre_fail = client.request(RequestBody::ModelList {
+        profile: "work".to_owned(),
+        refresh: true,
+        thread_id: None,
+    });
+    wait_for("pre-sign-in failing probe started", || {
+        probe_started.exists().then_some(())
+    });
+    write_scenario("m-post-fail-signed-in");
+    let sign_in_2b = client.request(RequestBody::ProfileSignIn {
+        profile: "work".to_owned(),
+    });
+    let term_2b = match outcome(&client, sign_in_2b) {
+        Outcome::Result(ResponseBody::ProfileSignInStarted { terminal_id }) => terminal_id,
+        other => panic!("expected ProfileSignInStarted, got {other:?}"),
+    };
+    wait_for_terminal_record(&client, index, &term_2b, false);
+    // Queue a plain post-sign-in request while req_pre_fail STILL holds the ProfileGate.
+    let req_post_waiter = client.request(RequestBody::ModelList {
+        profile: "work".to_owned(),
+        refresh: false,
+        thread_id: None,
+    });
+    // Wait briefly so req_post_waiter enters the ProfileGate, then release req_pre_fail (which fails).
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&probe_release, "go").unwrap();
+    let mut pre_fail_reply = None;
+    let mut post_waiter_reply = None;
+    while pre_fail_reply.is_none() || post_waiter_reply.is_none() {
+        match next_event(&client) {
+            ClientEvent::Response {
+                request_id,
+                outcome: Outcome::Result(ResponseBody::ModelList { error, .. }),
+            } if request_id == req_pre_fail => {
+                pre_fail_reply = Some(error.map(|e| e.reason));
+            }
+            ClientEvent::Response {
+                request_id,
+                outcome: Outcome::Result(ResponseBody::ModelList { models, error, .. }),
+            } if request_id == req_post_waiter => {
+                post_waiter_reply = Some((models, error.map(|e| e.reason)));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(pre_fail_reply.unwrap(), Some(ModelListReason::ReadFailed));
+    let (post_models, post_error) = post_waiter_reply.unwrap();
+    assert_eq!(post_error, None);
+    assert_eq!(post_models[0].id, "m-post-fail-signed-in");
+
+    // 3. Profile renamed while a sign-in Terminal is open: when the Terminal exits, the renamed
+    // profile is invalidated so its next plain read re-probes.
+    let _ = fs::remove_file(&sign_in_started);
+    let _ = fs::remove_file(&sign_in_release);
+    let sign_in3 = client.request(RequestBody::ProfileSignIn {
+        profile: "work".to_owned(),
+    });
+    let term3 = match outcome(&client, sign_in3) {
+        Outcome::Result(ResponseBody::ProfileSignInStarted { terminal_id }) => terminal_id,
+        other => panic!("expected ProfileSignInStarted, got {other:?}"),
+    };
+    wait_for("sign-in terminal running", || {
+        sign_in_started.exists().then_some(())
+    });
+    edit_settings(
+        &client,
+        vec![SettingsEdit::RenameProfile {
+            from: "work".to_owned(),
+            to: "renamed".to_owned(),
+        }],
+    );
+    write_scenario("m-after-rename-sign-in");
+    fs::write(&sign_in_release, "go").unwrap();
+    wait_for_terminal_record(&client, index, &term3, false);
+    let after_rename = model_list(&client, "renamed", false, None);
+    assert_eq!(after_rename.models[0].id, "m-after-rename-sign-in");
+
+    // 4. Crash while a sign-in Terminal was open: simulate an unclean crash leaving
+    // `active_sign_ins = 1` in SQLite, then restart Steady so startup recovery invalidates it.
+    drop(client);
+    drop(steady);
+    {
+        let db = Connection::open(home.paths().database()).unwrap();
+        db.execute(
+            "UPDATE model_lists SET active_sign_ins = 1, invalidated = 0 WHERE profile = 'renamed'",
+            [],
+        )
+        .unwrap();
+    }
+    write_scenario("m-after-crash-recovery");
+    let _restarted = home.start(steady_options(&home));
+    let (client2, _) = home.connect();
+    let after_crash = model_list(&client2, "renamed", false, None);
+    assert_eq!(after_crash.models[0].id, "m-after-crash-recovery");
 }

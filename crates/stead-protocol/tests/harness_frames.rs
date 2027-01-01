@@ -292,4 +292,48 @@ fn a_model_list_carries_models_flags_read_time_and_failure_reason() {
         serde_json::from_value::<ResponseBody>(empty_golden).unwrap(),
         empty
     );
+
+    let stale = ResponseBody::ModelList {
+        profile: "codex".to_owned(),
+        models: vec![ModelInfo {
+            id: "alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            description: None,
+            effort_levels: None,
+            default_effort: None,
+            hidden: false,
+            favorite: false,
+            custom: false,
+        }],
+        default_model: Some("alpha".to_owned()),
+        read_at: Some(read_at),
+        error: Some(Box::new(ModelListError {
+            reason: ModelListReason::Stale,
+            message: "settings changed since the last session".to_owned(),
+        })),
+    };
+    let stale_golden = json!({
+        "type": "model_list",
+        "profile": "codex",
+        "models": [
+            {
+                "id": "alpha",
+                "name": "Alpha",
+                "hidden": false,
+                "favorite": false,
+                "custom": false,
+            },
+        ],
+        "default_model": "alpha",
+        "read_at": "2026-01-01T00:00:00.000Z",
+        "error": {
+            "reason": "stale",
+            "message": "settings changed since the last session",
+        },
+    });
+    assert_eq!(serde_json::to_value(&stale).unwrap(), stale_golden);
+    assert_eq!(
+        serde_json::from_value::<ResponseBody>(stale_golden).unwrap(),
+        stale
+    );
 }

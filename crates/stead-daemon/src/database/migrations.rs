@@ -1069,8 +1069,8 @@ pub const MIGRATIONS: &[&str] = &[
     -- Cached model lists and effort levels per Harness profile (#767).
     CREATE TABLE model_lists (
         profile TEXT PRIMARY KEY,
-        -- The Harness id the cached list belongs to.
-        harness TEXT NOT NULL,
+        -- The Harness id the cached list belongs to, or empty when only sign-in state exists.
+        harness TEXT NOT NULL DEFAULT '',
         -- SHA-256 fingerprint of launch-affecting profile settings when `models` was read.
         fingerprint TEXT,
         -- Harness version string reported when `models` was read, if known.
@@ -1083,6 +1083,12 @@ pub const MIGRATIONS: &[&str] = &[
         read_at INTEGER,
         -- Sanitized `ModelListError` JSON from the latest failed read, if any.
         last_error TEXT,
+        -- Monotonically increasing counter incremented each time a sign-in invalidates this
+        -- profile, so an in-flight read cannot erase a sign-in that completed while it ran.
+        sign_in_generation INTEGER NOT NULL DEFAULT 0,
+        -- Number of sign-in Terminals currently open for this profile; non-zero on startup means
+        -- Steady crashed mid-sign-in and the profile must be invalidated during recovery.
+        active_sign_ins INTEGER NOT NULL DEFAULT 0,
         -- Set to 1 after a sign-in so the next `model_list` re-reads from the Harness while
         -- keeping the previous list if that read fails.
         invalidated INTEGER NOT NULL DEFAULT 0

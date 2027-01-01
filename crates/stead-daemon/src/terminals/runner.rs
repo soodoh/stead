@@ -184,7 +184,6 @@ pub(super) struct PendingRemoval {
     pub(super) holder_paths: HolderPaths,
     pub(super) exit_seq: Option<Seq>,
     pub(super) holder_gone: bool,
-    pub(super) sign_in_profile: Option<String>,
 }
 
 /// What a runner leaves to [`super::Terminals`] when it ends.
@@ -222,7 +221,7 @@ pub(super) struct RunnerInit {
     pub(super) input_file: Option<PathBuf>,
     pub(super) initial_views: Vec<AttachedView>,
     pub(super) detached_since: Option<Timestamp>,
-    pub(super) sign_in_profile: Option<String>,
+    pub(super) sign_in_profiles: super::SignInProfiles,
     pub(super) on_ended: Option<OnEnded>,
     pub(super) on_finish: OnFinish,
 }
@@ -280,7 +279,7 @@ pub(super) fn spawn_runner(
         publish_due: None,
         exit_retry: None,
         detached_since: init.detached_since,
-        sign_in_profile: init.sign_in_profile,
+        sign_in_profiles: init.sign_in_profiles,
         closing: None,
         on_ended: init.on_ended,
         on_finish: Some(init.on_finish),
@@ -424,7 +423,7 @@ struct PtyRunner {
     /// than the Terminal alone, which would leave its holder behind.
     exit_retry: Option<ExitRetry>,
     detached_since: Option<Timestamp>,
-    sign_in_profile: Option<String>,
+    sign_in_profiles: super::SignInProfiles,
     closing: Option<Closing>,
     on_ended: Option<OnEnded>,
     on_finish: Option<OnFinish>,
@@ -1233,7 +1232,6 @@ impl PtyRunner {
             holder_paths: self.holder_paths.clone(),
             exit_seq: self.exit_seq,
             holder_gone,
-            sign_in_profile: self.sign_in_profile.clone(),
         }
     }
 
@@ -1251,16 +1249,29 @@ impl PtyRunner {
         };
         let record = self.record.clone();
         let holder_id = self.holder_id.clone();
-        let sign_in_profile = self.sign_in_profile.clone();
+        let sign_in_profiles = Arc::clone(&self.sign_in_profiles);
+        let tid = self.record.id.clone();
         let requests: Vec<_> = closers.iter().map(|closer| closer.request).collect();
         let removed = self.context.database.write(move |tx| {
-            remove_terminal_if_present(tx, &record, &holder_id, now)?;
-            if let Some(profile) = &sign_in_profile {
-                crate::database::model_lists::invalidate(tx, profile)?;
+            let applied = remove_terminal_if_present(tx, &record, &holder_id, now)?;
+            if applied
+                && let Some(profile) = sign_in_profiles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&tid)
+                    .cloned()
+            {
+                let slug = super::current_sign_in_profile(&profile);
+                crate::database::model_lists::sign_in_ended(tx, &slug)?;
             }
             answer_closed(tx, requests)
         });
-        if let Err(error) = &removed {
+        if removed.is_ok() {
+            self.sign_in_profiles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.record.id);
+        } else if let Err(error) = &removed {
             tracing::warn!(terminal_id = %self.record.id, %error, "cannot remove a Terminal");
             closers.clear();
         }
@@ -1312,14 +1323,29 @@ impl PtyRunner {
         let ended = stop_pty_holder_socket(&self.holder_paths, self.exit_seq).is_ok();
         let now = (self.context.clock)();
         let id = self.record.id.clone();
-        let sign_in_profile = self.sign_in_profile.clone();
-        let _ = self.context.database.write(move |tx| {
+        let sign_in_profiles = Arc::clone(&self.sign_in_profiles);
+        let removed = self.context.database.write(move |tx| {
+            let had_record =
+                environment_index::get(tx, TERMINAL_RECORD_KIND, id.as_str())?.is_some();
             db_terminals::delete_index_record(tx, &id, now)?;
-            if let Some(profile) = &sign_in_profile {
-                crate::database::model_lists::invalidate(tx, profile)?;
+            if had_record
+                && let Some(profile) = sign_in_profiles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&id)
+                    .cloned()
+            {
+                let slug = super::current_sign_in_profile(&profile);
+                crate::database::model_lists::sign_in_ended(tx, &slug)?;
             }
             Ok(())
         });
+        if removed.is_ok() {
+            self.sign_in_profiles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.record.id);
+        }
         self.forget_holder(ended);
         self.fail_pending_views(unknown_terminal);
     }

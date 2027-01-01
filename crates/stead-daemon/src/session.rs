@@ -1147,11 +1147,13 @@ impl SteadyCore {
         }
         let current_profiles = self.profiles.current();
         let recorded = outcome.clone();
+        let terminals = Arc::clone(&self.terminals);
         self.database.write(move |tx| {
             if let Outcome::Result(_) = &recorded {
                 for (from, to) in &renamed {
                     threads::rename_profile(tx, from, to, &current_profiles, now)?;
                     crate::database::model_lists::rename_profile(tx, from, to)?;
+                    terminals.rename_sign_in_profile(from, to);
                 }
             }
             dedupe::record(tx, &key, now, &recorded)

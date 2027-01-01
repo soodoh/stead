@@ -820,6 +820,7 @@ fn record_session_models(
             models: &update.models,
             default_model: update.default_model.as_deref(),
             read_at: now,
+            expected_generation: None,
         },
     )
 }

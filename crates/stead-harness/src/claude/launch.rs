@@ -214,10 +214,12 @@ const MODELS_PROBE_FLAGS: &[&str] = &[
     "--strict-mcp-config",
 ];
 
-/// Request id sent for [`ProbeKind::Models`].
+/// Request ids sent for [`ProbeKind::Models`].
 const MODELS_REQUEST_ID: &str = "stead-models";
+const SETTINGS_REQUEST_ID: &str = "stead-settings";
 
-/// `claude --version` (needs no login) or `claude -p --safe-mode` for `initialize`'s `models`.
+/// `claude --version` (needs no login) or `claude -p --safe-mode` for `initialize`'s `models`
+/// and `get_settings`'s `applied.model`.
 pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
     let mut spec = base(&request.cwd, &request.profile)?;
     match request.probe {
@@ -237,10 +239,17 @@ pub(super) fn probe(request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchEr
 
 pub(super) fn probe_stdin(probe: ProbeKind) -> Vec<u8> {
     match probe {
-        ProbeKind::Models => jsonl::line(&wire::control_request(
-            MODELS_REQUEST_ID,
-            &json!({"subtype": "initialize"}),
-        )),
+        ProbeKind::Models => {
+            let mut bytes = jsonl::line(&wire::control_request(
+                MODELS_REQUEST_ID,
+                &json!({"subtype": "initialize"}),
+            ));
+            bytes.extend_from_slice(&jsonl::line(&wire::control_request(
+                SETTINGS_REQUEST_ID,
+                &json!({"subtype": "get_settings"}),
+            )));
+            bytes
+        }
         ProbeKind::Version | ProbeKind::Usage => Vec::new(),
     }
 }
@@ -274,6 +283,8 @@ struct ProbeInitializeResponse {
 #[derive(Deserialize)]
 struct ProbeModel {
     value: String,
+    #[serde(default, rename = "resolvedModel")]
+    resolved_model: Option<String>,
     #[serde(default, rename = "displayName")]
     display_name: Option<String>,
     #[serde(default)]
@@ -282,6 +293,18 @@ struct ProbeModel {
     supports_effort: Option<bool>,
     #[serde(default, rename = "supportedEffortLevels")]
     supported_effort_levels: Option<Vec<String>>,
+}
+
+/// Whitelisted `applied.model` field from Claude's `get_settings` response; all other user
+/// settings, sources, and environment values in that response are ignored.
+#[derive(Deserialize)]
+struct ProbeSettingsResponse {
+    applied: Option<ProbeAppliedSettings>,
+}
+
+#[derive(Deserialize)]
+struct ProbeAppliedSettings {
+    model: Option<String>,
 }
 
 fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
@@ -309,17 +332,41 @@ fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
         }
     }
 
-    let response = responses
-        .iter()
-        .position(|response| match response {
+    fn control_request_id(response: &wire::ControlResponse) -> &str {
+        match response {
             wire::ControlResponse::Success { request_id, .. }
-            | wire::ControlResponse::Error { request_id, .. } => request_id == MODELS_REQUEST_ID,
-        })
-        .map(|idx| responses.swap_remove(idx))
-        .or_else(|| responses.into_iter().next())
-        .ok_or_else(|| OutputError::Malformed("it has no initialize response".to_owned()))?;
+            | wire::ControlResponse::Error { request_id, .. } => request_id.as_str(),
+        }
+    }
 
-    let payload = match response {
+    let init_pos = responses
+        .iter()
+        .position(|response| control_request_id(response) == MODELS_REQUEST_ID)
+        .or_else(|| {
+            responses
+                .iter()
+                .position(|response| control_request_id(response) != SETTINGS_REQUEST_ID)
+        })
+        .ok_or_else(|| OutputError::Malformed("it has no initialize response".to_owned()))?;
+    let init_response = responses.remove(init_pos);
+
+    let applied_model = responses
+        .into_iter()
+        .find(|response| control_request_id(response) == SETTINGS_REQUEST_ID)
+        .and_then(|response| match response {
+            wire::ControlResponse::Success {
+                response: Some(payload),
+                ..
+            } => serde_json::from_value::<ProbeSettingsResponse>(payload)
+                .ok()
+                .and_then(|settings| settings.applied)
+                .and_then(|applied| applied.model)
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty()),
+            _ => None,
+        });
+
+    let payload = match init_response {
         wire::ControlResponse::Success { response, .. } => response
             .ok_or_else(|| OutputError::Malformed("initialize response is empty".to_owned()))?,
         wire::ControlResponse::Error { error, .. } => {
@@ -337,6 +384,7 @@ fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
         .ok_or_else(|| OutputError::Malformed("initialize response has no models".to_owned()))?;
 
     let mut models = Vec::with_capacity(raw_models.len());
+    let mut resolved_models: Vec<Option<String>> = Vec::with_capacity(raw_models.len());
     for entry in raw_models {
         let id = entry.value.trim().to_owned();
         if id.is_empty() {
@@ -359,6 +407,12 @@ fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
             (_, Some(levels)) => Some(levels),
             (Some(true), None) => None,
         };
+        let resolved = entry
+            .resolved_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         models.push(HarnessModel {
             id,
             name,
@@ -366,11 +420,26 @@ fn parse_models(stdout: &[u8]) -> Result<ProbeReport, OutputError> {
             effort_levels,
             default_effort: None,
         });
+        resolved_models.push(resolved);
     }
-    let default_model = models
-        .iter()
-        .any(|model| model.id == "default")
-        .then(|| "default".to_owned());
+    // Map `applied.model` to a listed id: prefer an exact `value` match (such as a pinned model
+    // id appended by Claude for the current model), otherwise match `resolvedModel` in Claude's
+    // list order (so when `"default"` and an alias share the same `resolvedModel`, `"default"` is
+    // chosen since `applied.model` carries only the resolved id).
+    let default_model = applied_model.as_deref().and_then(|applied| {
+        models
+            .iter()
+            .find(|model| model.id == applied)
+            .or_else(|| {
+                models
+                    .iter()
+                    .zip(resolved_models.iter())
+                    .find_map(|(model, resolved)| {
+                        (resolved.as_deref() == Some(applied)).then_some(model)
+                    })
+            })
+            .map(|model| model.id.clone())
+    });
     Ok(ProbeReport::Models {
         models,
         default_model,

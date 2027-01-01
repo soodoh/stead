@@ -1798,8 +1798,10 @@ pub enum ResponseBody {
         /// When the Harness's model list was last read, or omitted when Steady has none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read_at: Option<Timestamp>,
-        /// Set when Steady has no list (with `read_at` omitted) or when the latest read failed
-        /// (with `read_at` and `models` keeping the last list).
+        /// Set when Steady has no list (with `read_at` omitted), when the latest read failed
+        /// (with `read_at` and `models` keeping the last list), or when a generic ACP list
+        /// predates a settings change or sign-in (with `read_at` and `models` keeping the last
+        /// session's list).
         // Boxed, so that not every response is as large as this one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<Box<ModelListError>>,

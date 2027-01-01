@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -51,9 +51,114 @@ pub struct ModelLists {
     upgrader: Arc<Upgrader>,
     clock: Clock,
     timeout: Duration,
-    /// Per-profile lock serializing concurrent reads for the same profile while letting different
-    /// profiles probe in parallel.
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-profile gate serializing concurrent probes for the same profile and sharing a
+    /// completed read's result with waiters instead of queueing fresh timeouts behind a hung
+    /// Harness, while letting different profiles probe in parallel.
+    gates: Mutex<HashMap<String, Arc<ProfileGate>>>,
+}
+
+struct ProfileGate {
+    state: Mutex<GateState>,
+    done: Condvar,
+}
+
+impl ProfileGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            done: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GateState {
+    in_flight: bool,
+    completed: u64,
+    last_result: Option<SharedProbeResult>,
+}
+
+#[derive(Clone)]
+struct SharedProbeResult {
+    fingerprint: String,
+    sign_in_generation: i64,
+    probed: bool,
+    base_models: Vec<HarnessModel>,
+    default_model: Option<String>,
+    read_at: Option<stead_protocol::Timestamp>,
+    error: Option<ModelListError>,
+}
+
+struct GateGuard<'a> {
+    gate: &'a ProfileGate,
+    result: Option<SharedProbeResult>,
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.in_flight = false;
+        state.completed = state.completed.wrapping_add(1);
+        state.last_result = self.result.take();
+        self.gate.done.notify_all();
+    }
+}
+
+enum GateOutcome<'a> {
+    Run(GateGuard<'a>),
+    Shared(SharedProbeResult),
+    TimedOut,
+    Stopping,
+}
+
+fn acquire_or_share<'a>(
+    gate: &'a ProfileGate,
+    fingerprint: &str,
+    refresh: bool,
+    waiter_generation: i64,
+    waiter_active_sign_ins: i64,
+    deadline: Instant,
+    is_stopping: &dyn Fn() -> bool,
+) -> GateOutcome<'a> {
+    let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.in_flight {
+        state.in_flight = true;
+        return GateOutcome::Run(GateGuard { gate, result: None });
+    }
+    let mut waited_from = state.completed;
+    loop {
+        if is_stopping() {
+            return GateOutcome::Stopping;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return GateOutcome::TimedOut;
+        };
+        let wait = remaining.min(Duration::from_millis(50));
+        let (next, _) = gate
+            .done
+            .wait_timeout(state, wait)
+            .unwrap_or_else(PoisonError::into_inner);
+        state = next;
+        if state.completed != waited_from {
+            if let Some(shared) = &state.last_result
+                && shared.fingerprint == fingerprint
+                && (!refresh || shared.probed)
+                && shared.sign_in_generation >= waiter_generation
+                && (shared.probed || waiter_active_sign_ins == 0)
+            {
+                return GateOutcome::Shared(shared.clone());
+            }
+            if !state.in_flight {
+                state.in_flight = true;
+                return GateOutcome::Run(GateGuard { gate, result: None });
+            }
+            waited_from = state.completed;
+        }
+    }
 }
 
 impl ModelLists {
@@ -71,7 +176,7 @@ impl ModelLists {
             upgrader,
             clock,
             timeout,
-            locks: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -106,9 +211,6 @@ impl ModelLists {
             None => None,
         };
 
-        let lock = self.profile_lock(&profile.slug);
-        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-
         if !HarnessAdapter::supports_models_probe(profile.harness) {
             return self.list_from_session(&profiles, &profile, thread_model.as_deref());
         }
@@ -122,18 +224,18 @@ impl ModelLists {
         )
     }
 
-    fn profile_lock(&self, slug: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+    fn profile_gate(&self, slug: &str) -> Arc<ProfileGate> {
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(
-            locks
+            gates
                 .entry(slug.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                .or_insert_with(|| Arc::new(ProfileGate::new())),
         )
     }
 
     /// Generic ACP profiles never open a session just to list models; return whatever the last
-    /// live session reported for the profile's current launch settings, or `no_session_yet`
-    /// before any matching session has opened.
+    /// live session reported (keeping the list with `stale` if launch settings changed or a
+    /// sign-in happened since), or `no_session_yet` when no session has ever reported one.
     fn list_from_session(
         &self,
         profiles: &Profiles,
@@ -160,17 +262,42 @@ impl ModelLists {
         let fingerprint = probe_fingerprint(profile, &launch);
         if let Some(row) = cached
             && let Some(read_at) = row.read_at
-            && !row.invalidated
-            && row.fingerprint.as_deref() == Some(fingerprint.as_str())
         {
             let base = row.models.as_deref().unwrap_or(&[]);
+            let error = if row.active_sign_ins > 0 {
+                Some(ModelListError {
+                    reason: ModelListReason::Stale,
+                    message: format!(
+                        "`{}` is signing in; start a new Thread once sign-in finishes to read its models again",
+                        profile.slug
+                    ),
+                })
+            } else if row.invalidated {
+                Some(ModelListError {
+                    reason: ModelListReason::Stale,
+                    message: format!(
+                        "`{}` was signed in since its last session; start a Thread to read its models again",
+                        profile.slug
+                    ),
+                })
+            } else if row.fingerprint.as_deref() != Some(fingerprint.as_str()) {
+                Some(ModelListError {
+                    reason: ModelListReason::Stale,
+                    message: format!(
+                        "settings for `{}` changed since its last session; start a Thread to read its models again",
+                        profile.slug
+                    ),
+                })
+            } else {
+                None
+            };
             return Ok(model_list_response(
                 profile,
                 base,
                 row.default_model,
                 Some(read_at),
                 thread_model,
-                None,
+                error,
             ));
         }
 
@@ -200,14 +327,13 @@ impl ModelLists {
         thread_model: Option<&str>,
         is_stopping: &dyn Fn() -> bool,
     ) -> rusqlite::Result<Outcome> {
-        let cached = self
-            .database
-            .read(|conn| db_model_lists::get(conn, &profile.slug))?
-            .filter(|row| row.harness == profile.harness.id);
-
         let launch = match resolve_profile_launch(profiles, profile) {
             Ok(launch) => launch,
             Err(error) => {
+                let cached = self
+                    .database
+                    .read(|conn| db_model_lists::get(conn, &profile.slug))?
+                    .filter(|row| row.harness == profile.harness.id);
                 return Ok(cached_response(
                     profile,
                     cached.as_ref(),
@@ -218,26 +344,106 @@ impl ModelLists {
         };
 
         let fingerprint = probe_fingerprint(profile, &launch);
+        // Start the deadline before waiting on the per-profile gate so concurrent requests never
+        // stack multiple timeouts behind a hung Harness. Capture the current sign-in generation so
+        // a request arriving after sign-in never shares an older pre-sign-in probe's result.
         let deadline = Instant::now() + self.timeout;
+        let waiter_row = self
+            .database
+            .read(|conn| db_model_lists::get(conn, &profile.slug))?;
+        let waiter_generation = waiter_row.as_ref().map_or(0, |row| row.sign_in_generation);
+        let waiter_active_sign_ins = waiter_row.as_ref().map_or(0, |row| row.active_sign_ins);
+        let gate = self.profile_gate(&profile.slug);
+        let mut guard = match acquire_or_share(
+            &gate,
+            &fingerprint,
+            refresh,
+            waiter_generation,
+            waiter_active_sign_ins,
+            deadline,
+            is_stopping,
+        ) {
+            GateOutcome::Run(guard) => guard,
+            GateOutcome::Shared(shared) => {
+                return Ok(model_list_response(
+                    profile,
+                    &shared.base_models,
+                    shared.default_model,
+                    shared.read_at,
+                    thread_model,
+                    shared.error,
+                ));
+            }
+            GateOutcome::TimedOut => {
+                let cached = self
+                    .database
+                    .read(|conn| db_model_lists::get(conn, &profile.slug))?
+                    .filter(|row| row.harness == profile.harness.id);
+                return Ok(cached_response(
+                    profile,
+                    cached.as_ref(),
+                    thread_model,
+                    Some(timed_out_error()),
+                ));
+            }
+            GateOutcome::Stopping => {
+                let cached = self
+                    .database
+                    .read(|conn| db_model_lists::get(conn, &profile.slug))?
+                    .filter(|row| row.harness == profile.harness.id);
+                return Ok(cached_response(
+                    profile,
+                    cached.as_ref(),
+                    thread_model,
+                    Some(stopping_error()),
+                ));
+            }
+        };
+
+        let pre_version_row = self
+            .database
+            .read(|conn| db_model_lists::get(conn, &profile.slug))?;
+        let pre_version_generation = pre_version_row
+            .as_ref()
+            .map_or(0, |row| row.sign_in_generation);
         let cwd = profiles.user_home();
         let adapter = HarnessAdapter::without_session(profile.harness);
 
         let current_version =
-            match self.probe_version(&adapter, profile, &launch, &cwd, deadline, is_stopping) {
+            match self.probe_version(&adapter, &launch, &cwd, deadline, is_stopping) {
                 VersionCheckResult::Version(version) => version,
                 VersionCheckResult::TimedOut => {
-                    let same_context = cached.as_ref().is_some_and(|row| {
-                        row.fingerprint.as_deref() == Some(fingerprint.as_str())
+                    let error = timed_out_error();
+                    let latest_row = self
+                        .database
+                        .read(|conn| db_model_lists::get(conn, &profile.slug))?;
+                    let still_current = latest_row.as_ref().is_none_or(|row| {
+                        row.sign_in_generation == pre_version_generation && row.active_sign_ins == 0
                     });
-                    return self.record_and_return_failure(
+                    let cached = latest_row.filter(|row| row.harness == profile.harness.id);
+                    let (base_models, default_model, read_at) = cached_fields(cached.as_ref());
+                    if still_current {
+                        guard.result = Some(SharedProbeResult {
+                            fingerprint,
+                            sign_in_generation: pre_version_generation,
+                            probed: true,
+                            base_models: base_models.to_vec(),
+                            default_model: default_model.clone(),
+                            read_at,
+                            error: Some(error.clone()),
+                        });
+                    }
+                    return Ok(model_list_response(
                         profile,
-                        cached.as_ref(),
-                        same_context,
+                        base_models,
+                        default_model,
+                        read_at,
                         thread_model,
-                        timed_out_error(),
-                    );
+                        Some(error),
+                    ));
                 }
                 VersionCheckResult::Stopping => {
+                    let cached = pre_version_row.filter(|row| row.harness == profile.harness.id);
                     return Ok(cached_response(
                         profile,
                         cached.as_ref(),
@@ -247,20 +453,38 @@ impl ModelLists {
                 }
             };
 
+        // Re-read the row after `probe_version` so any sign-in that started or finished during the
+        // version check immediately invalidates the cache and updates `captured_generation` before
+        // `probe_models` runs.
+        let raw_cached = self
+            .database
+            .read(|conn| db_model_lists::get(conn, &profile.slug))?;
+        let captured_generation = raw_cached.as_ref().map_or(0, |row| row.sign_in_generation);
+        let cached = raw_cached.filter(|row| row.harness == profile.harness.id);
+
         let same_context = cached.as_ref().is_some_and(|row| {
             row.fingerprint.as_deref() == Some(fingerprint.as_str())
                 && row.harness_version == current_version
         });
         let cache_fresh = !refresh
             && same_context
-            && cached
-                .as_ref()
-                .is_some_and(|row| row.read_at.is_some() && !row.invalidated);
+            && cached.as_ref().is_some_and(|row| {
+                row.read_at.is_some() && !row.invalidated && row.active_sign_ins == 0
+            });
         if cache_fresh && let Some(row) = cached {
-            let base = row.models.as_deref().unwrap_or(&[]);
+            let base = row.models.unwrap_or_default();
+            guard.result = Some(SharedProbeResult {
+                fingerprint,
+                sign_in_generation: captured_generation,
+                probed: false,
+                base_models: base.clone(),
+                default_model: row.default_model.clone(),
+                read_at: row.read_at,
+                error: row.last_error.clone(),
+            });
             return Ok(model_list_response(
                 profile,
-                base,
+                &base,
                 row.default_model,
                 row.read_at,
                 thread_model,
@@ -268,7 +492,7 @@ impl ModelLists {
             ));
         }
 
-        match self.probe_models(&adapter, profile, &launch, &cwd, deadline, is_stopping) {
+        match self.probe_models(&adapter, &launch, &cwd, deadline, is_stopping) {
             Ok((harness_models, default_model)) => {
                 let read_at = (self.clock)();
                 let slug = profile.slug.clone();
@@ -277,7 +501,7 @@ impl ModelLists {
                 let stored_default = default_model.clone();
                 let stored_fp = fingerprint.clone();
                 let stored_ver = current_version.clone();
-                self.database.write(move |tx| {
+                let fresh = self.database.write(move |tx| {
                     db_model_lists::record_success(
                         tx,
                         &ModelListSnapshot {
@@ -288,6 +512,7 @@ impl ModelLists {
                             models: &stored_models,
                             default_model: stored_default.as_deref(),
                             read_at,
+                            expected_generation: Some(captured_generation),
                         },
                     )
                 })?;
@@ -297,6 +522,17 @@ impl ModelLists {
                     count = harness_models.len(),
                     "read Harness model list"
                 );
+                if fresh {
+                    guard.result = Some(SharedProbeResult {
+                        fingerprint,
+                        sign_in_generation: captured_generation,
+                        probed: true,
+                        base_models: harness_models.clone(),
+                        default_model: default_model.clone(),
+                        read_at: Some(read_at),
+                        error: None,
+                    });
+                }
                 Ok(model_list_response(
                     profile,
                     &harness_models,
@@ -319,13 +555,32 @@ impl ModelLists {
                     reason = ?error.reason,
                     "failed to read Harness model list"
                 );
-                self.record_and_return_failure(
+                let outcome = self.record_and_return_failure(
                     profile,
                     cached.as_ref(),
                     same_context,
                     thread_model,
-                    error,
-                )
+                    error.clone(),
+                )?;
+                let still_current = self
+                    .database
+                    .read(|conn| db_model_lists::get(conn, &profile.slug))?
+                    .is_none_or(|row| {
+                        row.sign_in_generation == captured_generation && row.active_sign_ins == 0
+                    });
+                if still_current {
+                    let (base_models, default_model, read_at) = cached_fields(cached.as_ref());
+                    guard.result = Some(SharedProbeResult {
+                        fingerprint,
+                        sign_in_generation: captured_generation,
+                        probed: true,
+                        base_models: base_models.to_vec(),
+                        default_model,
+                        read_at,
+                        error: Some(error),
+                    });
+                }
+                Ok(outcome)
             }
         }
     }
@@ -350,16 +605,12 @@ impl ModelLists {
     fn probe_version(
         &self,
         adapter: &HarnessAdapter,
-        profile: &HarnessProfile,
         launch: &LaunchProfile,
         cwd: &Path,
         deadline: Instant,
         is_stopping: &dyn Fn() -> bool,
     ) -> VersionCheckResult {
-        let mut version_profile = launch.clone();
-        version_profile
-            .extra_args
-            .clone_from(&profile.settings.args);
+        let version_profile = launch.clone();
         let home_dir = version_profile.home_dir.clone();
         let request = ProbeLaunchRequest {
             cwd: cwd.to_path_buf(),
@@ -398,14 +649,12 @@ impl ModelLists {
     fn probe_models(
         &self,
         adapter: &HarnessAdapter,
-        profile: &HarnessProfile,
         launch: &LaunchProfile,
         cwd: &Path,
         deadline: Instant,
         is_stopping: &dyn Fn() -> bool,
     ) -> Result<(Vec<HarnessModel>, Option<String>), ProbeFailure> {
-        let mut models_profile = launch.clone();
-        models_profile.extra_args.clone_from(&profile.settings.args);
+        let models_profile = launch.clone();
         let home_dir = models_profile.home_dir.clone();
         let request = ProbeLaunchRequest {
             cwd: cwd.to_path_buf(),
@@ -525,20 +774,30 @@ fn model_list_response(
     })
 }
 
-fn cached_response(
-    profile: &HarnessProfile,
+fn cached_fields(
     cached: Option<&StoredModelList>,
-    thread_model: Option<&str>,
-    error: Option<ModelListError>,
-) -> Outcome {
-    let (base_models, default_model, read_at) = match cached {
+) -> (
+    &[HarnessModel],
+    Option<String>,
+    Option<stead_protocol::Timestamp>,
+) {
+    match cached {
         Some(row) if row.read_at.is_some() => (
             row.models.as_deref().unwrap_or(&[]),
             row.default_model.clone(),
             row.read_at,
         ),
         _ => (&[][..], None, None),
-    };
+    }
+}
+
+fn cached_response(
+    profile: &HarnessProfile,
+    cached: Option<&StoredModelList>,
+    thread_model: Option<&str>,
+    error: Option<ModelListError>,
+) -> Outcome {
+    let (base_models, default_model, read_at) = cached_fields(cached);
     model_list_response(
         profile,
         base_models,

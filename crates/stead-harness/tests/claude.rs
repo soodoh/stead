@@ -207,10 +207,19 @@ fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initi
     );
 
     let stdin = adapter().probe_stdin(ProbeKind::Models);
-    let stdin_json: Value = serde_json::from_slice(&stdin).unwrap();
-    assert_eq!(stdin_json["type"], "control_request");
-    assert_eq!(stdin_json["request"]["subtype"], "initialize");
+    let stdin_lines: Vec<Value> = String::from_utf8(stdin)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(stdin_lines.len(), 2);
+    assert_eq!(stdin_lines[0]["type"], "control_request");
+    assert_eq!(stdin_lines[0]["request"]["subtype"], "initialize");
+    assert_eq!(stdin_lines[1]["type"], "control_request");
+    assert_eq!(stdin_lines[1]["request"]["subtype"], "get_settings");
 
+    // Without a `get_settings` answer, Claude's real default is unknown so `default_model` is
+    // `None` rather than guessing `"default"`.
     let recorded = include_bytes!("../fixtures/claude/2.1.348/models.json");
     let ProbeReport::Models {
         models,
@@ -219,7 +228,7 @@ fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initi
     else {
         panic!("expected Models probe report");
     };
-    assert_eq!(default_model.as_deref(), Some("default"));
+    assert_eq!(default_model, None);
     assert_eq!(models.len(), 6);
     assert_eq!(
         models[0],
@@ -245,12 +254,56 @@ fn the_models_probe_runs_in_safe_mode_without_sessions_and_parses_recorded_initi
     assert_eq!(models[5].name, "Haiku 4.5");
     assert_eq!(models[5].effort_levels, Some(Vec::new()));
 
-    // Unauthenticated Claude writes `system/ui_invalidate` before `control_response`.
+    // With `get_settings` returning `applied.model`, map through exact id or `resolvedModel`.
     let compact: Value = serde_json::from_slice(recorded).unwrap();
-    let with_noise = format!("{{\"type\":\"system\",\"subtype\":\"ui_invalidate\"}}\n{compact}\n");
+    let with_settings = |applied_model: &str| {
+        let settings = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "stead-settings",
+                "response": {
+                    "effective": {"apiKeyHelper": "SECRET_MUST_BE_IGNORED"},
+                    "applied": {"model": applied_model}
+                }
+            }
+        });
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_invalidate\"}}\n{compact}\n{settings}\n")
+    };
+    // Bare profile (no model configured): applied.model resolves to Opus 5.5 -> `"default"`.
     assert!(matches!(
-        adapter().parse_probe(ProbeKind::Models, with_noise.as_bytes()),
-        Ok(ProbeReport::Models { models, .. }) if models.len() == 6
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-opus-5-5").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("default")
+    ));
+    // Profile with `--model sonnet`, `ANTHROPIC_MODEL=sonnet`, or `settings.json` `"model": "sonnet"`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-sonnet-5-5").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("sonnet")
+    ));
+    // Profile pinned to an exact model id listed in `initialize.models`.
+    assert!(matches!(
+        adapter().parse_probe(
+            ProbeKind::Models,
+            with_settings("claude-haiku-4-5-20251001").as_bytes()
+        ),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.as_deref() == Some("claude-haiku-4-5-20251001")
+    ));
+    // Unlisted `applied.model` or failed `get_settings` falls back to `default_model: None`.
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, with_settings("claude-unknown-9").as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.is_none()
+    ));
+    let failed_settings = format!(
+        "{compact}\n{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"stead-settings\",\"error\":\"denied\"}}}}\n"
+    );
+    assert!(matches!(
+        adapter().parse_probe(ProbeKind::Models, failed_settings.as_bytes()),
+        Ok(ProbeReport::Models { models, default_model })
+            if models.len() == 6 && default_model.is_none()
     ));
 
     let failed = br#"{"type":"control_response","response":{"subtype":"error","request_id":"stead-models","error":"not allowed"}}"#;
