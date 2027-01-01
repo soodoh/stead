@@ -5286,6 +5286,28 @@ impl AgyAdapter {
         self
     }
 
+    /// Configures Stead's fixed instructions text for this process (`_meta.antigravity.systemPrompt.append`
+    /// when advertised, or prompt-borne fallback otherwise).
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.inner = self.inner.with_instructions(instructions);
+        self
+    }
+
+    /// Seeds prompt-borne instructions already delivered in an earlier process of this session
+    /// (used only when agy does not advertise `_meta.antigravity.systemPrompt.append`).
+    #[must_use]
+    pub fn with_prompt_instructions_delivered(
+        mut self,
+        fingerprint: impl Into<String>,
+        message_id: Option<String>,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_prompt_instructions_delivered(fingerprint, message_id);
+        self
+    }
+
     /// Seeds per-conversation step anchors when resuming a session in a new process so
     /// [`poll_child_work`](Self::poll_child_work) only reads events newer than what Steady
     /// already recorded.
@@ -6829,8 +6851,14 @@ fn sent_prompt(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let blocks = message["params"]["prompt"].as_array()?;
-    let blocks = blocks.iter().filter_map(|block| block["text"].as_str());
-    Some(prompt_text(blocks))
+    let mut content: Vec<ContentBlock> = blocks
+        .iter()
+        .filter_map(|block| block["text"].as_str().map(ContentBlock::text))
+        .collect();
+    // Strip any prompt-borne `<stead_instructions>` block so `LiveStep.prompt` matches the
+    // stripped `UserMessage` returned by `AgyReader`.
+    crate::instructions::strip_prompt_block(&mut content);
+    Some(user_message_prompt(&content))
 }
 
 /// A prompt's text blocks as one, to compare what was sent with what the transcript holds.
@@ -7247,4 +7275,28 @@ fn take_count(counts: &mut BTreeMap<NativeSessionId, usize>, id: &NativeSessionI
         counts.remove(id);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_prompt_strips_trailing_stead_instructions_block() {
+        let wrapped = crate::instructions::wrap_prompt_block(&crate::instructions::build());
+        let wire = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "s1",
+                "prompt": [
+                    { "type": "text", "text": "Look at this" },
+                    { "type": "text", "text": wrapped },
+                ]
+            }
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        assert_eq!(sent_prompt(&bytes).as_deref(), Some("Look at this"));
+    }
 }

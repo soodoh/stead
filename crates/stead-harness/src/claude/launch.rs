@@ -53,12 +53,30 @@ pub(super) fn headless(
     own_id: &NativeSessionId,
     fork_origin: Option<&NativeSessionId>,
     pending_rewind: Option<&Anchor>,
+    disable_system_prompt_snapshot: bool,
     request: &HeadlessLaunchRequest,
 ) -> Result<LaunchSpec, LaunchError> {
     check_session_uuid(own_id)?;
-    let session_args = session_args(own_id, fork_origin, pending_rewind, &request.session)?;
+    let session_args = session_args(
+        own_id,
+        fork_origin,
+        pending_rewind,
+        disable_system_prompt_snapshot,
+        &request.session,
+    )?;
 
     let mut spec = base(&request.cwd, &request.profile)?;
+    let stead_instructions = request
+        .instructions
+        .as_deref()
+        .filter(|text| !text.is_empty());
+    let merged_append_prompt = if let Some(stead) = stead_instructions {
+        let (kept_args, profile_prompt) = split_append_system_prompt(&spec.args);
+        spec.args = kept_args;
+        combine_append_system_prompt(profile_prompt.as_deref(), Some(stead))
+    } else {
+        None
+    };
     // Claude lets the last repeated flag win, so a profile can't change the wire or the level.
     spec.args.extend(WIRE_FLAGS.iter().map(ToString::to_string));
     let mode = modes::name(request.access_level);
@@ -72,11 +90,69 @@ pub(super) fn headless(
     if let Some(mcp) = &request.mcp_server {
         append_mcp_args(&mut spec.args, mcp)?;
     }
+    if let Some(prompt) = merged_append_prompt {
+        spec.args
+            .extend(["--append-system-prompt".to_owned(), prompt]);
+    }
     spec.args.extend(session_args);
     // The question model holds Markdown, so a profile can't ask for another format.
     let (name, format) = QUESTION_PREVIEWS;
     spec.env.insert(name.to_owned(), format.to_owned());
     Ok(spec)
+}
+
+/// Removes `--append-system-prompt X` and `--append-system-prompt=X` flags from `extra_args`
+/// (stopping at `--` and leaving `--append-system-prompt-file` untouched), returning the
+/// remaining arguments and the last `--append-system-prompt` value if any.
+fn split_append_system_prompt(extra_args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut kept = Vec::with_capacity(extra_args.len());
+    let mut profile_prompt: Option<String> = None;
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        if arg == "--" {
+            kept.extend_from_slice(&extra_args[i..]);
+            break;
+        }
+        if arg == "--append-system-prompt" {
+            if let Some(value) = extra_args.get(i + 1) {
+                profile_prompt = Some(value.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix("--append-system-prompt=") {
+            profile_prompt = Some(value.to_owned());
+            i += 1;
+            continue;
+        }
+        kept.push(arg.clone());
+        i += 1;
+    }
+    (kept, profile_prompt)
+}
+
+fn combine_append_system_prompt(profile: Option<&str>, stead: Option<&str>) -> Option<String> {
+    let profile = profile.filter(|text| !text.is_empty());
+    let stead = stead.filter(|text| !text.is_empty());
+    match (profile, stead) {
+        (Some(profile), Some(stead)) => Some(format!("{profile}\n\n{stead}")),
+        (Some(profile), None) => Some(profile.to_owned()),
+        (None, Some(stead)) => Some(stead.to_owned()),
+        (None, None) => None,
+    }
+}
+
+/// The effective `--append-system-prompt` text Claude receives for a profile's `extra_args` and
+/// optional Stead `instructions`.
+///
+/// Mirrors Claude's rule that only the last `--append-system-prompt` wins and puts the profile's
+/// text first and Stead's after it. Leaves `--append-system-prompt-file` untouched.
+pub fn effective_append_system_prompt(
+    extra_args: &[String],
+    instructions: Option<&str>,
+) -> Option<String> {
+    let (_, profile_prompt) = split_append_system_prompt(extra_args);
+    combine_append_system_prompt(profile_prompt.as_deref(), instructions)
 }
 
 /// Appends additive `--mcp-config` (never `--strict-mcp-config`) and per-tool `--allowedTools`
@@ -152,6 +228,7 @@ fn session_args(
     own_id: &NativeSessionId,
     fork_origin: Option<&NativeSessionId>,
     pending_rewind: Option<&Anchor>,
+    disable_system_prompt_snapshot: bool,
     session: &HeadlessSession,
 ) -> Result<Vec<String>, LaunchError> {
     match session {
@@ -180,6 +257,9 @@ fn session_args(
             if let Some(anchor) = pending_rewind {
                 check_claude_anchor(anchor, "native Rewind")?;
                 args.extend(["--resume-session-at".to_owned(), anchor.value.clone()]);
+            }
+            if disable_system_prompt_snapshot {
+                args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
             }
             Ok(args)
         }
@@ -221,6 +301,9 @@ fn session_args(
                 args.extend(["--resume-session-at".to_owned(), anchor.value.clone()]);
             }
             args.extend(["--session-id".to_owned(), own_id.to_string()]);
+            if disable_system_prompt_snapshot {
+                args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
+            }
             Ok(args)
         }
     }

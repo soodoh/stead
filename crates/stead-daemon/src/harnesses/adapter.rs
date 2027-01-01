@@ -14,10 +14,10 @@ use stead_harness::launch::{
 use stead_harness::reader::ReaderError;
 use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
-    AcpAdapter, Adapter, AdapterOutput, Anchor, Attachment, BackgroundWorkId, Capabilities,
-    ClaudeAdapter, ClockTick, Command, CommandId, DeclaredModelOptions, Event, LaunchError,
-    LaunchSettings, LaunchSpec, McpServerSpec, NativeSessionId, OutputError, OutputStream,
-    PiAdapter, StateBlob, StateError, SubagentScope, TestedVersionRange,
+    AcpAdapter, Adapter, AdapterOutput, Anchor, AnchorKind, Attachment, BackgroundWorkId,
+    Capabilities, ClaudeAdapter, ClockTick, Command, CommandId, DeclaredModelOptions, Event,
+    LaunchError, LaunchSettings, LaunchSpec, McpServerSpec, NativeSessionId, OutputError,
+    OutputStream, PiAdapter, StateBlob, StateError, SubagentScope, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -234,6 +234,50 @@ impl HarnessAdapter {
             Self::Agy(adapter) => Self::Agy(Box::new(adapter.with_mcp_server(mcp_server))),
             #[cfg(feature = "test-support")]
             Self::Fake(adapter) => Self::Fake(adapter),
+        }
+    }
+
+    /// Configures Stead's fixed instructions text on ACP/agy adapters (Claude and pi read
+    /// `HeadlessLaunchRequest::instructions`).
+    #[must_use]
+    pub fn with_instructions(self, instructions: impl Into<String>) -> Self {
+        match self {
+            Self::Acp(adapter) => Self::Acp(Box::new(adapter.with_instructions(instructions))),
+            Self::Agy(adapter) => Self::Agy(Box::new(adapter.with_instructions(instructions))),
+            other => other,
+        }
+    }
+
+    /// Seeds prompt-borne instructions already delivered in an earlier process of an ACP/agy
+    /// session that lacks native `Capability::SystemPrompt`.
+    #[must_use]
+    pub fn with_prompt_instructions_delivered(
+        self,
+        fingerprint: impl Into<String>,
+        anchor: Option<Anchor>,
+    ) -> Self {
+        let message_id = anchor
+            .and_then(|anchor| (anchor.kind == AnchorKind::AcpMessageId).then_some(anchor.value));
+        match self {
+            Self::Acp(adapter) => Self::Acp(Box::new(
+                adapter.with_prompt_instructions_delivered(fingerprint, message_id),
+            )),
+            Self::Agy(adapter) => Self::Agy(Box::new(
+                adapter.with_prompt_instructions_delivered(fingerprint, message_id),
+            )),
+            other => other,
+        }
+    }
+
+    /// Passes `--system-prompt-snapshot off` on a resumed or forked Claude launch so Claude uses
+    /// this launch's `--append-system-prompt` instead of the session's recorded snapshot.
+    #[must_use]
+    pub fn without_system_prompt_snapshot(self) -> Self {
+        match self {
+            Self::Claude(adapter) => {
+                Self::Claude(Box::new(adapter.without_system_prompt_snapshot()))
+            }
+            other => other,
         }
     }
 

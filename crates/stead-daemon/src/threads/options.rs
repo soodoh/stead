@@ -843,6 +843,9 @@ mod tests {
             pending_rewind: None,
             fork_anchor_limit: None,
             stead_mcp: crate::database::harness_sessions::SteadMcpState::Unknown,
+            instructions_fingerprint: None,
+            instructions_compacted_at_seq: None,
+            prompt_instructions: None,
             process: None,
         }
     }

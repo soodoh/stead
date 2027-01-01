@@ -11,11 +11,13 @@ mod pi;
 mod scenario;
 
 pub use cli::{
-    CliOptions, ConfigError, DEFAULT_SESSION_ID, ENV_SCENARIO_JSON, ENV_SCENARIO_PATH,
-    ENV_STDIN_LOG, SessionFlag,
+    CliOptions, ConfigError, DEFAULT_SESSION_ID, ENV_LAUNCH_LOG, ENV_SCENARIO_JSON,
+    ENV_SCENARIO_PATH, ENV_STDIN_LOG, SessionFlag,
 };
 pub use engine::{RunError, run};
-pub use log::{StdinFrameKind, StdinLogEntry, read_stdin_log};
+pub use log::{
+    LaunchLogEntry, StdinFrameKind, StdinLogEntry, read_launch_log, read_stdin_log, record_launch,
+};
 pub use scenario::{
     AcpConfigSpec, Action, ApprovalSpec, BurstSpec, DEFAULT_ACP_VERSION, DEFAULT_CLAUDE_MODEL,
     DEFAULT_CLAUDE_VERSION, DEFAULT_PI_MODEL, DEFAULT_PI_PROVIDER, DEFAULT_PI_VERSION, DialogSpec,

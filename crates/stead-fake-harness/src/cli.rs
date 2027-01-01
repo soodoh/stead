@@ -17,6 +17,9 @@ pub const ENV_SCENARIO_JSON: &str = "STEAD_FAKE_HARNESS_SCENARIO_JSON";
 /// Environment variable overriding the output path of the stdin frame log.
 pub const ENV_STDIN_LOG: &str = "STEAD_FAKE_HARNESS_STDIN_LOG";
 
+/// Environment variable overriding the output path of the launch record log.
+pub const ENV_LAUNCH_LOG: &str = "STEAD_FAKE_HARNESS_LAUNCH_LOG";
+
 /// Default fallback session id when neither CLI flags nor the scenario supply one.
 pub const DEFAULT_SESSION_ID: &str = "00000000-0000-4000-8000-000000000000";
 
@@ -97,6 +100,18 @@ pub struct CliOptions {
     pub scenario_json: Option<String>,
     /// Explicit stdin log file path from `--stdin-log`.
     pub stdin_log: Option<PathBuf>,
+    /// Explicit launch log file path from `--launch-log`.
+    pub launch_log: Option<PathBuf>,
+    /// Exact raw command-line arguments passed to the process (excluding `argv[0]`).
+    pub raw_args: Vec<String>,
+    /// Values passed via `--append-system-prompt` in CLI order.
+    pub append_system_prompt: Vec<String>,
+    /// Values passed via `--append-system-prompt-file` in CLI order.
+    pub append_system_prompt_files: Vec<String>,
+    /// Value passed via `--system-prompt-snapshot`.
+    pub system_prompt_snapshot: Option<String>,
+    /// Value passed via `--stead-instructions` for Stead's pi extension.
+    pub stead_instructions: Option<String>,
 }
 
 /// Error returned when parsing CLI flags or loading a [`Scenario`].
@@ -151,7 +166,10 @@ impl CliOptions {
         S: AsRef<str>,
     {
         let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-        let mut opts = Self::default();
+        let mut opts = Self {
+            raw_args: args.clone(),
+            ..Self::default()
+        };
         let mut new_session_id: Option<String> = None;
         let mut resume_session_id: Option<String> = None;
 
@@ -183,6 +201,16 @@ impl CliOptions {
                 opts.scenario_json = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--stdin-log")? {
                 opts.stdin_log = Some(PathBuf::from(val));
+            } else if let Some(val) = take_opt(&args, &mut i, "--launch-log")? {
+                opts.launch_log = Some(PathBuf::from(val));
+            } else if let Some(val) = take_opt(&args, &mut i, "--append-system-prompt")? {
+                opts.append_system_prompt.push(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--append-system-prompt-file")? {
+                opts.append_system_prompt_files.push(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--system-prompt-snapshot")? {
+                opts.system_prompt_snapshot = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--stead-instructions")? {
+                opts.stead_instructions = Some(val);
             } else if arg == "--" {
                 let rest = &args[i + 1..];
                 if !rest.is_empty() {
@@ -383,6 +411,23 @@ impl CliOptions {
         }
         scenario.stdin_log.clone()
     }
+
+    /// Resolves the launch log file path from CLI flags, environment, or scenario.
+    pub fn resolve_launch_log(
+        &self,
+        scenario: Option<&Scenario>,
+        env: &BTreeMap<String, String>,
+    ) -> Option<PathBuf> {
+        if let Some(path) = &self.launch_log {
+            return Some(path.clone());
+        }
+        if let Some(path) = env.get(ENV_LAUNCH_LOG)
+            && !path.is_empty()
+        {
+            return Some(PathBuf::from(path));
+        }
+        scenario.and_then(|scenario| scenario.launch_log.clone())
+    }
 }
 
 fn read_scenario_file(path: &Path) -> Result<Scenario, ConfigError> {
@@ -470,7 +515,6 @@ fn is_known_harness_value_flag(arg: &str) -> bool {
             | "--settings"
             | "--managed-settings"
             | "--system-prompt"
-            | "--append-system-prompt"
             | "--add-dir"
             | "--tools"
             | "--allowedTools"

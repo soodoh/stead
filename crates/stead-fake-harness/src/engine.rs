@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cli::CliOptions;
-use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger};
+use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger, record_launch};
 use crate::mcp;
 use crate::scenario::{
     Action, ApprovalSpec, HoldSpec, McpCallSpec, ModelOptionSpec, Scenario, SubagentSpec,
@@ -1601,6 +1601,23 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         "uuid": uuid,
                     }))?;
                 }
+                Action::Compact { .. } => {
+                    if let Some(open) = open_message.take() {
+                        self.close_assistant_message(&open.message_id, Some("end_turn"))?;
+                    }
+                    let uuid = self.next_uuid();
+                    self.write_stdout_json(&json!({
+                        "type": "system",
+                        "subtype": "compact_boundary",
+                        "content": "Conversation compacted",
+                        "compact_metadata": {
+                            "trigger": "manual",
+                            "pre_tokens": 1000,
+                        },
+                        "session_id": self.session_id,
+                        "uuid": uuid,
+                    }))?;
+                }
                 Action::McpCall(spec) => match self.run_mcp_call(open_message, spec)? {
                     StepFlow::Continue => {}
                     flow => return Ok(flow),
@@ -2229,6 +2246,9 @@ where
     W: Write,
     E: Write,
 {
+    if let Some(path) = cli.resolve_launch_log(Some(scenario), env) {
+        record_launch(&path, cli)?;
+    }
     if cli.sign_in || scenario.wire == WireProtocol::SignIn {
         return run_sign_in(scenario, stdin, stdout);
     }

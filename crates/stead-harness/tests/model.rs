@@ -1805,3 +1805,37 @@ fn suggested_reply_event_and_capability_roundtrip() {
         }),
     );
 }
+
+#[test]
+fn instructions_launch_field_and_events_roundtrip() {
+    let req = HeadlessLaunchRequest::new_session("/workspace/repo")
+        .with_instructions("# Stead\n\nHello.");
+    assert_json_roundtrip(
+        &req,
+        json!({
+            "cwd": "/workspace/repo",
+            "session": { "type": "new" },
+            "access_level": "full_access",
+            "instructions": "# Stead\n\nHello."
+        }),
+    );
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::Compacted),
+        json!({ "type": "compacted" }),
+    );
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::PromptInstructionsDelivered {
+            command_id: CommandId::new("cmd-9"),
+            fingerprint: "abc123".to_owned(),
+        })
+        .with_anchor(Anchor::acp_message_id("msg-9")),
+        json!({
+            "anchor": { "kind": "acp_message_id", "value": "msg-9" },
+            "type": "prompt_instructions_delivered",
+            "command_id": "cmd-9",
+            "fingerprint": "abc123"
+        }),
+    );
+}

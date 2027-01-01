@@ -75,6 +75,7 @@ use subagents::Subagents;
 use todos::{Tasks, TodoCall};
 use usage::Usage;
 
+pub use launch::effective_append_system_prompt;
 pub use reader::ClaudeReader;
 
 /// Drives one Claude Code process.
@@ -157,6 +158,10 @@ pub struct ClaudeAdapter {
     /// Whether `EventKind::McpServerRejected` has already been emitted for this process.
     #[serde(default)]
     mcp_rejected_reported: bool,
+    /// Whether a Resume or Fork launch passes `--system-prompt-snapshot off` so Claude uses this
+    /// launch's `--append-system-prompt` instead of the session's recorded snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disable_system_prompt_snapshot: bool,
 }
 
 const ULTRACODE_ID: &str = "ultracode";
@@ -351,6 +356,7 @@ impl ClaudeAdapter {
             deferred_commands: VecDeque::new(),
             mcp_server_name: None,
             mcp_rejected_reported: false,
+            disable_system_prompt_snapshot: false,
         };
         // Without this, an interrupt would end the background Subagents along with the Turn.
         let initialize = json!({"perTaskStopAffordance": true});
@@ -398,6 +404,14 @@ impl ClaudeAdapter {
     #[must_use]
     pub fn with_mcp_server(mut self, server_name: impl Into<String>) -> Self {
         self.mcp_server_name = Some(server_name.into());
+        self
+    }
+
+    /// Passes `--system-prompt-snapshot off` when launching a resumed or forked session, so Claude
+    /// uses the current launch's `--append-system-prompt` instead of its stored snapshot.
+    #[must_use]
+    pub fn without_system_prompt_snapshot(mut self) -> Self {
+        self.disable_system_prompt_snapshot = true;
         self
     }
 
@@ -631,6 +645,7 @@ impl ClaudeAdapter {
                 if let Some(tokens) = compact_metadata.and_then(|metadata| metadata.post_tokens) {
                     self.report_context(tokens);
                 }
+                self.emit(None, None, EventKind::Compacted);
             }
             wire::Message::System(wire::System::ApiRetry(retry)) => self.handle_api_retry(retry),
             wire::Message::ConversationReset { user_message_uuid } => {
@@ -1859,6 +1874,7 @@ impl Adapter for ClaudeAdapter {
             &self.session_id,
             self.identity.fork_origin(),
             self.identity.pending_rewind(),
+            self.disable_system_prompt_snapshot,
             request,
         )
     }

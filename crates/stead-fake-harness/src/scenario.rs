@@ -708,6 +708,17 @@ pub struct AcpConfigSpec {
     /// this error message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_mcp_servers_error: Option<String>,
+    /// Advertise ACP `systemPrompt` capability (`sessionCapabilities.systemPrompt` in v1 or
+    /// `capabilities.session.systemPrompt` in v2).
+    #[serde(default)]
+    pub supports_system_prompt: bool,
+    /// Advertise agy `_meta.antigravity.systemPrompt.append: true` in v1 `agentCapabilities`.
+    #[serde(default)]
+    pub supports_agy_system_prompt: bool,
+    /// Emit ACP v2 `cursor_update` notifications on user and agent messages and advertise
+    /// `capabilities.session.rewind` so native ACP v2 Rewind works.
+    #[serde(default)]
+    pub emit_rewind_cursors: bool,
 }
 
 impl Default for AcpConfigSpec {
@@ -733,6 +744,9 @@ impl Default for AcpConfigSpec {
             prompt_ack_delay_ms: 0,
             supports_stdio_mcp: true,
             reject_mcp_servers_error: None,
+            supports_system_prompt: false,
+            supports_agy_system_prompt: false,
+            emit_rewind_cursors: false,
         }
     }
 }
@@ -935,6 +949,13 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         level: Option<String>,
     },
+    /// Emits a compaction boundary (`system/compact_boundary` on Claude, completed
+    /// `compaction_update` on ACP).
+    Compact {
+        /// Optional ACP compaction id (deterministic default when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_id: Option<String>,
+    },
     /// Spawns and invokes a tool on the injected stdio MCP server.
     McpCall(McpCallSpec),
     /// Writes an arbitrary JSON object verbatim as one NDJSON line on stdout.
@@ -1065,6 +1086,13 @@ impl Action {
     /// Creates a [`Action::Exit`] action with controlled exit status `code`.
     pub fn exit(code: i32) -> Self {
         Self::Exit { code }
+    }
+
+    /// Creates a [`Action::Compact`] action emitting a completed compaction boundary.
+    pub fn compact() -> Self {
+        Self::Compact {
+            compaction_id: None,
+        }
     }
 
     /// Creates a [`Action::UsageLimit`] action emitting a Claude usage-limit refusal.
@@ -1291,6 +1319,9 @@ pub struct Scenario {
     /// Optional path where received stdin lines are appended as NDJSON records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_log: Option<PathBuf>,
+    /// Optional path where each process launch's parsed arguments are appended as NDJSON records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_log: Option<PathBuf>,
     /// When `true`, exits immediately with [`Scenario::exit_code`] after the final scripted Turn.
     #[serde(default)]
     pub exit_after_turns: bool,
@@ -1323,6 +1354,7 @@ impl Default for Scenario {
             acp: AcpConfigSpec::default(),
             sign_in: SignInSpec::default(),
             stdin_log: None,
+            launch_log: None,
             exit_after_turns: false,
             exit_code: 0,
         }
@@ -1396,6 +1428,13 @@ impl Scenario {
     #[must_use]
     pub fn with_stdin_log(mut self, path: impl Into<PathBuf>) -> Self {
         self.stdin_log = Some(path.into());
+        self
+    }
+
+    /// Configures the on-disk NDJSON launch log file path.
+    #[must_use]
+    pub fn with_launch_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.launch_log = Some(path.into());
         self
     }
 

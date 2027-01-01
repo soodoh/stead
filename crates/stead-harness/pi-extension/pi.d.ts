@@ -81,6 +81,15 @@ declare module "@earendil-works/pi-coding-agent" {
 		timeout?: number;
 	}
 
+	export interface BeforeAgentStartEvent {
+		type: "before_agent_start";
+		prompt: string;
+		systemPrompt: string;
+		systemPromptOptions?: {
+			sections: Record<string, string>;
+		};
+	}
+
 	export interface ExtensionAPI {
 		on(
 			event: string,

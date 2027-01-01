@@ -18,7 +18,11 @@ fn main() -> ExitCode {
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
     if cli.show_version {
-        if let Ok(scenario) = cli.load_scenario(&env) {
+        let scenario = cli.load_scenario(&env).ok();
+        if let Some(path) = cli.resolve_launch_log(scenario.as_ref(), &env) {
+            let _ = stead_fake_harness::record_launch(&path, &cli);
+        }
+        if let Some(scenario) = scenario {
             match scenario.wire {
                 WireProtocol::Claude => println!("{} (Claude Code)", scenario.claude_code_version),
                 WireProtocol::Pi => println!("{}", scenario.pi.version),

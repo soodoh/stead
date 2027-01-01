@@ -12,6 +12,7 @@
 {"type":"turn_usage","input_tokens":2,"cache_read_tokens":1193,"cache_write_tokens":358,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":58880,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"context_usage","used_tokens":897,"window_tokens":1000000}
+{"type":"compacted"}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"/compact Keep the word I asked you to remember."}]}
 {"type":"turn_usage","input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"model":"claude-haiku-5-5","cost":{"nanos":1182500,"currency":"USD"}}

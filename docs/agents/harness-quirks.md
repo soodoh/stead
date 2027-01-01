@@ -40,7 +40,7 @@ All of these are **[docs]**.
 - A second `--append-system-prompt` silently replaces the first. The inline and `-file` forms combine. **[tested]** 2.1.353
 - A resumed or forked session keeps the system prompt of its first request, whatever the launch passes. **[tested]** 2.1.353
 - With `--system-prompt-snapshot off`, it uses the launch's text instead, but only for launches that pass the flag. **[tested]** 2.1.353
-- The appended text survives compaction. **[docs]** What a compaction records after a launch with the snapshot off is unknown.
+- The appended text survives compaction. **[docs]** A compaction writes `system/compact_boundary` without a `prompt_snapshot` and cuts off any earlier snapshot from the active transcript chain; with `--system-prompt-snapshot off`, Claude neither reads nor writes `prompt_snapshot` attachments (not even after compaction), so the next launch without the flag uses its own `--append-system-prompt` (or none) and snapshots that prompt on its first request. **[tested]** 2.1.353, 2.1.358
 - Claude's own Subagents don't get the appended text. **[T3]**
 
 ### Tools
