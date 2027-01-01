@@ -1,21 +1,44 @@
-// Stress-runs the integration test binaries whose sources changed since the base commit, so
-// that a racy test fails before it merges instead of passing its one CI run.
+// Stress-runs the integration test binaries whose sources changed since the base commit, and the
+// unit tests in the changed src/ files that os_paths in ci.yml lists, so that a racy test fails
+// before it merges instead of passing its one CI run.
 //
 // The base is $STRESS_BASE when set (for a PR, CI passes the first parent of the merge commit
 // it checks out), otherwise the merge base with origin/main. With no base to compare against,
-// every binary is stress-run, as with $STRESS_ALL set. $STRESS_COUNT is the number of iterations.
+// all of them are stress-run, as with $STRESS_ALL set. $STRESS_COUNT is the number of iterations.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path/posix";
+import { isAtOrUnder, parseOsPaths } from "./check-os-paths.ts";
 import { runWithSurvivorCheck } from "./with-macos-tmpdir.ts";
 
 const DEFAULT_ITERATIONS = 20;
 const TEST_SOURCES = ":(glob)crates/*/tests/**/*.rs";
+const UNIT_SOURCES = ":(glob)crates/*/src/**/*.rs";
+// The scope job in ci.yml looks for the same attributes.
+const TEST_ATTRIBUTE = /^[ \t]*#\[(?:tokio::)?test(?=[\](])/m;
 
 export interface TestBinary {
 	package: string;
 	name: string;
 	/** The crate root's path, relative to the repository root. */
 	root: string;
+}
+
+/** A lib or bin target, whose unit tests are in its src/ files. */
+export interface SourceTarget {
+	package: string;
+	name: string;
+	kind: "lib" | "bin";
+	/** The crate root's path, relative to the repository root. */
+	root: string;
+}
+
+/** The unit tests under one module path of a lib or bin target. */
+export interface UnitTests {
+	package: string;
+	name: string;
+	kind: SourceTarget["kind"];
+	/** Such as `mcp::shim`, or empty for every test in the target. */
+	module: string;
 }
 
 /** A binary's package and name, which together are unique in the workspace. */
@@ -243,6 +266,7 @@ interface ModDecl {
 	target: string | null;
 	hasPathAttr: boolean;
 	hasMacroUse: boolean;
+	isCfgTest: boolean;
 }
 
 const MOD_DECL =
@@ -308,6 +332,7 @@ function parseModDecls(
 		const modName = match[2];
 		if (!modName) continue;
 		const hasMacroUse = /#\[macro_use\]/.test(attrsWithoutStrings);
+		const isCfgTest = /#\[cfg\([^\]]*\btest\b/.test(attrsWithoutStrings);
 		const pathAttr = extractPathAttr(match, withStrings);
 		const target = resolveModTarget(
 			file,
@@ -321,6 +346,7 @@ function parseModDecls(
 			target,
 			hasPathAttr: pathAttr !== undefined,
 			hasMacroUse,
+			isCfgTest,
 		});
 	}
 	return decls;
@@ -966,6 +992,105 @@ export function selectTestBinaries(
 	return binaries.filter((b) => isAffected(b.root));
 }
 
+/** The target that compiles a src/ file, going by Cargo's default layout. */
+function targetOf(
+	targets: SourceTarget[],
+	file: string,
+): SourceTarget | undefined {
+	const isIn = (root: string) => file.startsWith(`${dirname(root)}/`);
+	const bin = targets.find(
+		(t) =>
+			t.kind === "bin" &&
+			(t.root === file ||
+				(t.root.endsWith(`/src/bin/${t.name}/main.rs`) && isIn(t.root))),
+	);
+	if (bin) return bin;
+	if (file.includes("/src/bin/")) return undefined;
+	return (
+		targets.find((t) => t.kind === "lib" && isIn(t.root)) ??
+		// A crate with no lib.
+		targets.find((t) => t.root.endsWith("/src/main.rs") && isIn(t.root))
+	);
+}
+
+/**
+ * The names of the inline modules in `code` that hold tests, and the code outside them. `code`
+ * has no comments or string contents, so that every brace in it opens or closes a block.
+ */
+function inlineTestModules(code: string): { names: string[]; rest: string } {
+	const names: string[] = [];
+	const rest = code.split("");
+	let end = 0;
+	for (const match of code.matchAll(/\bmod\s+([A-Za-z_]\w*)\s*\{/g)) {
+		// A module nested in the one before it is part of that one's path.
+		if (match.index < end) continue;
+		end = match.index + match[0].length;
+		for (let depth = 1; depth > 0 && end < code.length; end++) {
+			if (code[end] === "{") depth++;
+			else if (code[end] === "}") depth--;
+		}
+		if (!TEST_ATTRIBUTE.test(code.slice(match.index, end))) continue;
+		names.push(match[1] ?? "");
+		blankRange(rest, match.index, end);
+	}
+	return { names, rest: rest.join("") };
+}
+
+/**
+ * The unit tests to stress-run for the `changed` files: those of each src/ file that `osPaths`
+ * covers and that has tests, in itself or in an out-of-line `#[cfg(test)]` module it declares.
+ * They are picked by the file's module path, and a crate root's by the test modules it holds.
+ */
+export function selectUnitTests(
+	targets: SourceTarget[],
+	osPaths: string[],
+	changed: string[],
+	readText: (file: string) => string = (file) => readFileSync(file, "utf8"),
+	fileExists: (file: string) => boolean = existsSync,
+): UnitTests[] {
+	const strip = (file: string) => stripRustComments(readText(file));
+	return changed.flatMap((file) => {
+		if (!/^crates\/[^/]+\/src\/.*\.rs$/.test(file)) return [];
+		if (!osPaths.some((path) => isAtOrUnder(file, path))) return [];
+		const target = targetOf(targets, file);
+		if (!target || !fileExists(file)) return [];
+		const isRoot = file === target.root;
+		const stripped = strip(file);
+		const code = stripped.withoutStrings;
+		const testModules = parseModDecls(
+			file,
+			stripped,
+			isRoot || file.endsWith("/mod.rs"),
+			fileExists,
+		)
+			.filter(
+				(decl) =>
+					decl.isCfgTest &&
+					decl.target !== null &&
+					fileExists(decl.target) &&
+					TEST_ATTRIBUTE.test(strip(decl.target).withoutStrings),
+			)
+			.map((decl) => decl.name);
+		if (!TEST_ATTRIBUTE.test(code) && testModules.length === 0) return [];
+
+		let modules: string[];
+		if (isRoot) {
+			const inline = inlineTestModules(code);
+			// A test outside every module has no path to pick it by.
+			modules = TEST_ATTRIBUTE.test(inline.rest)
+				? [""]
+				: [...inline.names, ...testModules];
+		} else {
+			const path = relative(dirname(target.root), file)
+				.replace(/(\/mod)?\.rs$/, "")
+				.replaceAll("/", "::");
+			modules = [path];
+		}
+		const { package: crate, name, kind } = target;
+		return modules.map((module) => ({ package: crate, name, kind, module }));
+	});
+}
+
 // Binary names repeat across crates, so each is named with its package.
 const binaryId = (binary: BinaryName): string =>
 	`binary_id(${binary.package}::${binary.name})`;
@@ -973,23 +1098,36 @@ const binaryId = (binary: BinaryName): string =>
 const matchesBinary = (a: BinaryName, b: BinaryName): boolean =>
 	a.package === b.package && a.name === b.name;
 
+const unitTerm = (unit: UnitTests): string => {
+	const terms = [`package(${unit.package})`, `kind(${unit.kind})`];
+	// A package has one lib, but may have several bins.
+	if (unit.kind === "bin") terms.push(`binary(${unit.name})`);
+	if (unit.module) terms.push(`test(/^${unit.module}::/)`);
+	return `(${terms.join(" & ")})`;
+};
+
 /**
- * The nextest filterset matching the tests of `binaries` that are worth repeating, or `null`
- * when every selected binary is excluded as pure single-threaded computation.
+ * The nextest filterset matching the tests of `binaries` and `unitTests` that are worth repeating,
+ * or `null` when there are no unit tests and every selected binary is excluded as pure
+ * single-threaded computation.
  */
 export function stressFilterset(
 	binaries: TestBinary[],
 	pureTests: PureTest[] = PURE_TESTS,
+	unitTests: UnitTests[] = [],
 ): string | null {
 	const stressed = binaries.filter(
 		(b) => !PURE_BINARIES.some((pure) => matchesBinary(b, pure)),
 	);
-	if (stressed.length === 0) return null;
-	const selected = stressed.map(binaryId);
-	const leftOut = pureTests
-		.filter((pure) => stressed.some((b) => matchesBinary(b, pure)))
-		.map((pure) => ` - (${binaryId(pure)} & test(=${pure.test}))`);
-	return `(${selected.join(" + ")})${leftOut.join("")}`;
+	const terms = unitTests.map(unitTerm);
+	if (stressed.length > 0) {
+		const selected = stressed.map(binaryId);
+		const leftOut = pureTests
+			.filter((pure) => stressed.some((b) => matchesBinary(b, pure)))
+			.map((pure) => ` - (${binaryId(pure)} & test(=${pure.test}))`);
+		terms.unshift(`(${selected.join(" + ")})${leftOut.join("")}`);
+	}
+	return terms.length === 0 ? null : terms.join(" + ");
 }
 
 /** The iterations $STRESS_COUNT asks for. A bad value throws, or CI could pass without a stress run. */
@@ -1022,14 +1160,14 @@ async function run(...command: string[]): Promise<void> {
 	if (exitCode !== 0) process.exit(exitCode || 1);
 }
 
-/** The `.rs` files under a crate's `tests/` that differ from the base, untracked ones included. */
-function changedTestSources(): string[] {
+/** The files matching `pathspec` that differ from the base, untracked ones included. */
+function changedSources(pathspec: string): string[] {
 	if (process.env.STRESS_ALL) {
-		return captureLines("git", "ls-files", "--", TEST_SOURCES);
+		return captureLines("git", "ls-files", "--", pathspec);
 	}
 	const mergeBase = Bun.spawnSync(["git", "merge-base", "HEAD", "origin/main"]);
 	const base = process.env.STRESS_BASE || mergeBase.stdout.toString().trim();
-	if (!base) return captureLines("git", "ls-files", "--", TEST_SOURCES);
+	if (!base) return captureLines("git", "ls-files", "--", pathspec);
 	return [
 		// --no-renames lists a moved file's old path too, which may have been shared.
 		...captureLines(
@@ -1039,19 +1177,20 @@ function changedTestSources(): string[] {
 			"--no-renames",
 			base,
 			"--",
-			TEST_SOURCES,
+			pathspec,
 		),
 		...captureLines(
 			"git",
 			"ls-files",
 			"--others",
 			"--exclude-standard",
-			TEST_SOURCES,
+			pathspec,
 		),
 	];
 }
 
-function testBinaries(): TestBinary[] {
+/** The workspace's targets, as the test binaries and the targets that hold unit tests. */
+function cargoTargets(): { tests: TestBinary[]; sources: SourceTarget[] } {
 	const metadata: {
 		workspace_root: string;
 		packages: {
@@ -1061,15 +1200,22 @@ function testBinaries(): TestBinary[] {
 	} = JSON.parse(
 		capture("cargo", "metadata", "--format-version=1", "--no-deps", "--locked"),
 	);
-	return metadata.packages.flatMap((crate) =>
-		crate.targets
-			.filter((target) => target.kind.includes("test"))
-			.map((target) => ({
+	const tests: TestBinary[] = [];
+	const sources: SourceTarget[] = [];
+	for (const crate of metadata.packages) {
+		for (const target of crate.targets) {
+			const binary = {
 				package: crate.name,
 				name: target.name,
 				root: relative(metadata.workspace_root, target.src_path),
-			})),
-	);
+			};
+			if (target.kind.includes("test")) tests.push(binary);
+			for (const kind of ["lib", "bin"] as const) {
+				if (target.kind.includes(kind)) sources.push({ ...binary, kind });
+			}
+		}
+	}
+	return { tests, sources };
 }
 
 /**
@@ -1128,10 +1274,14 @@ export function loadTestSources(
 	return sources;
 }
 
-/** The binaries the changes since the base call for. */
-function changedTestBinaries(): TestBinary[] {
-	const changed = changedTestSources();
-	if (changed.length === 0) return [];
+/** The binaries and unit tests that the changes since the base call for. */
+function changedTests(): { binaries: TestBinary[]; unitTests: UnitTests[] } {
+	const changedTestFiles = changedSources(TEST_SOURCES);
+	const changedUnitFiles = changedSources(UNIT_SOURCES);
+	if (changedTestFiles.length === 0 && changedUnitFiles.length === 0) {
+		return { binaries: [], unitTests: [] };
+	}
+	const targets = cargoTargets();
 	const sources = loadTestSources(
 		captureLines(
 			"git",
@@ -1143,19 +1293,25 @@ function changedTestBinaries(): TestBinary[] {
 			TEST_SOURCES,
 		),
 	);
-	return selectTestBinaries(testBinaries(), sources, changed);
+	const osPaths = parseOsPaths(
+		readFileSync(".github/workflows/ci.yml", "utf8"),
+	);
+	return {
+		binaries: selectTestBinaries(targets.tests, sources, changedTestFiles),
+		unitTests: selectUnitTests(targets.sources, osPaths, changedUnitFiles),
+	};
 }
 
 async function main(): Promise<void> {
 	process.chdir(join(import.meta.dir, ".."));
-	const selected = changedTestBinaries();
-	if (selected.length === 0) {
+	const { binaries, unitTests } = changedTests();
+	if (binaries.length === 0 && unitTests.length === 0) {
 		console.log(
-			"No integration test sources changed; skipping the stress run.",
+			"No tests to stress-run have changed; skipping the stress run.",
 		);
 		return;
 	}
-	const filterset = stressFilterset(selected);
+	const filterset = stressFilterset(binaries, PURE_TESTS, unitTests);
 	if (filterset === null) {
 		console.log(
 			"Only pure integration test binaries changed; skipping the stress run.",
@@ -1178,7 +1334,7 @@ async function main(): Promise<void> {
 		// One failure already proves a race. The cap in .config/nextest.toml starts over in each
 		// iteration, so without this a test that keeps failing runs all of them.
 		"--fail-fast",
-		// The selected binaries can all be empty on one platform.
+		// The selected tests can all be for another platform.
 		"--no-tests=pass",
 	);
 }

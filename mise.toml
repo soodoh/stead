@@ -137,7 +137,7 @@ bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked --target
 """
 
 [tasks."check:stress"]
-description = "Stress-run the changed integration test binaries (CI's Stress jobs)"
+description = "Stress-run the changed integration test binaries and os_paths unit tests (CI's Stress jobs)"
 # stead-daemon's tests type-check Workflows with the TypeScript that this installs.
 depends = ["install"]
 # After check:test, to reuse its build, and because two test runs at once overload a shared machine.

@@ -516,7 +516,8 @@ const chooseTestOs = (
 	});
 	expect(result.stderr.toString()).not.toContain("::error::");
 	expect(result.exitCode).toBe(0);
-	return JSON.parse(readFileSync(output, "utf8").replace("test-os=", ""));
+	const testOs = /^test-os=(.*)$/m.exec(readFileSync(output, "utf8"))?.[1];
+	return JSON.parse(testOs ?? "");
 };
 
 const LINUX = ["ubuntu-latest"];
