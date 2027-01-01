@@ -82,7 +82,7 @@ uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 # Shows notifications on the desktop, over D-Bus. Its commands and its signals are both streams.
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-zbus = { version = "6.11.1", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6.12.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Queries `SessionGetInfo` (`sessionHasGraphicAccess`) to detect an Aqua GUI session.
@@ -106,4 +106,4 @@ vt100 = "0.18.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Plays the desktop's notification server, on a socket of the tests' own.
-zbus = { version = "6.11.1", default-features = false, features = ["p2p", "service"] }
+zbus = { version = "6.12.0", default-features = false, features = ["p2p", "service"] }
