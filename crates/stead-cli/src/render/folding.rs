@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    Item, ItemId, ItemKind, ItemStatus, NoticeLevel, Origin, SubagentId, TurnId, TurnOutcome,
+    Item, ItemId, ItemKind, ItemStatus, MessageSender, NoticeLevel, Origin, SteadReasonKind,
+    SubagentId, TurnId, TurnOutcome,
 };
 
 use crate::config::{
@@ -281,10 +282,15 @@ impl<'a> Layout<'a> {
                 scope = start.scope.as_ref();
             }
         }
+        // They have rows of their own above the composer.
+        let unread: HashSet<usize> = unread_messages(items).into_iter().collect();
         // What a Subagent does shows in it, but for what always shows. If the log doesn't say that
         // it started, there is nothing to show it in.
         let mut main = Vec::new();
         for (at, item) in items.iter().enumerate() {
+            if unread.contains(&at) {
+                continue;
+            }
             // In a Subagent's View only what it did shows, whoever in it did that.
             if root.is_some_and(|root| !is_within(item, root, &starts)) {
                 continue;
@@ -410,7 +416,7 @@ impl<'a> Turn<'a> {
         let is_own = item.turn_id.as_ref() == self.id;
         match &item.kind {
             ItemKind::TurnStarted { .. } => item.scope.is_some(),
-            // A Pending message shows where it was sent, though a later Turn may take it.
+            // A message shows where it was sent, though a later Turn may have taken it.
             ItemKind::UserMessage { .. } => self.finished.is_none(),
             _ => is_own || item.turn_id.is_none() && self.finished.is_none(),
         }
@@ -939,6 +945,61 @@ pub(crate) fn running_turn(items: &[Item], is_cut: bool) -> Option<usize> {
         // It began before what is held, and nothing here has ended it.
         None => (is_cut && items.iter().any(|item| item.turn_id.is_some())).then_some(0),
     }
+}
+
+/// Where the user's messages are that were sent and that the agent hasn't read. One that was sent
+/// while nothing went on isn't among them: it starts a Turn, so it is a part of the conversation at
+/// once.
+pub(crate) fn unread_messages(items: &[Item]) -> Vec<usize> {
+    let live = items.iter().enumerate();
+    let live = live.filter(|(_, item)| item.scope.is_none() && item.origin == Origin::Live);
+    let starts = live.clone().filter_map(|(at, item)| {
+        let is_start = matches!(item.kind, ItemKind::TurnStarted { .. });
+        Some((item.turn_id.as_ref().filter(|_| is_start)?, at))
+    });
+    let starts: HashMap<&TurnId, usize> = starts.collect();
+    let mut unread = Vec::new();
+    let mut is_running = false;
+    // Whether an earlier message has no Turn yet, and where the last Turn starts that took one.
+    let mut waits = false;
+    let mut due = 0;
+    // Until something says where the log is, an item with a Turn is in one whose start isn't loaded,
+    // or comes right before it.
+    let mut is_placed = false;
+    for (at, item) in live {
+        is_running |= !is_placed && item.turn_id.is_some();
+        match &item.kind {
+            // What a Fork has from its parent can end with a message, whose Turn isn't there.
+            ItemKind::TurnStarted { .. }
+            | ItemKind::TurnFinished { .. }
+            | ItemKind::ForkOrigin { .. } => {
+                is_running = matches!(item.kind, ItemKind::TurnStarted { .. });
+                is_placed = true;
+            }
+            ItemKind::UserMessage {
+                withdrawn: false,
+                sender,
+                ..
+            } if item.rewound_by.is_none() => match &item.turn_id {
+                Some(turn) => due = due.max(starts.get(turn).copied().unwrap_or_default()),
+                None => {
+                    if sender.is_none() && (is_running || waits || due > at) {
+                        unread.push(at);
+                    }
+                    waits |= !sender.as_ref().is_some_and(is_note);
+                }
+            },
+            _ => {}
+        }
+    }
+    unread
+}
+
+/// Whether a message from Stead goes along with the user's next one, and starts no Turn itself.
+fn is_note(sender: &MessageSender) -> bool {
+    let MessageSender::Stead { reasons } = sender;
+    let mut kinds = reasons.iter().map(|reason| &reason.kind);
+    !reasons.is_empty() && kinds.all(|kind| *kind == SteadReasonKind::LostBackgroundWork)
 }
 
 /// What the agent did after the thought at `at`, which ended it.

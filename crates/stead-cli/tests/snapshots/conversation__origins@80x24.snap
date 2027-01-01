@@ -20,6 +20,8 @@ source: crates/stead-cli/tests/conversation.rs
                                                                    ╭───────────╮
                                                                    │ From here │
 ~~~ next page ~~~
+ ┆                                                       ╭─────────────────────╮
+ ┆                                                       │ From an old session │
  ┆                                                       ╰─────────────────────╯
  ┆
  ┆   One.
@@ -36,5 +38,3 @@ source: crates/stead-cli/tests/conversation.rs
                                                                    ╭───────────╮
                                                                    │ From here │
                                                                    ╰───────────╯
-
- ⠋ Working

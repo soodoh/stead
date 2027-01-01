@@ -35,11 +35,16 @@ fn open_on(steady: &FakeSteady, log: &mut Log<'_>, bodies: Vec<Value>) -> AppDri
     driver
 }
 
-/// The user's messages `message 001` and on.
+/// The user's messages `message 001` and on, which the agent has read.
 fn messages(count: usize) -> Vec<Value> {
     let numbers = 1..=count;
     numbers
-        .map(|number| user(&format!("m{number:03}"), &format!("message {number:03}")))
+        .map(|number| {
+            read(user(
+                &format!("m{number:03}"),
+                &format!("message {number:03}"),
+            ))
+        })
         .collect()
 }
 
@@ -191,10 +196,10 @@ fn a_thread_whose_head_shows_is_marked_read_after_a_moment() {
     // Nothing of it shows.
     assert_app_snapshots!(driver, "marked_read");
 
-    log.stream(&mut driver, [user("m4", "message 004")]);
+    log.stream(&mut driver, [read(user("m4", "message 004"))]);
     // Not at once: it may be gone before anyone saw it.
     driver.tick();
-    log.stream(&mut driver, [user("m5", "message 005")]);
+    log.stream(&mut driver, [read(user("m5", "message 005"))]);
     wait_to_read(&mut driver);
     assert_eq!(marked_up_to(&steady, 5), [3, 5]);
 }
@@ -209,7 +214,7 @@ fn a_thread_is_not_marked_read_while_its_head_cannot_be_seen() {
 
     // Scrolled up.
     driver.key(KeyCode::PageUp);
-    log.stream(&mut driver, [user("m61", "message 061")]);
+    log.stream(&mut driver, [read(user("m61", "message 061"))]);
     wait_to_read(&mut driver);
     // Behind a popup.
     press(&mut driver, "G");
@@ -220,7 +225,7 @@ fn a_thread_is_not_marked_read_while_its_head_cannot_be_seen() {
     driver.resize(Size::new(60, 20));
     driver.key(TOGGLE_SIDEBAR);
     wait_to_read(&mut driver);
-    log.stream(&mut driver, [user("m62", "message 062")]);
+    log.stream(&mut driver, [read(user("m62", "message 062"))]);
     driver.key(TOGGLE_SIDEBAR);
     wait_to_read(&mut driver);
     assert_eq!(marked_up_to(&steady, 62), [60, 62]);
@@ -294,10 +299,10 @@ fn slash_finds_in_the_thread_with_smart_case_and_steps_through_the_matches() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     let bodies = vec![
-        user("m1", "Fix the Build"),
-        user("m2", "the build is red"),
-        user("m3", "something else"),
-        user("m4", "build it again"),
+        read(user("m1", "Fix the Build")),
+        read(user("m2", "the build is red")),
+        read(user("m3", "something else")),
+        read(user("m4", "build it again")),
         started(),
         set_turn("m1"),
         set_turn("m2"),
@@ -457,8 +462,8 @@ fn find_pages_back_for_matches_that_are_not_loaded() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     let mut bodies = messages(TAIL + 300);
-    bodies[9] = user("m010", "needle one");
-    bodies[449] = user("m450", "needle two");
+    bodies[9] = read(user("m010", "needle one"));
+    bodies[449] = read(user("m450", "needle two"));
     let mut driver = open_on(&steady, &mut log, bodies);
 
     press(&mut driver, "/needle");
@@ -833,9 +838,9 @@ fn a_changed_query_starts_from_the_newest_match_again() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     let bodies = vec![
-        user("m1", "red one"),
-        user("m2", "red two"),
-        user("m3", "red rum"),
+        read(user("m1", "red one")),
+        read(user("m2", "red two")),
+        read(user("m3", "red rum")),
     ];
     let mut driver = open_on(&steady, &mut log, bodies);
     press(&mut driver, "/re");
@@ -947,7 +952,7 @@ fn find_looks_through_the_text_as_it_shows() {
         text("p", "plan", "- Ship the *first* cut"),
         tool("c", "make check", "completed"),
         append_output("c", "\u{1b}[31merror\u{1b}[0m: missing\n\tindented"),
-        user("u", "say \u{1b}[1mbold\u{1b}[0m words"),
+        read(user("u", "say \u{1b}[1mbold\u{1b}[0m words")),
     ];
     let mut driver = open_on(&steady, &mut log, bodies);
 

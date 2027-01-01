@@ -45,6 +45,8 @@ pub enum Context {
     Conversation,
     /// The composer, in this mode.
     Composer(ComposerMode),
+    /// The Pending messages above the composer.
+    Pending,
     /// A page without keys of its own, such as Needs you. What is bound here is bound on every
     /// other page too.
     Page,
@@ -111,6 +113,7 @@ impl fmt::Display for Context {
             Self::Composer(ComposerMode::Insert) => "composer.insert",
             Self::Composer(ComposerMode::Normal) => "composer.normal",
             Self::Composer(ComposerMode::Emacs) => "composer.emacs",
+            Self::Pending => "pending",
             Self::Page => "page",
             Self::OnPage(Page::Workflows) => "page.workflows",
             Self::OnPage(Page::PullRequests) => "page.pull_requests",

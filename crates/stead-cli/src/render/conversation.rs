@@ -18,7 +18,7 @@ use stead_protocol::thread_log::{
 
 use super::folding::{
     Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, is_done,
-    running_turn, thought_end,
+    running_turn, thought_end, unread_messages,
 };
 use super::highlight::Colors;
 use super::item_text::item_text;
@@ -345,7 +345,12 @@ pub(crate) fn matches(view: &ViewState<'_>, width: u16, query: &str) -> Vec<(Ite
     };
     let conversation = Conversation::new(view, Size::new(width, 0));
     let mut counted = find.counted.borrow_mut();
-    let items = view.view_items().filter(|item| is_searched(item));
+    let all = conversation.items;
+    let unread = unread_messages(all).into_iter().map(|at| &all[at].id);
+    let unread: HashSet<&ItemId> = unread.collect();
+    let items = view
+        .view_items()
+        .filter(|item| is_searched(item) && !unread.contains(&item.id));
     let matches = items.flat_map(|item| {
         let known = counted.get(&item.id).filter(|(at, _)| *at == width);
         let count = known.map(|(_, count)| *count).unwrap_or_else(|| {
