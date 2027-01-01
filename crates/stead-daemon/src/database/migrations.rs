@@ -1115,6 +1115,22 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE harness_sessions ADD COLUMN process_instructions_fingerprint TEXT;
     ALTER TABLE harness_sessions ADD COLUMN prompt_instructions TEXT;
 ",
+    "
+    -- Waiting Workflow agent step output slot per Thread, read and written by the `submit_output`
+    -- MCP tool (#291). At most one step awaits output on a Thread at a time. `run_id` omits a
+    -- foreign key to match the other `workflow_*` tables.
+    CREATE TABLE workflow_agent_outputs (
+        thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+        run_id TEXT NOT NULL,
+        step TEXT NOT NULL,
+        -- JSON Schema that `submit_output({value})` validates against.
+        output_schema TEXT NOT NULL,
+        -- Last accepted JSON value (`null` is `\"null\"`), or NULL before any valid submission.
+        submitted_value TEXT,
+        -- Unix time in milliseconds when `submitted_value` was accepted, or NULL.
+        submitted_at INTEGER
+    ) STRICT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

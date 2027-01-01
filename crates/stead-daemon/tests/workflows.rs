@@ -1950,3 +1950,94 @@ export default [flaky, poller];
             .is_empty()
     );
 }
+
+#[test]
+fn waiting_agent_output_round_trips_preserves_json_null_and_cleans_up_with_run_or_thread() {
+    let db_dir = DbDir::new();
+    let db = db_dir.open();
+    let t1 = ThreadId::new("t-wf-1");
+    let t2 = ThreadId::new("t-wf-2");
+    let run1 = RunId::new("run-wf-1");
+    let run2 = RunId::new("run-wf-2");
+    let schema = json!({
+        "type": ["object", "null"],
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+
+    db.write({
+        let (t1, t2, run1, run2, schema) = (
+            t1.clone(),
+            t2.clone(),
+            run1.clone(),
+            run2.clone(),
+            schema.clone(),
+        );
+        move |tx| {
+            threads::create(tx, &sample_thread(t1.as_str()), ts(START_MS))?;
+            threads::create(tx, &sample_thread(t2.as_str()), ts(START_MS))?;
+            assert_eq!(workflows::waiting_agent_output(tx, &t1)?, None);
+            assert!(!workflows::record_agent_output(
+                tx,
+                &t1,
+                &json!({ "ok": true }),
+                ts(START_MS + 10)
+            )?);
+
+            workflows::set_waiting_agent_output(tx, &t1, &run1, "review", &schema)?;
+            let waiting = workflows::waiting_agent_output(tx, &t1)?.expect("waiting row");
+            assert_eq!(waiting.thread_id, t1);
+            assert_eq!(waiting.run_id, run1);
+            assert_eq!(waiting.step, "review");
+            assert_eq!(waiting.output_schema, schema);
+            assert_eq!(waiting.submitted_value, None);
+            assert_eq!(waiting.submitted_at, None);
+
+            // JSON `null` is recorded as `Some(Value::Null)`, distinct from no submission (`None`).
+            assert!(workflows::record_agent_output(
+                tx,
+                &t1,
+                &Value::Null,
+                ts(START_MS + 20)
+            )?);
+            let recorded = workflows::waiting_agent_output(tx, &t1)?.expect("waiting row");
+            assert_eq!(recorded.submitted_value, Some(Value::Null));
+            assert_eq!(recorded.submitted_at, Some(ts(START_MS + 20)));
+
+            // A later valid submission overwrites the previous value.
+            assert!(workflows::record_agent_output(
+                tx,
+                &t1,
+                &json!({ "ok": true }),
+                ts(START_MS + 30)
+            )?);
+            let updated = workflows::waiting_agent_output(tx, &t1)?.expect("waiting row");
+            assert_eq!(updated.submitted_value, Some(json!({ "ok": true })));
+            assert_eq!(updated.submitted_at, Some(ts(START_MS + 30)));
+
+            // Replacing the waiting slot resets any prior submission.
+            workflows::set_waiting_agent_output(tx, &t1, &run1, "fix", &schema)?;
+            let reset = workflows::waiting_agent_output(tx, &t1)?.expect("waiting row");
+            assert_eq!(reset.step, "fix");
+            assert_eq!(reset.submitted_value, None);
+            assert_eq!(reset.submitted_at, None);
+
+            // `remove_run` cleans up waiting output slots for that Run.
+            workflows::set_waiting_agent_output(tx, &t2, &run2, "verify", &schema)?;
+            JournalStore::remove_run(tx, &run1)?;
+            assert_eq!(workflows::waiting_agent_output(tx, &t1)?, None);
+            assert!(workflows::waiting_agent_output(tx, &t2)?.is_some());
+
+            // Deleting a Thread cleans up its waiting output slot without FK errors.
+            assert!(threads::delete(tx, &t2, ts(START_MS + 40))?);
+            assert_eq!(workflows::waiting_agent_output(tx, &t2)?, None);
+
+            // `clear_waiting_agent_output` removes an active slot explicitly.
+            workflows::set_waiting_agent_output(tx, &t1, &run1, "retry", &schema)?;
+            workflows::clear_waiting_agent_output(tx, &t1)?;
+            assert_eq!(workflows::waiting_agent_output(tx, &t1)?, None);
+            Ok(())
+        }
+    })
+    .unwrap();
+}
