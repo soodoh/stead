@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/projects.rs
+---
+" ≡  Stead / Newest stead                        i   >_   ± "
+"╭ New thread ──────────────────────────────────────────────╮"
+"│› /work/not-git                                           │"
+"│ the directory isn't a git repository; run `git init`     │"
+"│ there first                                              │"
+"│                                                          │"
+"│› Add not-git                               /work/not-git │"
+"╰ Enter starts · path or URL · Esc closes ─────────────────╯"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · idle                                           "
+" All Projects  ● local  1/4   1 󰍪                   F1 keys "
