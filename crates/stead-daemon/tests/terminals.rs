@@ -1994,7 +1994,7 @@ fn a_holder_that_cannot_be_stopped_is_tried_again_unless_it_rejects_steady() {
         "01HOLD00000000000REJECTING",
         vec![rejected.clone(), rejected],
     );
-    // No answer to a `Hello`, so each of these connections fails.
+    // `LinkQueued` is no answer to a `Hello`, so each of these connections fails.
     let (failing, _) = leave_stand_in_holder(
         &home,
         "01HOLD000000000000FAILING0",

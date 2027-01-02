@@ -1070,8 +1070,8 @@ fn clean_up_deleted(inner: &Inner, terminal_id: &TerminalId) {
     }
 }
 
-/// Ends holders that no Terminal uses, and forgets those that ended. The supervisor tries the
-/// others again.
+/// Ends holders that no Terminal uses, and forgets those that ended. The supervisor tries again
+/// those that didn't stop, unless they rejected Steady.
 fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
     for holder in holders {
         if let Some(holder) = end_unused_holder(inner, holder) {
@@ -1085,7 +1085,7 @@ fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
 
 /// Ends a holder that no Terminal uses, and forgets it. Returns it if it's to be tried again.
 fn end_unused_holder(inner: &Inner, holder: Holder) -> Option<Holder> {
-    // Whoever else is ending it sees to it.
+    // Another cleanup may be ending it already.
     let _cleaning = inner.begin_holder_cleanup(holder.id.clone())?;
     let holder = match inner
         .context
