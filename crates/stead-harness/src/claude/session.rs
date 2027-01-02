@@ -160,13 +160,16 @@ impl ClaudeAdapter {
         true
     }
 
-    /// Follows Claude to the session an `init` names, after a reset.
-    pub(super) fn follow_session(&mut self, session_id: Option<String>) {
+    /// Follows Claude to the session an `init` names, after a reset. Returns whether that cancelled
+    /// a staged Rewind with no command held for it, so the deferred commands are due once the
+    /// `init` has been read.
+    #[must_use]
+    pub(super) fn follow_session(&mut self, session_id: Option<String>) -> bool {
         let Some(to) = session_id.map(NativeSessionId::new) else {
-            return;
+            return false;
         };
         if to == self.session_id {
-            return;
+            return false;
         }
         if let Some(cause) = self.identity.switching.take() {
             let from = std::mem::replace(&mut self.session_id, to.clone());
@@ -182,11 +185,15 @@ impl ClaudeAdapter {
                 self.identity.settle_rewind();
             }
             self.emit(None, None, EventKind::SessionSwitched { from, to, cause });
-            if staged_rewind && !self.held_commands.is_empty() {
+            if staged_rewind {
+                if self.held_commands.is_empty() {
+                    return true;
+                }
                 self.identity.restart_for_held = true;
                 self.maybe_request_rewind_exit();
             }
         }
+        false
     }
 
     /// Stages a native Rewind to `anchor` and asks the process to exit once idle so the next
