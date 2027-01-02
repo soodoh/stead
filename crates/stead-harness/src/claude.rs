@@ -350,6 +350,9 @@ enum PendingSwitch {
     FastApplying,
     /// `SetModelOption("fast", ...)` sent `initialize` and waits to emit `ModelOptionsChanged`.
     FastRefreshing,
+    /// A Turn started during the change, so `next`, and the `fastMode: true` or `initialize`
+    /// that enters it, waits for the Turn to end.
+    HeldForTurnEnd { next: Box<PendingSwitch> },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -389,6 +392,24 @@ struct Settings {
 impl Settings {
     fn is_waiting_for_startup(&self) -> bool {
         self.gating_startup && !self.startup_done
+    }
+
+    fn is_switch_held(&self) -> bool {
+        matches!(
+            self.pending_switch,
+            Some(PendingSwitch::HeldForTurnEnd { .. })
+        )
+    }
+
+    /// Takes the step that waits for the Turn to end, if there is one.
+    fn take_held_switch(&mut self) -> Option<PendingSwitch> {
+        match self.pending_switch.take() {
+            Some(PendingSwitch::HeldForTurnEnd { next }) => Some(*next),
+            other => {
+                self.pending_switch = other;
+                None
+            }
+        }
     }
 
     fn current_model(&self) -> Option<&str> {
@@ -859,7 +880,7 @@ impl ClaudeAdapter {
         if matches!(body, CommandBody::Steer { .. })
             && self.turn_in_progress()
             && !self.settings.is_waiting_for_startup()
-            && !self.has_settings_command_in_flight()
+            && (!self.has_settings_command_in_flight() || self.settings.is_switch_held())
             && !self.deferred_commands.iter().any(|command| {
                 matches!(
                     command.body,
@@ -942,10 +963,19 @@ impl ClaudeAdapter {
         if self.identity.needs_rewind_restart() {
             return;
         }
-        while !self.settings.is_waiting_for_startup() && !self.has_settings_command_in_flight() {
+        self.resume_held_switch();
+        // A held step has no request out, and only a `Steer` or `Interrupt` can go past it.
+        while !self.settings.is_waiting_for_startup()
+            && (!self.has_settings_command_in_flight() || self.settings.is_switch_held())
+        {
             let next_index = match self.deferred_commands.front() {
                 None => break,
-                Some(command) if !self.waits_for_turn_end(&command.body) => 0,
+                Some(command)
+                    if !self.settings.is_switch_held()
+                        && !self.waits_for_turn_end(&command.body) =>
+                {
+                    0
+                }
                 Some(_) => {
                     let Some(index) = self.next_turn_command_index() else {
                         break;
@@ -1385,19 +1415,64 @@ impl ClaudeAdapter {
                 self.write_protocol(bytes);
             }
             Some(PendingSwitch::ModelRestoringFast { target }) => {
-                self.settings.pending_switch = Some(PendingSwitch::ModelRefreshingFast { target });
-                self.request_refresh_fast();
+                self.advance_fast_switch(PendingSwitch::ModelRefreshingFast { target });
             }
             Some(PendingSwitch::FastResetting) if !failed => {
-                self.settings.pending_switch = Some(PendingSwitch::FastApplying);
-                let bytes = self.apply_fast_mode(true);
-                self.write_protocol(bytes);
+                self.advance_fast_switch(PendingSwitch::FastApplying);
             }
             Some(PendingSwitch::FastResetting | PendingSwitch::FastApplying) => {
-                self.settings.pending_switch = Some(PendingSwitch::FastRefreshing);
-                self.request_refresh_fast();
+                self.advance_fast_switch(PendingSwitch::FastRefreshing);
             }
             _ => self.flush_deferred(),
+        }
+    }
+
+    /// Enters `next`, a later step of a fast-mode change, by sending `fastMode: true` or the
+    /// `initialize` that reads fast mode. Claude changes speed only between Turns, so while one is
+    /// in progress the step is held for its end.
+    fn advance_fast_switch(&mut self, next: PendingSwitch) {
+        if self.turn_in_progress() {
+            let next = Box::new(next);
+            self.settings.pending_switch = Some(PendingSwitch::HeldForTurnEnd { next });
+            // A `Steer` or `Interrupt` may have waited behind the request just answered.
+            self.flush_deferred();
+            return;
+        }
+        let turns_fast_on = matches!(
+            next,
+            PendingSwitch::FastApplying | PendingSwitch::ModelRestoringFast { .. }
+        );
+        self.settings.pending_switch = Some(next);
+        if turns_fast_on {
+            let bytes = self.apply_fast_mode(true);
+            self.write_protocol(bytes);
+        } else {
+            self.request_refresh_fast();
+        }
+    }
+
+    fn resume_held_switch(&mut self) {
+        if self.turn_in_progress() {
+            return;
+        }
+        if let Some(next) = self.settings.take_held_switch() {
+            self.advance_fast_switch(next);
+        }
+    }
+
+    /// Answers a held change with what Claude last said, for when a Rewind is about to end the
+    /// process that would finish it.
+    fn answer_held_switch(&mut self) {
+        match self.settings.take_held_switch() {
+            Some(
+                PendingSwitch::ModelRestoringFast { target }
+                | PendingSwitch::ModelRefreshingFast { target },
+            ) => self.finish_model_switch(target, true),
+            Some(_) => {
+                let options = self.settings.current_options();
+                self.emit_option_answer(FAST_ID, options);
+            }
+            None => {}
         }
     }
 
@@ -1612,10 +1687,7 @@ impl ClaudeAdapter {
                 restore_fast,
             } => {
                 if restore_fast && fast_available {
-                    self.settings.pending_switch =
-                        Some(PendingSwitch::ModelRestoringFast { target });
-                    let bytes = self.apply_fast_mode(true);
-                    self.write_protocol(bytes);
+                    self.advance_fast_switch(PendingSwitch::ModelRestoringFast { target });
                     return;
                 }
                 if restore_fast && !fast_available {
@@ -1962,6 +2034,9 @@ impl ClaudeAdapter {
 
     /// Requests any staged Rewind exit once idle, otherwise flushes deferred commands.
     fn flush_idle(&mut self) {
+        if self.identity.needs_rewind_restart() && !self.turn_in_progress() {
+            self.answer_held_switch();
+        }
         self.maybe_request_rewind_exit();
         if !self.identity.exit_requested() {
             self.flush_deferred();
