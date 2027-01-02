@@ -1934,32 +1934,12 @@ fn holders_that_a_crash_left_without_a_terminal_are_ended_on_recovery() {
     steady.terminals().close(&kept.id).unwrap();
 }
 
-/// Registers a holder that no Terminal uses and stands in for it. It answers its nth connection
-/// with `answers[n]`, and has ended by the connection after the last of them. Returns how many
-/// connections it has taken.
-fn leave_stand_in_holder(
-    home: &Home,
-    id: &str,
-    answers: Vec<HolderMessage>,
-) -> (HolderId, Arc<AtomicUsize>) {
-    let id = HolderId::new(id).unwrap();
-    let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
-    fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
-    let listener = UnixListener::bind(&paths.socket).unwrap();
-    let row = Holder {
-        id: id.clone(),
-        kind: HolderKind::Pty,
-        owner: HolderOwner::Terminal(TerminalId::new("01TERM000000000000000GONE0")),
-        paths: paths.clone(),
-        pid: None,
-        protocol_version: Some(PROTOCOL_VERSION),
-        state: HolderState::Running,
-        cursor: 0,
-    };
-    open_database(home)
-        .write(move |tx| holders::insert(tx, &row))
-        .unwrap();
-
+/// Stands in for a holder on `socket`. It answers its nth connection with `answers[n]`, and has
+/// ended by the connection after the last of them. Returns how many connections it has taken.
+fn stand_in_for_holder(socket: &Path, answers: Vec<HolderMessage>) -> Arc<AtomicUsize> {
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(socket).unwrap();
+    let socket = socket.to_owned();
     let connections = Arc::new(AtomicUsize::new(0));
     let taken = Arc::clone(&connections);
     thread::spawn(move || {
@@ -1973,9 +1953,35 @@ fn leave_stand_in_holder(
                 .unwrap();
         }
         let last = listener.accept().unwrap();
-        fs::remove_file(&paths.socket).unwrap();
+        fs::remove_file(&socket).unwrap();
         drop((listener, last));
     });
+    connections
+}
+
+/// Registers a holder that no Terminal uses and stands in for it, as [`stand_in_for_holder`]
+/// does.
+fn leave_stand_in_holder(
+    home: &Home,
+    id: &str,
+    answers: Vec<HolderMessage>,
+) -> (HolderId, Arc<AtomicUsize>) {
+    let id = HolderId::new(id).unwrap();
+    let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
+    let connections = stand_in_for_holder(&paths.socket, answers);
+    let row = Holder {
+        id: id.clone(),
+        kind: HolderKind::Pty,
+        owner: HolderOwner::Terminal(TerminalId::new("01TERM000000000000000GONE0")),
+        paths: paths.clone(),
+        pid: None,
+        protocol_version: Some(PROTOCOL_VERSION),
+        state: HolderState::Running,
+        cursor: 0,
+    };
+    open_database(home)
+        .write(move |tx| holders::insert(tx, &row))
+        .unwrap();
     (id, connections)
 }
 
@@ -4186,7 +4192,10 @@ fn wait_for_remove_failure(log_mark: u64, terminal: &TerminalId) {
     });
 }
 
-fn open_with_failed_removal(log_mark: u64) -> (Home, Opened, TerminalId, Holder) {
+/// A Terminal whose program has exited, and whose removal fails until [`allow_updates`].
+type FailedRemoval = (Home, Opened, TerminalId, Holder);
+
+fn open_with_failed_removal(log_mark: u64) -> FailedRemoval {
     let home = Home::new();
     let at = Opened::new(&home, steady_options(&home));
     let marker = at.repo.join("exit-now");
@@ -4327,6 +4336,93 @@ fn a_pending_removal_retry_does_not_block_close_restart_or_shutdown() {
         let index = client.subscribe_environment_index();
         wait_for_index_record_absent(&client, index, &terminal, "removal on next start");
         wait_for_removed(&home, &steady, &terminal, &holder.id);
+    }
+}
+
+/// Kills `holder` and stands in for it on its socket, as [`stand_in_for_holder`] does.
+fn replace_with_stand_in(holder: &Holder, answers: Vec<HolderMessage>) -> Arc<AtomicUsize> {
+    kill_holder(holder);
+    fs::remove_file(&holder.paths.socket).unwrap();
+    stand_in_for_holder(&holder.paths.socket, answers)
+}
+
+/// As [`open_with_failed_removal`] does, with an ephemeral Terminal, which has only an index record.
+fn open_ephemeral_with_failed_removal(log_mark: u64) -> FailedRemoval {
+    let home = Home::new();
+    let at = Opened::new(&home, steady_options(&home));
+    let marker = at.repo.join("exit-now");
+    let terminal = at
+        .steady
+        .terminals()
+        .spawn(SpawnTerminal {
+            project_id: None,
+            thread_id: None,
+            cwd: at.repo.clone(),
+            kind: TerminalKind::SignIn,
+            command: TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), exit_once_created(&marker)],
+                env_remove: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            ephemeral: true,
+            on_exit: TerminalOnExit::Close,
+            size: None,
+            placement: None,
+            on_ended: None,
+        })
+        .unwrap()
+        .id;
+    let holder = registered(&home, &terminal).pop().unwrap();
+    fail_deletes(&at.steady, "index_records");
+    fs::write(&marker, "").unwrap();
+    wait_for_remove_failure(log_mark, &terminal);
+    (home, at, terminal, holder)
+}
+
+/// Removing a persisted Terminal sends the supervisor an event, and removing an ephemeral one
+/// doesn't.
+const OPEN_EACH_WITH_FAILED_REMOVAL: [fn(u64) -> FailedRemoval; 2] =
+    [open_with_failed_removal, open_ephemeral_with_failed_removal];
+
+#[test]
+fn a_removed_terminals_holder_that_fails_to_stop_is_tried_again() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    for open_with_failed_removal in OPEN_EACH_WITH_FAILED_REMOVAL {
+        let (home, at, terminal, holder) = open_with_failed_removal(log_mark);
+        // `LinkQueued` is no answer to a `Hello`, so the first stop fails.
+        replace_with_stand_in(&holder, vec![HolderMessage::LinkQueued]);
+        assert!(!home.spools().is_empty());
+
+        allow_updates(&at.steady);
+
+        wait_for_removed(&home, &at.steady, &terminal, &holder.id);
+        assert!(home.spools().is_empty());
+    }
+}
+
+#[test]
+fn a_removed_terminals_holder_that_rejects_steady_is_tried_once_and_left() {
+    let log_mark = capture_runner_tracing_mark().expect("tracing capture should install");
+    for open_with_failed_removal in OPEN_EACH_WITH_FAILED_REMOVAL {
+        let (_home, at, terminal, holder) = open_with_failed_removal(log_mark);
+        let rejected = HolderMessage::Rejected {
+            protocol_version: PROTOCOL_VERSION + 1,
+            reason: "unsupported protocol version".to_owned(),
+        };
+        // Twice, so that a second try would be answered and counted.
+        let connections = replace_with_stand_in(&holder, vec![rejected.clone(), rejected]);
+
+        allow_updates(&at.steady);
+
+        wait_for("the stop to be tried", || {
+            (connections.load(Ordering::SeqCst) > 0).then_some(())
+        });
+        // A retry would come 50 ms after the failed stop.
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        let (_, row) = terminal_and_holder_rows(&at.steady, &terminal, &holder.id);
+        assert!(row.is_some());
     }
 }
 

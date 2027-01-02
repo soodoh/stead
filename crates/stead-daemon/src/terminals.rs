@@ -845,10 +845,11 @@ fn retry_due_removals(
                         %holder_id,
                         "removed exited Terminal on retry"
                     );
-                    if !inner.stopping.load(Ordering::Relaxed) {
-                        let removal = entry.item;
+                    // Removing a persisted Terminal sends `TerminalDeleted`, whose cleanup ends
+                    // its holder. An ephemeral one has only an index record, so it sends none.
+                    if entry.item.record.ephemeral && !inner.stopping.load(Ordering::Relaxed) {
                         spawn_cleanup(inner, cleanups, move |inner| {
-                            finish_removed_holder(inner, removal);
+                            clean_up_deleted(inner, &terminal_id);
                         });
                     }
                 } else {
@@ -902,39 +903,6 @@ fn retry_due_stops(
                     .send(SupervisorEvent::RetryHolderStop(Box::new(retry)));
             }
         });
-    }
-}
-
-fn finish_removed_holder(inner: &Inner, removal: PendingRemoval) {
-    let PendingRemoval {
-        holder_id,
-        holder_paths,
-        exit_seq,
-        holder_gone,
-        ..
-    } = removal;
-    let Some(_cleaning) = inner.begin_holder_cleanup(holder_id.clone()) else {
-        return;
-    };
-    let ended = holder_gone
-        || match stop_pty_holder_socket(&holder_paths, exit_seq) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(%holder_id, %error, "cannot stop a removed Terminal's holder");
-                false
-            }
-        };
-    if !ended {
-        return;
-    }
-    remove_holder_files(&holder_paths);
-    let delete_id = holder_id.clone();
-    if let Err(error) = inner
-        .context
-        .database
-        .write(move |tx| holders::delete(tx, &delete_id))
-    {
-        tracing::warn!(%holder_id, %error, "cannot forget an ended Terminal holder");
     }
 }
 

@@ -181,9 +181,6 @@ pub(super) struct HolderLoss {
 pub(super) struct PendingRemoval {
     pub(super) record: TerminalRecord,
     pub(super) holder_id: HolderId,
-    pub(super) holder_paths: HolderPaths,
-    pub(super) exit_seq: Option<Seq>,
-    pub(super) holder_gone: bool,
 }
 
 /// What a runner leaves to [`super::Terminals`] when it ends.
@@ -1015,7 +1012,7 @@ impl PtyRunner {
             }
             self.tell_removed(reason, closers);
             if !removed && retry_on_failure {
-                return RunnerOutcome::RemovalPending(Box::new(self.pending_removal(holder_gone)));
+                return RunnerOutcome::RemovalPending(Box::new(self.pending_removal()));
             }
             return RunnerOutcome::Removed;
         }
@@ -1219,19 +1216,16 @@ impl PtyRunner {
         }
         self.tell_removed(reason, closers);
         if !removed && retry_on_failure {
-            RunnerOutcome::RemovalPending(Box::new(self.pending_removal(false)))
+            RunnerOutcome::RemovalPending(Box::new(self.pending_removal()))
         } else {
             RunnerOutcome::Removed
         }
     }
 
-    fn pending_removal(&self, holder_gone: bool) -> PendingRemoval {
+    fn pending_removal(&self) -> PendingRemoval {
         PendingRemoval {
             record: self.record.clone(),
             holder_id: self.holder_id.clone(),
-            holder_paths: self.holder_paths.clone(),
-            exit_seq: self.exit_seq,
-            holder_gone,
         }
     }
 
