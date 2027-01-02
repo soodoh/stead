@@ -18,7 +18,9 @@ use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for};
 use serde_json::Value;
 use stead_client::Client;
-use stead_daemon::database::{projects as db_projects, worktrees as db_worktrees};
+use stead_daemon::database::{
+    Database, MIGRATIONS, projects as db_projects, threads as db_threads, worktrees as db_worktrees,
+};
 use stead_daemon::needs_you;
 use stead_daemon::project_trust::{CHOICE_TRUSTED, CHOICE_UNTRUSTED, PROMPT_ID};
 use stead_daemon::serve::Options;
@@ -1107,4 +1109,66 @@ fn withdrawing_sole_message_cancels_prompt_and_wakes_sibling() {
     let launches = pi.launches();
     assert_eq!(launches.len(), 1);
     assert!(has_flag(&launches[0].1, "--approve"));
+}
+
+#[test]
+fn upgrading_from_schema_37_adds_project_trust_columns() {
+    let home = Home::new();
+    let repo = init_git_repo(&home.root().join("repo"));
+    let wt_dir = home.root().join("wt");
+    fs::create_dir_all(&wt_dir).unwrap();
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    let project_id = ProjectId::new("01KCRT0000PRE38PROJECT0001");
+    let thread_id = ThreadId::new("01KCRT0000PRE38THREAD00001");
+
+    {
+        let old = Database::open(
+            &paths.database(),
+            &paths.progress_note(),
+            &MIGRATIONS[..37],
+            home.now(),
+            |_| (),
+        )
+        .unwrap();
+        old.write({
+            let project_id = project_id.clone();
+            let thread_id = thread_id.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO projects (id, path, found_by_root) VALUES (?1, ?2, 0)",
+                    [project_id.as_str(), repo.to_str().unwrap()],
+                )?;
+                tx.execute(
+                    "INSERT INTO worktrees (repo, path, branch, is_named, stage)
+                     VALUES (?1, ?2, 'main', 0, '\"ready\"')",
+                    [repo.to_str().unwrap(), wt_dir.to_str().unwrap()],
+                )?;
+                tx.execute(
+                    "INSERT INTO threads (id, project_id, cwd, state, profile)
+                     VALUES (?1, ?2, ?3, '\"idle\"', 'pi')",
+                    [
+                        thread_id.as_str(),
+                        project_id.as_str(),
+                        wt_dir.to_str().unwrap(),
+                    ],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    }
+
+    let steady = home.start(options(&home));
+    steady
+        .database()
+        .read(|conn| {
+            assert_eq!(db_projects::pi_trust(conn, &project_id)?, None);
+            let worktrees = db_worktrees::all(conn)?;
+            assert_eq!(worktrees.len(), 1);
+            assert!(!worktrees[0].holds_fork_pr);
+            assert_eq!(db_threads::waiting_project_trust(conn, &thread_id)?, None);
+            Ok(())
+        })
+        .unwrap();
 }
