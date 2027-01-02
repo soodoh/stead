@@ -939,6 +939,9 @@ impl ClaudeAdapter {
     }
 
     fn flush_deferred(&mut self) {
+        if self.identity.needs_rewind_restart() {
+            return;
+        }
         while !self.settings.is_waiting_for_startup() && !self.has_settings_command_in_flight() {
             let next_index = match self.deferred_commands.front() {
                 None => break,
@@ -1972,13 +1975,16 @@ impl ClaudeAdapter {
             self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
             return None;
         }
-        if let Some(index) = self
-            .deferred_commands
-            .iter()
-            .position(|command| command.id == steer)
-        {
+        if let Some(index) = self.deferred_commands.iter().position(|command| {
+            command.id == steer
+                && matches!(
+                    command.body,
+                    CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+                )
+        }) {
             self.deferred_commands.remove(index);
             self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
+            self.flush_idle();
             return None;
         }
         let uuid = wire::prompt_uuid(&steer);
@@ -2887,7 +2893,7 @@ impl Adapter for ClaudeAdapter {
             .deferred_commands
             .iter()
             .map(|command| command.id.clone());
-        self.held_commands.iter().cloned().chain(deferred).collect()
+        deferred.chain(self.held_commands.iter().cloned()).collect()
     }
 
     fn has_saved_session(&self) -> bool {

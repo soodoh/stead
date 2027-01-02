@@ -1180,6 +1180,7 @@ test("the filterset excludes deterministic agy binaries and claude_background", 
 		binary("stead-harness", "agy_orders"),
 		binary("stead-harness", "agy_replay"),
 		binary("stead-harness", "claude_background"),
+		binary("stead-harness", "claude_orders"),
 	];
 	const nonPure = [
 		binary("stead-harness", "agy_reader"),
