@@ -319,7 +319,8 @@ impl ViewState<'_> {
     /// Visible choices for the All Projects New thread picker.
     pub(crate) fn new_thread_choices(&self, query: &str) -> Vec<Choice> {
         let entries = self.index.project_entries(&self.loaded.config.sidebar);
-        new_thread_rows(&entries, |id| self.index.project_path(id), query)
+        let suggested = &self.command_palette.directories.items;
+        new_thread_rows(&entries, |id| self.index.project_path(id), suggested, query)
             .into_iter()
             .map(|row| match row {
                 NewThreadRow::Project(entry) => Choice::NewThreadProject(entry.id),
@@ -463,7 +464,7 @@ impl App {
                     hook(self)
                 } else {
                     self.open_picker(PickerKind::NewThread);
-                    Vec::new()
+                    self.sync_palette_query()
                 }
             }
             Some(ProjectKey::One { project_id, .. }) => match self.index.project_path(project_id) {

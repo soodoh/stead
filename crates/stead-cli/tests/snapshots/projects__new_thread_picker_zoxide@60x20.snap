@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/projects.rs
+---
+" ≡  Stead / Newest stead                        i   >_   ± "
+"╭ New thread ──────────────────────────────────────────────╮"
+"│›                                                         │"
+"│                                                          │"
+"│› blog                                         /work/blog │"
+"│  Old-API [missing]                     /work/gone-active │"
+"│  Stead                                       /work/stead │"
+"│  Alpha                                       /work/alpha │"
+"│  Archive-Repo [missing]                  /work/gone-idle │"
+"│  zeta                                         /work/zeta │"
+"│  Add dotfiles                             /code/dotfiles │"
+"│  Add site                              /code/soodoh/site │"
+"╰ Enter starts · path or URL · Esc closes ─────────────────╯"
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · idle                                           "
+" All Projects  ● local  1/4   1 󰍪                   F1 keys "

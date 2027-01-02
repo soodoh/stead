@@ -196,7 +196,7 @@ fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
 
     // Blank query lists every Project in picker order (active then inactive), never All Projects.
     assert_eq!(
-        new_thread_rows(&entries, path_of, ""),
+        new_thread_rows(&entries, path_of, &[], ""),
         vec![
             NewThreadRow::Project(entries[0].clone()),
             NewThreadRow::Project(entries[1].clone()),
@@ -206,7 +206,7 @@ fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
 
     // Fuzzy query ranks Projects without All Projects and adds no clone/directory row.
     assert_eq!(
-        new_thread_rows(&entries, path_of, "ste"),
+        new_thread_rows(&entries, path_of, &[], "ste"),
         vec![
             NewThreadRow::Project(entries[0].clone()),
             NewThreadRow::Project(entries[2].clone()),
@@ -215,7 +215,7 @@ fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
 
     // `owner/repo` keeps matching Projects first, then appends the clone row.
     assert_eq!(
-        new_thread_rows(&entries, path_of, "soodoh/stead"),
+        new_thread_rows(&entries, path_of, &[], "soodoh/stead"),
         vec![
             NewThreadRow::Project(entries[2].clone()),
             NewThreadRow::Clone {
@@ -232,7 +232,7 @@ fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
         ("ssh://git@example.com/team/demo", "demo"),
     ] {
         assert_eq!(
-            new_thread_rows(&entries, path_of, url),
+            new_thread_rows(&entries, path_of, &[], url),
             vec![NewThreadRow::Clone {
                 source: url.to_owned(),
                 repo_name: repo_name.to_owned(),
@@ -244,7 +244,7 @@ fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
     // Bare `/` never offers an add-folder row (even when a Project title contains `/`).
     for bare in ["/", "//"] {
         assert!(
-            new_thread_rows(&entries, path_of, bare)
+            new_thread_rows(&entries, path_of, &[], bare)
                 .into_iter()
                 .all(|row| matches!(row, NewThreadRow::Project(_))),
             "{bare}"
@@ -253,24 +253,87 @@ fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
 
     // Invalid clone sources offer no clone or directory row.
     for bad in ["foo/bar/baz", "-bad/repo", "https://", "ext::/tmp/r"] {
-        assert_eq!(new_thread_rows(&entries, path_of, bad), vec![], "{bad}");
+        assert_eq!(
+            new_thread_rows(&entries, path_of, &[], bad),
+            vec![],
+            "{bad}"
+        );
     }
 
     // An absolute path matching an existing Project returns that Project without a duplicate add row.
     assert_eq!(
-        new_thread_rows(&entries, path_of, "/work/stead/"),
+        new_thread_rows(&entries, path_of, &[], "/work/stead/"),
         vec![NewThreadRow::Project(entries[0].clone())]
     );
 
     // An unadded absolute path offers a Directory row with trailing slash normalized.
     assert_eq!(
-        new_thread_rows(&entries, path_of, "/work/new-repo/"),
+        new_thread_rows(&entries, path_of, &[], "/work/new-repo/"),
         vec![NewThreadRow::Directory("/work/new-repo".to_owned())]
     );
     // Paths containing control characters are rejected.
     assert_eq!(
-        new_thread_rows(&entries, path_of, "/work/\x1b[31mrepo"),
+        new_thread_rows(&entries, path_of, &[], "/work/\x1b[31mrepo"),
         vec![]
+    );
+}
+
+#[test]
+fn new_thread_rows_put_suggested_directories_between_projects_and_clone() {
+    let entries = vec![
+        project("stead", "Stead", true, false),
+        project("slash", "soodoh/stead", false, false),
+    ];
+    let path_of = |id: &str| Some(format!("/work/{id}"));
+    let suggested = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|&path| path.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let directory = |path: &str| NewThreadRow::Directory(path.to_owned());
+
+    // One that became a Project since Steady suggested it isn't offered twice.
+    assert_eq!(
+        new_thread_rows(
+            &entries,
+            path_of,
+            &suggested(&["/work/stead", "/home/me/dotfiles"]),
+            ""
+        ),
+        vec![
+            NewThreadRow::Project(entries[0].clone()),
+            NewThreadRow::Project(entries[1].clone()),
+            directory("/home/me/dotfiles"),
+        ]
+    );
+
+    assert_eq!(
+        new_thread_rows(
+            &entries,
+            path_of,
+            &suggested(&["/code/soodoh/stead"]),
+            "soodoh/stead"
+        ),
+        vec![
+            NewThreadRow::Project(entries[1].clone()),
+            directory("/code/soodoh/stead"),
+            NewThreadRow::Clone {
+                source: "soodoh/stead".to_owned(),
+                repo_name: "stead".to_owned(),
+            },
+        ]
+    );
+
+    // A typed path comes before the suggestions that merely match it, and only once.
+    assert_eq!(
+        new_thread_rows(
+            &entries,
+            path_of,
+            &suggested(&["/code/app-old", "/code/app"]),
+            "/code/app/"
+        ),
+        vec![directory("/code/app"), directory("/code/app-old")]
     );
 }
 
@@ -363,7 +426,21 @@ fn is_log(event: &ClientEvent) -> bool {
 }
 
 fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
+    matches!(event, ClientEvent::Response { .. }) && !is_background_response(event)
+}
+
+/// Whether `event` answers a request that the tests don't drive: View activity, or the New thread
+/// picker's `directory_suggest`, which a fake Steady with no responder for it refuses.
+fn is_background_response(event: &ClientEvent) -> bool {
+    let is_suggestion = match event {
+        ClientEvent::Response { outcome, .. } => match outcome {
+            Outcome::Result(ResponseBody::DirectorySuggestions { .. }) => true,
+            Outcome::Error(error) => error.message.contains("DirectorySuggest"),
+            Outcome::Result(_) => false,
+        },
+        _ => false,
+    };
+    is_suggestion || common::is_view_response(event)
 }
 
 fn open(steady: &FakeSteady) -> Driver {
@@ -499,6 +576,7 @@ fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
                     | RequestBody::ViewClose { .. }
                     | RequestBody::SettingsSchema
                     | RequestBody::SettingsText
+                    | RequestBody::DirectorySuggest { .. }
             )
         })
         .collect()
@@ -1884,7 +1962,7 @@ fn new_thread_picker_failed_create_lands_in_chosen_project_needs_you() {
                 outcome: Outcome::Error(_),
                 ..
             }
-        ) && !common::is_view_response(event)
+        ) && !is_background_response(event)
     });
     assert_shows(&driver, "Old-API ▾");
     assert_open(&driver, "Old-API / Needs you");
@@ -1918,7 +1996,7 @@ fn new_thread_picker_failed_create_lands_in_chosen_project_needs_you() {
                 outcome: Outcome::Error(_),
                 ..
             }
-        ) && !common::is_view_response(event)
+        ) && !is_background_response(event)
     });
     assert_shows(&driver, "New Repo ▾");
     assert_open(&driver, "New Repo / Needs you");
@@ -2043,4 +2121,142 @@ fn new_thread_picker_waiting_pins_clicked_row_and_ignores_mouse_wheel() {
             },
         ]
     );
+}
+
+/// The queries and limits of the `directory_suggest` requests so far.
+fn suggestion_requests(steady: &FakeSteady) -> Vec<(Option<String>, Option<u32>)> {
+    steady
+        .requests()
+        .into_iter()
+        .filter_map(|request| match request.body {
+            RequestBody::DirectorySuggest { query, limit } => Some((query, limit)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn suggests(path: &'static str) -> impl Fn(&ClientEvent) -> bool {
+    move |event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::DirectorySuggestions { directories }),
+                ..
+            } if directories.iter().any(|directory| directory == path)
+        )
+    }
+}
+
+#[test]
+fn new_thread_picker_lists_zoxide_repos_before_clone_and_adds_the_picked_one() {
+    let steady = a_picker_steady();
+    let added = a_project_record("site", "/code/soodoh/site", None);
+    steady.append_thread_log(&ThreadId::new("draft-site"), []);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::DirectorySuggest { query, .. } => {
+            let directories = match query.as_deref() {
+                None => vec!["/code/dotfiles".to_owned(), "/code/soodoh/site".to_owned()],
+                Some("soodoh/site") => vec!["/code/soodoh/site".to_owned()],
+                Some(_) => Vec::new(),
+            };
+            Some(Outcome::Result(ResponseBody::DirectorySuggestions {
+                directories,
+            }))
+        }
+        RequestBody::ProjectAdd { path, .. } if path == "/code/soodoh/site" => {
+            Some(Outcome::Result(ResponseBody::ProjectAdded {
+                project: added.clone(),
+            }))
+        }
+        RequestBody::ThreadCreate { cwd, .. } => {
+            let thread = fake_steady::a_thread("draft-site", cwd, None, ThreadState::Idle);
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(thread),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+
+    driver.key(alt('n'));
+    driver.wait_for(suggests("/code/dotfiles"));
+    let picker = new_thread_picker_text(&driver);
+    let last_project = picker.find("zeta").expect("the last Project");
+    let first_suggestion = picker.find("Add dotfiles").expect("a suggestion");
+    assert!(last_project < first_suggestion, "{picker}");
+    assert_app_snapshots!(driver, "new_thread_picker_zoxide");
+
+    press(&mut driver, "soodoh/site");
+    driver.wait_for(suggests("/code/soodoh/site"));
+    let picker = new_thread_picker_text(&driver);
+    let suggestion = picker.find("› Add site").expect("the suggestion, selected");
+    assert!(
+        suggestion < picker.find("Clone site").expect("clone"),
+        "{picker}"
+    );
+
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    driver.wait_for(is_response);
+    driver.wait_for(is_log);
+    assert_open(&driver, "site / New thread");
+    assert_eq!(
+        asked(&steady),
+        [
+            RequestBody::ProjectAdd {
+                path: "/code/soodoh/site".to_owned(),
+                title: None,
+            },
+            RequestBody::ThreadCreate {
+                cwd: "/code/soodoh/site".to_owned(),
+                title: None,
+                options: None,
+                workspace: None,
+            },
+        ]
+    );
+    let requests = suggestion_requests(&steady);
+    assert_eq!(requests.first(), Some(&(None, None)));
+    assert_eq!(
+        requests.last(),
+        Some(&(Some("soodoh/site".to_owned()), None))
+    );
+}
+
+#[test]
+fn new_thread_zoxide_false_sends_no_directory_suggest() {
+    let steady = a_picker_steady();
+    answer_create(&steady);
+    let mut driver = open_in_all_projects(&steady);
+    driver.save_config("[new_thread]\nzoxide = false\n");
+
+    driver.key(alt('n'));
+    press(&mut driver, "std");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    driver.wait_for(is_log);
+    assert_open(&driver, "Stead / New thread");
+    assert_eq!(suggestion_requests(&steady), []);
+}
+
+#[test]
+fn turning_zoxide_off_drops_the_rows_the_open_picker_has() {
+    let steady = a_picker_steady();
+    steady.respond_with(|body, _| match body {
+        RequestBody::DirectorySuggest { .. } => {
+            Some(Outcome::Result(ResponseBody::DirectorySuggestions {
+                directories: vec!["/code/dotfiles".to_owned()],
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+    driver.key(alt('n'));
+    driver.wait_for(suggests("/code/dotfiles"));
+
+    driver.save_config("[new_thread]\nzoxide = false\n");
+    press(&mut driver, "dot");
+
+    let picker = new_thread_picker_text(&driver);
+    assert!(!picker.contains("Add dotfiles"), "{picker}");
 }
