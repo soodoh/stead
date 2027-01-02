@@ -7,7 +7,7 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady};
 use common::open_thread::{
     CWD, Log, THREAD, asked, assert_hides, assert_shows, click_on, completed, control, create,
-    find, is_response, is_snapshot, patch, send, set_turn, started, text, tool, type_text, user,
+    find, is_snapshot, patch, send, set_turn, started, text, tool, type_text, user,
 };
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
@@ -495,7 +495,7 @@ fn a_draft_changed_elsewhere_shows_unless_it_was_changed_here_too() {
     type_text(&mut driver, "from here");
     driver.tick_at(1000);
     assert_asked(&steady, &[set_draft(THREAD, "from here")]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     change(&mut driver, THREAD, "from here");
     driver.key(KeyCode::Left);
     change(&mut driver, THREAD, "from the laptop");
@@ -533,8 +533,8 @@ fn the_records_of_what_was_saved_from_here_change_nothing() {
     type_text(&mut driver, " two");
     driver.tick_at(2000);
     // Steady answers before it sends the records.
-    driver.wait_for(is_response);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
+    driver.wait_for_response();
     put_thread(&steady, THREAD, Some("one"));
     driver.wait_for(is_index_change);
     assert_eq!(first_row(&driver), "one two");
@@ -563,7 +563,7 @@ fn a_draft_that_steady_refuses_stays_and_is_tried_again_once_it_changes() {
     let mut driver = open(&steady);
     type_text(&mut driver, "one");
     driver.tick_at(1000);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "The Draft isn't saved: the disk is full");
     // Its record changes in something else.
     put_thread(&steady, THREAD, None);
@@ -601,8 +601,8 @@ fn a_save_that_changes_nothing_at_steady_keeps_no_other_device_out() {
     driver.key(KeyCode::Backspace);
     let mut expected = vec![set_draft(THREAD, "a"), set_draft(THREAD, "")];
     assert_asked(&steady, &expected);
-    driver.wait_for(is_response);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
+    driver.wait_for_response();
     change(&mut driver, "from the laptop");
     assert_eq!(first_row(&driver), "from the laptop");
     change(&mut driver, "");
@@ -617,7 +617,7 @@ fn a_save_that_changes_nothing_at_steady_keeps_no_other_device_out() {
     expected.extend(["b", "bc", "b"].map(|text| set_draft(THREAD, text)));
     assert_asked(&steady, &expected);
     for _ in 0..3 {
-        driver.wait_for(is_response);
+        driver.wait_for_response();
     }
     change(&mut driver, "b");
     assert_eq!(first_row(&driver), "b");
@@ -645,7 +645,7 @@ fn a_refused_save_does_not_hide_that_the_next_one_changed_nothing() {
     // Another Device had saved the same text, so none of the three changes anything.
     change_here(&mut driver, "b");
     for _ in 0..3 {
-        driver.wait_for(is_response);
+        driver.wait_for_response();
     }
     change_here(&mut driver, "from the phone");
     assert_eq!(first_row(&driver), "from the phone");
@@ -663,14 +663,14 @@ fn a_draft_changed_elsewhere_while_disconnected_shows_unless_it_was_changed_here
             type_text(&mut driver, "mine");
             driver.tick_at(1000);
             if is_answered {
-                driver.wait_for(is_response);
+                driver.wait_for_response();
             }
             driver.client_event(ClientEvent::Disconnected);
             type_text(&mut driver, here);
             connect_again(&mut driver);
             start_index_over(&mut driver, "from the laptop");
             if !is_answered {
-                driver.wait_for(is_response);
+                driver.wait_for_response();
                 assert_eq!(first_row(&driver), format!("mine{here}"));
                 driver.draw_changes(|_| {});
                 // Its record would be here by now.
@@ -704,7 +704,7 @@ fn a_draft_that_got_lost_with_the_connection_stays_while_it_is_saved_again() {
     // Steady never got it, as its record shows.
     connect_again(&mut driver);
     start_index_over(&mut driver, "");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(first_row(&driver), "mine");
     put_thread(&steady, THREAD, Some("mine"));
     driver.wait_for(is_index_change);
@@ -727,7 +727,7 @@ fn a_draft_saved_before_the_connection_was_lost_gives_way_to_the_record_there_is
     connect_again(&mut driver);
     // Steady had saved it, and another Device has cleared it since.
     start_index_over(&mut driver, "");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     // The record of it may still come.
     driver.tick_at(1700);
     assert_eq!(first_row(&driver), "mine");
@@ -747,14 +747,14 @@ fn a_draft_written_while_disconnected_stays_once_it_is_saved() {
     let mut driver = open(&steady);
     type_text(&mut driver, "mine");
     driver.tick_at(1000);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.client_event(ClientEvent::Disconnected);
     type_text(&mut driver, "!");
     driver.tick_at(2000);
     // It is saved before the index comes.
     connect_again(&mut driver);
     start_index_over(&mut driver, "from the laptop");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(first_row(&driver), "mine!");
     type_text(&mut driver, "?");
     put_thread(&steady, THREAD, Some("mine!"));
@@ -800,7 +800,7 @@ fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
         let expected: Vec<_> = saves.iter().map(|text| set_draft(THREAD, text)).collect();
         assert_asked(&steady, &expected);
         if is_refused {
-            driver.wait_for(is_response);
+            driver.wait_for_response();
         }
         connect_again(&mut driver);
         match record {
@@ -809,7 +809,7 @@ fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
         }
         let answers = saves.len() - usize::from(is_refused);
         for _ in 0..answers {
-            driver.wait_for(is_response);
+            driver.wait_for_response();
         }
         change_here(&mut driver, "from the phone");
         assert_eq!(first_row(&driver), *saves.last().unwrap(), "{saves:?}");
@@ -827,9 +827,9 @@ fn a_save_that_may_have_been_done_before_keeps_no_other_device_out() {
     driver.tick_at(1000);
     connect_again(&mut driver);
     start_index_over(&mut driver, "");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.key(KeyCode::Backspace);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     change_here(&mut driver, "from the phone");
     assert_eq!(first_row(&driver), "");
     driver.tick_at(1500);
@@ -851,14 +851,14 @@ fn a_remote_change_does_not_drain_unanswered_or_later_saves() {
         let expected = [set_draft(THREAD, "old!"), set_draft(THREAD, "")];
         assert_asked(&steady, &expected);
         if answered_first {
-            driver.wait_for(is_response);
-            driver.wait_for(is_response);
+            driver.wait_for_response();
+            driver.wait_for_response();
         }
         // Another Device cleared the Draft before our first save's record arrived.
         change_here(&mut driver, "");
         if !answered_first {
-            driver.wait_for(is_response);
-            driver.wait_for(is_response);
+            driver.wait_for_response();
+            driver.wait_for_response();
         }
         // The record of our first save must not resurrect the deleted text.
         change_here(&mut driver, "old!");
@@ -908,7 +908,7 @@ fn a_remote_change_matching_a_save_does_not_misattribute_later_answers() {
     assert_asked(&steady, &expected);
     change_here(&mut driver, "b");
     for _ in 0..3 {
-        driver.wait_for(is_response);
+        driver.wait_for_response();
     }
     change_here(&mut driver, "bc");
     // The refused third save must not remain stuck in `saving.asked`.
@@ -930,12 +930,12 @@ fn a_remote_change_matching_a_save_does_not_misattribute_later_answers() {
     driver.tick_at(3000);
     assert_asked(&steady, &expected);
     change_here(&mut driver, "b");
-    driver.wait_for(is_response);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
+    driver.wait_for_response();
     connect_again(&mut driver);
     start_index_over(&mut driver, "bc");
     assert_eq!(first_row(&driver), "b");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     change_here(&mut driver, "b");
     assert_eq!(first_row(&driver), "b");
     change_here(&mut driver, "from the phone");
@@ -960,11 +960,11 @@ fn a_retried_save_followed_by_a_clear_does_not_resurrect_stale_text() {
         }
         connect_again(&mut driver);
         start_index_over(&mut driver, "");
-        driver.wait_for(is_response);
+        driver.wait_for_response();
         if !cleared_before_disconnect {
             driver.key(KeyCode::Backspace);
         }
-        driver.wait_for(is_response);
+        driver.wait_for_response();
         // Steady applied both fresh: the first record must not refill the cleared composer.
         change_here(&mut driver, "a");
         assert_eq!(
@@ -1002,7 +1002,7 @@ fn a_retried_save_waits_for_its_record_before_taking_an_earlier_remote_change() 
     connect_again(&mut driver);
     // Steady handled our retried save after another Device's change, so its response arrives
     // before the remote change and our own change.
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     change_here(&mut driver, "from the laptop");
     assert_eq!(first_row(&driver), "my mine");
     change_here(&mut driver, "my mine");
@@ -1033,7 +1033,7 @@ fn an_uncertain_save_does_not_expire_while_disconnected_and_resets_its_wait_on_r
             assert_asked(&steady, &[set_draft(THREAD, "hello")]);
             // First disconnect leaves the save uncertain once its answer arrives.
             connect_again(&mut driver);
-            driver.wait_for(is_response);
+            driver.wait_for_response();
             if !stale.is_empty() {
                 change_here(&mut driver, stale);
                 assert_eq!(
@@ -1111,16 +1111,16 @@ fn a_remote_change_behind_an_uncertain_prefix_does_not_drain_it_or_deadlock() {
                 type_text(&mut driver, "cc");
                 assert_asked(&steady, &[set_draft(THREAD, "old!"), set_draft(THREAD, "")]);
                 connect_again(&mut driver);
-                driver.wait_for(is_response);
-                driver.wait_for(is_response);
+                driver.wait_for_response();
+                driver.wait_for_response();
             } else {
                 assert_asked(&steady, &[set_draft(THREAD, "old!")]);
                 connect_again(&mut driver);
-                driver.wait_for(is_response);
+                driver.wait_for_response();
                 driver.key(KeyCode::Esc);
                 type_text(&mut driver, "cc");
                 assert_asked(&steady, &[set_draft(THREAD, "old!"), set_draft(THREAD, "")]);
-                driver.wait_for(is_response);
+                driver.wait_for_response();
             }
             // Advance past or near RECORD_AFTER before the matching change arrives to verify that
             // matching behind the uncertain prefix resets the wait timer.
@@ -1494,7 +1494,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     driver.key(KeyCode::Tab);
     type_text(&mut driver, "fix it");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let sent = asked(&steady);
     assert_eq!(
         sent,
@@ -1530,10 +1530,10 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     let mut pi_driver = open_with_record(&steady_pi, pi_record);
     type_text(&mut pi_driver, "$tdd go");
     pi_driver.key(KeyCode::Enter);
-    pi_driver.wait_for(is_response);
+    pi_driver.wait_for_response();
     type_text(&mut pi_driver, "/compact now");
     pi_driver.key(KeyCode::Enter);
-    pi_driver.wait_for(is_response);
+    pi_driver.wait_for_response();
     type_text(&mut pi_driver, "/clear");
     // First Enter accepts the popover item without sending; second Enter sends.
     pi_driver.key(KeyCode::Enter);
@@ -1545,7 +1545,7 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
         ],
     );
     pi_driver.key(KeyCode::Enter);
-    pi_driver.wait_for(is_response);
+    pi_driver.wait_for_response();
     type_text(&mut pi_driver, "/model ");
     pi_driver.key(KeyCode::Enter);
     assert_shows(&pi_driver, "Thread options");
@@ -1608,7 +1608,7 @@ fn at_popover_searches_files_truncates_start_and_inserts_chip() {
     let record = thread_record_with("claude", "claude", &[], json!([]), None);
     let mut driver = open_with_record(&steady, record);
     type_text(&mut driver, "@");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "Files");
     assert_shows(&driver, "1/2");
     assert_shows(&driver, "popover_widget.rs");
@@ -1659,7 +1659,7 @@ fn known_chips_render_in_composer_and_sent_message_while_unknown_and_code_stay_p
 
     // Open @, wait for search results, then accept src/app.rs as a chip.
     type_text(&mut driver, "/compact $tdd @");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.key(KeyCode::Tab);
     type_text(&mut driver, "/nope $HOME `$tdd`");
     // Composer shows chips for known command, skill, and file, and plain text for unknown/code.
@@ -1670,7 +1670,7 @@ fn known_chips_render_in_composer_and_sent_message_while_unknown_and_code_stay_p
 
     // Log echoes the sent message; sent bubble shows chips for known names and plain for unknown/code.
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     Log::new(&steady).stream(
         &mut driver,
         [user("m1", "/compact /tdd @src/app.rs /nope $HOME `$tdd`")],
@@ -1811,14 +1811,14 @@ fn sending_while_working_steers_or_queues_via_steady() {
     // First send steers (`queued: false`).
     type_text(&mut driver, "steer me");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_hides(&driver, "Queued until the Turn ends");
 
     // Second send queues (`queued: true`).
     queued.store(true, std::sync::atomic::Ordering::SeqCst);
     type_text(&mut driver, "queue me");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "Queued until the Turn ends");
 
     assert_eq!(
@@ -1948,7 +1948,7 @@ fn harness_skill_clashing_with_stead_command_loses_in_dollar_and_chips() {
     assert_shows(&driver, "$clear hi");
     assert_hides(&driver, "\u{f0eb} clear");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(
         asked(&steady),
         [RequestBody::thread_send(ThreadId::new(THREAD), "$clear hi")]

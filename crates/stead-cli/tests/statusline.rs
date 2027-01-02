@@ -350,14 +350,6 @@ fn open_rich_thread(steady: &FakeSteady, record: serde_json::Value) -> AppDriver
         user("m1", "Check the statusline"),
         started(),
         set_turn("m1"),
-        create(
-            "ctx1",
-            json!({
-                "type": "context_usage",
-                "used_tokens": 52_000,
-                "window_tokens": 100_000,
-            }),
-        ),
         text("a1", "assistant_message", "Ready."),
         completed("f1"),
     ]);
@@ -431,6 +423,7 @@ fn rich_thread_record() -> serde_json::Value {
         "state": "idle",
         "project_id": "stead",
         "empty": false,
+        "context_usage": { "used_tokens": 52_000, "window_tokens": 100_000 },
         "updated_at": "2026-12-24T12:00:00.000Z"
     })
 }
@@ -478,6 +471,26 @@ fn statusline_styles_and_custom_separator_snapshots() {
         "#,
     );
     assert_app_snapshots!(driver, "plain");
+}
+
+#[test]
+fn the_context_segment_follows_the_record_without_a_usage_item_in_the_log() {
+    let steady = FakeSteady::new();
+    let mut record = rich_thread_record();
+    let mut driver = open_rich_thread(&steady, record.clone());
+    driver.save_config("[statusline]\nlines = [[\"context\"]]");
+    assert_shows(&driver, "52% ctx");
+
+    record["context_usage"] = json!({ "used_tokens": 61_000, "window_tokens": 100_000 });
+    steady.upsert_index_record("thread", THREAD, record.clone());
+    driver.wait_for(is_index_change);
+    assert_shows(&driver, "61% ctx");
+
+    // A Rewind can leave none.
+    record.as_object_mut().unwrap().remove("context_usage");
+    steady.upsert_index_record("thread", THREAD, record);
+    driver.wait_for(is_index_change);
+    assert_hides(&driver, "% ctx");
 }
 
 #[test]

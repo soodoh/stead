@@ -141,10 +141,6 @@ fn is_log(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::ThreadLogSnapshot { .. })
 }
 
-fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
-}
-
 /// `stead` started in `cwd` on a Device that remembers `state`, once it has chosen what to open.
 fn start(steady: &FakeSteady, cwd: &str, state: ClientState) -> Driver {
     let mut driver = AppDriver::new(SteadTui::on_device(cwd, state), steady.client());
@@ -678,7 +674,7 @@ fn a_message_refused_after_its_thread_was_left_goes_back_to_that_thread() {
     focus_sidebar(&mut driver);
     select(&mut driver, "Harden CI");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(bottom_bar(&driver).contains("too long"));
     assert_hides(&driver, "› Long");
     focus_sidebar(&mut driver);
@@ -848,7 +844,7 @@ fn a_draft_that_cannot_be_created_leaves_needs_you() {
         }),
     );
     let mut driver = start(&steady, STEAD, ClientState::default());
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(header(&driver).contains("stead / Needs you"));
     assert!(bottom_bar(&driver).contains("no such directory"));
     // The user didn't leave it there.
@@ -947,7 +943,7 @@ fn new_thread_creates_a_draft_in_the_open_project() {
     focus_sidebar(&mut driver);
     select(&mut driver, "+ New thread");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked(&steady), [create(STEAD), create(STEAD)]);
 }
 
@@ -986,8 +982,8 @@ fn the_text_for_a_thread_that_is_refused_is_for_the_next_new_one() {
     driver.key(alt('n'));
     press(&mut driver, "One");
     // The old text is saved first.
-    driver.wait_for(is_response);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
+    driver.wait_for_response();
     // It leads back, to the text that was there.
     assert!(header(&driver).contains("Fix the build"));
     assert_shows(&driver, "› Old ");
@@ -1003,14 +999,14 @@ fn the_text_for_a_thread_that_is_refused_is_for_the_next_new_one() {
     focus_sidebar(&mut driver);
     select(&mut driver, "Harden CI");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(header(&driver).contains("Harden CI"));
     assert_shows(&driver, "› ");
     assert_hides(&driver, "One");
 
     answer_create(&steady);
     driver.key(alt('n'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(header(&driver).contains("stead / New thread"));
     assert_shows(&driver, "› One ");
     assert_shows(&driver, "  Two ");
@@ -1083,7 +1079,7 @@ fn a_new_thread_opened_from_the_index_before_the_answer_gets_its_text() {
     focus_sidebar(&mut driver);
     select(&mut driver, "Created");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(header(&driver).contains("stead / Created"));
     assert_shows(&driver, "› Hello ");
 }
@@ -1105,7 +1101,7 @@ fn a_new_thread_goes_to_the_project_that_steady_says_it_is_in() {
     });
     let mut driver = open(&steady);
     driver.key(alt('n'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(
         header(&driver).contains("blog / New thread"),
         "{}",
@@ -1151,11 +1147,11 @@ fn another_request_that_fails_leaves_a_new_thread_waiting() {
     driver.key(control('c'));
     driver.key(alt('n'));
     press(&mut driver, "New");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(bottom_bar(&driver).contains("no such Thread"));
     assert_shows(&driver, "› New ");
     assert!(!header(&driver).contains("Untitled thread"));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(header(&driver).contains("stead / New thread"));
     assert_shows(&driver, "› New ");
 }
@@ -1170,7 +1166,7 @@ fn a_thread_that_is_created_late_does_not_take_the_user_away() {
     select(&mut driver, "Harden CI");
     driver.key(KeyCode::Enter);
     press(&mut driver, "For CI");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(header(&driver).contains("stead / Harden CI"));
     assert_shows(&driver, "› For CI");
     assert_shows(&driver, "The new Thread is in the sidebar");
@@ -1481,7 +1477,7 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     add_project(&steady, "empty");
     driver.wait_for(is_index_change);
     driver.key(alt('L'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_open(&driver, "empty / New thread");
     assert!(asked(&steady).contains(&create("/work/empty")));
 }
@@ -1495,7 +1491,7 @@ fn a_thread_created_after_a_switch_of_project_stays_in_its_own() {
     driver.key(alt('L'));
     assert_shows(&driver, "All Projects ▾");
     driver.key(alt('L'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_open(&driver, "blog / Post the news");
     assert_hides(&driver, DRAFT);
     driver.key(alt('H'));
@@ -2173,7 +2169,7 @@ fn the_quit_question_goes_once_its_key_would_do_something_else() {
     driver.key(control('c'));
     driver.key(control('c'));
     assert!(asks_to_quit(&driver));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(!asks_to_quit(&driver));
 
     // Another config may give the key another meaning.
@@ -2241,6 +2237,6 @@ fn the_quit_question_goes_once_the_focus_is_where_its_key_is_not_bound() {
     driver.key(control('g'));
     assert!(asks_to_quit(&driver));
     // The new Thread opens, and takes the focus to its composer.
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(!asks_to_quit(&driver));
 }

@@ -15,7 +15,6 @@ use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style};
 use serde_json::{Value, json};
 use stead_cli::app::FileTarget;
-use stead_client::ClientEvent;
 use stead_protocol::request::{
     ErrorCode, MAX_ATTACHMENT_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
@@ -763,11 +762,11 @@ fn a_proposed_plan_can_be_implemented() {
     type_text(&mut driver, "Later");
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.key(KeyCode::Char(' '));
     driver.key(KeyCode::Char('y'));
     assert_hides(&driver, "Implement ─");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let implement = send("Implement the plan.");
     let draft = RequestBody::thread_set_draft(ThreadId::new(THREAD), Some("Later".to_owned()));
     assert_eq!(asked(&steady)[1..], [draft.clone(), implement.clone()]);
@@ -800,7 +799,7 @@ fn a_proposed_plan_can_be_implemented() {
     click_on(&mut driver, "─ Plan ─");
     assert_eq!(asked(&steady).len(), 3);
     click_on(&mut driver, "y Implement");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked(&steady)[1..], [draft, implement.clone(), implement]);
 }
 
@@ -1072,10 +1071,6 @@ fn answer_with_attachments(
     });
 }
 
-fn wait_for_response(driver: &mut AppDriver<SteadTui>) {
-    driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
-}
-
 #[test]
 fn sent_message_attachments_open_by_click_enter_and_picker() {
     let steady = FakeSteady::new();
@@ -1128,7 +1123,7 @@ fn sent_message_attachments_open_by_click_enter_and_picker() {
 
     // Clicking a stored image asks Steady for its path and opens it.
     click_on(&mut driver, "Image 1 · PNG · 1512×982 · 340 KB");
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert_eq!(
         driver.opened_paths(),
         [PathBuf::from("/data/blobs/abc.png")]
@@ -1155,7 +1150,7 @@ fn sent_message_attachments_open_by_click_enter_and_picker() {
     assert_app_snapshots!(driver, "open_file_picker");
     driver.key(KeyCode::Down);
     driver.key(KeyCode::Enter);
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert_eq!(
         driver.opened_paths(),
         [
@@ -1167,7 +1162,7 @@ fn sent_message_attachments_open_by_click_enter_and_picker() {
 
     // UnknownAttachment reports an error instead of opening anything.
     driver.open_file(FileTarget::Stored(ContentRef::new("gone-ref")));
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert_shows(&driver, "the Attachment file is gone");
     assert_eq!(driver.opened_paths().len(), 3);
 
@@ -1199,7 +1194,7 @@ fn sent_message_attachments_open_by_click_enter_and_picker() {
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Enter);
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert_hides(&driver, "Enter opens · Esc closes");
     assert_eq!(driver.opened_paths(), [PathBuf::from("/data/solo.png")]);
 }
@@ -1262,7 +1257,7 @@ fn tool_call_images_show_inside_output_and_open() {
 
     // Clicking the stored image requests its path and opens it.
     click_on(&mut driver, "Image 1 · PNG · 1512×982 · 340 KB");
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert_eq!(
         driver.opened_paths(),
         [PathBuf::from("/data/blobs/tool-img-1.png")]
@@ -1275,7 +1270,7 @@ fn tool_call_images_show_inside_output_and_open() {
 
     // Enter on the open call with one stored image opens it directly.
     driver.key(KeyCode::Enter);
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert_eq!(
         driver.opened_paths(),
         [
@@ -1371,7 +1366,7 @@ fn opening_over_ssh_copies_path_and_announces_it() {
     driver.wait_for(is_snapshot);
 
     click_on(&mut driver, "Image 1 · PNG · 1 KB");
-    wait_for_response(&mut driver);
+    driver.wait_for_response();
     assert!(driver.opened_paths().is_empty());
     assert_eq!(driver.copied(), ["/remote/blobs/shot.png"]);
     assert_shows(&driver, "Over SSH, copied /remote/blobs/shot.png");

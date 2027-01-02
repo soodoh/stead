@@ -7,7 +7,7 @@ use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady, a_thread};
 use common::open_thread::{
     CWD, THREAD, asked, assert_hides, assert_shows, click_on, completed, control, create,
-    is_response, is_snapshot, notice, patch, set_turn, started, text, type_text, user,
+    is_snapshot, notice, patch, set_turn, started, text, type_text, user,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
@@ -401,7 +401,7 @@ fn edit_from_here_rewinds_to_before_the_message_and_puts_it_back() {
         attachments: vec![ContentRef::new("shot-ref")],
     };
     steady.wait_for_request(|body| *body == sent);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_hides(&driver, "shot.png ━");
 }
 

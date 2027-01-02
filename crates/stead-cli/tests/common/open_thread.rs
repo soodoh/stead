@@ -200,10 +200,6 @@ pub fn is_snapshot(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::ThreadLogSnapshot { .. })
 }
 
-pub fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. }) && !super::is_view_response(event)
-}
-
 /// The TUI with the Thread open, whose log so far is what was appended before.
 pub fn open(steady: &FakeSteady) -> AppDriver<SteadTui> {
     answer(steady, vec![a_thread(THREAD, CWD, Some("Fix the build"))]);

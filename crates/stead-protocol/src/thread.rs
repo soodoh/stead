@@ -97,6 +97,19 @@ pub enum ThreadState {
     Interrupted,
 }
 
+/// How full the context window of a Thread's own agent is, not a Subagent's, as the Thread's record
+/// says. It is what the latest [`context_usage`](crate::thread_log::ItemKind::ContextUsage) item
+/// that wasn't rewound says, which can be older than the items that a client holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ContextUsage {
+    /// The tokens in the context window.
+    pub used_tokens: u64,
+    /// The most tokens it can hold, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+}
+
 /// Whether a Thread in [`ThreadState::WaitingForReset`] has a scheduled resume, or ran out of
 /// retries after hitting the usage limit again.
 ///

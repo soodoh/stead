@@ -194,8 +194,8 @@ fn open_with_record(steady: &FakeSteady, record: serde_json::Value) -> AppDriver
 fn wait_for_metadata(driver: &mut AppDriver<SteadTui>, steady: &FakeSteady) {
     steady.wait_for_request(|body| matches!(body, RequestBody::HarnessList));
     steady.wait_for_request(|body| matches!(body, RequestBody::ModelList { .. }));
-    driver.wait_for(is_response);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
+    driver.wait_for_response();
 }
 
 #[test]
@@ -525,7 +525,7 @@ fn shift_tab_cycles_modes_skipping_unsupported_and_implement_plan_exits_plan_mod
     // Shift-Tab skips unsupported `auto_accept_edits_access` and goes straight to plan mode.
     driver.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     steady.wait_for_request(|body| matches!(body, RequestBody::ThreadSetOptions { .. }));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(asked(&steady).contains(&RequestBody::ThreadSetOptions {
         thread_id: ThreadId::new(THREAD),
         options: ThreadOptions {
@@ -936,7 +936,7 @@ fn shift_tab_exits_plan_mode_on_plan_only_acp_capabilities() {
             RequestBody::ThreadSetOptions { options, .. } if options.plan_mode == Some(true)
         )
     });
-    driver.wait_for(is_response);
+    driver.wait_for_response();
 
     steady.upsert_index_record(
         "thread",

@@ -162,6 +162,21 @@ export type CloseReason = "stopped_on_request" | "device_revoked" | "unsupported
 export type ContentRef = string;
 
 /**
+ * How full the context window of a Thread's own agent is, not a Subagent's, as the Thread's record
+ * says. It is what the latest [`context_usage`](crate::thread_log::ItemKind::ContextUsage) item
+ * that wasn't rewound says, which can be older than the items that a client holds.
+ */
+export type ContextUsage = { 
+/**
+ * The tokens in the context window.
+ */
+used_tokens: number, 
+/**
+ * The most tokens it can hold, if known.
+ */
+window_tokens?: number | null, };
+
+/**
  * A control frame: one JSON message on the wire.
  *
  * Like every enum on the wire, it is internally tagged with a `type` field, and its

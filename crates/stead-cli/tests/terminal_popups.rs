@@ -7,7 +7,7 @@ use std::process::Command;
 
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
-use common::open_thread::{assert_hides, assert_shows, click_on, find, is_response};
+use common::open_thread::{assert_hides, assert_shows, click_on, find};
 use common::terminal_pane::*;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ fn list_new(steady: &FakeSteady, driver: &mut Driver, ephemeral: bool) {
 
 /// Waits until Steady has opened the popup's Terminal and its View is attached.
 fn wait_for_popup(steady: &FakeSteady, driver: &mut Driver) {
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.wait_for(is_attached);
     list_new(steady, driver, true);
 }
@@ -213,7 +213,7 @@ fn prefix_e_opens_the_scrollback_and_the_screen_in_the_editor_in_a_one_shot_tab(
 
     // The editor shows in its Tab.
     steady.seed_terminal(&new(), size(86, 36), "~ editing");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     list_new(&steady, &mut driver, false);
     put_and_tell(&steady, &mut driver, with_new_tab());
     driver.wait_for(is_attached);
@@ -291,7 +291,7 @@ fn a_popup_closed_before_steady_has_opened_it_is_closed_then() {
     assert_shows(&driver, "Attaching…");
     prefix(&mut driver, 'x');
     assert_hides(&driver, "Attaching…");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked_until(&steady, 2)[1], close(NEW));
 }
 
@@ -323,7 +323,7 @@ fn a_popup_whose_program_exits_before_its_view_attaches_goes_away() {
     opening(&steady);
     let mut driver = in_pane(&steady, COMMANDS);
     prefix(&mut driver, 'g');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.wait_for(|event| matches!(event, ClientEvent::SubscribeFailed { .. }));
     assert_hides(&driver, "lazygit");
     assert_eq!(typed_into(&steady, &mut driver), PANE);
@@ -507,7 +507,7 @@ fn a_popup_that_steady_cannot_open_says_why() {
     });
     let mut driver = in_pane(&steady, COMMANDS);
     prefix(&mut driver, 'g');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_hides(&driver, "Attaching…");
     assert_shows(&driver, "there is no such shell");
     assert_eq!(typed_into(&steady, &mut driver), PANE);
@@ -615,7 +615,7 @@ fn a_command_runs_in_a_new_tab_and_goes_there() {
         asked_until(&steady, 1),
         [placed("yazi", TerminalOnExit::Close, new_tab)]
     );
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     list_new(&steady, &mut driver, false);
     put_and_tell(&steady, &mut driver, with_new_tab());
     driver.wait_for(is_attached);
@@ -656,7 +656,7 @@ fn a_command_splits_the_pane_of_a_terminal_tab() {
         asked_until(&steady, 1),
         [placed("gitui", TerminalOnExit::Keep, split)]
     );
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let mut split = layout(2, json!({ "terminal": PANE, "visible": true }));
     let beside = json!({ "split": "beside", "children": [
         { "weight": 1.0, "node": { "pane": IN_TAB } },
@@ -688,7 +688,7 @@ fn a_command_splits_the_conversation_into_its_terminal_pane() {
         asked_until(&steady, 1),
         [placed("gitui", TerminalOnExit::Keep, pane)]
     );
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     list_new(&steady, &mut driver, false);
     put_and_tell(
         &steady,
@@ -742,7 +742,7 @@ fn arguments_of(steady: &FakeSteady, driver: &mut Driver, launch: Launch, value:
         .env("PAGER", value)
         .output()
         .unwrap();
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     String::from_utf8(output.stdout).unwrap()
 }
 

@@ -45,6 +45,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
   ```
 
   In `default` mode an `Agent` call ran without the `allow` rule too. Without `defaultMode`, the TUI is in auto mode, where an `Agent` call stops at "Auto mode can't check actions in this session", allow rule or not: the safety check runs on the server. With `defaultMode` set, `hasSeenAutoDefaultNudge` keeps away a dialog that offers auto mode and takes the first keys typed. The fake server gets more than the request for what you typed: one that names the session, with no tools, can come first, and the last message can have role `system`. So pick each reply by what the request holds, not by its turn. For headless `-p` or `stream-json` runs, `bun scripts/probe-claude.ts` (see `--help`) sets up that home, config and fake SSE server and outputs the captured wire and session files.
+- **Generated orders:** after changing `crates/stead-harness/src/claude.rs`, `src/claude/` or the generator in [`claude_orders.rs`](../../crates/stead-harness/tests/claude_orders.rs), run its sweep with a new seed (the command is in the module docs), and report failures that also occur on the merge base as separate issues.
 
 ## pi
 

@@ -741,3 +741,80 @@ fn a_message_from_before_the_log_named_its_turn_gains_it() {
     assert_eq!(entries(&home, &quiet.0), [&quiet.1[..], &added].concat());
     assert_eq!(entries(&home, &empty.0), []);
 }
+
+#[test]
+fn threads_from_before_the_context_usage_column_gain_what_their_logs_say() {
+    let home = Home::new();
+    let usage = |id: &str, used: u64, window: Option<u64>| {
+        let mut item = json!({ "type": "context_usage", "used_tokens": used });
+        if let Some(window) = window {
+            item["window_tokens"] = json!(window);
+        }
+        created(id, item)
+    };
+    let patch = |id: &str, patch: Value| json!({ "type": "patch", "item_id": id, "patch": patch });
+    let report = |id: &str, used: u64, window: u64| {
+        let report = json!({
+            "type": "set_context_usage", "used_tokens": used, "window_tokens": window,
+        });
+        patch(id, report)
+    };
+    let rewound = |id: &str| patch(id, json!({ "type": "mark_rewound", "rewind_id": "r1" }));
+    let mut subagents = usage("subagents", 7, Some(10));
+    subagents["item"]["scope"] = json!("helper");
+    let logs = [
+        (
+            "patched",
+            vec![
+                usage("old", 1, Some(100)),
+                usage("new", 2, None),
+                subagents.clone(),
+                report("new", 3, 200),
+                report("new", 4, 200),
+                report("subagents", 8, 10),
+            ],
+            json!({ "used_tokens": 4, "window_tokens": 200 }),
+        ),
+        (
+            "rewound",
+            vec![
+                usage("kept", 5, None),
+                usage("gone", 6, Some(100)),
+                report("gone", 9, 100),
+                rewound("gone"),
+            ],
+            json!({ "used_tokens": 5 }),
+        ),
+        ("subagents-only", vec![subagents], Value::Null),
+        ("empty", vec![], Value::Null),
+    ];
+    let mut old = String::new();
+    for (thread_id, log, _) in &logs {
+        old += &format!(
+            r#"INSERT INTO threads (id, cwd, state, profile)
+               VALUES ('{thread_id}', '/', '"idle"', 'claude');
+               INSERT INTO harness_sessions (thread_id, session_index, mapping_state)
+               VALUES ('{thread_id}', 0, '{{}}');"#
+        );
+        for (seq, body) in (1..).zip(log) {
+            let json = serde_json::to_string(&old_entry(seq, None, body)).unwrap();
+            old += &format!("INSERT INTO thread_log VALUES ('{thread_id}', {seq}, '{json}');");
+        }
+    }
+    open_before(&home, 38)
+        .write(move |tx| tx.execute_batch(&old))
+        .unwrap();
+
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let records = wait_for("the Environment index", || {
+        while client.events().try_recv().is_ok() {}
+        let (cursor, records) = client.environment_index(index)?;
+        cursor.map(|_| records)
+    });
+    for (thread_id, _, expected) in &logs {
+        let record = records.get(THREAD_RECORD_KIND, thread_id).unwrap();
+        assert_eq!(record["context_usage"], *expected, "{thread_id}");
+    }
+}

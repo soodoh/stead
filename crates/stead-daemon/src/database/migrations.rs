@@ -1143,6 +1143,55 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE worktrees ADD COLUMN holds_fork_pr INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE threads ADD COLUMN waiting_project_trust TEXT;
 ",
+    "
+    -- How full the context window of each Thread's own agent is (#1116), as `ContextUsage` JSON on
+    -- the wire, and the `context_usage` item of its log that says so: the latest that has no scope
+    -- and wasn't rewound. Both are NULL when there is none.
+    ALTER TABLE threads ADD COLUMN context_usage TEXT;
+    ALTER TABLE threads ADD COLUMN context_usage_item TEXT;
+    WITH
+    rewound AS MATERIALIZED (
+        SELECT thread_id, entry ->> '$.body.item_id' AS item_id
+        FROM thread_log
+        WHERE entry ->> '$.body.patch.type' = 'mark_rewound'
+    ),
+    -- With `max`, SQLite takes the other columns from the row that has it.
+    latest AS MATERIALIZED (
+        SELECT thread_id, max(seq) AS seq,
+            entry ->> '$.body.item.id' AS item_id,
+            entry ->> '$.body.item.used_tokens' AS used_tokens,
+            entry ->> '$.body.item.window_tokens' AS window_tokens
+        FROM thread_log
+        WHERE entry ->> '$.body.item.type' = 'context_usage'
+            AND entry ->> '$.body.item.scope' IS NULL
+            AND (thread_id, entry ->> '$.body.item.id') NOT IN (SELECT thread_id, item_id FROM rewound)
+        GROUP BY thread_id
+    ),
+    -- What the last report since then said, which replaces both numbers.
+    reported AS MATERIALIZED (
+        SELECT thread_id, max(seq) AS seq,
+            entry ->> '$.body.patch.used_tokens' AS used_tokens,
+            entry ->> '$.body.patch.window_tokens' AS window_tokens
+        FROM thread_log
+        WHERE entry ->> '$.body.patch.type' = 'set_context_usage'
+            AND (thread_id, entry ->> '$.body.item_id') IN (SELECT thread_id, item_id FROM latest)
+        GROUP BY thread_id
+    )
+    UPDATE threads SET
+        context_usage_item = now.item_id,
+        context_usage = json_object(
+            'used_tokens', now.used_tokens,
+            'window_tokens', now.window_tokens
+        )
+    FROM (
+        SELECT latest.thread_id, latest.item_id,
+            iif(reported.seq IS NULL, latest.used_tokens, reported.used_tokens) AS used_tokens,
+            iif(reported.seq IS NULL, latest.window_tokens, reported.window_tokens)
+                AS window_tokens
+        FROM latest LEFT JOIN reported ON reported.thread_id = latest.thread_id
+    ) AS now
+    WHERE threads.id = now.thread_id;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

@@ -1154,6 +1154,7 @@ fn archived_thread_shows_unarchive_and_errors_and_missing_thread_are_shown() {
         if !popup_text(&driver).contains("Searching…") {
             break;
         }
+        // bare-response-wait: the loop looks at the popup again.
         driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
     }
     assert_popup_shows(&driver, "search index busy");

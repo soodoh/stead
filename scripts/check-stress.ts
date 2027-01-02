@@ -152,7 +152,7 @@ function blankRange(chars: string[], from: number, to: number): void {
  * `withStrings` and blanking their contents in `withoutStrings`. Both strings keep the original
  * length and newline positions, so match indices align between them.
  */
-function stripRustComments(source: string): StrippedSource {
+export function stripRustComments(source: string): StrippedSource {
 	const withStrings = source.split("");
 	const withoutStrings = source.split("");
 	const literals: string[] = [];
