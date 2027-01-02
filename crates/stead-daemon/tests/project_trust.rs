@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::claude::{FakeClaude, Follower, on_profile, says};
+use common::diagnostics::WaitForNoProcess;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for};
 use serde_json::Value;
@@ -243,12 +244,15 @@ fn wait_for_open_question(follower: &Follower) -> HarnessRequestId {
         .expect("open project-trust question")
 }
 
-fn wait_for_assistant_reply(follower: &Follower, expected: &str) {
-    follower.wait_until(&format!("assistant reply `{expected}`"), |items| {
+fn wait_for_turn_reply(follower: &Follower, turns: usize, expected: &str) -> Vec<Item> {
+    let items = follower.wait_for_turns(turns);
+    assert!(
         items.iter().any(|item| {
             matches!(&item.kind, ItemKind::AssistantMessage { text, .. } if text == expected)
-        })
-    });
+        }),
+        "expected assistant reply `{expected}` after {turns} turn(s), got: {items:#?}"
+    );
+    items
 }
 
 fn wait_for_turn_completed(follower: &Follower, count: usize) -> Vec<Item> {
@@ -408,11 +412,10 @@ home = "{}"
     // Answering "trusted" launches pi with --approve and settles Needs you.
     answer_trust(&client, &t1, &request_id, CHOICE_TRUSTED);
     index.wait_needs_you_count(0);
-    wait_for_assistant_reply(&f1, "first reply");
-    let items_after_turn1 = wait_for_turn_completed(&f1, 1);
+    let items_after_turn1 = wait_for_turn_reply(&f1, 1, "first reply");
 
     let launches = pi.launches();
-    assert_eq!(launches.len(), 1);
+    assert_eq!(launches.len(), 1, "unexpected launches: {launches:#?}");
     assert!(
         has_flag(&launches[0].1, "--approve"),
         "expected --approve in {:?}",
@@ -437,9 +440,9 @@ home = "{}"
     );
     let f_wt = follow(&home, &t_wt);
     result(&client, RequestBody::thread_send(t_wt.clone(), "in wt"));
-    wait_for_assistant_reply(&f_wt, "worktree reply");
+    wait_for_turn_reply(&f_wt, 1, "worktree reply");
     let launches = pi.launches();
-    assert_eq!(launches.len(), 2);
+    assert_eq!(launches.len(), 2, "unexpected launches: {launches:#?}");
     assert!(
         has_flag(&launches[1].1, "--approve"),
         "Worktree launch must reuse --approve: {:?}",
@@ -453,9 +456,9 @@ home = "{}"
         &client,
         RequestBody::thread_send(t_profile.clone(), "other profile"),
     );
-    wait_for_assistant_reply(&f_profile, "second profile reply");
+    wait_for_turn_reply(&f_profile, 1, "second profile reply");
     let launches = pi.launches();
-    assert_eq!(launches.len(), 3);
+    assert_eq!(launches.len(), 3, "unexpected launches: {launches:#?}");
     assert!(
         has_flag(&launches[2].1, "--approve"),
         "second pi profile must reuse --approve: {:?}",
@@ -485,9 +488,9 @@ home = "{}"
         &client,
         RequestBody::thread_send(forked.id.clone(), "fork prompt"),
     );
-    wait_for_assistant_reply(&f_fork, "forked reply");
+    wait_for_turn_reply(&f_fork, 2, "forked reply");
     let launches = pi.launches();
-    assert_eq!(launches.len(), 4);
+    assert_eq!(launches.len(), 4, "unexpected launches: {launches:#?}");
     assert!(
         has_flag(&launches[3].1, "--fork") && has_flag(&launches[3].1, "--approve"),
         "fork launch must pass --fork and --approve: {:?}",
@@ -505,15 +508,16 @@ home = "{}"
     for socket in home.holder_sockets() {
         let _ = common::end_holder(&socket);
     }
+    home.wait_for_no_process();
 
     let _steady2 = home.start(options(&home));
     let (client2, _) = home.connect();
     let f1_resumed = follow(&home, &t1);
     result(&client2, RequestBody::thread_send(t1.clone(), "resume me"));
-    wait_for_assistant_reply(&f1_resumed, "resumed reply");
+    wait_for_turn_reply(&f1_resumed, 2, "resumed reply");
 
     let launches = pi.launches();
-    assert_eq!(launches.len(), 5);
+    assert_eq!(launches.len(), 5, "unexpected launches: {launches:#?}");
     assert!(
         has_flag(&launches[4].1, "--session") && has_flag(&launches[4].1, "--approve"),
         "resumed launch must pass --session and --approve: {:?}",
@@ -540,7 +544,7 @@ fn untrusted_answer_passes_no_approve_and_reuses_for_worktree() {
     let request_id = wait_for_open_question(&f1);
     answer_trust(&client, &t1, &request_id, CHOICE_UNTRUSTED);
     index.wait_needs_you_count(0);
-    wait_for_assistant_reply(&f1, "untrusted reply");
+    wait_for_turn_reply(&f1, 1, "untrusted reply");
 
     let launches = pi.launches();
     assert_eq!(launches.len(), 1);
@@ -563,7 +567,7 @@ fn untrusted_answer_passes_no_approve_and_reuses_for_worktree() {
     );
     let f_wt = follow(&home, &t_wt);
     result(&client, RequestBody::thread_send(t_wt.clone(), "wt hello"));
-    wait_for_assistant_reply(&f_wt, "wt untrusted");
+    wait_for_turn_reply(&f_wt, 1, "wt untrusted");
     let launches = pi.launches();
     assert_eq!(launches.len(), 2);
     assert!(has_flag(&launches[1].1, "--no-approve"));
@@ -591,7 +595,7 @@ fn repo_without_trust_gated_files_never_asks_and_checks_each_launch_cwd() {
         &client,
         RequestBody::thread_send(t_checkout.clone(), "clean"),
     );
-    wait_for_assistant_reply(&f_checkout, "clean reply");
+    wait_for_turn_reply(&f_checkout, 1, "clean reply");
     let launches = pi.launches();
     assert_eq!(launches.len(), 1);
     assert!(!has_flag(&launches[0].1, "--approve"));
@@ -625,7 +629,7 @@ fn repo_without_trust_gated_files_never_asks_and_checks_each_launch_cwd() {
     assert_eq!(pi.launches().len(), 1);
 
     answer_trust(&client, &wt_thread.id, &request_id, CHOICE_TRUSTED);
-    wait_for_assistant_reply(&f_wt, "wt reply");
+    wait_for_turn_reply(&f_wt, 1, "wt reply");
     let launches = pi.launches();
     assert_eq!(launches.len(), 2);
     assert!(has_flag(&launches[1].1, "--approve"));
@@ -652,7 +656,7 @@ fn agents_skills_in_repo_or_ancestor_asks_while_user_home_skills_does_not() {
     assert!(pi.launches().is_empty());
 
     answer_trust(&client, &t, &request_id, CHOICE_TRUSTED);
-    wait_for_assistant_reply(&f, "skills reply");
+    wait_for_turn_reply(&f, 1, "skills reply");
     let launches = pi.launches();
     assert_eq!(launches.len(), 1);
     assert!(has_flag(&launches[0].1, "--approve"));
@@ -718,7 +722,7 @@ home = "{}"
     );
     let f1 = follow(&home, &t1);
     result(&client, RequestBody::thread_send(t1.clone(), "hi"));
-    wait_for_assistant_reply(&f1, "one");
+    wait_for_turn_reply(&f1, 1, "one");
     assert!(has_flag(&pi.launches()[0].1, "--approve"));
 
     // Now pi-b's trust.json saves `false` for the repo -> disagreement, any "no" wins!
@@ -735,7 +739,7 @@ home = "{}"
     let t2 = create_pi_thread(&client, &repo, "pi-a", Some(WorkspaceStrategy::Checkout));
     let f2 = follow(&home, &t2);
     result(&client, RequestBody::thread_send(t2.clone(), "hi 2"));
-    wait_for_assistant_reply(&f2, "two");
+    wait_for_turn_reply(&f2, 1, "two");
     assert!(has_flag(&pi.launches()[1].1, "--no-approve"));
 
     // Stead's stored answer overrides trust.json.
@@ -751,7 +755,7 @@ home = "{}"
     let t3 = create_pi_thread(&client, &repo, "pi-b", Some(WorkspaceStrategy::Checkout));
     let f3 = follow(&home, &t3);
     result(&client, RequestBody::thread_send(t3.clone(), "hi 3"));
-    wait_for_assistant_reply(&f3, "three");
+    wait_for_turn_reply(&f3, 1, "three");
     assert!(has_flag(&pi.launches()[2].1, "--approve"));
 
     // Clearing Stead's override falls back to trust.json ("untrusted").
@@ -764,7 +768,7 @@ home = "{}"
     let t4 = create_pi_thread(&client, &repo, "pi-a", Some(WorkspaceStrategy::Checkout));
     let f4 = follow(&home, &t4);
     result(&client, RequestBody::thread_send(t4.clone(), "hi 4"));
-    wait_for_assistant_reply(&f4, "four");
+    wait_for_turn_reply(&f4, 1, "four");
     assert!(has_flag(&pi.launches()[3].1, "--no-approve"));
 }
 
@@ -807,7 +811,7 @@ fn fork_pr_worktree_always_gets_no_approve_even_in_trusted_project() {
         &client,
         RequestBody::thread_send(t_undecided.clone(), "check fork"),
     );
-    wait_for_assistant_reply(&f_undecided, "fork reply");
+    wait_for_turn_reply(&f_undecided, 1, "fork reply");
     assert_eq!(pi.launches().len(), 1);
     assert!(has_flag(&pi.launches()[0].1, "--no-approve"));
     assert!(!has_flag(&pi.launches()[0].1, "--approve"));
@@ -846,7 +850,7 @@ fn fork_pr_worktree_always_gets_no_approve_even_in_trusted_project() {
         &client,
         RequestBody::thread_send(t_trusted.clone(), "check fork trusted"),
     );
-    wait_for_assistant_reply(&f_trusted, "fork reply trusted project");
+    wait_for_turn_reply(&f_trusted, 1, "fork reply trusted project");
     assert_eq!(pi.launches().len(), 2);
     assert!(has_flag(&pi.launches()[1].1, "--no-approve"));
     assert!(!has_flag(&pi.launches()[1].1, "--approve"));
@@ -1033,7 +1037,7 @@ fn stopping_or_switching_profile_cancels_prompt_and_wakes_waiting_sibling() {
         panic!("expected ThreadOptionsSet");
     };
     index.wait_needs_you_count(0);
-    wait_for_assistant_reply(&f2, "claude reply");
+    wait_for_turn_reply(&f2, 1, "claude reply");
     let _ = &steady;
 }
 
@@ -1105,7 +1109,7 @@ fn withdrawing_sole_message_cancels_prompt_and_wakes_sibling() {
     // Answering Thread 2's prompt launches only Thread 2 with `--approve`.
     answer_trust(&client, &t2, &req2, CHOICE_TRUSTED);
     index.wait_needs_you_count(0);
-    wait_for_assistant_reply(&f2, "t2 reply");
+    wait_for_turn_reply(&f2, 1, "t2 reply");
     let launches = pi.launches();
     assert_eq!(launches.len(), 1);
     assert!(has_flag(&launches[0].1, "--approve"));
