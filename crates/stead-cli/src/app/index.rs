@@ -21,6 +21,7 @@ use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
+use stead_protocol::project::Project;
 use stead_protocol::quota::{QUOTA_RECORD_KIND, QuotaRecord};
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
@@ -95,6 +96,10 @@ pub(crate) struct ThreadRecord {
     pub(crate) resets_at: Option<Timestamp>,
     /// Scheduled resume or refusal state, while `state == WaitingForReset`.
     pub(crate) usage_limit_resume: Option<UsageLimitResume>,
+    /// The Run that started it, if a Workflow did.
+    pub(crate) run_id: Option<RunId>,
+    /// The name of the Step in that Run.
+    pub(crate) step: Option<String>,
     /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
 }
@@ -129,6 +134,8 @@ impl Default for ThreadRecord {
             suggested_reply: None,
             resets_at: None,
             usage_limit_resume: None,
+            run_id: None,
+            step: None,
             updated_at: None,
         }
     }
@@ -461,6 +468,20 @@ impl Index {
         }
     }
 
+    /// Inserts or updates a Project returned by `project_add` or `project_clone` so it is known
+    /// before the matching Environment index change arrives.
+    pub(crate) fn upsert_project(&mut self, project: &Project) {
+        self.is_live = true;
+        self.projects.insert(
+            project.id.as_str().to_owned(),
+            ProjectRecord {
+                path: project.path.clone(),
+                title: project.title.clone(),
+                missing: project.missing,
+            },
+        );
+    }
+
     /// Adds a Thread that Steady has just created, unless its record is here already.
     pub(crate) fn created(&mut self, thread: Thread, project: Option<&ProjectKey>) {
         if !self.threads.contains_key(&thread.id) {
@@ -542,6 +563,11 @@ impl Index {
         self.quotas
             .values()
             .find(|quota| quota.profiles.iter().any(|slug| slug == profile))
+    }
+
+    /// Every billing account's quota record, in the accounts' own order.
+    pub(crate) fn quotas(&self) -> impl Iterator<Item = &QuotaRecord> {
+        self.quotas.values()
     }
 
     /// Whether `project_id` still has any non-archived, non-hidden Thread.

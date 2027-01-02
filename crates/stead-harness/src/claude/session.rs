@@ -150,16 +150,26 @@ impl ClaudeAdapter {
 
     /// Whether the `result` that has come ends the prompt that started a Fresh session.
     pub(super) fn ends_clearing(&mut self) -> bool {
-        self.identity.clearing.take().is_some() && !self.turn_active
+        let Some(uuid) = self.identity.clearing.take() else {
+            return false;
+        };
+        if self.turn_active {
+            return false;
+        }
+        self.settle_read_message(&uuid);
+        true
     }
 
-    /// Follows Claude to the session an `init` names, after a reset.
-    pub(super) fn follow_session(&mut self, session_id: Option<String>) {
+    /// Follows Claude to the session an `init` names, after a reset. Returns whether that cancelled
+    /// a staged Rewind with no command held for it, so the deferred commands are due once the
+    /// `init` has been read.
+    #[must_use]
+    pub(super) fn follow_session(&mut self, session_id: Option<String>) -> bool {
         let Some(to) = session_id.map(NativeSessionId::new) else {
-            return;
+            return false;
         };
         if to == self.session_id {
-            return;
+            return false;
         }
         if let Some(cause) = self.identity.switching.take() {
             let from = std::mem::replace(&mut self.session_id, to.clone());
@@ -175,11 +185,15 @@ impl ClaudeAdapter {
                 self.identity.settle_rewind();
             }
             self.emit(None, None, EventKind::SessionSwitched { from, to, cause });
-            if staged_rewind && !self.held_commands.is_empty() {
+            if staged_rewind {
+                if self.held_commands.is_empty() {
+                    return true;
+                }
                 self.identity.restart_for_held = true;
                 self.maybe_request_rewind_exit();
             }
         }
+        false
     }
 
     /// Stages a native Rewind to `anchor` and asks the process to exit once idle so the next
@@ -194,7 +208,7 @@ impl ClaudeAdapter {
         if anchor.value.is_empty() {
             return Err("Claude rewind anchor must not be empty.".to_owned());
         }
-        let idle = !self.turn_active && self.pending_prompts.is_empty();
+        let idle = !self.turn_in_progress();
         if idle
             && !self.identity.needs_rewind_restart()
             && self
@@ -217,7 +231,7 @@ impl ClaudeAdapter {
     /// Emits [`AdapterOutput::RequestExit`] once the process is idle and a Rewind restart (or
     /// held-command flush after a cancelled Rewind) is still waiting to be requested.
     pub(super) fn maybe_request_rewind_exit(&mut self) {
-        if self.identity.exit_requested || self.turn_active || !self.pending_prompts.is_empty() {
+        if self.identity.exit_requested || self.turn_in_progress() {
             return;
         }
         let reason = if let Some(cut) = self

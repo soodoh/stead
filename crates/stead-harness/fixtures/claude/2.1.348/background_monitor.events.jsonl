@@ -16,14 +16,14 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000035"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":5613}
 {"type":"context_usage","used_tokens":5613,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5390,"cache_write_tokens":5607,"output_tokens":117,"model":"claude-haiku-5-5","cost":{"nanos":813675,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5390,"cache_write_tokens":5607,"output_tokens":117,"model":"claude-haiku-5-5","cost":{"nanos":813675,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started","cause":{"type":"background_work","finished":[]}}
 {"type":"assistant_message_started","message_id":"msg_0003"}
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":"noticed"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000046"},"type":"assistant_message_finished","message_id":"msg_0003"}
 {"type":"context_usage","used_tokens":5852,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5607,"cache_write_tokens":236,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":88470,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5607,"cache_write_tokens":236,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":88470,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bvihnqdf9","kind":"monitor","description":"ticks","started_at":1798149686033}]}}
@@ -50,5 +50,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0004","delta":"ticed"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000097"},"type":"assistant_message_finished","message_id":"msg_0004"}
 {"type":"context_usage","used_tokens":6350,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5843,"cache_write_tokens":379,"output_tokens":124,"model":"claude-haiku-5-5","cost":{"nanos":168205,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5843,"cache_write_tokens":379,"output_tokens":124,"model":"claude-haiku-5-5","cost":{"nanos":168205,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

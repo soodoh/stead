@@ -56,6 +56,9 @@ pub struct StoredWorktree {
     pub setup_thread_id: Option<ThreadId>,
     /// The Terminal that its setup command last ran in.
     pub setup_terminal_id: Option<TerminalId>,
+    /// Whether this Worktree holds a pull request from a fork (#319). Such Worktrees always launch
+    /// pi with `--no-approve`, even in a trusted Project.
+    pub holds_fork_pr: bool,
 }
 
 /// Selects the columns that [`decode`] reads.
@@ -63,7 +66,7 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "SELECT id, repo, path, branch, is_named, stage, setup_thread_id, setup_terminal_id,
-                 detached_at
+                 detached_at, holds_fork_pr
              FROM worktrees ",
             $rest
         )
@@ -220,6 +223,18 @@ pub fn set_detached_at(
     Ok(())
 }
 
+/// Records whether a Worktree holds a pull request from a fork (#319). A fork PR Worktree always
+/// launches pi with `--no-approve`, even when its Project is trusted.
+pub fn set_holds_fork_pr(
+    tx: &mut WriteTx<'_>,
+    id: i64,
+    holds_fork_pr: bool,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE worktrees SET holds_fork_pr = ?2 WHERE id = ?1")?
+        .execute(params![id, holds_fork_pr])?;
+    Ok(())
+}
+
 /// Records which Thread gets the Tab of a Worktree's next setup Terminal.
 pub fn set_setup_thread(
     tx: &mut WriteTx<'_>,
@@ -293,5 +308,6 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<StoredWorktree> {
         setup_thread_id: row.get::<_, Option<String>>(6)?.map(ThreadId::new),
         setup_terminal_id: row.get::<_, Option<String>>(7)?.map(TerminalId::new),
         detached_at: row.get(8)?,
+        holds_fork_pr: row.get(9)?,
     })
 }

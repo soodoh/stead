@@ -60,7 +60,7 @@ use crate::launch::{
     ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use crate::model_option::{
-    DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption,
+    DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
 };
 use crate::request::{OptionId, RequestId};
 use crate::retry::Retry;
@@ -132,6 +132,18 @@ pub struct ClaudeAdapter {
     /// What else is known about the `pending_prompts`, by the same uuids.
     #[serde(default)]
     sent_messages: BTreeMap<String, SentMessage>,
+    /// Whether Claude has emitted `system/init` for a Turn whose `result` has not arrived yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    turn_initialized: bool,
+    /// Which sent user messages belong to the Turn currently starting or running, cleared when
+    /// the Turn's `result` arrives.
+    #[serde(default, skip_serializing_if = "TurnPrompts::is_unknown")]
+    turn_prompts: TurnPrompts,
+    /// Messages Claude marked `started` and then `cancelled` without echoing yet, kept only so a
+    /// late `user` replay still maps to its command id and original content without keeping
+    /// `turn_in_progress()` wedged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cancelled_read_messages: BTreeMap<String, CancelledReadMessage>,
     #[serde(default)]
     background: Background,
     /// Commands held back after a Rewind restart was staged, so Steady gives them to the next
@@ -167,6 +179,30 @@ pub struct ClaudeAdapter {
 const ULTRACODE_ID: &str = "ultracode";
 const ULTRACODE_DESCRIPTION: &str =
     "Claude may run larger workflows on its own. Uses more tokens and time per task.";
+const FAST_ID: &str = "fast";
+const FAST_DESCRIPTION: &str = "Faster replies that cost more per token. On a Claude subscription \
+     it's paid from usage credits, not from your plan. Turning it on during a Thread also pays \
+     again for the conversation so far.";
+const FAST_COOLDOWN_REASON: &str = "Rate limited. Replies run at standard speed until it resets.";
+const FAST_OUT_OF_CREDITS_REASON: &str = "Out of usage credits.";
+const FAST_OVERAGE_NOTIFICATION_KEY: &str = "fast-mode-overage-rejected";
+
+fn fast_disabled_reason_message(reason: Option<&str>) -> Option<&'static str> {
+    match reason? {
+        "" | "sdk_opt_in_required" | "pending" => None,
+        "free" => Some("Fast mode isn't available on a free plan."),
+        "preference" => Some(
+            "Claude reports fast mode as turned off by the organisation; a gateway can cause this \
+             too.",
+        ),
+        "extra_usage_disabled" => Some("Extra usage is turned off for this account."),
+        "network_error" => Some("Claude couldn't check whether fast mode is available."),
+        "not_first_party" => Some("Fast mode is only available through Anthropic directly."),
+        "disabled_by_env" => Some("Fast mode is turned off by an environment variable."),
+        "model_not_allowed" => Some("Fast mode isn't available for this model."),
+        _ => Some("Fast mode isn't available."),
+    }
+}
 
 fn ultracode_option() -> ModelOption {
     ModelOption {
@@ -178,15 +214,79 @@ fn ultracode_option() -> ModelOption {
     }
 }
 
-fn ultracode_options(available: bool, on: bool) -> Vec<ReportedModelOption> {
-    if !available {
-        return Vec::new();
+fn fast_option() -> ModelOption {
+    ModelOption {
+        id: FAST_ID.to_owned(),
+        name: "Fast mode".to_owned(),
+        description: FAST_DESCRIPTION.to_owned(),
+        category: Some(SPEED_CATEGORY.to_owned()),
+        choices: Vec::new(),
     }
-    vec![ReportedModelOption {
-        option: ultracode_option(),
-        value: ModelOptionValue::Switch(on),
-        held_back: None,
-    }]
+}
+
+/// Anthropic removed Opus 4.8 fast mode on 2026-11-30 and refuses requests even though Claude
+/// 2.1.348–2.1.358 still list it with `supportsFastMode: true`.
+fn is_opus_4_8(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(index) = rest.find("opus-4-8") {
+        let after = &rest[index + "opus-4-8".len()..];
+        if !after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// What Claude says about fast mode on `initialize`, `system/init`, and `result`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FastModeState {
+    #[default]
+    Off,
+    Cooldown,
+    On,
+}
+
+impl FastModeState {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "cooldown" => Some(Self::Cooldown),
+            "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+/// One entry from Claude's model list (`initialize.models` / `list_models.models`) that can offer
+/// fast mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FastModel {
+    value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_model: Option<String>,
+}
+
+impl FastModel {
+    fn from_wire(models: &[wire::Model]) -> Vec<Self> {
+        models
+            .iter()
+            .filter(|model| model.supports_fast_mode)
+            .map(|model| Self {
+                value: model.value.clone(),
+                resolved_model: model.resolved_model.clone(),
+            })
+            .collect()
+    }
+
+    fn matches(&self, model: &str) -> bool {
+        !is_opus_4_8(model)
+            && !is_opus_4_8(&self.value)
+            && !self.resolved_model.as_deref().is_some_and(is_opus_4_8)
+            && (self.value == model || self.resolved_model.as_deref() == Some(model))
+    }
 }
 
 /// Why an `apply_flag_settings` or `get_settings` request was sent.
@@ -199,6 +299,60 @@ enum SettingsReason {
     Option,
     Observed,
     Clear,
+}
+
+/// The model and effort reported by `get_settings` while a model switch finishes `list_models`
+/// and any fast-mode follow-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ModelSwitchTarget {
+    model: String,
+    effort: Option<String>,
+    should_clear_ultracode: bool,
+}
+
+/// An in-flight model or fast-mode change spanning multiple control requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PendingSwitch {
+    /// `SetModel` while fast mode is active: sent `fastMode: false` and waits to send `model`.
+    ModelClearingFast { model: String },
+    /// `SetModel` sent `model` and waits through `get_settings`.
+    ModelApplying { restore_fast: bool },
+    /// `SetModel` answered `get_settings` and waits for `list_models`.
+    ModelListing {
+        #[serde(flatten)]
+        target: ModelSwitchTarget,
+        restore_fast: bool,
+    },
+    /// `SetModel` finished `list_models` and sent `fastMode: true` to restore fast mode on the
+    /// new model.
+    ModelRestoringFast {
+        #[serde(flatten)]
+        target: ModelSwitchTarget,
+    },
+    /// `SetModel` finished `list_models` (and optional `fastMode: true`) between Turns and waits
+    /// for `initialize` to read `fast_mode_state` before emitting `ModelChanged` +
+    /// `ModelOptionsChanged`.
+    ModelRefreshingFast {
+        #[serde(flatten)]
+        target: ModelSwitchTarget,
+    },
+    /// Observed `/model` switched to another model name and waits for `list_models`.
+    ObservedListing {
+        #[serde(flatten)]
+        target: ModelSwitchTarget,
+        emit_options_even_if_same: bool,
+    },
+    /// `SetModelOption("fast", true)` sent `fastMode: false` and waits to send `fastMode: true`.
+    FastResetting,
+    /// `SetModelOption("fast", ...)` sent the final `fastMode` setting and waits to send
+    /// `initialize`.
+    FastApplying,
+    /// `SetModelOption("fast", ...)` sent `initialize` and waits to emit `ModelOptionsChanged`.
+    FastRefreshing,
+    /// A Turn started during the change, so `next`, and the `fastMode: true` or `initialize`
+    /// that enters it, waits for the Turn to end.
+    HeldForTurnEnd { next: Box<PendingSwitch> },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -217,6 +371,17 @@ struct Settings {
     /// reported model to compare against on later `Observed` switches.
     model_reported: bool,
     ultracode: bool,
+    /// Whether the current model offers `ultracode`, once `get_settings` has reported it. `None`
+    /// for older `v1` blobs saved before this field existed, in which case availability is
+    /// inferred from `reported_options` / `ultracode`.
+    ultracode_available: Option<bool>,
+    /// Models from `initialize` / `list_models` that reported `supportsFastMode: true`.
+    fast_models: Vec<FastModel>,
+    fast_state: FastModeState,
+    fast_disabled_reason: Option<String>,
+    fast_out_of_credits: bool,
+    out_of_credits_this_turn: bool,
+    pending_switch: Option<PendingSwitch>,
     /// The options most recently emitted to Steady in a `ModelOptionsChanged` event.
     reported_options: Option<Vec<ReportedModelOption>>,
     /// The options most recently observed in Claude's `get_settings` reply, which can be newer
@@ -227,6 +392,130 @@ struct Settings {
 impl Settings {
     fn is_waiting_for_startup(&self) -> bool {
         self.gating_startup && !self.startup_done
+    }
+
+    fn is_switch_held(&self) -> bool {
+        matches!(
+            self.pending_switch,
+            Some(PendingSwitch::HeldForTurnEnd { .. })
+        )
+    }
+
+    /// Takes the step that waits for the Turn to end, if there is one.
+    fn take_held_switch(&mut self) -> Option<PendingSwitch> {
+        match self.pending_switch.take() {
+            Some(PendingSwitch::HeldForTurnEnd { next }) => Some(*next),
+            other => {
+                self.pending_switch = other;
+                None
+            }
+        }
+    }
+
+    fn current_model(&self) -> Option<&str> {
+        self.last_model.as_ref().map(|(model, _)| model.as_str())
+    }
+
+    fn is_ultracode_available(&self) -> bool {
+        self.ultracode_available.unwrap_or_else(|| {
+            self.ultracode
+                || self
+                    .reported_options
+                    .as_deref()
+                    .is_some_and(|options| options.iter().any(|opt| opt.option.id == ULTRACODE_ID))
+        })
+    }
+
+    fn fast_available(&self) -> bool {
+        let Some(model) = self.current_model() else {
+            return false;
+        };
+        self.fast_models.iter().any(|entry| entry.matches(model))
+    }
+
+    /// Whether fast mode is active (or temporarily held back by cooldown / missing credits) on
+    /// the current model, so a `SetModel` must wait for Turn end and reset/restore `fastMode`.
+    fn should_preserve_fast(&self) -> bool {
+        self.fast_available() && (self.fast_state != FastModeState::Off || self.fast_out_of_credits)
+    }
+
+    fn record_initialize_fast(&mut self, answer: &wire::InitializeResponse) {
+        self.fast_models = FastModel::from_wire(&answer.models);
+        self.record_fast_from_initialize(answer);
+    }
+
+    fn record_refresh_fast(&mut self, answer: &wire::InitializeResponse) {
+        if !answer.models.is_empty() {
+            self.fast_models = FastModel::from_wire(&answer.models);
+        }
+        self.record_fast_from_initialize(answer);
+    }
+
+    fn record_fast_from_initialize(&mut self, answer: &wire::InitializeResponse) {
+        self.fast_state = answer
+            .fast_mode_state
+            .as_deref()
+            .and_then(FastModeState::parse)
+            .unwrap_or(FastModeState::Off);
+        self.fast_disabled_reason = if self.fast_state == FastModeState::On {
+            None
+        } else {
+            answer.fast_mode_disabled_reason.clone()
+        };
+    }
+
+    fn record_turn_fast(&mut self, state: Option<&str>, reason: Option<String>) -> bool {
+        if let Some(parsed) = state.and_then(FastModeState::parse) {
+            self.fast_state = parsed;
+            self.fast_disabled_reason = if parsed == FastModeState::On {
+                None
+            } else {
+                reason
+            };
+            return true;
+        }
+        if let Some(reason) = reason {
+            if self.fast_state != FastModeState::On {
+                self.fast_disabled_reason = Some(reason);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn latest_or_reported_options(&self) -> Vec<ReportedModelOption> {
+        self.latest_options
+            .clone()
+            .or_else(|| self.reported_options.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_options(&self) -> Vec<ReportedModelOption> {
+        let mut options = Vec::new();
+        if self.is_ultracode_available() {
+            options.push(ReportedModelOption {
+                option: ultracode_option(),
+                value: ModelOptionValue::Switch(self.ultracode),
+                held_back: None,
+            });
+        }
+        if self.fast_available() {
+            let (on, held_back) = match self.fast_state {
+                FastModeState::Cooldown => (false, Some(FAST_COOLDOWN_REASON)),
+                _ if self.fast_out_of_credits => (false, Some(FAST_OUT_OF_CREDITS_REASON)),
+                FastModeState::On => (true, None),
+                FastModeState::Off => (
+                    false,
+                    fast_disabled_reason_message(self.fast_disabled_reason.as_deref()),
+                ),
+            };
+            options.push(ReportedModelOption {
+                option: fast_option(),
+                value: ModelOptionValue::Switch(on),
+                held_back: held_back.map(str::to_owned),
+            });
+        }
+        options
     }
 }
 
@@ -245,15 +534,75 @@ struct SentMessage {
     is_withdrawing: bool,
 }
 
+/// Echo metadata kept briefly for a message that reached `cancelled` after `started` without an
+/// echo yet, so a late `user` replay can still report its command id and original content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CancelledReadMessage {
+    command_id: CommandId,
+    content: Option<Vec<ContentBlock>>,
+}
+
+/// Which sent user messages belong to the Turn currently starting or running.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TurnPrompts {
+    /// No `system/init`, wake-up, or user echo has identified this Turn's messages yet.
+    #[default]
+    Unknown,
+    /// Claude explicitly started a Turn with no user messages (such as a scheduled wake-up or
+    /// Background work), so an error `result` must never clear unread queued user messages.
+    NoMessages,
+    /// Messages identified for this Turn (from `init.user_message_uuids`, echoed `user` lines,
+    /// `result.user_message_uuid(s)`, or `started` messages cancelled/completed before `result`).
+    Messages { uuids: BTreeSet<String> },
+}
+
+impl TurnPrompts {
+    fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    fn record_message(&mut self, uuid: String) {
+        match self {
+            Self::Messages { uuids } => {
+                uuids.insert(uuid);
+            }
+            Self::Unknown | Self::NoMessages => {
+                let mut uuids = BTreeSet::new();
+                uuids.insert(uuid);
+                *self = Self::Messages { uuids };
+            }
+        }
+    }
+
+    fn record_messages(&mut self, incoming: impl IntoIterator<Item = String>) {
+        let mut iter = incoming.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        match self {
+            Self::Messages { uuids } => uuids.extend(iter),
+            Self::Unknown | Self::NoMessages => {
+                *self = Self::Messages {
+                    uuids: iter.collect(),
+                };
+            }
+        }
+    }
+}
+
 /// A control request the adapter sent.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ControlRequest {
     Initialize,
+    RefreshFastMode,
     Interrupt,
     SetPermissionMode,
     ApplyFlagSettings,
+    ApplyFastMode,
     GetSettings,
+    ListModels,
     /// The settings Stead always sets, which change nothing that is reported.
     ApplyFixedSettings,
     /// Turns `ultracode` off when the current model lacks it and `ultracodeRequested` is `true`.
@@ -268,13 +617,15 @@ enum ControlRequest {
 impl ControlRequest {
     fn subtype(self) -> &'static str {
         match self {
-            Self::Initialize => "initialize",
+            Self::Initialize | Self::RefreshFastMode => "initialize",
             Self::Interrupt => "interrupt",
             Self::SetPermissionMode => "set_permission_mode",
-            Self::ApplyFlagSettings | Self::ApplyFixedSettings | Self::ClearUltracode => {
-                "apply_flag_settings"
-            }
+            Self::ApplyFlagSettings
+            | Self::ApplyFastMode
+            | Self::ApplyFixedSettings
+            | Self::ClearUltracode => "apply_flag_settings",
             Self::GetSettings => "get_settings",
+            Self::ListModels => "list_models",
             Self::GetUsage => "get_usage",
             Self::StopTask => "stop_task",
             Self::BackgroundTasks => "background_tasks",
@@ -345,6 +696,9 @@ impl ClaudeAdapter {
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
+            turn_initialized: false,
+            turn_prompts: TurnPrompts::Unknown,
+            cancelled_read_messages: BTreeMap::new(),
             background: Background::spared_by_interrupts(),
             held_commands: Vec::new(),
             held_messages: BTreeSet::new(),
@@ -448,27 +802,96 @@ impl ClaudeAdapter {
         self.write_protocol(request);
     }
 
+    fn request_list_models(&mut self) {
+        let request = self.control_request(ControlRequest::ListModels, json!({}));
+        self.write_protocol(request);
+    }
+
+    fn request_refresh_fast(&mut self) {
+        let request = self.control_request(
+            ControlRequest::RefreshFastMode,
+            json!({"perTaskStopAffordance": true}),
+        );
+        self.write_protocol(request);
+    }
+
+    fn apply_fast_mode(&mut self, on: bool) -> Vec<u8> {
+        self.control_request(
+            ControlRequest::ApplyFastMode,
+            json!({"settings": {"fastMode": on}}),
+        )
+    }
+
     fn has_settings_command_in_flight(&self) -> bool {
-        self.pending_requests.values().any(|kind| {
+        self.settings.pending_switch.is_some()
+            || self.pending_requests.values().any(|kind| {
+                matches!(
+                    kind,
+                    ControlRequest::ApplyFlagSettings
+                        | ControlRequest::ApplyFastMode
+                        | ControlRequest::ClearUltracode
+                        | ControlRequest::ListModels
+                        | ControlRequest::RefreshFastMode
+                )
+            })
+            || self
+                .settings
+                .reasons
+                .values()
+                .any(|reason| !matches!(reason, SettingsReason::Observed | SettingsReason::Startup))
+    }
+
+    fn has_deferred_model_or_effort(&self) -> bool {
+        self.deferred_commands.iter().any(|command| {
             matches!(
-                kind,
-                ControlRequest::ApplyFlagSettings | ControlRequest::ClearUltracode
+                command.body,
+                CommandBody::SetModel { .. } | CommandBody::SetEffort { .. }
             )
-        }) || self
-            .settings
-            .reasons
-            .values()
-            .any(|reason| !matches!(reason, SettingsReason::Observed | SettingsReason::Startup))
+        })
+    }
+
+    /// Whether a Turn is running, initialized (`system/init` seen before `result`), or a sent
+    /// message is waiting for Claude to echo it and start one.
+    pub(super) fn turn_in_progress(&self) -> bool {
+        self.turn_active || self.turn_initialized || !self.pending_prompts.is_empty()
+    }
+
+    fn waits_for_turn_end(&self, body: &CommandBody) -> bool {
+        if !self.turn_in_progress() {
+            return false;
+        }
+        match body {
+            CommandBody::SetModelOption { option, .. } => option == FAST_ID,
+            CommandBody::SetModel { .. } => self.settings.should_preserve_fast(),
+            _ => false,
+        }
     }
 
     fn should_defer(&self, body: &CommandBody) -> bool {
         if matches!(body, CommandBody::Interrupt) {
-            return self.deferred_commands.iter().any(|command| {
+            return !self.turn_in_progress()
+                && self.deferred_commands.iter().any(|command| {
+                    matches!(
+                        command.body,
+                        CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+                    )
+                });
+        }
+        if matches!(body, CommandBody::Steer { .. })
+            && self.turn_in_progress()
+            && !self.settings.is_waiting_for_startup()
+            && (!self.has_settings_command_in_flight() || self.settings.is_switch_held())
+            && !self.deferred_commands.iter().any(|command| {
                 matches!(
                     command.body,
-                    CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+                    CommandBody::Steer { .. }
+                        | CommandBody::Prompt { .. }
+                        | CommandBody::Compact { .. }
+                        | CommandBody::FreshSession
                 )
-            });
+            })
+        {
+            return false;
         }
         let waitable = matches!(
             body,
@@ -486,6 +909,7 @@ impl ClaudeAdapter {
         self.settings.is_waiting_for_startup()
             || self.has_settings_command_in_flight()
             || !self.deferred_commands.is_empty()
+            || self.waits_for_turn_end(body)
     }
 
     fn clear_ultracode(&mut self) {
@@ -505,7 +929,9 @@ impl ClaudeAdapter {
             return;
         }
         self.settings.startup_done = true;
-        let options = self.settings.reported_options.clone().unwrap_or_default();
+        let options = self.settings.current_options();
+        self.settings.reported_options = Some(options.clone());
+        self.settings.latest_options = Some(options.clone());
         self.emit(None, None, EventKind::ModelOptionsChanged { options });
         if std::mem::take(&mut self.settings.startup_clear_needed) {
             self.clear_ultracode();
@@ -514,9 +940,50 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Index of the first deferred `Steer` or `Interrupt` queued behind Turn-end settings changes
+    /// (ahead of any deferred `Prompt`, `Compact`, or `FreshSession`), so a running or starting
+    /// Turn can still be steered or interrupted.
+    fn next_turn_command_index(&self) -> Option<usize> {
+        if !self.turn_in_progress() {
+            return None;
+        }
+        for (index, command) in self.deferred_commands.iter().enumerate() {
+            match command.body {
+                CommandBody::Steer { .. } | CommandBody::Interrupt => return Some(index),
+                CommandBody::Prompt { .. }
+                | CommandBody::Compact { .. }
+                | CommandBody::FreshSession => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn flush_deferred(&mut self) {
-        while !self.settings.is_waiting_for_startup() && !self.has_settings_command_in_flight() {
-            let Some(command) = self.deferred_commands.pop_front() else {
+        if self.identity.needs_rewind_restart() {
+            return;
+        }
+        self.resume_held_switch();
+        // A held step has no request out, and only a `Steer` or `Interrupt` can go past it.
+        while !self.settings.is_waiting_for_startup()
+            && (!self.has_settings_command_in_flight() || self.settings.is_switch_held())
+        {
+            let next_index = match self.deferred_commands.front() {
+                None => break,
+                Some(command)
+                    if !self.settings.is_switch_held()
+                        && !self.waits_for_turn_end(&command.body) =>
+                {
+                    0
+                }
+                Some(_) => {
+                    let Some(index) = self.next_turn_command_index() else {
+                        break;
+                    };
+                    index
+                }
+            };
+            let Some(command) = self.deferred_commands.remove(next_index) else {
                 break;
             };
             match self.carry_out(&command.id, command.body) {
@@ -529,19 +996,74 @@ impl ClaudeAdapter {
         }
     }
 
+    fn defers_unsolicited_options(&self, next: &[ReportedModelOption]) -> bool {
+        if self.settings.is_waiting_for_startup() || self.has_settings_command_in_flight() {
+            return true;
+        }
+        let reported = self
+            .settings
+            .reported_options
+            .as_deref()
+            .unwrap_or_default();
+        self.deferred_commands
+            .iter()
+            .any(|command| match &command.body {
+                CommandBody::SetModel { .. } => true,
+                CommandBody::SetModelOption { option, .. } => {
+                    let before = reported.iter().find(|item| item.option.id == *option);
+                    let after = next.iter().find(|item| item.option.id == *option);
+                    before != after
+                }
+                _ => false,
+            })
+    }
+
+    fn sync_unsolicited_options(&mut self) {
+        let options = self.settings.current_options();
+        self.sync_unsolicited_options_with(options);
+    }
+
+    fn sync_unsolicited_options_with(&mut self, options: Vec<ReportedModelOption>) {
+        if self.settings.is_waiting_for_startup() {
+            return;
+        }
+        let options_changed = self.settings.reported_options.as_deref() != Some(options.as_slice());
+        self.settings.latest_options = Some(options.clone());
+        if options_changed && !self.defers_unsolicited_options(&options) {
+            self.settings.reported_options = Some(options.clone());
+            self.emit(None, None, EventKind::ModelOptionsChanged { options });
+        }
+    }
+
     fn emit_last_options(&mut self) {
         let options = self.settings.reported_options.clone().unwrap_or_default();
         self.settings.reported_options = Some(options.clone());
         self.emit(None, None, EventKind::ModelOptionsChanged { options });
     }
 
-    fn emit_latest_options(&mut self) {
-        let options = self
+    /// Emits a `ModelOptionsChanged` answering a `SetModelOption` for `answered_option`.
+    ///
+    /// Per `EventKind::ModelOptionsChanged`'s contract, an option answer must never change only
+    /// other options while leaving `answered_option` as it was (Steady would classify that as
+    /// unsolicited and leave the command pending). When another option changed in the meantime
+    /// and `answered_option` was refused or a no-op, repeat the previous report first to answer
+    /// the command, then emit the other option's update separately unless deferred.
+    fn emit_option_answer(&mut self, answered_option: &str, options: Vec<ReportedModelOption>) {
+        let before = self
             .settings
-            .latest_options
-            .clone()
-            .or_else(|| self.settings.reported_options.clone())
+            .reported_options
+            .as_deref()
             .unwrap_or_default();
+        let before_entry = before.iter().find(|item| item.option.id == answered_option);
+        let after_entry = options
+            .iter()
+            .find(|item| item.option.id == answered_option);
+        if before_entry == after_entry && before != options.as_slice() {
+            self.emit_last_options();
+            self.sync_unsolicited_options_with(options);
+            return;
+        }
+        self.settings.latest_options = Some(options.clone());
         self.settings.reported_options = Some(options.clone());
         self.emit(None, None, EventKind::ModelOptionsChanged { options });
     }
@@ -648,6 +1170,15 @@ impl ClaudeAdapter {
                 self.emit(None, None, EventKind::Compacted);
             }
             wire::Message::System(wire::System::ApiRetry(retry)) => self.handle_api_retry(retry),
+            wire::Message::System(wire::System::Notification(notification)) => {
+                if notification.key.as_deref() == Some(FAST_OVERAGE_NOTIFICATION_KEY)
+                    && self.settings.fast_available()
+                {
+                    self.settings.fast_out_of_credits = true;
+                    self.settings.out_of_credits_this_turn = true;
+                    self.sync_unsolicited_options();
+                }
+            }
             wire::Message::ConversationReset { user_message_uuid } => {
                 self.reset_conversation(user_message_uuid.as_deref());
             }
@@ -688,13 +1219,19 @@ impl ClaudeAdapter {
                 wire::LifecycleState::Started if wakeup_source.is_some() => {
                     if !self.turn_active {
                         self.background.announce_wake_up(command_uuid);
+                        if !self.turn_initialized && self.turn_prompts.is_unknown() {
+                            self.turn_prompts = TurnPrompts::NoMessages;
+                        }
                     }
                 }
                 wire::LifecycleState::Started => self.mark_read(&command_uuid),
-                wire::LifecycleState::Completed => self.background.end_wake_up(&command_uuid),
+                wire::LifecycleState::Completed => {
+                    self.end_wake_up(&command_uuid);
+                    self.complete_message(&command_uuid);
+                }
                 // Claude doesn't have to repeat the `wakeup_source`.
                 wire::LifecycleState::Cancelled => {
-                    self.background.end_wake_up(&command_uuid);
+                    self.end_wake_up(&command_uuid);
                     self.drop_message(&command_uuid);
                 }
                 wire::LifecycleState::Other => {}
@@ -771,12 +1308,19 @@ impl ClaudeAdapter {
                 self.settings.init_answered = true;
                 match answer {
                     Ok(answer) => match wire::InitializeResponse::deserialize(answer) {
-                        Ok(answer) => self.start_session(answer),
+                        Ok(answer) => {
+                            self.settings.record_initialize_fast(&answer);
+                            self.start_session(answer);
+                        }
                         Err(_) => self.emit_unrecognized(wire::wire_type(&raw), raw),
                     },
                     Err(_) => self.emit_unrecognized(wire::wire_type(&raw), raw),
                 }
                 self.maybe_finish_startup();
+                return;
+            }
+            (Some(ControlRequest::RefreshFastMode), answer) => {
+                self.handle_refresh_fast(answer);
                 return;
             }
             (Some(ControlRequest::ApplyFlagSettings), answer) => {
@@ -789,6 +1333,10 @@ impl ClaudeAdapter {
                     self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
                 }
                 self.request_settings_for(reason);
+                return;
+            }
+            (Some(ControlRequest::ApplyFastMode), answer) => {
+                self.handle_apply_fast_mode(answer);
                 return;
             }
             (Some(ControlRequest::ClearUltracode), answer) => {
@@ -817,6 +1365,10 @@ impl ClaudeAdapter {
                     .remove(&request_id)
                     .unwrap_or(SettingsReason::Model);
                 self.report_settings(reason, answer.ok());
+                return;
+            }
+            (Some(ControlRequest::ListModels), answer) => {
+                self.handle_list_models(answer.ok());
                 return;
             }
             (
@@ -848,6 +1400,131 @@ impl ClaudeAdapter {
         self.emit_unrecognized(wire::wire_type(&raw), raw);
     }
 
+    fn handle_apply_fast_mode(&mut self, answer: Result<Value, String>) {
+        let failed = if let Err(error) = answer {
+            self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
+            true
+        } else {
+            false
+        };
+        match self.settings.pending_switch.take() {
+            Some(PendingSwitch::ModelClearingFast { model }) => {
+                self.settings.pending_switch =
+                    Some(PendingSwitch::ModelApplying { restore_fast: true });
+                let bytes = self.apply_settings(SettingsReason::Model, &json!({"model": model}));
+                self.write_protocol(bytes);
+            }
+            Some(PendingSwitch::ModelRestoringFast { target }) => {
+                self.advance_fast_switch(PendingSwitch::ModelRefreshingFast { target });
+            }
+            Some(PendingSwitch::FastResetting) if !failed => {
+                self.advance_fast_switch(PendingSwitch::FastApplying);
+            }
+            Some(PendingSwitch::FastResetting | PendingSwitch::FastApplying) => {
+                self.advance_fast_switch(PendingSwitch::FastRefreshing);
+            }
+            _ => self.flush_deferred(),
+        }
+    }
+
+    /// Enters `next`, a later step of a fast-mode change, by sending `fastMode: true` or the
+    /// `initialize` that reads fast mode. Claude changes speed only between Turns, so while one is
+    /// in progress the step is held for its end.
+    fn advance_fast_switch(&mut self, next: PendingSwitch) {
+        if self.turn_in_progress() {
+            let next = Box::new(next);
+            self.settings.pending_switch = Some(PendingSwitch::HeldForTurnEnd { next });
+            // A `Steer` or `Interrupt` may have waited behind the request just answered.
+            self.flush_deferred();
+            return;
+        }
+        let turns_fast_on = matches!(
+            next,
+            PendingSwitch::FastApplying | PendingSwitch::ModelRestoringFast { .. }
+        );
+        self.settings.pending_switch = Some(next);
+        if turns_fast_on {
+            let bytes = self.apply_fast_mode(true);
+            self.write_protocol(bytes);
+        } else {
+            self.request_refresh_fast();
+        }
+    }
+
+    fn resume_held_switch(&mut self) {
+        if self.turn_in_progress() {
+            return;
+        }
+        if let Some(next) = self.settings.take_held_switch() {
+            self.advance_fast_switch(next);
+        }
+    }
+
+    /// Answers a held change with what Claude last said, for when a Rewind is about to end the
+    /// process that would finish it.
+    fn answer_held_switch(&mut self) {
+        match self.settings.take_held_switch() {
+            Some(
+                PendingSwitch::ModelRestoringFast { target }
+                | PendingSwitch::ModelRefreshingFast { target },
+            ) => self.finish_model_switch(target, true),
+            Some(_) => {
+                let options = self.settings.current_options();
+                self.emit_option_answer(FAST_ID, options);
+            }
+            None => {}
+        }
+    }
+
+    fn handle_refresh_fast(&mut self, answer: Result<Value, String>) {
+        match answer.ok().map(wire::InitializeResponse::deserialize) {
+            Some(Ok(answer)) => self.settings.record_refresh_fast(&answer),
+            _ => self.emit_notice(
+                NoticeLevel::Warning,
+                "Claude didn't say whether fast mode is on".to_owned(),
+            ),
+        }
+        let Some(switch) = self.settings.pending_switch.take() else {
+            self.flush_deferred();
+            return;
+        };
+        match switch {
+            PendingSwitch::FastRefreshing => {
+                let options = self.settings.current_options();
+                self.emit_option_answer(FAST_ID, options);
+                self.flush_deferred();
+            }
+            PendingSwitch::ModelRefreshingFast { target } => {
+                self.finish_model_switch(target, true);
+            }
+            _ => self.flush_deferred(),
+        }
+    }
+
+    fn finish_model_switch(&mut self, target: ModelSwitchTarget, force_emit_options: bool) {
+        let options = self.settings.current_options();
+        let options_changed = self.settings.reported_options.as_deref() != Some(options.as_slice());
+        self.settings.latest_options = Some(options.clone());
+        self.settings.model_reported = true;
+        self.emit(
+            None,
+            None,
+            EventKind::ModelChanged {
+                model: target.model,
+                effort: target.effort,
+            },
+        );
+        if force_emit_options || (options_changed && !self.defers_unsolicited_options(&options)) {
+            self.settings.reported_options = Some(options.clone());
+            self.emit(None, None, EventKind::ModelOptionsChanged { options });
+        }
+        if target.should_clear_ultracode {
+            self.clear_ultracode();
+        } else {
+            self.flush_deferred();
+        }
+    }
+
     /// Reports the model, effort, and model options in force. An answer that can't be read isn't
     /// passed on, because the rest of it is the user's settings, secrets included.
     fn report_settings(&mut self, reason: SettingsReason, answer: Option<Value>) {
@@ -856,13 +1533,10 @@ impl ClaudeAdapter {
                 self.usage.select(applied.model.clone());
                 let model = applied.model;
                 let effort = applied.effort;
-                let options = ultracode_options(applied.ultracode_available, applied.ultracode);
                 let should_clear = reason != SettingsReason::Clear
                     && !applied.ultracode_available
                     && applied.ultracode_requested;
                 let model_pair = (model.clone(), effort.clone());
-                let options_changed =
-                    self.settings.reported_options.as_deref() != Some(options.as_slice());
                 let model_changed = self.settings.last_model.as_ref() != Some(&model_pair);
                 let model_name_changed = self
                     .settings
@@ -871,15 +1545,15 @@ impl ClaudeAdapter {
                     .is_none_or(|(old, _)| old != &model);
                 if reason == SettingsReason::Observed
                     && (self.settings.is_waiting_for_startup()
-                        || self.has_settings_command_in_flight())
+                        || self.has_settings_command_in_flight()
+                        || self.has_deferred_model_or_effort())
                 {
                     return;
                 }
                 if reason == SettingsReason::Startup {
                     self.settings.last_model = Some(model_pair);
                     self.settings.ultracode = applied.ultracode;
-                    self.settings.reported_options = Some(options.clone());
-                    self.settings.latest_options = Some(options);
+                    self.settings.ultracode_available = Some(applied.ultracode_available);
                     self.settings.startup_settings_answered = true;
                     self.settings.startup_clear_needed = should_clear;
                     self.maybe_finish_startup();
@@ -887,31 +1561,46 @@ impl ClaudeAdapter {
                 }
                 self.settings.last_model = Some(model_pair);
                 self.settings.ultracode = applied.ultracode;
-                self.settings.latest_options = Some(options.clone());
-                let defers_options_report =
-                    self.deferred_commands
-                        .iter()
-                        .any(|command| match &command.body {
-                            CommandBody::SetModel { .. } => true,
-                            CommandBody::SetModelOption { option, .. } => option == ULTRACODE_ID,
-                            _ => false,
-                        });
-                let emit_model = matches!(reason, SettingsReason::Model | SettingsReason::Effort)
+                self.settings.ultracode_available = Some(applied.ultracode_available);
+                if reason == SettingsReason::Model {
+                    let restore_fast = matches!(
+                        self.settings.pending_switch.take(),
+                        Some(PendingSwitch::ModelApplying { restore_fast: true })
+                    );
+                    self.settings.pending_switch = Some(PendingSwitch::ModelListing {
+                        target: ModelSwitchTarget {
+                            model,
+                            effort,
+                            should_clear_ultracode: should_clear,
+                        },
+                        restore_fast,
+                    });
+                    self.request_list_models();
+                    return;
+                }
+                if reason == SettingsReason::Observed && model_name_changed {
+                    self.settings.pending_switch = Some(PendingSwitch::ObservedListing {
+                        target: ModelSwitchTarget {
+                            model,
+                            effort,
+                            should_clear_ultracode: should_clear,
+                        },
+                        emit_options_even_if_same: self.settings.model_reported,
+                    });
+                    self.request_list_models();
+                    return;
+                }
+                let options = self.settings.current_options();
+                let emit_model = matches!(reason, SettingsReason::Effort)
                     || (reason == SettingsReason::Observed && model_changed);
-                let emit_options = matches!(reason, SettingsReason::Model | SettingsReason::Option)
-                    || (reason == SettingsReason::Observed
-                        && (options_changed
-                            || (model_name_changed && self.settings.model_reported)))
-                    || (matches!(reason, SettingsReason::Effort | SettingsReason::Clear)
-                        && options_changed
-                        && !defers_options_report);
                 if emit_model {
                     self.settings.model_reported = true;
                     self.emit(None, None, EventKind::ModelChanged { model, effort });
                 }
-                if emit_options {
-                    self.settings.reported_options = Some(options.clone());
-                    self.emit(None, None, EventKind::ModelOptionsChanged { options });
+                if reason == SettingsReason::Option {
+                    self.emit_option_answer(ULTRACODE_ID, options);
+                } else {
+                    self.sync_unsolicited_options_with(options);
                 }
                 if should_clear {
                     self.clear_ultracode();
@@ -929,12 +1618,7 @@ impl ClaudeAdapter {
                     .last_model
                     .clone()
                     .unwrap_or_else(|| (self.usage.selected_model().unwrap_or_default(), None));
-                let options = self
-                    .settings
-                    .latest_options
-                    .clone()
-                    .or_else(|| self.settings.reported_options.clone())
-                    .unwrap_or_default();
+                let options = self.settings.latest_or_reported_options();
                 if reason == SettingsReason::Startup {
                     self.settings.reported_options = Some(options.clone());
                     self.settings.latest_options = Some(options);
@@ -942,18 +1626,95 @@ impl ClaudeAdapter {
                     self.maybe_finish_startup();
                     return;
                 }
+                if reason == SettingsReason::Model
+                    && matches!(
+                        self.settings.pending_switch.take(),
+                        Some(PendingSwitch::ModelApplying { restore_fast: true })
+                    )
+                {
+                    self.settings.pending_switch = Some(PendingSwitch::ModelListing {
+                        target: ModelSwitchTarget {
+                            model,
+                            effort,
+                            should_clear_ultracode: false,
+                        },
+                        restore_fast: true,
+                    });
+                    self.request_list_models();
+                    return;
+                }
                 if matches!(reason, SettingsReason::Model | SettingsReason::Effort) {
                     self.settings.model_reported = true;
                     self.emit(None, None, EventKind::ModelChanged { model, effort });
                 }
-                if matches!(reason, SettingsReason::Model | SettingsReason::Option) {
+                if reason == SettingsReason::Model {
                     self.settings.reported_options = Some(options.clone());
                     self.emit(None, None, EventKind::ModelOptionsChanged { options });
+                } else if reason == SettingsReason::Option {
+                    self.emit_option_answer(ULTRACODE_ID, options);
                 }
                 if reason != SettingsReason::Observed {
                     self.flush_deferred();
                 }
             }
+        }
+    }
+
+    fn handle_list_models(&mut self, answer: Option<Value>) {
+        match answer.map(wire::ListModelsResponse::deserialize) {
+            Some(Ok(response)) => {
+                self.settings.fast_models = FastModel::from_wire(&response.models);
+            }
+            _ => {
+                self.emit_notice(
+                    NoticeLevel::Warning,
+                    "Claude didn't list its models".to_owned(),
+                );
+            }
+        }
+        let Some(switch) = self.settings.pending_switch.take() else {
+            return;
+        };
+        let fast_available = self.settings.fast_available();
+        if !fast_available {
+            self.settings.fast_out_of_credits = false;
+        } else if self.settings.fast_disabled_reason.as_deref() == Some("model_not_allowed") {
+            self.settings.fast_disabled_reason = None;
+        }
+        match switch {
+            PendingSwitch::ModelListing {
+                target,
+                restore_fast,
+            } => {
+                if restore_fast && fast_available {
+                    self.advance_fast_switch(PendingSwitch::ModelRestoringFast { target });
+                    return;
+                }
+                if restore_fast && !fast_available {
+                    // We already sent `fastMode: false` before the switch and the new model lacks
+                    // fast mode, so clear `fast_state` even if the follow-up `initialize` fails.
+                    self.settings.fast_state = FastModeState::Off;
+                    self.settings.fast_disabled_reason = None;
+                }
+                if !self.turn_in_progress() && (fast_available || restore_fast) {
+                    self.settings.pending_switch =
+                        Some(PendingSwitch::ModelRefreshingFast { target });
+                    self.request_refresh_fast();
+                    return;
+                }
+                self.finish_model_switch(target, true);
+            }
+            PendingSwitch::ObservedListing {
+                target,
+                emit_options_even_if_same,
+            } => {
+                if self.has_deferred_model_or_effort() {
+                    self.flush_deferred();
+                    return;
+                }
+                self.finish_model_switch(target, emit_options_even_if_same);
+            }
+            _ => self.flush_deferred(),
         }
     }
 
@@ -1011,10 +1772,26 @@ impl ClaudeAdapter {
 
     fn handle_init(&mut self, init: wire::Init) {
         self.session_saved = true;
-        self.follow_session(init.session_id);
+        self.turn_initialized = true;
+        let flush_due = self.follow_session(init.session_id);
+        let takes_messages = !init.user_message_uuids.is_empty();
         if !self.turn_active {
-            let takes_messages = !init.user_message_uuids.is_empty();
             self.background.begin_turn(takes_messages);
+            self.turn_prompts = if takes_messages {
+                TurnPrompts::Messages {
+                    uuids: init.user_message_uuids.into_iter().collect(),
+                }
+            } else if self.background.has_wake_ups() || !self.has_read_pending_prompt() {
+                TurnPrompts::NoMessages
+            } else {
+                TurnPrompts::Unknown
+            };
+        } else if takes_messages {
+            self.turn_prompts.record_messages(init.user_message_uuids);
+        } else if self.turn_prompts.is_unknown()
+            && (self.background.has_wake_ups() || !self.has_read_pending_prompt())
+        {
+            self.turn_prompts = TurnPrompts::NoMessages;
         }
         if let Some(model) = init.model {
             self.usage.start_turn(model);
@@ -1029,6 +1806,12 @@ impl ClaudeAdapter {
             .any(|capability| capability == "ask_user_question_unanswered_v1");
         if let Some(mode) = init.permission_mode {
             self.observe_mode(&mode);
+        }
+        if self.settings.record_turn_fast(
+            init.fast_mode_state.as_deref(),
+            init.fast_mode_disabled_reason,
+        ) {
+            self.sync_unsolicited_options();
         }
         self.skills = init.skills.into_iter().collect();
         if let Some(unsorted) = self.unsorted_commands.take() {
@@ -1056,6 +1839,10 @@ impl ClaudeAdapter {
                     reason,
                 },
             );
+        }
+        // Last, because what may go mid-Turn depends on the fast mode this `init` reports.
+        if flush_due {
+            self.flush_deferred();
         }
     }
 
@@ -1112,6 +1899,10 @@ impl ClaudeAdapter {
     }
 
     fn open_request(&mut self, request_id: RequestId, request: wire::CanUseTool) {
+        // Re-sending `initialize` can cause Claude to repeat an already-open permission request.
+        if self.open_requests.iter().any(|open| open.id == request_id) {
+            return;
+        }
         // Look up the call first, then fall back to the Subagent's task id if the request arrived
         // before the call did.
         let scope = self
@@ -1229,6 +2020,33 @@ impl ClaudeAdapter {
         Some((command_id, message))
     }
 
+    /// Claims a sent message for an arriving `user` echo, including one that reached `cancelled`
+    /// after `started` before its echo arrived.
+    fn take_echo_message(&mut self, uuid: &str) -> Option<(CommandId, SentMessage)> {
+        self.take_message(uuid).or_else(|| {
+            let cancelled = self.cancelled_read_messages.remove(uuid)?;
+            Some((
+                cancelled.command_id,
+                SentMessage {
+                    content: cancelled.content,
+                    is_read: true,
+                    is_withdrawing: false,
+                },
+            ))
+        })
+    }
+
+    /// Requests any staged Rewind exit once idle, otherwise flushes deferred commands.
+    fn flush_idle(&mut self) {
+        if self.identity.needs_rewind_restart() && !self.turn_in_progress() {
+            self.answer_held_switch();
+        }
+        self.maybe_request_rewind_exit();
+        if !self.identity.exit_requested() {
+            self.flush_deferred();
+        }
+    }
+
     /// The bytes that ask Claude to drop a message, unless it has read it.
     fn withdraw(&mut self, steer: CommandId) -> Option<Vec<u8>> {
         if self.held_messages.remove(&steer) {
@@ -1236,13 +2054,16 @@ impl ClaudeAdapter {
             self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
             return None;
         }
-        if let Some(index) = self
-            .deferred_commands
-            .iter()
-            .position(|command| command.id == steer)
-        {
+        if let Some(index) = self.deferred_commands.iter().position(|command| {
+            command.id == steer
+                && matches!(
+                    command.body,
+                    CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+                )
+        }) {
             self.deferred_commands.remove(index);
             self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
+            self.flush_idle();
             return None;
         }
         let uuid = wire::prompt_uuid(&steer);
@@ -1275,17 +2096,128 @@ impl ClaudeAdapter {
         }
     }
 
-    /// Gives up on a message that Claude dropped. For one it has taken, this is only the end of an
-    /// interrupted Turn.
-    fn drop_message(&mut self, uuid: &str) {
+    /// Stops waiting for a prompt that Claude already took and ended without echoing it.
+    pub(super) fn settle_read_message(&mut self, uuid: &str) -> bool {
+        let Some((command_id, message)) = self.take_message(uuid) else {
+            return false;
+        };
+        self.forget_fresh_session(uuid);
+        if message.is_withdrawing {
+            self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
+        }
+        true
+    }
+
+    /// Whether any prompt still in `pending_prompts` has already been marked `started` by Claude.
+    fn has_read_pending_prompt(&self) -> bool {
+        self.pending_prompts.keys().any(|uuid| {
+            self.sent_messages
+                .get(uuid)
+                .is_some_and(|message| message.is_read)
+        })
+    }
+
+    /// Ends an announced scheduled wake-up if `uuid` names one, clearing `TurnPrompts::NoMessages`
+    /// only when no Turn is active or initialized and no other wake-up remains pending.
+    fn end_wake_up(&mut self, uuid: &str) {
+        if self.background.end_wake_up(uuid)
+            && !self.turn_active
+            && !self.turn_initialized
+            && !self.background.has_wake_ups()
+            && matches!(self.turn_prompts, TurnPrompts::NoMessages)
+        {
+            self.turn_prompts = TurnPrompts::Unknown;
+        }
+    }
+
+    /// Stops waiting for a prompt that Claude marked `completed` without echoing it.
+    fn complete_message(&mut self, uuid: &str) {
+        if self.settle_read_message(uuid) {
+            if self.turn_active || self.turn_initialized {
+                self.turn_prompts.record_message(uuid.to_owned());
+            }
+            self.flush_idle();
+        }
+    }
+
+    /// Removes an unread message that Claude dropped or can no longer read, without flushing
+    /// deferred commands (for example when stdout has already ended).
+    fn drop_unread_message(&mut self, uuid: &str) -> bool {
         let message = self.sent_messages.get(uuid);
         if message.is_some_and(|message| message.is_read) {
+            return false;
+        }
+        let Some((command_id, _)) = self.take_message(uuid) else {
+            return false;
+        };
+        self.forget_fresh_session(uuid);
+        self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+        true
+    }
+
+    /// Gives up on a message that Claude dropped. Unread messages are reported as withdrawn; one
+    /// Claude already took (`started`) no longer keeps a Turn in progress, while keeping its
+    /// command id and content until the next Turn ends in case a late `user` replay arrives.
+    fn drop_message(&mut self, uuid: &str) {
+        if self.drop_unread_message(uuid) {
+            self.flush_idle();
             return;
         }
-        if let Some((command_id, _)) = self.take_message(uuid) {
-            self.forget_fresh_session(uuid);
-            self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
-            self.maybe_request_rewind_exit();
+        let Some((command_id, message)) = self.take_message(uuid) else {
+            return;
+        };
+        self.forget_fresh_session(uuid);
+        if message.is_withdrawing {
+            self.finish_withdrawal(command_id.clone(), WithdrawalOutcome::AlreadyRead);
+        }
+        self.cancelled_read_messages.insert(
+            uuid.to_owned(),
+            CancelledReadMessage {
+                command_id,
+                content: message.content,
+            },
+        );
+        if self.turn_active || self.turn_initialized {
+            self.turn_prompts.record_message(uuid.to_owned());
+        }
+        self.flush_idle();
+    }
+
+    /// Settles every pending prompt Claude already marked `started`, returning whether any existed.
+    fn settle_read_pending_prompts(&mut self) -> bool {
+        let read_uuids: Vec<String> = self
+            .pending_prompts
+            .keys()
+            .filter(|uuid| {
+                self.sent_messages
+                    .get(*uuid)
+                    .is_some_and(|message| message.is_read)
+            })
+            .cloned()
+            .collect();
+        if read_uuids.is_empty() {
+            return false;
+        }
+        for uuid in read_uuids {
+            self.settle_read_message(&uuid);
+        }
+        true
+    }
+
+    /// Clears prompts that failed before Claude started a Turn, so they don't keep Turn-end
+    /// commands or Rewind exit blocked forever. When Claude already marked some pending prompts
+    /// as `started`, only those belonged to the failing Turn and unread queued steers stay pending.
+    fn clear_unstarted_prompts(&mut self) {
+        if self.settle_read_pending_prompts() {
+            return;
+        }
+        for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
+            if let Some((command_id, message)) = self.take_message(&uuid) {
+                self.forget_fresh_session(&uuid);
+                if message.is_withdrawing {
+                    self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+                }
+            }
         }
     }
 
@@ -1375,7 +2307,12 @@ impl ClaudeAdapter {
                 None => return Ok(None),
             },
             CommandBody::SetModel { model } => {
-                self.apply_settings(SettingsReason::Model, &json!({"model": model}))
+                if self.settings.should_preserve_fast() {
+                    self.settings.pending_switch = Some(PendingSwitch::ModelClearingFast { model });
+                    self.apply_fast_mode(false)
+                } else {
+                    self.apply_settings(SettingsReason::Model, &json!({"model": model}))
+                }
             }
             CommandBody::SetEffort { effort } => {
                 // Claude drops ultracode when effortLevel is sent alone.
@@ -1386,8 +2323,48 @@ impl ClaudeAdapter {
                 };
                 self.apply_settings(SettingsReason::Effort, &settings)
             }
-            CommandBody::SetModelOption { option, value } => {
-                if option != ULTRACODE_ID {
+            CommandBody::SetModelOption { option, value } => match option.as_str() {
+                ULTRACODE_ID => {
+                    let Some(ModelOptionValue::Switch(on)) = ultracode_option().accept(&value)
+                    else {
+                        self.emit_notice(
+                            NoticeLevel::Warning,
+                            "Claude's `ultracode` option is true or false.".to_owned(),
+                        );
+                        let latest = self.settings.latest_or_reported_options();
+                        self.emit_option_answer(ULTRACODE_ID, latest);
+                        return Ok(None);
+                    };
+                    self.apply_settings(SettingsReason::Option, &json!({ULTRACODE_ID: on}))
+                }
+                FAST_ID => {
+                    let Some(ModelOptionValue::Switch(on)) = fast_option().accept(&value) else {
+                        self.emit_notice(
+                            NoticeLevel::Warning,
+                            "Claude's `fast` option is true or false.".to_owned(),
+                        );
+                        let latest = self.settings.latest_or_reported_options();
+                        self.emit_option_answer(FAST_ID, latest);
+                        return Ok(None);
+                    };
+                    if on && !self.settings.fast_available() {
+                        let latest = self.settings.latest_or_reported_options();
+                        self.emit_option_answer(FAST_ID, latest);
+                        return Ok(None);
+                    }
+                    if !on {
+                        self.settings.fast_out_of_credits = false;
+                    }
+                    self.settings.pending_switch = Some(if on {
+                        PendingSwitch::FastResetting
+                    } else {
+                        PendingSwitch::FastApplying
+                    });
+                    // Turning on sends `false` then `true` (Claude ignores repeated `true` on
+                    // Fable 5.2). Turning off sends `false`, never `null`.
+                    self.apply_fast_mode(false)
+                }
+                _ => {
                     self.emit_notice(
                         NoticeLevel::Warning,
                         format!("Claude doesn't offer the model option `{option}`."),
@@ -1395,16 +2372,7 @@ impl ClaudeAdapter {
                     self.emit_last_options();
                     return Ok(None);
                 }
-                let Some(ModelOptionValue::Switch(on)) = ultracode_option().accept(&value) else {
-                    self.emit_notice(
-                        NoticeLevel::Warning,
-                        "Claude's `ultracode` option is true or false.".to_owned(),
-                    );
-                    self.emit_latest_options();
-                    return Ok(None);
-                };
-                self.apply_settings(SettingsReason::Option, &json!({ULTRACODE_ID: on}))
-            }
+            },
             CommandBody::Compact { instructions } => {
                 let compact = match instructions.filter(|text| !text.is_empty()) {
                     Some(instructions) => format!("/compact {instructions}"),
@@ -1446,17 +2414,29 @@ impl ClaudeAdapter {
                 let text = format!("Claude couldn't start the Fresh session cleanly: {error}");
                 self.emit_notice(NoticeLevel::Error, text);
             }
+            self.usage.clear_turn_speed();
+            self.settings.out_of_credits_this_turn = false;
             self.background.discard_empty_turn();
-            self.maybe_request_rewind_exit();
+            self.turn_initialized = false;
+            self.turn_prompts = TurnPrompts::Unknown;
+            self.cancelled_read_messages.clear();
+            self.flush_idle();
             return;
         }
+        let is_unstarted_error = result.is_unstarted_error();
+        let from_task = result.is_from_task();
         if !self.turn_active {
             if result.is_empty_task_result() {
+                self.usage.clear_turn_speed();
+                self.settings.out_of_credits_this_turn = false;
                 self.background.discard_empty_turn();
+                self.turn_initialized = false;
+                self.turn_prompts = TurnPrompts::Unknown;
+                self.flush_idle();
                 return;
             }
             self.background.refine_from_result(&result);
-            if !result.is_unstarted_error() {
+            if !is_unstarted_error {
                 self.session_saved = true;
             }
         }
@@ -1464,11 +2444,50 @@ impl ClaudeAdapter {
         self.close_stream(None);
         // A Subagent in the background can still be waiting for its own calls.
         self.fail_open_calls(|call| call.scope.is_none());
-        self.report_turn_usage(&result);
+        let turn_speed = self.report_turn_usage(&result);
+        let out_of_credits_this_turn = std::mem::take(&mut self.settings.out_of_credits_this_turn);
+        let mut fast_updated = false;
+        if !out_of_credits_this_turn
+            && self.settings.fast_out_of_credits
+            && turn_speed.is_some_and(usage::TurnSpeed::includes_fast)
+        {
+            self.settings.fast_out_of_credits = false;
+            fast_updated = true;
+        }
+        fast_updated |= self.settings.record_turn_fast(
+            result.fast_mode_state.as_deref(),
+            result.fast_mode_disabled_reason.clone(),
+        );
+        if fast_updated {
+            self.sync_unsolicited_options();
+        }
+        let mut turn_prompts = std::mem::take(&mut self.turn_prompts);
+        let result_uuids: Vec<String> = result.user_message_uuids().map(str::to_owned).collect();
+        if !result_uuids.is_empty() {
+            turn_prompts.record_messages(result_uuids);
+        }
         self.turn_active = false;
+        self.turn_initialized = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
-        self.maybe_request_rewind_exit();
+        match turn_prompts {
+            TurnPrompts::Messages { uuids } => {
+                for uuid in uuids {
+                    self.settle_read_message(&uuid);
+                }
+                if is_unstarted_error && !from_task {
+                    self.settle_read_pending_prompts();
+                }
+            }
+            TurnPrompts::NoMessages => {}
+            TurnPrompts::Unknown => {
+                if is_unstarted_error && !from_task {
+                    self.clear_unstarted_prompts();
+                }
+            }
+        }
+        self.cancelled_read_messages.clear();
+        self.flush_idle();
     }
 
     fn handle_user(&mut self, user: wire::User) {
@@ -1485,7 +2504,7 @@ impl ClaudeAdapter {
         if is_echo && scope.is_none() && self.is_clearing_echo(user.uuid.as_deref()) {
             // Steady sent it for a Fresh session, so it is no message of the user's.
             if let Some(uuid) = &user.uuid {
-                self.take_message(uuid);
+                self.settle_read_message(uuid);
             }
             return;
         }
@@ -1495,9 +2514,12 @@ impl ClaudeAdapter {
                 if !self.turn_active {
                     self.background.begin_turn(true);
                 }
+                if let Some(uuid) = &user.uuid {
+                    self.turn_prompts.record_message(uuid.clone());
+                }
             }
             self.ensure_turn(scope);
-            let sent = user.uuid.and_then(|uuid| self.take_message(&uuid));
+            let sent = user.uuid.and_then(|uuid| self.take_echo_message(&uuid));
             let (command_id, sent) = sent.unzip();
             let SentMessage {
                 content,
@@ -1515,6 +2537,7 @@ impl ClaudeAdapter {
             if changes_settings
                 && !self.settings.is_waiting_for_startup()
                 && !self.has_settings_command_in_flight()
+                && !self.has_deferred_model_or_effort()
             {
                 self.request_settings_for(SettingsReason::Observed);
             }
@@ -1600,10 +2623,11 @@ impl ClaudeAdapter {
         match event {
             wire::StreamEvent::MessageStart { message } => {
                 self.session_saved = true;
-                if scope.is_none()
-                    && let Some(model) = message.model
-                {
-                    self.usage.answered_by(model);
+                if scope.is_none() {
+                    if let Some(model) = message.model {
+                        self.usage.answered_by(model);
+                    }
+                    self.usage.record_speed(message.usage.as_ref());
                 }
                 self.ensure_turn(scope.as_ref());
                 self.close_stream(scope.as_ref());
@@ -1710,6 +2734,7 @@ impl ClaudeAdapter {
         let scope = scope.as_ref();
         if scope.is_none() {
             self.identity.settle_rewind();
+            self.usage.record_speed(assistant.message.usage.as_ref());
         }
         let anchor = assistant.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
@@ -1844,7 +2869,7 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn model_options(&self) -> DeclaredModelOptions {
-        DeclaredModelOptions::Known(vec![ultracode_option()])
+        DeclaredModelOptions::Known(vec![ultracode_option(), fast_option()])
     }
 
     fn tested_versions(&self) -> TestedVersionRange {
@@ -1947,7 +2972,7 @@ impl Adapter for ClaudeAdapter {
             .deferred_commands
             .iter()
             .map(|command| command.id.clone());
-        self.held_commands.iter().cloned().chain(deferred).collect()
+        deferred.chain(self.held_commands.iter().cloned()).collect()
     }
 
     fn has_saved_session(&self) -> bool {
@@ -1980,11 +3005,12 @@ impl Adapter for ClaudeAdapter {
         for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
             let message = self.sent_messages.get(&uuid);
             if message.is_some_and(|message| message.is_withdrawing) {
-                self.drop_message(&uuid);
+                self.drop_unread_message(&uuid);
             }
         }
         self.fail_open_calls(|_| true);
         self.fail_subagents();
+        self.turn_initialized = false;
         if std::mem::take(&mut self.turn_active) {
             let outcome = TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned(),

@@ -1550,7 +1550,7 @@ fn new_thread_in_all_projects_without_hook_falls_back_to_project_picker() {
     assert_shows(&driver, "All Projects ▾");
 
     driver.key(alt('n'));
-    assert_shows(&driver, "Projects");
+    assert_shows(&driver, "New thread");
     driver.key(KeyCode::Enter);
     steady.wait_for_request(
         |body| matches!(body, RequestBody::ThreadCreate { cwd, .. } if cwd == CWD),

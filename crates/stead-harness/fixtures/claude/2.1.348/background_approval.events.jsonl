@@ -15,7 +15,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":5265}
 {"type":"context_usage","used_tokens":5265,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":8324,"cache_write_tokens":1709,"output_tokens":136,"model":"claude-haiku-5-5","cost":{"nanos":365265,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":8324,"cache_write_tokens":1709,"output_tokens":136,"model":"claude-haiku-5-5","cost":{"nanos":365265,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000053"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 5","description":"Sleep for 5 seconds"},"title":"Sleep for 5 seconds"}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000055"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"Bash","tool_kind":"command","input":{"command":"touch one.txt","description":"Create empty file one.txt"},"title":"Create empty file one.txt"}
@@ -81,5 +81,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0005","delta":"ticed"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000159"},"type":"assistant_message_finished","message_id":"msg_0005"}
 {"type":"context_usage","used_tokens":6086,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5260,"cache_write_tokens":606,"output_tokens":216,"model":"claude-haiku-5-5","cost":{"nanos":787695,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":5260,"cache_write_tokens":606,"output_tokens":216,"model":"claude-haiku-5-5","cost":{"nanos":787695,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

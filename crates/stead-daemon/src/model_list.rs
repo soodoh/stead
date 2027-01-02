@@ -33,7 +33,7 @@ use crate::database::Database;
 use crate::database::model_lists::{self as db_model_lists, ModelListSnapshot, StoredModelList};
 use crate::database::threads as db_threads;
 use crate::harnesses::adapter::HarnessAdapter;
-use crate::harnesses::direct_command;
+use crate::harnesses::{direct_command, home_variable};
 use crate::profile::{HarnessProfile, ProfileError, ProfileSource, Profiles};
 use crate::projects::git::{self, CancellableError, ProcessOptions};
 use crate::upgrade::Upgrader;
@@ -412,9 +412,10 @@ impl ModelLists {
             .map_or(0, |row| row.sign_in_generation);
         let cwd = profiles.user_home();
         let adapter = HarnessAdapter::without_session(profile.harness);
+        let home_var = home_variable(profile.harness);
 
         let current_version =
-            match self.probe_version(&adapter, &launch, &cwd, deadline, is_stopping) {
+            match self.probe_version(&adapter, &launch, home_var, &cwd, deadline, is_stopping) {
                 VersionCheckResult::Version(version) => version,
                 VersionCheckResult::TimedOut => {
                     let error = timed_out_error();
@@ -496,7 +497,7 @@ impl ModelLists {
             ));
         }
 
-        match self.probe_models(&adapter, &launch, &cwd, deadline, is_stopping) {
+        match self.probe_models(&adapter, &launch, home_var, &cwd, deadline, is_stopping) {
             Ok((harness_models, default_model)) => {
                 let read_at = (self.clock)();
                 let slug = profile.slug.clone();
@@ -610,6 +611,7 @@ impl ModelLists {
         &self,
         adapter: &HarnessAdapter,
         launch: &LaunchProfile,
+        home_var: Option<&str>,
         cwd: &Path,
         deadline: Instant,
         is_stopping: &dyn Fn() -> bool,
@@ -624,8 +626,12 @@ impl ModelLists {
         let Ok(spec) = adapter.probe_launch_spec(&request) else {
             return VersionCheckResult::Version(None);
         };
-        let Ok(command) = direct_command(&spec, home_dir.as_deref(), &self.profiles.variables)
-        else {
+        let Ok(command) = direct_command(
+            &spec,
+            home_dir.as_deref(),
+            home_var,
+            &self.profiles.variables,
+        ) else {
             return VersionCheckResult::Version(None);
         };
         let options = ProcessOptions {
@@ -654,6 +660,7 @@ impl ModelLists {
         &self,
         adapter: &HarnessAdapter,
         launch: &LaunchProfile,
+        home_var: Option<&str>,
         cwd: &Path,
         deadline: Instant,
         is_stopping: &dyn Fn() -> bool,
@@ -671,13 +678,18 @@ impl ModelLists {
                 message: "cannot construct the Harness model list command".to_owned(),
             })
         })?;
-        let command = direct_command(&spec, home_dir.as_deref(), &self.profiles.variables)
-            .map_err(|_| {
-                ProbeFailure::Error(ModelListError {
-                    reason: ModelListReason::ReadFailed,
-                    message: "cannot prepare the Harness environment to read models".to_owned(),
-                })
-            })?;
+        let command = direct_command(
+            &spec,
+            home_dir.as_deref(),
+            home_var,
+            &self.profiles.variables,
+        )
+        .map_err(|_| {
+            ProbeFailure::Error(ModelListError {
+                reason: ModelListReason::ReadFailed,
+                message: "cannot prepare the Harness environment to read models".to_owned(),
+            })
+        })?;
         let stdin_bytes = adapter.probe_stdin(ProbeKind::Models);
         let options = ProcessOptions {
             stdin: (!stdin_bytes.is_empty()).then_some(stdin_bytes),

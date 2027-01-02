@@ -388,9 +388,6 @@ struct EngineContext<'a, W, E> {
     effort: Option<String>,
     /// The model options that were set, by their ids.
     model_options: BTreeMap<String, Value>,
-    /// For each change of the model or effort that no `get_settings` has followed yet, whether it
-    /// was of the model. The options are reported again for each that was.
-    settings_applied: VecDeque<bool>,
     permission_mode: String,
     active_subagent: Option<SubagentScopeFrame>,
     turn_usage: Option<TurnUsageSpec>,
@@ -787,6 +784,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             Some(
                 subtype @ ("apply_flag_settings"
                 | "get_settings"
+                | "list_models"
                 | "get_usage"
                 | "set_permission_mode"),
             ) => {
@@ -805,6 +803,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         let model = self.effective_applied_model();
                         json!({"applied": {"model": model, "effort": self.effort}})
                     }
+                    "list_models" => json!({"models": self.scenario.initialize.models}),
                     "set_permission_mode" => {
                         if let Some(mode) = request["mode"].as_str() {
                             self.permission_mode = mode.to_owned();
@@ -820,10 +819,6 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         if let Some(effort) = set("effortLevel") {
                             self.effort = Some(effort.to_owned());
                         }
-                        // The adapter asks what applies after each of these, and after no other.
-                        if set("model").or(set("effortLevel")).is_some() {
-                            self.settings_applied.push_back(set("model").is_some());
-                        }
                         self.persist_state()?;
                         json!({})
                     }
@@ -836,8 +831,8 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         "response": response,
                     }
                 }))?;
-                // The adapter says which model it is once it has this answer.
-                if subtype == "get_settings" && self.settings_applied.pop_front() == Some(true) {
+                // The adapter says which model it is once it has `list_models` after a model switch.
+                if subtype == "list_models" {
                     self.report_model_options()?;
                 }
                 Ok(ControlOutcome::Handled)
@@ -2332,7 +2327,6 @@ where
         model,
         effort,
         model_options: cli.model_options.clone(),
-        settings_applied: VecDeque::new(),
         permission_mode,
         active_subagent: None,
         turn_usage: None,

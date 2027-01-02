@@ -92,3 +92,83 @@
 			sans-serif;
 	}
 }
+
+/* Rendered Markdown, whose elements carry no classes of their own. */
+@layer components {
+	.markdown > * + * {
+		@apply mt-2;
+	}
+
+	.markdown :is(h1, h2, h3, h4, h5, h6) {
+		@apply font-semibold;
+	}
+
+	.markdown h1 {
+		@apply text-lg;
+	}
+
+	.markdown h2 {
+		@apply text-base;
+	}
+
+	.markdown ul {
+		@apply list-disc pl-5;
+	}
+
+	.markdown ol {
+		@apply list-decimal pl-5;
+	}
+
+	.markdown .task-list-item {
+		@apply list-none;
+	}
+
+	.markdown a {
+		@apply underline underline-offset-2;
+	}
+
+	.markdown blockquote {
+		@apply border-l-2 border-border pl-3 text-muted-foreground;
+	}
+
+	.markdown code {
+		@apply rounded bg-muted px-1 py-0.5 font-mono text-[0.85em];
+	}
+
+	.markdown pre {
+		@apply overflow-x-auto rounded-md bg-muted p-3;
+	}
+
+	.markdown pre code {
+		@apply bg-transparent p-0;
+	}
+
+	.markdown :is(th, td) {
+		@apply border border-border px-2 py-1;
+	}
+
+	.markdown :is(.hljs-comment, .hljs-quote) {
+		color: var(--muted-foreground);
+	}
+
+	.markdown :is(.hljs-keyword, .hljs-selector-tag, .hljs-doctag, .hljs-type) {
+		color: light-dark(oklch(0.5 0.2 25), oklch(0.75 0.15 25));
+	}
+
+	.markdown :is(.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attr) {
+		color: light-dark(oklch(0.45 0.12 150), oklch(0.78 0.14 150));
+	}
+
+	.markdown
+		:is(.hljs-number, .hljs-literal, .hljs-built_in, .hljs-symbol, .hljs-meta) {
+		color: light-dark(oklch(0.48 0.16 255), oklch(0.76 0.11 250));
+	}
+
+	.markdown :is(.hljs-title, .hljs-section, .hljs-name, .hljs-variable) {
+		color: light-dark(oklch(0.48 0.19 300), oklch(0.78 0.12 300));
+	}
+
+	.markdown .hljs-deletion {
+		color: var(--destructive);
+	}
+}

@@ -54,6 +54,10 @@ pub(super) fn headless(
     }
     let mut spec = with_extension(&request.cwd, &request.profile, request.state_dir.as_deref())?;
     spec.args.extend(["--mode".to_owned(), "rpc".to_owned()]);
+    if let Some(trusted) = request.project_trust {
+        spec.args
+            .push(if trusted { "--approve" } else { "--no-approve" }.to_owned());
+    }
     for (flag, value) in [("--model", &request.model), ("--thinking", &request.effort)] {
         if let Some(value) = value {
             spec.args.extend([flag.to_owned(), value.clone()]);

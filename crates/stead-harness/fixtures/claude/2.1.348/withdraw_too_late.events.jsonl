@@ -62,7 +62,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000089"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":1967}
 {"type":"context_usage","used_tokens":1967,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2651,"cache_write_tokens":533,"output_tokens":357,"model":"claude-haiku-5-5","cost":{"nanos":272035,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2651,"cache_write_tokens":533,"output_tokens":357,"model":"claude-haiku-5-5","cost":{"nanos":272035,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Word: heron"}]}
@@ -88,5 +88,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":" maple"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000133"},"type":"assistant_message_finished","message_id":"msg_0003"}
 {"type":"context_usage","used_tokens":2076,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1633,"cache_write_tokens":357,"output_tokens":82,"model":"claude-haiku-5-5","cost":{"nanos":102355,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1633,"cache_write_tokens":357,"output_tokens":82,"model":"claude-haiku-5-5","cost":{"nanos":102355,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

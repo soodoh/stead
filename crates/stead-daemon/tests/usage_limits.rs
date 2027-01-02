@@ -1094,11 +1094,10 @@ fn profile_switch_and_fresh_session_do_not_unhold_held_queue() {
         .write(move |tx| {
             let queue = stead_protocol::thread::ThreadQueue {
                 held: true,
-                messages: vec![stead_protocol::thread::QueuedMessage {
-                    id: stead_protocol::thread_log::ItemId::new("held-msg-1"),
-                    text: "stale queued message".to_owned(),
-                    attachments: Vec::new(),
-                }],
+                messages: vec![stead_protocol::thread::QueuedMessage::new(
+                    stead_protocol::thread_log::ItemId::new("held-msg-1"),
+                    "stale queued message",
+                )],
             };
             stead_daemon::database::thread_queue::set(tx, &tid, &queue)
         })
@@ -1293,12 +1292,13 @@ fn refused_send_leaves_usage_limit_schedule_untouched_and_rewind_succeeds_during
             })
             .unwrap();
 
-        let send_req = thread.client.request(RequestBody::ThreadSend {
-            thread_id: thread.thread_id.clone(),
-            text: "Refused message".to_owned(),
-            follow_up: Some(stead_protocol::request::FollowUp::Steer),
-            attachments: Vec::new(),
-        });
+        let send_req = thread
+            .client
+            .request(RequestBody::thread_send_with_follow_up(
+                thread.thread_id.clone(),
+                "Refused message",
+                Some(stead_protocol::request::FollowUp::Steer),
+            ));
         assert!(matches!(
             outcome(&thread.client, send_req),
             Outcome::Error(err) if err.code == ErrorCode::QuestionPending
@@ -1394,11 +1394,10 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
             .write(move |tx| {
                 let queue = stead_protocol::thread::ThreadQueue {
                     held: true,
-                    messages: vec![stead_protocol::thread::QueuedMessage {
-                        id: stead_protocol::thread_log::ItemId::new("m1-held"),
-                        text: "Follow-up M1".to_owned(),
-                        attachments: Vec::new(),
-                    }],
+                    messages: vec![stead_protocol::thread::QueuedMessage::new(
+                        stead_protocol::thread_log::ItemId::new("m1-held"),
+                        "Follow-up M1",
+                    )],
                 };
                 stead_daemon::database::thread_queue::set(tx, &tid, &queue)
             })
@@ -1736,11 +1735,10 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
                     &tid,
                     &stead_protocol::thread::ThreadQueue {
                         held: true,
-                        messages: vec![stead_protocol::thread::QueuedMessage {
-                            id: qid,
-                            text: "Send now blocked by bg question".to_owned(),
-                            attachments: Vec::new(),
-                        }],
+                        messages: vec![stead_protocol::thread::QueuedMessage::new(
+                            qid,
+                            "Send now blocked by bg question",
+                        )],
                     },
                 )?;
                 stead_daemon::database::harness_sessions::update_mapping(tx, &tid, |mapping| {
@@ -1782,12 +1780,13 @@ fn suppressed_probe_resume_now_stop_and_queue_send_now_preserve_user_intent() {
             outcome(&thread.client, send_now),
             Outcome::Error(err) if err.code == ErrorCode::QuestionPending
         ));
-        let send_steer = thread.client.request(RequestBody::ThreadSend {
-            thread_id: thread.thread_id.clone(),
-            text: "Steer blocked by bg question".to_owned(),
-            follow_up: Some(stead_protocol::request::FollowUp::Steer),
-            attachments: Vec::new(),
-        });
+        let send_steer = thread
+            .client
+            .request(RequestBody::thread_send_with_follow_up(
+                thread.thread_id.clone(),
+                "Steer blocked by bg question",
+                Some(stead_protocol::request::FollowUp::Steer),
+            ));
         assert!(matches!(
             outcome(&thread.client, send_steer),
             Outcome::Error(err) if err.code == ErrorCode::QuestionPending

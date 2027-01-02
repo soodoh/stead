@@ -945,6 +945,13 @@ fn a_layout_this_stead_cannot_read_shows_no_pane() {
 #[test]
 fn the_real_stead_passes_the_clipboard_and_the_cursors_shape_on_to_its_terminal() {
     let scratch = Scratch::new("terminal-view");
+    let state_dir = scratch.home().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("client-state.json"),
+        r#"{"welcome_done":true}"#,
+    )
+    .unwrap();
     let steady = a_steady_at(
         "$ ready ",
         FakeSteady::listen(scratch.socket(), build::current()),
@@ -976,6 +983,13 @@ fn the_real_stead_passes_the_clipboard_and_the_cursors_shape_on_to_its_terminal(
 #[test]
 fn the_real_stead_types_into_a_terminal() {
     let scratch = Scratch::new("terminal-typing");
+    let state_dir = scratch.home().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("client-state.json"),
+        r#"{"welcome_done":true}"#,
+    )
+    .unwrap();
     let steady = a_steady_at(
         "$ ready \x1b[?1004h\x1b[?2004h",
         FakeSteady::listen(scratch.socket(), build::current()),

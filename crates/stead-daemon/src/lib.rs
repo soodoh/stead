@@ -27,6 +27,7 @@
 //! - [`git_status`]: live git status Environment index records and fetch-while-viewed;
 //! - [`forge`]: GitHub: the pull requests and issues that Threads are linked to;
 //! - [`projects`]: Projects, git repository resolution and remote URLs;
+//! - [`project_trust`]: per-Project pi trust detection, `trust.json` lookup, and launch gating;
 //! - [`quota`]: multi-source quota collection and staleness tracking;
 //! - [`profile`]: the Harness profiles;
 //! - [`harness_list`]: which Harnesses are installed, and in which version;
@@ -81,6 +82,7 @@ pub mod notifications;
 pub mod paths;
 pub mod prices;
 pub mod profile;
+pub mod project_trust;
 pub mod projects;
 pub mod quota;
 pub mod random;

@@ -2486,12 +2486,11 @@ fn file_rewind_before_a_steering_message_is_refused() {
 
     let items = run_turn_with_edits(&follower, "Do turn 1", "req-1", 1, || {
         fs::write(&file, "turn 1\n").unwrap();
-        let body = RequestBody::ThreadSend {
-            thread_id: follower.thread_id.clone(),
-            text: "And this".to_owned(),
-            follow_up: Some(FollowUp::Steer),
-            attachments: Vec::new(),
-        };
+        let body = RequestBody::thread_send_with_follow_up(
+            follower.thread_id.clone(),
+            "And this",
+            Some(FollowUp::Steer),
+        );
         result(&follower.client, body);
     });
     let steer = find_user(&items, "And this");

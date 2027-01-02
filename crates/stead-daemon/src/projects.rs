@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use stead_protocol::Timestamp;
 use stead_protocol::migration::{MISSING_PROJECT_PATH, MISSING_PROJECT_TITLE};
-use stead_protocol::project::{Project, ProjectId};
+use stead_protocol::project::{Project, ProjectId, ProjectTrustDecision};
 use stead_protocol::request::{
     ErrorCode, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
@@ -21,9 +21,10 @@ use stead_protocol::server::DedupeKey;
 use stead_protocol::settings::SettingsRevision;
 
 use crate::connections::Clock;
+use crate::database::open_requests::ResolvedBy;
 use crate::database::projects::RemoteUpdate;
 use crate::database::{Database, WriteTx, dedupe, projects as db_projects, threads as db_threads};
-use crate::profile::{ProfileSource, expand_home};
+use crate::profile::{ProfileSource, Profiles, expand_home};
 use crate::settings::files::{Changing, SettingsFiles};
 use crate::settings::sections::{ProjectClones, ProjectRoot, ProjectRoots};
 use crate::settings::watch::SettingsReloader;
@@ -171,7 +172,9 @@ impl Drop for Cloning<'_> {
 pub fn answers(body: &RequestBody) -> bool {
     matches!(
         body,
-        RequestBody::ProjectList | RequestBody::ProjectResolve { .. }
+        RequestBody::ProjectList
+            | RequestBody::ProjectResolve { .. }
+            | RequestBody::ProjectTrust { .. }
     )
 }
 
@@ -185,12 +188,14 @@ pub fn handles(body: &RequestBody) -> bool {
             | RequestBody::ProjectMove { .. }
             | RequestBody::ProjectRemove { .. }
             | RequestBody::ProjectDelete { .. }
+            | RequestBody::ProjectSetTrust { .. }
     )
 }
 
-/// Answers a non-mutating Project request (`project_list` or `project_resolve`).
+/// Answers a non-mutating Project request (`project_list`, `project_resolve`, or `project_trust`).
 pub fn answer(
     database: &Database,
+    profiles: &Profiles,
     body: RequestBody,
     now: Timestamp,
     upgrader: &Upgrader,
@@ -202,6 +207,7 @@ pub fn answer(
             Ok(Outcome::Result(ResponseBody::ProjectList { projects }))
         }
         RequestBody::ProjectResolve { cwd } => resolve(database, &cwd, now, upgrader),
+        RequestBody::ProjectTrust { project_id } => trust(database, profiles, &project_id),
         _ => unreachable!("only a request that `answers` accepts gets here"),
     }
 }
@@ -239,6 +245,10 @@ pub fn handle(
             project_id,
             confirm,
         } => delete(ctx, key, project_id, confirm, now),
+        RequestBody::ProjectSetTrust {
+            project_id,
+            decision,
+        } => set_trust(ctx, key, project_id, decision, now),
         _ => unreachable!("only a request that `handles` accepts gets here"),
     }
 }
@@ -645,6 +655,77 @@ fn resolve(
     Ok(Outcome::Result(ResponseBody::ProjectResolved { project }))
 }
 
+fn trust(
+    database: &Database,
+    profiles: &Profiles,
+    project_id: &ProjectId,
+) -> rusqlite::Result<Outcome> {
+    let found = database.read(|connection| {
+        let Some(project) = db_projects::get(connection, project_id)? else {
+            return Ok(None);
+        };
+        let stored = db_projects::pi_trust(connection, project_id)?;
+        Ok(Some((project, stored)))
+    })?;
+    Ok(match found {
+        Some((project, stored)) => {
+            let trust = crate::project_trust::status_from_stored(profiles, &project, stored);
+            Outcome::Result(ResponseBody::ProjectTrust { trust })
+        }
+        None => unknown_project(),
+    })
+}
+
+fn set_trust(
+    ctx: &ProjectContext,
+    key: DedupeKey,
+    project_id: ProjectId,
+    decision: Option<ProjectTrustDecision>,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    let current_profiles = ctx.profiles.current();
+    let pre_project = ctx
+        .database
+        .read(|connection| db_projects::get(connection, &project_id))?;
+    let pre_pi_trust = pre_project.as_ref().map(|project| {
+        (
+            project.path.clone(),
+            crate::project_trust::pi_trust_from_profiles(
+                &current_profiles,
+                Path::new(&project.path),
+            ),
+        )
+    });
+    ctx.database.write(move |tx| {
+        dedupe::once(tx, &key, now, |tx| {
+            let Some(project) = db_projects::get(tx, &project_id)? else {
+                return Ok(unknown_project());
+            };
+            db_projects::set_pi_trust(tx, &project_id, decision)?;
+            let pi_trust_file = match &pre_pi_trust {
+                Some((path, value)) if *path == project.path => *value,
+                _ => crate::project_trust::pi_trust_from_profiles(
+                    &current_profiles,
+                    Path::new(&project.path),
+                ),
+            };
+            let trust =
+                crate::project_trust::build_status(project.id.clone(), decision, pi_trust_file);
+            if let Some(effective) = trust.decision {
+                crate::project_trust::resolve_open_for_project(
+                    tx,
+                    &project_id,
+                    effective,
+                    ResolvedBy::from_principal(key.principal),
+                    &current_profiles,
+                    now,
+                )?;
+            }
+            Ok(Outcome::Result(ResponseBody::ProjectTrustSet { trust }))
+        })
+    })
+}
+
 struct PreparedRepo {
     path: String,
     remote_url: Option<String>,
@@ -672,15 +753,22 @@ fn prepare_existing_repo(
     })
 }
 
+/// The repository path that `dir` is in, if it is an existing directory inside a git repository.
+pub(crate) fn repo_path(dir: &str) -> Option<String> {
+    prepare_existing_repo(dir, None)
+        .ok()
+        .map(|prepared| prepared.path)
+}
+
 /// The Project of the repository that `dir` is in, which Migration adds if there is none, with
-/// `title`. The inner value is `None` for a directory in no repository. The caller holds off an
-/// upgrade.
+/// `title`. The inner value is `None` for a directory in no repository, and the bool reports
+/// whether this call created the Project. The caller holds off an upgrade.
 pub(crate) fn ensure(
     ctx: &ProjectContext,
     dir: &str,
     title: Option<String>,
     now: Timestamp,
-) -> rusqlite::Result<Option<Project>> {
+) -> rusqlite::Result<Option<(Project, bool)>> {
     let Ok(prepared) = prepare_existing_repo(dir, None) else {
         return Ok(None);
     };
@@ -688,20 +776,27 @@ pub(crate) fn ensure(
         if let Some(project) = db_projects::by_path(tx, &prepared.path)? {
             return Ok((Some(project), false));
         }
-        Ok((insert_project(tx, prepared, title, now)?.ok(), true))
+        match insert_project(tx, prepared, title, now)? {
+            Ok(project) => Ok((Some(project), true)),
+            Err(_) => Ok((None, false)),
+        }
     })?;
     if is_new {
         refresh_live_settings(ctx);
         link_threads(&ctx.database, &ctx.profiles, now, None)?;
     }
-    Ok(project)
+    Ok(project.map(|project| (project, is_new)))
 }
 
-/// The one missing Project that holds the migrated Threads whose directory is gone.
-pub(crate) fn ensure_missing(ctx: &ProjectContext, now: Timestamp) -> rusqlite::Result<Project> {
+/// The one missing Project that holds the migrated Threads whose directory is gone, along with
+/// whether this call created it.
+pub(crate) fn ensure_missing(
+    ctx: &ProjectContext,
+    now: Timestamp,
+) -> rusqlite::Result<(Project, bool)> {
     ctx.database.write(move |tx| {
         if let Some(project) = db_projects::by_path(tx, MISSING_PROJECT_PATH)? {
-            return Ok(project);
+            return Ok((project, false));
         }
         let project = Project {
             id: ProjectId::new(fresh_id(now)?.to_string()),
@@ -712,7 +807,7 @@ pub(crate) fn ensure_missing(ctx: &ProjectContext, now: Timestamp) -> rusqlite::
             remote_url: None,
         };
         db_projects::create(tx, &project, now)?;
-        Ok(project)
+        Ok((project, true))
     })
 }
 
@@ -1458,9 +1553,10 @@ mod tests {
         let body = RequestBody::ProjectResolve {
             cwd: world.repo.clone(),
         };
-        let outcome = world
-            .upgrader
-            .assert_waits_for_an_upgrade(|| answer(&world.database, body, now(), &world.upgrader));
+        let profiles = world.profiles.current();
+        let outcome = world.upgrader.assert_waits_for_an_upgrade(|| {
+            answer(&world.database, &profiles, body, now(), &world.upgrader)
+        });
         assert_eq!(
             outcome.unwrap(),
             Outcome::Result(ResponseBody::ProjectResolved {

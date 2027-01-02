@@ -36,6 +36,7 @@ use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderStat
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
 use crate::profile::{ContinuationKey, Profiles, Variables, agy_data_dir};
+use crate::project_trust::{LaunchTrust, LaunchTrustSnapshot};
 use crate::settings::atomic;
 use crate::{handoff, model_options, random};
 
@@ -55,6 +56,7 @@ enum Claim {
 struct PendingClaim {
     holder: Holder,
     expected_session: ExpectedSession,
+    expected_project_trust: Option<LaunchTrustSnapshot>,
     native_id: Option<NativeSessionId>,
     continuation_key: ContinuationKey,
     session_process: SessionProcess,
@@ -103,6 +105,11 @@ fn claim_slot(
         || current.pending_rewind != claim.expected_session.pending_rewind
         || current.instructions_fingerprint != claim.expected_session.instructions_fingerprint
         || current.prompt_instructions != claim.expected_session.prompt_instructions
+    {
+        return Ok(Claim::Retry);
+    }
+    if let Some(snapshot) = &claim.expected_project_trust
+        && !crate::project_trust::snapshot_matches(tx, thread_id, snapshot, profiles)?
     {
         return Ok(Claim::Retry);
     }
@@ -169,6 +176,24 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         if !database.read(|connection| should_launch(connection, thread_id))? {
             return Ok(None);
         }
+        let (project_trust, expected_project_trust) =
+            match crate::project_trust::ensure_launch_trust(context, thread_id)? {
+                LaunchTrust::Ready {
+                    project_trust,
+                    snapshot,
+                } => (project_trust, Some(snapshot)),
+                LaunchTrust::Waiting => return Ok(None),
+                LaunchTrust::Retry => {
+                    attempt += 1;
+                    if attempt >= MAX_PREPARE_RETRIES {
+                        return Err(io::Error::other(
+                            "Thread state changed repeatedly while checking project trust",
+                        )
+                        .into());
+                    }
+                    continue;
+                }
+            };
         let now = (context.clock)();
         let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
         let paths =
@@ -191,7 +216,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             profile_slug,
             harness,
             expected_session,
-        } = match prepare(context, thread_id, &holder_id, &paths.socket)? {
+        } = match prepare(context, thread_id, &holder_id, &paths.socket, project_trust)? {
             Ok(prepared) => prepared,
             Err(problem) => {
                 if !database.read(|connection| should_launch(connection, thread_id))? {
@@ -226,6 +251,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         let claim = PendingClaim {
             holder,
             expected_session,
+            expected_project_trust,
             native_id,
             continuation_key,
             session_process: SessionProcess {
@@ -370,6 +396,7 @@ fn prepare(
     thread_id: &ThreadId,
     holder_id: &HolderId,
     holder_socket: &Path,
+    project_trust: Option<bool>,
 ) -> Result<Result<Prepared, Error>, Error> {
     let profiles = context.profiles.current();
     let (thread, mut session) = context.database.read(|connection| {
@@ -653,6 +680,7 @@ fn prepare(
             state_dir: Some(context.paths.state.clone()),
             mcp_server,
             instructions: stead_instructions,
+            project_trust,
             profile: resolved_profile,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
@@ -849,13 +877,16 @@ fn ensure_home_files(home_dir: Option<&Path>, home_files: &[HomeFile]) -> Result
     write_home_files(home_dir, home_files)
 }
 
-/// Builds a direct [`std::process::Command`] for a non-holder Harness launch (such as version or
-/// usage probes). Writes any `home_files` atomically into `home_dir`, removes
-/// [`crate::MULTIPLEXER_ENV_VARS`], sets non-empty `HOME` and `PATH` from `variables`, and applies
-/// `spec.env`. Direct probes do not take a `state_dir`, so `spec.state_files` is ignored.
+/// Builds a direct [`std::process::Command`] for a non-holder Harness launch (such as version,
+/// model-list, or usage probes). Writes any `home_files` atomically into `home_dir`, removes
+/// [`crate::MULTIPLEXER_ENV_VARS`], sets non-empty `HOME` and `PATH` from `variables`, applies
+/// `spec.env`, and isolates `home_var` identically to [`spawn_spec`] (forwarding non-empty `OsStr`
+/// values directly from `variables`, or removing `home_var` when neither `spec.env` nor `variables`
+/// supplies one). Direct probes do not take a `state_dir`, so `spec.state_files` is ignored.
 pub(crate) fn direct_command(
     spec: &LaunchSpec,
     home_dir: Option<&Path>,
+    home_var: Option<&str>,
     variables: &Variables,
 ) -> Result<std::process::Command, LaunchError> {
     let LaunchSpec {
@@ -881,11 +912,64 @@ pub(crate) fn direct_command(
         }
     }
     command.envs(env);
+    if let Some((var, action)) = resolve_home_var(env, home_var, variables) {
+        match action {
+            HomeVarAction::Forward(value) => {
+                command.env(var, value);
+            }
+            HomeVarAction::Remove => {
+                command.env_remove(var);
+            }
+        }
+    }
     Ok(command)
 }
 
-fn home_variable(harness: &Harness) -> Option<&'static str> {
+enum HomeVarAction {
+    Forward(std::ffi::OsString),
+    Remove,
+}
+
+fn resolve_home_var<'a>(
+    env: &BTreeMap<String, String>,
+    home_var: Option<&'a str>,
+    variables: &Variables,
+) -> Option<(&'a str, HomeVarAction)> {
+    let var = home_var?;
+    if env.contains_key(var) {
+        return None;
+    }
+    let action = match variables(var).filter(|value| !value.is_empty()) {
+        Some(value) => HomeVarAction::Forward(value),
+        None => HomeVarAction::Remove,
+    };
+    Some((var, action))
+}
+
+pub(crate) fn home_variable(harness: &Harness) -> Option<&'static str> {
     harness.home.as_ref().and_then(|home| home.variable)
+}
+
+/// Applies the `home_var` isolation rule to a [`SpawnSpec`] after `spec.env` has been inserted.
+///
+/// When `home_var` is `Some(var)` and `spawn.env` does not already contain `var` (including an
+/// explicit empty string), forwards a non-empty UTF-8 value from `variables`, leaves non-UTF-8
+/// values to be inherited verbatim, and otherwise adds `var` to `spawn.env_remove`.
+pub(crate) fn apply_spawn_home_var(
+    spawn: &mut SpawnSpec,
+    home_var: Option<&str>,
+    variables: &Variables,
+) {
+    if let Some((var, action)) = resolve_home_var(&spawn.env, home_var, variables) {
+        match action {
+            HomeVarAction::Forward(value) => {
+                if let Some(value) = value.to_str() {
+                    spawn.env.insert(var.to_owned(), value.to_owned());
+                }
+            }
+            HomeVarAction::Remove => spawn.env_remove.push(var.to_owned()),
+        }
+    }
 }
 
 /// The holder's form of an adapter's launch spec. Writes any `home_files` atomically into
@@ -921,18 +1005,7 @@ fn spawn_spec(
     {
         spawn.env.entry("HOME".to_owned()).or_insert(home);
     }
-    if let Some(var) = home_var
-        && !spawn.env.contains_key(var)
-    {
-        match variables(var).filter(|value| !value.is_empty()) {
-            Some(value) => {
-                if let Some(value) = value.to_str() {
-                    spawn.env.insert(var.to_owned(), value.to_owned());
-                }
-            }
-            None => spawn.env_remove.push(var.to_owned()),
-        }
-    }
+    apply_spawn_home_var(&mut spawn, home_var, variables);
     Ok(spawn)
 }
 
@@ -1085,7 +1158,7 @@ mod tests {
             "PATH" => Some("/vars/bin".into()),
             _ => None,
         });
-        let mut command = direct_command(&launch, None, &vars).expect("build direct command");
+        let mut command = direct_command(&launch, None, None, &vars).expect("build direct command");
         assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -1093,12 +1166,7 @@ mod tests {
         );
         assert_eq!(command.get_current_dir(), Some(Path::new("/tmp")));
 
-        let env_map = |cmd: &std::process::Command| -> BTreeMap<_, _> {
-            cmd.get_envs()
-                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
-                .collect()
-        };
-        let envs = env_map(&command);
+        let envs = command_env_map(&command);
         for removed in [
             "TMUX",
             "TMUX_PANE",
@@ -1130,12 +1198,13 @@ mod tests {
             _ => None,
         });
         let plain = LaunchSpec::new("agy", "/repo");
-        let plain_envs = env_map(&direct_command(&plain, None, &empty_vars).expect("plain"));
+        let plain_envs =
+            command_env_map(&direct_command(&plain, None, None, &empty_vars).expect("plain"));
         assert!(!plain_envs.contains_key("HOME"));
         assert!(!plain_envs.contains_key("PATH"));
 
         // Non-empty HOME/PATH values from `variables` are forwarded when `spec.env` omits them.
-        let vars_envs = env_map(&direct_command(&plain, None, &vars).expect("vars"));
+        let vars_envs = command_env_map(&direct_command(&plain, None, None, &vars).expect("vars"));
         assert_eq!(vars_envs.get("HOME"), Some(&Some("/user/home".into())));
         assert_eq!(vars_envs.get("PATH"), Some(&Some("/vars/bin".into())));
 
@@ -1143,6 +1212,84 @@ mod tests {
         // and the configured environment reaches the child process.
         let status = command.spawn().expect("spawn sh").wait().expect("wait sh");
         assert!(status.success(), "child check failed: {status}");
+    }
+
+    fn command_env_map(
+        cmd: &std::process::Command,
+    ) -> BTreeMap<String, Option<std::ffi::OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_owned())))
+            .collect()
+    }
+
+    #[test]
+    fn direct_command_isolates_home_var_matching_spawn_spec() {
+        // Unset `home_var` in `variables` removes it.
+        let empty = empty_variables();
+        let plain = LaunchSpec::new("claude", "/repo");
+        let envs = command_env_map(
+            &direct_command(&plain, None, Some("CLAUDE_CONFIG_DIR"), &empty).expect("unset"),
+        );
+        assert_eq!(envs.get("CLAUDE_CONFIG_DIR"), Some(&None));
+
+        // `home_var = None` removes nothing extra.
+        let envs = command_env_map(&direct_command(&plain, None, None, &empty).expect("none"));
+        assert!(!envs.contains_key("CLAUDE_CONFIG_DIR"));
+
+        // Explicit `spec.env` override (including empty string) wins without removal.
+        let vars: Variables = std::sync::Arc::new(|name| match name {
+            "CLAUDE_CONFIG_DIR" => Some("/vars/claude".into()),
+            _ => None,
+        });
+        let mut overridden = LaunchSpec::new("claude", "/repo");
+        overridden
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
+        let envs = command_env_map(
+            &direct_command(&overridden, None, Some("CLAUDE_CONFIG_DIR"), &vars)
+                .expect("overridden"),
+        );
+        assert_eq!(
+            envs.get("CLAUDE_CONFIG_DIR"),
+            Some(&Some("/custom/claude".into()))
+        );
+
+        let mut cleared = LaunchSpec::new("claude", "/repo");
+        cleared
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        let envs = command_env_map(
+            &direct_command(&cleared, None, Some("CLAUDE_CONFIG_DIR"), &vars).expect("cleared"),
+        );
+        assert_eq!(envs.get("CLAUDE_CONFIG_DIR"), Some(&Some("".into())));
+
+        // Non-empty `home_var` in `variables` (including non-UTF-8 OsStr) is forwarded directly.
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = std::ffi::OsString::from_vec(vec![0x2f, 0xff]);
+        let non_utf8_expected = non_utf8.clone();
+        let env_vars: Variables = std::sync::Arc::new(move |name| match name {
+            "PI_CODING_AGENT_DIR" => Some(non_utf8.clone()),
+            _ => None,
+        });
+        let envs = command_env_map(
+            &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &env_vars)
+                .expect("non-utf8 forwarded"),
+        );
+        assert_eq!(
+            envs.get("PI_CODING_AGENT_DIR"),
+            Some(&Some(non_utf8_expected))
+        );
+
+        // Empty `home_var` in `variables` is removed.
+        let blank_vars: Variables = std::sync::Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some("".into()),
+            _ => None,
+        });
+        let envs = command_env_map(
+            &direct_command(&plain, None, Some("PI_CODING_AGENT_DIR"), &blank_vars)
+                .expect("blank removed"),
+        );
+        assert_eq!(envs.get("PI_CODING_AGENT_DIR"), Some(&None));
     }
 
     #[test]
@@ -1159,10 +1306,10 @@ mod tests {
             .with_mode(0o600),
         );
 
-        let err = direct_command(&launch, None, &vars).expect_err("home_files need home_dir");
+        let err = direct_command(&launch, None, None, &vars).expect_err("home_files need home_dir");
         assert!(matches!(err, LaunchError::InvalidRequest(_)));
 
-        let _command = direct_command(&launch, Some(home), &vars).expect("write home_files");
+        let _command = direct_command(&launch, Some(home), None, &vars).expect("write home_files");
         let target = home.join("antigravity-cli/settings.json");
         let contents: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(contents["auth"]["type"], "oauth-personal");
@@ -2276,7 +2423,7 @@ mod tests {
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
         let holder_socket =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
-        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket, None)
             .unwrap()
             .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
@@ -2588,7 +2735,7 @@ mod tests {
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
         let holder_socket =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
-        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket, None)
             .unwrap()
             .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
@@ -3050,7 +3197,7 @@ mod tests {
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
         let holder_socket =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
-        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket, None)
             .unwrap()
             .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
@@ -3826,7 +3973,7 @@ mod tests {
         let holder_1 = HolderId::new("01JFQ0000000000000000000R1").unwrap();
         let socket_1 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
-        let _ = prepare(&context, &resumable_fork_id, &holder_1, &socket_1).unwrap();
+        let _ = prepare(&context, &resumable_fork_id, &holder_1, &socket_1, None).unwrap();
         let (session_r, items_r) = context
             .database
             .read(|conn| {
@@ -3857,7 +4004,7 @@ mod tests {
         let holder_2 = HolderId::new("01JFQ0000000000000000000R2").unwrap();
         let socket_2 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
-        let _ = prepare(&context, &unresumable_fork_id, &holder_2, &socket_2).unwrap();
+        let _ = prepare(&context, &unresumable_fork_id, &holder_2, &socket_2, None).unwrap();
         let (session_u, items_u) = context
             .database
             .read(|conn| {
@@ -4038,6 +4185,7 @@ mod tests {
                     cursor: 0,
                 },
                 expected_session,
+                expected_project_trust: None,
                 native_id,
                 continuation_key,
                 session_process: SessionProcess {
@@ -4063,7 +4211,7 @@ mod tests {
         let holder_1 = HolderId::new("01JFQ0000000000000000000A1").unwrap();
         let socket_1 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
-        let prepared = prepare(&context, &thread_id, &holder_1, &socket_1)
+        let prepared = prepare(&context, &thread_id, &holder_1, &socket_1, None)
             .unwrap()
             .expect("prepare succeeds on active Thread");
 
@@ -4151,7 +4299,7 @@ mod tests {
         let holder_2 = HolderId::new("01JFQ0000000000000000000A2").unwrap();
         let socket_2 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
-        let prepared_2 = prepare(&context, &thread_id, &holder_2, &socket_2)
+        let prepared_2 = prepare(&context, &thread_id, &holder_2, &socket_2, None)
             .unwrap()
             .expect("prepare builds spec");
         let claim_2 = build_pending_claim(prepared_2, holder_2);
@@ -4195,7 +4343,7 @@ mod tests {
         let holder_3 = HolderId::new("01JFQ0000000000000000000A3").unwrap();
         let socket_3 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_3).socket;
-        let prepared_3 = prepare(&context, &thread_id, &holder_3, &socket_3)
+        let prepared_3 = prepare(&context, &thread_id, &holder_3, &socket_3, None)
             .unwrap()
             .expect("prepare builds spec");
         let claim_3 = build_pending_claim(prepared_3, holder_3);
@@ -4215,6 +4363,221 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_claim_retries_when_thread_switches_from_non_pi_to_pi_during_prepare_window() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadOptions, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS, harness_sessions, outbox, threads};
+        use crate::profile::ProfileSource;
+        use crate::project_trust::{LaunchTrust, ensure_launch_trust};
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+        use crate::threads as daemon_threads;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-launch-trust-profile-race-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_claude = dir.join("fake-claude");
+        let fake_pi = dir.join("fake-pi");
+        for bin in [&fake_claude, &fake_pi] {
+            fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.claude]\nharness = \"claude\"\nbinary_path = \"{}\"\nhome = \"{}\"\n\n\
+                 [profiles.pi]\nharness = \"pi\"\nbinary_path = \"{}\"\nhome = \"{}\"\n",
+                fake_claude.display(),
+                dir.join("claude-home").display(),
+                fake_pi.display(),
+                dir.join("pi-home").display(),
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let now = Timestamp::from_unix_millis(10_000).unwrap();
+        let thread_id = ThreadId::new("thread-profile-race");
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                outbox::push(
+                    tx,
+                    &thread_id,
+                    &Command::prompt_text(CommandId::new("cmd-1"), "hello"),
+                )
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context::for_test(db, profile_source, paths, lock, now);
+
+        // 1. Trust check runs while Thread is on `claude` -> Ready with `is_pi: false` snapshot.
+        let LaunchTrust::Ready {
+            project_trust,
+            snapshot,
+        } = ensure_launch_trust(&context, &thread_id).unwrap()
+        else {
+            panic!("expected Ready for claude");
+        };
+        assert_eq!(project_trust, None);
+        assert!(!snapshot.is_pi);
+
+        // 2. Concurrent `ThreadSetOptions` switches the Thread to `pi` before `prepare`/`claim_slot`.
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| {
+                    daemon_threads::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("pi".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        None,
+                        &profiles,
+                        now,
+                    )
+                }
+            })
+            .unwrap();
+
+        // 3. `prepare` now sees `pi` (with stale `project_trust: None`), so `claim_slot` MUST
+        //    return `Claim::Retry` rather than launching `pi` without a pi trust check.
+        let holder_id = HolderId::new("01JFQ0000000000000000000B1").unwrap();
+        let holder_paths =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_paths.socket, None)
+            .unwrap()
+            .expect("prepare succeeds");
+        let Prepared {
+            built:
+                Built {
+                    adapter,
+                    opening: bodies,
+                    launched_with,
+                    stead_mcp,
+                    session_instructions_fingerprint,
+                    process_instructions_fingerprint,
+                    ..
+                },
+            native_id,
+            continuation_key,
+            runs_with,
+            awaits_options,
+            expected_session,
+            ..
+        } = prepared;
+        let mut process = Process::new(holder_id.clone(), holder_paths.socket.clone(), adapter, 0);
+        let changes = bodies.clone();
+        let opening_cmds = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| Command::new(CommandId::new(format!("open-{i}")), body))
+            .collect();
+        let opening = process.digest(Vec::new(), opening_cmds, now, None).unwrap();
+        let claim = PendingClaim {
+            holder: Holder {
+                id: holder_id.clone(),
+                kind: HolderKind::Pipe,
+                owner: HolderOwner::Thread(thread_id.clone()),
+                paths: holder_paths,
+                pid: None,
+                protocol_version: None,
+                state: HolderState::Spawning,
+                cursor: 0,
+            },
+            expected_session,
+            expected_project_trust: Some(snapshot),
+            native_id,
+            continuation_key,
+            session_process: SessionProcess {
+                holder_id,
+                adapter_state: opening.adapter_state,
+                runs_with: Some(runs_with),
+                stale: false,
+                replace_now: false,
+            },
+            launched_with,
+            awaits_options,
+            changes,
+            opening_inputs: opening.inputs,
+            opening_events: opening.events,
+            opening_saves_session: opening.saves_session,
+            stead_mcp,
+            session_instructions_fingerprint,
+            process_instructions_fingerprint,
+        };
+        let claimed = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| claim_slot(tx, &thread_id, claim, &profiles, now)
+            })
+            .unwrap();
+        assert_eq!(claimed, Claim::Retry);
 
         let _ = fs::remove_dir_all(&dir);
     }

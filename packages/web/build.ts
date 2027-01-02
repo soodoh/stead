@@ -4,7 +4,6 @@ import tailwind from "bun-plugin-tailwind";
 
 const webRoot = import.meta.dir;
 const repoRoot = resolve(webRoot, "../..");
-const outdir = join(webRoot, "dist");
 
 function readWorkspaceVersion(): string {
 	const cargoToml = readFileSync(join(repoRoot, "Cargo.toml"), "utf8");
@@ -38,30 +37,34 @@ function readGitSha(): string {
 	return "unknown";
 }
 
-rmSync(outdir, { recursive: true, force: true });
+/** Builds the web UI into `outdir`, which it empties first. */
+export async function buildWeb(outdir: string): Promise<void> {
+	rmSync(outdir, { recursive: true, force: true });
 
-const version = readWorkspaceVersion();
-const gitSha = readGitSha();
+	const result = await Bun.build({
+		entrypoints: [join(webRoot, "src/index.html")],
+		outdir,
+		publicPath: "/",
+		minify: true,
+		// Keeps what is only ever `import()`ed, such as code highlighting, in chunks of its own.
+		splitting: true,
+		naming: {
+			chunk: "assets/[name]-[hash].[ext]",
+			asset: "assets/[name]-[hash].[ext]",
+		},
+		plugins: [tailwind],
+		define: {
+			__STEAD_BUILD_VERSION__: JSON.stringify(readWorkspaceVersion()),
+			__STEAD_BUILD_GIT_SHA__: JSON.stringify(readGitSha()),
+		},
+		throw: false,
+	});
 
-const result = await Bun.build({
-	entrypoints: [join(webRoot, "src/index.html")],
-	outdir,
-	publicPath: "/",
-	minify: true,
-	naming: {
-		chunk: "assets/[name]-[hash].[ext]",
-		asset: "assets/[name]-[hash].[ext]",
-	},
-	plugins: [tailwind],
-	define: {
-		__STEAD_BUILD_VERSION__: JSON.stringify(version),
-		__STEAD_BUILD_GIT_SHA__: JSON.stringify(gitSha),
-	},
-});
-
-if (!result.success) {
-	for (const log of result.logs) {
-		console.error(log);
+	if (!result.success) {
+		throw new AggregateError(result.logs, "the web UI failed to build");
 	}
-	process.exit(1);
+}
+
+if (import.meta.main) {
+	await buildWeb(join(webRoot, "dist"));
 }

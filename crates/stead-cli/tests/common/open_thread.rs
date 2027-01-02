@@ -337,12 +337,7 @@ pub fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
 }
 
 pub fn send(text: &str) -> RequestBody {
-    RequestBody::ThreadSend {
-        thread_id: ThreadId::new(THREAD),
-        text: text.to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    }
+    RequestBody::thread_send(ThreadId::new(THREAD), text)
 }
 
 pub fn interrupt() -> RequestBody {

@@ -297,6 +297,11 @@ impl Settings {
         })
     }
 
+    /// The version of `config.toml` that is in force, for an edit of it.
+    pub(crate) fn device_revision(&self) -> Revision {
+        self.device.revision
+    }
+
     /// Billing account id for `slug` from `HarnessList`, if loaded and reported.
     pub(crate) fn profile_billing_account(&self, slug: &str) -> Option<&str> {
         self.profile_details(slug)?.1.billing_account.as_deref()
@@ -305,6 +310,65 @@ impl Settings {
     /// Whether a `HarnessList` request is currently in flight.
     pub(crate) fn is_loading_harnesses(&self) -> bool {
         self.asked.harnesses
+    }
+
+    pub(super) fn mark_harnesses_requested(&mut self) {
+        self.asked.harnesses = true;
+        self.harnesses_due = None;
+    }
+
+    pub(super) fn steadys_revision(&self) -> Option<SettingsRevision> {
+        let file = self.steadys.as_ref()?;
+        (!file.is_behind).then(|| file.revision.clone())
+    }
+
+    pub(super) fn steadys_roots(&self) -> Option<Vec<Json>> {
+        let file = self.steadys.as_ref()?;
+        if file.is_behind || !file.is_toml {
+            return None;
+        }
+        let own = file.own.as_ref()?;
+        match own.get("projects") {
+            None | Some(Json::Null) => Some(Vec::new()),
+            Some(Json::Object(projects)) => match projects.get("roots") {
+                None => Some(Vec::new()),
+                Some(Json::Array(roots)) => Some(roots.clone()),
+                Some(_) => None,
+            },
+            Some(_) => None,
+        }
+    }
+
+    pub(super) fn steadys_clone_dir(&self) -> Option<String> {
+        let file = self.steadys.as_ref()?;
+        if file.is_behind || !file.is_toml {
+            return None;
+        }
+        file.own
+            .as_ref()?
+            .get("project")?
+            .get("clone_dir")?
+            .as_str()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub(super) fn is_steadys_text_in_flight(&self) -> bool {
+        self.asked.text
+    }
+
+    pub(super) fn mark_steadys_text_requested(&mut self) {
+        self.asked.text = true;
+        self.is_text_due = false;
+    }
+
+    pub(super) fn note_written_revision(&mut self, revision: SettingsRevision) {
+        self.is_text_due = true;
+        if let Some(steadys) = &mut self.steadys {
+            steadys.revision = revision;
+            steadys.is_behind = true;
+        }
     }
 }
 
@@ -362,7 +426,7 @@ pub(super) fn is_request(body: &RequestBody) -> bool {
 }
 
 /// `after` milliseconds after `now`.
-fn later(now: Option<Timestamp>, after: i64) -> Option<Timestamp> {
+pub(super) fn later(now: Option<Timestamp>, after: i64) -> Option<Timestamp> {
     Timestamp::from_unix_millis(now?.unix_millis() + after)
 }
 
@@ -769,6 +833,7 @@ impl App {
         if settings.signing_in.take_if(|it| it == terminal).is_some() {
             settings.harnesses_due = later(self.now, SETTLE);
         }
+        self.welcome_full_screen_closed(terminal);
     }
 
     pub(super) fn turn_settings(&mut self, at: usize) -> Option<Effect> {

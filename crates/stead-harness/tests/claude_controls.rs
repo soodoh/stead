@@ -27,6 +27,17 @@ fn command(id: &str, body: CommandBody) -> Command {
     Command::new(CommandId::new(id), body)
 }
 
+fn steer_text(id: &str, text: &str) -> Command {
+    command(
+        id,
+        CommandBody::Steer {
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+        },
+    )
+}
+
 /// Drains one warning or error notice and returns its text.
 fn notice(adapter: &mut ClaudeAdapter) -> String {
     let mut events = events(adapter);
@@ -1308,6 +1319,12 @@ fn own_request(adapter: &mut ClaudeAdapter, subtype: &str) -> Value {
     request
 }
 
+/// Answers the `list_models` request emitted after a model change.
+fn answer_list_models(adapter: &mut ClaudeAdapter, models: Value) {
+    let list_req = own_request(adapter, "list_models");
+    feed(adapter, &[accepted(&list_req, json!({"models": models}))]);
+}
+
 #[test]
 fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
     let changes = [
@@ -1316,6 +1333,7 @@ fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
                 model: "haiku".to_owned(),
             },
             json!({"model": "haiku"}),
+            true,
             vec![
                 model_changed("claude-haiku-5-5", Some("high")),
                 no_options(),
@@ -1326,10 +1344,11 @@ fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
                 effort: "high".to_owned(),
             },
             json!({"effortLevel": "high"}),
+            false,
             vec![model_changed("claude-haiku-5-5", Some("high"))],
         ),
     ];
-    for (body, settings, expected) in changes {
+    for (body, settings, lists_models, expected) in changes {
         let mut adapter = ready();
         adapter.handle_command(command("cmd-1", body));
         let (command_id, request) = written(&mut adapter);
@@ -1351,6 +1370,9 @@ fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
         let answer = json!({"effective": {"env": {"KEY": "secret"}}, "sources": [],
             "applied": {"model": "claude-haiku-5-5", "effort": "high", "advisor": null}});
         feed(&mut adapter, &[accepted(&request, answer)]);
+        if lists_models {
+            answer_list_models(&mut adapter, json!([]));
+        }
         assert_eq!(events(&mut adapter), expected);
     }
 }
@@ -1365,6 +1387,7 @@ fn a_model_without_effort_levels_reports_none() {
     let request = own_request(&mut adapter, "get_settings");
     let answer = json!({"applied": {"model": "small", "effort": null}});
     feed(&mut adapter, &[accepted(&request, answer)]);
+    answer_list_models(&mut adapter, json!([]));
     assert_eq!(
         events(&mut adapter),
         [model_changed("small", None), no_options()]
@@ -1391,6 +1414,7 @@ fn a_refused_model_is_reported() {
     assert_eq!(requests[0]["request"], json!({"subtype": "get_settings"}));
     let answer = json!({"applied": {"model": "claude-haiku-5-5", "effort": "high"}});
     feed(&mut adapter, &[accepted(&requests[0], answer)]);
+    answer_list_models(&mut adapter, json!([]));
     assert_eq!(
         events(&mut adapter),
         [
@@ -1774,21 +1798,54 @@ fn a_state_saved_before_these_controls_existed_still_loads() {
 
 const ULTRACODE_DESCRIPTION: &str =
     "Claude may run larger workflows on its own. Uses more tokens and time per task.";
+const FAST_DESCRIPTION: &str = "Faster replies that cost more per token. On a Claude subscription \
+     it's paid from usage credits, not from your plan. Turning it on during a Thread also pays \
+     again for the conversation so far.";
+
+fn ultracode_option_reported(value: bool) -> stead_harness::model_option::ReportedModelOption {
+    use stead_harness::model_option::{ModelOption, ModelOptionValue, ReportedModelOption};
+    ReportedModelOption {
+        option: ModelOption {
+            id: "ultracode".to_owned(),
+            name: "Ultracode".to_owned(),
+            description: ULTRACODE_DESCRIPTION.to_owned(),
+            category: None,
+            choices: Vec::new(),
+        },
+        value: ModelOptionValue::Switch(value),
+        held_back: None,
+    }
+}
+
+fn fast_option_reported(
+    value: bool,
+    held_back: Option<&str>,
+) -> stead_harness::model_option::ReportedModelOption {
+    use stead_harness::model_option::{
+        ModelOption, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
+    };
+    ReportedModelOption {
+        option: ModelOption {
+            id: "fast".to_owned(),
+            name: "Fast mode".to_owned(),
+            description: FAST_DESCRIPTION.to_owned(),
+            category: Some(SPEED_CATEGORY.to_owned()),
+            choices: Vec::new(),
+        },
+        value: ModelOptionValue::Switch(value),
+        held_back: held_back.map(str::to_owned),
+    }
+}
 
 fn ultracode_reported(value: bool) -> Event {
-    use stead_harness::model_option::{ModelOption, ModelOptionValue, ReportedModelOption};
     Event::new(EventKind::ModelOptionsChanged {
-        options: vec![ReportedModelOption {
-            option: ModelOption {
-                id: "ultracode".to_owned(),
-                name: "Ultracode".to_owned(),
-                description: ULTRACODE_DESCRIPTION.to_owned(),
-                category: None,
-                choices: Vec::new(),
-            },
-            value: ModelOptionValue::Switch(value),
-            held_back: None,
-        }],
+        options: vec![ultracode_option_reported(value)],
+    })
+}
+
+fn fast_reported(value: bool, held_back: Option<&str>) -> Event {
+    Event::new(EventKind::ModelOptionsChanged {
+        options: vec![fast_option_reported(value, held_back)],
     })
 }
 
@@ -1799,8 +1856,8 @@ fn no_options() -> Event {
 }
 
 #[test]
-fn ultracode_is_declared_with_its_description_and_capability() {
-    use stead_harness::model_option::{DeclaredModelOptions, ModelOption};
+fn ultracode_and_fast_are_declared_with_their_descriptions_and_capability() {
+    use stead_harness::model_option::{DeclaredModelOptions, ModelOption, SPEED_CATEGORY};
     let adapter = adapter();
     assert!(
         adapter
@@ -1809,13 +1866,22 @@ fn ultracode_is_declared_with_its_description_and_capability() {
     );
     assert_eq!(
         adapter.model_options(),
-        DeclaredModelOptions::Known(vec![ModelOption {
-            id: "ultracode".to_owned(),
-            name: "Ultracode".to_owned(),
-            description: ULTRACODE_DESCRIPTION.to_owned(),
-            category: None,
-            choices: Vec::new(),
-        }])
+        DeclaredModelOptions::Known(vec![
+            ModelOption {
+                id: "ultracode".to_owned(),
+                name: "Ultracode".to_owned(),
+                description: ULTRACODE_DESCRIPTION.to_owned(),
+                category: None,
+                choices: Vec::new(),
+            },
+            ModelOption {
+                id: "fast".to_owned(),
+                name: "Fast mode".to_owned(),
+                description: FAST_DESCRIPTION.to_owned(),
+                category: Some(SPEED_CATEGORY.to_owned()),
+                choices: Vec::new(),
+            },
+        ])
     );
 }
 
@@ -2044,6 +2110,7 @@ fn model_without_ultracode_clears_requested_flag_before_switching_back_and_does_
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     let (writes, emitted) = requested(&mut adapter);
     assert_eq!(
         emitted,
@@ -2134,7 +2201,7 @@ fn refused_or_invalid_option_and_unreadable_settings_emit_exact_contract() {
     adapter.handle_command(command(
         "cmd-unknown",
         CommandBody::SetModelOption {
-            option: "fast".to_owned(),
+            option: "turbo".to_owned(),
             value: ModelOptionValue::Switch(true),
         },
     ));
@@ -2332,6 +2399,7 @@ fn observed_model_switch_with_unchanged_options_re_reports_options_after_first_m
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     assert_eq!(
         events(&mut adapter),
         [model_changed("claude-sonnet-5-6", Some("high"))]
@@ -2359,6 +2427,7 @@ fn observed_model_switch_with_unchanged_options_re_reports_options_after_first_m
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     assert_eq!(
         events(&mut adapter),
         [
@@ -2544,6 +2613,7 @@ fn effort_side_effect_options_report_is_deferred_while_ultracode_or_model_is_pen
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     assert_eq!(
         events(&mut adapter),
         [
@@ -2607,6 +2677,7 @@ fn effort_side_effect_options_report_is_deferred_while_ultracode_or_model_is_pen
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     assert_eq!(
         events(&mut adapter),
         [
@@ -2656,6 +2727,7 @@ fn clear_ultracode_options_report_is_deferred_while_model_change_is_pending() {
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     let (writes, emitted) = requested(&mut adapter);
     assert_eq!(
         emitted,
@@ -2723,6 +2795,7 @@ fn clear_ultracode_options_report_is_deferred_while_model_change_is_pending() {
             }}),
         )],
     );
+    answer_list_models(&mut adapter, json!([]));
     let (writes, emitted) = requested(&mut adapter);
     assert_eq!(
         emitted,
@@ -2824,7 +2897,7 @@ fn effort_side_effect_options_report_is_deferred_for_invalid_ultracode_and_prese
     adapter.handle_command(command(
         "cmd-unknown",
         CommandBody::SetModelOption {
-            option: "fast".to_owned(),
+            option: "turbo".to_owned(),
             value: ModelOptionValue::Switch(true),
         },
     ));
@@ -2858,4 +2931,3408 @@ fn effort_side_effect_options_report_is_deferred_for_invalid_ultracode_and_prese
     assert_eq!(emitted[2], ultracode_reported(true));
     assert!(matches!(emitted[3].kind, EventKind::Notice { .. }));
     assert_eq!(emitted[4], ultracode_reported(false));
+}
+
+// --- Fast mode -------------------------------------------------------------------------------
+
+fn initialize_with_fast(
+    request_id: &Value,
+    models: Value,
+    fast_mode_state: Option<&str>,
+    fast_mode_disabled_reason: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "commands": [],
+        "models": models,
+        "claude_code_version": "2.1.348",
+        "current_permission_mode": "bypassPermissions",
+    });
+    if let Some(state) = fast_mode_state {
+        body["fast_mode_state"] = json!(state);
+    }
+    if let Some(reason) = fast_mode_disabled_reason {
+        body["fast_mode_disabled_reason"] = json!(reason);
+    }
+    json!({"type": "control_response", "response": {
+        "subtype": "success",
+        "request_id": request_id,
+        "response": body,
+    }})
+}
+
+#[test]
+fn fast_mode_is_offered_when_model_matches_value_or_resolved_model_except_opus_4_8() {
+    // Hand-written frames matching Claude 2.1.348/2.1.354 `initialize` and `get_settings` shapes.
+    let models = json!([
+        {"value": "default", "resolvedModel": "claude-opus-5-5", "supportsFastMode": true},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "supportsFastMode": true},
+        {"value": "claude-opus-5-5[1m]", "supportsFastMode": true},
+        {"value": "claude-opus-4-8", "resolvedModel": "claude-opus-4-8", "supportsFastMode": true},
+        {"value": "claude-opus-4-8[1m]", "supportsFastMode": true},
+        {"value": "opus48-alias", "resolvedModel": "claude-opus-4-8-20260601", "supportsFastMode": true},
+        {"value": "us.anthropic.claude-opus-4-8-v1:0", "supportsFastMode": true},
+        {"value": "claude-opus-5-6", "resolvedModel": "claude-opus-5-6"},
+    ]);
+
+    let startup_options = |model: &str, init_state: &str, effective_fast: bool| {
+        let mut adapter = adapter();
+        let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+        feed(
+            &mut adapter,
+            &[
+                initialize_with_fast(
+                    &init_req["request_id"],
+                    models.clone(),
+                    Some(init_state),
+                    None,
+                ),
+                json!({"type": "control_response", "response": {
+                    "subtype": "success",
+                    "request_id": settings_req["request_id"],
+                    "response": {
+                        "effective": {"fastMode": effective_fast},
+                        "sources": [],
+                        "applied": {
+                            "model": model,
+                            "effort": "high",
+                            "ultracode": false,
+                            "ultracodeRequested": false,
+                            "ultracodeAvailable": false,
+                        },
+                    },
+                }}),
+            ],
+        );
+        events(&mut adapter)
+            .into_iter()
+            .find(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. }))
+            .expect("startup ModelOptionsChanged")
+    };
+
+    // Matches by `resolvedModel`; `get_settings`'s `effective.fastMode: true` is ignored.
+    assert_eq!(
+        startup_options("claude-opus-5-5", "off", true),
+        fast_reported(false, None)
+    );
+    // Matches by `value`.
+    assert_eq!(
+        startup_options("claude-opus-5-5[1m]", "on", false),
+        fast_reported(true, None)
+    );
+    // Model without `supportsFastMode: true` doesn't offer `fast`.
+    assert_eq!(
+        startup_options("claude-opus-5-6", "off", false),
+        no_options()
+    );
+    // Opus 4.8 is never offered, regardless of naming form or alias.
+    for opus_4_8 in [
+        "claude-opus-4-8",
+        "claude-opus-4-8[1m]",
+        "opus48-alias",
+        "claude-opus-4-8-20260601",
+        "us.anthropic.claude-opus-4-8-v1:0",
+    ] {
+        assert_eq!(
+            startup_options(opus_4_8, "off", false),
+            no_options(),
+            "{opus_4_8}"
+        );
+    }
+}
+
+#[test]
+fn model_switch_reads_list_models_again_from_opus_5_6_to_opus_5_5_and_rejects_opus_4_8() {
+    // Hand-written frames matching Claude 2.1.354 `initialize`, `get_settings`, and `list_models`.
+    let default_models_354 = json!([
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "supportsEffort": true},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "supportsFastMode": true},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5"},
+    ]);
+    let mut adapter = adapter();
+    let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            initialize_with_fast(
+                &init_req["request_id"],
+                default_models_354.clone(),
+                Some("off"),
+                None,
+            ),
+            common::settings_response(
+                &settings_req["request_id"],
+                json!({
+                    "model": "claude-opus-5-6",
+                    "effort": "high",
+                    "ultracode": false,
+                    "ultracodeRequested": false,
+                    "ultracodeAvailable": false,
+                }),
+            ),
+        ],
+    );
+    assert_eq!(events(&mut adapter).last(), Some(&no_options()));
+
+    // Switch from Opus 5.6 to Opus 5.5: Claude only includes Opus 5.5 in `list_models` once it is
+    // the current model, so re-reading `list_models` discovers `supportsFastMode: true`.
+    adapter.handle_command(command(
+        "cmd-opus-5-5",
+        CommandBody::SetModel {
+            model: "claude-opus-5-5".to_owned(),
+        },
+    ));
+    let (cmd_id, req) = written(&mut adapter);
+    assert_eq!(cmd_id, Some(CommandId::new("cmd-opus-5-5")));
+    assert_eq!(
+        req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"model": "claude-opus-5-5"}})
+    );
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+
+    let mut adapter = restart(&adapter);
+    let list_req = own_request(&mut adapter, "list_models");
+    let models_with_opus_5_5 = json!([
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "supportsEffort": true},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "supportsFastMode": true},
+        {"value": "claude-opus-5-5", "supportsFastMode": true},
+    ]);
+    feed(
+        &mut adapter,
+        &[accepted(&list_req, json!({"models": models_with_opus_5_5}))],
+    );
+    let (_, init_refresh) = written(&mut adapter);
+    assert_eq!(init_refresh["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &init_refresh["request_id"],
+            models_with_opus_5_5.clone(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            fast_reported(false, None),
+        ]
+    );
+
+    // Switch to Opus 4.8: `list_models` reports `supportsFastMode: true`, yet `fast` is not offered.
+    adapter.handle_command(command(
+        "cmd-opus-4-8",
+        CommandBody::SetModel {
+            model: "claude-opus-4-8".to_owned(),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-4-8",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    let list_req = own_request(&mut adapter, "list_models");
+    feed(
+        &mut adapter,
+        &[accepted(
+            &list_req,
+            json!({"models": [
+                {"value": "default", "resolvedModel": "claude-opus-5-6"},
+                {"value": "claude-opus-4-8", "supportsFastMode": true},
+            ]}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-opus-4-8", Some("high")), no_options(),]
+    );
+
+    // Observed `/model` switch also calls `list_models` before emitting `ModelChanged` + options.
+    let typed = "<command-name>/model</command-name>\n<command-message>model</command-message>";
+    feed(&mut adapter, &[common::replay("u-model", json!(typed))]);
+    let (requests, _) = requested(&mut adapter);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["request"], json!({"subtype": "get_settings"}));
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &requests[0]["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    let list_req = own_request(&mut adapter, "list_models");
+    feed(
+        &mut adapter,
+        &[accepted(&list_req, json!({"models": models_with_opus_5_5}))],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            fast_reported(false, None),
+        ]
+    );
+}
+
+fn ready_fast(model: &str, models: Value, fast_mode_state: &str) -> ClaudeAdapter {
+    let mut adapter = adapter();
+    let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            initialize_with_fast(&init_req["request_id"], models, Some(fast_mode_state), None),
+            common::settings_response(
+                &settings_req["request_id"],
+                json!({
+                    "model": model,
+                    "effort": "high",
+                    "ultracode": false,
+                    "ultracodeRequested": false,
+                    "ultracodeAvailable": false,
+                }),
+            ),
+        ],
+    );
+    adapter.drain_outputs();
+    adapter
+}
+
+fn fast_models_348() -> Value {
+    json!([
+        {"value": "default", "resolvedModel": "claude-opus-5-5", "supportsFastMode": true},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "supportsFastMode": true},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5"},
+    ])
+}
+
+#[test]
+fn turning_fast_on_sends_false_then_true_and_re_reads_initialize_without_new_session() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames matching Claude 2.1.348 control responses.
+    let mut adapter = ready_fast("claude-fable-5-2", fast_models_348(), "off");
+
+    // Hold a prompt behind the fast-mode toggle so no prompt goes out before initialize answers.
+    adapter.handle_command(command(
+        "cmd-fast-on",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "hi"));
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+
+    let (cmd_id, reset_req) = written(&mut adapter);
+    assert_eq!(cmd_id, Some(CommandId::new("cmd-fast-on")));
+    assert_eq!(
+        reset_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+
+    let (cmd_id, on_req) = written(&mut adapter);
+    assert_eq!(cmd_id, None);
+    assert_eq!(
+        on_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": true}})
+    );
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[accepted(&on_req, json!({}))]);
+
+    let (cmd_id, refresh_req) = written(&mut adapter);
+    assert_eq!(cmd_id, None);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    let mut adapter = restart(&adapter);
+    // Second `initialize` carries commands/permission mode/version/pending_permission_requests,
+    // yet must emit only `ModelOptionsChanged` (no second SessionStarted/ModeChanged/CommandsChanged).
+    let mut refresh_answer = initialize_with_fast(
+        &refresh_req["request_id"],
+        fast_models_348(),
+        Some("on"),
+        None,
+    );
+    refresh_answer["response"]["response"]["commands"] = advertised();
+    refresh_answer["response"]["response"]["current_permission_mode"] = json!("default");
+    refresh_answer["response"]["pending_permission_requests"] =
+        json!([{"request_id": REQUEST, "tool_name": "Bash"}]);
+    feed(&mut adapter, &[refresh_answer]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [fast_reported(true, None)]);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
+
+    // Finish the flushed prompt's Turn so turning fast off runs between Turns.
+    let p_uuid = writes[0]["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(
+        &mut adapter,
+        &[common::replay(&p_uuid, json!("hi")), common::success()],
+    );
+    adapter.drain_outputs();
+
+    // Turning fast off sends `false` (not `null`), then `initialize`.
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    let (cmd_id, off_req) = written(&mut adapter);
+    assert_eq!(cmd_id, Some(CommandId::new("cmd-fast-off")));
+    assert_eq!(
+        off_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+    feed(&mut adapter, &[accepted(&off_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(events(&mut adapter), [fast_reported(false, None)]);
+}
+
+#[test]
+fn repeated_permission_request_after_second_initialize_is_not_shown_twice() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames matching Claude's `can_use_tool` + `initialize` repeat behavior.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    feed(&mut adapter, &[touch_request()]);
+    let first = events(&mut adapter);
+    assert_eq!(first.len(), 1);
+    assert!(matches!(first[0].kind, EventKind::ApprovalRequested { .. }));
+
+    // Between Turns, toggling fast mode sends a second `initialize`; if Claude repeats the open
+    // permission request, it is suppressed while the request stays answerable once.
+    adapter.handle_command(command(
+        "cmd-fast-on",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, reset_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    let (_, on_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&on_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            touch_request(),
+            initialize_with_fast(
+                &refresh_req["request_id"],
+                fast_models_348(),
+                Some("on"),
+                None,
+            ),
+        ],
+    );
+    assert_eq!(events(&mut adapter), [fast_reported(true, None)]);
+    assert_eq!(adapter.open_requests().len(), 1);
+
+    adapter.handle_command(answer_approval("allow", None));
+    let (_, answer) = written(&mut adapter);
+    assert_eq!(answer["response"]["request_id"], REQUEST);
+    assert_eq!(adapter.open_requests(), []);
+}
+
+#[test]
+fn fast_mode_refusal_invalid_value_and_unsupported_model_emit_exact_contract() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames for refusals and invalid values.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+
+    // Invalid value warns and emits latest options without contacting Claude.
+    adapter.handle_command(command(
+        "cmd-bad",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Choice("turbo".to_owned()),
+        },
+    ));
+    let emitted = events(&mut adapter);
+    assert!(matches!(emitted[0].kind, EventKind::Notice { .. }));
+    assert_eq!(emitted[1..], [fast_reported(false, None)]);
+
+    // Refused `apply_flag_settings` on fastMode: true still re-reads `initialize` and emits options.
+    adapter.handle_command(command(
+        "cmd-refused",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, reset_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    let (_, on_req) = written(&mut adapter);
+    feed(&mut adapter, &[refused(&on_req, "fast mode rejected")]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(matches!(
+        &emitted[0].kind,
+        EventKind::Notice { level: NoticeLevel::Error, text } if text.contains("fast mode rejected")
+    ));
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &writes[0]["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(events(&mut adapter), [fast_reported(false, None)]);
+
+    // Error on `RefreshFastMode` `initialize` emits warning + options and never deadlocks.
+    adapter.handle_command(command(
+        "cmd-off-err",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    let (_, off_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&off_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    feed(&mut adapter, &[refused(&refresh_req, "init failed")]);
+    let emitted = events(&mut adapter);
+    assert!(matches!(emitted[0].kind, EventKind::Notice { .. }));
+    assert_eq!(emitted[1..], [fast_reported(false, None)]);
+
+    // Trying to turn `fast` on for Opus 4.8 sends nothing to Claude and emits empty options.
+    let opus_4_8_models = json!([
+        {"value": "claude-opus-4-8", "resolvedModel": "claude-opus-4-8", "supportsFastMode": true}
+    ]);
+    let mut adapter = ready_fast("claude-opus-4-8", opus_4_8_models, "off");
+    adapter.handle_command(command(
+        "cmd-opus48-fast",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    assert_eq!(events(&mut adapter), [no_options()]);
+}
+
+#[test]
+fn model_switch_with_fast_on_between_turns_resets_fast_and_restores_only_if_offered() {
+    // Hand-written frames matching Claude 2.1.348/2.1.354 control responses.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+
+    // 1. Fast -> fast (Opus 5.5 -> Fable 5.2) with a prompt queued behind it: no prompt goes out
+    // until `fastMode: false`, `model`, `get_settings`, `list_models`, `fastMode: true`, and
+    // `initialize` all finish.
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(
+        CommandId::new("cmd-p1"),
+        "after fable",
+    ));
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p1")]);
+
+    let (cmd_id, clear_req) = written(&mut adapter);
+    assert_eq!(cmd_id, Some(CommandId::new("cmd-fable")));
+    assert_eq!(
+        clear_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[accepted(&clear_req, json!({}))]);
+
+    let (cmd_id, model_req) = written(&mut adapter);
+    assert_eq!(cmd_id, None);
+    assert_eq!(
+        model_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"model": "fable"}})
+    );
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+
+    let list_req = own_request(&mut adapter, "list_models");
+    let mut adapter = restart(&adapter);
+    feed(
+        &mut adapter,
+        &[accepted(&list_req, json!({"models": fast_models_348()}))],
+    );
+
+    let (_, restore_req) = written(&mut adapter);
+    assert_eq!(
+        restore_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": true}})
+    );
+    feed(&mut adapter, &[accepted(&restore_req, json!({}))]);
+
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p1")]);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [
+            model_changed("claude-fable-5-2", Some("high")),
+            fast_reported(true, None),
+        ]
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
+
+    // Finish the flushed prompt's Turn so case 2 runs cleanly between Turns.
+    let p1_uuid = writes[0]["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(
+        &mut adapter,
+        &[
+            common::replay(&p1_uuid, json!("after fable")),
+            common::success(),
+        ],
+    );
+    adapter.drain_outputs();
+
+    // 2. Refused SetModel while fast is on still restores fast on the unchanged model.
+    adapter.handle_command(command(
+        "cmd-blocked",
+        CommandBody::SetModel {
+            model: "blocked".to_owned(),
+        },
+    ));
+    let (_, clear_req) = written(&mut adapter);
+    assert_eq!(clear_req["request"]["settings"], json!({"fastMode": false}));
+    feed(&mut adapter, &[accepted(&clear_req, json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    feed(&mut adapter, &[refused(&model_req, "blocked by org")]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(matches!(
+        emitted[0].kind,
+        EventKind::Notice {
+            level: NoticeLevel::Error,
+            ..
+        }
+    ));
+    assert_eq!(writes[0]["request"], json!({"subtype": "get_settings"}));
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &writes[0]["request_id"],
+            json!({
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, restore_req) = written(&mut adapter);
+    assert_eq!(
+        restore_req["request"]["settings"],
+        json!({"fastMode": true})
+    );
+    feed(&mut adapter, &[accepted(&restore_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-fable-5-2", Some("high")),
+            fast_reported(true, None),
+        ]
+    );
+
+    // 3. Fast -> non-fast (Fable 5.2 -> Haiku 5.5): sends `fastMode: false`, `model`,
+    // `get_settings`, `list_models`, and `initialize` — never sends `fastMode: true`.
+    adapter.handle_command(command(
+        "cmd-haiku",
+        CommandBody::SetModel {
+            model: "haiku".to_owned(),
+        },
+    ));
+    let (_, clear_req) = written(&mut adapter);
+    assert_eq!(clear_req["request"]["settings"], json!({"fastMode": false}));
+    feed(&mut adapter, &[accepted(&clear_req, json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "haiku"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-haiku-5-5", None), no_options()]
+    );
+}
+
+#[test]
+fn model_switch_and_fast_toggle_during_a_turn_defer_when_fast_is_involved() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames for in-Turn model switches and fast toggles.
+
+    // 1. With fast mode ON during a Turn: `SetModel` and a following `Prompt` wait for Turn end,
+    // while `Steer` and `Interrupt` still reach the running Turn.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(
+        &mut adapter,
+        &[common::replay("u-1", json!("running turn"))],
+    );
+    adapter.drain_outputs();
+
+    adapter.handle_command(command(
+        "cmd-haiku",
+        CommandBody::SetModel {
+            model: "haiku".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-haiku")]);
+
+    // Steer reaches the running Turn immediately past deferred Turn-end settings changes.
+    adapter.handle_command(command(
+        "cmd-steer",
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("mid-turn steer")],
+        },
+    ));
+    let (cmd_id, steer_msg) = written(&mut adapter);
+    assert_eq!(cmd_id, Some(CommandId::new("cmd-steer")));
+    assert_eq!(steer_msg["priority"], "next");
+    let steer_uuid = steer_msg["uuid"].as_str().expect("steer uuid").to_owned();
+
+    // A following Prompt waits behind SetModel for Turn end, while Interrupt still reaches the
+    // running Turn immediately.
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "next turn"));
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(
+        adapter.held_commands(),
+        [CommandId::new("cmd-haiku"), CommandId::new("cmd-p")]
+    );
+
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-int")));
+    let (cmd_id, int_req) = written(&mut adapter);
+    assert_eq!(cmd_id, Some(CommandId::new("cmd-int")));
+    assert_eq!(int_req["request"], json!({"subtype": "interrupt"}));
+
+    // Survives Steady restart while waiting for Turn end, then runs once Claude reads the steer
+    // and `result` finishes the Turn.
+    let mut adapter = restart(&adapter);
+    feed(
+        &mut adapter,
+        &[
+            common::replay(&steer_uuid, json!("mid-turn steer")),
+            common::success(),
+        ],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnFinished { .. })),
+        "{emitted:?}"
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+    // Complete fast-ON -> non-fast after Turn end: `fastMode: false` -> `model: haiku` ->
+    // `get_settings` -> `list_models` -> `initialize` (no `fastMode: true`), then prompt goes out.
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "haiku"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p")]);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [model_changed("claude-haiku-5-5", None), no_options()]
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(adapter.held_commands(), Vec::<CommandId>::new());
+
+    // 1b. With fast mode ON during a Turn, fast -> fast (Opus 5.5 -> Fable 5.2) also waits for
+    // Turn end, then sends `fastMode: false`, `model`, `get_settings`, `list_models`,
+    // `fastMode: true`, and `initialize` before releasing any queued prompt.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(
+        &mut adapter,
+        &[common::replay("u-1b", json!("running fast turn"))],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "next"));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes[0]["request"]["settings"], json!({"fastMode": false}));
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "fable"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, restore_req) = written(&mut adapter);
+    assert_eq!(
+        restore_req["request"]["settings"],
+        json!({"fastMode": true})
+    );
+    feed(&mut adapter, &[accepted(&restore_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-p2")]);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [
+            model_changed("claude-fable-5-2", Some("high")),
+            fast_reported(true, None),
+        ]
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "user");
+
+    // 2. With fast mode OFF during a Turn: `SetModel` runs immediately both ways (non-fast -> fast
+    // and fast-capable -> non-fast) without waiting for Turn end or sending `initialize` mid-Turn.
+    let mut adapter = ready_fast("claude-haiku-5-5", fast_models_348(), "off");
+    feed(&mut adapter, &[common::replay("u-2", json!("std turn"))]);
+    adapter.drain_outputs();
+
+    adapter.handle_command(command(
+        "cmd-opus",
+        CommandBody::SetModel {
+            model: "opus".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "opus"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            fast_reported(false, None),
+        ]
+    );
+
+    // Fast-capable (fast OFF) -> non-fast during the same Turn also runs immediately.
+    adapter.handle_command(command(
+        "cmd-back-haiku",
+        CommandBody::SetModel {
+            model: "haiku".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(model_req["request"]["settings"], json!({"model": "haiku"}));
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-haiku-5-5", None), no_options()]
+    );
+    // Switch back to Opus 5.5 for step 3 below.
+    adapter.handle_command(command(
+        "cmd-opus-again",
+        CommandBody::SetModel {
+            model: "opus".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    adapter.drain_outputs();
+
+    // 3. `SetModelOption("fast", ...)` during a Turn waits for Turn end (even behind an in-flight
+    // `SetEffort` that finishes mid-Turn).
+    adapter.handle_command(command(
+        "cmd-effort",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-fast-on",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    // `SetEffort` reports `ModelChanged`, while `fast` stays deferred until the Turn ends.
+    assert_eq!(
+        events(&mut adapter),
+        [model_changed("claude-opus-5-5", Some("low"))]
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fast-on")]);
+
+    feed(&mut adapter, &[common::success()]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnFinished { .. })),
+        "{emitted:?}"
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, on_req) = written(&mut adapter);
+    assert_eq!(on_req["request"]["settings"], json!({"fastMode": true}));
+    feed(&mut adapter, &[accepted(&on_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    assert_eq!(events(&mut adapter), [fast_reported(true, None)]);
+}
+
+#[test]
+fn fast_mode_cooldown_holds_option_back_and_ends_without_a_notice() {
+    // Hand-written `init` and `result` frames (`cooldown` shape not verified against live Claude).
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+
+    let mut init_cooldown = common::init();
+    init_cooldown["fast_mode_state"] = json!("cooldown");
+    feed(&mut adapter, &[init_cooldown]);
+    assert_eq!(
+        events(&mut adapter),
+        [fast_reported(
+            false,
+            Some("Rate limited. Replies run at standard speed until it resets."),
+        )]
+    );
+
+    // Cooldown ending on `result` restores `fast: true` with no `Notice` event.
+    let mut result_on = common::success();
+    result_on["fast_mode_state"] = json!("on");
+    feed(&mut adapter, &[result_on]);
+    let emitted = events(&mut adapter);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Notice { .. })),
+        "cooldown ending must add no notice: {emitted:?}"
+    );
+    assert!(
+        emitted.contains(&fast_reported(true, None)),
+        "expected fast=true after cooldown ended: {emitted:?}"
+    );
+
+    // Cooldown on `result` followed by `on` on the next `init` also adds no notice.
+    let mut result_cooldown = common::success();
+    result_cooldown["fast_mode_state"] = json!("cooldown");
+    feed(&mut adapter, &[result_cooldown]);
+    assert!(events(&mut adapter).contains(&fast_reported(
+        false,
+        Some("Rate limited. Replies run at standard speed until it resets."),
+    )));
+
+    let mut init_on = common::init();
+    init_on["fast_mode_state"] = json!("on");
+    feed(&mut adapter, &[init_on]);
+    assert_eq!(events(&mut adapter), [fast_reported(true, None)]);
+}
+
+#[test]
+fn fast_mode_disabled_reasons_map_to_plain_sentences_and_hide_internal_ones() {
+    // Hand-written `initialize` frames covering every Claude 2.1.348–2.1.358
+    // `FastModeDisabledReason` variant plus an unknown future reason.
+    let check_reason = |reason: &str| -> Option<String> {
+        let mut adapter = adapter();
+        let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+        feed(
+            &mut adapter,
+            &[
+                initialize_with_fast(
+                    &init_req["request_id"],
+                    fast_models_348(),
+                    Some("off"),
+                    Some(reason),
+                ),
+                common::settings_response(
+                    &settings_req["request_id"],
+                    json!({
+                        "model": "claude-opus-5-5",
+                        "effort": "high",
+                        "ultracode": false,
+                        "ultracodeRequested": false,
+                        "ultracodeAvailable": false,
+                    }),
+                ),
+            ],
+        );
+        let options = events(&mut adapter)
+            .into_iter()
+            .find_map(|event| match event.kind {
+                EventKind::ModelOptionsChanged { options } => Some(options),
+                _ => None,
+            })
+            .expect("ModelOptionsChanged");
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            options[0].value,
+            stead_harness::model_option::ModelOptionValue::Switch(false)
+        );
+        options[0].held_back.clone()
+    };
+
+    // Internal / transient states must not be shown.
+    assert_eq!(check_reason("sdk_opt_in_required"), None);
+    assert_eq!(check_reason("pending"), None);
+
+    // `preference` names the organisation and mentions a gateway.
+    let pref = check_reason("preference").expect("preference reason");
+    assert!(
+        pref.contains("organisation") && pref.contains("gateway"),
+        "{pref}"
+    );
+
+    // Every other known reason and an unknown future reason map to a plain sentence.
+    let mut seen = std::collections::BTreeSet::new();
+    for reason in [
+        "free",
+        "extra_usage_disabled",
+        "network_error",
+        "not_first_party",
+        "disabled_by_env",
+        "model_not_allowed",
+    ] {
+        let sentence =
+            check_reason(reason).unwrap_or_else(|| panic!("missing reason for {reason}"));
+        assert!(sentence.ends_with('.'), "{reason}: {sentence}");
+        assert!(
+            seen.insert(sentence.clone()),
+            "distinct reason expected for {reason}: {sentence}"
+        );
+    }
+    let unknown = check_reason("unknown").expect("unknown reason");
+    let future = check_reason("brand_new_server_reason").expect("future reason");
+    assert!(unknown.ends_with('.'), "{unknown}");
+    assert_eq!(unknown, future);
+
+    // Frames omitting both `fast_mode_state` and `fast_mode_disabled_reason` preserve the reason
+    // reported by `initialize`, while `init` or `result` with `fast_mode_state: "off"` and no
+    // `fast_mode_disabled_reason` clears it (Claude always emits the reason when a block applies
+    // and omits it once nothing blocks fast mode).
+    let mut adapter = adapter();
+    let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            initialize_with_fast(
+                &init_req["request_id"],
+                fast_models_348(),
+                Some("off"),
+                Some("preference"),
+            ),
+            common::settings_response(
+                &settings_req["request_id"],
+                json!({
+                    "model": "claude-opus-5-5",
+                    "effort": "high",
+                    "ultracode": false,
+                    "ultracodeRequested": false,
+                    "ultracodeAvailable": false,
+                }),
+            ),
+        ],
+    );
+    adapter.drain_outputs();
+    // Omitting both fields keeps the prior reason.
+    feed(&mut adapter, &[common::init()]);
+    assert_eq!(events(&mut adapter), []);
+    feed(&mut adapter, &[common::success()]);
+    assert!(
+        !events(&mut adapter)
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. }))
+    );
+
+    // `init` with `fast_mode_state: "off"` and no `fast_mode_disabled_reason` clears it.
+    let mut init_off = common::init();
+    init_off["fast_mode_state"] = json!("off");
+    feed(&mut adapter, &[init_off]);
+    assert_eq!(events(&mut adapter), [fast_reported(false, None)]);
+
+    // `result` with `fast_mode_state: "off"` and no `fast_mode_disabled_reason` clears a transient
+    // block reported on `init` (and a `cooldown` -> `off` transition leaves no stale reason).
+    let mut init_network_err = common::init();
+    init_network_err["fast_mode_state"] = json!("off");
+    init_network_err["fast_mode_disabled_reason"] = json!("network_error");
+    feed(&mut adapter, &[init_network_err]);
+    let network_events = events(&mut adapter);
+    assert_eq!(network_events.len(), 1);
+    assert!(matches!(
+        &network_events[0].kind,
+        EventKind::ModelOptionsChanged { options }
+            if options.len() == 1 && options[0].held_back.is_some()
+    ));
+    let mut result_off = common::success();
+    result_off["fast_mode_state"] = json!("off");
+    feed(&mut adapter, &[result_off]);
+    assert!(events(&mut adapter).contains(&fast_reported(false, None)));
+
+    let mut init_cooldown = common::init();
+    init_cooldown["fast_mode_state"] = json!("cooldown");
+    feed(&mut adapter, &[init_cooldown]);
+    assert_eq!(
+        events(&mut adapter),
+        [fast_reported(
+            false,
+            Some("Rate limited. Replies run at standard speed until it resets."),
+        )]
+    );
+    let mut result_after_cooldown = common::success();
+    result_after_cooldown["fast_mode_state"] = json!("off");
+    feed(&mut adapter, &[result_after_cooldown]);
+    assert!(events(&mut adapter).contains(&fast_reported(false, None)));
+}
+
+#[test]
+fn out_of_usage_credits_notification_holds_fast_back_and_respects_pending_commands() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written `system/notification` frame (key `fast-mode-overage-rejected` seen in Claude
+    // 2.1.348–2.1.358; live overage frame not recorded).
+    let overage = || {
+        json!({
+            "type": "system",
+            "subtype": "notification",
+            "key": "fast-mode-overage-rejected",
+            "text": "Fast mode disabled: out of extra usage credits",
+            "priority": "immediate",
+            "color": "error",
+        })
+    };
+
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(&mut adapter, &[common::replay("u-1", json!("hi"))]);
+    adapter.drain_outputs();
+
+    // Unrelated notifications are ignored.
+    feed(
+        &mut adapter,
+        &[json!({"type": "system", "subtype": "notification", "key": "other", "text": "info"})],
+    );
+    assert_eq!(events(&mut adapter), []);
+
+    // Overage notification holds `fast` back with "Out of usage credits." and survives restart
+    // and the Turn's `result` (which carries `fast_mode_state: "off"`).
+    feed(&mut adapter, &[overage()]);
+    assert_eq!(
+        events(&mut adapter),
+        [fast_reported(false, Some("Out of usage credits."))]
+    );
+    let mut adapter = restart(&adapter);
+    let mut result_off = common::success();
+    result_off["fast_mode_state"] = json!("off");
+    feed(&mut adapter, &[result_off]);
+    let emitted = events(&mut adapter);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. })),
+        "result must keep Out of usage credits instead of dropping the reason: {emitted:?}"
+    );
+
+    // While `SetModelOption("fast", ...)` is queued for Turn end, unsolicited `overage` /
+    // `cooldown` notifications must NOT emit early `ModelOptionsChanged` (PR #908 contract).
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(&mut adapter, &[common::replay("u-2", json!("hi"))]);
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    feed(&mut adapter, &[overage()]);
+    assert_eq!(events(&mut adapter), []);
+    let mut result_cooldown = common::success();
+    result_cooldown["fast_mode_state"] = json!("cooldown");
+    feed(&mut adapter, &[result_cooldown]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. })),
+        "unsolicited options must stay held while SetModelOption(\"fast\") is queued: {emitted:?}"
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["request"]["settings"], json!({"fastMode": false}));
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(events(&mut adapter), [fast_reported(false, None)]);
+}
+
+#[test]
+fn next_turn_that_runs_fast_clears_out_of_usage_credits() {
+    // Hand-written frames for overage followed by standard Turn, then a Turn that runs fast.
+    let overage = json!({
+        "type": "system",
+        "subtype": "notification",
+        "key": "fast-mode-overage-rejected",
+        "text": "Fast mode disabled: out of extra usage credits",
+        "priority": "immediate",
+        "color": "error",
+    });
+    let start_speed = |id: &str, speed: &str| {
+        json!({"type": "stream_event", "parent_tool_use_id": null, "event": {
+            "type": "message_start",
+            "message": {"id": id, "model": "claude-opus-5-5", "usage": {"speed": speed}},
+        }})
+    };
+
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    // Turn 1: first reply ran fast, then second hit out-of-credits -> stays held back at Turn end.
+    feed(
+        &mut adapter,
+        &[
+            common::replay("u-1", json!("turn 1")),
+            start_speed("m1", "fast"),
+            overage,
+        ],
+    );
+    assert!(events(&mut adapter).contains(&fast_reported(false, Some("Out of usage credits."))));
+    let mut res1 = common::success();
+    res1["fast_mode_state"] = json!("off");
+    res1["usage"] = json!({"input_tokens": 10, "output_tokens": 5, "speed": "standard"});
+    feed(&mut adapter, &[res1]);
+    assert!(
+        !events(&mut adapter)
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. })),
+        "same Turn that triggered overage must not clear Out of usage credits"
+    );
+
+    // Turn 2: runs at standard speed -> still held back with "Out of usage credits."
+    let mut init2 = common::init();
+    init2["fast_mode_state"] = json!("off");
+    let mut res2 = common::success();
+    res2["fast_mode_state"] = json!("off");
+    res2["usage"] = json!({"input_tokens": 10, "output_tokens": 5, "speed": "standard"});
+    feed(&mut adapter, &[init2, start_speed("m2", "standard"), res2]);
+    assert!(
+        !events(&mut adapter)
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. })),
+        "standard Turn must not clear Out of usage credits"
+    );
+
+    // Turn 3: user topped up credits; Turn runs fast -> clears "Out of usage credits."
+    let mut init3 = common::init();
+    init3["fast_mode_state"] = json!("on");
+    feed(&mut adapter, &[init3, start_speed("m3", "fast")]);
+    // Still held back until the fast Turn finishes.
+    assert!(
+        !events(&mut adapter)
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModelOptionsChanged { .. }))
+    );
+    let mut res3 = common::success();
+    res3["fast_mode_state"] = json!("on");
+    res3["usage"] = json!({"input_tokens": 10, "output_tokens": 5, "speed": "fast"});
+    feed(&mut adapter, &[res3]);
+    assert!(
+        events(&mut adapter).contains(&fast_reported(true, None)),
+        "next Turn that runs fast must clear Out of usage credits"
+    );
+}
+
+#[test]
+fn silent_fast_refusal_option_answer_ordering_legacy_blob_and_stale_state_resets() {
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames covering silent fast-mode refusal, concurrent option answer ordering,
+    // pre-fast v1 state restoration, and leaving a fast model when `initialize` fails.
+
+    // 1. Silent refusal: `apply_flag_settings` succeeds for `fastMode: false` and `true`, while
+    // follow-up `initialize` reports `fast_mode_state: "off"` + `preference`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    adapter.handle_command(command(
+        "cmd-silent-refusal",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, reset_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    let (_, on_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&on_req, json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            Some("preference"),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [fast_reported(
+            false,
+            Some(
+                "Claude reports fast mode as turned off by the organisation; a gateway can cause \
+                 this too."
+            ),
+        )]
+    );
+
+    // 2. While `SetModelOption("ultracode", ...)` is in flight and ends as a refusal/no-op, an
+    // async fast-mode update (`cooldown`) must not replace the `ultracode` answer with a single
+    // `fast`-only diff: repeat the prior report first to answer `ultracode`, then report `fast`.
+    let mut adapter = common::adapter();
+    let [init_req, _, _, settings_req] = common::startup(&mut adapter);
+    feed(
+        &mut adapter,
+        &[
+            initialize_with_fast(&init_req["request_id"], fast_models_348(), Some("on"), None),
+            common::settings_response(
+                &settings_req["request_id"],
+                json!({
+                    "model": "claude-opus-5-5",
+                    "effort": "high",
+                    "ultracode": false,
+                    "ultracodeRequested": false,
+                    "ultracodeAvailable": true,
+                }),
+            ),
+        ],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-ultra",
+        CommandBody::SetModelOption {
+            option: "ultracode".to_owned(),
+            value: ModelOptionValue::Switch(true),
+        },
+    ));
+    let (_, ultra_req) = written(&mut adapter);
+    let mut init_cooldown = common::init();
+    init_cooldown["fast_mode_state"] = json!("cooldown");
+    feed(
+        &mut adapter,
+        &[init_cooldown, accepted(&ultra_req, json!({}))],
+    );
+    let ultra_settings = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &ultra_settings["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": true,
+            }),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::ModelOptionsChanged {
+                options: vec![
+                    ultracode_option_reported(false),
+                    fast_option_reported(true, None),
+                ],
+            }),
+            Event::new(EventKind::ModelOptionsChanged {
+                options: vec![
+                    ultracode_option_reported(false),
+                    fast_option_reported(
+                        false,
+                        Some("Rate limited. Replies run at standard speed until it resets."),
+                    ),
+                ],
+            }),
+        ]
+    );
+
+    // 3. A legacy `v1` state blob saved before `ultracode_available` existed must not drop
+    // `ultracode` when `init` reports `fast_mode_state`.
+    let adapter = ready_with(json!({
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "ultracode": true,
+        "ultracodeRequested": true,
+        "ultracodeAvailable": true,
+    }));
+    let mut blob = adapter.save_state().unwrap();
+    blob.payload["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ultracode_available");
+    let mut restored = ClaudeAdapter::restore_state(&blob).unwrap();
+    let mut init_off = common::init();
+    init_off["fast_mode_state"] = json!("off");
+    feed(&mut restored, &[init_off]);
+    assert_eq!(events(&mut restored), []);
+
+    // 4. Leaving a fast model when `RefreshFastMode` fails must clear `fast_state` so a later
+    // switch to another fast model does not send `fastMode: true` unasked.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(command(
+        "cmd-haiku",
+        CommandBody::SetModel {
+            model: "haiku".to_owned(),
+        },
+    ));
+    let (_, clear_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&clear_req, json!({}))]);
+    let (_, model_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-haiku-5-5",
+                "effort": null,
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    feed(&mut adapter, &[refused(&refresh_req, "init failed")]);
+    adapter.drain_outputs();
+
+    // Switching back to Fable 5.2 must send `model` directly (no `fastMode: false` or `true`).
+    adapter.handle_command(command(
+        "cmd-fable-off",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    let (_, req) = written(&mut adapter);
+    assert_eq!(req["request"]["settings"], json!({"model": "fable"}));
+    feed(&mut adapter, &[accepted(&req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-fable-5-2",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("off"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-fable-5-2", Some("high")),
+            fast_reported(false, None),
+        ]
+    );
+}
+
+#[test]
+fn pre_echo_and_unread_steer_defer_fast_changes_skip_refresh_and_allow_interrupt() {
+    use stead_harness::event::{TurnOutcome, WithdrawalOutcome};
+    use stead_harness::model_option::ModelOptionValue;
+    // Hand-written frames covering the pre-echo / unread-steer Turn window (`!turn_active` while
+    // `pending_prompts` is non-empty): Turn-end deferral, immediate Interrupt, skipping second
+    // `initialize` during a starting Turn, withdrawal unblocking, EOF preservation, and unstarted
+    // Turn errors.
+
+    // 1. Prompt sent (pre-echo) with fast on defers SetModel and SetModelOption("fast", ...),
+    // while Interrupt still goes through immediately even with a later deferred Prompt queued.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "hi"));
+    let (id, prompt_write) = written(&mut adapter);
+    assert_eq!(id, Some(CommandId::new("cmd-p1")));
+    let p1_uuid = prompt_write["uuid"]
+        .as_str()
+        .expect("prompt uuid")
+        .to_owned();
+
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "next"));
+    assert_eq!(adapter.drain_outputs(), []);
+    assert_eq!(
+        adapter.held_commands(),
+        [
+            CommandId::new("cmd-fable"),
+            CommandId::new("cmd-fast-off"),
+            CommandId::new("cmd-p2"),
+        ]
+    );
+
+    // Interrupt must go through immediately for the in-flight prompt, not defer behind `cmd-p2`.
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-int")));
+    let (int_id, int_req) = written(&mut adapter);
+    assert_eq!(int_id, Some(CommandId::new("cmd-int")));
+    assert_eq!(int_req["request"], json!({"subtype": "interrupt"}));
+
+    // Echoing `p1` and finishing its Turn flushes `cmd-fable` -> `cmd-fast-off` -> `cmd-p2`.
+    feed(
+        &mut adapter,
+        &[common::replay(&p1_uuid, json!("hi")), common::success()],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 2. Fast-off SetModel during the pre-echo window skips the second `initialize` (`RefreshFastMode`).
+    let mut adapter = ready_fast("claude-haiku-5-5", fast_models_348(), "off");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "hi"));
+    let _ = written(&mut adapter);
+    adapter.handle_command(command(
+        "cmd-opus",
+        CommandBody::SetModel {
+            model: "claude-opus-5-5".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    assert_eq!(
+        model_req["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"model": "claude-opus-5-5"}})
+    );
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    let list_req = own_request(&mut adapter, "list_models");
+    feed(
+        &mut adapter,
+        &[accepted(&list_req, json!({"models": fast_models_348()}))],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(
+        writes.is_empty(),
+        "must not send a second initialize while a prompt is in flight: {writes:?}"
+    );
+    assert_eq!(
+        emitted,
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            fast_reported(false, None),
+        ]
+    );
+
+    // 3. Unread Steer remaining in `pending_prompts` at Turn end keeps SetModel deferred until
+    // the Steer's Turn finishes.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(&mut adapter, &[common::replay("u-1", json!("turn 1"))]);
+    adapter.drain_outputs();
+    adapter.handle_command(steer_text("cmd-s1", "follow up"));
+    let (_, steer_write) = written(&mut adapter);
+    let s1_uuid = steer_write["uuid"].as_str().expect("steer uuid").to_owned();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert!(
+        writes.is_empty(),
+        "SetModel must wait while unread Steer remains in pending_prompts: {writes:?}"
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+    feed(
+        &mut adapter,
+        &[
+            common::replay(&s1_uuid, json!("follow up")),
+            common::success(),
+        ],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 4. Withdrawing the only pending prompt unblocks deferred fast changes, whereas stdout EOF
+    // (`finish_output`) settles the withdrawal without flushing deferred commands into a closed
+    // pipe or dropping them from `held_commands()`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "cancel me"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    adapter.handle_command(command(
+        "cmd-withdraw",
+        CommandBody::WithdrawSteer {
+            steer: CommandId::new("cmd-p1"),
+        },
+    ));
+    let (_, cancel_req) = written(&mut adapter);
+    assert_eq!(cancel_req["request"]["subtype"], "cancel_async_message");
+
+    let mut eof_adapter = adapter.clone();
+    eof_adapter.finish_output(OutputStream::Stdout);
+    let (eof_writes, eof_events) = requested(&mut eof_adapter);
+    assert!(eof_writes.is_empty(), "{eof_writes:?}");
+    assert_eq!(
+        eof_events,
+        [Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-p1"),
+            outcome: WithdrawalOutcome::Withdrawn,
+        })]
+    );
+    assert_eq!(
+        eof_adapter.held_commands(),
+        [CommandId::new("cmd-fast-off")]
+    );
+
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "command_lifecycle",
+            "command_uuid": p1_uuid,
+            "state": "cancelled",
+        })],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(
+        emitted,
+        [Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-p1"),
+            outcome: WithdrawalOutcome::Withdrawn,
+        })]
+    );
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 5. An unstarted error (`is_error: true`, `num_turns: 0`) clears `pending_prompts` and
+    // unblocks deferred fast changes.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "fail"));
+    let _ = written(&mut adapter);
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "errors": ["failed before start"],
+        })],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(emitted.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Failed { error }
+        } if error.contains("failed before start")
+    )));
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+}
+
+#[test]
+fn steer_queued_behind_in_flight_effort_and_turn_end_fast_change_drains_mid_turn() {
+    // Hand-written frames verifying that a `Steer` queued behind Turn-end settings changes drains
+    // to the running Turn once an in-flight settings command finishes, while a `Steer` queued
+    // after a deferred `Prompt` stays behind that `Prompt`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(&mut adapter, &[common::replay("u-1", json!("working"))]);
+    adapter.drain_outputs();
+
+    adapter.handle_command(command(
+        "cmd-effort",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    assert_eq!(
+        effort_req["request"]["settings"],
+        json!({"effortLevel": "low"})
+    );
+
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    adapter.handle_command(steer_text("cmd-s1", "mid-turn"));
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "next turn"));
+    adapter.handle_command(steer_text("cmd-s2", "after next prompt"));
+    assert_eq!(adapter.drain_outputs(), []);
+
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [model_changed("claude-opus-5-5", Some("low"))]);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(writes[0]["priority"], "next");
+    assert_eq!(
+        adapter.held_commands(),
+        [
+            CommandId::new("cmd-fable"),
+            CommandId::new("cmd-p2"),
+            CommandId::new("cmd-s2"),
+        ]
+    );
+
+    // A deferred `Interrupt` queued behind `[Prompt, SetModelOption("fast", ...)]` during an
+    // in-flight `SetEffort` must still flush right behind that `Prompt` instead of being trapped
+    // behind the Turn-end fast change.
+    use stead_harness::model_option::ModelOptionValue;
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(command(
+        "cmd-effort",
+        CommandBody::SetEffort {
+            effort: "low".to_owned(),
+        },
+    ));
+    let (_, effort_req) = written(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "start"));
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-int")));
+    assert_eq!(adapter.drain_outputs(), []);
+
+    feed(&mut adapter, &[accepted(&effort_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "low",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [model_changed("claude-opus-5-5", Some("low"))]);
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_eq!(writes[0]["type"], "user");
+    assert_eq!(writes[1]["request"], json!({"subtype": "interrupt"}));
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fast-off")]);
+}
+
+#[test]
+fn un_echoed_turn_end_and_lifecycle_paths_unblock_fast_changes_while_keeping_unread_steers() {
+    use stead_harness::event::{TurnOutcome, WithdrawalOutcome};
+    use stead_harness::model_option::ModelOptionValue;
+
+    let api_retry = || {
+        json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": 1,
+            "max_retries": 3,
+            "retry_delay_ms": 500,
+            "error_status": 529,
+            "error": "overloaded",
+        })
+    };
+    let lifecycle = |uuid: &str, state: &str| {
+        json!({
+            "type": "command_lifecycle",
+            "command_uuid": uuid,
+            "state": state,
+        })
+    };
+
+    // Hand-written frames covering terminal prompt paths where Claude never emits a `user` echo:
+    // (1) `api_retry` -> error `result` (`num_turns: 1` with `user_message_uuid(s)`) + `cancelled`,
+    // (2) `api_retry` -> error `result` (`num_turns: 0` without `user_message_uuid`),
+    // (3) `api_retry` -> error `result` (`num_turns: 1` without `user_message_uuid`) + `cancelled`
+    //     after `started` (and `RewindTo` unblocking),
+    // (4) `command_lifecycle: started` -> `completed` (and withdrawal settling as `AlreadyRead`),
+    // (5) genuinely unread queued steers staying in `pending_prompts` across all three paths.
+
+    // 1. `api_retry` followed by error `result` (`num_turns: 1`, `user_message_uuid(s)`) and
+    // `command_lifecycle: cancelled` before any `user` echo immediately unblocks deferred
+    // `SetModel` and emits no spurious `Withdrawn`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "retry fail"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    let mut turn_init = common::init();
+    turn_init["user_message_uuids"] = json!([p1_uuid]);
+    feed(
+        &mut adapter,
+        &[lifecycle(&p1_uuid, "started"), turn_init, api_retry()],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+
+    feed(
+        &mut adapter,
+        &[
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "num_turns": 1,
+                "user_message_uuid": p1_uuid,
+                "user_message_uuids": [p1_uuid],
+                "errors": ["overloaded"],
+            }),
+            lifecycle(&p1_uuid, "cancelled"),
+        ],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(emitted.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Failed { error }
+        } if error.contains("overloaded")
+    )));
+    assert!(
+        !emitted
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SteerWithdrawalFinished { .. })),
+        "read prompt cancelled after failure must not emit Withdrawn: {emitted:?}"
+    );
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 2. `api_retry` followed by error `result` (`num_turns: 0`, no `user_message_uuid`) still
+    // clears the unstarted prompt even though `api_retry` already set `turn_active = true`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "retry 0"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), api_retry()]);
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "errors": ["overloaded before turn"],
+        })],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 3. `started` -> `api_retry` -> error `result` (`num_turns: 1`, no `user_message_uuid`) ->
+    // `command_lifecycle: cancelled` removes the read prompt without emitting `Withdrawn` and
+    // unblocks both deferred `SetModel` and staged `RewindTo`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "abort"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), api_retry()]);
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 1,
+            "errors": ["aborted"],
+        })],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert!(writes.is_empty(), "{writes:?}");
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "cancelled")]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, []);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // Same `started` -> `cancelled` path unblocks a staged `RewindTo`.
+    let mut rewind_adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    rewind_adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "rewind"));
+    let (_, p1_write) = written(&mut rewind_adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(&mut rewind_adapter, &[lifecycle(&p1_uuid, "started")]);
+    rewind_adapter.handle_command(command(
+        "cmd-rewind",
+        CommandBody::RewindTo {
+            anchor: Anchor::claude_uuid("u-anchor"),
+        },
+    ));
+    assert_eq!(rewind_adapter.drain_outputs(), []);
+    feed(&mut rewind_adapter, &[lifecycle(&p1_uuid, "cancelled")]);
+    let outputs = rewind_adapter.drain_outputs();
+    assert!(
+        matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
+        "{outputs:?}"
+    );
+
+    // 4. `command_lifecycle: started` -> `completed` without `user` echo clears `pending_prompts`,
+    // settles any withdrawal as `AlreadyRead`, unblocks deferred `SetModelOption("fast", ...)`,
+    // and leaves `RefreshFastMode` unblocked for later `SetModel`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "dropped"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "started")]);
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "completed")]);
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, []);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // `completed` arriving while a `WithdrawSteer` is in flight settles it as `AlreadyRead` and
+    // leaves `turn_in_progress()` false so a later fast-off `SetModel` still sends `initialize`.
+    let mut adapter = ready_fast("claude-haiku-5-5", fast_models_348(), "off");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "completed"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    adapter.handle_command(command(
+        "cmd-withdraw",
+        CommandBody::WithdrawSteer {
+            steer: CommandId::new("cmd-p1"),
+        },
+    ));
+    let _ = written(&mut adapter);
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "completed")]);
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::SteerWithdrawalFinished {
+            steer: CommandId::new("cmd-p1"),
+            outcome: WithdrawalOutcome::AlreadyRead,
+        })]
+    );
+    adapter.handle_command(command(
+        "cmd-opus",
+        CommandBody::SetModel {
+            model: "claude-opus-5-5".to_owned(),
+        },
+    ));
+    let (_, model_req) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(&mut adapter, "get_settings");
+    feed(
+        &mut adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+    answer_list_models(&mut adapter, fast_models_348());
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+
+    // 5a. A genuinely unread queued steer stays in `pending_prompts` when the first prompt fails
+    // after `api_retry` (both with `num_turns: 1` + `user_message_uuid(s)` and with `num_turns: 0`
+    // without `user_message_uuid`), keeping `SetModel` deferred until the steer's Turn ends.
+    for (num_turns, include_uuids) in [(1_u64, true), (0_u64, false)] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        if include_uuids {
+            let mut turn_init = common::init();
+            turn_init["user_message_uuids"] = json!([p1_uuid]);
+            feed(
+                &mut adapter,
+                &[lifecycle(&p1_uuid, "started"), turn_init, api_retry()],
+            );
+        } else {
+            feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), api_retry()]);
+        }
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "queued unread"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("steer uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        let mut error_result = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": num_turns,
+            "errors": ["overloaded"],
+        });
+        if include_uuids {
+            error_result["user_message_uuid"] = json!(p1_uuid);
+            error_result["user_message_uuids"] = json!([p1_uuid]);
+        }
+        feed(
+            &mut adapter,
+            &[error_result, lifecycle(&p1_uuid, "cancelled")],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "unread steer must keep SetModel deferred (num_turns={num_turns}): {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("queued unread")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+    }
+
+    // 5b. A genuinely unread queued steer also stays in `pending_prompts` when the first prompt
+    // ends via `command_lifecycle: started` -> `completed` without `user` echo.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "started")]);
+    adapter.handle_command(steer_text("cmd-s1", "queued unread"));
+    let (_, s1_write) = written(&mut adapter);
+    let s1_uuid = s1_write["uuid"].as_str().expect("steer uuid").to_owned();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+
+    feed(&mut adapter, &[lifecycle(&p1_uuid, "completed")]);
+    let (writes, _) = requested(&mut adapter);
+    assert!(
+        writes.is_empty(),
+        "unread steer must keep SetModel deferred after p1 completed: {writes:?}"
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+    feed(
+        &mut adapter,
+        &[
+            common::replay(&s1_uuid, json!("queued unread")),
+            common::success(),
+        ],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 5c. A scheduled wake-up Turn (`wakeup_source`, `init` with empty `user_message_uuids`)
+    // failing after `api_retry` with `num_turns: 0` and no `origin` must preserve an unread
+    // queued steer and keep `SetModel` deferred until that steer finishes.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    let mut wake_init = common::init();
+    wake_init["user_message_uuids"] = json!([]);
+    feed(
+        &mut adapter,
+        &[
+            json!({
+                "type": "command_lifecycle",
+                "command_uuid": "wake-1",
+                "state": "started",
+                "wakeup_source": "loop_wakeup",
+            }),
+            wake_init,
+            api_retry(),
+        ],
+    );
+    adapter.drain_outputs();
+    let mut adapter = restart(&adapter);
+    adapter.handle_command(steer_text("cmd-s1", "follow up"));
+    let (_, s1_write) = written(&mut adapter);
+    let s1_uuid = s1_write["uuid"].as_str().expect("steer uuid").to_owned();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "errors": ["overloaded"],
+        })],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert!(
+        writes.is_empty(),
+        "wake-up error result must not drop unread steer or flush SetModel: {writes:?}"
+    );
+    assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+    feed(
+        &mut adapter,
+        &[
+            common::replay(&s1_uuid, json!("follow up")),
+            common::success(),
+        ],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert!(emitted.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::UserMessage {
+            command_id: Some(id),
+            ..
+        } if *id == CommandId::new("cmd-s1")
+    )));
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 5d. `cancelled` or `completed` arriving *before* a `num_turns: 0` error `result` (both with
+    // `init([p1])` before `turn_active`, and with `api_retry` without `init`) still keeps an
+    // unread queued steer intact and `SetModel` deferred until that steer finishes.
+    for (with_init, terminal_state) in [
+        (true, "cancelled"),
+        (true, "completed"),
+        (false, "cancelled"),
+        (false, "completed"),
+    ] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        if with_init {
+            let mut turn_init = common::init();
+            turn_init["user_message_uuids"] = json!([p1_uuid]);
+            feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), turn_init]);
+        } else {
+            feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), api_retry()]);
+        }
+        adapter.drain_outputs();
+        adapter.handle_command(steer_text("cmd-s1", "queued unread"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("steer uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+        feed(
+            &mut adapter,
+            &[
+                lifecycle(&p1_uuid, terminal_state),
+                json!({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "num_turns": 0,
+                    "errors": ["overloaded"],
+                }),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "unread steer must survive {terminal_state} -> num_turns:0 (with_init={with_init}): {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("queued unread")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+    }
+
+    // 6. `cancelled_read_messages` survives a Steady restart (`StateBlob` round-trip) so a late
+    // `user` replay still correlates its `CommandId` and original content without wedging idle
+    // state.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "late echo"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+    feed(
+        &mut adapter,
+        &[
+            lifecycle(&p1_uuid, "started"),
+            lifecycle(&p1_uuid, "cancelled"),
+        ],
+    );
+    let mut restored = restart(&adapter);
+    feed(
+        &mut restored,
+        &[common::replay(&p1_uuid, json!("late echo"))],
+    );
+    assert!(events(&mut restored).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::UserMessage {
+            command_id: Some(id),
+            content,
+        } if *id == CommandId::new("cmd-p1") && content == &[ContentBlock::text("late echo")]
+    )));
+}
+
+#[test]
+fn turn_initialized_and_turn_prompts_transitions_stay_consistent() {
+    use stead_harness::event::WithdrawalOutcome;
+    use stead_harness::model_option::ModelOptionValue;
+
+    let api_retry = || {
+        json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": 1,
+            "max_retries": 3,
+            "retry_delay_ms": 500,
+            "error_status": 529,
+            "error": "overloaded",
+        })
+    };
+    let lifecycle = |uuid: &str, state: &str| {
+        json!({
+            "type": "command_lifecycle",
+            "command_uuid": uuid,
+            "state": state,
+        })
+    };
+    let unstarted_error = || {
+        json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "num_turns": 0,
+            "errors": ["failed before start"],
+        })
+    };
+
+    // 1. When `p1` ends via `completed` or `cancelled` without `init`/`result` while unread steer
+    // `s1` is queued, `turn_prompts` stays `Unknown` so a subsequent unstarted error `result` for
+    // `s1` clears `s1` instead of deadlocking `turn_in_progress()`.
+    for terminal_state in ["completed", "cancelled"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        feed(&mut adapter, &[lifecycle(&p1_uuid, "started")]);
+        adapter.handle_command(steer_text("cmd-s1", "queued unread"));
+        let _ = written(&mut adapter);
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(&mut adapter, &[lifecycle(&p1_uuid, terminal_state)]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "unread s1 must keep SetModel deferred after p1 {terminal_state}: {writes:?}"
+        );
+
+        feed(&mut adapter, &[unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(
+            writes.len(),
+            1,
+            "s1 unstarted error after p1 {terminal_state} must flush SetModel: {writes:?}"
+        );
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+    }
+
+    // 2a. When `init(user_message_uuids: [p1])` already arrived (`turn_initialized == true`),
+    // `cancelled` or `completed` for sole prompt `p1` before `result` must NOT prematurely flush
+    // deferred `SetModel`/`SetModelOption("fast", ...)` or staged `RewindTo` (including across
+    // `StateBlob` restore), and must flush once `result` arrives.
+    for terminal_state in ["cancelled", "completed"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "sole"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        let mut turn_init = common::init();
+        turn_init["user_message_uuids"] = json!([p1_uuid]);
+        feed(&mut adapter, &[lifecycle(&p1_uuid, "started"), turn_init]);
+        adapter.drain_outputs();
+
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        adapter.handle_command(command(
+            "cmd-fast-off",
+            CommandBody::SetModelOption {
+                option: "fast".to_owned(),
+                value: ModelOptionValue::Switch(false),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        let mut adapter = restart(&adapter);
+        feed(&mut adapter, &[lifecycle(&p1_uuid, terminal_state)]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "{terminal_state} before result must not flush fast changes mid-Turn: {writes:?}"
+        );
+
+        feed(&mut adapter, &[unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+
+        // Same ordering must also hold back a staged `RewindTo` until `result`.
+        let mut rewind_adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        rewind_adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "rewind"));
+        let (_, p1_write) = written(&mut rewind_adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        let mut turn_init = common::init();
+        turn_init["user_message_uuids"] = json!([p1_uuid]);
+        feed(
+            &mut rewind_adapter,
+            &[lifecycle(&p1_uuid, "started"), turn_init],
+        );
+        rewind_adapter.drain_outputs();
+        rewind_adapter.handle_command(command(
+            "cmd-rewind",
+            CommandBody::RewindTo {
+                anchor: Anchor::claude_uuid("u-anchor"),
+            },
+        ));
+        assert_eq!(rewind_adapter.drain_outputs(), []);
+
+        feed(&mut rewind_adapter, &[lifecycle(&p1_uuid, terminal_state)]);
+        assert_eq!(
+            rewind_adapter.drain_outputs(),
+            [],
+            "{terminal_state} before result must not emit RequestExit mid-Turn"
+        );
+        feed(&mut rewind_adapter, &[unstarted_error()]);
+        let outputs = rewind_adapter.drain_outputs();
+        assert!(
+            matches!(outputs.last(), Some(AdapterOutput::RequestExit(exit)) if !exit.force),
+            "{outputs:?}"
+        );
+    }
+
+    // 2b. If a new message `p2` enters `pending_prompts` after `init([p1])` + `p1` `cancelled`
+    // and before `p1`'s `num_turns: 0` error `result`, `p1`'s `result` must keep `p2` intact
+    // (preserving both `CommandId` correlation on replay and `WithdrawSteer`).
+    for terminal_state in ["cancelled", "completed"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "first"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("prompt uuid").to_owned();
+        let mut turn_init = common::init();
+        turn_init["user_message_uuids"] = json!([p1_uuid]);
+        feed(
+            &mut adapter,
+            &[
+                lifecycle(&p1_uuid, "started"),
+                turn_init,
+                lifecycle(&p1_uuid, terminal_state),
+            ],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "second"));
+        let (_, p2_write) = written(&mut adapter);
+        let p2_uuid = p2_write["uuid"].as_str().expect("p2 uuid").to_owned();
+
+        feed(&mut adapter, &[unstarted_error()]);
+        adapter.drain_outputs();
+
+        // Clone to check both `WithdrawSteer` and `CommandId` replay correlation on `p2`.
+        let mut withdraw_adapter = adapter.clone();
+        withdraw_adapter.handle_command(command(
+            "cmd-withdraw-p2",
+            CommandBody::WithdrawSteer {
+                steer: CommandId::new("cmd-p2"),
+            },
+        ));
+        let (_, cancel_req) = written(&mut withdraw_adapter);
+        assert_eq!(cancel_req["request"]["subtype"], "cancel_async_message");
+        assert_eq!(cancel_req["request"]["message_uuid"], p2_uuid);
+        feed(
+            &mut withdraw_adapter,
+            &[accepted(
+                &cancel_req,
+                json!({"cancelled": true, "message_uuid": p2_uuid}),
+            )],
+        );
+        assert_eq!(
+            events(&mut withdraw_adapter),
+            [Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-p2"),
+                outcome: WithdrawalOutcome::Withdrawn,
+            })]
+        );
+
+        feed(
+            &mut adapter,
+            &[common::replay(&p2_uuid, json!("second")), common::success()],
+        );
+        assert!(events(&mut adapter).iter().any(|e| matches!(
+            &e.kind,
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } if *id == CommandId::new("cmd-p2")
+        )));
+    }
+
+    // 2c. An empty task result (`num_turns: 0`, `origin.kind: "task-notification"`, `is_error: false`)
+    // clears `turn_initialized` and flushes commands deferred after its `init`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    let mut task_init = common::init();
+    task_init["user_message_uuids"] = json!([]);
+    feed(&mut adapter, &[task_init]);
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fast-off",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(false),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(
+        &mut adapter,
+        &[json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "num_turns": 0,
+            "origin": {"kind": "task-notification", "runId": "run-1"},
+        })],
+    );
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 3. Withdrawing an unrelated unread prompt `p1` while `!turn_active` after a wake-up or
+    // background-work `init` must not overwrite `TurnPrompts::NoMessages` to `Unknown`: a later
+    // unread prompt `p2` must survive that Turn's `api_retry` -> `num_turns: 0` error `result`.
+    for start_with_init in [false, true] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "withdraw"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("p1 uuid").to_owned();
+        if start_with_init {
+            let mut bg_init = common::init();
+            bg_init["user_message_uuids"] = json!([]);
+            feed(&mut adapter, &[bg_init]);
+        } else {
+            feed(
+                &mut adapter,
+                &[json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-1",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                })],
+            );
+        }
+        adapter.drain_outputs();
+
+        adapter.handle_command(command(
+            "cmd-withdraw-p1",
+            CommandBody::WithdrawSteer {
+                steer: CommandId::new("cmd-p1"),
+            },
+        ));
+        let (_, cancel_req) = written(&mut adapter);
+        feed(
+            &mut adapter,
+            &[accepted(
+                &cancel_req,
+                json!({"cancelled": true, "message_uuid": p1_uuid}),
+            )],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p2"), "keep me"));
+        let (_, p2_write) = written(&mut adapter);
+        let p2_uuid = p2_write["uuid"].as_str().expect("p2 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(&mut adapter, &[api_retry(), unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "withdrawing unrelated p1 must not wipe p2 (start_with_init={start_with_init}): {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&p2_uuid, json!("keep me")),
+                common::success(),
+            ],
+        );
+        let (writes, emitted) = requested(&mut adapter);
+        assert!(emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } if *id == CommandId::new("cmd-p2")
+        )));
+        assert_eq!(writes.len(), 1, "{writes:?}");
+    }
+
+    // 4a. Wake-up `completed`/`cancelled` arriving after `system/init` (while `!turn_active`)
+    // must keep `TurnPrompts::NoMessages` so an unread steer survives `num_turns: 0` error `result`.
+    for terminal_state in ["completed", "cancelled"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        let mut wake_init = common::init();
+        wake_init["user_message_uuids"] = json!([]);
+        feed(
+            &mut adapter,
+            &[
+                json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-1",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                }),
+                wake_init,
+            ],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "keep unread"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("s1 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(
+            &mut adapter,
+            &[lifecycle("wake-1", terminal_state), unstarted_error()],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "wake-up {terminal_state} after init must not wipe unread steer: {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("keep unread")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+    }
+
+    // 4b. Ending one wake-up while a second wake-up remains pending keeps `NoMessages` so an
+    // unread steer survives the second wake-up's `api_retry` -> `num_turns: 0` error `result`.
+    for terminal_state in ["completed", "cancelled"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        feed(
+            &mut adapter,
+            &[
+                json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-1",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                }),
+                json!({
+                    "type": "command_lifecycle",
+                    "command_uuid": "wake-2",
+                    "state": "started",
+                    "wakeup_source": "loop_wakeup",
+                }),
+                lifecycle("wake-1", terminal_state),
+            ],
+        );
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "keep unread"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("s1 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        feed(&mut adapter, &[api_retry(), unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "ending wake-1 ({terminal_state}) with wake-2 pending must not wipe s1: {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("keep unread")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+    }
+
+    // 4c. Cancelling the sole pending wake-up before `init` resets `NoMessages -> Unknown`, so a
+    // subsequent user prompt failing before `init` still clears and flushes deferred commands.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    feed(
+        &mut adapter,
+        &[
+            json!({
+                "type": "command_lifecycle",
+                "command_uuid": "wake-1",
+                "state": "started",
+                "wakeup_source": "loop_wakeup",
+            }),
+            lifecycle("wake-1", "cancelled"),
+        ],
+    );
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "fail"));
+    let _ = written(&mut adapter);
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[unstarted_error()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+
+    // 5. An `init` that omits `user_message_uuids` (older Claude CLIs / fake harness) while `p1`
+    // is already `is_read` and no wake-up is pending must NOT set `NoMessages`: a `num_turns: 0`
+    // error `result` before `user` replay clears `p1` while keeping any unread steer `s1` (both
+    // before `turn_active` and after `api_retry`, and also when `p1` is cancelled before `result`).
+    // 5a: sole `is_read` prompt unblocks `SetModel`.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "legacy"));
+    let (_, p1_write) = written(&mut adapter);
+    let p1_uuid = p1_write["uuid"].as_str().expect("p1 uuid").to_owned();
+    feed(
+        &mut adapter,
+        &[lifecycle(&p1_uuid, "started"), common::init()],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(command(
+        "cmd-fable",
+        CommandBody::SetModel {
+            model: "fable".to_owned(),
+        },
+    ));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[unstarted_error()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(
+        writes.len(),
+        1,
+        "legacy init without user_message_uuids must not leak read prompt: {writes:?}"
+    );
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+    );
+
+    // 5b: `is_read` `p1` + unread `s1` across direct `init` error, `api_retry` -> `init` error,
+    // and `init` -> `p1 cancelled` -> error.
+    for variant in ["direct", "api_retry_before_init", "cancelled_before_result"] {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p1"), "legacy"));
+        let (_, p1_write) = written(&mut adapter);
+        let p1_uuid = p1_write["uuid"].as_str().expect("p1 uuid").to_owned();
+        if variant == "api_retry_before_init" {
+            feed(
+                &mut adapter,
+                &[lifecycle(&p1_uuid, "started"), api_retry(), common::init()],
+            );
+        } else {
+            feed(
+                &mut adapter,
+                &[lifecycle(&p1_uuid, "started"), common::init()],
+            );
+        }
+        adapter.drain_outputs();
+
+        adapter.handle_command(steer_text("cmd-s1", "unread steer"));
+        let (_, s1_write) = written(&mut adapter);
+        let s1_uuid = s1_write["uuid"].as_str().expect("s1 uuid").to_owned();
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        assert_eq!(adapter.drain_outputs(), []);
+
+        if variant == "cancelled_before_result" {
+            feed(&mut adapter, &[lifecycle(&p1_uuid, "cancelled")]);
+            let (writes, _) = requested(&mut adapter);
+            assert!(writes.is_empty(), "{writes:?}");
+        }
+        feed(&mut adapter, &[unstarted_error()]);
+        let (writes, _) = requested(&mut adapter);
+        assert!(
+            writes.is_empty(),
+            "unread steer must stay pending ({variant}): {writes:?}"
+        );
+        assert_eq!(adapter.held_commands(), [CommandId::new("cmd-fable")]);
+
+        // `p1` is already cleared, so finishing `s1` alone unblocks `SetModel`.
+        feed(
+            &mut adapter,
+            &[
+                common::replay(&s1_uuid, json!("unread steer")),
+                common::success(),
+            ],
+        );
+        let (writes, emitted) = requested(&mut adapter);
+        assert!(emitted.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } if *id == CommandId::new("cmd-s1")
+        )));
+        assert_eq!(writes.len(), 1, "variant={variant}: {writes:?}");
+        assert_eq!(
+            writes[0]["request"],
+            json!({"subtype": "apply_flag_settings", "settings": {"fastMode": false}})
+        );
+    }
+}
+
+#[test]
+fn steer_does_not_bypass_deferred_prompt_compact_or_fresh_session() {
+    // Hand-written frames verifying that when `deferred_commands` contains `[SetModel, <barrier>]`
+    // (`Prompt`, `Compact`, or `FreshSession`) during a running Turn, an incoming `Steer` waits
+    // behind the barrier instead of jumping ahead, whereas a `Steer` behind `[SetModel]` alone
+    // still steers the running Turn immediately.
+    let barriers = [
+        (
+            "prompt",
+            CommandBody::Prompt {
+                content: vec![ContentBlock::text("next turn")],
+            },
+        ),
+        ("compact", CommandBody::Compact { instructions: None }),
+        ("fresh_session", CommandBody::FreshSession),
+    ];
+
+    for (label, barrier) in barriers {
+        let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+        feed(&mut adapter, &[common::replay("u-1", json!("working"))]);
+        adapter.drain_outputs();
+
+        adapter.handle_command(command(
+            "cmd-fable",
+            CommandBody::SetModel {
+                model: "fable".to_owned(),
+            },
+        ));
+        // Behind `[SetModel]` alone, a `Steer` still reaches the running Turn immediately.
+        adapter.handle_command(steer_text("cmd-s0", "mid-turn"));
+        let (id, steer_write) = written(&mut adapter);
+        assert_eq!(id, Some(CommandId::new("cmd-s0")), "{label}");
+        assert_eq!(steer_write["priority"], "next", "{label}");
+
+        // Once `Prompt` / `Compact` / `FreshSession` is queued behind `SetModel`, a subsequent
+        // `Steer` must wait behind that barrier instead of jumping ahead.
+        adapter.handle_command(command("cmd-barrier", barrier));
+        adapter.handle_command(steer_text("cmd-s1", "after barrier"));
+        assert_eq!(
+            adapter.drain_outputs(),
+            [],
+            "Steer must defer behind {label}"
+        );
+        assert_eq!(
+            adapter.held_commands(),
+            [
+                CommandId::new("cmd-fable"),
+                CommandId::new("cmd-barrier"),
+                CommandId::new("cmd-s1"),
+            ],
+            "{label}"
+        );
+    }
+}
+
+/// Starts the Turn of a scheduled wake-up, which Claude does on its own.
+fn start_wake_up(adapter: &mut ClaudeAdapter) {
+    let mut wake_init = common::init();
+    wake_init["user_message_uuids"] = json!([]);
+    feed(
+        adapter,
+        &[
+            json!({"type": "command_lifecycle", "command_uuid": "wake-1", "state": "started",
+                "wakeup_source": "loop_wakeup"}),
+            wake_init,
+        ],
+    );
+}
+
+fn set_fast(on: bool) -> Command {
+    use stead_harness::model_option::ModelOptionValue;
+    command(
+        "cmd-fast",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(on),
+        },
+    )
+}
+
+fn apply_fast(on: bool) -> Value {
+    json!({"subtype": "apply_flag_settings", "settings": {"fastMode": on}})
+}
+
+fn steer_now(adapter: &mut ClaudeAdapter) {
+    adapter.handle_command(steer_text("cmd-steer", "while held"));
+    let (id, steer) = written(adapter);
+    assert_eq!(id, Some(CommandId::new("cmd-steer")));
+    assert_eq!(steer["priority"], "next");
+    feed(
+        adapter,
+        &[common::replay(
+            steer["uuid"].as_str().expect("steer uuid"),
+            json!("while held"),
+        )],
+    );
+    adapter.drain_outputs();
+}
+
+#[test]
+fn a_wake_up_turn_holds_the_rest_of_turning_fast_on_until_it_ends() {
+    // Hand-written frames: a wake-up Turn starts while `fastMode: false` is unanswered.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    adapter.handle_command(set_fast(true));
+    let (_, reset_req) = written(&mut adapter);
+    start_wake_up(&mut adapter);
+    adapter.drain_outputs();
+
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    assert_eq!(adapter.drain_outputs(), []);
+    let mut adapter = restart(&adapter);
+
+    // The running Turn can still be steered and interrupted, while a Prompt waits.
+    steer_now(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "next"));
+    assert_eq!(adapter.drain_outputs(), []);
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-int")));
+    let (_, interrupt) = written(&mut adapter);
+    assert_eq!(interrupt["request"], json!({"subtype": "interrupt"}));
+
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"], apply_fast(true));
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [fast_reported(true, None)]);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["type"], "user");
+}
+
+#[test]
+fn a_wake_up_turn_holds_the_second_initialize_of_turning_fast_on_or_off() {
+    for on in [true, false] {
+        let mut adapter = ready_fast(
+            "claude-opus-5-5",
+            fast_models_348(),
+            if on { "off" } else { "on" },
+        );
+        adapter.handle_command(set_fast(on));
+        let (_, mut request) = written(&mut adapter);
+        if on {
+            feed(&mut adapter, &[accepted(&request, json!({}))]);
+            (_, request) = written(&mut adapter);
+        }
+        assert_eq!(request["request"], apply_fast(on));
+        start_wake_up(&mut adapter);
+        adapter.drain_outputs();
+
+        // A Steer sent while the request is unanswered goes out once the step is held.
+        adapter.handle_command(steer_text("cmd-steer", "early"));
+        assert_eq!(adapter.drain_outputs(), []);
+        feed(&mut adapter, &[accepted(&request, json!({}))]);
+        let (id, steer) = written(&mut adapter);
+        assert_eq!(id, Some(CommandId::new("cmd-steer")));
+
+        // The Turn that reads the Steer has to end too.
+        feed(&mut adapter, &[common::success()]);
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes, Vec::<Value>::new());
+        feed(
+            &mut adapter,
+            &[
+                common::replay(steer["uuid"].as_str().expect("steer uuid"), json!("early")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0]["request"]["subtype"], "initialize");
+    }
+}
+
+/// Runs a fast-preserving `SetModel` up to its `list_models` request, with a wake-up Turn starting
+/// just before that.
+fn switching_model_during_a_wake_up_turn(adapter: &mut ClaudeAdapter) {
+    adapter.handle_command(command(
+        "cmd-default",
+        CommandBody::SetModel {
+            model: "default".to_owned(),
+        },
+    ));
+    let (_, off_req) = written(adapter);
+    feed(adapter, &[accepted(&off_req, json!({}))]);
+    let (_, model_req) = written(adapter);
+    feed(adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(adapter, "get_settings");
+    start_wake_up(adapter);
+    adapter.drain_outputs();
+    feed(
+        adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+}
+
+#[test]
+fn a_wake_up_turn_holds_fast_mode_restoration_after_a_model_switch() {
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    switching_model_during_a_wake_up_turn(&mut adapter);
+    answer_list_models(&mut adapter, fast_models_348());
+    assert_eq!(adapter.drain_outputs(), []);
+
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"], apply_fast(true));
+
+    // A second wake-up Turn can start before `fastMode: true` is answered.
+    start_wake_up(&mut adapter);
+    adapter.drain_outputs();
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    assert_eq!(adapter.drain_outputs(), []);
+
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &writes[0]["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            fast_reported(true, None)
+        ]
+    );
+}
+
+#[test]
+fn a_rewind_answers_a_held_fast_mode_step_before_the_process_exits() {
+    let rewind = || {
+        command(
+            "cmd-rewind",
+            CommandBody::RewindTo {
+                anchor: stead_harness::event::Anchor::claude_uuid(
+                    "00000000-0000-4000-8000-0000000000aa",
+                ),
+            },
+        )
+    };
+
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    switching_model_during_a_wake_up_turn(&mut adapter);
+    answer_list_models(&mut adapter, fast_models_348());
+    adapter.handle_command(rewind());
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, emitted) = requested_until_exit(&mut adapter);
+    assert_eq!(writes, Vec::<Value>::new());
+    assert!(
+        emitted.contains(&model_changed("claude-opus-5-5", Some("high"))),
+        "{emitted:?}"
+    );
+
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    adapter.handle_command(set_fast(true));
+    let (_, reset_req) = written(&mut adapter);
+    start_wake_up(&mut adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    adapter.handle_command(rewind());
+    adapter.drain_outputs();
+    feed(&mut adapter, &[common::success()]);
+    let (writes, emitted) = requested_until_exit(&mut adapter);
+    assert_eq!(writes, Vec::<Value>::new());
+    assert!(emitted.contains(&fast_reported(false, None)), "{emitted:?}");
+}
+
+/// The writes and events of a process that asks to exit last.
+fn requested_until_exit(adapter: &mut ClaudeAdapter) -> (Vec<Value>, Vec<Event>) {
+    let mut outputs = adapter.drain_outputs();
+    assert!(
+        matches!(outputs.pop(), Some(AdapterOutput::RequestExit(_))),
+        "{outputs:?}"
+    );
+    let mut writes = Vec::new();
+    let mut events = Vec::new();
+    for output in outputs {
+        match output {
+            AdapterOutput::WriteBytes(write) => {
+                writes.push(serde_json::from_slice(&write.bytes).expect("a JSON line"));
+            }
+            AdapterOutput::Event { event } => events.push(event),
+            other => panic!("unexpected output: {other:?}"),
+        }
+    }
+    (writes, events)
 }

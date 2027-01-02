@@ -21,7 +21,9 @@ use stead_protocol::request::{
 };
 use stead_protocol::server::Principal;
 use stead_protocol::stream::Cursor;
-use stead_protocol::thread::{AccessLevel, RunId, Thread, ThreadParent, ThreadState};
+use stead_protocol::thread::{
+    AccessLevel, RunId, THREAD_RECORD_KIND, Thread, ThreadParent, ThreadState,
+};
 use stead_protocol::thread_log::{Entry, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, UuidV7};
 
@@ -92,12 +94,7 @@ fn list(client: &Client) -> Vec<Thread> {
 }
 
 fn send_request(thread_id: &ThreadId, text: &str) -> RequestBody {
-    RequestBody::ThreadSend {
-        thread_id: thread_id.clone(),
-        text: text.to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    }
+    RequestBody::thread_send(thread_id.clone(), text)
 }
 
 /// Sends the Thread a message, and returns the item it became.
@@ -328,7 +325,7 @@ impl Requests for CreatesChildren {
         tx: &mut WriteTx<'_>,
         _: Principal,
         _: RequestBody,
-        _: &Profiles,
+        profiles: &Profiles,
         _: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
@@ -362,6 +359,7 @@ impl Requests for CreatesChildren {
                 parent: Some(Box::new(parent)),
             };
             threads::create(tx, &thread, now)?;
+            stead_daemon::threads::index::publish(tx, &thread.id, profiles, now)?;
             created.push(thread);
         }
         let thread = created.pop().expect("there are three");
@@ -398,6 +396,29 @@ fn a_thread_keeps_what_it_was_started_from() {
             json!({ "type": "fork", "thread_id": "a", "item_id": "item" }),
             json!({ "type": "delegated", "thread_id": "a" }),
             json!({ "type": "step", "run_id": "run", "step": "review" }),
+        ]
+    );
+    // Its record says which Run and Step it is of, and the others' don't.
+    let index = client.subscribe_environment_index();
+    let records = wait_for("the Environment index", || {
+        while client.events().try_recv().is_ok() {}
+        let (cursor, records) = client.environment_index(index)?;
+        cursor.map(|_| records)
+    });
+    let origins: Vec<(Value, Value)> = threads
+        .iter()
+        .map(|thread| {
+            let record = records.get(THREAD_RECORD_KIND, thread.id.as_str());
+            let record = record.expect("every Thread has one");
+            (record["run_id"].clone(), record["step"].clone())
+        })
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            (Value::Null, Value::Null),
+            (Value::Null, Value::Null),
+            (json!("run"), json!("review")),
         ]
     );
 }
@@ -500,11 +521,7 @@ fn an_interrupt_follows_the_message_it_interrupts() {
     // The Turn hasn't ended yet: the Harness says when it has.
     assert_eq!(list(&client)[0].state, ThreadState::Working);
     assert_eq!(logged(&home, &thread_id).len(), 1);
-    let instead = RequestBody::ThreadInterruptAndSend {
-        thread_id,
-        text: "Goodbye".to_owned(),
-        attachments: Vec::new(),
-    };
+    let instead = RequestBody::thread_interrupt_and_send(thread_id, "Goodbye");
     result(&client, instead);
     assert_eq!(
         received(&home, 4),

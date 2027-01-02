@@ -64,10 +64,12 @@ jobs:
             crates/stead-cli/src/opener.rs
             crates/stead-cli/src/terminal_input.rs
             crates/stead-cli/src/terminal_io.rs
+            crates/stead-cli/src/tui.rs
             crates/stead-cli/tests/common/e2e.rs
             crates/stead-cli/tests/common/fake_steady.rs
             crates/stead-cli/tests/common/mod.rs
             crates/stead-cli/tests/common/pty.rs
+            crates/stead-cli/tests/common/scratch.rs
             crates/stead-cli/tests/cli.rs
             crates/stead-cli/tests/clicks.rs
             crates/stead-cli/tests/config.rs
@@ -77,6 +79,7 @@ jobs:
             crates/stead-cli/tests/copy_mode_view.rs
             crates/stead-cli/tests/e2e.rs
             crates/stead-cli/tests/fake_steady.rs
+            crates/stead-cli/tests/migrate_cli.rs
             crates/stead-cli/tests/needs_cli.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-cli/tests/ops_cli.rs
@@ -91,6 +94,7 @@ jobs:
             crates/stead-cli/tests/thread_cli.rs
             crates/stead-cli/tests/thread_e2e.rs
             crates/stead-cli/tests/tui_e2e.rs
+            crates/stead-cli/tests/welcome_e2e.rs
             crates/stead-client/src/device_key.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/src/ssh.rs
@@ -133,6 +137,7 @@ jobs:
             crates/stead-daemon/src/notifications/sink.rs
             crates/stead-daemon/src/paths.rs
             crates/stead-daemon/src/profile.rs
+            crates/stead-daemon/src/project_trust.rs
             crates/stead-daemon/src/projects.rs
             crates/stead-daemon/src/projects/git.rs
             crates/stead-daemon/src/projects/roots.rs
@@ -161,11 +166,14 @@ jobs:
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/checkpoints.rs
             crates/stead-daemon/tests/client_api.rs
+            crates/stead-daemon/tests/common/ambient.rs
             crates/stead-daemon/tests/common/diagnostics.rs
             crates/stead-daemon/tests/common/github.rs
+            crates/stead-daemon/tests/common/home.rs
             crates/stead-daemon/tests/common/mod.rs
             crates/stead-daemon/tests/common/pi.rs
             crates/stead-daemon/tests/common/process.rs
+            crates/stead-daemon/tests/common/script.rs
             crates/stead-daemon/tests/devices.rs
             crates/stead-daemon/tests/diagnostics.rs
             crates/stead-daemon/tests/durability.rs
@@ -191,6 +199,7 @@ jobs:
             crates/stead-daemon/tests/open_items.rs
             crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/project_roots.rs
+            crates/stead-daemon/tests/project_trust.rs
             crates/stead-daemon/tests/projects.rs
             crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/quota.rs

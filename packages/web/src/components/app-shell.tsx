@@ -12,6 +12,8 @@ export interface AppShellProps {
 	readonly environments: readonly EnvironmentConnectionSnapshot[];
 	readonly pendingNeedsYouCount: number;
 	readonly showNavigation: boolean;
+	/** Holds the shell to the screen's height, for a surface that scrolls by itself. */
+	readonly fillScreen?: boolean;
 	readonly onNavigate: (path: string) => void;
 	readonly children: ReactNode;
 }
@@ -44,6 +46,7 @@ export function AppShell({
 	environments,
 	pendingNeedsYouCount,
 	showNavigation,
+	fillScreen = false,
 	onNavigate,
 	children,
 }: AppShellProps) {
@@ -70,7 +73,12 @@ export function AppShell({
 	];
 
 	return (
-		<div className="flex min-h-dvh flex-col bg-background text-foreground">
+		<div
+			className={cn(
+				"flex flex-col bg-background text-foreground",
+				fillScreen ? "h-dvh" : "min-h-dvh",
+			)}
+		>
 			<header className="sticky top-0 z-10 border-b border-border bg-background/95 backdrop-blur">
 				<div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-2.5">
 					<span className="shrink-0 text-sm font-semibold tracking-tight">
