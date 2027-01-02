@@ -12,13 +12,14 @@ use common::claude::{
 };
 use common::diagnostics::WaitForNoProcess;
 use common::pi::{FakePi, pi_scenario};
-use common::{Home, outcome, wait_for};
+use common::{Home, outcome, wait_for, wait_for_or};
+use serde_json::{Value, json};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, HoldSpec, ModelOptionSpec, Scenario, TurnSpec};
+use stead_fake_harness::{Action, HoldSpec, ModelOptionSpec, Scenario, TurnSpec, TurnUsageSpec};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::thread::{
-    AccessLevel, ModelOptionValue, ThreadOptions, ThreadParent, ThreadState,
+    AccessLevel, ModelOptionValue, THREAD_RECORD_KIND, ThreadOptions, ThreadParent, ThreadState,
 };
 use stead_protocol::thread_log::{HandoffReason, Item, ItemId, ItemKind, ThreadId, TurnOutcome};
 
@@ -991,4 +992,98 @@ fn rewind_before_the_first_message_keeps_nothing_and_starts_a_new_session() {
     thread.send("First, once more");
     let items = thread.wait_for_turns(4);
     assert!(handoffs(&items).is_empty(), "{:#?}", shape(&items));
+}
+
+/// The responses from here on report `tokens` in the context.
+fn context(tokens: u64) -> Action {
+    Action::TurnUsage(TurnUsageSpec {
+        input_tokens: tokens,
+        context_window: Some(200_000),
+        ..TurnUsageSpec::default()
+    })
+}
+
+/// Waits until the Thread's Environment index record gives `expected` as its context usage.
+fn wait_for_context_usage(home: &Home, thread_id: &ThreadId, expected: &Value) {
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+    let found = || {
+        while client.events().try_recv().is_ok() {}
+        let (_, records) = client.environment_index(index)?;
+        let record = records.get(THREAD_RECORD_KIND, thread_id.as_str())?;
+        Some(record["context_usage"].clone())
+    };
+    wait_for_or(
+        || (found()? == *expected).then_some(()),
+        || format!("context usage {expected} never came, but {:?}", found()),
+    );
+}
+
+#[test]
+fn the_index_record_has_the_latest_context_usage_past_the_tail_window_and_through_a_rewind() {
+    const TAIL: u32 = 200;
+    let home = Home::new();
+    // A response ends, and so reports its usage, when the tool that it calls has run.
+    let run_tool = |turn: TurnSpec, id: &str| {
+        turn.with_action(Action::tool_use(id, "Bash", json!({ "command": "true" })))
+            .with_action(Action::tool_result(id, json!("ok"), false))
+    };
+    // So the first Turn's `context_usage` item comes before its reply, and a Rewind to that keeps it.
+    let first = run_tool(TurnSpec::new().with_action(context(1_000)), "read")
+        .with_action(Action::text(["Reply 1"]));
+    let mut second = TurnSpec::new()
+        .with_action(context(5_000))
+        .with_action(Action::text(["Starting"]));
+    for at in 0..TAIL {
+        second = run_tool(second, &format!("tool-{at}"));
+    }
+    second = second
+        .with_action(context(9_000))
+        .with_action(Action::text(["Still going"]));
+    let second = run_tool(second, "last").with_action(Action::wait_for_interrupt());
+    let scenario = Scenario::claude().with_turn(first).with_turn(second);
+    let _claude = FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home));
+
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    let items = thread.wait_for_turns(1);
+    let reply = find_assistant(&items, "Reply 1");
+    let after_first = json!({ "used_tokens": 1_000, "window_tokens": 200_000 });
+    wait_for_context_usage(&home, &thread.thread_id, &after_first);
+
+    // The record follows the reports while the Turn runs, though the Turn's `context_usage` item
+    // is older than what a View that opens now is sent.
+    thread.send("Second");
+    thread.wait_for_text("Still going");
+    let latest = json!({ "used_tokens": 9_000, "window_tokens": 200_000 });
+    wait_for_context_usage(&home, &thread.thread_id, &latest);
+    assert_eq!(thread.state(), ThreadState::Working);
+    let (view, _) = home.connect();
+    let tail = view.subscribe_thread_log_tail(thread.thread_id.clone(), TAIL);
+    let held = wait_for("the tail of the log", || {
+        let (cursor, items) = view.thread_log(tail)?;
+        cursor.map(|_| items)
+    });
+    assert!(
+        !held
+            .as_slice()
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::ContextUsage { .. })),
+        "{:#?}",
+        shape(held.as_slice())
+    );
+    thread.interrupt();
+    thread.wait_for_turns(2);
+
+    // A Fork has what the items that it copies say.
+    let fork = thread.fork(reply.id.clone(), None);
+    wait_for_context_usage(&home, &fork.id, &after_first);
+
+    thread.rewind(reply.id);
+    wait_for_context_usage(&home, &thread.thread_id, &after_first);
+
+    let thread_id = thread.stop_with(steady);
+    let _steady = home.start(options(&home));
+    wait_for_context_usage(&home, &thread_id, &after_first);
 }

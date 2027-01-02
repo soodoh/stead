@@ -147,7 +147,7 @@ fn a_queued_message_is_noted_and_a_withdrawn_one_leaves_the_conversation() {
 
     type_text(&mut driver, "Later");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "Queued until the Turn ends");
 }
 
@@ -177,7 +177,7 @@ fn enter_sends_and_c_j_and_pasting_insert_newlines() {
     driver.key(KeyCode::Enter);
     assert_hides(&driver, "Fix it");
     assert_shows(&driver, "working");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked(&steady)[1..], [send("Fix it\nNow\na\nb")]);
 }
 
@@ -192,7 +192,7 @@ fn a_message_steady_refuses_goes_back_into_the_composer() {
     type_text(&mut driver, "Long");
     driver.key(KeyCode::Enter);
     type_text(&mut driver, "More");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "› Long");
     assert_shows(&driver, "  More");
     assert_shows(&driver, "connected · idle");
@@ -215,7 +215,7 @@ fn c_c_interrupts_a_turn_and_quits_when_none_runs() {
     assert_hides(&driver, "interrupting");
     driver.key(control('c'));
     assert_shows(&driver, "interrupting");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked(&steady)[1..], [interrupt()]);
     assert_eq!(driver.app().exit, None);
 
@@ -340,7 +340,7 @@ fn a_turn_that_ends_before_the_interrupt_arrives_leaves_the_thread_idle() {
     let mut driver = open(&steady);
     driver.key(control('c'));
     driver.key(control('c'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     log.stream(&mut driver, [completed("f1")]);
     assert_shows(&driver, "connected · idle");
     driver.key(control('c'));
@@ -401,8 +401,8 @@ fn a_thread_that_cannot_be_opened_leaves_needs_you() {
     );
     answer(&steady, Vec::new());
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
-    driver.wait_for(is_response);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
+    driver.wait_for_response();
     assert_shows(&driver, " stead / Needs you ");
     assert_shows(&driver, "no such directory");
 

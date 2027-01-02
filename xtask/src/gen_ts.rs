@@ -21,7 +21,7 @@ use stead_protocol::quota::QuotaRecord;
 use stead_protocol::settings::SettingsStatus;
 use stead_protocol::terminal::TerminalRecord;
 use stead_protocol::thread::{
-    BackgroundWorkReport, HarnessCommand, ModelOption, ThreadQueue, UsageLimitResume,
+    BackgroundWorkReport, ContextUsage, HarnessCommand, ModelOption, ThreadQueue, UsageLimitResume,
 };
 use stead_protocol::thread_log::{ApprovalAnswer, QuestionAnswer};
 use ts_rs::{Config, TS, TypeVisitor};
@@ -46,6 +46,7 @@ pub fn render() -> String {
     declarations.visit::<ApprovalAnswer>();
     declarations.visit::<QuestionAnswer>();
     declarations.visit::<BackgroundWorkReport>();
+    declarations.visit::<ContextUsage>();
     declarations.visit::<GitStatusRecord>();
     declarations.visit::<HarnessCommand>();
     declarations.visit::<ModelOption>();

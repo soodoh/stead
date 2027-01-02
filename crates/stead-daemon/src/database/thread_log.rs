@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
+use stead_protocol::thread::ContextUsage;
 use stead_protocol::thread_log::{
     Attachment, ContentRef, Entry, EntryBody, Item, ItemId, ItemKind, Items, Patch, ThreadId,
     ToolAttachment, TurnId, fold,
 };
 
-use super::{WriteTx, attachments, json, search};
+use super::{WriteTx, attachments, json, search, threads};
 
 /// An entry that has no seq yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,8 +46,89 @@ pub fn append(
         ])?;
     search::index_entry(tx, thread_id, &entry)?;
     attachments::add_to_log(tx, thread_id, &stored_in(&entry.body))?;
+    follow_context_usage(tx, thread_id, &entry.body)?;
     tx.changes.logs.insert(thread_id.clone());
     Ok(entry)
+}
+
+/// Keeps the Thread's [context usage](threads::context_usage) what its log says, which `body` was
+/// just added to. A Subagent's context isn't the Thread's.
+fn follow_context_usage(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    body: &EntryBody,
+) -> rusqlite::Result<()> {
+    match body {
+        EntryBody::Create { item } => {
+            if let Some(usage) = own_context_usage(item) {
+                threads::set_context_usage(tx, thread_id, Some((&item.id, usage)))?;
+            }
+        }
+        EntryBody::Patch {
+            item_id,
+            patch:
+                Patch::SetContextUsage {
+                    used_tokens,
+                    window_tokens,
+                },
+        } => {
+            if threads::has_context_usage_from(tx, thread_id, item_id)? {
+                let usage = ContextUsage {
+                    used_tokens: *used_tokens,
+                    window_tokens: *window_tokens,
+                };
+                threads::set_context_usage(tx, thread_id, Some((item_id, usage)))?;
+            }
+        }
+        EntryBody::Patch {
+            item_id,
+            patch: Patch::MarkRewound { .. },
+        } => {
+            if threads::has_context_usage_from(tx, thread_id, item_id)? {
+                let latest = latest_context_usage(tx, thread_id)?;
+                let latest = latest.as_ref().map(|(item_id, usage)| (item_id, *usage));
+                threads::set_context_usage(tx, thread_id, latest)?;
+            }
+        }
+        EntryBody::Patch { .. } => {}
+    }
+    Ok(())
+}
+
+/// What `item` says about the context of the Thread's own agent, unless it was rewound.
+fn own_context_usage(item: &Item) -> Option<ContextUsage> {
+    match item.kind {
+        ItemKind::ContextUsage {
+            used_tokens,
+            window_tokens,
+        } if item.scope.is_none() && item.rewound_by.is_none() => Some(ContextUsage {
+            used_tokens,
+            window_tokens,
+        }),
+        _ => None,
+    }
+}
+
+/// The latest context usage in a Thread's log that wasn't rewound, and the item that says so. This
+/// reads the whole log.
+fn latest_context_usage(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<(ItemId, ContextUsage)>> {
+    let mut items = Items::new();
+    // The patches of other items do nothing, because those items aren't held.
+    let mut statement = connection.prepare_cached(
+        "SELECT entry FROM thread_log
+         WHERE thread_id = ?1
+             AND (entry ->> '$.body.item.type' = 'context_usage'
+                 OR entry ->> '$.body.patch.type' IN ('set_context_usage', 'mark_rewound'))
+         ORDER BY seq",
+    )?;
+    for entry in statement.query_map([thread_id.as_str()], decode_entry)? {
+        items = fold(items, &entry?);
+    }
+    let mut newest_first = items.as_slice().iter().rev();
+    Ok(newest_first.find_map(|item| Some((item.id.clone(), own_context_usage(item)?))))
 }
 
 /// The files that Steady stores and `body` adds to an item.

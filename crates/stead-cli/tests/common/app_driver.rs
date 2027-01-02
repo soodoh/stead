@@ -30,10 +30,11 @@ use stead_cli::{render, tui};
 use stead_client::{Client, ClientEvent};
 use stead_protocol::Timestamp;
 use stead_protocol::layout::TabId;
+use stead_protocol::request::{Outcome, ResponseBody};
 use stead_protocol::terminal::{TerminalId, TerminalPalette};
 use stead_vt::ClipboardTarget;
 
-use super::{PATIENCE, Scratch};
+use super::{PATIENCE, Scratch, is_view_response};
 
 /// The terminal sizes every snapshot covers: roomy, standard and narrow.
 pub const SIZES: [Size; 3] = [Size::new(120, 40), Size::new(80, 24), Size::new(60, 20)];
@@ -256,6 +257,20 @@ impl AppConnection {
     }
 }
 
+/// Whether `event` answers a request that the tests don't drive: View activity, or the New thread
+/// picker's `directory_suggest`, which a fake Steady with no responder for it refuses.
+pub fn is_background_response(event: &ClientEvent) -> bool {
+    let is_suggestion = match event {
+        ClientEvent::Response { outcome, .. } => match outcome {
+            Outcome::Result(ResponseBody::DirectorySuggestions { .. }) => true,
+            Outcome::Error(error) => error.message.contains("DirectorySuggest"),
+            Outcome::Result(_) => false,
+        },
+        _ => false,
+    };
+    is_suggestion || is_view_response(event)
+}
+
 /// Drives `app` over one connection. It starts at the first of [`SIZES`].
 pub struct AppDriver<A> {
     app: A,
@@ -360,6 +375,14 @@ impl<A: HeadlessApp> AppDriver<A> {
                 return;
             }
         }
+    }
+
+    /// Feeds the app the events its Steady sends, up to and including the first response that
+    /// isn't a [background one](is_background_response).
+    pub fn wait_for_response(&mut self) {
+        self.wait_for(|event| {
+            matches!(event, ClientEvent::Response { .. }) && !is_background_response(event)
+        });
     }
 
     fn draw(&self) -> Terminal<TestBackend> {

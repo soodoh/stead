@@ -191,10 +191,6 @@ fn is_index(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::EnvironmentIndexSnapshot { .. })
 }
 
-fn is_answer(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
-}
-
 fn project() -> ProjectKey {
     ProjectKey::One {
         environment_id: ENVIRONMENT_ID.parse().unwrap(),
@@ -224,7 +220,7 @@ fn start_with(steady: &Steady, tab: &str, config: &str) -> Driver {
         _ => 0,
     };
     for _ in 0..answers {
-        driver.wait_for(is_answer);
+        driver.wait_for_response();
     }
     driver
 }
@@ -321,7 +317,7 @@ harness = "nobody"
 /// Feeds the driver this many answers.
 fn take_answers(driver: &mut Driver, count: usize) {
     for _ in 0..count {
-        driver.wait_for(is_answer);
+        driver.wait_for_response();
     }
 }
 
@@ -972,7 +968,7 @@ fn signing_in_covers_the_screen_and_then_the_harnesses_are_looked_at_again() {
     let lists = |body: &RequestBody| matches!(body, RequestBody::HarnessList);
     assert_eq!(steady.count(lists), 1);
     driver.key(KeyCode::Char('s'));
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(&driver, "Sign in: claude");
     assert_app_snapshots!(driver, "sign_in");
 
@@ -987,7 +983,7 @@ fn signing_in_covers_the_screen_and_then_the_harnesses_are_looked_at_again() {
         .fake
         .wait_for_request(|body| matches!(body, RequestBody::HarnessList));
     while !driver.screen().contains("signed in") {
-        driver.wait_for(is_answer);
+        driver.wait_for_response();
     }
     assert_eq!(steady.count(lists), 2);
 }
@@ -1007,7 +1003,7 @@ fn a_sign_in_that_steady_refuses_says_why() {
     });
     let mut driver = start(&steady, "profiles");
     driver.key(KeyCode::Char('s'));
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(&driver, "business accounts sign in elsewhere");
     // Nothing is asked where Stead can't sign in at all.
     go_to(&mut driver, "gemini ·");
@@ -1141,7 +1137,7 @@ fn the_view_follows_steadys_file() {
     steady.write("[archive]\nafter_days = 9\n");
     driver.tick_at(1_000);
     driver.tick_at(2_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_eq!(steady.count(texts), 2);
     assert!(line(&driver, "after_days").contains("9 · Environment"));
     assert_app_snapshots!(driver, "reloaded");
@@ -1157,7 +1153,7 @@ fn the_view_follows_steadys_file() {
         .fake
         .upsert_index_record("settings_status", "steady.toml", status);
     driver.wait_for(is_change);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(
         &driver,
         "steady.toml is refused: line 1: invalid table header",
@@ -1174,7 +1170,7 @@ fn the_view_follows_steadys_file() {
         .fake
         .delete_index_record("settings_status", "steady.toml");
     driver.wait_for(is_change);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_hides(&driver, "is refused");
     go_to(&mut driver, "after_days");
     assert!(line(&driver, "after_days").contains("11 · Environment"));
@@ -1409,7 +1405,7 @@ fn the_profiles_follow_a_file_that_something_else_writes() {
     // A profile is added, and Steady lists it with its binary.
     steady.write("[profiles.home]\nharness = 'gemini'\n");
     driver.tick_at(2_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(&driver, "home · Gemini CLI, checking…");
     assert_eq!(steady.count(lists), 1, "Steady gets a moment");
     let home = json!({
@@ -1430,13 +1426,13 @@ fn the_profiles_follow_a_file_that_something_else_writes() {
     steady.harnesses.lock().unwrap()[1]["profiles"][0]["configured"] = json!(true);
     steady.write("[profiles.gemini]\nname = 'Mine'\n");
     driver.tick_at(6_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     take_harnesses(&steady, &mut driver, 8_000);
     assert_shows(&driver, "gemini ·");
     steady.harnesses.lock().unwrap()[1]["profiles"][0]["configured"] = json!(false);
     steady.write("");
     driver.tick_at(10_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     take_harnesses(&steady, &mut driver, 12_000);
     assert_shows(&driver, "gemini ·");
 
@@ -1444,7 +1440,7 @@ fn the_profiles_follow_a_file_that_something_else_writes() {
     let before = steady.count(lists);
     steady.write("[archive]\nafter_days = 3\n");
     driver.tick_at(14_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     driver.tick_at(16_000);
     assert_eq!(steady.count(lists), before);
 }
@@ -1513,7 +1509,7 @@ fn a_file_that_cannot_be_read_for_a_moment_is_followed_again() {
     let fake = &steady.fake;
     fake.upsert_index_record("settings_status", "steady.toml", status);
     driver.wait_for(is_change);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(&driver, why);
     assert!(line(&driver, "after_days").contains("3 · Environment"));
     for _ in 0..40 {
@@ -1527,7 +1523,7 @@ fn a_file_that_cannot_be_read_for_a_moment_is_followed_again() {
     driver.tick_at(1_000);
     assert_eq!(steady.count(texts), before);
     driver.tick_at(2_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_eq!(steady.count(texts), before + 1);
 
     // Mended, it shows at once.
@@ -1535,7 +1531,7 @@ fn a_file_that_cannot_be_read_for_a_moment_is_followed_again() {
     steady.write("[archive]\nafter_days = 9\n");
     fake.delete_index_record("settings_status", "steady.toml");
     driver.wait_for(is_change);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_hides(&driver, "can't be read");
     go_to(&mut driver, "after_days");
     assert!(line(&driver, "after_days").contains("9 · Environment"));
@@ -1556,7 +1552,7 @@ fn a_form_with_a_conflict_waits_for_a_file_that_cannot_be_read() {
     assert_shows(&driver, "› 30");
     steady.file.lock().unwrap().unreadable = None;
     driver.tick_at(2_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(&driver, "It says 5 now.");
     steady.expect("[archive]\nafter_days = 30\n");
     driver.key(KeyCode::Enter);
@@ -1660,7 +1656,7 @@ fn an_old_name_beside_something_that_is_no_table_still_shows() {
             .fake
             .delete_index_record("settings_status", "steady.toml");
         driver.wait_for(is_change);
-        driver.wait_for(is_answer);
+        driver.wait_for_response();
         assert!(line(&driver, "after_days").contains("3 · Environment"));
     }
 }
@@ -1711,7 +1707,7 @@ fn a_file_that_is_not_toml_from_the_start_shows_no_defaults() {
         let fake = &steady.fake;
         fake.delete_index_record("settings_status", "steady.toml");
         driver.wait_for(is_change);
-        driver.wait_for(is_answer);
+        driver.wait_for_response();
         assert_hides(driver, "is refused");
     };
     for (tab, name, value) in [
@@ -1764,7 +1760,7 @@ fn a_profile_that_only_steady_knows_of_stays_while_the_file_is_not_toml() {
     // Steady took over `work` before the file broke, and the View has seen neither.
     steady.write("[profiles.work]\nharness = 'claude'\n[worktree\n");
     driver.tick_at(2_500);
-    driver.wait_for(is_answer);
+    driver.wait_for_response();
     assert_shows(&driver, "odd ·");
     go_to(&mut driver, "work ·");
     driver.key(KeyCode::Enter);

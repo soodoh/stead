@@ -1,5 +1,6 @@
 /** What the web UI reads of the Environment index records that have no generated type. */
 import type {
+	ContextUsage,
 	EnvironmentIndexCacheSnapshot,
 	GitStatusRecord,
 	JsonValue,
@@ -27,6 +28,8 @@ export interface ThreadSummary {
 	readonly projectId: string | undefined;
 	/** The seq up to which the Thread has been read, on any Device. */
 	readonly readSeq: number;
+	/** How full the context window of the Thread's own agent is, not a Subagent's. */
+	readonly context: ContextUsage | undefined;
 }
 
 export function threadSummary(
@@ -41,6 +44,7 @@ export function threadSummary(
 		title: nonBlank(fields.title),
 		projectId: nonBlank(fields.project_id),
 		readSeq: typeof fields.read_seq === "number" ? fields.read_seq : 0,
+		context: (fields.context_usage ?? undefined) as ContextUsage | undefined,
 	};
 }
 

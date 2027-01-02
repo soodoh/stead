@@ -692,7 +692,7 @@ fn the_composer_of_the_subagent_view_writes_to_it_via_the_parent() {
     assert_shows(&driver, "Sent to the Thread, to pass on");
     assert_hides(&driver, "Look at the docs too");
     // What is written there stays there.
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     type_text(&mut driver, "And the tests");
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
@@ -717,7 +717,7 @@ fn a_message_via_the_parent_that_steady_refuses_comes_back() {
     press(&mut driver, "i");
     type_text(&mut driver, "Again, please");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "› Again, please");
 }
 

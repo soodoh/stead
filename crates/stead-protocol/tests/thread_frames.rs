@@ -19,8 +19,8 @@ use stead_protocol::request::{
 };
 use stead_protocol::thread::{
     AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
-    ModelOption, ModelOptionChoice, ModelOptionValue, QueuedMessage, RunId, Thread, ThreadOptions,
-    ThreadParent, ThreadQueue, ThreadState, UsageLimitResume, WorkspaceStrategy,
+    ContextUsage, ModelOption, ModelOptionChoice, ModelOptionValue, QueuedMessage, RunId, Thread,
+    ThreadOptions, ThreadParent, ThreadQueue, ThreadState, UsageLimitResume, WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
     ApprovalOptionId, ChoiceId, ContentRef, HarnessRequestId, ImageDimensions, ItemId,
@@ -1197,6 +1197,24 @@ fn usage_limit_resume_requests_responses_and_state_match_the_wire() {
         }),
     );
     assert_golden(UsageLimitResume::Refused, json!({ "type": "refused" }));
+}
+
+#[test]
+fn context_usage_matches_the_wire() {
+    assert_golden(
+        ContextUsage {
+            used_tokens: 53_000,
+            window_tokens: Some(200_000),
+        },
+        json!({ "used_tokens": 53_000, "window_tokens": 200_000 }),
+    );
+    assert_golden(
+        ContextUsage {
+            used_tokens: 53_000,
+            window_tokens: None,
+        },
+        json!({ "used_tokens": 53_000 }),
+    );
 }
 
 #[test]
