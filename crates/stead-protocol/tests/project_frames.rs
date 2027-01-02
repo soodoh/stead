@@ -1,6 +1,6 @@
 //! Golden JSON for the Project requests: `project_list`, `project_resolve`, `project_add`,
 //! `project_clone`, `project_rename`, `project_move`, `project_remove`, `project_delete`,
-//! `project_trust` and `project_set_trust`, with their responses and errors.
+//! `project_trust`, `project_set_trust` and `directory_suggest`, with their responses and errors.
 
 use std::fmt::Debug;
 
@@ -360,4 +360,35 @@ fn a_refused_project_request_says_why() {
     ] {
         assert_golden(code, json!(name));
     }
+}
+
+#[test]
+fn directory_suggest_serializes_in_wire_shape() {
+    assert_golden(
+        RequestBody::DirectorySuggest {
+            query: None,
+            limit: None,
+        },
+        json!({ "type": "directory_suggest" }),
+    );
+    assert_golden(
+        RequestBody::DirectorySuggest {
+            query: Some("stead".to_owned()),
+            limit: Some(20),
+        },
+        json!({ "type": "directory_suggest", "query": "stead", "limit": 20 }),
+    );
+    assert!(
+        !RequestBody::DirectorySuggest {
+            query: None,
+            limit: None,
+        }
+        .mutates()
+    );
+    assert_golden(
+        ResponseBody::DirectorySuggestions {
+            directories: vec!["/work/stead".to_owned()],
+        },
+        json!({ "type": "directory_suggestions", "directories": ["/work/stead"] }),
+    );
 }

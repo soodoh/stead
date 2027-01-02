@@ -70,6 +70,12 @@ pub const DEFAULT_FILE_SEARCH_LIMIT: u32 = 50;
 /// Hard upper bound on matches returned by [`RequestBody::FileSearch`].
 pub const MAX_FILE_SEARCH_LIMIT: u32 = 200;
 
+/// Default maximum number of directories returned by [`RequestBody::DirectorySuggest`].
+pub const DEFAULT_DIRECTORY_SUGGEST_LIMIT: u32 = 50;
+
+/// Hard upper bound on directories returned by [`RequestBody::DirectorySuggest`].
+pub const MAX_DIRECTORY_SUGGEST_LIMIT: u32 = 200;
+
 /// A request from the client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -281,6 +287,20 @@ pub enum RequestBody {
         query: String,
         /// Maximum number of matches to return. Defaults to [`DEFAULT_FILE_SEARCH_LIMIT`] and is
         /// capped at [`MAX_FILE_SEARCH_LIMIT`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Suggests git repositories that zoxide knows on this Environment and that aren't Projects
+    /// yet, checking each with the `.git`-directory rule of Project root discovery. Without a
+    /// `zoxide` on Steady's PATH there are none. Steady answers
+    /// [`ResponseBody::DirectorySuggestions`].
+    DirectorySuggest {
+        /// Matched against each repository's path, ignoring case. Without it, every repository
+        /// matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        /// Maximum number of directories to return. Defaults to
+        /// [`DEFAULT_DIRECTORY_SUGGEST_LIMIT`] and is capped at [`MAX_DIRECTORY_SUGGEST_LIMIT`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
@@ -1077,6 +1097,7 @@ impl RequestBody {
             | Self::ThreadList
             | Self::ThreadSearch { .. }
             | Self::FileSearch { .. }
+            | Self::DirectorySuggest { .. }
             | Self::ThreadDiff { .. }
             | Self::SettingsSchema
             | Self::SettingsText
@@ -1656,6 +1677,11 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<bool>"))]
         truncated: bool,
+    },
+    /// The answer to [`RequestBody::DirectorySuggest`].
+    DirectorySuggestions {
+        /// Canonical paths of the repositories, best match first and otherwise in zoxide's order.
+        directories: Vec<String>,
     },
     /// The answer to [`RequestBody::ThreadSend`], [`RequestBody::ThreadInterruptAndSend`] and
     /// [`RequestBody::ThreadQueueSendNow`].
