@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::hyperlink::{self, Link};
 use super::{ACCENT, GUTTER, filter_bar, gutter, spread, usage, width_of};
-use crate::app::outline::{Group, Hint, Outline, Part, Row, Sheet, Target};
+use crate::app::outline::{Group, Hint, Outline, Part, Row, Sheet, Target, with_after};
 use crate::text::{one_line, truncate, truncate_start, wrap};
 
 /// How far a row is set in from its group's line.
@@ -17,6 +17,9 @@ const INDENT: u16 = 2;
 
 /// The column that a row's title starts in.
 const TITLE: u16 = GUTTER + INDENT + GUTTER;
+
+/// The columns that a title keeps at least, before more than a row's `right` is left out.
+const LEAST_TITLE: usize = 6;
 
 /// A line of a page, its links, and what a click on it is on.
 #[derive(Default)]
@@ -120,12 +123,9 @@ impl SheetAreas {
 /// The row's whole line and its detail, in `width` columns.
 fn sheet_lines(sheet: &Sheet, width: u16) -> Vec<Shown> {
     let Row {
-        title,
-        right,
-        detail,
-        url,
-        ..
+        title, detail, url, ..
     } = &sheet.row;
+    let right = sheet.row.whole_right();
     let mut lines = Vec::new();
     let dim = sheet.row.dim;
     for (at, mut shown) in wrapped(&one_line(title), GUTTER, width)
@@ -150,7 +150,7 @@ fn sheet_lines(sheet: &Sheet, width: u16) -> Vec<Shown> {
     };
     if !right.is_empty() {
         lines.extend(
-            wrapped(&one_line(right), GUTTER, width)
+            wrapped(&one_line(&right), GUTTER, width)
                 .into_iter()
                 .map(dimmed),
         );
@@ -435,10 +435,19 @@ fn title(row: &Row, is_selected: bool, width: u16) -> Shown {
     let (text, right) = (one_line(&row.title), one_line(&row.right));
     let indent = if row.nested { INDENT * 2 } else { INDENT };
     let start = usize::from(TITLE - INDENT + indent);
-    // The title keeps as much as it needs of the left half. The end of the right side says the
-    // most, such as where a setting comes from.
-    let kept = (start + text.width()).min(usize::from(width) / 2);
-    let right = truncate_start(&right, usize::from(width).saturating_sub(kept + 2));
+    let (text, right) = match &row.after_right {
+        // The title keeps as much as it needs of the left half. The end of the right side says
+        // the most, such as where a setting comes from.
+        None => {
+            let kept = (start + text.width()).min(usize::from(width) / 2);
+            let room = usize::from(width).saturating_sub(kept + 2);
+            (text, truncate_start(&right, room))
+        }
+        Some(after) => {
+            let room = usize::from(width).saturating_sub(start + 2);
+            keeping_right(&text, &right, after, room)
+        }
+    };
     let right_links = hyperlink::in_line(&right);
     let right = format!(" {right} ").dim();
     // It also gets what the right side leaves.
@@ -463,6 +472,22 @@ fn title(row: &Row, is_selected: bool, width: u16) -> Shown {
         links,
         part: None,
     }
+}
+
+/// The title and the right side of a row that [keeps its right side](Row::after_right), which
+/// have `room` columns together.
+fn keeping_right(title: &str, right: &str, after: &[String], room: usize) -> (String, String) {
+    let least = title.width().min(LEAST_TITLE);
+    let fits = |right: &String| right.width() + least <= room;
+    let whole = (0..after.len()).map(|from| with_after(right, &after[from..]));
+    let right = whole
+        .into_iter()
+        .find(fits)
+        .unwrap_or_else(|| right.to_owned());
+    // Only a right side that is wider than the line is cut.
+    let right = truncate_start(&right, room);
+    let title = truncate_start(title, room.saturating_sub(right.width()));
+    (title, right)
 }
 
 /// The keys that act on what is selected and then those of the whole page, on as many lines as

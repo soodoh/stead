@@ -175,6 +175,11 @@ pub struct Row {
     pub title: String,
     /// What the line has at its right.
     pub right: String,
+    /// What gives way on a line without room for all of it. Without this, `right` is cut at its
+    /// start. With it, `right` is what matters most and stays whole, and the title is cut at its
+    /// start, so that its end, which tells it from others, stays. These follow `right`, and are
+    /// left out, the first of them first, where the title has no room to tell anything.
+    pub after_right: Option<Vec<String>>,
     /// What shows under it while it is selected.
     pub detail: Vec<String>,
     /// Its web address, which its title links to and a key opens.
@@ -190,6 +195,19 @@ pub struct Row {
     pub nested: bool,
     /// Whether it is dimmed, as what it says may no longer be so.
     pub dim: bool,
+}
+
+impl Row {
+    /// Everything for the right side.
+    pub(crate) fn whole_right(&self) -> String {
+        with_after(&self.right, self.after_right.as_deref().unwrap_or_default())
+    }
+}
+
+/// `right` and what [follows it](Row::after_right), with a dot between.
+pub(crate) fn with_after(right: &str, after: &[String]) -> String {
+    let parts = std::iter::once(right).chain(after.iter().map(String::as_str));
+    parts.collect::<Vec<_>>().join(" · ")
 }
 
 /// A key, and what it does.

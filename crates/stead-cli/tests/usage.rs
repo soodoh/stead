@@ -1114,3 +1114,75 @@ fn the_quota_tab_looks_right_at_each_size() {
     });
     assert_eq!(asked(&steady), []);
 }
+
+/// A Steady whose accounts have Steady's own names for them, which are long and differ at their
+/// ends, and windows as Claude names them.
+fn a_steady_with_long_accounts() -> FakeSteady {
+    let steady = a_steady_that_reports(a_report());
+    let today = Some("2026-12-24T14:15:00.000Z");
+    let home = quota("claude:/home/dev/.claude", &[], &[("five_hour", 62, today)]);
+    steady.upsert_index_record("quota", "claude:/home/dev/.claude", home);
+    let later = Some("2026-12-27T19:00:00.000Z");
+    let windows = [("seven_day", 91, later)];
+    let work = quota("claude:/home/dev/.claude-work", &[], &windows);
+    steady.upsert_index_record("quota", "claude:/home/dev/.claude-work", work);
+    let mut old = quota(
+        "claude:/home/dev/.claude-old",
+        &[],
+        &[("five_hour", 20, today)],
+    );
+    old["updated_at"] = json!("2026-12-24T11:45:00.000Z");
+    steady.upsert_index_record("quota", "claude:/home/dev/.claude-old", old);
+    steady
+}
+
+#[test]
+fn a_long_account_gives_way_to_its_window_and_figure() {
+    let mut driver = open_quota(&a_steady_with_long_accounts());
+    for size in SIZES {
+        driver.resize(size);
+        // Each row's window and figure, whole, and the end of its account.
+        for (reading, account) in [
+            ("seven_day 9% left", ".claude-work"),
+            ("five_hour 38% left", ".claude "),
+            ("five_hour 80% left", "-old"),
+        ] {
+            let line = line_with(&driver, reading);
+            let name = account.trim_end();
+            let end = &name[name.len() - 4..];
+            assert!(line.contains(end), "{size:?}: {line}");
+        }
+        // The stale one keeps its age too.
+        let stale = line_with(&driver, "five_hour 80% left");
+        assert!(stale.contains("15m old"), "{size:?}: {stale}");
+    }
+}
+
+#[test]
+fn an_accounts_whole_name_is_in_its_detail_and_sheet() {
+    let mut driver = open_quota(&a_steady_with_long_accounts());
+    for size in [SIZES[0], SIZES[1]] {
+        driver.resize(size);
+        assert_shows(&driver, "claude:/home/dev/.claude-work");
+    }
+    driver.resize(SIZES[2]);
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "claude:/home/dev/.claude-work");
+    assert_shows(&driver, "seven_day 9% left · in 79h 00m");
+}
+
+#[test]
+fn a_windows_figure_is_never_split_in_the_detail() {
+    let steady = a_steady_that_reports(a_report());
+    let names = ["five_hour", "seven_day", "seven_day_oauth_apps"];
+    let windows = names.map(|name| (name, 0, None));
+    steady.upsert_index_record("quota", "work", quota("work", &[], &windows));
+    let mut driver = open_quota(&steady);
+    for size in [SIZES[0], SIZES[1]] {
+        driver.resize(size);
+        for name in names {
+            let line = line_with(&driver, &format!("{name}  "));
+            assert!(line.contains("100% left"), "{size:?}: {line}");
+        }
+    }
+}

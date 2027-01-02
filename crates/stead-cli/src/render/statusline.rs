@@ -5,11 +5,14 @@
 
 use std::collections::BTreeMap;
 
+use std::cmp::Ordering;
+
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use stead_protocol::Timestamp;
 use stead_protocol::quota::{QuotaRecord, QuotaSource, QuotaWindow};
 use stead_protocol::thread::{AccessLevel, ModelOption, ModelOptionValue};
 use stead_protocol::thread_log::ItemKind;
@@ -493,31 +496,31 @@ pub(crate) fn is_measured(window: &QuotaWindow) -> bool {
     window.limit.is_finite() && window.limit > 0.0 && window.used.is_finite()
 }
 
-/// How much of a [valid](tightest_window) window is used, in whole percent.
-pub(crate) fn used_percent(window: &QuotaWindow) -> u32 {
-    let ratio = (window.used / window.limit).clamp(0.0, 1.0);
-    (ratio * 100.0).round() as u32
+/// The share of a [measured](is_measured) window that is used.
+fn used_ratio(window: &QuotaWindow) -> f64 {
+    (window.used / window.limit).clamp(0.0, 1.0)
 }
 
-/// Returns the tightest valid quota window (highest `used / limit`, tie-breaking by earliest reset).
+/// How much of a [measured](is_measured) window is used, in whole percent.
+pub(crate) fn used_percent(window: &QuotaWindow) -> u32 {
+    (used_ratio(window) * 100.0).round() as u32
+}
+
+/// Which of two [measured](is_measured) windows is the tighter: the one with more of it used, or
+/// else the one that resets sooner.
+pub(crate) fn by_tightness(a: &QuotaWindow, b: &QuotaWindow) -> Ordering {
+    let never = |window: &QuotaWindow| window.resets_at.map_or(i64::MAX, Timestamp::unix_millis);
+    let more_used = used_ratio(a).total_cmp(&used_ratio(b));
+    more_used.then_with(|| never(b).cmp(&never(a)))
+}
+
+/// Returns the [tightest](by_tightness) valid quota window, or else the first of them.
 pub fn tightest_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
     windows
         .iter()
         .filter(|w| is_measured(w))
         .enumerate()
-        .max_by(|(idx_a, a), (idx_b, b)| {
-            let ratio_a = (a.used / a.limit).clamp(0.0, 1.0);
-            let ratio_b = (b.used / b.limit).clamp(0.0, 1.0);
-            ratio_a
-                .total_cmp(&ratio_b)
-                .then_with(|| match (a.resets_at, b.resets_at) {
-                    (Some(ra), Some(rb)) => rb.cmp(&ra),
-                    (Some(_), None) => std::cmp::Ordering::Greater,
-                    (None, Some(_)) => std::cmp::Ordering::Less,
-                    (None, None) => std::cmp::Ordering::Equal,
-                })
-                .then_with(|| idx_b.cmp(idx_a))
-        })
+        .max_by(|(idx_a, a), (idx_b, b)| by_tightness(a, b).then_with(|| idx_b.cmp(idx_a)))
         .map(|(_, window)| window)
 }
 
@@ -666,7 +669,11 @@ impl<'a> OwnedStatusline<'a> {
 
 pub(crate) fn owned_from_view<'a>(view: &'a ViewState<'a>) -> Option<OwnedStatusline<'a>> {
     let (id, record) = view.open_thread_record()?;
-    let quota = view.quota_of_profile(&record.profile);
+    let quota = view
+        .settings
+        .profile_billing_account(&record.profile)
+        .and_then(|account| view.index.quota_for_account(account))
+        .or_else(|| view.index.quota_for_profile(&record.profile));
     let (context_used, context_window) = latest_context_usage(view);
     let git = view.index.git_status(id).map(statusline_git);
     let environment = view.environment.to_string();

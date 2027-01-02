@@ -34,7 +34,9 @@ use crate::app::{Activity, App, ConnectionState, Effect, Focus, ThreadRecord, Vi
 use crate::config::{Edit, ProjectKey, UsageFigure, View};
 use crate::keymap::{Action, Context};
 use crate::render::age;
-use crate::render::statusline::{is_measured, quota_source_icon, tightest_window, used_percent};
+use crate::render::statusline::{
+    by_tightness, is_measured, quota_source_icon, tightest_window, used_percent,
+};
 use crate::text::{duration, one_line};
 
 /// What the fold of the billing accounts is kept under.
@@ -44,7 +46,7 @@ const ACCOUNTS: &str = "quota.accounts";
 const WAITING: &str = "waiting:";
 
 /// How many cells the bar of a window has.
-const WINDOW_BAR: u32 = 16;
+const WINDOW_BAR: u32 = 12;
 
 /// The name of the range filter in the client state.
 const RANGE: &str = "range";
@@ -487,14 +489,6 @@ impl ViewState<'_> {
 }
 
 impl ViewState<'_> {
-    /// The quota of the account that `profile` bills to, if Steady has any.
-    pub(crate) fn quota_of_profile(&self, profile: &str) -> Option<&QuotaRecord> {
-        let account = self.settings.profile_billing_account(profile);
-        account
-            .and_then(|account| self.index.quota_for_account(account))
-            .or_else(|| self.index.quota_for_profile(profile))
-    }
-
     /// Whether the Quota tab, if it shows, shows something else from `now` on: an age, the time
     /// to a reset, or that a reading is stale.
     pub(crate) fn quota_changes(&self, now: Timestamp) -> bool {
@@ -509,7 +503,7 @@ impl ViewState<'_> {
         let search = self.filters(PageTab::Quota).text.to_lowercase();
         let matches = |text: &str| text.to_lowercase().contains(&search);
         let mut accounts: Vec<&QuotaRecord> = self.index.quotas().collect();
-        accounts.sort_by(|a, b| by_tightness(a, b).then_with(|| a.account.cmp(&b.account)));
+        accounts.sort_by(|a, b| tighter_first(a, b).then_with(|| a.account.cmp(&b.account)));
         let waiting: Vec<_> = self
             .index
             .threads_of(&ProjectKey::All)
@@ -522,7 +516,12 @@ impl ViewState<'_> {
             let threads: Vec<Row> = waiting
                 .iter()
                 .filter(|(_, it)| {
-                    let billed = self.quota_of_profile(&it.profile);
+                    // What the records say is newer than any list of the Harnesses.
+                    let listed = || {
+                        let account = self.settings.profile_billing_account(&it.profile)?;
+                        self.index.quota_for_account(account)
+                    };
+                    let billed = self.index.quota_for_profile(&it.profile).or_else(listed);
                     billed.is_some_and(|billed| billed.account == record.account)
                 })
                 .filter(|(_, it)| account_matches || matches(it.name()))
@@ -553,23 +552,21 @@ impl ViewState<'_> {
     fn account_row(&self, record: &QuotaRecord) -> Row {
         let is_stale = record.stale || self.is_outdated(record);
         let age = age(Some(record.updated_at), self.now);
-        let mut right = match tightest_window(&record.windows) {
+        // The window and its figure stay on the line. The reset goes first where it is narrow.
+        let mut after_right = Vec::new();
+        let right = match tightest_window(&record.windows) {
             Some(window) => {
-                let mut right = format!("{} {}", one_line(&window.name), self.figure(window));
-                if let Some(resets_at) = window.resets_at {
-                    right = format!("{right} · {}", self.time_to(resets_at));
-                }
-                right
+                after_right.extend(window.resets_at.map(|resets_at| self.time_to(resets_at)));
+                format!("{} {}", one_line(&window.name), self.figure(window))
             }
             None => "no windows".to_owned(),
         };
         if is_stale {
             // Read within the last minute, there is no age to tell.
-            let old = match age.as_str() {
+            after_right.push(match age.as_str() {
                 "now" => "stale".to_owned(),
                 age => format!("{age} old"),
-            };
-            right = format!("{right} · {old}");
+            });
         }
         let widest = record.windows.iter().map(|it| one_line(&it.name).len());
         let widest = widest.max().unwrap_or(0);
@@ -581,7 +578,8 @@ impl ViewState<'_> {
                 let full = "█".repeat(cells as usize);
                 let empty = "░".repeat((WINDOW_BAR - cells) as usize);
                 let figure = self.figure(window);
-                detail.push(format!("{name:<widest$}  {full}{empty}  {figure}"));
+                // The bar comes last: where the line wraps, the figure stays whole.
+                detail.push(format!("{name:<widest$}  {figure:>9}  {full}{empty}"));
             } else {
                 detail.push(format!("{name:<widest$}  unknown"));
             }
@@ -590,6 +588,8 @@ impl ViewState<'_> {
                 None => "reset unknown".to_owned(),
             });
         }
+        // The line may have only its end.
+        detail.push(format!("Account: {}", one_line(&record.account)));
         detail.push(format!("Source: {}", source_name(&record.source)));
         let stale = if is_stale { " (stale)" } else { "" };
         detail.push(format!("Age: {age}{stale}"));
@@ -603,6 +603,7 @@ impl ViewState<'_> {
             mark: Span::raw(quota_source_icon(&self.loaded.config, &record.source)),
             title: one_line(&record.account),
             right,
+            after_right: Some(after_right),
             detail,
             dim: is_stale,
             ..Row::default()
@@ -765,20 +766,12 @@ impl App {
     }
 }
 
-/// The account with the least left in its tightest window comes first, then the one whose window
-/// resets sooner. One without any window that says comes last.
-fn by_tightness(a: &QuotaRecord, b: &QuotaRecord) -> Ordering {
-    let tightest = |record: &QuotaRecord| {
-        tightest_window(&record.windows).map(|window| {
-            let used = (window.used / window.limit).clamp(0.0, 1.0);
-            (used, window.resets_at)
-        })
-    };
-    match (tightest(a), tightest(b)) {
-        (Some((a, a_resets)), Some((b, b_resets))) => b.total_cmp(&a).then_with(|| {
-            let never = |at: Option<Timestamp>| at.map_or(i64::MAX, Timestamp::unix_millis);
-            never(a_resets).cmp(&never(b_resets))
-        }),
+/// The account with the [tightest](by_tightness) window comes first, and one without any window
+/// that says how much is used comes last.
+fn tighter_first(a: &QuotaRecord, b: &QuotaRecord) -> Ordering {
+    let (a, b) = (tightest_window(&a.windows), tightest_window(&b.windows));
+    match (a, b) {
+        (Some(a), Some(b)) => by_tightness(b, a),
         (a, b) => b.is_some().cmp(&a.is_some()),
     }
 }
