@@ -14,14 +14,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::diagnostics::{describe_holder_socket, describe_pid};
-use common::{Home, PATIENCE, build, next_event, outcome, wait_for, write_script};
+use common::{Home, PATIENCE, build, next_event, outcome, wait_for, wait_for_or, write_script};
 use serde_json::json;
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
@@ -1934,6 +1934,87 @@ fn holders_that_a_crash_left_without_a_terminal_are_ended_on_recovery() {
     steady.terminals().close(&kept.id).unwrap();
 }
 
+/// Registers a holder that no Terminal uses and stands in for it. It answers its nth connection
+/// with `answers[n]`, and has ended by the connection after the last of them. Returns how many
+/// connections it has taken.
+fn leave_stand_in_holder(
+    home: &Home,
+    id: &str,
+    answers: Vec<HolderMessage>,
+) -> (HolderId, Arc<AtomicUsize>) {
+    let id = HolderId::new(id).unwrap();
+    let paths = HolderPaths::from_dirs(&home.paths().runtime, &home.paths().state, &id);
+    fs::create_dir_all(paths.socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let row = Holder {
+        id: id.clone(),
+        kind: HolderKind::Pty,
+        owner: HolderOwner::Terminal(TerminalId::new("01TERM000000000000000GONE0")),
+        paths: paths.clone(),
+        pid: None,
+        protocol_version: Some(PROTOCOL_VERSION),
+        state: HolderState::Running,
+        cursor: 0,
+    };
+    open_database(home)
+        .write(move |tx| holders::insert(tx, &row))
+        .unwrap();
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let taken = Arc::clone(&connections);
+    thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            taken.fetch_add(1, Ordering::SeqCst);
+            // The `Hello`.
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            stream
+                .write_all(&holder_protocol::encode(&answer).unwrap())
+                .unwrap();
+        }
+        let last = listener.accept().unwrap();
+        fs::remove_file(&paths.socket).unwrap();
+        drop((listener, last));
+    });
+    (id, connections)
+}
+
+#[test]
+fn a_holder_that_cannot_be_stopped_is_tried_again_unless_it_rejects_steady() {
+    let home = Home::new();
+    // It makes the database that the holders are registered in.
+    drop(home.start(steady_options(&home)));
+    let rejected = HolderMessage::Rejected {
+        protocol_version: PROTOCOL_VERSION + 1,
+        reason: "unsupported protocol version".to_owned(),
+    };
+    // Twice, so that a retry of the rejecting one would have come before its second retry.
+    let (rejecting, rejecting_connections) = leave_stand_in_holder(
+        &home,
+        "01HOLD00000000000REJECTING",
+        vec![rejected.clone(), rejected],
+    );
+    // `LinkQueued` is no answer to a `Hello`, so each of these connections fails.
+    let (failing, _) = leave_stand_in_holder(
+        &home,
+        "01HOLD000000000000FAILING0",
+        vec![HolderMessage::LinkQueued, HolderMessage::LinkQueued],
+    );
+
+    let _steady = home.start(steady_options(&home));
+
+    let holder = |id: &HolderId| {
+        open_database(&home)
+            .read(|connection| holders::get(connection, id))
+            .unwrap()
+    };
+    wait_for("the failing holder's row to go", || {
+        holder(&failing).is_none().then_some(())
+    });
+    assert_eq!(rejecting_connections.load(Ordering::SeqCst), 1);
+    assert!(holder(&rejecting).is_some());
+}
+
 #[test]
 fn a_terminal_whose_holder_steady_can_speak_to_again_is_attachable_again() {
     let home = Home::new();
@@ -2236,9 +2317,17 @@ fn a_terminal_whose_project_is_deleted_while_it_starts_leaves_nothing_behind() {
             let _ = spawning.join().unwrap();
         });
     }
-    wait_for("every holder to end", || {
-        (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(())
-    });
+    wait_for_or(
+        || (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(()),
+        || {
+            let rows = open_database(&home).read(holders::abandoned_by_terminals);
+            format!(
+                "every holder to end never came; sockets: {:?}; spools: {:?}; rows: {rows:?}",
+                home.holder_sockets(),
+                home.spools(),
+            )
+        },
+    );
     wait_for("their rows to go", || {
         let left = open_database(&home).read(holders::abandoned_by_terminals);
         left.unwrap().is_empty().then_some(())
