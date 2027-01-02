@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, on_profile};
 use common::diagnostics::WaitForNoProcess;
+use common::index;
 use common::{Home, outcome, wait_for};
 use serde_json::Value;
 use stead_client::Client;
@@ -20,8 +21,8 @@ use stead_fake_harness::{Action, Scenario, TurnResultSpec, TurnSpec};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadState, UsageLimitResume};
-use stead_protocol::thread_log::{ItemKind, MessageSender, SteadReasonKind, TurnOutcome};
+use stead_protocol::thread::{ThreadState, UsageLimitResume};
+use stead_protocol::thread_log::{ItemKind, MessageSender, SteadReasonKind, ThreadId, TurnOutcome};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -63,39 +64,17 @@ fn unix_secs(ts: Timestamp) -> i64 {
     ts.unix_millis() / 1000
 }
 
-fn thread_index_record(
-    client: &Client,
-    index_sub: SubscriptionId,
-    thread_id: &str,
-) -> Option<Value> {
-    client
-        .environment_index(index_sub)
-        .and_then(|(_, records)| records.get(THREAD_RECORD_KIND, thread_id).cloned())
-}
-
+#[track_caller]
 fn wait_for_index(
     client: &Client,
     index_sub: SubscriptionId,
-    thread_id: &str,
+    thread_id: &ThreadId,
     what: &str,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = std::time::Instant::now() + common::PATIENCE;
-    let mut last = None;
-    loop {
-        while client.events().try_recv().is_ok() {}
-        if let Some(record) = thread_index_record(client, index_sub, thread_id) {
-            if predicate(&record) {
-                return record;
-            }
-            last = Some(record);
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what} never came (last = {last:#?})"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    index::wait_for_thread_record(client, index_sub, thread_id, what, |record| {
+        predicate(record).then(|| record.clone())
+    })
 }
 
 fn usage_limit_turn(limit: Option<&str>, resets_at_secs: Option<i64>) -> TurnSpec {
@@ -132,7 +111,7 @@ fn usage_limit_pauses_thread_and_resume_now_is_never_retried() {
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "waiting_for_reset",
         |r| r["state"] == "waiting_for_reset",
     );
@@ -161,7 +140,7 @@ fn usage_limit_pauses_thread_and_resume_now_is_never_retried() {
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "waiting_for_reset after resume_now",
         |r| r["state"] == "waiting_for_reset" && r.get("resets_at").is_none(),
     );
@@ -219,7 +198,7 @@ fn resume_at_reset_survives_restart_fires_at_reset_and_emits_resumed_at_reset_on
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "waiting_for_reset",
         |r| r["state"] == "waiting_for_reset",
     );
@@ -236,7 +215,7 @@ fn resume_at_reset_survives_restart_fires_at_reset_and_emits_resumed_at_reset_on
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "scheduled resume",
         |r| r.get("usage_limit_resume").is_some(),
     );
@@ -259,7 +238,7 @@ fn resume_at_reset_survives_restart_fires_at_reset_and_emits_resumed_at_reset_on
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread_id.as_str(),
+        &thread_id,
         "scheduled after restart",
         |r| r["state"] == "waiting_for_reset" && r.get("usage_limit_resume").is_some(),
     );
@@ -292,7 +271,7 @@ fn resume_at_reset_survives_restart_fires_at_reset_and_emits_resumed_at_reset_on
     wait_for_index(
         &thread.client,
         index_sub,
-        thread_id.as_str(),
+        &thread_id,
         "idle after resumed turn",
         |r| r["state"] == "idle" && r.get("usage_limit_resume").is_none(),
     );
@@ -345,7 +324,7 @@ fn scheduled_resume_waits_for_new_future_reset_time_silently() {
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "rescheduled to new future reset",
         |r| {
             r["state"] == "waiting_for_reset"
@@ -432,7 +411,7 @@ fn fixed_retry_schedule_2_5_15_minutes_survives_restart_stays_silent_and_exhaust
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "retry 1 (+2m)",
         |r| {
             r.get("usage_limit_resume")
@@ -453,7 +432,7 @@ fn fixed_retry_schedule_2_5_15_minutes_survives_restart_stays_silent_and_exhaust
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "retry 2 (+5m)",
         |r| {
             r.get("usage_limit_resume")
@@ -478,7 +457,7 @@ fn fixed_retry_schedule_2_5_15_minutes_survives_restart_stays_silent_and_exhaust
     wait_for_index(
         &thread.client,
         index_sub,
-        thread_id.as_str(),
+        &thread_id,
         "retry 2 persisted across restart",
         |r| {
             r["state"] == "waiting_for_reset"
@@ -498,7 +477,7 @@ fn fixed_retry_schedule_2_5_15_minutes_survives_restart_stays_silent_and_exhaust
     wait_for_index(
         &thread.client,
         index_sub,
-        thread_id.as_str(),
+        &thread_id,
         "retry 3 (+15m)",
         |r| {
             r.get("usage_limit_resume")
@@ -517,7 +496,7 @@ fn fixed_retry_schedule_2_5_15_minutes_survives_restart_stays_silent_and_exhaust
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread_id.as_str(),
+        &thread_id,
         "resume refused after exhausting retries",
         |r| {
             r["state"] == "waiting_for_reset"
@@ -585,7 +564,7 @@ fn retry_succeeding_emits_resumed_at_reset_once_and_non_limit_error_fails_withou
         wait_for_index(
             &thread.client,
             index_sub,
-            thread.thread_id.as_str(),
+            &thread.thread_id,
             "retry 1 scheduled",
             |r| {
                 r.get("usage_limit_resume")
@@ -653,7 +632,7 @@ fn retry_succeeding_emits_resumed_at_reset_once_and_non_limit_error_fails_withou
         wait_for_index(
             &thread.client,
             index_sub,
-            thread.thread_id.as_str(),
+            &thread.thread_id,
             "idle after non-limit error",
             |r| r["state"] == "idle" && r.get("usage_limit_resume").is_none(),
         );
@@ -707,7 +686,7 @@ fn setup_pending_retry(
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "retry 1 scheduled",
         |r| {
             matches!(
@@ -738,7 +717,7 @@ fn stop_cancels_remaining_retries() {
     let record = wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "schedule cleared after stop",
         |r| r["state"] == "waiting_for_reset" && r.get("usage_limit_resume").is_none(),
     );
@@ -767,7 +746,7 @@ fn new_message_cancels_remaining_retries() {
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "idle after new message",
         |r| r["state"] == "idle" && r.get("usage_limit_resume").is_none(),
     );
@@ -803,7 +782,7 @@ fn resume_now_cancels_remaining_retries() {
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "waiting_for_reset with no schedule",
         |r| r["state"] == "waiting_for_reset" && r.get("usage_limit_resume").is_none(),
     );
@@ -842,7 +821,7 @@ fn profile_switch_cancels_remaining_retries_and_leaves_waiting_for_reset() {
     wait_for_index(
         &thread.client,
         index_sub,
-        thread.thread_id.as_str(),
+        &thread.thread_id,
         "idle after profile switch",
         |r| {
             r["profile"] == "alt"
@@ -915,7 +894,7 @@ fn cancelling_in_flight_scheduled_resume_probe_with_new_message_and_profile_swit
         wait_for_index(
             &thread.client,
             index_sub,
-            thread.thread_id.as_str(),
+            &thread.thread_id,
             "idle after in-flight cancel by new message",
             |r| r["state"] == "idle" && r.get("usage_limit_resume").is_none(),
         );
@@ -968,7 +947,7 @@ fn cancelling_in_flight_scheduled_resume_probe_with_new_message_and_profile_swit
         wait_for_index(
             &thread.client,
             index_sub,
-            thread.thread_id.as_str(),
+            &thread.thread_id,
             "switched to alt cleanly",
             |r| {
                 r["profile"] == "alt"

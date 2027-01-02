@@ -68,6 +68,10 @@ pub(crate) struct ThreadRecord {
     pub(crate) state: Activity,
     /// Its live Background work report, beside its state.
     pub(crate) background_work: BackgroundWorkReport,
+    /// Set while changed settings of its Harness profile wait for its Background work.
+    pub(crate) pending_profile_settings: bool,
+    /// The Harness profile that it switches to once its Background work finishes.
+    pub(crate) pending_profile_switch: Option<String>,
     /// The key of its `project` record.
     pub(crate) project_id: Option<String>,
     /// The Thread that started it, or that it was forked from.
@@ -121,6 +125,8 @@ impl Default for ThreadRecord {
             plan_mode: false,
             state: Activity::default(),
             background_work: BackgroundWorkReport::default(),
+            pending_profile_settings: false,
+            pending_profile_switch: None,
             project_id: None,
             parent_id: None,
             pinned: false,
@@ -158,6 +164,11 @@ impl ThreadRecord {
             _ if self.empty => "New thread",
             _ => "Untitled thread",
         }
+    }
+
+    /// Whether the live capabilities name this one.
+    pub(crate) fn lists_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|it| it == capability)
     }
 
     /// Whether it has unsent text or Attachments, or no message yet.

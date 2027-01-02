@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
+use common::index;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for};
 use rusqlite::Connection;
@@ -757,14 +758,12 @@ fn a_note_rides_along_with_usage_limit_resumes_and_handoff_without_duplication()
         let (index_client, _) = home.connect();
         let index_sub = index_client.subscribe_environment_index();
         home.advance_clock(Duration::from_secs(65));
-        wait_for(
+        index::wait_for_thread_record(
+            &index_client,
+            index_sub,
+            &thread.thread_id,
             "first scheduled probe refused and retry 1 scheduled",
-            || {
-                while index_client.events().try_recv().is_ok() {}
-                let (_, records) = index_client.environment_index(index_sub)?;
-                let rec = records.get(THREAD_RECORD_KIND, thread.thread_id.as_str())?;
-                (rec["usage_limit_resume"]["retry"] == 1).then_some(())
-            },
+            |rec| (rec["usage_limit_resume"]["retry"] == 1).then_some(()),
         );
         // Advance past the first 2-minute retry backoff: retry fires and succeeds.
         home.advance_clock(Duration::from_secs(125));

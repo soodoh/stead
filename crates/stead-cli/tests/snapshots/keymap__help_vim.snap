@@ -16,6 +16,7 @@ C-Space s               Pick a Project
 A-B, C-Space b          Show or hide the sidebar
 C-Space o               Thread options
 C-Space F               Pick a file to edit
+C-Space g               List what runs, to stop it
 F1, C-Space ?           Show the keys
 C-Space C-Space         Send the prefix key itself
 C-Space d               Quit; Steady keeps running

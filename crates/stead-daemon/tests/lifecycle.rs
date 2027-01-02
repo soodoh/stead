@@ -11,10 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::index;
 use common::pi::{FakePi, pi_scenario};
-use common::{Home, PATIENCE, outcome, wait_for};
+use common::{Home, outcome, wait_for};
 use rusqlite::Connection;
 use serde_json::Value;
 use stead_client::Client;
@@ -230,6 +231,7 @@ fn thread_record(
         .and_then(|(_, records)| records.get(THREAD_RECORD_KIND, thread_id.as_str()).cloned())
 }
 
+#[track_caller]
 fn wait_for_thread_record(
     client: &Client,
     index_sub: SubscriptionId,
@@ -237,22 +239,9 @@ fn wait_for_thread_record(
     what: &str,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = Instant::now() + PATIENCE;
-    let mut last = None;
-    loop {
-        while client.events().try_recv().is_ok() {}
-        if let Some(record) = thread_record(client, index_sub, thread_id) {
-            if predicate(&record) {
-                return record;
-            }
-            last = Some(record);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{what} never happened (last = {last:#?})"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    index::wait_for_thread_record(client, index_sub, thread_id, what, |record| {
+        predicate(record).then(|| record.clone())
+    })
 }
 
 fn wait_for_thread_deleted(client: &Client, index_sub: SubscriptionId, thread_id: &ThreadId) {

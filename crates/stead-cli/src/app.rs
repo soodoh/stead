@@ -33,6 +33,7 @@ mod popover;
 mod popup;
 mod quit;
 mod resize;
+mod running_work;
 mod settings;
 mod sidebar;
 mod startup;
@@ -97,9 +98,9 @@ use diff::{DiffRequestState, DiffTab};
 use dock::DockState;
 pub(crate) use dock::{
     ApprovalChoice, ApprovalKeys, BannerAction, DockHit, Docked, DockedQuestion, InterruptedBanner,
-    SetupFailedBanner, UsageLimitBanner, approval_keys, approval_offers_always, choice_label,
-    clean_inline, clean_multiline, help_group as dock_help_group,
-    thread_context as dock_thread_context,
+    ProfilePendingBanner, SetupFailedBanner, UsageLimitBanner, approval_keys,
+    approval_offers_always, choice_label, clean_inline, clean_multiline,
+    help_group as dock_help_group, thread_context as dock_thread_context,
 };
 use drafts::Saving;
 pub(crate) use find::Find;
@@ -111,8 +112,8 @@ pub use launch::Launch;
 use layout::Layouts;
 use lifecycle::Lifecycle;
 pub(crate) use lifecycle::{
-    ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, REWIND_MODES, Recalled,
-    Rewinding,
+    ArchiveConfirm, CloseAction, CloseThreadDialog, CloseWarnings, DeleteConfirm, REWIND_MODES,
+    Recalled, Rewinding,
 };
 pub(crate) use new_thread::{
     NewThreadChip, NewThreadState, WorkspaceChoice, WorkspaceInputKind, dir_label,
@@ -136,6 +137,9 @@ pub(crate) use popup::{
 };
 pub(crate) use quit::CancelStep;
 use resize::{BorderDrag, resize_of};
+pub(crate) use running_work::{
+    RunningWork, WorkList, WorkQuestion, idle_running, running_note, summary as running_summary,
+};
 pub use settings::SettingsTab;
 pub(crate) use settings::{Cell, Field, Form, Input, Settings};
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
@@ -1236,6 +1240,7 @@ impl App {
             AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
             AppInput::Tick(now) => self.tick(now),
         };
+        self.say_what_interrupting_ends(&effects);
         self.check_quit_question();
         merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
@@ -1309,7 +1314,7 @@ impl App {
             return true;
         }
         let view = self.view();
-        if view.quota_changes(now) {
+        if view.quota_changes(now) || view.running_times_change(now) {
             return true;
         }
         if let Some(Docked::UsageLimit(banner)) = view.dock()
@@ -1900,6 +1905,11 @@ impl App {
                 self.fail(error.message);
                 return Vec::new();
             }
+        }
+        if let Outcome::Error(error) = &outcome
+            && self.ask_about_work(&body, error)
+        {
+            return Vec::new();
         }
         if let Some(effects) = self.welcome_intercept_answer(request_id, &body, &outcome) {
             return effects;
@@ -3002,7 +3012,7 @@ impl App {
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
             Action::QuitIfEmpty => return self.quit_if_empty(asked),
             Action::Cancel => return self.cancel(asked),
-            Action::StopTurn => return self.interrupt().into_iter().collect(),
+            Action::StopTurn => return self.stop_turn_or_work().into_iter().collect(),
             Action::Send => return self.send(Way::Usual),
             Action::SendOtherWay => return self.send_other_way(),
             Action::EditPending => return self.edit_older_pending(),
@@ -3115,6 +3125,7 @@ impl App {
             Action::AddProfile => self.add_profile(),
             Action::RenameProfile => self.rename_profile(),
             Action::SignIn => return self.sign_in(),
+            Action::ShowRunningWork => self.open_running_work(),
             Action::ToggleTerminalPane => return self.toggle_terminal_pane(),
             Action::SplitBeside => return self.split(SplitDirection::Beside),
             Action::SplitBelow => return self.split(SplitDirection::Below),

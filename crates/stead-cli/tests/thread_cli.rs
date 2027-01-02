@@ -16,12 +16,13 @@ use serde_json::{Value, json};
 use stead_cli::build;
 use stead_protocol::project::{Project, ProjectId};
 use stead_protocol::request::{
-    ErrorCode, MAX_MESSAGE_LEN, Outcome, RequestBody, RequestError, ResponseBody, RewindMode,
-    SearchItemKind, ThreadSearchHit,
+    ErrorCode, MAX_MESSAGE_LEN, Outcome, ProfileSwitchTiming, RequestBody, RequestError,
+    ResponseBody, RewindMode, SearchItemKind, ThreadSearchHit,
 };
 use stead_protocol::stream::Stream;
 use stead_protocol::thread::{
-    AccessLevel, ModelOptionValue, ThreadOptions, ThreadState, WorkspaceStrategy,
+    AccessLevel, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, ModelOptionValue,
+    ThreadOptions, ThreadState, WorkspaceStrategy,
 };
 use stead_protocol::thread_log::{
     ContentRef, Entry, ItemId, Origin, RewindId, StoredAttachment, ThreadId,
@@ -1755,4 +1756,139 @@ fn search_sends_filters_and_formats_results() {
         stdout(&out),
         format!("{THREAD}  m1  assistant_message  matching snippet\n(results truncated)\n")
     );
+}
+
+/// A Thread on `claude` with Background work, whose switch to another profile Steady refuses
+/// without a timing, holds for `when_finished` and applies for `now`.
+fn switching_world(name: &str) -> World {
+    let world = World::new(name);
+    let thread = a_thread(THREAD, "/repo", None, ThreadState::Idle);
+    world.steady.respond_with(move |body, _| {
+        let RequestBody::ThreadSetOptions {
+            options,
+            on_background_work,
+            ..
+        } = body
+        else {
+            return None;
+        };
+        let mut thread = thread.clone();
+        match on_background_work {
+            None => {
+                return Some(Outcome::Error(RequestError::background_work_running(
+                    "the Thread's Background work would stop; switch now anyway, or when it \
+                     finishes",
+                    vec![
+                        background_work("bg-1", BackgroundWorkKind::Command, "cargo\ntest"),
+                        background_work("bg-2", BackgroundWorkKind::Subagent, "Review the diff"),
+                    ],
+                )));
+            }
+            Some(ProfileSwitchTiming::Now) => thread.profile = options.profile.clone().unwrap(),
+            Some(_) => {}
+        }
+        Some(Outcome::Result(ResponseBody::ThreadOptionsSet {
+            thread: Box::new(thread),
+        }))
+    });
+    world
+}
+
+fn background_work(id: &str, kind: BackgroundWorkKind, description: &str) -> BackgroundWork {
+    BackgroundWork {
+        id: BackgroundWorkId::new(id),
+        kind,
+        description: description.to_owned(),
+        started_at: None,
+    }
+}
+
+const SWITCH: [&str; 6] = ["thread", "options", "--thread", THREAD, "--profile", "work"];
+
+#[test]
+fn options_refused_for_background_work_lists_it_and_names_the_flag() {
+    let world = switching_world("thread-options-bg-refused");
+
+    let out = world.stead(&SWITCH);
+    assert_exit(&out, 2);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        "stead: the Thread's Background work would stop; switch now anyway, or when it finishes\n  \
+         command: cargo test\n  \
+         subagent: Review the diff\n\
+         Run again with `--on-background-work now` to switch and stop that work, or with \
+         `--on-background-work when-finished` to switch once it has finished.\n"
+    );
+}
+
+#[test]
+fn options_on_background_work_now_switches() {
+    let world = switching_world("thread-options-bg-now");
+
+    let mut args = SWITCH.to_vec();
+    args.extend(["--on-background-work", "now"]);
+    let out = world.stead(&args);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).starts_with("profile: work\n"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(
+        world.bodies(),
+        [RequestBody::ThreadSetOptions {
+            thread_id: ThreadId::new(THREAD),
+            options: ThreadOptions {
+                profile: Some("work".to_owned()),
+                ..ThreadOptions::default()
+            },
+            on_background_work: Some(ProfileSwitchTiming::Now),
+        }]
+    );
+}
+
+#[test]
+fn options_on_background_work_when_finished_says_that_the_switch_waits() {
+    let world = switching_world("thread-options-bg-waits");
+    let mut args = SWITCH.to_vec();
+    args.extend(["--on-background-work", "when-finished"]);
+
+    let out = world.stead(&args);
+    assert_exit(&out, 0);
+    assert_eq!(
+        stdout(&out),
+        "waiting: the switch to profile `work`, with any other options given, applies when the \
+         Background work finishes\n"
+    );
+    assert!(matches!(
+        world.bodies().last(),
+        Some(RequestBody::ThreadSetOptions {
+            on_background_work: Some(ProfileSwitchTiming::WhenFinished),
+            ..
+        })
+    ));
+
+    // With --json it is the Thread as it still is.
+    args.push("--json");
+    let out = world.stead(&args);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out)["profile"], "claude");
+}
+
+#[test]
+fn options_on_background_work_needs_a_profile() {
+    let world = World::new("thread-options-bg-no-profile");
+
+    let out = world.stead(&[
+        "thread",
+        "options",
+        "--thread",
+        THREAD,
+        "--on-background-work",
+        "now",
+    ]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("--profile"), "{}", stderr(&out));
+    assert_eq!(world.bodies(), []);
 }

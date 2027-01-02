@@ -17,6 +17,7 @@ use base64::prelude::BASE64_STANDARD;
 use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, read_complete_stdin_log, says, shape, turns,
 };
+use common::index;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for, write_script};
 use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
@@ -29,7 +30,7 @@ use stead_protocol::request::{
     ErrorCode, FollowUp, MAX_ATTACHMENT_LEN, MAX_MESSAGE_ATTACHMENTS, Outcome, RequestBody,
     ResponseBody, RewindMode,
 };
-use stead_protocol::thread::{THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND};
+use stead_protocol::thread::THREAD_QUEUE_RECORD_KIND;
 use stead_protocol::thread_log::{
     ApprovalOptionId, Attachment, ContentRef, HarnessRequestId, ImageDimensions, Item, ItemId,
     ItemKind, NoticeLevel, StoredAttachment, ThreadId, ToolAttachment,
@@ -220,6 +221,20 @@ fn wait_for_record(
         while client.events().try_recv().is_ok() {}
         let (_, records) = client.environment_index(index)?;
         let record = records.get(kind, thread_id.as_str())?;
+        done(record).then_some(())
+    });
+}
+
+/// Waits until the Draft in the Thread's Environment index record passes `done`.
+#[track_caller]
+fn wait_for_draft(
+    client: &Client,
+    thread_id: &ThreadId,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) {
+    let index = client.subscribe_environment_index();
+    index::wait_for_thread_record(client, index, thread_id, what, |record| {
         done(record).then_some(())
     });
 }
@@ -545,7 +560,7 @@ fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
         record["draft"] == "See [Image 1]" && record["draft_attachments"] == json!([shot])
     };
     let (other, _) = home.connect();
-    wait_for_record(&other, THREAD_RECORD_KIND, &id, has_draft);
+    wait_for_draft(&other, &id, "the Draft with its file", has_draft);
 
     // A refused one changes nothing.
     let unknown = vec![ContentRef::new("nothing")];
@@ -570,7 +585,12 @@ fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
     home.advance_clock(3 * DAY);
     let _steady = start(&home);
     let (client, _) = home.connect();
-    wait_for_record(&client, THREAD_RECORD_KIND, &id, has_draft);
+    wait_for_draft(
+        &client,
+        &id,
+        "the Draft with its file, after the restart",
+        has_draft,
+    );
     wait_for("the end of the unused file", || {
         (!unused.exists()).then_some(())
     });
@@ -578,12 +598,12 @@ fn a_draft_syncs_its_files_to_every_device_and_keeps_them_over_a_restart() {
 
     // A client that only knows the text keeps the files, until it clears the Draft.
     set_draft(&client, &id, "Look at [Image 1]", None).unwrap();
-    wait_for_record(&client, THREAD_RECORD_KIND, &id, |record| {
+    wait_for_draft(&client, &id, "the new text with the file kept", |record| {
         record["draft"] == "Look at [Image 1]" && record["draft_attachments"] == json!([shot])
     });
     let cleared = set_draft(&client, &id, "", None);
     assert_eq!(cleared, Ok(ResponseBody::ThreadDraftSet));
-    wait_for_record(&client, THREAD_RECORD_KIND, &id, |record| {
+    wait_for_draft(&client, &id, "no Draft", |record| {
         record.get("draft").is_none() && record.get("draft_attachments").is_none()
     });
 }

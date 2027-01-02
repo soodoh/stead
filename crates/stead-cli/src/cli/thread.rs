@@ -17,7 +17,8 @@ use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::project::ProjectId;
 use stead_protocol::request::{
-    MAX_ATTACHMENT_LEN, MAX_MESSAGE_LEN, RequestBody, ResponseBody, SearchItemKind,
+    ErrorDetails, MAX_ATTACHMENT_LEN, MAX_MESSAGE_LEN, Outcome, ProfileSwitchTiming, RequestBody,
+    RequestError, ResponseBody, SearchItemKind,
 };
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::{
@@ -81,6 +82,25 @@ pub enum PlanModeArg {
 impl From<PlanModeArg> for bool {
     fn from(value: PlanModeArg) -> Self {
         matches!(value, PlanModeArg::On)
+    }
+}
+
+/// When `--on-background-work` switches the profile (accepting kebab-case and snake_case).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OnBackgroundWorkArg {
+    /// Switch without waiting, which stops the Background work.
+    Now,
+    /// Switch once no Background work is left.
+    #[value(alias = "when_finished")]
+    WhenFinished,
+}
+
+impl From<OnBackgroundWorkArg> for ProfileSwitchTiming {
+    fn from(value: OnBackgroundWorkArg) -> Self {
+        match value {
+            OnBackgroundWorkArg::Now => Self::Now,
+            OnBackgroundWorkArg::WhenFinished => Self::WhenFinished,
+        }
     }
 }
 
@@ -318,6 +338,9 @@ pub enum ThreadCommand {
         /// Plan mode (`on` or `off`).
         #[arg(long, value_enum)]
         plan: Option<PlanModeArg>,
+        /// When to switch profile if that would stop Background work.
+        #[arg(long, value_enum, requires = "profile")]
+        on_background_work: Option<OnBackgroundWorkArg>,
     },
     /// Link a pull request or issue URL to a Thread.
     Link {
@@ -460,6 +483,7 @@ pub(super) fn run(
             option,
             access,
             plan,
+            on_background_work,
         } => invocation.options(
             target.id(),
             OptionsArgs {
@@ -469,6 +493,7 @@ pub(super) fn run(
                 option,
                 access: (*access).map(Into::into),
                 plan: (*plan).map(Into::into),
+                on_background_work: (*on_background_work).map(Into::into),
             },
         ),
         ThreadCommand::Link { url, target } => invocation.link_url(target.id(), url.clone()),
@@ -514,6 +539,7 @@ struct OptionsArgs<'a> {
     option: &'a [String],
     access: Option<AccessLevel>,
     plan: Option<bool>,
+    on_background_work: Option<ProfileSwitchTiming>,
 }
 
 /// One command being carried out.
@@ -1129,6 +1155,7 @@ impl<W: Write> Invocation<'_, '_, W> {
         }
 
         let model_options = parse_model_options(args.option)?;
+        let profile = args.profile.clone();
         let body = RequestBody::ThreadSetOptions {
             thread_id,
             options: ThreadOptions {
@@ -1139,15 +1166,25 @@ impl<W: Write> Invocation<'_, '_, W> {
                 access_level: args.access,
                 plan_mode: args.plan,
             },
-            on_background_work: None,
+            on_background_work: args.on_background_work,
         };
-        let ResponseBody::ThreadOptionsSet { thread } = self.link.call(body, |_| {})? else {
-            return Err(unexpected_response());
+        let thread = match self.link.request_outcome(body, |_| {})? {
+            Outcome::Result(ResponseBody::ThreadOptionsSet { thread }) => thread,
+            Outcome::Result(_) => return Err(unexpected_response()),
+            Outcome::Error(error) => return Err(options_refusal(error)),
         };
         if self.cli.json {
             write_json(self.stdout, &thread)?;
         } else if !self.cli.quiet {
-            self.print(&format_thread_options(&thread, &[]))?;
+            // Steady answers with the profile the Thread still has while the switch waits.
+            match profile.filter(|profile| *profile != thread.profile) {
+                Some(waiting) => self.print_line(&format!(
+                    "waiting: the switch to profile `{}`, with any other options given, applies \
+                     when the Background work finishes",
+                    one_line(&waiting)
+                ))?,
+                None => self.print(&format_thread_options(&thread, &[]))?,
+            }
         }
         Ok(ExitStatus::Ok)
     }
@@ -1455,6 +1492,26 @@ fn format_model_option_value(value: &ModelOptionValue) -> String {
         ModelOptionValue::Switch(on) => on.to_string(),
         ModelOptionValue::Choice(text) => one_line(text),
     }
+}
+
+/// Why Steady refused a change of options, with the Background work that a profile switch would
+/// stop and the flag that says what to do about it.
+fn options_refusal(error: RequestError) -> Failure {
+    let mut message = error.message;
+    if let Some(ErrorDetails::BackgroundWorkRunning { background_work }) = error.details {
+        for entry in background_work {
+            message.push_str(&format!(
+                "\n  {}: {}",
+                wire_name(&entry.kind),
+                one_line(&entry.description)
+            ));
+        }
+        message.push_str(
+            "\nRun again with `--on-background-work now` to switch and stop that work, or with \
+             `--on-background-work when-finished` to switch once it has finished.",
+        );
+    }
+    Failure::request(message)
 }
 
 fn format_thread_options(thread: &Thread, offered: &[ModelOption]) -> String {
