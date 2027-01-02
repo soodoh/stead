@@ -9,7 +9,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000010"},"type":"assistant_message_finished","message_id":"msg_0001"}
 {"type":"context_usage","used_tokens":1546}
 {"type":"context_usage","used_tokens":1546,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1100,"cache_write_tokens":440,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":68200,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1100,"cache_write_tokens":440,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":68200,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"mode_changed","access_level":"supervised","plan_mode":false}
 {"type":"model_changed","model":"claude-haiku-5-5","effort":"low"}
@@ -23,5 +23,5 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000025"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":1727}
 {"type":"context_usage","used_tokens":1727,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":1721,"output_tokens":4,"model":"claude-sonnet-5-6","cost":{"nanos":10866250,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":1721,"output_tokens":4,"model":"claude-sonnet-5-6","cost":{"nanos":10866250,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

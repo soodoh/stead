@@ -658,7 +658,7 @@ fn blanked(
             return Some(blank.to_owned());
         }
         if key == "models" {
-            return Some(one_model(value));
+            return Some(scrub_models(value));
         }
     }
     let blank = match key {
@@ -680,12 +680,62 @@ fn blanked(
     Some(blank.to_owned())
 }
 
-/// The model catalogue depends on the account, so one made-up entry stands for it, holding
-/// what the adapter reads: whether any model can think, takes an effort level or has auto mode.
-fn one_model(models: &str) -> String {
+/// Whether a model entry's `value` or `resolvedModel` is a public Anthropic Claude name (not a
+/// private proxy or inference-profile name).
+fn is_public_claude_model(name: &str) -> bool {
+    let base = name.strip_suffix("[1m]").unwrap_or(name);
+    if matches!(
+        base,
+        "default" | "opus" | "fable" | "sonnet" | "haiku" | "opusplan"
+    ) {
+        return true;
+    }
+    base.starts_with("claude-")
+        && base.len() > "claude-".len()
+        && base.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+}
+
+/// The model catalogue can hold private proxy models, so keep only public Claude entries with the
+/// fields the adapter reads, falling back to one synthetic entry when none are public.
+fn scrub_models(models: &str) -> String {
     let models: Vec<Value> = serde_json::from_str(models).unwrap_or_default();
     if models.is_empty() {
         return "[]".to_owned();
+    }
+    let public: Vec<String> = models
+        .iter()
+        .filter_map(|model| {
+            let value = model["value"].as_str()?;
+            if !is_public_claude_model(value) {
+                return None;
+            }
+            let resolved = model["resolvedModel"]
+                .as_str()
+                .filter(|name| is_public_claude_model(name));
+            let thinks = model["supportsAdaptiveThinking"] != false;
+            let effort = model["supportsEffort"] == true;
+            let auto_mode = model["supportsAutoMode"] == true;
+            let fast_mode = model["supportsFastMode"] == true;
+            let mut fields = vec![format!(r#""value":{}"#, serde_json::to_string(value).ok()?)];
+            if let Some(resolved) = resolved {
+                fields.push(format!(
+                    r#""resolvedModel":{}"#,
+                    serde_json::to_string(resolved).ok()?
+                ));
+            }
+            fields.push(format!(r#""supportsAdaptiveThinking":{thinks}"#));
+            fields.push(format!(r#""supportsEffort":{effort}"#));
+            fields.push(format!(r#""supportsAutoMode":{auto_mode}"#));
+            if fast_mode {
+                fields.push(r#""supportsFastMode":true"#.to_owned());
+            }
+            Some(format!("{{{}}}", fields.join(",")))
+        })
+        .collect();
+    if !public.is_empty() {
+        return format!("[{}]", public.join(","));
     }
     let thinks = models
         .iter()
@@ -1202,6 +1252,15 @@ mod tests {
             )]
         );
         assert_eq!(scrubbed(&[&answer("[]")], &[]), [answer("[]")]);
+        let public = answer(
+            r#"[{"value":"default","displayName":"Opus","resolvedModel":"claude-opus-5-5","supportsAdaptiveThinking":true,"supportsEffort":true,"supportsAutoMode":true,"supportsFastMode":true},{"value":"proxy/acme","supportsFastMode":true},{"value":"claude-opus-4-8","resolvedModel":"claude-opus-4-8","supportsAdaptiveThinking":true,"supportsFastMode":true}]"#,
+        );
+        assert_eq!(
+            scrubbed(&[&public], &[]),
+            [answer(
+                r#"[{"value":"default","resolvedModel":"claude-opus-5-5","supportsAdaptiveThinking":true,"supportsEffort":true,"supportsAutoMode":true,"supportsFastMode":true},{"value":"claude-opus-4-8","resolvedModel":"claude-opus-4-8","supportsAdaptiveThinking":true,"supportsEffort":false,"supportsAutoMode":false,"supportsFastMode":true}]"#
+            )]
+        );
     }
 
     #[test]

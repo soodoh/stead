@@ -218,6 +218,11 @@ fn claude() -> String {
                 open_requests: &[],
                 held_commands: &["c-deferred-opt", "c-deferred-prompt"],
             },
+            Frozen {
+                file: "v1-fast.json",
+                open_requests: &[],
+                held_commands: &["c-deferred-fast", "c-deferred-prompt"],
+            },
         ],
         launch_option: None,
         migrate: |_| {},

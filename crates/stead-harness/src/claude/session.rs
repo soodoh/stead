@@ -150,7 +150,14 @@ impl ClaudeAdapter {
 
     /// Whether the `result` that has come ends the prompt that started a Fresh session.
     pub(super) fn ends_clearing(&mut self) -> bool {
-        self.identity.clearing.take().is_some() && !self.turn_active
+        let Some(uuid) = self.identity.clearing.take() else {
+            return false;
+        };
+        if self.turn_active {
+            return false;
+        }
+        self.settle_read_message(&uuid);
+        true
     }
 
     /// Follows Claude to the session an `init` names, after a reset.
@@ -194,7 +201,7 @@ impl ClaudeAdapter {
         if anchor.value.is_empty() {
             return Err("Claude rewind anchor must not be empty.".to_owned());
         }
-        let idle = !self.turn_active && self.pending_prompts.is_empty();
+        let idle = !self.turn_in_progress();
         if idle
             && !self.identity.needs_rewind_restart()
             && self
@@ -217,7 +224,7 @@ impl ClaudeAdapter {
     /// Emits [`AdapterOutput::RequestExit`] once the process is idle and a Rewind restart (or
     /// held-command flush after a cancelled Rewind) is still waiting to be requested.
     pub(super) fn maybe_request_rewind_exit(&mut self) {
-        if self.identity.exit_requested || self.turn_active || !self.pending_prompts.is_empty() {
+        if self.identity.exit_requested || self.turn_in_progress() {
             return;
         }
         let reason = if let Some(cut) = self

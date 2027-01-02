@@ -9,6 +9,9 @@
 //! - [`open_thread`]: a Thread that is open in the TUI, and the entries of its log;
 //! - [`terminal_pane`]: a Thread whose conversation shows a Terminal in its Pane;
 //! - [`pty`]: runs a command in a pseudo-terminal and reads its screen.
+//!
+//! Put new helpers in a dedicated submodule (`pub mod <name>;`) instead of directly in this file,
+//! so `check:stress` narrows to the test binaries that use them.
 
 // Every test file compiles its own copy of this module, and none uses all of it.
 #![allow(dead_code, unused_imports, unused_macros)]

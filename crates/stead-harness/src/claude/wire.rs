@@ -129,6 +129,8 @@ pub(super) enum System {
     },
     /// Claude will retry a failed API request after a delay.
     ApiRetry(ApiRetry),
+    /// A notification from Claude, such as fast mode running out of usage credits.
+    Notification(Notification),
     // Known, with no event yet.
     ControlRequestProgress,
     ElicitationComplete,
@@ -142,7 +144,6 @@ pub(super) enum System {
     MirrorError,
     ModelRefusalFallback,
     ModelRefusalNoFallback,
-    Notification,
     PermissionDenied,
     PluginInstall,
     SessionStateChanged,
@@ -221,6 +222,13 @@ pub(super) struct ApiRetry {
     pub(super) error: Option<String>,
 }
 
+/// A notification from Claude (`system/notification`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Notification {
+    pub(super) key: Option<String>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Init {
@@ -237,6 +245,8 @@ pub(super) struct Init {
     pub(super) capabilities: Vec<String>,
     /// MCP server connection statuses reported by Claude on Turn init.
     pub(super) mcp_servers: Vec<McpServerStatus>,
+    pub(super) fast_mode_state: Option<String>,
+    pub(super) fast_mode_disabled_reason: Option<String>,
 }
 
 /// One MCP server entry in Claude's `system/init` `mcp_servers` array.
@@ -392,6 +402,9 @@ pub(super) struct AssistantContent {
     /// Kept raw so that one unknown block doesn't hide the others. Each is an
     /// [`AssistantBlock`].
     pub(super) content: Vec<Value>,
+    /// Token counts and `speed` (`"standard"` or `"fast"`), when Claude includes them.
+    #[serde(default)]
+    pub(super) usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -455,6 +468,8 @@ pub(super) enum StreamEvent {
 pub(super) struct MessageStart {
     pub(super) id: String,
     pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -499,9 +514,26 @@ pub(super) struct TurnResult {
     /// How many times the model answered.
     num_turns: Option<u64>,
     origin: Option<Origin>,
+    /// The sent user message uuid(s) this Turn covered, when Claude reports them.
+    #[serde(default)]
+    pub(super) user_message_uuid: Option<String>,
+    #[serde(default)]
+    pub(super) user_message_uuids: Vec<String>,
+    #[serde(default)]
+    pub(super) fast_mode_state: Option<String>,
+    #[serde(default)]
+    pub(super) fast_mode_disabled_reason: Option<String>,
 }
 
 impl TurnResult {
+    /// Every sent user message uuid named on this `result`.
+    pub(super) fn user_message_uuids(&self) -> impl Iterator<Item = &str> {
+        self.user_message_uuid
+            .as_deref()
+            .into_iter()
+            .chain(self.user_message_uuids.iter().map(String::as_str))
+    }
+
     pub(super) fn is_interrupted(&self) -> bool {
         matches!(
             self.terminal_reason.as_deref(),
@@ -539,6 +571,8 @@ pub(super) struct TokenUsage {
     pub(super) cache_read_input_tokens: Option<u64>,
     pub(super) cache_creation_input_tokens: Option<u64>,
     pub(super) output_tokens: Option<u64>,
+    #[serde(default)]
+    pub(super) speed: Option<String>,
 }
 
 impl TokenUsage {
@@ -581,10 +615,16 @@ pub(super) struct InitializeResponse {
     pub(super) current_permission_mode: Option<String>,
     pub(super) commands: Vec<SlashCommand>,
     pub(super) models: Vec<Model>,
+    pub(super) fast_mode_state: Option<String>,
+    pub(super) fast_mode_disabled_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Model {
+    #[serde(default)]
+    pub(super) value: String,
+    #[serde(default, rename = "resolvedModel")]
+    pub(super) resolved_model: Option<String>,
     #[serde(rename = "supportsAdaptiveThinking")]
     pub(super) supports_thinking: Option<bool>,
     /// Left out when the model has no effort levels, as is the next one without auto mode.
@@ -592,6 +632,15 @@ pub(super) struct Model {
     pub(super) supports_effort: bool,
     #[serde(default, rename = "supportsAutoMode")]
     pub(super) supports_auto_mode: bool,
+    #[serde(default, rename = "supportsFastMode")]
+    pub(super) supports_fast_mode: bool,
+}
+
+/// What the adapter reads from the answer to `list_models`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ListModelsResponse {
+    pub(super) models: Vec<Model>,
 }
 
 /// The answer to `cancel_async_message`.

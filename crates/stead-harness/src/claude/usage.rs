@@ -20,6 +20,45 @@ use crate::event::{Anchor, Cost, EventKind, SubagentScope};
 use crate::launch::UsageWindow;
 use crate::time::Timestamp;
 
+/// The speed observed across the top-level replies of a Turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TurnSpeed {
+    Standard,
+    Fast,
+    Mixed,
+}
+
+impl TurnSpeed {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "standard" => Some(Self::Standard),
+            "fast" => Some(Self::Fast),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub(super) fn includes_fast(self) -> bool {
+        matches!(self, Self::Fast | Self::Mixed)
+    }
+
+    fn record(current: &mut Option<Self>, next: Self) {
+        *current = Some(match *current {
+            None => next,
+            Some(prev) if prev == next => prev,
+            Some(_) => Self::Mixed,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Usage {
@@ -36,6 +75,8 @@ pub(super) struct Usage {
     windows: BTreeMap<String, u64>,
     /// The tokens in the context as last reported, and the window reported with them.
     context: Option<(u64, Option<u64>)>,
+    /// Aggregated `usage.speed` across top-level replies in the running Turn.
+    turn_speed: Option<TurnSpeed>,
 }
 
 impl Usage {
@@ -62,6 +103,21 @@ impl Usage {
 
     pub(super) fn selected_model(&self) -> Option<String> {
         self.selected.clone()
+    }
+
+    /// Records the `usage.speed` reported by a top-level reply in the current Turn.
+    pub(super) fn record_speed(&mut self, usage: Option<&Value>) {
+        if let Some(speed) = usage
+            .and_then(|usage| usage.get("speed"))
+            .and_then(Value::as_str)
+            .and_then(TurnSpeed::parse)
+        {
+            TurnSpeed::record(&mut self.turn_speed, speed);
+        }
+    }
+
+    pub(super) fn clear_turn_speed(&mut self) {
+        self.turn_speed = None;
     }
 
     /// Notes that Claude sends a request. While it `is_switching`, the settings have changed but
@@ -121,6 +177,7 @@ impl ClaudeAdapter {
 
     /// A response's final count: what it read and what it wrote are both in the context now.
     pub(super) fn count_response(&mut self, usage: Option<Value>) {
+        self.usage.record_speed(usage.as_ref());
         if let Some(usage) = usage.and_then(|usage| wire::TokenUsage::deserialize(usage).ok()) {
             self.report_context(usage.counts().into_iter().sum());
         }
@@ -181,11 +238,12 @@ impl ClaudeAdapter {
             self.usage.model = Some(selected);
         }
         self.usage.total_cost = Some(0);
+        self.usage.turn_speed = None;
         self.report_context(0);
     }
 
-    /// Reports what the Turn that `result` ends used.
-    pub(super) fn report_turn_usage(&mut self, result: &wire::TurnResult) {
+    /// Reports what the Turn that `result` ends used, and returns the Turn's speed if known.
+    pub(super) fn report_turn_usage(&mut self, result: &wire::TurnResult) -> Option<TurnSpeed> {
         for (name, model) in &result.model_usage {
             if let Some(window) = model.context_window {
                 self.usage.windows.insert(name.clone(), window);
@@ -198,8 +256,16 @@ impl ClaudeAdapter {
             self.report_context(used);
         }
 
-        let usage = result.usage.as_ref();
-        let usage = usage.and_then(|usage| wire::TokenUsage::deserialize(usage).ok());
+        let usage = result
+            .usage
+            .as_ref()
+            .and_then(|usage| wire::TokenUsage::deserialize(usage).ok());
+        let turn_speed = self.usage.turn_speed.take().or_else(|| {
+            usage
+                .as_ref()
+                .and_then(|usage| usage.speed.as_deref())
+                .and_then(TurnSpeed::parse)
+        });
         let tokens = usage.unwrap_or_default().counts();
         let [
             input_tokens,
@@ -207,13 +273,24 @@ impl ClaudeAdapter {
             cache_write_tokens,
             output_tokens,
         ] = tokens;
-        let cost = self.usage.spend(result.total_cost_usd);
+        // Always advance the running total so the following Turn bills only its own delta.
+        let raw_cost = self.usage.spend(result.total_cost_usd);
         // A Turn that no model answered, such as a slash command's, used nothing.
-        if tokens == [0; 4] && cost.unwrap_or_default() == 0 {
-            return;
+        if tokens == [0; 4] && raw_cost.unwrap_or_default() == 0 {
+            return turn_speed;
         }
         let Some(model) = self.usage.model.clone() else {
-            return;
+            return turn_speed;
+        };
+        // Fast and mixed Turns stay unpriced until `total_cost_usd` is verified to include the
+        // fast-mode rate.
+        let cost = if turn_speed.is_some_and(TurnSpeed::includes_fast) {
+            None
+        } else {
+            raw_cost.map(|nanos| Cost {
+                nanos,
+                currency: "USD".to_owned(),
+            })
         };
         let used = EventKind::TurnUsage {
             input_tokens,
@@ -221,13 +298,11 @@ impl ClaudeAdapter {
             cache_write_tokens,
             output_tokens,
             model,
-            cost: cost.map(|nanos| Cost {
-                nanos,
-                currency: "USD".to_owned(),
-            }),
-            speed: None,
+            cost,
+            speed: turn_speed.map(|speed| speed.as_str().to_owned()),
         };
         self.emit(None, None, used);
+        turn_speed
     }
 
     /// Reports that Claude refused a request because of the account's usage limit.

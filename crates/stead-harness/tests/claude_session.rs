@@ -1139,6 +1139,128 @@ fn a_turn_that_only_cost_money_has_usage() {
     assert_eq!(turn_usage(&events), [&used([0; 4], Some(250_000_000))]);
 }
 
+#[test]
+fn turn_usage_records_speed_and_leaves_fast_or_mixed_turns_unpriced() {
+    // Hand-written frames modeling Claude's `usage.speed` on `message_start`, `assistant`, and
+    // `result` (`fast` and `mixed` frames not recorded against live Claude to avoid extra billing).
+    let start_with_speed = |id: &str, model: &str, speed: &str| {
+        json!({"type": "stream_event", "parent_tool_use_id": null, "event": {
+            "type": "message_start",
+            "message": {"id": id, "model": model, "usage": {"speed": speed}},
+        }})
+    };
+    let assistant_with_speed = |id: &str, uuid: &str, speed: &str, parent: Option<&str>| {
+        json!({"type": "assistant", "parent_tool_use_id": parent, "uuid": uuid, "message": {
+            "id": id, "role": "assistant", "content": [{"type": "text", "text": "ok"}],
+            "usage": {"speed": speed},
+        }})
+    };
+    let result_with_speed = |tokens: [u64; 4], total_cost_usd: f64, speed: Option<&str>| {
+        let mut frame = result(tokens, total_cost_usd);
+        if let Some(speed) = speed {
+            frame["usage"]["speed"] = json!(speed);
+        }
+        frame
+    };
+    let expected = |tokens: [u64; 4], cost_nanos: Option<u64>, speed: &str| {
+        let EventKind::TurnUsage {
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+            model,
+            cost,
+            ..
+        } = used_by("claude-opus-5-5", tokens, cost_nanos)
+        else {
+            unreachable!();
+        };
+        EventKind::TurnUsage {
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+            model,
+            cost,
+            speed: Some(speed.to_owned()),
+        }
+    };
+
+    let mut adapter = costing(0.5);
+
+    // 1. Standard Turn keeps its reported cost.
+    after(
+        &mut adapter,
+        &[start_with_speed("m1", "claude-opus-5-5", "standard")],
+    );
+    let events = after(
+        &mut adapter,
+        &[result_with_speed([10, 0, 0, 5], 0.75, Some("standard"))],
+    );
+    assert_eq!(
+        turn_usage(&events),
+        [&expected([10, 0, 0, 5], Some(250_000_000), "standard")]
+    );
+
+    // 2. Fast Turn is unpriced (`cost: None`), and a Subagent's standard reply does not make it
+    // `mixed`, while the session's running cost still advances for the next Turn.
+    after(
+        &mut adapter,
+        &[
+            start_with_speed("m2", "claude-opus-5-5", "fast"),
+            assistant_with_speed("m2-sub", "a-sub", "standard", Some("toolu_agent")),
+        ],
+    );
+    let mut adapter = restart(&adapter);
+    let events = after(
+        &mut adapter,
+        &[result_with_speed([20, 0, 0, 10], 1.25, Some("fast"))],
+    );
+    assert_eq!(
+        turn_usage(&events),
+        [&expected([20, 0, 0, 10], None, "fast")]
+    );
+
+    // 3. Following standard Turn reports only its own delta (1.50 - 1.25 = 0.25), proving the
+    // unpriced fast Turn advanced `total_cost`.
+    after(
+        &mut adapter,
+        &[assistant_with_speed("m3", "a-3", "standard", None)],
+    );
+    let events = after(
+        &mut adapter,
+        &[result_with_speed([5, 0, 0, 2], 1.50, Some("standard"))],
+    );
+    assert_eq!(
+        turn_usage(&events),
+        [&expected([5, 0, 0, 2], Some(250_000_000), "standard")]
+    );
+
+    // 4. Turn with both `fast` and `standard` top-level replies reports `mixed` and `cost: None`.
+    after(
+        &mut adapter,
+        &[
+            start_with_speed("m4a", "claude-opus-5-5", "fast"),
+            start_with_speed("m4b", "claude-opus-5-5", "standard"),
+        ],
+    );
+    let events = after(
+        &mut adapter,
+        &[result_with_speed([30, 0, 0, 15], 2.0, Some("standard"))],
+    );
+    assert_eq!(
+        turn_usage(&events),
+        [&expected([30, 0, 0, 15], None, "mixed")]
+    );
+
+    // 5. Turn with no reply frames (such as `/compact`) falls back to `result.usage.speed`.
+    let events = after(
+        &mut adapter,
+        &[result_with_speed([0, 0, 0, 0], 2.25, Some("fast"))],
+    );
+    assert_eq!(turn_usage(&events), [&expected([0; 4], None, "fast")]);
+}
+
 fn contexts(events: &[Event]) -> Vec<(u64, Option<u64>)> {
     events
         .iter()
@@ -1220,7 +1342,10 @@ fn start_switch(adapter: &mut ClaudeAdapter, applied_model: &str) -> Value {
 
 fn switch_model(adapter: &mut ClaudeAdapter, applied_model: &str) {
     let answer = start_switch(adapter, applied_model);
-    after(adapter, &[answer]);
+    feed(adapter, &[answer]);
+    let (_, list_req) = written(adapter);
+    assert_eq!(list_req["request"], json!({"subtype": "list_models"}));
+    after(adapter, &[answered(&list_req, json!({"models": []}))]);
 }
 
 /// The window of a variant says nothing about the model's own, which only `result` tells.
@@ -1354,8 +1479,11 @@ fn a_request_sent_before_the_settings_are_told_goes_to_the_new_variant() {
         let settings = start_switch(&mut adapter, new);
         after(&mut adapter, &[requesting()]);
         let mut adapter = restart(&adapter);
+        feed(&mut adapter, &[settings]);
+        let (_, list_req) = written(&mut adapter);
+        assert_eq!(list_req["request"], json!({"subtype": "list_models"}));
         let response = [
-            settings,
+            answered(&list_req, json!({"models": []})),
             message_start("claude-sonnet-4-6"),
             message_delta([2, 1100, 451, 4]),
         ];

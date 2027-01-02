@@ -78,6 +78,13 @@ fn a_requested_stop_is_respected_and_a_kill_is_not() {
 #[test]
 fn the_tui_says_that_steady_stopped_and_starts_it_on_its_key() {
     let e2e = E2e::new("ops-tui");
+    let state_dir = e2e.home().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("client-state.json"),
+        r#"{"welcome_done":true}"#,
+    )
+    .unwrap();
     let mut command = e2e.stead();
     command.current_dir(e2e.home());
     let mut pty = Pty::spawn(command, true);

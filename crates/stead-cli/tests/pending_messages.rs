@@ -451,20 +451,11 @@ fn withdraw(id: &str) -> RequestBody {
 }
 
 fn send(text: &str, follow_up: Option<FollowUp>) -> RequestBody {
-    RequestBody::ThreadSend {
-        thread_id: thread(),
-        text: text.to_owned(),
-        follow_up,
-        attachments: Vec::new(),
-    }
+    RequestBody::thread_send_with_follow_up(thread(), text, follow_up)
 }
 
 fn interrupt_and_send(text: &str) -> RequestBody {
-    RequestBody::ThreadInterruptAndSend {
-        thread_id: thread(),
-        text: text.to_owned(),
-        attachments: Vec::new(),
-    }
+    RequestBody::thread_interrupt_and_send(thread(), text)
 }
 
 /// Feeds the app what its Steady sends until this holds.
