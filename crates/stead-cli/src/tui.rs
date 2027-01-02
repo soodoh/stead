@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,10 +16,12 @@ use ratatui::crossterm::event::{self, Event};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::style::Print;
 use stead_client::{Client, ClientEvent};
+use stead_protocol::request::MAX_ATTACHMENT_LEN;
 use stead_protocol::{Timestamp, Ulid};
 use stead_vt::ClipboardTarget;
 
-use crate::app::{App, AppInput, DirEntry, Effect, Exit, TAIL, Topic};
+use crate::app::{App, AppInput, DirEntry, Effect, Exit, LocalFile, Media, PathEntry, TAIL, Topic};
+use crate::clipboard::{self, Clipped};
 use crate::config::{
     ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError, Revision,
 };
@@ -64,6 +66,10 @@ pub struct Outside<'a> {
     pub raise_terminal: &'a dyn Fn(Option<&str>) -> io::Result<()>,
     /// Puts text on the user's clipboard.
     pub copy: &'a dyn Fn(&str) -> io::Result<()>,
+    /// Reads the clipboard of the machine that `stead` runs on, or says why it can't.
+    pub read_clipboard: &'a dyn Fn() -> Result<Clipped, String>,
+    /// Lists a directory of that machine, for "Attach file…".
+    pub list_files: &'a dyn Fn(&Path) -> Result<Vec<PathEntry>, String>,
     /// Puts what a program in a Terminal copied on this clipboard of the user's.
     pub copy_for_program: &'a dyn Fn(&ClipboardWrite) -> io::Result<()>,
     /// Starts the local Steady, which stopped on request.
@@ -89,6 +95,8 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         list_dirs,
         raise_terminal,
         copy,
+        read_clipboard,
+        list_files,
         copy_for_program,
         start_steady,
     } = outside;
@@ -135,6 +143,23 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                 if let Err(error) = copy(&text) {
                     app.not_copied(&error.to_string());
                 }
+            }
+            Effect::ReadClipboard => {
+                let effects = app.clipboard_read(read_clipboard());
+                if let Some(exit) = carry_out(app, effects, outside) {
+                    return Some(exit);
+                }
+            }
+            Effect::ReadFiles { id, choices } => {
+                let (choice, files) = read_files(&choices);
+                let effects = app.files_read(id, choice, files);
+                if let Some(exit) = carry_out(app, effects, outside) {
+                    return Some(exit);
+                }
+            }
+            Effect::ListFiles(directory) => {
+                let entries = list_files(&directory);
+                app.files_listed(&directory, entries);
             }
             Effect::CopyForProgram(write) => {
                 if let Err(error) = copy_for_program(&write) {
@@ -366,6 +391,78 @@ pub fn list_directories(path: &str, home: Option<&str>) -> Result<Vec<DirEntry>,
     Ok(entries)
 }
 
+/// How many entries of a directory "Attach file…" lists at most.
+const MAX_LISTED_FILES: usize = 10_000;
+
+/// What `directory` has, by name.
+pub fn list_files(directory: &Path) -> Result<Vec<PathEntry>, String> {
+    let cannot =
+        |error: io::Error| format!("cannot read `{}`: {error}", directory.to_string_lossy());
+    let mut entries: Vec<_> = fs::read_dir(directory)
+        .map_err(cannot)?
+        .take(MAX_LISTED_FILES)
+        .filter_map(Result::ok)
+        .map(|entry| PathEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+/// Reads the files of the first of `choices` whose paths all have one, and returns its place with
+/// what was read. Without one, nothing is read, and what is wrong with the first path of the last
+/// choice that has no file stands for it.
+fn read_files(choices: &[Vec<PathBuf>]) -> (usize, Vec<Result<LocalFile, String>>) {
+    let has_all = |paths: &Vec<PathBuf>| paths.iter().all(|path| path.is_file());
+    if let Some(at) = choices.iter().position(has_all) {
+        let files = choices[at].iter().map(|path| read_file(path));
+        return (at, files.collect());
+    }
+    let last = choices.len().saturating_sub(1);
+    let paths = choices.get(last).into_iter().flatten();
+    let missing = paths.filter(|path| !path.is_file()).take(1);
+    (last, missing.map(|path| read_file(path)).collect())
+}
+
+/// Reads the file at `path`, whose content stays unread if it is too large to attach.
+pub fn read_file(path: &Path) -> Result<LocalFile, String> {
+    let shown = path.to_string_lossy();
+    let cannot = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => format!("There is no file at {shown}"),
+        _ => format!("cannot read {shown}: {error}"),
+    };
+    // A pipe or a device could be read without end.
+    let metadata = fs::metadata(path).map_err(cannot)?;
+    if !metadata.is_file() {
+        return Err(format!("{shown} isn't a file"));
+    }
+    let mut file = fs::File::open(path).map_err(cannot)?;
+    let mut bytes = Vec::new();
+    let most = MAX_ATTACHMENT_LEN as u64 + 1;
+    file.by_ref()
+        .take(most)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    let media = match opener::sniff_content(&bytes) {
+        Some("application/pdf") => Media::Pdf,
+        Some(_) => Media::Image,
+        None => Media::Other,
+    };
+    let size = metadata.len().max(bytes.len() as u64);
+    if size > MAX_ATTACHMENT_LEN as u64 {
+        bytes = Vec::new();
+    }
+    let name = path.file_name().unwrap_or_default();
+    Ok(LocalFile {
+        name: name.to_string_lossy().into_owned(),
+        media,
+        size,
+        bytes,
+    })
+}
+
 /// Runs the TUI on `connections`, whose local Environment has just been welcomed as
 /// `environment_id`, for a `stead` started in `cwd`. The terminal is put back before it returns.
 pub(crate) fn run(
@@ -409,6 +506,8 @@ pub(crate) fn run(
         },
         // With OSC 52, which reaches the clipboard of the terminal's machine, also over SSH.
         copy: &|text| execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text)),
+        read_clipboard: &clipboard::read,
+        list_files: &list_files,
         copy_for_program: &|write| execute!(io::stdout(), copy_for_program(write)),
         start_steady: &|| connections.start_steady(),
     };

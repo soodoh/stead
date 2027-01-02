@@ -215,6 +215,7 @@ C-x o                   Focus the next region
 C-c a                   What the conversation shows
 Enter                   Send the message
 C-j, S-Enter            New line
+C-v                     Paste an image or text from the clipboard
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
 A-Down                  Edit a newer Pending message, or the Draft

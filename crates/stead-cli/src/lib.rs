@@ -8,6 +8,7 @@
 //!   `config`, `secret`, `doctor`, `service`, `stop` and `steady` commands, output formats and the
 //!   frozen exit-code contract;
 //! - [`click_routing`]: pure routing of notification clicks to Views;
+//! - [`clipboard`]: reads the system clipboard, for what is pasted and attached from it;
 //! - [`composer`]: the text editor that messages are written in, with vim's or emacs's keys;
 //! - [`copy_mode`]: moving through lines of text, searching them and copying from them;
 //! - [`quick_select`]: labelling what is on the screen, to copy or paste it with a key or two;
@@ -31,6 +32,7 @@ pub mod app;
 pub mod build;
 pub mod cli;
 pub mod click_routing;
+pub mod clipboard;
 pub mod composer;
 pub mod config;
 pub mod connect;

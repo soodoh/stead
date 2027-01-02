@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -54,10 +55,14 @@ impl ChipKind {
             Self::Command | Self::Skill => text
                 .strip_prefix("/skill:")
                 .unwrap_or_else(|| text.trim_start_matches(['/', '$'])),
-            Self::File => {
-                let path = text.trim_start_matches('@').trim_end_matches('/');
-                path.rsplit('/').next().unwrap_or(path)
-            }
+            // An attached file's is its label, and a mentioned one's its path.
+            Self::File => match text.strip_prefix('[').and_then(|it| it.strip_suffix(']')) {
+                Some(name) => name,
+                None => {
+                    let path = text.trim_start_matches('@').trim_end_matches('/');
+                    path.rsplit('/').next().unwrap_or(path)
+                }
+            },
             Self::Image => text.trim_matches(['[', ']']),
         };
         let icon = &self.look(chips).icon;
@@ -148,12 +153,80 @@ pub struct KeyContext<'a> {
     pub history: &'a [&'a str],
 }
 
+/// Which file a chip stands for. No two files of any composers have the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId(u64);
+
+impl FileId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A file that is about to be attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewFile {
+    /// Its name, without a directory.
+    pub name: String,
+    /// Whether it is an image, whose chip is numbered rather than named.
+    pub is_image: bool,
+}
+
+/// A file that a composer has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposerFile {
+    id: FileId,
+    state: FileState,
+    /// Whether it goes out though no chip stands for it, as one from a client without chips.
+    loose: bool,
+}
+
+/// How far a file is on its way to Steady.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileState {
+    /// Steady wasn't heard from about the file with this name.
+    Uploading(String),
+    Stored(StoredAttachment),
+}
+
+/// A chip in a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Placed {
+    at: Range<usize>,
+    kind: ChipKind,
+    /// The file that goes out as long as the chip is there.
+    file: Option<FileId>,
+}
+
+impl Placed {
+    fn new(at: Range<usize>, kind: ChipKind) -> Self {
+        Self {
+            at,
+            kind,
+            file: None,
+        }
+    }
+
+    /// The same chip, moved from after `from` to after `to`.
+    fn moved(&self, from: usize, to: usize) -> Self {
+        Self {
+            at: self.at.start - from + to..self.at.end - from + to,
+            ..self.clone()
+        }
+    }
+
+    fn overlaps(&self, range: &Range<usize>) -> bool {
+        self.at.start < range.end && range.start < self.at.end
+    }
+}
+
 /// A text with its chips.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Content {
     text: String,
     /// Where the chips are, in order.
-    chips: Vec<(Range<usize>, ChipKind)>,
+    chips: Vec<Placed>,
 }
 
 /// What a character is to the motions by word.
@@ -184,38 +257,100 @@ impl Content {
     /// The part at `at`, which has no chip only in part.
     fn part(&self, at: Range<usize>) -> Self {
         let chips = self.chips.iter();
-        let chips = chips.filter(|(chip, _)| at.start <= chip.start && chip.end <= at.end);
+        let chips = chips.filter(|chip| at.start <= chip.at.start && chip.at.end <= at.end);
         Self {
             text: self.text[at.clone()].to_owned(),
-            chips: chips
-                .map(|(chip, kind)| (chip.start - at.start..chip.end - at.start, *kind))
-                .collect(),
+            chips: chips.map(|chip| chip.moved(at.start, 0)).collect(),
         }
     }
 
     /// Puts `with` in the place of the part at `at`.
     fn replace(&mut self, at: Range<usize>, with: &Self) {
         self.text.replace_range(at.clone(), &with.text);
-        let moved = |(chip, kind): &(Range<usize>, ChipKind), from: usize, to: usize| {
-            (chip.start - from + to..chip.end - from + to, *kind)
-        };
-        let before = self.chips.iter().filter(|(chip, _)| chip.end <= at.start);
-        let new = with.chips.iter().map(|it| moved(it, 0, at.start));
-        let after = self.chips.iter().filter(|(chip, _)| at.end <= chip.start);
-        let after = after.map(|it| moved(it, at.end, at.start + with.len()));
+        let before = self.chips.iter().filter(|chip| chip.at.end <= at.start);
+        let new = with.chips.iter().map(|chip| chip.moved(0, at.start));
+        let after = self.chips.iter().filter(|chip| at.end <= chip.at.start);
+        let after = after.map(|chip| chip.moved(at.end, at.start + with.len()));
         self.chips = before.cloned().chain(new).chain(after).collect();
+    }
+
+    /// Makes a chip of the part at `at`, which is in the order of the others.
+    fn add_chip(&mut self, chip: Placed) {
+        self.chips.push(chip);
+        self.chips.sort_by_key(|chip| chip.at.start);
+    }
+
+    /// Whether a chip is in the part at `at`, as far as `counts` says.
+    fn is_taken(&self, at: &Range<usize>, counts: impl Fn(&Placed) -> bool) -> bool {
+        let mut chips = self.chips.iter();
+        chips.any(|chip| chip.overlaps(at) && counts(chip))
+    }
+
+    /// Where the label is that stands for `file` with no file yet: the place in the text, and what
+    /// sort of chip it makes.
+    fn label_of(&self, file: &StoredAttachment) -> Option<(Range<usize>, ChipKind)> {
+        let is_free = |at: &Range<usize>| !self.is_taken(at, |chip| chip.file.is_some());
+        let name = label_name(&file.name);
+        if !file.media_type.starts_with("image/") {
+            let found = labels(&self.text, &name).find(|at| is_free(at));
+            return Some((found?, ChipKind::File));
+        }
+        let images = || labels(&self.text, IMAGE).filter(|at| is_free(at));
+        // A pasted image is named after its label.
+        let stem = name
+            .rsplit_once('.')
+            .map_or(name.as_str(), |(stem, _)| stem);
+        let own = format!("[{stem}]");
+        let exact = images().find(|at| self.text[at.clone()] == own);
+        if let Some(at) = exact {
+            return Some((at, ChipKind::Image));
+        }
+        // Or it was mentioned with `@`, which keeps the path.
+        let mention = self.text.split(char::is_whitespace).find_map(|word| {
+            let path = word.strip_prefix('@')?;
+            let at = word.as_ptr() as usize - self.text.as_ptr() as usize;
+            let at = at..at + word.len();
+            let is_it = path.rsplit('/').next() == Some(file.name.as_str());
+            (is_it && is_free(&at)).then_some(at)
+        });
+        match mention {
+            Some(at) => Some((at, ChipKind::File)),
+            None => images().next().map(|at| (at, ChipKind::Image)),
+        }
+    }
+
+    /// Has the label at `at` stand for the file `id`.
+    fn link(&mut self, at: Range<usize>, kind: ChipKind, id: FileId) {
+        self.chips.retain(|chip| !chip.overlaps(&at));
+        self.add_chip(Placed {
+            at,
+            kind,
+            file: Some(id),
+        });
+    }
+
+    /// Makes the chips of `file` words again, or leaves a mention as one without a file.
+    fn unlink(&mut self, file: impl Fn(FileId) -> bool) {
+        let text = &self.text;
+        self.chips.retain_mut(|chip| {
+            if !chip.file.is_some_and(&file) {
+                return true;
+            }
+            chip.file = None;
+            !text[chip.at.clone()].starts_with('[')
+        });
     }
 
     /// The end of the chip that starts at `at`.
     fn end_of_chip(&self, at: usize) -> Option<usize> {
         let mut chips = self.chips.iter();
-        Some(chips.find(|(chip, _)| chip.start == at)?.0.end)
+        Some(chips.find(|chip| chip.at.start == at)?.at.end)
     }
 
     /// The end of the character or chip at `at`.
     fn next(&self, at: usize) -> usize {
         self.end_of_chip(at).unwrap_or_else(|| {
-            let mut starts = self.chips.iter().map(|(chip, _)| chip.start);
+            let mut starts = self.chips.iter().map(|chip| chip.at.start);
             let end = starts.find(|start| *start > at).unwrap_or(self.len());
             let character = self.text[at..end].graphemes(true).next();
             at + character.map_or(0, str::len)
@@ -224,11 +359,11 @@ impl Content {
 
     /// The start of the character or chip before `at`.
     fn previous(&self, at: usize) -> usize {
-        let before = self.chips.iter().rev().find(|(chip, _)| chip.end <= at);
+        let before = self.chips.iter().rev().find(|chip| chip.at.end <= at);
         match before {
-            Some((chip, _)) if chip.end == at => chip.start,
+            Some(chip) if chip.at.end == at => chip.at.start,
             _ => {
-                let start = before.map_or(0, |(chip, _)| chip.end);
+                let start = before.map_or(0, |chip| chip.at.end);
                 let character = self.text[start..at].graphemes(true).next_back();
                 at - character.map_or(0, str::len)
             }
@@ -366,8 +501,9 @@ pub struct Composer {
     recalled: Option<usize>,
     /// The column that moving up and down keeps to, through shorter rows.
     column: Option<usize>,
-    /// The files that go out with the text.
-    attachments: Vec<StoredAttachment>,
+    /// The files of its chips, and those that go out without one. A deleted chip's stays, for
+    /// undo to bring it back.
+    files: Vec<ComposerFile>,
 }
 
 impl Default for Composer {
@@ -421,7 +557,7 @@ impl Composer {
             step: None,
             killed: Content::default(),
             recalled: None,
-            attachments: Vec::new(),
+            files: Vec::new(),
             column: None,
         }
     }
@@ -471,7 +607,7 @@ impl Composer {
     /// The text with every chip as a word without any meaning in Markdown, just as long.
     pub(crate) fn text_with_blank_chips(&self) -> String {
         let mut text = self.text().to_owned();
-        for (at, _) in &self.content.chips {
+        for Placed { at, .. } in &self.content.chips {
             text.replace_range(at.clone(), &"x".repeat(at.len()));
         }
         text
@@ -492,16 +628,20 @@ impl Composer {
         );
     }
 
-    /// Inserts pasted text, which is undone by itself.
-    pub fn paste(&mut self, text: &str) {
-        self.put(&Content::plain(text));
+    /// Inserts pasted text, which is undone by itself. Returns where it is.
+    pub fn paste(&mut self, text: &str) -> Range<usize> {
+        let start = self.cursor;
+        let content = Content::plain(text);
+        let end = start + content.len();
+        self.put(&content);
+        start..end
     }
 
     /// Inserts a chip.
     pub fn insert_chip(&mut self, chip: &Chip) {
         self.put(&Content {
             text: chip.text.clone(),
-            chips: vec![(0..chip.text.len(), chip.kind)],
+            chips: vec![Placed::new(0..chip.text.len(), chip.kind)],
         });
     }
 
@@ -521,39 +661,32 @@ impl Composer {
         text.push_str(&trailing);
         let with = Content {
             text,
-            chips: vec![(0..chip_end, chip.kind)],
+            chips: vec![Placed::new(0..chip_end, chip.kind)],
         };
         self.edit(None, range.start..replace_end, &with);
     }
 
     /// Turns a known token ending at the cursor into a chip before a space or newline is typed.
-    /// Does nothing inside code spans or fenced code blocks, or in NORMAL mode.
-    pub fn chipify_before_cursor(&mut self, known: &KnownChips) {
+    /// Does nothing inside code spans or fenced code blocks, or in NORMAL mode. Returns where a
+    /// file's chip was made.
+    pub fn chipify_before_cursor(&mut self, known: &KnownChips) -> Option<Range<usize>> {
         if known.is_empty() || self.mode == ComposerMode::Normal {
-            return;
+            return None;
         }
-        let Some(range) = self.token_ending_at_cursor() else {
-            return;
-        };
+        let range = self.token_ending_at_cursor()?;
         let blanked = self.text_with_blank_chips();
         if in_ranges(&code_ranges(&blanked, true), range.start) {
-            return;
+            return None;
         }
         let token = &self.content.text[range.clone()];
-        let Some(kind) = known.classify(token, range.start == 0) else {
-            return;
-        };
+        let kind = known.classify(token, range.start == 0)?;
         // Text bytes are unchanged, so record the chip without introducing an extra undo stop
         // (for example before a space in emacs mode).
-        let overlaps = self
-            .content
-            .chips
-            .iter()
-            .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
-        if !overlaps {
-            self.content.chips.push((range, kind));
-            self.content.chips.sort_by_key(|(chip, _)| chip.start);
+        if self.content.is_taken(&range, |_| true) {
+            return None;
         }
+        self.content.add_chip(Placed::new(range.clone(), kind));
+        (kind == ChipKind::File).then_some(range)
     }
 
     /// Recognizes known commands, skills, and files already present in the text as chips, without
@@ -570,30 +703,23 @@ impl Composer {
             if skip_cursor && range.start <= cursor && cursor <= range.end {
                 continue;
             }
-            let overlaps = self
-                .content
-                .chips
-                .iter()
-                .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
-            if !overlaps {
-                self.content.chips.push((range, kind));
+            if !self.content.is_taken(&range, |_| true) {
+                self.content.add_chip(Placed::new(range, kind));
                 changed = true;
             }
         }
-        if changed {
-            self.content.chips.sort_by_key(|(range, _)| range.start);
-            if let Some((range, _)) = self
+        if changed
+            && let Some(Placed { at: range, .. }) = self
                 .content
                 .chips
                 .iter()
-                .find(|(range, _)| range.start < self.cursor && self.cursor < range.end)
-            {
-                self.cursor = if self.mode == ComposerMode::Normal {
-                    range.start
-                } else {
-                    range.end
-                };
-            }
+                .find(|chip| chip.at.start < self.cursor && self.cursor < chip.at.end)
+        {
+            self.cursor = if self.mode == ComposerMode::Normal {
+                range.start
+            } else {
+                range.end
+            };
         }
     }
 
@@ -607,7 +733,7 @@ impl Composer {
             .content
             .chips
             .iter()
-            .any(|(chip, _)| chip.start < self.cursor && self.cursor < chip.end);
+            .any(|chip| chip.at.start < self.cursor && self.cursor < chip.at.end);
         if inside_chip {
             return None;
         }
@@ -615,16 +741,16 @@ impl Composer {
             .content
             .chips
             .iter()
-            .filter(|(chip, _)| chip.end <= self.cursor)
-            .map(|(chip, _)| chip.end)
+            .filter(|chip| chip.at.end <= self.cursor)
+            .map(|chip| chip.at.end)
             .max()
             .unwrap_or(0);
         let right_chip = self
             .content
             .chips
             .iter()
-            .filter(|(chip, _)| chip.start >= self.cursor)
-            .map(|(chip, _)| chip.start)
+            .filter(|chip| chip.at.start >= self.cursor)
+            .map(|chip| chip.at.start)
             .min()
             .unwrap_or(self.content.len());
         let before = &self.content.text[left_chip..self.cursor];
@@ -658,29 +784,284 @@ impl Composer {
         (range.end == self.cursor).then_some(range)
     }
 
-    /// The files that go out with the text.
-    pub fn attachments(&self) -> &[StoredAttachment] {
-        &self.attachments
+    /// The files that go out with the text: those of its chips in their order, and then those
+    /// that no chip stands for.
+    pub fn attachments(&self) -> Vec<StoredAttachment> {
+        self.listed(&self.content)
     }
 
-    /// Has these files, and no others, go out with the text.
+    /// The files that go out with the [draft](Self::draft).
+    pub fn draft_attachments(&self) -> Vec<StoredAttachment> {
+        self.listed(self.written())
+    }
+
+    /// The files that no chip stands for.
+    pub(crate) fn loose_attachments(&self) -> impl Iterator<Item = &StoredAttachment> {
+        let loose = self.files.iter().filter(|file| file.loose);
+        loose.filter_map(ComposerFile::stored)
+    }
+
+    fn listed(&self, content: &Content) -> Vec<StoredAttachment> {
+        let mut ids: Vec<FileId> = Vec::new();
+        for id in content.chips.iter().filter_map(|chip| chip.file) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let chipped = ids.iter().filter_map(|id| self.file(*id)?.stored());
+        chipped.chain(self.loose_attachments()).cloned().collect()
+    }
+
+    fn file(&self, id: FileId) -> Option<&ComposerFile> {
+        self.files.iter().find(|file| file.id == id)
+    }
+
+    /// The content that wasn't sent yet, as [`draft`](Self::draft) is its text.
+    fn written(&self) -> &Content {
+        match self.undo.last() {
+            Some((written, _)) if self.recalled.is_some() => written,
+            _ => &self.content,
+        }
+    }
+
+    fn written_mut(&mut self) -> &mut Content {
+        match self.undo.last_mut() {
+            Some((written, _)) if self.recalled.is_some() => written,
+            _ => &mut self.content,
+        }
+    }
+
+    /// Has these files, and no others but those on their way, go out with the text. Each takes
+    /// the chip of its label, if the text has one.
     pub fn set_attachments(&mut self, attachments: Vec<StoredAttachment>) {
-        self.attachments = attachments;
+        let stored: Vec<_> = self
+            .files
+            .iter()
+            .filter(|file| file.stored().is_some())
+            .map(|file| file.id)
+            .collect();
+        self.written_mut().unlink(|id| stored.contains(&id));
+        for file in &mut self.files {
+            file.loose = false;
+        }
+        let mut taken = Vec::new();
+        for attachment in attachments {
+            let is_it = |file: &&ComposerFile| {
+                !taken.contains(&file.id)
+                    && file
+                        .stored()
+                        .is_some_and(|it| it.content_ref == attachment.content_ref)
+            };
+            let id = self.files.iter().find(is_it).map(|file| file.id);
+            let id = id.unwrap_or_else(FileId::next);
+            taken.push(id);
+            self.hold(id, attachment);
+        }
     }
 
     /// Adds these files to the ones that are there already.
     pub fn attach(&mut self, attachments: impl IntoIterator<Item = StoredAttachment>) {
         for attachment in attachments {
-            let is_there = |it: &StoredAttachment| it.content_ref == attachment.content_ref;
-            if !self.attachments.iter().any(is_there) {
-                self.attachments.push(attachment);
+            let listed = self.listed(self.written());
+            let is_there = listed
+                .iter()
+                .any(|it| it.content_ref == attachment.content_ref);
+            if !is_there || self.written().label_of(&attachment).is_some() {
+                self.hold(FileId::next(), attachment);
+            }
+        }
+    }
+
+    /// Takes a stored file, which takes the chip of its label or else goes out without one.
+    fn hold(&mut self, id: FileId, attachment: StoredAttachment) {
+        let label = self.written().label_of(&attachment);
+        let loose = label.is_none();
+        if let Some((at, kind)) = label {
+            self.written_mut().link(at, kind, id);
+        }
+        self.files.retain(|file| file.id != id);
+        self.files.push(ComposerFile {
+            id,
+            state: FileState::Stored(attachment),
+            loose,
+        });
+    }
+
+    /// Gives the files without chips those of the labels that have come into the text.
+    fn link_loose(&mut self) {
+        for at in 0..self.files.len() {
+            let file = &self.files[at];
+            let Some(attachment) = file.stored().filter(|_| file.loose) else {
+                continue;
+            };
+            if let Some((range, kind)) = self.content.label_of(attachment) {
+                let id = file.id;
+                self.content.link(range, kind, id);
+                self.files[at].loose = false;
             }
         }
     }
 
     /// Hands out the files, which leave the composer.
     pub fn take_attachments(&mut self) -> Vec<StoredAttachment> {
-        std::mem::take(&mut self.attachments)
+        let taken = self.attachments();
+        self.content.unlink(|_| true);
+        // Undo may bring a chip back, so its file stays.
+        for file in &mut self.files {
+            file.loose = false;
+        }
+        taken
+    }
+
+    /// How many files go out with the text, or will once they are stored.
+    pub fn file_count(&self) -> usize {
+        let on_the_way = self.content.chips.iter().filter(|chip| {
+            let file = chip.file.and_then(|id| self.file(id));
+            file.is_some_and(|file| file.stored().is_none())
+        });
+        self.attachments().len() + on_the_way.count()
+    }
+
+    /// The name of a file in the text that Steady doesn't have yet.
+    pub fn uploading(&self) -> Option<&str> {
+        let mut chips = self.content.chips.iter().filter_map(|chip| chip.file);
+        chips.find_map(|id| match &self.file(id)?.state {
+            FileState::Uploading(name) => Some(name.as_str()),
+            FileState::Stored(_) => None,
+        })
+    }
+
+    /// What to call a pasted image with this extension, after the label that its chip would get.
+    pub(crate) fn next_image_name(&self, extension: &str) -> String {
+        format!("{IMAGE} {}.{extension}", next_image(&self.content.text))
+    }
+
+    /// Puts a chip for `file` at the cursor. Returns what names the file here, for
+    /// [`stored`](Self::stored), and the chip's label.
+    pub fn insert_file(&mut self, file: &NewFile) -> (FileId, String) {
+        let text = self.content.text.clone();
+        let (with, id, label) = self.new_chip(&text, file);
+        self.put(&with);
+        (id, label)
+    }
+
+    /// Puts chips for files in the place of parts of the text at `within`, such as the paths in
+    /// what was pasted, as a step of its own. The parts are in order, and counted from the start
+    /// of `within`.
+    pub fn replace_with_files(
+        &mut self,
+        within: Range<usize>,
+        parts: &[(Range<usize>, NewFile)],
+    ) -> Vec<FileId> {
+        let mut with = self.content.part(within.clone());
+        let mut ids = Vec::new();
+        // The text that the labels are told apart from.
+        let mut labels = self.content.text.clone();
+        let mut chips = Vec::new();
+        for (at, file) in parts {
+            let (chip, id, label) = self.new_chip(&labels, file);
+            labels.push_str(&label);
+            ids.push(id);
+            chips.push((at, chip));
+        }
+        // From the end, so that the places before stay.
+        for (at, chip) in chips.into_iter().rev() {
+            with.replace(at.clone(), &chip);
+        }
+        self.operator = None;
+        self.edit(None, within, &with);
+        self.keep_cursor_on_text();
+        ids
+    }
+
+    /// A chip for a file that is on its way, labelled apart from what `text` has.
+    fn new_chip(&mut self, text: &str, file: &NewFile) -> (Content, FileId, String) {
+        let id = FileId::next();
+        let (label, kind) = if file.is_image {
+            let number = next_image(text);
+            (format!("[{IMAGE} {number}]"), ChipKind::Image)
+        } else {
+            let name = label_name(&file.name);
+            let mut label = format!("[{name}]");
+            let mut number = 1;
+            while text.contains(&label) {
+                number += 1;
+                label = format!("[{name} {number}]");
+            }
+            (label, ChipKind::File)
+        };
+        self.await_upload(id, &file.name);
+        let chip = Placed {
+            at: 0..label.len(),
+            kind,
+            file: Some(id),
+        };
+        let content = Content {
+            text: label.clone(),
+            chips: vec![chip],
+        };
+        (content, id, label)
+    }
+
+    /// Has the chip that starts at `at` stand for a file that is on its way.
+    pub fn attach_to_chip(&mut self, at: usize, name: &str) -> Option<FileId> {
+        let mut chips = self.content.chips.iter_mut();
+        let chip = chips.find(|chip| chip.at.start == at && chip.file.is_none())?;
+        let id = FileId::next();
+        chip.file = Some(id);
+        self.await_upload(id, name);
+        Some(id)
+    }
+
+    /// Takes the file `id`, which is on its way.
+    fn await_upload(&mut self, id: FileId, name: &str) {
+        self.files.push(ComposerFile {
+            id,
+            state: FileState::Uploading(name.to_owned()),
+            loose: false,
+        });
+    }
+
+    /// Takes it that Steady stored the file `id`. Returns whether it is one of these.
+    pub fn stored(&mut self, id: FileId, attachment: StoredAttachment) -> bool {
+        let file = self.files.iter_mut().find(|file| file.id == id);
+        file.map(|file| file.state = FileState::Stored(attachment))
+            .is_some()
+    }
+
+    /// Drops the file `id` that Steady didn't store, with its label in the text. Returns whether
+    /// it is one of these.
+    pub fn forget_upload(&mut self, id: FileId) -> bool {
+        let Some(at) = self.files.iter().position(|file| file.id == id) else {
+            return false;
+        };
+        self.files.remove(at);
+        for (content, _) in self.undo.iter_mut().chain(&mut self.redo) {
+            content.unlink(|it| it == id);
+        }
+        self.killed.unlink(|it| it == id);
+        let mut chips = self.content.chips.iter();
+        let label = chips.find(|chip| chip.file == Some(id));
+        let label = label.map(|chip| chip.at.clone());
+        self.content.unlink(|it| it == id);
+        if let Some(at) = label.filter(|at| self.content.text[at.clone()].starts_with('[')) {
+            if self.cursor >= at.end {
+                self.cursor -= at.len();
+            } else if self.cursor > at.start {
+                self.cursor = at.start;
+            }
+            self.content.replace(at, &Content::default());
+            self.settle();
+            self.keep_cursor_on_text();
+        }
+        true
+    }
+
+    /// The stored file of the chip at the byte `at`.
+    pub fn file_at(&self, at: usize) -> Option<&StoredAttachment> {
+        let mut chips = self.content.chips.iter();
+        let chip = chips.find(|chip| chip.at.contains(&at))?;
+        self.file(chip.file?)?.stored()
     }
 
     /// Puts `text` in the place of what is there, which can be undone.
@@ -693,13 +1074,31 @@ impl Composer {
             self.settle();
         }
         self.edit(None, 0..self.content.len(), &with);
+        self.link_loose();
         self.keep_cursor_on_text();
     }
 
     /// Puts `text` before what is there, on lines of its own. The cursor stays where it is
     /// in the text.
     pub fn restore(&mut self, text: &str) {
-        let mut before = Content::plain(text);
+        self.put_before(Content::plain(text));
+        self.link_loose();
+    }
+
+    /// Puts what `earlier` has, with its files, before what is there.
+    pub(crate) fn restore_from(&mut self, earlier: Self) {
+        if self.content.text.is_empty() && self.loose_attachments().next().is_none() {
+            *self = earlier;
+            return;
+        }
+        self.files.extend(earlier.files);
+        if !earlier.content.text.is_empty() {
+            self.put_before(earlier.content);
+        }
+        self.link_loose();
+    }
+
+    fn put_before(&mut self, mut before: Content) {
         if !self.content.text.is_empty() {
             before.text.push('\n');
         }
@@ -709,19 +1108,21 @@ impl Composer {
         self.keep_cursor_on_text();
     }
 
-    /// Puts `text` after what is there, on lines of its own. The cursor stays where it is.
-    pub fn append(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+    /// Puts what `later` hasn't sent, with its files, after what is there, on lines of its own.
+    /// The cursor stays where it is.
+    pub(crate) fn append_from(&mut self, later: Self) {
+        let mut after = later.written().clone();
+        self.files.extend(later.files);
+        if !after.text.is_empty() {
+            if !self.content.text.is_empty() {
+                after.replace(0..0, &Content::plain("\n"));
+            }
+            let cursor = self.cursor;
+            let end = self.content.len();
+            self.edit(None, end..end, &after);
+            self.cursor = cursor;
         }
-        let mut after = Content::plain(text);
-        if !self.content.text.is_empty() {
-            after.text.insert(0, '\n');
-        }
-        let cursor = self.cursor;
-        let end = self.content.len();
-        self.edit(None, end..end, &after);
-        self.cursor = cursor;
+        self.link_loose();
         self.keep_cursor_on_text();
     }
 
@@ -793,6 +1194,11 @@ impl Composer {
         self.cursor = 0;
         self.undo.clear();
         self.redo.clear();
+        // Without their chips, only the files that never had one stay, and those of what was
+        // killed, which `C-y` puts back.
+        let killed = &self.killed.chips;
+        self.files
+            .retain(|file| file.loose || killed.iter().any(|chip| chip.file == Some(file.id)));
         std::mem::take(&mut self.content).text
     }
 
@@ -1265,8 +1671,8 @@ impl Composer {
         let mut units = Vec::new();
         let mut done = at.start;
         let own = self.content.chips.iter();
-        let own = own.filter(|(chip, _)| at.start <= chip.start && chip.end <= at.end);
-        for (chip, kind) in own {
+        let own = own.filter(|chip| at.start <= chip.at.start && chip.at.end <= at.end);
+        for Placed { at: chip, kind, .. } in own {
             self.push_characters(&mut units, done..chip.start);
             let label = kind.label(&self.text()[chip.clone()], chips);
             units.push(Unit {
@@ -1288,6 +1694,46 @@ impl Composer {
             chip: None,
         }));
     }
+}
+
+impl ComposerFile {
+    fn stored(&self) -> Option<&StoredAttachment> {
+        match &self.state {
+            FileState::Stored(attachment) => Some(attachment),
+            FileState::Uploading(_) => None,
+        }
+    }
+}
+
+/// What the label of an image's chip starts with, before its number.
+const IMAGE: &str = "Image";
+
+/// A file's name as its chip's label has it, which ends at the first `]`.
+fn label_name(name: &str) -> String {
+    one_line(name).replace('[', "(").replace(']', ")")
+}
+
+/// Where `text` has the label `[name]`, or `[name 2]` with any number.
+fn labels<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    text.match_indices('[').filter_map(move |(start, _)| {
+        let rest = text[start + 1..].strip_prefix(name)?;
+        let inside = &rest[..rest.find(']')?];
+        let is_numbered = inside
+            .strip_prefix(' ')
+            .is_some_and(|number| number.parse::<u32>().is_ok());
+        // An image's always has a number.
+        let is_label = is_numbered || inside.is_empty() && name != IMAGE;
+        is_label.then(|| start..start + 1 + name.len() + inside.len() + 1)
+    })
+}
+
+/// The number of the next image's label in `text`.
+fn next_image(text: &str) -> u32 {
+    let numbers = labels(text, IMAGE).filter_map(|at| {
+        let number = text[at].strip_suffix(']')?.rsplit(' ').next()?;
+        number.parse::<u32>().ok()
+    });
+    numbers.max().unwrap_or(0).saturating_add(1)
 }
 
 fn starting_mode(preset: Preset) -> ComposerMode {

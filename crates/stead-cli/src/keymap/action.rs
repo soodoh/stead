@@ -90,6 +90,8 @@ actions! {
     // The composer
     Send "send" "Send the message",
     Newline "newline" "New line",
+    PasteClipboard "paste_clipboard" "Paste an image or text from the clipboard",
+    OpenChip "open_chip" "Open the attachment under the cursor",
     NormalMode "normal_mode" "NORMAL mode",
     FocusConversation "focus_conversation" "Focus the conversation",
     FocusComposer "focus_composer" "Write in the composer",

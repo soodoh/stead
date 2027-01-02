@@ -798,9 +798,10 @@ fn is_kept(item: &Item) -> bool {
 
 /// What is written in a composer, if anything is.
 fn written(composer: &Composer) -> Option<(String, Vec<StoredAttachment>)> {
-    let is_empty = composer.draft().is_empty() && composer.attachments().is_empty();
+    let attachments = composer.draft_attachments();
+    let is_empty = composer.draft().is_empty() && attachments.is_empty();
     (!is_empty).then(|| {
         let text = composer.draft().to_owned();
-        (text, composer.attachments().to_vec())
+        (text, attachments)
     })
 }

@@ -9,6 +9,7 @@
 //! index has no Threads and Projects, is asked for a `thread_list` instead, and each Thread's
 //! directory stands in for its Project.
 
+mod attach;
 mod conversation;
 mod copy_mode;
 pub mod diff;
@@ -92,6 +93,8 @@ use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
 use crate::render::terminal::ClipboardWrite;
 use crate::text::{one_line, printable};
+use attach::{Attaching, Listing};
+pub use attach::{LocalFile, Media, PathEntry};
 pub(crate) use copy_mode::{CopySource, Copying, Mode};
 pub(crate) use diff::DiffView;
 use diff::{DiffRequestState, DiffTab};
@@ -260,6 +263,19 @@ pub enum Effect {
     },
     /// Put this on the user's clipboard.
     Copy(String),
+    /// Read the clipboard of the machine that `stead` runs on, then tell the app what is on it
+    /// with [`App::clipboard_read`].
+    ReadClipboard,
+    /// Read the files at the paths of the first of `choices` that has one at each, or else of the
+    /// last, then tell the app with [`App::files_read`].
+    ReadFiles {
+        /// Correlates the result.
+        id: u64,
+        /// Paths of this machine.
+        choices: Vec<Vec<PathBuf>>,
+    },
+    /// List this directory of this machine, then tell the app with [`App::files_listed`].
+    ListFiles(PathBuf),
     /// Put what a program in a Terminal copied on the user's clipboard.
     CopyForProgram(ClipboardWrite),
     /// Start the local Steady, which stopped on request. If that fails, tell the app with
@@ -510,6 +526,8 @@ pub(crate) enum NoticeKind {
 /// A note over the View that a key doesn't take away.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tip {
+    /// What it is about.
+    title: &'static str,
     text: String,
     time_left: Duration,
 }
@@ -527,6 +545,8 @@ pub struct ViewState<'a> {
     home: Option<&'a str>,
     /// Whether `stead` appears to be running inside an SSH session.
     pub(crate) is_ssh: bool,
+    /// What the directory has that "Attach file…" completes a path from.
+    pub(crate) listing: &'a Listing,
     pub(crate) connection: ConnectionState,
     pub(crate) environment: &'a EnvironmentName,
     pub(crate) environment_id: Option<Ulid>,
@@ -569,8 +589,8 @@ pub struct ViewState<'a> {
     pub(crate) palette_commands: &'a [PaletteCommand],
     pub(crate) command_palette: &'a PaletteState,
     pub(crate) settings: &'a Settings,
-    /// The note that shows over the View, if one does.
-    pub(crate) tip: Option<&'a str>,
+    /// The note that shows over the View, if one does: what it is about, and what it says.
+    pub(crate) tip: Option<(&'a str, &'a str)>,
     /// What the user is doing on the outline page.
     pub(crate) page_state: &'a PageState,
     pub(crate) details: bool,
@@ -885,6 +905,8 @@ pub struct App {
     /// The messages written in Subagent Views that Steady hasn't answered, as each was asked and
     /// as it was written.
     subagent_messages: Vec<(RequestBody, ComposerKey, String)>,
+    /// The files on their way to be attached.
+    attaching: Attaching,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
     /// How far Steady is with saving their text.
@@ -985,6 +1007,7 @@ impl App {
             subagent_composers: BTreeMap::new(),
             no_composer: Composer::default(),
             subagent_messages: Vec::new(),
+            attaching: Attaching::default(),
             composers: BTreeMap::new(),
             saving: BTreeMap::new(),
             since_typed: Duration::MAX,
@@ -1045,6 +1068,7 @@ impl App {
             unanswered: &self.unanswered,
             home: self.home.as_deref(),
             is_ssh: self.is_ssh,
+            listing: &self.attaching.listing,
             connection: self.connection,
             environment: &self.environment,
             environment_id: self.environment_id,
@@ -1072,7 +1096,7 @@ impl App {
             palette_commands: &self.palette_commands,
             command_palette: &self.command_palette,
             settings: &self.settings,
-            tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
+            tip: self.tip.as_ref().map(|tip| (tip.title, tip.text.as_str())),
             page_state: &self.page_state,
             details: self.details,
             panel: self.panel,
@@ -1252,6 +1276,7 @@ impl App {
         {
             effects.extend(self.sync_activity());
         }
+        effects.append(&mut self.attaching.queued);
         effects.extend(self.remember_focused_pane());
         self.check_resize_mode();
         self.fit_copy_mode();
@@ -1386,6 +1411,7 @@ impl App {
         self.diff_requested(id, &body);
         self.palette_requested(id, &body);
         self.popover_requested(id, &body);
+        self.upload_requested(id, &body);
         self.usage.requested(id, &body);
         self.welcome_requested(id, &body);
         let is_about_pending = pending::is_request(&body);
@@ -1945,6 +1971,10 @@ impl App {
             return effects;
         }
         match (body, outcome) {
+            (RequestBody::AttachmentUpload { name, .. }, outcome) => {
+                self.uploaded(request_id, &name, outcome);
+                Vec::new()
+            }
             (
                 RequestBody::AttachmentPath { .. },
                 Outcome::Result(ResponseBody::AttachmentPath { path }),
@@ -1966,7 +1996,7 @@ impl App {
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {
-                        add_before(self.composer_of(id.clone()), written);
+                        self.composer_of(id.clone()).restore_from(written);
                     }
                     if let Some(switch) = switch {
                         return self
@@ -2142,7 +2172,7 @@ impl App {
                 let mut message = error.message;
                 if !written.text().is_empty() {
                     let earlier = std::mem::replace(&mut self.kept, written);
-                    add_before(&mut self.kept, earlier);
+                    self.kept.restore_from(earlier);
                     message.push_str(" (the next new Thread gets your text)");
                 }
                 self.fail(message);
@@ -2182,6 +2212,15 @@ impl App {
             let composer = self.closed_composer(&id);
             self.composers.entry(id).or_insert(composer)
         }
+    }
+
+    /// Says something that is too long for a notice, in a note that wraps.
+    fn explain(&mut self, title: &'static str, text: String) {
+        self.tip = Some(Tip {
+            title,
+            text,
+            time_left: TIP_TIME,
+        });
     }
 
     fn fail(&mut self, text: String) {
@@ -2559,7 +2598,7 @@ impl App {
                     _ => Duration::ZERO,
                 };
                 let written = self.closed_composer(thread_id);
-                add_before(&mut self.composer, written);
+                self.composer.restore_from(written);
                 self.start_composer();
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
@@ -2648,9 +2687,12 @@ impl App {
                     // Its keys move borders, and no program gets what is typed.
                 } else if self.focused_terminal().is_some() || self.terminal_popup.is_some() {
                     return self.paste_in_terminal(&text);
+                } else if text.is_empty() && self.focus == Focus::Composer {
+                    // A terminal sends this where the clipboard has no text, such as an image.
+                    return self.ask_clipboard();
                 } else if self.paste_in_question(&text) {
                 } else if self.focus == Focus::Composer {
-                    self.composer_mut().paste(&text);
+                    self.paste_in_composer(&text);
                 }
             }
             Event::FocusGained => {
@@ -2887,6 +2929,13 @@ impl App {
             return effects;
         }
         let context = self.context();
+        // Where a terminal passes `Cmd+V` on, it does as `C-v` does.
+        if key.code == KeyCode::Char('v')
+            && key.modifiers == KeyModifiers::SUPER
+            && matches!(context, Context::Composer(_))
+        {
+            return self.act(Action::PasteClipboard, None);
+        }
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
         // Only what comes next can be the second press, which may take more than one key.
@@ -2951,6 +3000,7 @@ impl App {
         let instead = instead.map(|keys| format!("Press {keys} instead, or set"));
         let instead = instead.unwrap_or_else(|| "Set".to_owned());
         self.tip = Some(Tip {
+            title: "Tip",
             text: format!(
                 "Your terminal typed `{typed}` for Option, so {chord} didn't arrive. {instead} \
                  your terminal to send Option as Alt (Meta): \"Use Option as Meta Key\" in \
@@ -3053,10 +3103,13 @@ impl App {
                     return Vec::new();
                 }
                 let known = self.popover.known.clone();
-                self.composer_mut().chipify_before_cursor(&known);
+                let chip = self.composer_mut().chipify_before_cursor(&known);
+                self.attach_typed(chip);
                 self.composer_mut().newline();
                 self.after_question_composer_edit();
             }
+            Action::PasteClipboard => return self.ask_clipboard(),
+            Action::OpenChip => return self.open_chip(),
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
@@ -3367,7 +3420,7 @@ impl App {
     ) -> Vec<Effect> {
         let left = self.leave_thread();
         self.stash_awaited_composer();
-        add_before(&mut self.composer, std::mem::take(&mut self.kept));
+        self.composer.restore_from(std::mem::take(&mut self.kept));
         self.left_for_new_thread = self.view.take();
         self.selection = None;
         self.set_focus(Focus::Composer);
@@ -3421,6 +3474,11 @@ impl App {
             }
             return Vec::new();
         }
+        if self.waits_for_upload() {
+            return Vec::new();
+        }
+        // Their chips go with the text.
+        let attachments = self.shown_composer().attachments();
         let text = self.composer_mut().take();
         self.start_composer();
         self.popover.clear_open();
@@ -3434,7 +3492,8 @@ impl App {
         if let Some(thread) = &mut self.thread {
             thread.note_sent(&text);
         }
-        let attachments = self.composer_mut().take_attachments();
+        // And so do those without chips.
+        self.composer_mut().take_attachments();
         match way {
             Way::Queue => self.send_message(text, attachments, Some(FollowUp::Queue)),
             Way::Interrupt => self.send_in_view(attachments, |thread_id, attachments| {
@@ -3672,16 +3731,4 @@ fn is_quiet(body: &RequestBody) -> bool {
             // It says itself whether there is anything new.
             | RequestBody::SettingsText
     )
-}
-
-/// Puts the text of `earlier` before what `composer` has.
-fn add_before(composer: &mut Composer, mut earlier: Composer) {
-    if composer.text().is_empty() && composer.attachments().is_empty() {
-        *composer = earlier;
-        return;
-    }
-    if !earlier.text().is_empty() {
-        composer.restore(earlier.text());
-    }
-    composer.attach(earlier.take_attachments());
 }

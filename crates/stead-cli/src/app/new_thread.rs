@@ -829,7 +829,8 @@ impl App {
             .is_some_and(|record| record.empty)
         {
             if let Some(old_composer) = self.composers.remove(&switch.old_thread_id) {
-                super::add_before(self.composer_of(new_thread_id.clone()), old_composer);
+                self.composer_of(new_thread_id.clone())
+                    .restore_from(old_composer);
             }
             let remove_worktree = matches!(
                 self.new_thread.workspaces.get(&switch.old_thread_id),

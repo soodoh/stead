@@ -112,6 +112,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 PickerKind::Files => "Files".to_owned(),
                 PickerKind::Profiles => "Switch profile".to_owned(),
                 PickerKind::OpenableFiles => "Open file".to_owned(),
+                PickerKind::Attach => "Attach file".to_owned(),
             };
             let footer_text = if *kind == PickerKind::Files {
                 "Enter edits · file:line · Esc closes"
@@ -119,6 +120,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 "Enter switches · Esc closes"
             } else if *kind == PickerKind::OpenableFiles && view.is_ssh {
                 "Enter copies path · Esc closes"
+            } else if *kind == PickerKind::Attach {
+                "Tab completes · Enter attaches · Esc closes"
             } else if *kind == PickerKind::Models {
                 "Enter picks · type any model · Esc closes"
             } else if *kind == PickerKind::Workspaces {
@@ -1065,6 +1068,11 @@ fn status_lines(
         } else {
             "No matching profiles".to_owned()
         }
+    } else if kind == PickerKind::Attach {
+        match &view.listing.entries {
+            Err(why) => one_line(why),
+            Ok(_) => "No such file".to_owned(),
+        }
     } else if kind == PickerKind::NewThread {
         if query.trim().is_empty() {
             "No Projects yet — type a folder path or repo URL".to_owned()
@@ -1430,6 +1438,14 @@ fn row(
             let right = if view.is_ssh { "copy path" } else { "open" };
             (label, right.to_owned())
         }
+        Choice::PathEntry(index) => {
+            let entries = view.listing.entries.as_ref().ok();
+            match entries.and_then(|entries| entries.get(*index)) {
+                Some(entry) if entry.is_dir => (format!("{}/", entry.name), "folder".to_owned()),
+                Some(entry) => (entry.name.clone(), String::new()),
+                None => (String::new(), String::new()),
+            }
+        }
         Choice::SearchHit(_)
         | Choice::File(_)
         | Choice::Project(_)
@@ -1518,12 +1534,12 @@ pub(super) fn tip_area(text: &str, size: Size) -> Rect {
     }
 }
 
-pub(super) fn draw_tip(frame: &mut Frame<'_>, text: &str) {
+pub(super) fn draw_tip(frame: &mut Frame<'_>, title: &str, text: &str) {
     let area = tip_area(text, frame.area().as_size());
     if area.is_empty() {
         return;
     }
-    draw_frame(frame, area, "Tip", "click to dismiss");
+    draw_frame(frame, area, title, "click to dismiss");
     let inner = area.inner(Margin::new(2, 1));
     let lines = wrap(text, usize::from(inner.width).max(1));
     let lines: Vec<Line<'_>> = lines.into_iter().map(Line::from).collect();

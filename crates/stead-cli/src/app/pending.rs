@@ -145,7 +145,7 @@ impl Editing {
     fn is_changed(&self) -> bool {
         self.is_unsaved
             || self.composer.text() != self.began_with
-            || refs(self.composer.attachments()) != refs(&self.original.attachments)
+            || refs(&self.composer.attachments()) != refs(&self.original.attachments)
     }
 }
 
@@ -543,6 +543,9 @@ impl App {
         match newer.clone().find(|(_, it)| self.can_change(it)) {
             Some((at, message)) => self.edit_pending(message.clone(), at),
             None => {
+                if self.waits_for_upload() {
+                    return Vec::new();
+                }
                 let effects = self.leave_edit();
                 self.set_focus(Focus::Composer);
                 effects
@@ -552,6 +555,10 @@ impl App {
 
     /// Opens a Pending message in a composer of its own, after what was done to another is saved.
     fn edit_pending(&mut self, message: PendingMessage, at: usize) -> Vec<Effect> {
+        // Leaving an edit saves it, which has to wait for its files.
+        if self.is_editing_pending() && self.waits_for_upload() {
+            return Vec::new();
+        }
         let effects = self.leave_edit();
         let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
             return effects;
@@ -656,6 +663,9 @@ impl App {
 
     /// Saves the edit, or cancels its message if nothing is left of the text.
     pub(super) fn save_edit(&mut self) -> Vec<Effect> {
+        if self.waits_for_upload() {
+            return Vec::new();
+        }
         let Some(edit) = self.pending_messages.edit.take() else {
             return Vec::new();
         };
@@ -811,9 +821,7 @@ impl App {
         if composer.text().trim().is_empty() {
             return;
         }
-        let mut draft = std::mem::take(&mut self.composer);
-        composer.append(draft.draft());
-        composer.attach(draft.take_attachments());
+        composer.append_from(std::mem::take(&mut self.composer));
         self.composer = composer;
         self.since_typed = Duration::ZERO;
     }

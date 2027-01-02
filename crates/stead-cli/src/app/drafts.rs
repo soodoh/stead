@@ -155,7 +155,7 @@ impl App {
         let others = self.composers.iter().map(|(id, it)| (id.clone(), it));
         let unsaved: Vec<_> = others
             .chain(open)
-            .map(|(id, composer)| (id, composer.draft(), refs(composer.attachments())))
+            .map(|(id, composer)| (id, composer.draft(), refs(&composer.draft_attachments())))
             .filter(|(id, draft, files)| {
                 let refused = self.saving.get(id).and_then(|it| it.refused.as_deref());
                 self.saved_draft(id)
@@ -259,9 +259,10 @@ impl App {
     pub(super) fn change_thread(&mut self, id: &ThreadId, change: impl FnOnce(&mut Index)) {
         let before = self.index.draft(id).unwrap_or_default().to_owned();
         let files = refs(self.index.draft_attachments(id));
+        let had_files = self.composer_has_files(id, &files);
         change(&mut self.index);
         self.take_draft(id, &before);
-        self.take_files(id, &files);
+        self.take_files(id, &files, had_files);
     }
 
     /// Changes all records at once, as when `stead` has connected again.
@@ -282,7 +283,8 @@ impl App {
             let answered = saving.filter(|it| it.asked.iter().all(Asked::is_answered));
             let filed = answered.and_then(|it| it.filed.clone());
             let files = filed.unwrap_or_else(|| refs(self.index.draft_attachments(&id)));
-            (id, draft, files)
+            let had_files = self.composer_has_files(&id, &files);
+            (id, draft, files, had_files)
         });
         let before: Vec<_> = before.collect();
         change(self);
@@ -293,14 +295,25 @@ impl App {
                 saving.filed = None;
             }
         }
-        for (id, before, files) in before {
+        for (id, before, files, had_files) in before {
             self.take_draft(&id, &before);
-            self.take_files(&id, &files);
+            self.take_files(&id, &files, had_files);
         }
     }
 
-    /// Takes the files of a Thread's record if another Device has changed them from `before`.
-    fn take_files(&mut self, id: &ThreadId, before: &[ContentRef]) {
+    /// Whether the composer of a Thread has these files, and no others, go out with its Draft.
+    fn composer_has_files(&self, id: &ThreadId, files: &[ContentRef]) -> bool {
+        let composer = if self.view().open_thread() == Some(id) {
+            Some(&self.composer)
+        } else {
+            self.composers.get(id)
+        };
+        composer.is_some_and(|it| refs(&it.draft_attachments()) == files)
+    }
+
+    /// Takes the files of a Thread's record if another Device has changed them from `before`,
+    /// which the composer had as `had_files` says.
+    fn take_files(&mut self, id: &ThreadId, before: &[ContentRef], had_files: bool) {
         let now = self.index.draft_attachments(id).to_vec();
         if refs(&now) == before {
             return;
@@ -325,7 +338,7 @@ impl App {
         } else {
             self.composers.get_mut(id)
         };
-        if let Some(composer) = composer.filter(|it| refs(it.attachments()) == before) {
+        if let Some(composer) = composer.filter(|it| had_files && it.uploading().is_none()) {
             composer.set_attachments(now);
             self.changed = true;
         }
@@ -381,8 +394,13 @@ impl App {
         } else {
             self.composers.get_mut(id)
         };
-        if let Some(composer) = composer.filter(|it| it.draft() == before) {
+        // A file that is on its way is a change here, whose chip another text would take.
+        let unchanged = |it: &&mut Composer| it.draft() == before && it.uploading().is_none();
+        if let Some(composer) = composer.filter(unchanged) {
+            // The files stay until the record says otherwise.
+            let files = composer.draft_attachments();
             composer.replace(&draft);
+            composer.set_attachments(files);
             composer.recognize_chips(&known, false);
             self.changed = true;
         }
@@ -426,9 +444,8 @@ impl App {
         let known = self.popover.known.clone();
         let was_recalled = self.shown_composer().is_recalled();
         let mut composer = std::mem::take(self.composer_mut());
-        if (key.code, key.modifiers) == (KeyCode::Char(' '), KeyModifiers::NONE) {
-            composer.chipify_before_cursor(&known);
-        }
+        let is_space = (key.code, key.modifiers) == (KeyCode::Char(' '), KeyModifiers::NONE);
+        let chip = is_space.then(|| composer.chipify_before_cursor(&known));
         // Not every message to a Subagent is the user's, so there is nothing to recall there. In the
         // edit of a Pending message or a docked question, it would take that one's place.
         let recalls = self.subagent_views() == 0
@@ -446,6 +463,7 @@ impl App {
             composer.recognize_chips(&known, false);
         }
         *self.composer_mut() = composer;
+        self.attach_typed(chip.flatten());
         self.after_question_composer_edit();
         // Sending and leaving are actions, which the keymap has the keys of.
         if asked == Some(ComposerAction::OlderMessages)

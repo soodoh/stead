@@ -262,6 +262,8 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (THREAD, "C-o", Action::ThreadOptions),
     (THREAD, "S-Tab", Action::CycleMode),
     (COMPOSER, "C-d", Action::QuitIfEmpty),
+    (COMPOSER, "C-v", Action::PasteClipboard),
+    (&[NORMAL], "g x", Action::OpenChip),
     (&[INSERT], "Esc", Action::NormalMode),
     (&[NORMAL], "Esc", Action::FocusConversation),
     (TERMINALS, "C-\\ C-n", Action::LeaveTerminal),

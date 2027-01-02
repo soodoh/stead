@@ -7,7 +7,7 @@
 //! committed snapshot per size in [`SIZES`].
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -20,9 +20,11 @@ use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
 use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::app::{
-    App, AppInput, DirEntry, Effect, Exit, FileTarget, Launch, Mark, PaletteCommand, PopupPlace,
+    App, AppInput, DirEntry, Effect, Exit, FileTarget, Launch, Mark, PaletteCommand, PathEntry,
+    PopupPlace,
 };
 use stead_cli::click_routing::ClickTarget;
+use stead_cli::clipboard::Clipped;
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::opener::probe_local_image;
@@ -59,6 +61,8 @@ pub trait HeadlessApp {
     fn render(&self, frame: &mut Frame<'_>);
 }
 
+type ClipboardFn = dyn Fn() -> Result<Clipped, String>;
+type FileListerFn = dyn Fn(&Path) -> Result<Vec<PathEntry>, String>;
 type RootScannerFn = dyn Fn(&str, u8) -> Result<Vec<String>, String>;
 type DirListerFn = dyn Fn(&str) -> Result<Vec<DirEntry>, String>;
 
@@ -86,6 +90,10 @@ pub struct SteadTui {
     pub no_browser: Option<String>,
     /// Why the system viewer can't be opened, if it can't.
     pub no_viewer: Option<String>,
+    /// Stands in for the system clipboard.
+    clipboard: Box<ClipboardFn>,
+    /// Lists a directory for "Attach file…".
+    file_lister: Box<FileListerFn>,
     /// Deterministic root scanner for welcome wizard tests.
     root_scanner: Box<RootScannerFn>,
     /// Deterministic directory lister for welcome wizard tests.
@@ -117,6 +125,8 @@ impl SteadTui {
             steady_starts: Cell::new(0),
             no_browser: None,
             no_viewer: None,
+            clipboard: Box::new(|| Ok(Clipped::Empty)),
+            file_lister: Box::new(tui::list_files),
             root_scanner: Box::new(|path, _| Err(format!("cannot read `{path}`"))),
             dir_lister: Box::new(|_| Ok(Vec::new())),
             exit: None,
@@ -126,6 +136,24 @@ impl SteadTui {
     /// Opens the welcome wizard on startup for wizard tests.
     pub fn with_welcome(mut self, open: bool) -> Self {
         self.app = self.app.with_welcome(open);
+        self
+    }
+
+    /// Has reading the clipboard find what `clipboard` says.
+    pub fn with_clipboard(
+        mut self,
+        clipboard: impl Fn() -> Result<Clipped, String> + 'static,
+    ) -> Self {
+        self.clipboard = Box::new(clipboard);
+        self
+    }
+
+    /// Overrides what "Attach file…" lists.
+    pub fn with_file_lister(
+        mut self,
+        lister: impl Fn(&Path) -> Result<Vec<PathEntry>, String> + 'static,
+    ) -> Self {
+        self.file_lister = Box::new(lister);
         self
     }
 
@@ -200,6 +228,8 @@ impl SteadTui {
                 copied.push((write.target, write.text.clone()));
                 Ok(())
             },
+            read_clipboard: &|| (self.clipboard)(),
+            list_files: &|directory| (self.file_lister)(directory),
             start_steady: &|| self.steady_starts.set(self.steady_starts.get() + 1),
         };
         self.exit = tui::carry_out(&mut self.app, effects, outside);
