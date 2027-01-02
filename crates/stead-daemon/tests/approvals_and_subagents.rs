@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, outcomes, shape};
+use common::index::wait_for_thread_index;
 use common::{Home, outcome, wait_for, write_script};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ use stead_fake_harness::{Action, ApprovalSpec, Scenario, SubagentSpec, TurnSpec}
 use stead_protocol::request::{ErrorCode, MAX_MESSAGE_LEN, Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::Principal;
 use stead_protocol::thread::{
-    BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, THREAD_RECORD_KIND, ThreadState,
+    BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, ThreadState,
 };
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOptionId, ChoiceId, HarnessRequestId,
@@ -55,26 +56,8 @@ fn refusal(client: &Client, body: RequestBody) -> (ErrorCode, String) {
     }
 }
 
-/// Subscribes to the Environment index on a fresh connection and waits until `ready` returns
-/// `Some` for `thread_id`'s `thread` record.
-fn wait_for_thread_index<T>(
-    home: &Home,
-    thread_id: &ThreadId,
-    what: &str,
-    ready: impl Fn(&Value) -> Option<T>,
-) -> T {
-    let (client, _) = home.connect();
-    let sub = client.subscribe_environment_index();
-    wait_for(what, || {
-        while client.events().try_recv().is_ok() {}
-        let (_, records) = client.environment_index(sub)?;
-        records
-            .get(THREAD_RECORD_KIND, thread_id.as_str())
-            .and_then(&ready)
-    })
-}
-
 /// Reads `thread_id`'s current `thread` record from the Environment index snapshot.
+#[track_caller]
 fn thread_index_record(home: &Home, thread_id: &ThreadId) -> Value {
     wait_for_thread_index(home, thread_id, "thread index record", |v| Some(v.clone()))
 }

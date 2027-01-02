@@ -14,6 +14,7 @@ pub mod ambient;
 pub mod claude;
 pub mod diagnostics;
 pub mod home;
+pub mod index;
 pub mod pi;
 pub mod process;
 pub mod say;

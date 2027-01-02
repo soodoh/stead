@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use common::claude::{FakeClaude, Follower, session_after, turns};
 use common::diagnostics::WaitForNoProcess;
+use common::index;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, end_holder, outcome, wait_for, write_script};
 use github::{FakeGitHub, TOKEN};
@@ -28,7 +29,7 @@ use stead_protocol::migration::{MigrationReport, MigrationSource, T3OverlayRepor
 use stead_protocol::project::Project;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread::{THREAD_RECORD_KIND, Thread, ThreadParent};
+use stead_protocol::thread::{Thread, ThreadParent};
 use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, Origin};
 
 const FIRST: &str = "11111111-1111-4111-8111-111111111111";
@@ -186,10 +187,10 @@ impl Running<'_> {
     }
 
     /// The Environment index's record of a Thread, once it has one like that.
+    #[track_caller]
     fn record(&self, thread: &Thread, wanted: impl Fn(&Value) -> bool) -> Value {
-        wait_for("the Thread's record", || {
-            let (_, records) = self.client.environment_index(self.index)?;
-            let record = records.get(THREAD_RECORD_KIND, thread.id.as_str())?;
+        let what = "the Thread's record";
+        index::wait_for_thread_record(&self.client, self.index, &thread.id, what, |record| {
             wanted(record).then(|| record.clone())
         })
     }
