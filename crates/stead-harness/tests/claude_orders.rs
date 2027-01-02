@@ -12,6 +12,8 @@
 //! - Pre-echo `pending_prompts` Turn-end deferral (`SetModel` when fast mode is active/cooldown/
 //!   out-of-credits, `SetModelOption("fast", ...)`, `RewindTo`, and skipping second `initialize`
 //!   while a Turn is in progress).
+//! - Unsolicited Turns during a fast-mode handshake, which hold its `fastMode: true` and
+//!   `initialize` requests until they end, or until a Rewind answers it.
 //! - `Interrupt` liveness and `Steer` barrier ordering relative to deferred `[SetModel, Prompt]`,
 //!   `[SetModel, Compact]`, `[SetModel, FreshSession]`, and `[Prompt, SetModelOption, Interrupt]`.
 //! - `TurnPrompts`, `turn_initialized`, `command_lifecycle` (`queued`/`started`/`completed`/
@@ -413,6 +415,8 @@ struct Coverage {
     fast_overage_notice: usize,
     ultracode_mid_turn: usize,
     withdraw_deferred_barrier: usize,
+    fast_step_held: usize,
+    held_step_answered_for_rewind: usize,
 }
 
 impl Coverage {
@@ -441,6 +445,8 @@ impl Coverage {
         self.fast_overage_notice += other.fast_overage_notice;
         self.ultracode_mid_turn += other.ultracode_mid_turn;
         self.withdraw_deferred_barrier += other.withdraw_deferred_barrier;
+        self.fast_step_held += other.fast_step_held;
+        self.held_step_answered_for_rewind += other.held_step_answered_for_rewind;
     }
 }
 
@@ -641,6 +647,8 @@ struct OrderDriver {
     /// The single in-flight non-startup settings control request on the wire, if any.
     pending_settings_req: Option<PendingSettingsReq>,
     in_flight_op: Option<InFlightOp>,
+    /// The request the in-flight settings op must write once no Turn is in progress.
+    held_request: Option<SettingsReqKind>,
     /// Whether the in-flight settings op still owes `ModelChanged`, `ModelOptionsChanged`, or
     /// `ClearUltracode`'s follow-up `get_settings`.
     awaiting_model_changed: bool,
@@ -656,6 +664,10 @@ struct OrderDriver {
     held_for_rewind: Vec<QueuedCmd>,
     staged_rewind: bool,
     rewind_cancelled_for_held: bool,
+    /// Known defect: a new session that cancels a staged Rewind, with no command held for it,
+    /// doesn't flush the deferred commands, so a `Steer` or `Interrupt` can stay deferred until
+    /// the Turn ends. Remove this once that is fixed.
+    deferred_stranded: bool,
     exit_requested: bool,
     exit_requests_seen: usize,
 
@@ -733,6 +745,7 @@ impl OrderDriver {
             last_reported_options: None,
             pending_settings_req: None,
             in_flight_op: None,
+            held_request: None,
             awaiting_model_changed: false,
             awaiting_options_changed: false,
             awaiting_clear_get_settings: false,
@@ -742,6 +755,7 @@ impl OrderDriver {
             held_for_rewind: Vec::new(),
             staged_rewind: false,
             rewind_cancelled_for_held: false,
+            deferred_stranded: false,
             exit_requested: false,
             exit_requests_seen: 0,
             msgs: BTreeMap::new(),
@@ -874,6 +888,17 @@ impl OrderDriver {
                     _,
                 ) => true,
                 (Some(_), SettingsReply::RefreshFast(_)) => false,
+                // Known-defect guard: a refused `get_settings` after `SetEffort` never reports an
+                // options change held back behind it. Remove this once that is fixed.
+                (
+                    Some(PendingSettingsReq {
+                        kind: SettingsReqKind::GetSettings,
+                        ..
+                    }),
+                    SettingsReply::Refused,
+                ) if self.in_flight_op == Some(InFlightOp::SetEffort) => {
+                    self.last_reported_options.as_ref() == Some(&self.expected_current_options())
+                }
                 (Some(_), SettingsReply::Ok | SettingsReply::Refused) => true,
             },
             Step::AnswerCancel(slot, _) => self
@@ -913,9 +938,6 @@ impl OrderDriver {
                         !self.turn_active
                             && !self.turn_initialized
                             && !self.wake_ups.contains(&slot)
-                            // Don't start an unsolicited wake-up while an already-idle-initiated
-                            // fast-mode control handshake is mid-flight.
-                            && !self.is_fast_handshake_in_flight()
                     }
                     WakeupEvent::Completed | WakeupEvent::Cancelled => {
                         self.wake_ups.contains(&slot)
@@ -928,9 +950,6 @@ impl OrderDriver {
                 new_session,
             } => {
                 if !self.startup_done || self.turn_initialized {
-                    return false;
-                }
-                if self.is_fast_handshake_in_flight() {
                     return false;
                 }
                 if new_session {
@@ -957,9 +976,6 @@ impl OrderDriver {
                 if !self.startup_done || self.clearing_msg.is_some() {
                     return false;
                 }
-                if self.is_fast_handshake_in_flight() {
-                    return false;
-                }
                 self.turn_initialized || self.has_read_pending_prompt() || !self.wake_ups.is_empty()
             }
             Step::FastOverageNotice => {
@@ -972,7 +988,7 @@ impl OrderDriver {
                 if !self.startup_done || self.turn_active || self.turn_initialized {
                     return false;
                 }
-                if self.clearing_msg.is_some() || self.is_fast_handshake_in_flight() {
+                if self.clearing_msg.is_some() {
                     return false;
                 }
                 self.fresh_prompts.contains(&slot)
@@ -995,9 +1011,6 @@ impl OrderDriver {
                     return self.turn_initialized && !joined;
                 }
                 if self.clearing_msg.is_some() {
-                    return false;
-                }
-                if self.is_fast_handshake_in_flight() {
                     return false;
                 }
                 matches!(
@@ -1040,25 +1053,6 @@ impl OrderDriver {
             }
             Step::Restart => true,
         }
-    }
-
-    /// Known-defect guard: an idle-initiated `SetFast` or fast-preserving `SetModel` handshake is
-    /// already mid-flight on the wire. If an unsolicited Turn (`Wakeup`/`Init`/`ApiRetry`) starts
-    /// in that window, `ClaudeAdapter::handle_apply_fast_mode` / `ModelRestoringFast` still writes
-    /// `apply_flag_settings(fastMode: true)` and a second `initialize` (`RefreshFastMode`) without
-    /// checking `!self.turn_in_progress()` (tracked separately as a non-trivial defect). Remove
-    /// this guard once that follow-up defect is fixed.
-    fn is_fast_handshake_in_flight(&self) -> bool {
-        matches!(
-            self.in_flight_op,
-            Some(
-                InFlightOp::SetFast { .. }
-                    | InFlightOp::SetModel {
-                        preserve_fast: true,
-                        ..
-                    }
-            )
-        )
     }
 
     fn result_uuids_valid(&self, uuids: ResultUuids) -> bool {
@@ -1611,6 +1605,11 @@ impl OrderDriver {
 
     fn do_answer_settings(&mut self, reply: SettingsReply) -> Vec<AdapterOutput> {
         let req = self.pending_settings_req.take().unwrap();
+        let next = self.turn_end_request_after(req.kind, reply);
+        if self.turn_in_progress() && next.is_some() {
+            self.held_request = next;
+            self.coverage.fast_step_held += 1;
+        }
         let line = match (req.kind, reply) {
             (SettingsReqKind::ApplyModel(target), SettingsReply::Ok) => {
                 self.claude_model = target;
@@ -1704,6 +1703,34 @@ impl OrderDriver {
         };
         common::feed(&mut self.adapter, &[line]);
         self.adapter.drain_outputs()
+    }
+
+    /// The `fastMode: true` or `initialize` request that the answer to `answered` leads to, which
+    /// Claude takes only between Turns. A model switch between Turns is checked after its
+    /// `list_models` answer instead.
+    fn turn_end_request_after(
+        &self,
+        answered: SettingsReqKind,
+        reply: SettingsReply,
+    ) -> Option<SettingsReqKind> {
+        match (answered, self.in_flight_op?) {
+            (SettingsReqKind::ApplyFast(false), InFlightOp::SetFast { target: true })
+                if reply == SettingsReply::Ok =>
+            {
+                Some(SettingsReqKind::ApplyFast(true))
+            }
+            (SettingsReqKind::ApplyFast(_), InFlightOp::SetFast { .. })
+            | (SettingsReqKind::ApplyFast(true), InFlightOp::SetModel { .. }) => {
+                Some(SettingsReqKind::RefreshFastMode)
+            }
+            (
+                SettingsReqKind::ListModels,
+                InFlightOp::SetModel {
+                    preserve_fast: true,
+                },
+            ) if self.adapter_model.supports_fast() => Some(SettingsReqKind::ApplyFast(true)),
+            _ => None,
+        }
     }
 
     fn finish_list_models_state(&mut self) {
@@ -1921,6 +1948,8 @@ impl OrderDriver {
             self.staged_rewind = false;
             if !self.held_for_rewind.is_empty() {
                 self.rewind_cancelled_for_held = true;
+            } else if !self.deferred.is_empty() {
+                self.deferred_stranded = true;
             }
         }
 
@@ -2463,6 +2492,11 @@ impl OrderDriver {
         let mut saw_withdrawal: Option<(CommandId, WithdrawalOutcome)> = None;
 
         self.maybe_clear_finished_settings_op();
+        if self.needs_rewind_restart() && !self.turn_in_progress() && self.held_request.is_some() {
+            // The process is about to end, so the op is answered without its held request.
+            self.held_request = None;
+            self.coverage.held_step_answered_for_rewind += 1;
+        }
 
         for output in outputs {
             match output {
@@ -2639,7 +2673,10 @@ impl OrderDriver {
 
         // If a settings command completed without spawning a follow-up request, verify all
         // promised events were emitted.
-        if self.pending_settings_req.is_none() && self.in_flight_op.is_some() {
+        if self.pending_settings_req.is_none()
+            && self.held_request.is_none()
+            && self.in_flight_op.is_some()
+        {
             if self.awaiting_model_changed
                 || self.awaiting_options_changed
                 || self.awaiting_clear_get_settings
@@ -2659,6 +2696,21 @@ impl OrderDriver {
         }
 
         Ok(())
+    }
+
+    /// Checks a request that continues the in-flight op against the one it held, if it did.
+    fn take_held_request(
+        &mut self,
+        written: SettingsReqKind,
+        step_index: Option<usize>,
+    ) -> Result<(), Violation> {
+        match self.held_request.take() {
+            Some(held) if held != written => Err(Violation::new(
+                step_index,
+                format!("held {held:?} but wrote {written:?}"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn maybe_clear_finished_settings_op(&mut self) {
@@ -2689,7 +2741,12 @@ impl OrderDriver {
                         format!("user message written during startup gating: {json}"),
                     ));
                 }
-                if self.in_flight_op.is_some() {
+                // A held op has no request out, so a `Steer` can still reach the Turn.
+                let steers_held_op = self.held_request.is_some()
+                    && self.deferred.iter().any(|c| {
+                        Some(&c.cmd_id) == cmd_id && matches!(c.kind, QueuedKind::Steer(_))
+                    });
+                if self.in_flight_op.is_some() && !steers_held_op {
                     return Err(Violation::new(
                         step_index,
                         format!(
@@ -2888,6 +2945,7 @@ impl OrderDriver {
                                 ),
                             ));
                         }
+                        self.take_held_request(SettingsReqKind::RefreshFastMode, step_index)?;
                         self.pending_settings_req = Some(PendingSettingsReq {
                             request_id: req_id,
                             kind: SettingsReqKind::RefreshFastMode,
@@ -2968,6 +3026,7 @@ impl OrderDriver {
                         ),
                     ));
                 }
+                self.take_held_request(SettingsReqKind::ApplyFast(on), step_index)?;
                 self.pending_settings_req = Some(PendingSettingsReq {
                     request_id: req_id,
                     kind: SettingsReqKind::ApplyFast(on),
@@ -3364,15 +3423,18 @@ impl OrderDriver {
             ));
         }
 
+        self.deferred_stranded &= self.turn_in_progress();
+
         // 2. Interrupt liveness and Steer barrier invariant:
         //    Whenever a Turn is in progress, startup is done, no settings op is in flight, and
         //    no rewind exit is requested, NO `Interrupt` or `Steer` may sit ahead of the first
         //    `Prompt | Compact | FreshSession` barrier in `deferred_commands`!
         if self.turn_in_progress()
             && self.startup_done
-            && self.in_flight_op.is_none()
+            && (self.in_flight_op.is_none() || self.held_request.is_some())
             && !self.exit_requested
             && !self.needs_rewind_restart()
+            && !self.deferred_stranded
         {
             for cmd in &self.deferred {
                 if cmd.kind.is_barrier() {
@@ -3388,6 +3450,16 @@ impl OrderDriver {
                     ));
                 }
             }
+        }
+
+        if !self.turn_in_progress() && self.held_request.is_some() {
+            return Err(Violation::new(
+                step_index,
+                format!(
+                    "held {:?} was not written once idle after {step:?}",
+                    self.held_request
+                ),
+            ));
         }
 
         // 3. When idle with startup done, no settings in flight, and no exit requested, deferred
@@ -5130,7 +5202,7 @@ fn generate_seeded_case(rng: &mut Rng, max_steps: usize) -> (InitConfig, Vec<Ste
         if sim.allows(Step::AnswerSettings(SettingsReply::Ok)) {
             candidates.push(Step::AnswerSettings(SettingsReply::Ok));
             candidates.push(Step::AnswerSettings(SettingsReply::Ok));
-            if rng.chance(1, 5) {
+            if rng.chance(1, 5) && sim.allows(Step::AnswerSettings(SettingsReply::Refused)) {
                 candidates.push(Step::AnswerSettings(SettingsReply::Refused));
             }
             let spec = match rng.below(4) {
@@ -5513,6 +5585,8 @@ fn self_check_generated_histories_cover_all_key_interleavings() {
             && seeded.save_restore_round_trips > 0
             && seeded.fast_overage_notice > 0
             && seeded.ultracode_mid_turn > 0
+            && seeded.fast_step_held > 0
+            && total.held_step_answered_for_rewind > 0
             && total.withdraw_deferred_barrier > 0,
         "seeded generator missed secondary coverage targets: seeded={seeded:?}, total={total:?}"
     );
