@@ -29,7 +29,7 @@ use crate::connections::Clock;
 use crate::database::Database;
 use crate::database::quota::{self as db_quota, QuotaReading};
 use crate::harnesses::adapter::HarnessAdapter;
-use crate::harnesses::direct_command;
+use crate::harnesses::{direct_command, home_variable};
 use crate::profile::{HarnessProfile, ProfileSource, Profiles};
 use crate::projects::git;
 use crate::settings::sections::{SecretValue, Usage, UsageSource};
@@ -378,18 +378,22 @@ impl State {
                 return (self.context.clock)();
             }
         };
-        let command =
-            match direct_command(&spec, home_dir.as_deref(), &self.context.profiles.variables) {
-                Ok(command) => command,
-                Err(error) => {
-                    tracing::warn!(
-                        profile = %profile.slug,
-                        %error,
-                        "cannot prepare agy usage probe command"
-                    );
-                    return (self.context.clock)();
-                }
-            };
+        let command = match direct_command(
+            &spec,
+            home_dir.as_deref(),
+            home_variable(profile.harness),
+            &self.context.profiles.variables,
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                tracing::warn!(
+                    profile = %profile.slug,
+                    %error,
+                    "cannot prepare agy usage probe command"
+                );
+                return (self.context.clock)();
+            }
+        };
         let stdout = match git::run_cancellable(
             command,
             &spec.binary.display().to_string(),

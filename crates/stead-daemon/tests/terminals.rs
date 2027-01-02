@@ -374,6 +374,7 @@ fn non_ephemeral_terminal_persists_survives_view_close_and_steady_restart() {
                     "-c".to_owned(),
                     "echo started; while IFS= read -r line; do echo \"got:$line\"; done".to_owned(),
                 ],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -713,6 +714,7 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
                         out_dir.join("oom").display(),
                     ),
                 ],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -799,6 +801,7 @@ fn terminal_uses_configured_shell_sets_environment_and_raises_oom_score_adj() {
                             out_dir.join("oom0").display(),
                         ),
                     ],
+                    env_remove: Vec::new(),
                     env: BTreeMap::new(),
                 },
                 ephemeral: false,
@@ -835,6 +838,7 @@ fn latest_activity_sizing_and_terminal_resync_across_views() {
             command: TerminalCommand::Exec {
                 program: size_echo(),
                 args: Vec::new(),
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -949,6 +953,7 @@ fn palette_from_most_recently_active_client_propagates_to_all_holders() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), t1_script],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1015,6 +1020,7 @@ fn palette_from_most_recently_active_client_propagates_to_all_holders() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), t2_script],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1117,6 +1123,7 @@ fn environment_index_publishes_metadata_counters_and_foreground_program() {
                      while :; do echo back-in-shell; sleep 0.05; done"
                         .to_owned(),
                 ],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1209,6 +1216,7 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), script],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1338,6 +1346,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
                         workdir.join("env").display(),
                     ),
                 ],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: true,
@@ -1430,6 +1439,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
                         wait_file_script(&workdir, "signin-done")
                     ),
                 ],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: true,
@@ -1465,6 +1475,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: true,
@@ -1501,6 +1512,7 @@ fn ephemeral_popup_and_sign_in_terminals_idle_timeout_and_no_persistence() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: true,
@@ -1558,6 +1570,7 @@ fn slow_terminal_client_resyncs_through_real_steady() {
                         gate_dir.join("done").display()
                     ),
                 ],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1708,6 +1721,7 @@ fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), "kill -TERM $$".to_owned()],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1737,6 +1751,7 @@ fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), "echo done; exit 0".to_owned()],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1759,6 +1774,7 @@ fn signaled_exit_on_exit_close_and_project_delete_clean_up_terminals() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: false,
@@ -1807,6 +1823,7 @@ fn command(project_id: &ProjectId, cwd: &Path, script: &str) -> SpawnTerminal {
         command: TerminalCommand::Exec {
             program: PathBuf::from("/bin/sh"),
             args: vec!["-c".to_owned(), script.to_owned()],
+            env_remove: Vec::new(),
             env: BTreeMap::new(),
         },
         ephemeral: false,
@@ -2095,6 +2112,7 @@ fn a_restart_that_cannot_start_the_program_leaves_the_terminal_ended() {
             command: TerminalCommand::Exec {
                 program: program.clone(),
                 args: Vec::new(),
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ..command(&project_id, &repo, "")
@@ -2622,6 +2640,7 @@ fn restarting_a_fast_exiting_on_exit_close_terminal_delivers_its_final_screen() 
             command: TerminalCommand::Exec {
                 program: program.clone(),
                 args: Vec::new(),
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             on_exit: TerminalOnExit::Close,
@@ -4240,6 +4259,7 @@ fn an_ephemeral_sign_in_terminal_retries_removal_and_fires_on_ended_once() {
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), exit_once_created(&marker)],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral: true,

@@ -274,6 +274,7 @@ fn spawn_sleeping_terminal(
             command: TerminalCommand::Exec {
                 program: PathBuf::from("/bin/sh"),
                 args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                env_remove: Vec::new(),
                 env: BTreeMap::new(),
             },
             ephemeral,
@@ -780,6 +781,7 @@ fn spawn_placed_script(
         command: TerminalCommand::Exec {
             program: PathBuf::from("/bin/sh"),
             args: vec!["-c".to_owned(), script.to_owned()],
+            env_remove: Vec::new(),
             env: BTreeMap::new(),
         },
         ephemeral: false,
@@ -883,6 +885,7 @@ fn terminal_placement_worktree_setup_on_exit_close_and_explicit_close_mutate_lay
                 command: TerminalCommand::Exec {
                     program: PathBuf::from("/bin/sh"),
                     args: vec!["-c".to_owned(), "sleep 60".to_owned()],
+                    env_remove: Vec::new(),
                     env: BTreeMap::new(),
                 },
                 ephemeral: true,
