@@ -1773,7 +1773,7 @@ impl ClaudeAdapter {
     fn handle_init(&mut self, init: wire::Init) {
         self.session_saved = true;
         self.turn_initialized = true;
-        self.follow_session(init.session_id);
+        let cancelled_rewind = self.follow_session(init.session_id);
         let takes_messages = !init.user_message_uuids.is_empty();
         if !self.turn_active {
             self.background.begin_turn(takes_messages);
@@ -1839,6 +1839,10 @@ impl ClaudeAdapter {
                     reason,
                 },
             );
+        }
+        // Last, because what may go mid-Turn depends on the fast mode this `init` reports.
+        if cancelled_rewind {
+            self.flush_deferred();
         }
     }
 
