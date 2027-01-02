@@ -798,7 +798,8 @@ pub enum EventKind {
     ///
     /// - the first one, before the first Turn, from a Harness whose adapter
     ///   [declares](crate::adapter::Adapter::model_options) a speed. From any Harness, it comes before
-    ///   the answer to the first `SetModel` or `SetEffort`;
+    ///   the answer to the first `SetModel` or `SetEffort`, unless the adapter learns only from such
+    ///   an answer that there are options: then it comes right after that `ModelChanged`;
     /// - from a Harness that has made one, another right after each `ModelChanged` that answers a
     ///   change of model (also when that was refused), and right after an unsolicited `ModelChanged`
     ///   (no `SetModel` or `SetEffort` unanswered) that names another model than the last
@@ -814,6 +815,15 @@ pub enum EventKind {
     ModelOptionsChanged {
         /// All of them, which replaces the previous list. Empty means that the model has none.
         options: Vec<ReportedModelOption>,
+    },
+    /// The Harness refused a [`SetModelOption`](crate::command::CommandBody::SetModelOption), so
+    /// the Thread goes back to the value in force. One that the Harness only holds back is said
+    /// with [`ReportedModelOption::held_back`] instead. It comes before the
+    /// [`ModelOptionsChanged`](Self::ModelOptionsChanged) that answers the change, and a
+    /// [`Notice`](Self::Notice) says why.
+    ModelOptionRefused {
+        /// The option's id.
+        option: String,
     },
     /// The slash commands and skills the Harness offers changed.
     CommandsChanged {

@@ -18,7 +18,8 @@ use crate::engine::{
 use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger, extract_acp_prompt_text};
 use crate::mcp::{self, McpServerConfig};
 use crate::scenario::{
-    Action, ApprovalSpec, HoldSpec, McpCallSpec, Scenario, TurnOutcomeSpec, TurnSpec, TurnUsageSpec,
+    Action, ApprovalSpec, HoldSpec, McpCallSpec, ModelOptionSpec, Scenario, TurnOutcomeSpec,
+    TurnSpec, TurnUsageSpec,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,8 @@ struct AcpContext<'a, W, E> {
     turn_usage: Option<TurnUsageSpec>,
     queued_prompts: VecDeque<(Value, String)>,
     probed_stead_mcp: bool,
+    /// The values that model options were set to, by their ids.
+    option_values: BTreeMap<String, Value>,
 }
 
 impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
@@ -142,7 +145,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
             AcpVersion::V1 => "id",
             AcpVersion::V2 => "configId",
         };
-        json!([
+        let mut options = json!([
             {
                 id_key: "mode",
                 "name": "Mode",
@@ -159,7 +162,40 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 "currentValue": self.current_model,
                 "options": self.scenario.acp.models,
             }
-        ])
+        ]);
+        let list = options.as_array_mut().expect("a list");
+        list.extend(self.offered_model_options().into_iter().map(|option| {
+            let mut entry = json!({
+                id_key: option.id,
+                "name": option.name,
+                "type": if option.choices.is_empty() { "boolean" } else { "select" },
+                "currentValue": option.value,
+            });
+            if let Some(category) = option.category {
+                entry["category"] = json!(category);
+            }
+            if !option.choices.is_empty() {
+                entry["options"] = json!(option.choices);
+            }
+            entry
+        }));
+        options
+    }
+
+    /// The model options that the model in force offers, as they are set now.
+    fn offered_model_options(&self) -> Vec<ModelOptionSpec> {
+        let by_model = &self.scenario.model_options;
+        let offered = by_model
+            .get(&self.current_model)
+            .or_else(|| by_model.get(""));
+        let mut offered = offered.cloned().unwrap_or_default();
+        for option in &mut offered {
+            let set = self.option_values.get(&option.id);
+            if let Some(value) = set.filter(|value| !option.is_fixed && option.takes(value)) {
+                option.value = value.clone();
+            }
+        }
+        offered
     }
 
     fn handle_initialize(&mut self, id: &Value, params: &Value) -> Result<(), RunError> {
@@ -508,6 +544,16 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                 self.respond_result(id, json!({}))
             }
             "session/set_config_option" => {
+                let config_id = params.get("configId").and_then(Value::as_str);
+                let mut offered = self.offered_model_options().into_iter();
+                if let Some(option) = offered.find(|option| Some(option.id.as_str()) == config_id) {
+                    thread::sleep(Duration::from_millis(option.delay_ms));
+                    if let Some(error) = option.refusal {
+                        return self.respond_error(id, -32602, error);
+                    }
+                    self.option_values
+                        .insert(option.id, params["value"].clone());
+                }
                 self.apply_config_option(params)?;
                 self.respond_result(id, json!({ "configOptions": self.config_options() }))
             }
@@ -1246,6 +1292,7 @@ where
         turn_usage: None,
         queued_prompts: VecDeque::new(),
         probed_stead_mcp: false,
+        option_values: BTreeMap::new(),
     };
 
     loop {

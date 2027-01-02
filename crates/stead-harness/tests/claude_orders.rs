@@ -883,17 +883,6 @@ impl OrderDriver {
                     _,
                 ) => true,
                 (Some(_), SettingsReply::RefreshFast(_)) => false,
-                // Known-defect guard: a refused `get_settings` after `SetEffort` never reports an
-                // options change held back behind it. Remove this once that is fixed.
-                (
-                    Some(PendingSettingsReq {
-                        kind: SettingsReqKind::GetSettings,
-                        ..
-                    }),
-                    SettingsReply::Refused,
-                ) if self.in_flight_op == Some(InFlightOp::SetEffort) => {
-                    self.last_reported_options.as_ref() == Some(&self.expected_current_options())
-                }
                 (Some(_), SettingsReply::Ok | SettingsReply::Refused) => true,
             },
             Step::AnswerCancel(slot, _) => self
@@ -5439,6 +5428,68 @@ fn model_change_deferred_by_a_cancelled_rewind_keeps_the_new_sessions_fast_mode(
             },
         ],
     );
+}
+
+#[test]
+fn refused_effort_settings_read_reports_the_options_change_held_behind_it() {
+    use Step::*;
+    play_with_restart_equivalence(
+        InitConfig::ready(ModelKind::OpusFast, FastSpec::Off),
+        &[
+            Init {
+                uuids: InitUuids::Empty,
+                fast: InitFast::Set(FastSpec::OffReason(DisabledReason::ModelNotAllowed)),
+                new_session: false,
+            },
+            SetEffort(Effort::Medium),
+            AnswerSettings(SettingsReply::Ok),
+            FastOverageNotice,
+            AnswerSettings(SettingsReply::Refused),
+        ],
+    );
+}
+
+/// Switches a running Turn from an ultracode model to one without it, so that `ClearUltracode`
+/// is left in flight, then runs `then`.
+fn play_clearing_ultracode_mid_turn(then: &[Step]) {
+    use Step::*;
+    let mut steps = vec![
+        Prompt(0),
+        Lifecycle(0, MsgLifecycle::Started),
+        Init {
+            uuids: InitUuids::ReadPrompts,
+            fast: InitFast::Set(FastSpec::Off),
+            new_session: false,
+        },
+        SetModel(ModelKind::FableFast),
+        AnswerSettings(SettingsReply::Ok),
+        AnswerSettings(SettingsReply::Ok),
+        AnswerSettings(SettingsReply::Ok),
+    ];
+    steps.extend_from_slice(then);
+    let cfg = InitConfig {
+        model: ModelKind::OpusFast,
+        fast: FastSpec::Off,
+        ultracode: true,
+        start_ready: true,
+    };
+    play_with_restart_equivalence(cfg, &steps);
+}
+
+#[test]
+fn refused_clear_ultracode_reports_the_options_change_held_behind_it() {
+    use Step::*;
+    play_clearing_ultracode_mid_turn(&[FastOverageNotice, AnswerSettings(SettingsReply::Refused)]);
+}
+
+#[test]
+fn refused_settings_read_after_clear_ultracode_reports_the_options_change_held_behind_it() {
+    use Step::*;
+    play_clearing_ultracode_mid_turn(&[
+        AnswerSettings(SettingsReply::Ok),
+        FastOverageNotice,
+        AnswerSettings(SettingsReply::Refused),
+    ]);
 }
 
 #[test]
