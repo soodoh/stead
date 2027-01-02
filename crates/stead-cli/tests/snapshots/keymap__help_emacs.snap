@@ -158,6 +158,7 @@ S-Tab, Left             Previous tab of the page
 /                       Search the page
 F                       Filter the page
 o                       Open the link in the browser
+%                       Switch between left and used
 t                       Switch between cost and tokens
 m                       Switch between Model and Day
 j, Down                 Down
