@@ -222,6 +222,26 @@ test("CLI exits 2 with usage when no command is given", () => {
 	}
 });
 
+test("CLI --symlink forwards --timeout=... verbatim to the wrapped command", () => {
+	const result = Bun.spawnSync(
+		[
+			process.execPath,
+			SCRIPT,
+			"--symlink",
+			"sh",
+			"-c",
+			'printf "%s\\0" "$@"',
+			"_",
+			"test",
+			"--timeout=30000",
+		],
+		{ env: envWithoutTmpdir() },
+	);
+	expect(result.stderr.toString()).toBe("");
+	expect(result.exitCode).toBe(0);
+	expect(result.stdout.toString()).toBe("test\0--timeout=30000\0");
+});
+
 test.skipIf(process.platform !== "linux")(
 	"CLI --symlink creates a symlink TMPDIR without the nextest marker and removes link and target on exit 0",
 	() => {

@@ -3485,10 +3485,12 @@ dependencies = [
 name = "stead-holder"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "libc",
  "serde",
  "serde_json",
  "stead-vt",
+ "zbus",
 ]
 
 [[package]]
