@@ -219,12 +219,9 @@ impl Follower {
     }
 
     pub fn send(&self, text: &str) -> ItemId {
-        let request = self.client.request(RequestBody::ThreadSend {
-            thread_id: self.thread_id.clone(),
-            text: text.to_owned(),
-            follow_up: None,
-            attachments: Vec::new(),
-        });
+        let request = self
+            .client
+            .request(RequestBody::thread_send(self.thread_id.clone(), text));
         match outcome(&self.client, request) {
             Outcome::Result(ResponseBody::ThreadSent { item_id, .. }) => item_id,
             other => panic!("the message wasn't accepted: {other:?}"),
@@ -233,12 +230,11 @@ impl Follower {
 
     /// Puts a message into the Thread's queue, behind the Turn that runs.
     pub fn enqueue(&self, text: &str) -> ItemId {
-        let request = self.client.request(RequestBody::ThreadSend {
-            thread_id: self.thread_id.clone(),
-            text: text.to_owned(),
-            follow_up: Some(FollowUp::Queue),
-            attachments: Vec::new(),
-        });
+        let request = self.client.request(RequestBody::thread_send_with_follow_up(
+            self.thread_id.clone(),
+            text,
+            Some(FollowUp::Queue),
+        ));
         match outcome(&self.client, request) {
             Outcome::Result(ResponseBody::ThreadSent {
                 item_id,

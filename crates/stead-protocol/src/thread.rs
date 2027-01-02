@@ -163,6 +163,17 @@ pub struct QueuedMessage {
     pub attachments: Vec<StoredAttachment>,
 }
 
+impl QueuedMessage {
+    /// A [`QueuedMessage`] with every optional field at its serde default.
+    pub fn new(id: ItemId, text: impl Into<String>) -> Self {
+        Self {
+            id,
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
 /// One thing a Harness keeps running after the Turn that started it moved on or ended.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

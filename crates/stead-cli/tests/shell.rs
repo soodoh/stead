@@ -965,11 +965,7 @@ fn what_is_typed_while_a_thread_is_created_is_for_that_thread() {
     assert!(header(&driver).contains("stead / New thread"));
     assert_shows(&driver, "› New ");
     assert_hides(&driver, "Old");
-    let old = RequestBody::ThreadSetDraft {
-        thread_id: ThreadId::new("fix"),
-        text: Some("Old".to_owned()),
-        attachments: None,
-    };
+    let old = RequestBody::thread_set_draft(ThreadId::new("fix"), Some("Old".to_owned()));
     assert_eq!(asked(&steady), [old, create(STEAD)]);
 }
 

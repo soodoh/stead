@@ -769,11 +769,7 @@ fn a_proposed_plan_can_be_implemented() {
     assert_hides(&driver, "Implement ─");
     driver.wait_for(is_response);
     let implement = send("Implement the plan.");
-    let draft = RequestBody::ThreadSetDraft {
-        thread_id: ThreadId::new(THREAD),
-        text: Some("Later".to_owned()),
-        attachments: None,
-    };
+    let draft = RequestBody::thread_set_draft(ThreadId::new(THREAD), Some("Later".to_owned()));
     assert_eq!(asked(&steady)[1..], [draft.clone(), implement.clone()]);
     assert_shows(&driver, "› Later");
 
