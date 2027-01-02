@@ -514,7 +514,8 @@ pub(crate) fn by_tightness(a: &QuotaWindow, b: &QuotaWindow) -> Ordering {
     more_used.then_with(|| never(b).cmp(&never(a)))
 }
 
-/// Returns the [tightest](by_tightness) valid quota window, or else the first of them.
+/// Returns the tightest valid quota window: the one with the most of it used, then the one that
+/// resets sooner, then the first of them.
 pub fn tightest_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
     windows
         .iter()
