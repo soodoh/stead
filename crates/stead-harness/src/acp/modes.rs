@@ -293,8 +293,9 @@ impl SessionConfig {
         }
     }
 
-    /// What is set now, where that isn't what was reported last.
-    pub(super) fn changes(&mut self, report_models: bool) -> Vec<EventKind> {
+    /// What is set now, where that isn't what was reported last. `holds_model` leaves out the
+    /// model and effort, while an answer is to tell of them.
+    pub(super) fn changes(&mut self, report_models: bool, holds_model: bool) -> Vec<EventKind> {
         let mut changes = Vec::new();
         if let Some(mode) = self.current_mode() {
             let plan_mode = is_plan(mode);
@@ -313,14 +314,11 @@ impl SessionConfig {
                 });
             }
         }
-        if self.model.is_some() || self.effort.is_some() {
-            let current = |choice: &Option<Choice>| choice.as_ref().map(|it| it.current.clone());
-            let model = current(&self.model).unwrap_or_default();
-            let effort = current(&self.effort);
-            let now = Some((model.clone(), effort.clone()));
-            if self.reported_model != now {
-                self.reported_model = now;
-                changes.push(EventKind::ModelChanged { model, effort });
+        if !holds_model && (self.model.is_some() || self.effort.is_some()) {
+            let before = self.reported_model.clone();
+            let change = self.model_changed();
+            if self.reported_model != before {
+                changes.push(change);
             }
         }
         if report_models && !self.models.is_empty() {
@@ -345,6 +343,22 @@ impl SessionConfig {
             }
         }
         changes
+    }
+
+    /// The model and effort in force, which this takes as reported.
+    pub(super) fn model_changed(&mut self) -> EventKind {
+        let current = |choice: &Option<Choice>| choice.as_ref().map(|it| it.current.clone());
+        let model = current(&self.model).unwrap_or_default();
+        let effort = current(&self.effort);
+        self.reported_model = Some((model.clone(), effort.clone()));
+        EventKind::ModelChanged { model, effort }
+    }
+
+    /// The model that was reported last.
+    pub(super) fn reported_model(&self) -> Option<&str> {
+        self.reported_model
+            .as_ref()
+            .map(|(model, _)| model.as_str())
     }
 
     /// The access level that was chosen during plan mode, if that has ended in another one. The
