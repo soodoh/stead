@@ -100,11 +100,10 @@ fn is_index_change(event: &ClientEvent) -> bool {
 }
 
 fn set_draft(id: &str, text: &str) -> RequestBody {
-    RequestBody::ThreadSetDraft {
-        thread_id: ThreadId::new(id),
-        text: (!text.is_empty()).then(|| text.to_owned()),
-        attachments: None,
-    }
+    RequestBody::thread_set_draft(
+        ThreadId::new(id),
+        (!text.is_empty()).then(|| text.to_owned()),
+    )
 }
 
 /// Has the driver connect again.
@@ -1499,12 +1498,10 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     let sent = asked(&steady);
     assert_eq!(
         sent,
-        [RequestBody::ThreadSend {
-            thread_id: ThreadId::new(THREAD),
-            text: "/tdd fix it".to_owned(),
-            follow_up: None,
-            attachments: Vec::new(),
-        }]
+        [RequestBody::thread_send(
+            ThreadId::new(THREAD),
+            "/tdd fix it"
+        )]
     );
 
     // Log echoes the rewritten text; Up recalls it once and Down returns directly to empty draft.
@@ -1543,18 +1540,8 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     assert_asked(
         &steady_pi,
         &[
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "/skill:tdd go".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "/compact now".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
+            RequestBody::thread_send(ThreadId::new(THREAD), "/skill:tdd go"),
+            RequestBody::thread_send(ThreadId::new(THREAD), "/compact now"),
         ],
     );
     pi_driver.key(KeyCode::Enter);
@@ -1578,18 +1565,8 @@ fn dollar_popover_filters_skills_and_rewrites_on_send_without_duplicate_recall()
     assert_eq!(
         non_metadata,
         [
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "/skill:tdd go".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "/compact now".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
+            RequestBody::thread_send(ThreadId::new(THREAD), "/skill:tdd go"),
+            RequestBody::thread_send(ThreadId::new(THREAD), "/compact now"),
             RequestBody::ThreadFreshSession {
                 thread_id: ThreadId::new(THREAD),
                 on_background_work: None,
@@ -1847,18 +1824,8 @@ fn sending_while_working_steers_or_queues_via_steady() {
     assert_eq!(
         asked(&steady),
         [
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "steer me".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "queue me".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
+            RequestBody::thread_send(ThreadId::new(THREAD), "steer me"),
+            RequestBody::thread_send(ThreadId::new(THREAD), "queue me"),
         ]
     );
 }
@@ -1984,12 +1951,7 @@ fn harness_skill_clashing_with_stead_command_loses_in_dollar_and_chips() {
     driver.wait_for(is_response);
     assert_eq!(
         asked(&steady),
-        [RequestBody::ThreadSend {
-            thread_id: ThreadId::new(THREAD),
-            text: "$clear hi".to_owned(),
-            follow_up: None,
-            attachments: Vec::new(),
-        }]
+        [RequestBody::thread_send(ThreadId::new(THREAD), "$clear hi")]
     );
 }
 

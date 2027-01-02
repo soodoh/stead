@@ -104,12 +104,7 @@ fn start_held(thread: &Follower) {
 fn send(thread: &Follower, text: &str, follow_up: Option<FollowUp>) -> (ItemId, bool) {
     let sent = ask(
         thread,
-        RequestBody::ThreadSend {
-            thread_id: thread.thread_id.clone(),
-            text: text.to_owned(),
-            follow_up,
-            attachments: Vec::new(),
-        },
+        RequestBody::thread_send_with_follow_up(thread.thread_id.clone(), text, follow_up),
     );
     match sent {
         Ok(ResponseBody::ThreadSent { item_id, queued }) => (item_id, queued),
@@ -356,12 +351,11 @@ fn a_queue_takes_no_more_than_clients_can_be_told_of() {
     // JSON escapes each of these to six bytes.
     let long = "\u{1}".repeat(MAX_MESSAGE_LEN);
     enqueue(&thread, &long);
-    let body = RequestBody::ThreadSend {
-        thread_id: thread.thread_id.clone(),
-        text: long.clone(),
-        follow_up: Some(FollowUp::Queue),
-        attachments: Vec::new(),
-    };
+    let body = RequestBody::thread_send_with_follow_up(
+        thread.thread_id.clone(),
+        long.clone(),
+        Some(FollowUp::Queue),
+    );
     assert_eq!(ask(&thread, body).unwrap_err().code, ErrorCode::QueueFull);
     assert_eq!(queued_texts(&home, &thread.thread_id), [long]);
 }
@@ -396,12 +390,7 @@ fn a_message_is_refused_while_the_agent_waits_for_an_answer() {
             .any(|item| item.starts_with("question("))
     });
 
-    let steer = RequestBody::ThreadSend {
-        thread_id: thread.thread_id.clone(),
-        text: "Prod".to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    };
+    let steer = RequestBody::thread_send(thread.thread_id.clone(), "Prod");
     let refused = ask(&thread, steer.clone()).unwrap_err();
     assert_eq!(refused.code, ErrorCode::QuestionPending);
     assert_eq!(messages(&thread.items()), ["Deploy"]);
@@ -479,11 +468,7 @@ fn interrupt_and_send_answers_the_unread_steer_as_well() {
     wait_for("the steer", || claude.was_sent("Steer").then_some(()));
     let sent = ask(
         &thread,
-        RequestBody::ThreadInterruptAndSend {
-            thread_id: thread.thread_id.clone(),
-            text: "Do this instead".to_owned(),
-            attachments: Vec::new(),
-        },
+        RequestBody::thread_interrupt_and_send(thread.thread_id.clone(), "Do this instead"),
     );
     let Ok(ResponseBody::ThreadSent {
         item_id,

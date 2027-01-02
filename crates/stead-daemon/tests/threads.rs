@@ -92,12 +92,7 @@ fn list(client: &Client) -> Vec<Thread> {
 }
 
 fn send_request(thread_id: &ThreadId, text: &str) -> RequestBody {
-    RequestBody::ThreadSend {
-        thread_id: thread_id.clone(),
-        text: text.to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    }
+    RequestBody::thread_send(thread_id.clone(), text)
 }
 
 /// Sends the Thread a message, and returns the item it became.
@@ -500,11 +495,7 @@ fn an_interrupt_follows_the_message_it_interrupts() {
     // The Turn hasn't ended yet: the Harness says when it has.
     assert_eq!(list(&client)[0].state, ThreadState::Working);
     assert_eq!(logged(&home, &thread_id).len(), 1);
-    let instead = RequestBody::ThreadInterruptAndSend {
-        thread_id,
-        text: "Goodbye".to_owned(),
-        attachments: Vec::new(),
-    };
+    let instead = RequestBody::thread_interrupt_and_send(thread_id, "Goodbye");
     result(&client, instead);
     assert_eq!(
         received(&home, 4),

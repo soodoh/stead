@@ -1323,12 +1323,10 @@ fn interrupted_turn_banner_continues_without_clobbering_draft() {
     // Clicking `[1] Continue` sends the continue message while keeping the composer Draft intact.
     click_on(&mut driver, "[1] Continue");
     steady.wait_for_request(|b| matches!(b, RequestBody::ThreadSend { .. }));
-    assert!(asked(&steady).contains(&RequestBody::ThreadSend {
-        thread_id: ThreadId::new(THREAD),
-        text: "Continue where you left off.".to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    }));
+    assert!(asked(&steady).contains(&RequestBody::thread_send(
+        ThreadId::new(THREAD),
+        "Continue where you left off.",
+    )));
     assert_shows(&driver, "keep my draft");
 }
 

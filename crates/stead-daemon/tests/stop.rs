@@ -150,12 +150,7 @@ fn steady_stop_leaves_holders_running_and_sends_stopped_on_request() {
     scratch.serve();
     let client = scratch.connect();
     let thread_id = create_project_and_thread(&client, &repo);
-    let send = client.request(RequestBody::ThreadSend {
-        thread_id: thread_id.clone(),
-        text: "hold on".to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    });
+    let send = client.request(RequestBody::thread_send(thread_id.clone(), "hold on"));
     assert!(matches!(
         outcome(&client, send),
         Outcome::Result(ResponseBody::ThreadSent { .. })
@@ -203,12 +198,7 @@ fn steady_stop_all_stops_all_holders_and_marks_owned_objects_stopped_by_user() {
     scratch.serve();
     let client = scratch.connect();
     let thread_id = create_project_and_thread(&client, &repo);
-    let send = client.request(RequestBody::ThreadSend {
-        thread_id: thread_id.clone(),
-        text: "hold on".to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    });
+    let send = client.request(RequestBody::thread_send(thread_id.clone(), "hold on"));
     assert!(matches!(
         outcome(&client, send),
         Outcome::Result(ResponseBody::ThreadSent { .. })
