@@ -21,6 +21,7 @@ use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::forge::THREAD_LINKS_RECORD_KIND;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::open_items::OPEN_ITEMS_RECORD_KIND;
+use stead_protocol::project::Project;
 use stead_protocol::quota::{QUOTA_RECORD_KIND, QuotaRecord};
 use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
@@ -459,6 +460,20 @@ impl Index {
             let empty = old.get(&thread.id).is_some_and(|old| old.empty);
             self.add(thread, None, empty);
         }
+    }
+
+    /// Inserts or updates a Project returned by `project_add` or `project_clone` so it is known
+    /// before the matching Environment index change arrives.
+    pub(crate) fn upsert_project(&mut self, project: &Project) {
+        self.is_live = true;
+        self.projects.insert(
+            project.id.as_str().to_owned(),
+            ProjectRecord {
+                path: project.path.clone(),
+                title: project.title.clone(),
+                missing: project.missing,
+            },
+        );
     }
 
     /// Adds a Thread that Steady has just created, unless its record is here already.

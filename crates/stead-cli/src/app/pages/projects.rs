@@ -1,5 +1,6 @@
-//! Pure ordering and fuzzy ranking for the Project picker.
+//! Pure ordering, fuzzy ranking, and clone-source parsing for the Project and New thread pickers.
 
+use crate::app::index::trim_trailing_slash;
 use crate::text::one_line;
 
 /// One Project record as the Project picker orders and matches it.
@@ -125,4 +126,202 @@ fn fuzzy_rank(query: &[char], name_lower: &str) -> Option<(u8, usize)> {
         }
     }
     best_spread.map(|spread| (3, spread))
+}
+
+/// One row of the New thread picker, ordered by source: Projects, (zoxide in #276), clone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewThreadRow {
+    /// An existing Project registered on the Environment.
+    Project(ProjectEntry),
+    /// An absolute directory path not yet registered as a Project (added with `project_add`).
+    Directory(String),
+    /// A git remote URL or `owner/repo` shorthand (cloned with `project_clone`).
+    Clone {
+        /// The raw trimmed query sent as `project_clone.source`.
+        source: String,
+        /// The repository name derived from `source`, for display.
+        repo_name: String,
+    },
+}
+
+/// Orders rows for the New thread picker: matching Projects first (excluding All Projects), then
+/// an add-folder row when `query` is an absolute path not already belonging to a Project, then a
+/// clone row when `query` looks like a git URL or `owner/repo`.
+pub fn new_thread_rows(
+    projects: &[ProjectEntry],
+    path_of: impl Fn(&str) -> Option<String>,
+    query: &str,
+) -> Vec<NewThreadRow> {
+    // Keep the untrimmed-of-control-chars query so path/URL validation rejects raw control bytes
+    // instead of letting `one_line` strip or substitute them.
+    let raw = query.trim();
+    let display_query = one_line(raw);
+    let display_query = display_query.trim();
+    let mut rows: Vec<NewThreadRow> = picker_rows(projects, display_query)
+        .into_iter()
+        .filter_map(|row| match row {
+            PickerRow::AllProjects => None,
+            PickerRow::Project(entry) => Some(NewThreadRow::Project(entry)),
+        })
+        .collect();
+    if raw.is_empty() {
+        return rows;
+    }
+    if raw.starts_with('/') {
+        if let Some(path) = normalize_directory_query(raw) {
+            let existing = projects.iter().find(|entry| {
+                path_of(&entry.id).is_some_and(|existing| trim_trailing_slash(&existing) == path)
+            });
+            if let Some(entry) = existing {
+                if !rows
+                    .iter()
+                    .any(|row| matches!(row, NewThreadRow::Project(p) if p.id == entry.id))
+                {
+                    rows.push(NewThreadRow::Project(entry.clone()));
+                }
+            } else {
+                rows.push(NewThreadRow::Directory(path.to_owned()));
+            }
+        }
+        return rows;
+    }
+    if let Some(repo_name) = clone_repo_name(raw) {
+        rows.push(NewThreadRow::Clone {
+            source: raw.to_owned(),
+            repo_name,
+        });
+    }
+    rows
+}
+
+fn normalize_directory_query(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('/') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = trim_trailing_slash(trimmed);
+    (normalized != "/").then_some(normalized)
+}
+
+/// Extracts the destination directory name for a valid `owner/repo` shorthand or git remote URL,
+/// mirroring `stead-daemon`'s `git::parse_clone_source`.
+pub fn clone_repo_name(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    if let Some((scheme, rest)) = split_scheme(raw) {
+        let scheme = scheme.to_ascii_lowercase();
+        let supported = matches!(
+            scheme.as_str(),
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "git+https" | "git+http" | "file"
+        );
+        if !supported {
+            return None;
+        }
+        let no_query = rest.split(['?', '#']).next().unwrap_or(rest);
+        let path = if scheme == "file" {
+            no_query
+        } else {
+            let (authority, path) = no_query.split_once('/')?;
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            if host.is_empty() || host.starts_with('-') {
+                return None;
+            }
+            path
+        };
+        return extract_repo_name(path);
+    }
+    if raw.starts_with(['/', '.', '~']) {
+        return None;
+    }
+    if let Some((host_part, path)) = split_scp(raw) {
+        let host = host_part
+            .rsplit_once('@')
+            .map_or(host_part, |(_, host)| host);
+        if host.is_empty() || host.contains('/') || host.starts_with('-') {
+            return None;
+        }
+        return extract_repo_name(path);
+    }
+    let (owner, repo) = raw.split_once('/')?;
+    if repo.contains('/') || !is_safe_shorthand_segment(owner) {
+        return None;
+    }
+    let repo_name = strip_git_suffix(repo);
+    is_safe_shorthand_segment(repo_name).then(|| repo_name.to_owned())
+}
+
+fn strip_git_suffix(text: &str) -> &str {
+    let split = text
+        .len()
+        .checked_sub(".git".len())
+        .and_then(|at| text.split_at_checked(at));
+    match split {
+        Some((name, suffix)) if suffix.eq_ignore_ascii_case(".git") => name,
+        _ => text,
+    }
+}
+
+fn split_scheme(text: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = text.split_once("://")?;
+    let valid = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    valid.then_some((scheme, rest))
+}
+
+fn split_scp(text: &str) -> Option<(&str, &str)> {
+    if let Some(after_at) = text.find("@[") {
+        let bracket_end = text[after_at + 1..].find(']')? + after_at + 1;
+        let path = text[bracket_end + 1..].strip_prefix(':')?;
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        return Some((&text[..=bracket_end], path));
+    }
+    if text.starts_with('[') {
+        let bracket_end = text.find(']')?;
+        let path = text[bracket_end + 1..].strip_prefix(':')?;
+        if path.is_empty() || path.starts_with(':') {
+            return None;
+        }
+        return Some((&text[..=bracket_end], path));
+    }
+    let (host, path) = text.split_once(':')?;
+    if host.is_empty() || path.is_empty() || path.starts_with(':') {
+        return None;
+    }
+    Some((host, path))
+}
+
+fn is_safe_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name
+            .chars()
+            .any(|ch| ch == '/' || ch == '\\' || ch == '\0' || ch.is_control())
+}
+
+fn is_safe_shorthand_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('-')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn extract_repo_name(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let segment = trimmed.rsplit('/').next()?;
+    let name = strip_git_suffix(segment);
+    is_safe_repo_name(name).then(|| name.to_owned())
 }
