@@ -6075,3 +6075,264 @@ fn steer_does_not_bypass_deferred_prompt_compact_or_fresh_session() {
         );
     }
 }
+
+/// Starts the Turn of a scheduled wake-up, which Claude does on its own.
+fn start_wake_up(adapter: &mut ClaudeAdapter) {
+    let mut wake_init = common::init();
+    wake_init["user_message_uuids"] = json!([]);
+    feed(
+        adapter,
+        &[
+            json!({"type": "command_lifecycle", "command_uuid": "wake-1", "state": "started",
+                "wakeup_source": "loop_wakeup"}),
+            wake_init,
+        ],
+    );
+}
+
+fn set_fast(on: bool) -> Command {
+    use stead_harness::model_option::ModelOptionValue;
+    command(
+        "cmd-fast",
+        CommandBody::SetModelOption {
+            option: "fast".to_owned(),
+            value: ModelOptionValue::Switch(on),
+        },
+    )
+}
+
+fn apply_fast(on: bool) -> Value {
+    json!({"subtype": "apply_flag_settings", "settings": {"fastMode": on}})
+}
+
+fn steer_now(adapter: &mut ClaudeAdapter) {
+    adapter.handle_command(steer_text("cmd-steer", "while held"));
+    let (id, steer) = written(adapter);
+    assert_eq!(id, Some(CommandId::new("cmd-steer")));
+    assert_eq!(steer["priority"], "next");
+    feed(
+        adapter,
+        &[common::replay(
+            steer["uuid"].as_str().expect("steer uuid"),
+            json!("while held"),
+        )],
+    );
+    adapter.drain_outputs();
+}
+
+#[test]
+fn a_wake_up_turn_holds_the_rest_of_turning_fast_on_until_it_ends() {
+    // Hand-written frames: a wake-up Turn starts while `fastMode: false` is unanswered.
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    adapter.handle_command(set_fast(true));
+    let (_, reset_req) = written(&mut adapter);
+    start_wake_up(&mut adapter);
+    adapter.drain_outputs();
+
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    assert_eq!(adapter.drain_outputs(), []);
+    let mut adapter = restart(&adapter);
+
+    // The running Turn can still be steered and interrupted, while a Prompt waits.
+    steer_now(&mut adapter);
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-p"), "next"));
+    assert_eq!(adapter.drain_outputs(), []);
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-int")));
+    let (_, interrupt) = written(&mut adapter);
+    assert_eq!(interrupt["request"], json!({"subtype": "interrupt"}));
+
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"], apply_fast(true));
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    let (_, refresh_req) = written(&mut adapter);
+    assert_eq!(refresh_req["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &refresh_req["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    let (writes, emitted) = requested(&mut adapter);
+    assert_eq!(emitted, [fast_reported(true, None)]);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["type"], "user");
+}
+
+#[test]
+fn a_wake_up_turn_holds_the_second_initialize_of_turning_fast_on_or_off() {
+    for on in [true, false] {
+        let mut adapter = ready_fast(
+            "claude-opus-5-5",
+            fast_models_348(),
+            if on { "off" } else { "on" },
+        );
+        adapter.handle_command(set_fast(on));
+        let (_, mut request) = written(&mut adapter);
+        if on {
+            feed(&mut adapter, &[accepted(&request, json!({}))]);
+            (_, request) = written(&mut adapter);
+        }
+        assert_eq!(request["request"], apply_fast(on));
+        start_wake_up(&mut adapter);
+        adapter.drain_outputs();
+
+        // A Steer sent while the request is unanswered goes out once the step is held.
+        adapter.handle_command(steer_text("cmd-steer", "early"));
+        assert_eq!(adapter.drain_outputs(), []);
+        feed(&mut adapter, &[accepted(&request, json!({}))]);
+        let (id, steer) = written(&mut adapter);
+        assert_eq!(id, Some(CommandId::new("cmd-steer")));
+
+        // The Turn that reads the Steer has to end too.
+        feed(&mut adapter, &[common::success()]);
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes, Vec::<Value>::new());
+        feed(
+            &mut adapter,
+            &[
+                common::replay(steer["uuid"].as_str().expect("steer uuid"), json!("early")),
+                common::success(),
+            ],
+        );
+        let (writes, _) = requested(&mut adapter);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0]["request"]["subtype"], "initialize");
+    }
+}
+
+/// Runs a fast-preserving `SetModel` up to its `list_models` request, with a wake-up Turn starting
+/// just before that.
+fn switching_model_during_a_wake_up_turn(adapter: &mut ClaudeAdapter) {
+    adapter.handle_command(command(
+        "cmd-default",
+        CommandBody::SetModel {
+            model: "default".to_owned(),
+        },
+    ));
+    let (_, off_req) = written(adapter);
+    feed(adapter, &[accepted(&off_req, json!({}))]);
+    let (_, model_req) = written(adapter);
+    feed(adapter, &[accepted(&model_req, json!({}))]);
+    let settings_req = own_request(adapter, "get_settings");
+    start_wake_up(adapter);
+    adapter.drain_outputs();
+    feed(
+        adapter,
+        &[common::settings_response(
+            &settings_req["request_id"],
+            json!({
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "ultracode": false,
+                "ultracodeRequested": false,
+                "ultracodeAvailable": false,
+            }),
+        )],
+    );
+}
+
+#[test]
+fn a_wake_up_turn_holds_fast_mode_restoration_after_a_model_switch() {
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    switching_model_during_a_wake_up_turn(&mut adapter);
+    answer_list_models(&mut adapter, fast_models_348());
+    assert_eq!(adapter.drain_outputs(), []);
+
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"], apply_fast(true));
+
+    // A second wake-up Turn can start before `fastMode: true` is answered.
+    start_wake_up(&mut adapter);
+    adapter.drain_outputs();
+    feed(&mut adapter, &[accepted(&writes[0], json!({}))]);
+    assert_eq!(adapter.drain_outputs(), []);
+
+    feed(&mut adapter, &[common::success()]);
+    let (writes, _) = requested(&mut adapter);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["request"]["subtype"], "initialize");
+    feed(
+        &mut adapter,
+        &[initialize_with_fast(
+            &writes[0]["request_id"],
+            fast_models_348(),
+            Some("on"),
+            None,
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            model_changed("claude-opus-5-5", Some("high")),
+            fast_reported(true, None)
+        ]
+    );
+}
+
+#[test]
+fn a_rewind_answers_a_held_fast_mode_step_before_the_process_exits() {
+    let rewind = || {
+        command(
+            "cmd-rewind",
+            CommandBody::RewindTo {
+                anchor: stead_harness::event::Anchor::claude_uuid(
+                    "00000000-0000-4000-8000-0000000000aa",
+                ),
+            },
+        )
+    };
+
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "on");
+    switching_model_during_a_wake_up_turn(&mut adapter);
+    answer_list_models(&mut adapter, fast_models_348());
+    adapter.handle_command(rewind());
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[common::success()]);
+    let (writes, emitted) = requested_until_exit(&mut adapter);
+    assert_eq!(writes, Vec::<Value>::new());
+    assert!(
+        emitted.contains(&model_changed("claude-opus-5-5", Some("high"))),
+        "{emitted:?}"
+    );
+
+    let mut adapter = ready_fast("claude-opus-5-5", fast_models_348(), "off");
+    adapter.handle_command(set_fast(true));
+    let (_, reset_req) = written(&mut adapter);
+    start_wake_up(&mut adapter);
+    feed(&mut adapter, &[accepted(&reset_req, json!({}))]);
+    adapter.handle_command(rewind());
+    adapter.drain_outputs();
+    feed(&mut adapter, &[common::success()]);
+    let (writes, emitted) = requested_until_exit(&mut adapter);
+    assert_eq!(writes, Vec::<Value>::new());
+    assert!(emitted.contains(&fast_reported(false, None)), "{emitted:?}");
+}
+
+/// The writes and events of a process that asks to exit last.
+fn requested_until_exit(adapter: &mut ClaudeAdapter) -> (Vec<Value>, Vec<Event>) {
+    let mut outputs = adapter.drain_outputs();
+    assert!(
+        matches!(outputs.pop(), Some(AdapterOutput::RequestExit(_))),
+        "{outputs:?}"
+    );
+    let mut writes = Vec::new();
+    let mut events = Vec::new();
+    for output in outputs {
+        match output {
+            AdapterOutput::WriteBytes(write) => {
+                writes.push(serde_json::from_slice(&write.bytes).expect("a JSON line"));
+            }
+            AdapterOutput::Event { event } => events.push(event),
+            other => panic!("unexpected output: {other:?}"),
+        }
+    }
+    (writes, events)
+}
