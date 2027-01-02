@@ -13,7 +13,7 @@ use super::modes::ConfigChange;
 use super::subagents::{Activity, SubagentPatch};
 use super::usage::TokenUsage;
 use super::wire::{
-    self, Agent, Background, Change, ConfigOption, OpenInstructions, Opened, Outgoing, Patch,
+    self, Agent, Background, Change, ConfigOptions, OpenInstructions, Opened, Outgoing, Patch,
     Permission, PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
     ToolCallPatch, ToolCallProgress, Update, Work,
 };
@@ -24,6 +24,7 @@ use crate::event::{
     TurnOutcome,
 };
 use crate::launch::McpServerSpec;
+use crate::model_option::ModelOptionValue;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
@@ -129,11 +130,10 @@ pub(super) fn open(
 
 pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
     // What the answers to `session/new`, `session/resume` and `session/fork` share.
-    let options = wire::known_items::<acp::SessionConfigOption>(&answer["configOptions"]);
     let commands = wire::known_items::<acp::AvailableCommand>(&answer["availableCommands"]);
     Ok(Opened {
         session_id: Option::deserialize(&answer["sessionId"])?,
-        options: wire::config_options(options)?,
+        options: options(&answer["configOptions"]),
         commands: wire::commands(commands)?,
         ..Opened::default()
     })
@@ -149,9 +149,27 @@ pub(super) fn configure(session_id: &NativeSessionId, change: &ConfigChange) -> 
     )
 }
 
-pub(super) fn options(answer: &Value) -> serde_json::Result<Vec<ConfigOption>> {
-    let answer = acp::SetSessionConfigOptionResponse::deserialize(answer)?;
-    wire::config_options(answer.config_options)
+pub(super) fn options(list: &Value) -> ConfigOptions {
+    wire::config_options::<acp::SessionConfigOption>(list)
+}
+
+pub(super) fn set_option(
+    session_id: &NativeSessionId,
+    option_id: &str,
+    value: &ModelOptionValue,
+) -> Outgoing {
+    let value = match value {
+        ModelOptionValue::Switch(on) => acp::SessionConfigOptionValue::boolean(*on),
+        ModelOptionValue::Choice(value) => acp::SessionConfigOptionValue::id(value.clone()),
+    };
+    Outgoing::new(
+        METHODS.session_set_config_option,
+        acp::SetSessionConfigOptionRequest::new(
+            session_id.to_string(),
+            option_id.to_owned(),
+            value,
+        ),
+    )
 }
 
 pub(super) fn permission(params: &Value) -> serde_json::Result<Permission> {
@@ -269,8 +287,8 @@ fn update(update: acp::SessionUpdate, params: &Value) -> serde_json::Result<Upda
             output: Change::Append(wire::decode_base64(&chunk.data)?),
         },
         acp::SessionUpdate::StateUpdate(state) => state_update(state, raw),
-        acp::SessionUpdate::ConfigOptionUpdate(options) => {
-            Update::Options(wire::config_options(options.config_options)?)
+        acp::SessionUpdate::ConfigOptionUpdate(_) => {
+            Update::Options(options(&raw["configOptions"]))
         }
         acp::SessionUpdate::PlanUpdate(update) => plan(update),
         acp::SessionUpdate::PlanRemoved(plan) => Update::PlanRemoved {

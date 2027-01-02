@@ -28,6 +28,19 @@
 //! Some of what an agent offers is only known later, such as the points to rewind to. So the
 //! session is reported as started again whenever that changes what it can do.
 //!
+//! # Model options
+//!
+//! The config options in the categories `speed` and `model_config` become
+//! [model options](crate::model_option). Their changes are sent one at a time, after those of the
+//! model and effort, and messages wait for the answers.
+//!
+//! A generic agent's messages also wait for the answer to a change of model, before it offered any
+//! option too, since the new model can bring a speed that the agent remembered.
+//!
+//! An agent can remember a faster speed and turn it on by itself. A message waits while a speed
+//! is other than standard that no command asked for, until Steady has asked for the one it wants.
+//! One that the agent stays at when asked for standard holds nothing.
+//!
 //! # Tool calls
 //!
 //! ACP changes a tool call as it goes along, but a Harness event can't be amended. So a call is
@@ -37,6 +50,7 @@
 
 mod cursors;
 mod modes;
+mod options;
 mod plans;
 mod requests;
 mod rpc;
@@ -73,10 +87,12 @@ use crate::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec, McpServerSpec,
     OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
 };
+use crate::model_option::{DeclaredModelOptions, ReportedModelOption};
 use crate::request::{AnswerError, ApprovalOptionKind, OptionId, QuestionAnswer, RequestId};
 
 use cursors::{Cursors, Entity};
 use modes::{Action, ConfigChange, SessionConfig, Setting};
+use options::{ModelOptions, OptionChange};
 use plans::Plans;
 use requests::{FormFlavor, Pending, PendingKind};
 use rpc::{Connection, Incoming};
@@ -84,8 +100,8 @@ use subagents::{Activity, SubagentPatch, Subagents};
 use transcript::{AnchorMode, CallSummary, Transcript};
 use usage::{Meter, TokenUsage};
 use wire::{
-    Agent, Background, Change, OpenInstructions, Opened, Outgoing, PromptAnswer, Protocol, Reopen,
-    Setup, Subject, Update, Work,
+    Agent, Background, Change, ConfigOptions, OpenInstructions, Opened, Outgoing, PromptAnswer,
+    Protocol, Reopen, Setup, Subject, Update, Work,
 };
 
 /// Which Harness-specific rules [`AcpAdapter`] applies on top of generic ACP.
@@ -181,6 +197,8 @@ pub struct AcpAdapter {
     process_id: Option<String>,
     #[serde(default)]
     config: SessionConfig,
+    #[serde(default)]
+    options: ModelOptions,
     #[serde(default)]
     cursors: Cursors,
     #[serde(default)]
@@ -374,6 +392,9 @@ enum Request {
     Configure {
         change: ConfigChange,
     },
+    SetOption {
+        option: String,
+    },
     Rename,
     Rewind,
 }
@@ -520,6 +541,7 @@ impl AcpAdapter {
             requests_opened: 0,
             process_id: None,
             config: SessionConfig::default(),
+            options: ModelOptions::default(),
             cursors: Cursors::default(),
             plans: Plans::default(),
             subagents: Subagents::default(),
@@ -536,11 +558,8 @@ impl AcpAdapter {
             completed_compactions: BTreeSet::new(),
             outputs: VecDeque::new(),
         };
-        let request_compaction = flavor == Flavor::Generic;
-        adapter.request(
-            initial_protocol.initialize(request_compaction),
-            Request::Initialize,
-        );
+        let is_generic = flavor == Flavor::Generic;
+        adapter.request(initial_protocol.initialize(is_generic), Request::Initialize);
         Ok(adapter)
     }
 
@@ -1134,11 +1153,8 @@ impl AcpAdapter {
                     // An older agent may answer an offer it doesn't understand with anything.
                     Err(_) if self.protocol == Protocol::V2 => {
                         self.protocol = Protocol::V1;
-                        let request_compaction = self.flavor == Flavor::Generic;
-                        self.request(
-                            Protocol::V1.initialize(request_compaction),
-                            Request::Initialize,
-                        );
+                        let is_generic = self.flavor == Flavor::Generic;
+                        self.request(Protocol::V1.initialize(is_generic), Request::Initialize);
                     }
                     Err(error) => self.fail(format!("can't be driven: {error}")),
                 }
@@ -1181,6 +1197,7 @@ impl AcpAdapter {
             },
             Request::Prompt { command_id } => self.handle_prompt_answer(&command_id, result, raw),
             Request::Configure { change } => self.handle_config_answer(change, result, raw),
+            Request::SetOption { option } => self.handle_option_answer(option, result, raw),
             Request::Rename => match result.map(|answer| wire::renamed(&answer)) {
                 Ok(Ok(title)) => self.report_title(Some(title)),
                 Ok(Err(_)) => self.unrecognized(None, raw),
@@ -1211,9 +1228,12 @@ impl AcpAdapter {
         let is_option = change.option_id.is_some();
         let setting = change.setting;
         self.config.answered(change, result.is_ok());
+        if setting != Setting::Mode {
+            self.options.model_answered(setting);
+        }
         match result {
             Ok(answer) if is_option => match self.protocol.options(&answer) {
-                Ok(options) => self.config.take_options(options, false),
+                Ok(options) => self.take_config(options, false),
                 Err(_) => self.unrecognized(None, raw),
             },
             Ok(_) => {}
@@ -1222,20 +1242,133 @@ impl AcpAdapter {
         self.report_config();
     }
 
+    fn handle_option_answer(&mut self, option: String, result: Result<Value, Error>, raw: Value) {
+        let is_refused = result.is_err();
+        match result {
+            Ok(answer) => match self.protocol.options(&answer) {
+                Ok(options) => self.take_config(options, false),
+                Err(_) => self.unrecognized(None, raw),
+            },
+            Err(error) => {
+                self.refused(&format!("change the option `{option}`"), &error);
+                let option = option.clone();
+                self.emit(Event::new(EventKind::ModelOptionRefused { option }));
+            }
+        }
+        self.options.answered(is_refused);
+        let report = self.options.answer_report(&option);
+        self.emit_options(report);
+        self.report_config();
+    }
+
+    /// Takes a full list of config options, which replaces the last.
+    fn take_config(&mut self, options: ConfigOptions, is_initial_new: bool) {
+        self.config.take_options(options.settings, is_initial_new);
+        self.options.take(options.model_options);
+        for raw in self.options.newly_hidden(options.hidden) {
+            self.unrecognized(Some("session/config_option".to_owned()), raw);
+        }
+    }
+
+    fn emit_options(&mut self, options: Vec<ReportedModelOption>) {
+        // Steady judges what it can set back by what the session supports, so that is said first.
+        self.report_capabilities();
+        self.emit(Event::new(EventKind::ModelOptionsChanged { options }));
+    }
+
+    /// Sends the change of a model option whose turn it is. One for an option that the model
+    /// doesn't offer is answered here.
+    fn send_next_option(&mut self) {
+        let Some(session_id) = self.session_id.clone() else {
+            return;
+        };
+        let mut answered_here = false;
+        while self.phase == Phase::Ready
+            && let Some((change, value)) = self.options.next_change()
+        {
+            let OptionChange {
+                command_id, option, ..
+            } = change;
+            match value {
+                Some(value) => {
+                    let message = self.protocol.set_option(&session_id, &option, &value);
+                    self.request_for(command_id, message, Request::SetOption { option });
+                }
+                None => {
+                    let report = self.options.answer_report(&option);
+                    self.emit_options(report);
+                    answered_here = true;
+                }
+            }
+        }
+        // What waited for the change can be told now.
+        if answered_here {
+            self.report_config();
+        }
+    }
+
+    /// Whether the agent is driven by the rules of generic ACP alone, and was from the start.
+    fn is_generic(&self) -> bool {
+        self.flavor == Flavor::Generic && !self.fell_back_from_agy
+    }
+
+    /// Whether a message has to wait for the model or its options to be settled.
+    fn holds_for_settings(&self) -> bool {
+        self.options.holds_messages(self.is_generic())
+    }
+
     /// Whether this adapter emits `EventKind::ModelsChanged` from live sessions.
     ///
     /// Generic ACP agents supply their model list only through open sessions; `agy` uses
     /// `agy models` (`ProbeKind::Models`) instead.
     fn reports_models(&self) -> bool {
-        self.flavor == Flavor::Generic && !self.fell_back_from_agy
+        self.is_generic()
     }
 
-    /// Reports what is set now, if that changed. If plan mode is over, this also sets the access
-    /// level that was chosen meanwhile.
+    /// Reports what is set now, if that changed, or if a command is owed an answer. If plan mode
+    /// is over, this also sets the access level that was chosen meanwhile, and it sends the change
+    /// of a model option whose turn it is.
     fn report_config(&mut self) {
         let overdue = self.config.overdue_access();
-        for change in self.config.changes(self.reports_models()) {
+        let reports_options = self.options.is_reporting();
+        let answered = self.options.take_answered();
+        // While a command is unanswered, its answer says what is set.
+        let holds_model = reports_options
+            && (!answered.is_empty()
+                || self.options.awaits_model_or_effort()
+                || self.options.awaits_option());
+        let before = self.config.reported_model().map(str::to_owned);
+        for change in self.config.changes(self.reports_models(), holds_model) {
             self.emit(Event::new(change));
+        }
+        if reports_options {
+            let is_switch = before.is_some() && self.config.reported_model() != before.as_deref();
+            if is_switch {
+                self.options.model_switched();
+            }
+            for setting in answered {
+                let before = self.config.reported_model().map(str::to_owned);
+                let change = self.config.model_changed();
+                self.emit(Event::new(change));
+                // Steady forgets which speeds it gave up on once it is told of another model, and
+                // asks again with the next report. No report follows an effort that changes no
+                // option, so nothing would have it ask.
+                if self.config.reported_model() != before.as_deref()
+                    && (setting == Setting::Model || self.options.has_unreported_change())
+                {
+                    self.options.model_switched();
+                }
+                if setting == Setting::Model {
+                    let report = self.options.report();
+                    self.emit_options(report);
+                }
+            }
+            if is_switch || !self.options.has_reported() {
+                let report = self.options.report();
+                self.emit_options(report);
+            } else if let Some(report) = self.options.unsolicited_report() {
+                self.emit_options(report);
+            }
         }
         if let Some(model) = self.config.model() {
             self.meter.model = Some(model.to_owned());
@@ -1245,6 +1378,7 @@ impl AcpAdapter {
             self.request(message, Request::Configure { change });
         }
         self.report_capabilities();
+        self.send_next_option();
     }
 
     fn report_title(&mut self, title: Option<String>) {
@@ -1473,7 +1607,7 @@ impl AcpAdapter {
             self.take_early(params, &opened, is_new_session);
         }
         if !opened.options.is_empty() {
-            self.config.take_options(opened.options, is_new_session);
+            self.take_config(opened.options, is_new_session);
         }
         if let Some((mode, modes)) = opened.modes {
             self.config.take_modes(mode, modes);
@@ -1508,7 +1642,7 @@ impl AcpAdapter {
             self.start_with_access(level);
         }
         for command in std::mem::take(&mut self.waiting) {
-            self.handle_command(command);
+            self.take_in_turn(command);
         }
     }
 
@@ -1519,7 +1653,7 @@ impl AcpAdapter {
         let update = self.protocol.session_update(&params).ok();
         let own = update.filter(|update| self.session_id.as_ref() == Some(&update.session_id));
         match own.map(|own| own.update) {
-            Some(Update::Options(options)) => self.config.take_options(options, is_new_session),
+            Some(Update::Options(options)) => self.take_config(options, is_new_session),
             Some(Update::Mode(_)) => {}
             Some(Update::Commands(_)) if !opened.commands.is_empty() => {}
             _ => self.early.push(params),
@@ -1590,6 +1724,7 @@ impl AcpAdapter {
             (Capability::PlanMode, config.has_plan_mode()),
             (Capability::SetModel, config.has_model()),
             (Capability::SetEffort, config.has_effort()),
+            (Capability::SetModelOption, self.options.is_offered()),
         ];
         let access = AccessLevel::ALL.map(|level| (level.capability(), config.has_access(level)));
         for (capability, is_offered) in optional.into_iter().chain(access) {
@@ -1631,7 +1766,9 @@ impl AcpAdapter {
                 .connection
                 .is_waiting_for(|request| matches!(request, Request::Rewind));
         let can_add = self.flavor == Flavor::Agy && !self.interrupted;
-        rewinding || (self.protocol == Protocol::V1 && self.owes_answer() && !can_add)
+        rewinding
+            || (self.protocol == Protocol::V1 && self.owes_answer() && !can_add)
+            || self.holds_for_settings()
     }
 
     /// Whether the agent has a prompt that it hasn't answered. A Turn that agy started by itself
@@ -1646,7 +1783,159 @@ impl AcpAdapter {
             && !self.holds_messages()
             && let Some(command) = self.waiting.pop_front()
         {
-            self.handle_command(command);
+            self.take_command(command);
+        }
+    }
+
+    /// Takes a command that has had no turn yet. A message goes behind those that wait.
+    fn take_in_turn(&mut self, command: Command) {
+        if is_message(&command) && self.waiting.iter().any(is_message) {
+            return self.waiting.push_back(command);
+        }
+        self.take_command(command);
+    }
+
+    /// Gives up the messages that wait for the model or its options, which the agent never had,
+    /// because the user stopped what they were to start.
+    fn drop_messages_held_for_settings(&mut self) {
+        if !self.holds_for_settings() || self.turn_active || self.owes_answer() {
+            return;
+        }
+        for command in std::mem::take(&mut self.waiting) {
+            match command.body {
+                CommandBody::Prompt { content } | CommandBody::Steer { content } => {
+                    let prompt = Prompt {
+                        command_id: command.id,
+                        content,
+                        starts_turn: true,
+                    };
+                    self.settle_untaken(prompt, TurnOutcome::Interrupted);
+                }
+                body => self.waiting.push_back(Command::new(command.id, body)),
+            }
+        }
+    }
+
+    /// Carries out a command, or keeps it until it can.
+    fn take_command(&mut self, command: Command) {
+        // Before the session opens too, or the message would go out ahead of its withdrawal.
+        if let CommandBody::WithdrawSteer { steer } = &command.body
+            && self.withdraw_held(steer)
+        {
+            return;
+        }
+        let session_id = match (&self.phase, self.session_id.clone()) {
+            (Phase::Ready, Some(session_id)) => session_id,
+            (Phase::Failed { error }, _) => {
+                // The user knows already that there is no session.
+                if let CommandBody::Prompt { content } = command.body {
+                    let error = error.clone();
+                    let prompt = Prompt {
+                        command_id: command.id,
+                        content,
+                        starts_turn: true,
+                    };
+                    self.settle_untaken(prompt, TurnOutcome::Failed { error });
+                }
+                return;
+            }
+            _ => return self.waiting.push_back(command),
+        };
+        if is_message(&command) && self.holds_messages() {
+            return self.waiting.push_back(command);
+        }
+        let command_id = command.id;
+        match command.body {
+            CommandBody::Prompt { content } => self.prompt(command_id, content),
+            CommandBody::Steer { content } if self.flavor == Flavor::Agy => {
+                self.prompt(command_id, content);
+            }
+            // It leaves the messages that still wait: the agent has never had them, so they are no
+            // part of what is interrupted. Those held for the model or its options are the
+            // exception, as they would go out once these are set.
+            CommandBody::Interrupt => {
+                self.drop_messages_held_for_settings();
+                self.interrupted = self.turn_active || !self.in_flight.is_empty();
+                self.cancel(command_id, &session_id);
+                self.withdraw_from(&None);
+                self.is_cancelled |= self.flavor == Flavor::Agy && self.interrupted;
+                self.end_interrupted_harness_turn();
+            }
+            CommandBody::AnswerApproval {
+                request_id,
+                option_id,
+                ..
+            } => self.answer_approval(command_id, &request_id, &option_id),
+            CommandBody::AnswerQuestion {
+                request_id,
+                answers,
+            } => self.answer_questions(command_id, &request_id, &answers),
+            CommandBody::DismissQuestion { request_id } => {
+                if let Some(request) = self.take_request(&request_id, is_form) {
+                    self.write_answer(command_id, request.rpc_id, requests::form_declined());
+                }
+            }
+            CommandBody::SetAccessLevel { level } => {
+                let action = self.config.set_access(level);
+                self.configure(command_id, &session_id, action, "that access level");
+            }
+            CommandBody::SetPlanMode { enabled } => {
+                let action = self.config.set_plan_mode(enabled);
+                self.configure(command_id, &session_id, action, "a plan mode");
+            }
+            CommandBody::SetModel { model } => {
+                let value = (Setting::Model, model);
+                self.set_model_or_effort(command_id, &session_id, value, "a choice of models");
+            }
+            CommandBody::SetEffort { effort } => {
+                let value = (Setting::Effort, effort);
+                self.set_model_or_effort(command_id, &session_id, value, "a choice of effort");
+            }
+            CommandBody::SetModelOption { option, value } => {
+                self.options.queue(OptionChange {
+                    command_id,
+                    option,
+                    value,
+                });
+                self.send_next_option();
+            }
+            CommandBody::Rename { title } if self.agent.renames => {
+                let message = wire::rename(&session_id, &title);
+                self.request_for(command_id, message, Request::Rename);
+            }
+            CommandBody::RewindTo { anchor } => {
+                let is_ours = anchor.kind == AnchorKind::AcpMessageId;
+                let cursor = self.cursors.rewind_after(&anchor.value).filter(|_| is_ours);
+                match cursor.map(|cursor| wire::rewind(&session_id, cursor)) {
+                    Some(message) => self.request_for(command_id, message, Request::Rewind),
+                    None => {
+                        self.rewind_failed = true;
+                        self.unsupported("a way to rewind to that point");
+                    }
+                }
+            }
+            CommandBody::StopSubagent { subagent } => {
+                if !self.subagents.is_running(&subagent) {
+                    let text = "That Subagent isn't running.".to_owned();
+                    self.notice(NoticeLevel::Info, text);
+                } else if self.subagents.can_cancel(&subagent) {
+                    self.cancel(command_id, &NativeSessionId::new(subagent.as_str()));
+                    self.withdraw_from(&Some(subagent));
+                } else {
+                    self.unsupported("a way to stop that Subagent");
+                }
+            }
+            CommandBody::Rename { .. } => self.unsupported("a way to rename a session"),
+            CommandBody::Steer { .. }
+            | CommandBody::WithdrawSteer { .. }
+            | CommandBody::Compact { .. }
+            | CommandBody::FreshSession
+            | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::StopBackgroundWork { .. }
+            | CommandBody::SteerSubagent { .. } => {
+                let text = format!("Stead can't do that with {} yet.", self.name());
+                self.notice(NoticeLevel::Warning, text);
+            }
         }
     }
 
@@ -1701,8 +1990,27 @@ impl AcpAdapter {
                 self.request_for(command_id, message, Request::Configure { change });
             }
             Action::Done => self.report_config(),
-            Action::Unsupported => self.unsupported(setting),
+            Action::Unsupported => {
+                self.unsupported(setting);
+                self.report_config();
+            }
         }
+    }
+
+    /// Carries out a change of the model or effort, which is answered here if the agent offers
+    /// none.
+    fn set_model_or_effort(
+        &mut self,
+        command_id: CommandId,
+        session_id: &NativeSessionId,
+        (setting, value): (Setting, String),
+        what: &str,
+    ) {
+        let action = self.config.set(setting, value);
+        if matches!(action, Action::Unsupported) {
+            self.options.model_answered(setting);
+        }
+        self.configure(command_id, session_id, action, what);
     }
 
     fn unsupported(&mut self, what: &str) {
@@ -1781,6 +2089,9 @@ impl AcpAdapter {
         match message {
             Ok(message) => {
                 self.is_cancelled = false;
+                if !self.turn_active {
+                    self.meter.sent(self.options.speed());
+                }
                 if let Some(fingerprint) = pending_fp {
                     self.prompt_instructions
                         .mark_in_flight(command_id.clone(), fingerprint);
@@ -1812,6 +2123,7 @@ impl AcpAdapter {
             }
             return;
         }
+        self.meter.sent(None);
         self.transcribe(Transcript::close_text);
         self.emit(Event::new(EventKind::TurnStarted {
             cause: TurnCause::Message,
@@ -1992,7 +2304,7 @@ impl AcpAdapter {
 
     fn start_turn_with(&mut self, cause: TurnCause) {
         self.transcribe(Transcript::close_text);
-        self.meter.start_turn();
+        self.meter.start_turn(self.options.speed());
         self.turn_active = true;
         self.session_saved = true;
         self.emit(Event::new(EventKind::TurnStarted { cause }));
@@ -2321,7 +2633,7 @@ impl AcpAdapter {
                 self.meter.report(usage);
             }
             Update::Options(options) => {
-                self.config.take_options(options, false);
+                self.take_config(options, false);
                 self.report_config();
             }
             Update::Mode(mode) => {
@@ -2440,6 +2752,14 @@ impl AcpAdapter {
     }
 }
 
+/// Whether a command is a message of the user's.
+fn is_message(command: &Command) -> bool {
+    matches!(
+        command.body,
+        CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+    )
+}
+
 fn is_form(request: &Pending) -> bool {
     matches!(request.kind, PendingKind::Form { .. })
 }
@@ -2466,6 +2786,7 @@ fn generic_static_capabilities() -> Capabilities {
         Capability::PlanMode,
         Capability::SetModel,
         Capability::SetEffort,
+        Capability::SetModelOption,
         Capability::Rename,
         Capability::StopSubagent,
         Capability::Rewind,
@@ -2564,6 +2885,14 @@ impl Adapter for AcpAdapter {
             .ok_or_else(|| OutputError::Malformed("it has no version".to_owned()))
     }
 
+    /// Only a session says what options a generic agent has. Stead knows of none for agy.
+    fn model_options(&self) -> DeclaredModelOptions {
+        match self.flavor {
+            Flavor::Generic => DeclaredModelOptions::Unknown,
+            Flavor::Agy => DeclaredModelOptions::default(),
+        }
+    }
+
     /// Encodes images and audio for an agent that takes them, which is known once it has answered
     /// `initialize`.
     fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
@@ -2607,126 +2936,22 @@ impl Adapter for AcpAdapter {
     fn handle_command(&mut self, command: Command) {
         self.process_id
             .get_or_insert_with(|| command.id.to_string());
-        // Before the session opens too, or the message would go out ahead of its withdrawal.
-        if let CommandBody::WithdrawSteer { steer } = &command.body
-            && self.withdraw_held(steer)
-        {
-            return;
-        }
-        let session_id = match (&self.phase, self.session_id.clone()) {
-            (Phase::Ready, Some(session_id)) => session_id,
-            (Phase::Failed { error }, _) => {
-                // The user knows already that there is no session.
-                if let CommandBody::Prompt { content } = command.body {
-                    let error = error.clone();
-                    let prompt = Prompt {
-                        command_id: command.id,
-                        content,
-                        starts_turn: true,
-                    };
-                    self.settle_untaken(prompt, TurnOutcome::Failed { error });
-                }
-                return;
-            }
-            _ => return self.waiting.push_back(command),
-        };
-        if matches!(
-            command.body,
-            CommandBody::Prompt { .. } | CommandBody::Steer { .. }
-        ) && self.holds_messages()
-        {
-            return self.waiting.push_back(command);
-        }
-        let command_id = command.id;
+        // From now on the answers are told of in the order of the commands.
         match command.body {
-            CommandBody::Prompt { content } => self.prompt(command_id, content),
-            CommandBody::Steer { content } if self.flavor == Flavor::Agy => {
-                self.prompt(command_id, content);
-            }
-            // It leaves the messages that still wait: the agent has never had them, so they are no
-            // part of what is interrupted.
-            CommandBody::Interrupt => {
-                self.interrupted = self.turn_active || !self.in_flight.is_empty();
-                self.cancel(command_id, &session_id);
-                self.withdraw_from(&None);
-                self.is_cancelled |= self.flavor == Flavor::Agy && self.interrupted;
-                self.end_interrupted_harness_turn();
-            }
-            CommandBody::AnswerApproval {
-                request_id,
-                option_id,
-                ..
-            } => self.answer_approval(command_id, &request_id, &option_id),
-            CommandBody::AnswerQuestion {
-                request_id,
-                answers,
-            } => self.answer_questions(command_id, &request_id, &answers),
-            CommandBody::DismissQuestion { request_id } => {
-                if let Some(request) = self.take_request(&request_id, is_form) {
-                    self.write_answer(command_id, request.rpc_id, requests::form_declined());
-                }
-            }
-            CommandBody::SetAccessLevel { level } => {
-                let action = self.config.set_access(level);
-                self.configure(command_id, &session_id, action, "that access level");
-            }
-            CommandBody::SetPlanMode { enabled } => {
-                let action = self.config.set_plan_mode(enabled);
-                self.configure(command_id, &session_id, action, "a plan mode");
-            }
-            CommandBody::SetModel { model } => {
-                let action = self.config.set(Setting::Model, model);
-                self.configure(command_id, &session_id, action, "a choice of models");
-            }
-            CommandBody::SetEffort { effort } => {
-                let action = self.config.set(Setting::Effort, effort);
-                self.configure(command_id, &session_id, action, "a choice of effort");
-            }
-            CommandBody::Rename { title } if self.agent.renames => {
-                let message = wire::rename(&session_id, &title);
-                self.request_for(command_id, message, Request::Rename);
-            }
-            CommandBody::RewindTo { anchor } => {
-                let is_ours = anchor.kind == AnchorKind::AcpMessageId;
-                let cursor = self.cursors.rewind_after(&anchor.value).filter(|_| is_ours);
-                match cursor.map(|cursor| wire::rewind(&session_id, cursor)) {
-                    Some(message) => self.request_for(command_id, message, Request::Rewind),
-                    None => {
-                        self.rewind_failed = true;
-                        self.unsupported("a way to rewind to that point");
-                    }
-                }
-            }
-            CommandBody::StopSubagent { subagent } => {
-                if !self.subagents.is_running(&subagent) {
-                    let text = "That Subagent isn't running.".to_owned();
-                    self.notice(NoticeLevel::Info, text);
-                } else if self.subagents.can_cancel(&subagent) {
-                    self.cancel(command_id, &NativeSessionId::new(subagent.as_str()));
-                    self.withdraw_from(&Some(subagent));
-                } else {
-                    self.unsupported("a way to stop that Subagent");
-                }
-            }
-            CommandBody::Rename { .. } => self.unsupported("a way to rename a session"),
-            CommandBody::Steer { .. }
-            | CommandBody::WithdrawSteer { .. }
-            | CommandBody::Compact { .. }
-            | CommandBody::FreshSession
-            | CommandBody::BackgroundSubagent { .. }
-            | CommandBody::StopBackgroundWork { .. }
-            | CommandBody::SetModelOption { .. }
-            | CommandBody::SteerSubagent { .. } => {
-                let text = format!("Stead can't do that with {} yet.", self.name());
-                self.notice(NoticeLevel::Warning, text);
-            }
+            CommandBody::SetModel { .. } => self.options.model_asked(Setting::Model),
+            CommandBody::SetEffort { .. } => self.options.model_asked(Setting::Effort),
+            CommandBody::SetModelOption { .. } => self.options.expect_report(),
+            _ => {}
         }
+        self.take_in_turn(command);
+        self.release_waiting();
     }
 
-    /// The commands that wait for the session to open or for the answer to another prompt.
+    /// The commands that wait for the session to open or for the answer to another prompt or
+    /// setting.
     fn held_commands(&self) -> Vec<CommandId> {
-        let waiting = self.waiting.iter();
-        waiting.map(|command| command.id.clone()).collect()
+        let waiting = self.waiting.iter().map(|command| &command.id);
+        waiting.chain(self.options.queued()).cloned().collect()
     }
 
     fn has_saved_session(&self) -> bool {

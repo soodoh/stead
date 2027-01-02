@@ -84,6 +84,10 @@ pub(super) struct Meter {
     cost_reported: bool,
     /// The model the session is set to.
     pub(super) model: Option<String>,
+    /// The speed in force when the message was sent that starts the next Turn.
+    sent_speed: Option<String>,
+    /// The speed in force when the running Turn started.
+    speed: Option<String>,
 }
 
 impl Meter {
@@ -94,7 +98,15 @@ impl Meter {
         }
     }
 
-    pub(super) fn start_turn(&mut self) {
+    /// Takes note of the speed in force as a message is sent that starts a Turn, or `None` for
+    /// one that never got there. A v1 Turn is only reported once the agent does something about it.
+    pub(super) fn sent(&mut self, speed: Option<String>) {
+        self.sent_speed = speed;
+    }
+
+    /// Starts a Turn, whose speed is `speed` unless a message was sent to start it.
+    pub(super) fn start_turn(&mut self, speed: Option<String>) {
+        self.speed = self.sent_speed.take().or(speed);
         self.reported = None;
         self.cost_reported = false;
         self.cost_before.clone_from(&self.session_cost);
@@ -122,7 +134,7 @@ impl Meter {
             output_tokens: usage.output,
             model: usage.model.or(self.model.clone()).unwrap_or_default(),
             cost,
-            speed: None,
+            speed: self.speed.clone(),
         })
     }
 
