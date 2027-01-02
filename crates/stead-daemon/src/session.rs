@@ -33,6 +33,7 @@ use crate::database::open_items::{self, OpenItemsError};
 use crate::database::{Database, WriteTx, dedupe, environment_index, search, thread_log};
 use crate::devices::{self, Devices};
 use crate::diagnostics::Diagnostics;
+use crate::directory_suggest;
 use crate::file_search::{self, FileSearchParams};
 use crate::forge;
 use crate::harness_list;
@@ -768,6 +769,24 @@ impl RequestHandler for SteadyCore {
                                 limit,
                             },
                             Some(&upgrader),
+                        )
+                    });
+                    return None;
+                }
+                RequestBody::DirectorySuggest { query, limit } => {
+                    let database = Arc::clone(&self.database);
+                    let variables = Arc::clone(&self.profiles.variables);
+                    let upgrader = Arc::clone(&self.upgrader);
+                    let requests = Arc::clone(&self.projects.clones);
+                    self.begun.begin(id, move || {
+                        let is_stopping = || requests.is_stopping();
+                        directory_suggest::answer(
+                            &database,
+                            &variables,
+                            query.as_deref(),
+                            limit,
+                            &upgrader,
+                            &is_stopping,
                         )
                     });
                     return None;

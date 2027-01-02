@@ -73,7 +73,7 @@ describe("URL routing", () => {
 		await app.screen.findByRole("heading", { level: 1, name: "Threads" });
 	});
 
-	test("renders /e/<env>/t/<thread> without ?item= and shows side-by-side thread list", async () => {
+	test("renders /e/<env>/t/<thread> and shows the side-by-side thread list", async () => {
 		const serving = makeServingSteady();
 		const app = await renderApp({
 			environments: [serving],
@@ -81,10 +81,12 @@ describe("URL routing", () => {
 		});
 		await serving.acceptAndSyncIndex([]);
 
-		await app.screen.findByRole("heading", { level: 1, name: /conversation/i });
-		expect(app.screen.getByText(new RegExp(ENV_SECONDARY))).toBeTruthy();
-		expect(app.screen.getByText(/thr-42/)).toBeTruthy();
-		expect(app.screen.queryByText(/^Item:/)).toBeNull();
+		await app.screen.findByRole("heading", {
+			level: 1,
+			name: "Untitled Thread",
+		});
+		expect(app.screen.getByText(ENV_SECONDARY)).toBeTruthy();
+		expect(app.screen.getByText(/isn't paired/)).toBeTruthy();
 		expect(
 			app.screen.getByRole("complementary", { name: "Threads" }),
 		).toBeTruthy();
@@ -98,13 +100,10 @@ describe("URL routing", () => {
 		});
 		await serving.acceptAndSyncIndex([]);
 
-		await app.screen.findByRole("heading", { level: 1, name: /conversation/i });
-		expect(app.screen.getByText(new RegExp(ENV_SECONDARY))).toBeTruthy();
-		expect(app.screen.getByText(/thr-99/)).toBeTruthy();
-		expect(app.screen.getByText(/itm-7/)).toBeTruthy();
-		expect(
-			app.screen.getByRole("complementary", { name: "Threads" }),
-		).toBeTruthy();
+		await app.screen.findByRole("heading", {
+			level: 1,
+			name: "Untitled Thread",
+		});
 
 		fireEvent.click(app.screen.getByRole("button", { name: /threads/i }));
 		await app.screen.findByRole("heading", { level: 1, name: "Threads" });

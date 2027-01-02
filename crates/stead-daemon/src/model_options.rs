@@ -255,7 +255,8 @@ pub struct Settled {
 /// Brings what the Thread chose, and what its process runs with, in line with what the Harness says
 /// is in force. The report gets the reasons why a chosen option is held back.
 ///
-/// A speed that is faster than standard, and that the Thread didn't choose, is set back. Any other
+/// A speed that is faster than standard, and that the Thread didn't choose, is set back. A Thread
+/// goes on with the value in force after a change that the Harness refused. Any other
 /// change that the Harness makes by itself is the Thread's from then on, and one that it was asked
 /// for and didn't make is held back.
 pub fn settle(
@@ -275,13 +276,17 @@ pub fn settle(
     }
     settling.remove_missing(&update.options);
     for reported in &mut update.options {
-        let id = &reported.option.id;
+        let id = &reported.option.id.clone();
         let Situation {
             chosen, runs_with, ..
         } = &settling.situation;
         if runs_with.get(id) != chosen.get(id) || update.unsettled.contains(id) {
             continue;
         }
+        if update.refused.contains(id) {
+            settling.give_up_refused(reported);
+        }
+        let Situation { chosen, .. } = &settling.situation;
         let wanted = chosen.get(id).map(to_harness);
         let asked = update.answered.iter().rfind(|asked| asked.option == *id);
         let is_standard = reported.value == reported.option.standard();
@@ -347,6 +352,31 @@ impl Settling<'_> {
                 format!("{model} doesn't offer the option `{id}`, so the Thread no longer has it.");
             self.tell(NoticeLevel::Info, text);
         }
+    }
+
+    /// Has a Thread whose change of an option was refused go on with the value in force. A speed
+    /// faster than standard isn't taken over: the Thread goes to standard, which the Harness is
+    /// then asked for as for any speed that the Thread didn't choose.
+    fn give_up_refused(&mut self, reported: &mut ReportedModelOption) {
+        let ReportedModelOption {
+            option,
+            value,
+            held_back,
+        } = reported;
+        let id = &option.id;
+        if !self.situation.chosen.contains_key(id) {
+            return;
+        }
+        let standard = option.standard();
+        let is_faster = option.is_speed() && *value != standard;
+        let taken = to_wire(if is_faster { standard } else { value.clone() });
+        if check_form(id, Some(&taken)).is_err() {
+            return;
+        }
+        self.situation.chosen.insert(id.clone(), taken.clone());
+        self.situation.runs_with.insert(id.clone(), taken);
+        *held_back = None;
+        self.state.noticed.remove(id);
     }
 
     /// Sets a speed that the Thread didn't choose back to the one that it `wanted`, or to standard.

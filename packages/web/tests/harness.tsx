@@ -9,12 +9,14 @@ import {
 	createInMemoryTransport,
 	type DeviceKeyStore,
 	decodeFrame,
+	type EntryBody,
 	encodeFrame,
 	type IndexChange,
 	type IndexRecord,
 	InMemoryDeviceKeyStore,
 	type InMemorySteadyEnd,
 	type InMemoryTransport,
+	type Item,
 	PROTOCOL_MAJOR,
 	type RejectReason,
 	type Request,
@@ -338,6 +340,45 @@ export class FakeSteadyConnection {
 			subscription_id: subscriptionId,
 			cursor,
 			change,
+		});
+	}
+
+	/** Sends a Thread log snapshot of `items`, folded up to the entry `seq`. */
+	async sendThreadSnapshot(
+		subscriptionId: number,
+		items: readonly Item[],
+		seq: number = items.length,
+	): Promise<void> {
+		// Async, so that what the app does with the client's events is rendered too.
+		await act(async () => {
+			if (items.length > 0) {
+				this.send({
+					type: "thread_log_snapshot_chunk",
+					subscription_id: subscriptionId,
+					items: [...items],
+				});
+			}
+			this.send({
+				type: "thread_log_snapshot_end",
+				subscription_id: subscriptionId,
+				cursor: { epoch: TEST_EPOCH, seq },
+			});
+		});
+	}
+
+	/** Sends one live Thread log entry at `seq`. */
+	async sendThreadEntry(
+		subscriptionId: number,
+		seq: number,
+		body: EntryBody,
+	): Promise<void> {
+		await act(async () => {
+			this.send({
+				type: "thread_log_entry",
+				subscription_id: subscriptionId,
+				cursor: { epoch: TEST_EPOCH, seq },
+				entry: { seq, timestamp: "2027-01-01T00:00:00Z", body },
+			});
 		});
 	}
 

@@ -128,12 +128,13 @@ fn fuzzy_rank(query: &[char], name_lower: &str) -> Option<(u8, usize)> {
     best_spread.map(|spread| (3, spread))
 }
 
-/// One row of the New thread picker, ordered by source: Projects, (zoxide in #276), clone.
+/// One row of the New thread picker, ordered by source: Projects, zoxide, clone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewThreadRow {
     /// An existing Project registered on the Environment.
     Project(ProjectEntry),
-    /// An absolute directory path not yet registered as a Project (added with `project_add`).
+    /// An absolute directory path not yet registered as a Project, typed or suggested by zoxide
+    /// (added with `project_add`).
     Directory(String),
     /// A git remote URL or `owner/repo` shorthand (cloned with `project_clone`).
     Clone {
@@ -145,11 +146,13 @@ pub enum NewThreadRow {
 }
 
 /// Orders rows for the New thread picker: matching Projects first (excluding All Projects), then
-/// an add-folder row when `query` is an absolute path not already belonging to a Project, then a
-/// clone row when `query` looks like a git URL or `owner/repo`.
+/// an add-folder row when `query` is an absolute path not already belonging to a Project, then the
+/// `suggested` directories that `directory_suggest` answered `query` with, then a clone row when
+/// `query` looks like a git URL or `owner/repo`.
 pub fn new_thread_rows(
     projects: &[ProjectEntry],
     path_of: impl Fn(&str) -> Option<String>,
+    suggested: &[String],
     query: &str,
 ) -> Vec<NewThreadRow> {
     // Keep the untrimmed-of-control-chars query so path/URL validation rejects raw control bytes
@@ -164,26 +167,29 @@ pub fn new_thread_rows(
             PickerRow::Project(entry) => Some(NewThreadRow::Project(entry)),
         })
         .collect();
-    if raw.is_empty() {
-        return rows;
-    }
-    if raw.starts_with('/') {
-        if let Some(path) = normalize_directory_query(raw) {
-            let existing = projects.iter().find(|entry| {
-                path_of(&entry.id).is_some_and(|existing| trim_trailing_slash(&existing) == path)
-            });
-            if let Some(entry) = existing {
-                if !rows
-                    .iter()
-                    .any(|row| matches!(row, NewThreadRow::Project(p) if p.id == entry.id))
-                {
-                    rows.push(NewThreadRow::Project(entry.clone()));
-                }
-            } else {
-                rows.push(NewThreadRow::Directory(path.to_owned()));
+    let project_at = |path: &str| {
+        projects.iter().find(|entry| {
+            path_of(&entry.id).is_some_and(|existing| trim_trailing_slash(&existing) == path)
+        })
+    };
+    if let Some(path) = normalize_directory_query(raw) {
+        if let Some(entry) = project_at(path) {
+            if !rows
+                .iter()
+                .any(|row| matches!(row, NewThreadRow::Project(p) if p.id == entry.id))
+            {
+                rows.push(NewThreadRow::Project(entry.clone()));
             }
+        } else {
+            rows.push(NewThreadRow::Directory(path.to_owned()));
         }
-        return rows;
+    }
+    for path in suggested {
+        let row = NewThreadRow::Directory(path.clone());
+        // One may have become a Project since, or be the path that was typed.
+        if project_at(path).is_none() && !rows.contains(&row) {
+            rows.push(row);
+        }
     }
     if let Some(repo_name) = clone_repo_name(raw) {
         rows.push(NewThreadRow::Clone {

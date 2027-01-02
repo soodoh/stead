@@ -19,6 +19,10 @@ pub struct OptionsState {
     /// for an option that the model lacks, which the Harness answers too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pending: Vec<AskedOption>,
+    /// The options whose change the Harness refused, until a report that counts says how they are
+    /// set.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    refused_changes: BTreeSet<String>,
     /// What the process was launched with. Its first report answers that.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     launched_with: BTreeMap<String, ModelOptionValue>,
@@ -95,6 +99,9 @@ pub struct ModelOptionsUpdate {
     pub unsettled: BTreeSet<String>,
     /// The options that have another value than in the report before.
     pub changed: BTreeSet<String>,
+    /// The options whose change the Harness refused, which the Thread then goes on without.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub refused: BTreeSet<String>,
 }
 
 /// The entry for the option `id`.
@@ -117,7 +124,14 @@ impl OptionsState {
 
     /// Records a change that Steady has a command for.
     pub fn ask(&mut self, asked: AskedOption) {
+        // What the Harness said to an earlier change doesn't count for this one.
+        self.refused_changes.remove(&asked.option);
         self.pending.push(asked);
+    }
+
+    /// Records that the Harness has refused to change the option `id`.
+    pub(super) fn change_refused(&mut self, id: &str) {
+        self.refused_changes.insert(id.to_owned());
     }
 
     /// Records that Steady asked for a model. A Harness that has reported options reports those of
@@ -257,6 +271,7 @@ impl OptionsState {
             set_back_before: std::mem::take(&mut self.set_back_before),
             unsettled: unsettled.cloned().collect(),
             changed,
+            refused: std::mem::take(&mut self.refused_changes),
         })
     }
 

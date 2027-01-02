@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { AppShell, type PrimaryDestination } from "./components/app-shell.tsx";
 import type { Route, Router } from "./router.ts";
 import {
@@ -39,6 +39,7 @@ function AppContent({ router }: { readonly router: Router }) {
 	const route = useExternalStore(router);
 	const hasEnvironments = snapshot.environments.length > 0;
 	const navigate = (path: string) => router.navigate(path);
+	const showThreads = useCallback(() => router.navigate("/threads"), [router]);
 
 	useEffect(() => {
 		if (!snapshot.ready || snapshot.startupError !== undefined) {
@@ -160,18 +161,19 @@ function AppContent({ router }: { readonly router: Router }) {
 			break;
 		case "conversation":
 			surface = (
-				<div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[minmax(18rem,22rem)_1fr]">
+				<div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[minmax(18rem,22rem)_1fr] md:grid-rows-1">
 					<aside
 						aria-label="Threads"
-						className="hidden min-h-0 min-w-0 flex-col border-r border-border md:flex"
+						className="hidden min-h-0 min-w-0 flex-col overflow-y-auto border-r border-border md:flex"
 					>
 						<ThreadsView asSidebar />
 					</aside>
 					<ConversationView
+						key={`${route.environmentId}/${route.threadId}`}
 						environmentId={route.environmentId}
 						threadId={route.threadId}
 						itemId={route.itemId}
-						onBack={() => navigate("/threads")}
+						onBack={showThreads}
 					/>
 				</div>
 			);
@@ -190,6 +192,7 @@ function AppContent({ router }: { readonly router: Router }) {
 			environments={snapshot.environments}
 			pendingNeedsYouCount={snapshot.pendingNeedsYouCount}
 			showNavigation
+			fillScreen={route.kind === "conversation"}
 			onNavigate={navigate}
 		>
 			{surface}

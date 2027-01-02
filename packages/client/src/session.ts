@@ -471,6 +471,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_list":
 		case "thread_search":
 		case "file_search":
+		case "directory_suggest":
 		case "thread_diff":
 		case "settings_schema":
 		case "settings_text":

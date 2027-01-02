@@ -1344,6 +1344,8 @@ impl ClaudeAdapter {
                     Ok(_) => self.request_settings_for(SettingsReason::Clear),
                     Err(error) => {
                         self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
+                        // Before the flush, so a deferred command can still hold the report back.
+                        self.sync_unsolicited_options();
                         self.flush_deferred();
                     }
                 }
@@ -1652,6 +1654,9 @@ impl ClaudeAdapter {
                     self.emit(None, None, EventKind::ModelOptionsChanged { options });
                 } else if reason == SettingsReason::Option {
                     self.emit_option_answer(ULTRACODE_ID, options);
+                } else {
+                    // Reports a change held back while the request was in flight.
+                    self.sync_unsolicited_options();
                 }
                 if reason != SettingsReason::Observed {
                     self.flush_deferred();

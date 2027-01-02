@@ -115,6 +115,7 @@ jobs:
             crates/stead-daemon/src/database/identity.rs
             crates/stead-daemon/src/diagnostics
             crates/stead-daemon/src/diagnostics.rs
+            crates/stead-daemon/src/directory_suggest.rs
             crates/stead-daemon/src/file_search.rs
             crates/stead-daemon/src/forge/github.rs
             crates/stead-daemon/src/git_status.rs
@@ -176,6 +177,7 @@ jobs:
             crates/stead-daemon/tests/common/script.rs
             crates/stead-daemon/tests/devices.rs
             crates/stead-daemon/tests/diagnostics.rs
+            crates/stead-daemon/tests/directory_suggest.rs
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/environment_index.rs
             crates/stead-daemon/tests/file_search.rs
