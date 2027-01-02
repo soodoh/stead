@@ -9,7 +9,7 @@ use serde::Serialize;
 use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
-    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, THREAD_RECORD_KIND,
+    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, RunId, THREAD_RECORD_KIND,
     ThreadParent, ThreadState, UsageLimitResume,
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
@@ -51,6 +51,12 @@ pub struct ThreadIndexRecord {
     /// The Thread it was forked from or delegated by, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ThreadId>,
+    /// The Run that started it, if a Workflow did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    /// The name of the Step in that Run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
     /// Whether the Thread is pinned to the top of its list.
     pub pinned: bool,
     /// Whether the Thread is archived.
@@ -187,6 +193,10 @@ pub fn publish(
         }
         ThreadParent::Step { .. } => None,
     });
+    let (run_id, step) = match thread.parent.as_deref() {
+        Some(ThreadParent::Step { run_id, step }) => (Some(run_id.clone()), Some(step.clone())),
+        _ => (None, None),
+    };
     let updated_at = meta
         .owner_activity_at
         .or_else(|| created_at_from_id(thread.id.as_str()));
@@ -208,6 +218,8 @@ pub fn publish(
         pending_profile_switch,
         project_id: thread.project_id,
         parent_id,
+        run_id,
+        step,
         pinned: meta.pinned,
         archived: meta.archived_at.is_some(),
         empty,

@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path/posix";
 import {
+	hubViolation,
 	loadBaseModSources,
 	loadTestSources,
 	type SourceTarget,
@@ -1512,3 +1513,123 @@ test("ci.yml skips the stress jobs for other changes", () => {
 		false,
 	);
 });
+
+test("a hub of mod declarations and explicit pub use re-exports is pure", () => {
+	const hub = [
+		"//! Mentions `fn helper() {}` and `pub use view::*;` only in docs.",
+		"#![allow(dead_code, unused_imports)]",
+		"/* pub struct Commented; */",
+		"pub mod view;",
+		'#[path = "shared/wait.rs"]',
+		"mod wait;",
+		"pub(crate) mod scratch;",
+		"",
+		"pub use view::is_view_response;",
+		'#[cfg(feature = "a]b")]',
+		"pub use wait::{",
+		"    PATIENCE, // *",
+		"    wait_for,",
+		"};",
+		"pub(crate) use scratch::Scratch;",
+	].join("\n");
+	expect(hubViolation(hub)).toBeNull();
+});
+
+test("a hub may not define items or re-export a glob", () => {
+	const added = [
+		"pub fn helper() {}",
+		"pub const LIMIT: usize = 3;",
+		"static NEXT: u32 = 0;",
+		"struct Scratch;",
+		"pub enum Mode { On }",
+		"impl Scratch {}",
+		"pub trait Seam {}",
+		"type Seq = u64;",
+		"macro_rules! helper { () => {} }",
+		"mod inline { pub fn helper() {} }",
+		"use view::is_view_response;",
+		"pub use view::*;",
+		"pub use view::{self, inner::*};",
+		"#[cfg(unix)]\npub fn helper() {}",
+	];
+	for (const item of added) {
+		const violation = hubViolation(
+			`pub mod view;\n\n${item}\npub use view::is_view_response;\n`,
+		);
+		const lines = item.split("\n");
+		expect(violation).toEqual({
+			line: 2 + lines.length,
+			text: lines.at(-1) ?? "",
+		});
+	}
+});
+
+test("a common/mod.rs that declares no submodules is not a hub", () => {
+	expect(hubViolation("pub fn load() {}\nuse std::fs;\n")).toBeNull();
+});
+
+test("a changed submodule of a pure hub selects only the binaries that reference it", () => {
+	const views = binary("cli", "views");
+	const waits = binary("cli", "waits");
+	const opens = binary("cli", "opens");
+	const sources = {
+		"crates/cli/tests/common/mod.rs": [
+			"pub mod open;",
+			"pub mod view;",
+			"pub mod wait;",
+			"pub use view::is_view_response;",
+			"pub use wait::{PATIENCE, wait_for};",
+		].join("\n"),
+		"crates/cli/tests/common/open.rs":
+			"pub fn open() { super::is_view_response(); }\n",
+		"crates/cli/tests/common/view.rs": "pub fn is_view_response() {}\n",
+		"crates/cli/tests/common/wait.rs":
+			"pub const PATIENCE: u32 = 1;\npub fn wait_for() {}\n",
+		"crates/cli/tests/views.rs":
+			"mod common;\nuse common::view::is_view_response;\n",
+		"crates/cli/tests/waits.rs": "mod common;\nuse common::wait_for;\n",
+		"crates/cli/tests/opens.rs": "mod common;\nuse common::open::open;\n",
+	};
+	expect(
+		selectTestBinaries(
+			[views, waits, opens],
+			new Map(Object.entries(sources)),
+			["crates/cli/tests/common/view.rs"],
+		),
+	).toEqual([views, opens]);
+});
+
+test.each([
+	["stead-cli", "view.rs", "is_view_response"],
+	["stead-daemon", "ambient.rs", "in_ambient_harness_env"],
+])(
+	"an edit to %s's common/%s leaves out binaries that don't reach it",
+	(crate, module, helper) => {
+		const repo = join(import.meta.dir, "..");
+		const tests = `crates/${crate}/tests`;
+		const files = [...new Bun.Glob(`${tests}/**/*.rs`).scanSync(repo)];
+		const sources = loadTestSources(
+			files,
+			(file) => readFileSync(join(repo, file), "utf8"),
+			(file) => existsSync(join(repo, file)),
+		);
+		const crateBinaries = [...new Bun.Glob(`${tests}/*.rs`).scanSync(repo)]
+			.sort()
+			.map((root) => ({
+				package: crate,
+				name: root.slice(tests.length + 1, -".rs".length),
+				root,
+			}));
+		const selected = (file: string) =>
+			selectTestBinaries(crateBinaries, sources, [
+				`${tests}/common/${file}`,
+			]).map((b) => b.name);
+
+		const naming = crateBinaries
+			.filter((b) => sources.get(b.root)?.includes(helper))
+			.map((b) => b.name);
+		expect(selected(module)).toEqual(expect.arrayContaining(naming));
+		expect(selected(module).length).toBeGreaterThan(0);
+		expect(selected(module).length).toBeLessThan(selected("mod.rs").length);
+	},
+);

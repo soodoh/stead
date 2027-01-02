@@ -39,5 +39,5 @@ source: crates/stead-cli/tests/terminal_popups.rs
 " ⇅ Pull requ╰───────────────────────────────────────────────────────────────────────────── C-Space x close ╯            "
 " ◎ Issues                        │┃                                                                                     "
 "▌▤ Usage                         │┃                                                                                     "
-" ⚙ Settings                      │┃   / search · Tab next tab                                                           "
+" ⚙ Settings                      │┃   / search · % show used · Tab next tab                                             "
 " stead  ● local                                                                                                 F1 keys "
