@@ -1684,7 +1684,7 @@ function checkHubs(): void {
 	}
 	if (errors.length > 0) {
 		console.error(
-			"check-hubs: a tests/common/mod.rs with submodules holds only attributes, `mod name;` and non-glob `pub use` re-exports. Move the item into a submodule (`pub mod <name>;`) and re-export it with `pub use <name>::{...};`, so that check:stress narrows to the test binaries that use it.",
+			"check-hubs: a tests/common/mod.rs with submodules holds only attributes, `mod name;` and non-glob `pub use` re-exports. Move the item into a submodule (`pub mod <name>;`) and call it as `common::<name>::<item>`, so that check:stress narrows to the test binaries that use it. A new `pub use` line would make it run every binary that imports the hub.",
 		);
 		process.exit(1);
 	}

@@ -13,8 +13,9 @@
 //! - [`scratch`], [`view`] and [`wait`]: what the others share.
 //!
 //! This file only declares and re-exports submodules, which `check:lint` enforces. Put a new
-//! helper in one of them, or in a new one (`pub mod <name>;`), so `check:stress` narrows to the
-//! test binaries that use it.
+//! helper in one of them, or in a new one (`pub mod <name>;`), and call it by its module path, so
+//! `check:stress` narrows to the test binaries that use it: a new `pub use` line here runs all of
+//! them.
 
 // Every test file compiles its own copy of this module, and none uses all of it.
 #![allow(dead_code, unused_imports, unused_macros)]

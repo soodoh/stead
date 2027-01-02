@@ -1,8 +1,9 @@
 //! A real Steady in this process, on a scratch `STEAD_HOME`, driven through `stead-client`.
 //!
 //! This file only declares and re-exports submodules, which `check:lint` enforces. Put a new
-//! helper in one of them, or in a new one (`pub mod <name>;`), so `check:stress` narrows to the
-//! test binaries that use it.
+//! helper in one of them, or in a new one (`pub mod <name>;`), and call it by its module path, so
+//! `check:stress` narrows to the test binaries that use it: a new `pub use` line here runs all of
+//! them.
 #![allow(
     dead_code,
     unused_imports,
