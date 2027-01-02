@@ -241,6 +241,13 @@ fn told(background: &str, scheme: u8) -> String {
 #[test]
 fn stead_tells_steady_its_terminals_colours_and_loses_no_key() {
     let scratch = Scratch::new("palette");
+    let state_dir = scratch.home().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("client-state.json"),
+        r#"{"welcome_done":true}"#,
+    )
+    .unwrap();
     let steady = FakeSteady::listen(scratch.socket(), build::current());
     steady.upsert_index_record("project", "p", json!({ "path": "/work/p", "title": "p" }));
     let mut command = Command::new(env!("CARGO_BIN_EXE_stead"));

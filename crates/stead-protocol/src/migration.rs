@@ -61,8 +61,15 @@ pub struct MigrationSource {
     pub home: String,
     /// The slug of the Harness profile that its new Threads run under.
     pub profile: String,
+    /// The sessions found in this Harness home (including duplicates, empty, being written,
+    /// flagged, and skipped sessions).
+    #[serde(default)]
+    pub sessions: u64,
     /// The Threads made for its sessions.
     pub new_threads: u64,
+    /// The Projects created for its sessions (or that would be created in a dry run).
+    #[serde(default)]
+    pub new_projects: u64,
     /// The Thread log items that its sessions' new records came to, in Threads there were already.
     pub records_appended: u64,
     /// How often a session turned up once more: in this home after another, or in T3's store as

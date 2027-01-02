@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/welcome.rs
+---
+" Welcome   1  [2]  3                                        "
+"────────────────────────────────────────────────────────────"
+" Step 2 of 3 · Migration complete                           "
+" T3 store: supported (used, 1 problem(s))                   "
+" ▸ [x] Claude Code                            done 8s 5t 2p "
+"   [ ] pi                                          0s 0t 0p "
+"   [x] agy                                 done 3s 2t 1p 1! "
+"   [ ] Codex                                       0s 0t 0p "
+"   [ ] Gemini CLI                                  0s 0t 0p "
+"   [ ] opencode                                    0s 0t 0p "
+"   [ ] Copilot                                     0s 0t 0p "
+"                                                            "
+" Total: 11s 7t 3p +14 2d 1 flag                             "
+" Migration complete                                         "
+" ────────────────────────────────────────────────────────── "
+" Claude Code: 8s · 5t · 2p · +14 · 2 dup                    "
+" writing: 1 · empty: 1 · skip: 1 · miss: 1 · flag: 0        "
+" homes: /home/owner/.claude                                 "
+"                                                            "
+" j/k · Space · m run · n next · s skip · b back             "

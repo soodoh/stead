@@ -64,6 +64,7 @@ jobs:
             crates/stead-cli/src/opener.rs
             crates/stead-cli/src/terminal_input.rs
             crates/stead-cli/src/terminal_io.rs
+            crates/stead-cli/src/tui.rs
             crates/stead-cli/tests/common/e2e.rs
             crates/stead-cli/tests/common/fake_steady.rs
             crates/stead-cli/tests/common/mod.rs
@@ -77,6 +78,7 @@ jobs:
             crates/stead-cli/tests/copy_mode_view.rs
             crates/stead-cli/tests/e2e.rs
             crates/stead-cli/tests/fake_steady.rs
+            crates/stead-cli/tests/migrate_cli.rs
             crates/stead-cli/tests/needs_cli.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-cli/tests/ops_cli.rs
@@ -91,6 +93,7 @@ jobs:
             crates/stead-cli/tests/thread_cli.rs
             crates/stead-cli/tests/thread_e2e.rs
             crates/stead-cli/tests/tui_e2e.rs
+            crates/stead-cli/tests/welcome_e2e.rs
             crates/stead-client/src/device_key.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/src/ssh.rs
