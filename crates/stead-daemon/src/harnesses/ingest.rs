@@ -359,6 +359,7 @@ fn record_events_with_checkpoints(
     }
     let mut state = harness_sessions::mapping(tx, thread_id)?;
     let state_before = threads::state(tx, thread_id)?;
+    let context_before = threads::context_usage(tx, thread_id)?;
     let mut is_record_changed = false;
     let mut entries_appended = false;
     let mut interrupt_cancelled_probe = false;
@@ -580,6 +581,7 @@ fn record_events_with_checkpoints(
     }
     // Most batches only stream text while Working, which isn't in the record.
     let published = is_record_changed
+        || context_before != threads::context_usage(tx, thread_id)?
         || state_before != Some(state.thread_state())
         || (entries_appended && state.thread_state() != ThreadState::Working);
     if published {
@@ -1995,6 +1997,40 @@ mod tests {
         content[1] = ContentBlock::attachment(stead_harness::Attachment::native(block));
         fixture.record(vec![EventKind::MessageRefused { command: refused }]);
         assert_eq!(fixture.queued(), [sent[0].body.clone()]);
+    }
+
+    #[test]
+    fn the_index_record_follows_the_context_of_the_threads_own_agent_only() {
+        let fixture = Fixture::new();
+        let usage = |used_tokens, window_tokens| {
+            Event::new(EventKind::ContextUsage {
+                used_tokens,
+                window_tokens,
+            })
+        };
+        let of_subagent = |event| Event {
+            scope: Some(SubagentScope::new("sub-1")),
+            ..event
+        };
+        let record = |event: Event| {
+            fixture.write(move |tx, thread_id, profiles| {
+                record_events(tx, thread_id, &[event], false, profiles, at(2_000))
+            });
+            fixture.record_in_index()["context_usage"].clone()
+        };
+
+        let none = serde_json::Value::Null;
+        assert_eq!(record(Event::new(turn_started())), none);
+        assert_eq!(record(of_subagent(usage(700, Some(1_000)))), none);
+        let first = serde_json::json!({ "used_tokens": 5_000 });
+        assert_eq!(record(usage(5_000, None)), first);
+        // A Subagent's later report, in a new item or an old one, changes nothing.
+        assert_eq!(record(of_subagent(usage(800, Some(1_000)))), first);
+        let latest = serde_json::json!({ "used_tokens": 6_000, "window_tokens": 200_000 });
+        assert_eq!(record(usage(6_000, Some(200_000))), latest);
+        // It stays when the Turn ends, and until the next one reports.
+        assert_eq!(record(Event::new(turn_finished())), latest);
+        assert_eq!(record(Event::new(turn_started())), latest);
     }
 
     #[test]

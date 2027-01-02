@@ -3,14 +3,14 @@
 //! Each Thread has one record under [`THREAD_RECORD_KIND`] keyed by its [`ThreadId`]. Its shape
 //! matches `stead`'s `ThreadRecord` and also carries the Thread's live capabilities, Background
 //! work report (beside its state, never replacing `idle`), options, slash commands, Suggested
-//! reply and usage limit reset time.
+//! reply, context usage and usage limit reset time.
 
 use serde::Serialize;
 use stead_protocol::environment_index::{IndexRecord, MAX_RECORD_LEN};
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
-    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, RunId, THREAD_RECORD_KIND,
-    ThreadParent, ThreadState, UsageLimitResume,
+    AccessLevel, BackgroundWorkReport, ContextUsage, HarnessCommand, ModelOption, RunId,
+    THREAD_RECORD_KIND, ThreadParent, ThreadState, UsageLimitResume,
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
@@ -105,6 +105,10 @@ pub struct ThreadIndexRecord {
     /// The latest Suggested reply offered by the Harness, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_reply: Option<String>,
+    /// How full the context window of its own agent is, if its log says. It is here because the
+    /// item that says so can be older than the items that a client holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
     /// When a usage limit resets, while `state == WaitingForReset`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<Timestamp>,
@@ -238,6 +242,7 @@ pub fn publish(
         plan_mode: thread.plan_mode,
         commands,
         suggested_reply,
+        context_usage: meta.context_usage,
         resets_at,
         usage_limit_resume,
         updated_at,

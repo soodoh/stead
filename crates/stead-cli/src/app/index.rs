@@ -27,8 +27,8 @@ use stead_protocol::terminal::{
     ForegroundProgram, TERMINAL_RECORD_KIND, TerminalEndReason, TerminalId,
 };
 use stead_protocol::thread::{
-    AccessLevel, BackgroundWorkReport, HarnessCommand, ModelOption, ModelOptionValue, RunId,
-    THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue, ThreadState, UsageLimitResume,
+    AccessLevel, BackgroundWorkReport, ContextUsage, HarnessCommand, ModelOption, ModelOptionValue,
+    RunId, THREAD_QUEUE_RECORD_KIND, Thread, ThreadQueue, ThreadState, UsageLimitResume,
 };
 use stead_protocol::thread_log::{StoredAttachment, ThreadId};
 
@@ -92,6 +92,8 @@ pub(crate) struct ThreadRecord {
     pub(crate) commands: Vec<HarnessCommand>,
     /// The latest Suggested reply offered by the Harness, if any.
     pub(crate) suggested_reply: Option<String>,
+    /// How full the context window of its own agent is, if it has said so.
+    pub(crate) context_usage: Option<ContextUsage>,
     /// When a usage limit resets, while `state == WaitingForReset`.
     pub(crate) resets_at: Option<Timestamp>,
     /// Scheduled resume or refusal state, while `state == WaitingForReset`.
@@ -132,6 +134,7 @@ impl Default for ThreadRecord {
             effort_at_launch: false,
             commands: Vec::new(),
             suggested_reply: None,
+            context_usage: None,
             resets_at: None,
             usage_limit_resume: None,
             run_id: None,
