@@ -1,14 +1,8 @@
-import type { PullRequestBadge } from "@stead/client";
+import type { ContextUsage, PullRequestBadge } from "@stead/client";
 import { ArrowLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import { Badge } from "./ui/badge.tsx";
 import { Button } from "./ui/button.tsx";
-
-/** The tokens in a Thread's context window, and how many it holds if known. */
-export interface ContextUsage {
-	readonly usedTokens: number;
-	readonly windowTokens: number | undefined;
-}
 
 export interface ThreadHeaderProps {
 	readonly title: string;
@@ -27,8 +21,11 @@ const COMPACT = new Intl.NumberFormat("en", {
 	maximumFractionDigits: 1,
 });
 
-function ContextMeter({ usedTokens, windowTokens }: ContextUsage) {
-	if (windowTokens === undefined || windowTokens <= 0) {
+function ContextMeter({
+	used_tokens: usedTokens,
+	window_tokens: windowTokens,
+}: ContextUsage) {
+	if (windowTokens == null || windowTokens <= 0) {
 		return <span>{COMPACT.format(usedTokens)} tokens</span>;
 	}
 	return (

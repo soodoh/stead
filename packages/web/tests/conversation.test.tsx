@@ -546,7 +546,10 @@ describe("header", () => {
 	test("shows every field", async () => {
 		const opened = await openConversation({
 			records: [
-				threadRecord({ project_id: "project-1" }),
+				threadRecord({
+					project_id: "project-1",
+					context_usage: { used_tokens: 45_200, window_tokens: 200_000 },
+				}),
 				{
 					kind: "project",
 					key: "project-1",
@@ -582,20 +585,9 @@ describe("header", () => {
 				],
 			});
 		});
+		// The item that reported the usage is older than these.
 		await connection.sendThreadSnapshot(subscriptionId, [
-			item("usage", {
-				type: "context_usage",
-				used_tokens: 45_200,
-				window_tokens: 200_000,
-			}),
-			{
-				...item("inner-usage", {
-					type: "context_usage",
-					used_tokens: 999,
-					window_tokens: 1_000,
-				}),
-				scope: "sub-1",
-			},
+			assistant("a1", "Still going"),
 		]);
 
 		expect(
@@ -615,7 +607,7 @@ describe("header", () => {
 		).toBeTruthy();
 	});
 
-	test("follows the index and the log, and leaves out what a Thread hasn't", async () => {
+	test("follows the index, and leaves out what a Thread hasn't", async () => {
 		const opened = await openConversation({
 			records: [threadRecord({ title: undefined })],
 		});
@@ -628,17 +620,16 @@ describe("header", () => {
 			expect(app.screen.queryByText(label, { selector: "dt" })).toBeNull();
 		}
 
-		await connection.sendThreadSnapshot(subscriptionId, [
-			item("usage", { type: "context_usage", used_tokens: 900 }),
-		]);
-		await connection.sendThreadEntry(subscriptionId, 2, {
-			type: "patch",
-			item_id: "usage",
-			patch: { type: "set_context_usage", used_tokens: 1_500 },
-		});
+		await connection.sendThreadSnapshot(subscriptionId, []);
 		connection.sendIndexChange(
 			1,
-			{ type: "upsert", record: threadRecord({ title: "Renamed" }) },
+			{
+				type: "upsert",
+				record: threadRecord({
+					title: "Renamed",
+					context_usage: { used_tokens: 1_500 },
+				}),
+			},
 			{ epoch: "01KCRT0000EP0CH00000000001", seq: 2 },
 		);
 
