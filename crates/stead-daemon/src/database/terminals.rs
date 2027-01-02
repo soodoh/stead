@@ -49,6 +49,10 @@ pub enum TerminalCommand {
         /// Command-line arguments.
         #[serde(default)]
         args: Vec<String>,
+        /// Extra environment variables to remove from the inherited environment before applying
+        /// `env` and Steady's own Terminal variables.
+        #[serde(default)]
+        env_remove: Vec<String>,
         /// Extra environment variables layered underneath Steady's own variables.
         #[serde(default)]
         env: BTreeMap<String, String>,
@@ -494,4 +498,24 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<StoredTerminal> {
         holder_id,
         input_file: row.get::<_, Option<String>>(17)?.map(PathBuf::from),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_command_deserializes_without_env_remove() {
+        let json = r#"{"type":"exec","program":"/bin/sh","args":["-c","true"],"env":{"FOO":"1"}}"#;
+        let cmd: TerminalCommand = serde_json::from_str(json).expect("deserialize legacy Exec");
+        assert_eq!(
+            cmd,
+            TerminalCommand::Exec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "true".to_owned()],
+                env_remove: Vec::new(),
+                env: BTreeMap::from([("FOO".to_owned(), "1".to_owned())]),
+            }
+        );
+    }
 }

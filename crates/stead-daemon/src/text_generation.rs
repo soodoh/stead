@@ -24,9 +24,9 @@ use crate::connections::Clock;
 use crate::database::Database;
 use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::harnesses::adapter::HarnessAdapter;
-use crate::harnesses::{self, incompatible, write_home_files};
+use crate::harnesses::{self, apply_spawn_home_var, home_variable, incompatible, write_home_files};
 use crate::paths::Paths;
-use crate::profile::{HarnessProfile, ProfileSource, Profiles};
+use crate::profile::{HarnessProfile, ProfileSource, Profiles, Variables};
 use crate::random;
 use crate::settings::sections;
 use crate::upgrade::Upgrader;
@@ -122,8 +122,8 @@ pub fn generate(
     is_stopping: &AtomicBool,
 ) -> Result<String, Error> {
     let profiles = context.profiles.current();
-    let (adapter, spec) = prepare_spec(context, &profiles, target, purpose, input)?;
-    let stdout = run_holder(context, &profiles, spec, is_stopping)?;
+    let (adapter, home_var, spec) = prepare_spec(context, &profiles, target, purpose, input)?;
+    let stdout = run_holder(context, &profiles, home_var, spec, is_stopping)?;
     adapter
         .parse_one_shot(&stdout)
         .map_err(|error| Error::Failed(error.to_string()))
@@ -135,7 +135,14 @@ fn prepare_spec(
     target: &Target,
     purpose: Purpose,
     input: &str,
-) -> Result<(HarnessAdapter, stead_harness::LaunchSpec), Error> {
+) -> Result<
+    (
+        HarnessAdapter,
+        Option<&'static str>,
+        stead_harness::LaunchSpec,
+    ),
+    Error,
+> {
     let (profile, model, explicit) = select_profile_and_model(profiles, target)?;
     let adapter = HarnessAdapter::without_session(profile.harness);
     let prompt = build_prompt(purpose, input);
@@ -181,7 +188,7 @@ fn prepare_spec(
         write_home_files(dir, &spec.home_files)
             .map_err(|error| Error::Failed(format!("cannot write home files: {error}")))?;
     }
-    Ok((adapter, spec))
+    Ok((adapter, home_variable(profile.harness), spec))
 }
 
 /// Resolves `(profile, model, explicit)` according to `text_generation`, defaulting to the first
@@ -392,9 +399,40 @@ pub(crate) fn reap_one_shot_holders(database: &Database, leftover: Vec<Holder>) 
     }
 }
 
+fn build_spawn_spec(
+    spec: stead_harness::LaunchSpec,
+    home_var: Option<&str>,
+    variables: &Variables,
+    oom_score_adj: u16,
+) -> SpawnSpec {
+    let mut spawn = SpawnSpec::new(spec.binary, spec.cwd)
+        .args(spec.args)
+        .stdin_null();
+    spawn.env_remove = crate::MULTIPLEXER_ENV_VARS
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
+    for name in ["HOME", "PATH"] {
+        if let Some(value) = variables(name).filter(|value| !value.is_empty()) {
+            spawn
+                .env
+                .insert(name.to_owned(), value.to_string_lossy().into_owned());
+        }
+    }
+    for (name, value) in spec.env {
+        spawn.env.insert(name, value);
+    }
+    apply_spawn_home_var(&mut spawn, home_var, variables);
+    if oom_score_adj > 0 {
+        spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
+    }
+    spawn
+}
+
 fn run_holder(
     context: &Context,
     profiles: &Profiles,
+    home_var: Option<&str>,
     spec: stead_harness::LaunchSpec,
     is_stopping: &AtomicBool,
 ) -> Result<Vec<u8>, Error> {
@@ -407,27 +445,8 @@ fn run_holder(
     .map_err(|error| Error::Failed(error.to_string()))?;
     let paths = HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
 
-    let mut spawn = SpawnSpec::new(spec.binary, spec.cwd)
-        .args(spec.args)
-        .stdin_null();
-    spawn.env_remove = crate::MULTIPLEXER_ENV_VARS
-        .iter()
-        .map(|&name| name.to_owned())
-        .collect();
-    for name in ["HOME", "PATH"] {
-        if let Some(value) = (context.profiles.variables)(name).filter(|value| !value.is_empty()) {
-            spawn
-                .env
-                .insert(name.to_owned(), value.to_string_lossy().into_owned());
-        }
-    }
-    for (name, value) in spec.env {
-        spawn.env.insert(name, value);
-    }
     let oom_score_adj = profiles.settings().get::<sections::Harness>().oom_score_adj;
-    if oom_score_adj > 0 {
-        spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
-    }
+    let spawn = build_spawn_spec(spec, home_var, &context.profiles.variables, oom_score_adj);
 
     let registered = Holder {
         id: holder_id.clone(),
@@ -601,5 +620,125 @@ fn append_bounded(buf: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     let room = limit.saturating_sub(buf.len());
     if room > 0 {
         buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use stead_harness::LaunchSpec;
+
+    use super::*;
+    use crate::profile::Variables;
+
+    #[test]
+    fn build_spawn_spec_isolates_home_var_matching_spawn_spec() {
+        let empty: Variables = Arc::new(|_| None);
+        let spec = LaunchSpec::new("claude", "/repo");
+
+        // Unset `home_var` in `variables` is removed.
+        let spawn = build_spawn_spec(spec.clone(), Some("CLAUDE_CONFIG_DIR"), &empty, 0);
+        assert!(
+            spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "CLAUDE_CONFIG_DIR")
+        );
+        assert!(!spawn.env.contains_key("CLAUDE_CONFIG_DIR"));
+
+        // `home_var = None` adds no extra removal.
+        let spawn = build_spawn_spec(spec.clone(), None, &empty, 0);
+        assert!(
+            !spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "CLAUDE_CONFIG_DIR")
+        );
+
+        // Explicit `spec.env` override (including empty string) wins without removal.
+        let env_vars: Variables = Arc::new(|name| match name {
+            "HOME" => Some("/user/home".into()),
+            "PATH" => Some("/vars/bin".into()),
+            "CLAUDE_CONFIG_DIR" => Some("/vars/claude".into()),
+            _ => None,
+        });
+        let mut overridden = LaunchSpec::new("claude", "/repo");
+        overridden
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), "/custom/claude".to_owned());
+        let spawn = build_spawn_spec(overridden, Some("CLAUDE_CONFIG_DIR"), &env_vars, 0);
+        assert_eq!(
+            spawn.env.get("HOME").map(String::as_str),
+            Some("/user/home")
+        );
+        assert_eq!(spawn.env.get("PATH").map(String::as_str), Some("/vars/bin"));
+        assert_eq!(
+            spawn.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/custom/claude")
+        );
+        assert!(
+            !spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "CLAUDE_CONFIG_DIR")
+        );
+
+        let mut cleared = LaunchSpec::new("claude", "/repo");
+        cleared
+            .env
+            .insert("CLAUDE_CONFIG_DIR".to_owned(), String::new());
+        let spawn = build_spawn_spec(cleared, Some("CLAUDE_CONFIG_DIR"), &env_vars, 0);
+        assert_eq!(
+            spawn.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("")
+        );
+        assert!(
+            !spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "CLAUDE_CONFIG_DIR")
+        );
+
+        // Non-empty UTF-8 `home_var` in `variables` is forwarded.
+        let spawn = build_spawn_spec(spec.clone(), Some("CLAUDE_CONFIG_DIR"), &env_vars, 0);
+        assert_eq!(
+            spawn.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/vars/claude")
+        );
+        assert!(
+            !spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "CLAUDE_CONFIG_DIR")
+        );
+
+        // Non-UTF-8 `home_var` in `variables` is left to be inherited verbatim.
+        let non_utf8: Variables = Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            _ => None,
+        });
+        let spawn = build_spawn_spec(spec.clone(), Some("PI_CODING_AGENT_DIR"), &non_utf8, 0);
+        assert!(!spawn.env.contains_key("PI_CODING_AGENT_DIR"));
+        assert!(
+            !spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
+
+        // Empty `home_var` in `variables` is removed.
+        let blank: Variables = Arc::new(|name| match name {
+            "PI_CODING_AGENT_DIR" => Some("".into()),
+            _ => None,
+        });
+        let spawn = build_spawn_spec(spec, Some("PI_CODING_AGENT_DIR"), &blank, 0);
+        assert!(!spawn.env.contains_key("PI_CODING_AGENT_DIR"));
+        assert!(
+            spawn
+                .env_remove
+                .iter()
+                .any(|key| key == "PI_CODING_AGENT_DIR")
+        );
     }
 }
