@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, on_profile, outcomes, says, session_after, shape};
+use common::index::wait_for_thread_index;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, kind_of, next_event, outcome, wait_for, write_script};
 use rusqlite::Connection;
@@ -31,9 +32,7 @@ use stead_protocol::request::{
 };
 use stead_protocol::server::Principal;
 use stead_protocol::settings::SETTINGS_STATUS_KIND;
-use stead_protocol::thread::{
-    BackgroundWork, BackgroundWorkId, BackgroundWorkKind, THREAD_RECORD_KIND, ThreadState,
-};
+use stead_protocol::thread::{BackgroundWork, BackgroundWorkId, BackgroundWorkKind, ThreadState};
 use stead_protocol::thread_log::{
     Item, ItemKind, MessageSender, NoticeLevel, SteadReason, SteadReasonKind, ThreadId, TurnOutcome,
 };
@@ -141,23 +140,7 @@ fn refusal(client: &Client, body: RequestBody) -> RequestError {
     }
 }
 
-fn wait_for_thread_index<T>(
-    home: &Home,
-    thread_id: &ThreadId,
-    what: &str,
-    ready: impl Fn(&Value) -> Option<T>,
-) -> T {
-    let (client, _) = home.connect();
-    let sub = client.subscribe_environment_index();
-    wait_for(what, || {
-        while client.events().try_recv().is_ok() {}
-        let (_, records) = client.environment_index(sub)?;
-        records
-            .get(THREAD_RECORD_KIND, thread_id.as_str())
-            .and_then(&ready)
-    })
-}
-
+#[track_caller]
 fn wait_for_background_entry(home: &Home, thread_id: &ThreadId) {
     wait_for_thread_index(home, thread_id, "one bg entry", |rec| {
         let entries = rec["background_work"]["entries"].as_array()?;
@@ -165,6 +148,7 @@ fn wait_for_background_entry(home: &Home, thread_id: &ThreadId) {
     });
 }
 
+#[track_caller]
 fn wait_for_no_background_work(home: &Home, thread_id: &ThreadId) {
     wait_for_thread_index(home, thread_id, "no bg work", |rec| {
         let entries = rec["background_work"]["entries"].as_array();

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, read_complete_stdin_log, says};
+use common::index;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for, write_script};
 use rusqlite::Connection;
@@ -160,14 +161,16 @@ fn thread_record(client: &Client, index: SubscriptionId, thread_id: &ThreadId) -
         .and_then(|(_, records)| records.get(THREAD_RECORD_KIND, thread_id.as_str()).cloned())
 }
 
+#[track_caller]
 fn wait_for_title(
     client: &Client,
     index: SubscriptionId,
     thread_id: &ThreadId,
     expected: &str,
 ) -> Value {
-    wait_for(&format!("title {expected:?}"), || {
-        thread_record(client, index, thread_id).filter(|rec| rec["title"] == expected)
+    let what = format!("title {expected:?}");
+    index::wait_for_thread_record(client, index, thread_id, &what, |record| {
+        (record["title"] == expected).then(|| record.clone())
     })
 }
 

@@ -11,15 +11,16 @@ use common::claude::{
     FakeClaude, Follower, on_profile, outcomes, says, session_after, shape, turns,
 };
 use common::diagnostics::WaitForNoProcess;
+use common::index::wait_for_thread_index;
 use common::pi::{FakePi, pi_scenario};
-use common::{Home, outcome, wait_for, wait_for_or};
+use common::{Home, outcome, wait_for};
 use serde_json::{Value, json};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, HoldSpec, ModelOptionSpec, Scenario, TurnSpec, TurnUsageSpec};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
 use stead_protocol::thread::{
-    AccessLevel, ModelOptionValue, THREAD_RECORD_KIND, ThreadOptions, ThreadParent, ThreadState,
+    AccessLevel, ModelOptionValue, ThreadOptions, ThreadParent, ThreadState,
 };
 use stead_protocol::thread_log::{HandoffReason, Item, ItemId, ItemKind, ThreadId, TurnOutcome};
 
@@ -1004,19 +1005,12 @@ fn context(tokens: u64) -> Action {
 }
 
 /// Waits until the Thread's Environment index record gives `expected` as its context usage.
+#[track_caller]
 fn wait_for_context_usage(home: &Home, thread_id: &ThreadId, expected: &Value) {
-    let (client, _) = home.connect();
-    let index = client.subscribe_environment_index();
-    let found = || {
-        while client.events().try_recv().is_ok() {}
-        let (_, records) = client.environment_index(index)?;
-        let record = records.get(THREAD_RECORD_KIND, thread_id.as_str())?;
-        Some(record["context_usage"].clone())
-    };
-    wait_for_or(
-        || (found()? == *expected).then_some(()),
-        || format!("context usage {expected} never came, but {:?}", found()),
-    );
+    let what = format!("context usage {expected}");
+    wait_for_thread_index(home, thread_id, &what, |record| {
+        (record["context_usage"] == *expected).then_some(())
+    });
 }
 
 #[test]

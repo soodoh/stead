@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::claude::{FakeClaude, Follower, on_profile, says};
 use common::diagnostics::WaitForNoProcess;
+use common::index;
 use common::pi::{FakePi, pi_scenario};
 use common::{Home, outcome, wait_for};
 use serde_json::Value;
@@ -287,15 +288,20 @@ impl IndexWatcher {
         })
     }
 
+    #[track_caller]
     fn wait_thread_state(&self, thread_id: &ThreadId, expected: ThreadState) {
-        wait_for(&format!("thread state {expected:?}"), || {
-            while self.client.events().try_recv().is_ok() {}
-            let (cursor, records) = self.client.environment_index(self.subscription)?;
-            cursor?;
-            let value = records.get("thread", thread_id.as_str())?;
-            let state: ThreadState = serde_json::from_value(value.get("state")?.clone()).ok()?;
-            (state == expected).then_some(())
-        });
+        let what = format!("thread state {expected:?}");
+        index::wait_for_thread_record(
+            &self.client,
+            self.subscription,
+            thread_id,
+            &what,
+            |record| {
+                let state: ThreadState =
+                    serde_json::from_value(record.get("state")?.clone()).ok()?;
+                (state == expected).then_some(())
+            },
+        );
     }
 }
 

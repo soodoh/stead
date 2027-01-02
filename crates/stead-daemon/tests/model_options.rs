@@ -14,6 +14,7 @@ use std::fs;
 use std::sync::Arc;
 
 use common::claude::{FakeClaude, Follower, read_complete_stdin_log, says, shape};
+use common::index;
 use common::{Home, outcome, wait_for};
 use serde_json::{Value, json};
 use stead_client::{Client, RequestId};
@@ -167,35 +168,32 @@ impl Record {
         records.get(THREAD_RECORD_KIND, self.key.as_str()).cloned()
     }
 
-    /// Each option on offer, as `<id>=<value in force>`, or as `<id>` without one.
-    fn offered(&self) -> Option<Vec<String>> {
-        let record = self.get()?;
-        let options = record["offered_model_options"].as_array().cloned();
-        let options = options.unwrap_or_default().into_iter();
-        let brief = options.map(|option| {
-            let id = option["id"].as_str().unwrap().to_owned();
-            match option.get("value") {
-                Some(value) => format!("{id}={value}"),
-                None => id,
-            }
-        });
-        Some(brief.collect())
-    }
-
     /// Waits until these are on offer.
     #[track_caller]
     fn wait_for(&self, offered: &[&str]) {
-        let mut last = None;
-        let deadline = std::time::Instant::now() + common::PATIENCE;
-        while std::time::Instant::now() < deadline {
-            last = self.offered();
-            if last.as_ref().is_some_and(|last| last == offered) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        panic!("{offered:?} was never on offer, but {last:?}");
+        let what = format!("{offered:?} on offer");
+        index::wait_for_thread_record(
+            &self.client,
+            self.subscription,
+            &self.key,
+            &what,
+            |record| (brief_options(record) == offered).then_some(()),
+        );
     }
+}
+
+/// Each option that `record` has on offer, as `<id>=<value in force>`, or as `<id>` without one.
+fn brief_options(record: &Value) -> Vec<String> {
+    let options = record["offered_model_options"].as_array().cloned();
+    let options = options.unwrap_or_default().into_iter();
+    let brief = options.map(|option| {
+        let id = option["id"].as_str().unwrap().to_owned();
+        match option.get("value") {
+            Some(value) => format!("{id}={value}"),
+            None => id,
+        }
+    });
+    brief.collect()
 }
 
 const DECLARED: [&str; 4] = ["fast", "tier", "deep", "style"];
