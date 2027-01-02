@@ -6,62 +6,76 @@ source: crates/stead-cli/tests/conversation.rs
  ╭─ Approval ──────────────────────────── waiting for you ─╮
  │ $ cargo test                                            │
  ╰─ y Approve · Y Always allow · n Deny ───────────────────╯
-
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
+
  ╭─ Question ──────────────────────────── waiting for you ─╮
  │ Database  Which databases?                              │
  │ ☐ SQLite  In memory                                     │
  │ ☐ Postgres                                              │
- │                                                         │
- │ Which name?                                             │
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
+ │                                                         │
+ │ Which name?                                             │
  │ Answer in your own words                                │
  ╰─────────────────────────────────────────────────────────╯
 
- ╭─ Plan ──────────────────────────────────────────────────╮
- │ 1. Fix it                                               │
- ╰─────────────────────────────────────────────────────────╯
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
+ ╭─ Plan ──────────────────────────────────────────────────╮
+ │ 1. Fix it                                               │
+ ╰─────────────────────────────────────────────────────────╯
 
  ╭─ Todos ─────────────────────────────────── 1 of 2 done ─╮
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
+~~~ next page ~~~
  │ ✓ Read the error                                        │
  │ ○ Fix it                                                │
  ╰─────────────────────────────────────────────────────────╯
 
+ ⠋ Review the diff  Waiting for Review the tests
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
- ⠋ Review the diff  Waiting for Review the tests
    ⠋ Review the tests  Waiting for Run the tests
      ⠋ Run the tests  Writing its reply
  ⇢ Delegated to Review the diff
@@ -73,6 +87,7 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
@@ -81,32 +96,46 @@ source: crates/stead-cli/tests/conversation.rs
 
  ┆ External: from another program
  ┆                     ╭───────────────────────────────────╮
- ┆                     │ From another program              │
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
+ ┆                     │ From another program              │
  ┆                     │ Image 1 · PNG · 1512×982 · 340 KB │
  ┆                     │ report.pdf · PDF · 50 KB          │
  ┆                     ╰───────────────────────────────────╯
 
- ── Harness profile: claude → pi, with a Handoff ───────────
-
 ── Database · 1 of 2 ──────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
 ~~~ next page ~~~
+ ── Harness profile: claude → pi, with a Handoff ───────────
+
  ── Handoff to the new Harness profile ─────────────────────
+
+ ── Fresh session: the agent knows nothing from before ─────
+── Database · 1 of 2 ──────────────────────── C-g dismiss ──
+│ Which databases? (pick 1–2)
+│ › 1 ☑ SQLite
+│   2 ☐ Postgres
+│   In memory
+│   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
+━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
+ ›
+~~~ next page ~~~
 
  ── Fresh session: the agent knows nothing from before ─────
 
@@ -118,5 +147,6 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                          C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━
  ›
