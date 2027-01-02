@@ -7578,3 +7578,94 @@ fn each_of_two_quick_model_changes_is_told_with_its_options() {
         );
     }
 }
+
+/// Answers the request that the adapter wrote last with an error.
+fn refuse(adapter: &mut AcpAdapter, drained: &Drained) -> Drained {
+    let (_, request) = drained.writes.last().expect("a request to refuse");
+    feed(adapter, &[error(request, -32602, "No")]);
+    drain(adapter)
+}
+
+/// Gives the command to the adapter, and returns what came of it.
+fn take(adapter: &mut AcpAdapter, command: Command) -> Drained {
+    adapter.handle_command(command);
+    drain(adapter)
+}
+
+#[test]
+fn a_speed_that_the_agent_would_not_set_back_holds_no_later_message() {
+    let (mut adapter, _) = opened_with(&json!([codex_speed("fast")]), Vec::new());
+    let set_back = take(&mut adapter, set_option("c-off", "fast-mode", "off"));
+    refuse(&mut adapter, &set_back);
+    // Another faster speed is refused too, and the one that stays was kept before.
+    let faster = take(
+        &mut adapter,
+        set_option("c-ultra", "fast-mode", "ultrafast"),
+    );
+    refuse(&mut adapter, &faster);
+    let sent = take(&mut adapter, message_of("c-go"));
+    assert_eq!(written_methods(&sent), ["session/prompt"]);
+}
+
+#[test]
+fn a_speed_that_comes_on_again_after_it_was_set_back_holds_the_message() {
+    let list = |fast: &str, deep: bool| {
+        json!([
+            codex_speed(fast),
+            config_option("deep", Some("model_config"), &boolean(deep)),
+        ])
+    };
+    let (mut adapter, _) = opened_with(&list("fast", false), Vec::new());
+    let set_back = take(&mut adapter, set_option("c-off", "fast-mode", "off"));
+    answer_options(&mut adapter, &set_back, &list("off", false));
+
+    // Setting another option turns it on again, behind a message that is on its way.
+    let set = take(&mut adapter, set_option("c-deep", "deep", "true"));
+    assert!(take(&mut adapter, message_of("c-go")).writes.is_empty());
+    let answered = answer_options(&mut adapter, &set, &list("fast", true));
+    assert!(answered.writes.is_empty(), "{:?}", answered.writes);
+}
+
+#[test]
+fn a_chosen_speed_that_the_agent_turned_off_by_itself_holds_the_message_when_it_is_on_again() {
+    let list = |fast: &str| json!([codex_speed(fast)]);
+    let (mut adapter, _) = opened_with(&list("off"), Vec::new());
+    let set = take(&mut adapter, set_option("c-fast", "fast-mode", "fast"));
+    answer_options(&mut adapter, &set, &list("fast"));
+    let change = |fast: &str| {
+        update(&json!({"sessionUpdate": "config_option_update", "configOptions": list(fast)}))
+    };
+    // The Thread takes this over, so it no longer chose the faster speed.
+    feed(&mut adapter, &[change("off"), change("fast")]);
+    drain(&mut adapter);
+    assert!(take(&mut adapter, message_of("c-go")).writes.is_empty());
+}
+
+#[test]
+fn a_model_switch_is_told_when_the_last_change_of_an_option_needs_no_request() {
+    let big = json!([
+        model_option_list("big"),
+        config_option("deep", Some("model_config"), &boolean(false)),
+        config_option("wide", Some("model_config"), &boolean(false)),
+    ]);
+    let small = json!([
+        model_option_list("small"),
+        config_option("deep", Some("model_config"), &boolean(true)),
+    ]);
+    let opening = vec![
+        set_option("c-deep", "deep", "true"),
+        set_option("c-wide", "wide", "true"),
+    ];
+    let (mut adapter, opened) = opened_with(&big, opening);
+    // The answer for the first switches the model, which has no second one.
+    let answered = answer_options(&mut adapter, &opened, &small);
+    assert_eq!(
+        model_events(&answered.events),
+        [
+            "options deep=true",
+            "options deep=true",
+            "model small -",
+            "options deep=true",
+        ]
+    );
+}

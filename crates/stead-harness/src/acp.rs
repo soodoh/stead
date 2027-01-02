@@ -36,6 +36,7 @@
 //!
 //! An agent can remember a faster speed and turn it on by itself. A message waits while a speed
 //! is other than standard that no command asked for, until Steady has asked for the one it wants.
+//! One that the agent stays at when asked for standard holds nothing.
 //!
 //! # Tool calls
 //!
@@ -1239,7 +1240,6 @@ impl AcpAdapter {
     }
 
     fn handle_option_answer(&mut self, option: String, result: Result<Value, Error>, raw: Value) {
-        self.options.answered();
         match result {
             Ok(answer) => match self.protocol.options(&answer) {
                 Ok(options) => self.take_config(options, false),
@@ -1251,6 +1251,7 @@ impl AcpAdapter {
                 self.emit(Event::new(EventKind::ModelOptionRefused { option }));
             }
         }
+        self.options.answered();
         let report = self.options.answer_report(&option);
         self.emit_options(report);
         self.report_config();
@@ -1258,11 +1259,7 @@ impl AcpAdapter {
 
     /// Takes a full list of config options, which replaces the last.
     fn take_config(&mut self, options: ConfigOptions, is_initial_new: bool) {
-        let before = self.config.model().map(str::to_owned);
         self.config.take_options(options.settings, is_initial_new);
-        if before.is_some() && self.config.model() != before.as_deref() {
-            self.options.model_switched();
-        }
         self.options.take(options.model_options);
         for raw in self.options.newly_hidden(options.hidden) {
             self.unrecognized(Some("session/config_option".to_owned()), raw);
@@ -1281,6 +1278,7 @@ impl AcpAdapter {
         let Some(session_id) = self.session_id.clone() else {
             return;
         };
+        let mut answered_here = false;
         while self.phase == Phase::Ready
             && let Some((change, value)) = self.options.next_change()
         {
@@ -1295,11 +1293,13 @@ impl AcpAdapter {
                 None => {
                     let report = self.options.answer_report(&option);
                     self.emit_options(report);
-                    if let Some(report) = self.options.unsolicited_report() {
-                        self.emit_options(report);
-                    }
+                    answered_here = true;
                 }
             }
+        }
+        // What waited for the change can be told now.
+        if answered_here {
+            self.report_config();
         }
     }
 
@@ -1321,7 +1321,7 @@ impl AcpAdapter {
         // While a command is unanswered, its answer says what is set.
         let holds_model = reports_options
             && (!answered.is_empty()
-                || self.options.awaits_model()
+                || self.options.awaits_model_or_effort()
                 || self.options.awaits_option());
         let before = self.config.reported_model().map(str::to_owned);
         for change in self.config.changes(self.reports_models(), holds_model) {
@@ -1329,9 +1329,17 @@ impl AcpAdapter {
         }
         if reports_options {
             let is_switch = before.is_some() && self.config.reported_model() != before.as_deref();
+            if is_switch {
+                self.options.model_switched();
+            }
             for setting in answered {
+                let before = self.config.reported_model().map(str::to_owned);
                 let change = self.config.model_changed();
                 self.emit(Event::new(change));
+                // Steady forgets which speeds it gave up on once it is told of another model.
+                if self.config.reported_model() != before.as_deref() {
+                    self.options.model_switched();
+                }
                 if setting == Setting::Model {
                     let report = self.options.report();
                     self.emit_options(report);
@@ -1858,18 +1866,12 @@ impl AcpAdapter {
                 self.configure(command_id, &session_id, action, "a plan mode");
             }
             CommandBody::SetModel { model } => {
-                let action = self.config.set(Setting::Model, model);
-                if matches!(action, Action::Unsupported) {
-                    self.options.model_answered(Setting::Model);
-                }
-                self.configure(command_id, &session_id, action, "a choice of models");
+                let value = (Setting::Model, model);
+                self.set_model_or_effort(command_id, &session_id, value, "a choice of models");
             }
             CommandBody::SetEffort { effort } => {
-                let action = self.config.set(Setting::Effort, effort);
-                if matches!(action, Action::Unsupported) {
-                    self.options.model_answered(Setting::Effort);
-                }
-                self.configure(command_id, &session_id, action, "a choice of effort");
+                let value = (Setting::Effort, effort);
+                self.set_model_or_effort(command_id, &session_id, value, "a choice of effort");
             }
             CommandBody::SetModelOption { option, value } => {
                 self.options.queue(OptionChange {
@@ -1975,6 +1977,22 @@ impl AcpAdapter {
                 self.report_config();
             }
         }
+    }
+
+    /// Carries out a change of the model or effort, which is answered here if the agent offers
+    /// none.
+    fn set_model_or_effort(
+        &mut self,
+        command_id: CommandId,
+        session_id: &NativeSessionId,
+        (setting, value): (Setting, String),
+        what: &str,
+    ) {
+        let action = self.config.set(setting, value);
+        if matches!(action, Action::Unsupported) {
+            self.options.model_answered(setting);
+        }
+        self.configure(command_id, session_id, action, what);
     }
 
     fn unsupported(&mut self, what: &str) {
@@ -2849,7 +2867,7 @@ impl Adapter for AcpAdapter {
             .ok_or_else(|| OutputError::Malformed("it has no version".to_owned()))
     }
 
-    /// Only a session says what options a generic agent has. agy has none.
+    /// Only a session says what options a generic agent has. Stead knows of none for agy.
     fn model_options(&self) -> DeclaredModelOptions {
         match self.flavor {
             Flavor::Generic => DeclaredModelOptions::Unknown,

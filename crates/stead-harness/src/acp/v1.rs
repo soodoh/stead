@@ -24,8 +24,8 @@ use crate::model_option::ModelOptionValue;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
-/// `is_generic` leaves out what only a generic agent is asked for: agy has neither compaction
-/// updates nor switches among its config options.
+/// `is_generic` adds what only a generic agent is told: that Stead takes compaction updates and
+/// `boolean` config options.
 pub(super) fn initialize(is_generic: bool) -> Outgoing {
     let info = acp::Implementation::new("stead", env!("CARGO_PKG_VERSION")).title("Stead");
     // The default capabilities have neither `fs` nor `terminal`, so that agents use their own

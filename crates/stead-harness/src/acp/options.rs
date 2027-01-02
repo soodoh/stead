@@ -45,11 +45,13 @@ pub(super) struct ModelOptions {
     reported: Option<Vec<ReportedModelOption>>,
     /// The changes that wait to be sent.
     queued: VecDeque<OptionChange>,
-    /// The id of the option whose change the agent has and hasn't answered.
-    sent: Option<String>,
-    /// The value that each option was last asked to take. A speed asked for was chosen by someone,
-    /// or is being set back.
+    /// The option, and the value, of the change that the agent has and hasn't answered.
+    sent: Option<(String, ModelOptionValue)>,
+    /// The value that each option was last asked to take, which someone chose.
     asked: BTreeMap<String, ModelOptionValue>,
+    /// The faster speeds that the agent stayed at when it was asked for standard. Steady doesn't
+    /// ask again while they last, so no message waits for that.
+    kept: BTreeMap<String, ModelOptionValue>,
     /// In the order of the commands.
     model_commands: VecDeque<ModelCommand>,
     /// The ids of the hidden options that were logged.
@@ -127,12 +129,12 @@ impl ModelOptions {
     }
 
     /// Whether the agent hasn't answered for the model or effort yet.
-    pub(super) fn awaits_model(&self) -> bool {
+    pub(super) fn awaits_model_or_effort(&self) -> bool {
         !self.model_commands.is_empty()
     }
 
-    /// Whether the model is still to change.
-    fn awaits_other_model(&self) -> bool {
+    /// Whether a `SetModel` is unanswered.
+    fn awaits_set_model(&self) -> bool {
         let mut commands = self.model_commands.iter();
         commands.any(|it| it.setting == Setting::Model)
     }
@@ -154,7 +156,7 @@ impl ModelOptions {
     /// Takes the change whose turn it is, once nothing that it has to come after is unanswered.
     /// The value is the one to send, or `None` when the model doesn't offer it.
     pub(super) fn next_change(&mut self) -> Option<(OptionChange, Option<ModelOptionValue>)> {
-        if self.sent.is_some() || self.awaits_model() {
+        if self.sent.is_some() || self.awaits_model_or_effort() {
             return None;
         }
         let change = self.queued.pop_front()?;
@@ -162,51 +164,63 @@ impl ModelOptions {
         let value = offered.and_then(|it| it.option.accept(&change.value));
         let asked = value.clone().unwrap_or_else(|| change.value.clone());
         self.asked.insert(change.option.clone(), asked);
-        if value.is_some() {
-            self.sent = Some(change.option.clone());
-        }
+        self.sent = value.clone().map(|value| (change.option.clone(), value));
         Some((change, value))
     }
 
-    /// Records that the agent has answered the change it has.
+    /// Records that the agent has answered the change it has, once what the answer lists is
+    /// [taken](Self::take).
     pub(super) fn answered(&mut self) {
-        self.sent = None;
+        let Some((id, value)) = self.sent.take() else {
+            return;
+        };
+        let Some(now) = find(&self.offered, &id).filter(|it| it.option.is_speed()) else {
+            return;
+        };
+        let standard = now.option.standard();
+        if value == standard && now.value != standard {
+            self.kept.insert(id, now.value.clone());
+        }
     }
 
-    /// Whether the model offers a speed at other than standard that nobody here asked for, so that
-    /// Steady is yet to set it back. One that the agent refused to set back was asked for standard.
+    /// Whether the model offers a speed at other than standard that nobody here asked for, and
+    /// that Steady is still to set back.
     fn has_unasked_speed(&self) -> bool {
-        let speeds = self.offered.iter().filter(|it| it.option.is_speed());
-        speeds.into_iter().any(|speed| {
-            let standard = speed.option.standard();
-            let asked = self.asked.get(&speed.option.id);
-            speed.value != standard && asked != Some(&speed.value) && asked != Some(&standard)
+        let mut speeds = self.offered.iter().filter(|it| it.option.is_speed());
+        speeds.any(|speed| {
+            let id = &speed.option.id;
+            speed.value != speed.option.standard()
+                && self.asked.get(id) != Some(&speed.value)
+                && self.kept.get(id) != Some(&speed.value)
         })
     }
 
     /// Whether a message has to wait, because the options that it would run with aren't settled.
     pub(super) fn holds_messages(&self) -> bool {
         self.awaits_option()
-            || (self.is_reporting() && self.awaits_other_model())
+            || (self.is_reporting() && self.awaits_set_model())
             || self.has_unasked_speed()
     }
 
-    /// Records that another model is in force. It can bring a speed back on that was set back
-    /// before.
+    /// Records that another model is in force, whose speed Steady asks about again.
     pub(super) fn model_switched(&mut self) {
-        let offered = &self.offered;
-        self.asked
-            .retain(|id, asked| find(offered, id).is_none_or(|it| *asked != it.option.standard()));
+        self.kept.clear();
     }
 
     /// A report of what is offered now, which is due whether or not it differs from the last.
     pub(super) fn report(&mut self) -> Vec<ReportedModelOption> {
         // Steady takes an option that a report lacks from the Thread, unless it is about a model
         // that is still to change.
-        if !self.awaits_other_model() {
+        if !self.awaits_set_model() {
             let offered = &self.offered;
             self.asked.retain(|id, _| find(offered, id).is_some());
         }
+        // A speed that has another value now, or that was chosen since, is no longer one that
+        // Steady gave up on.
+        let (offered, asked) = (&self.offered, &self.asked);
+        self.kept.retain(|id, kept| {
+            find(offered, id).is_none_or(|it| it.value == *kept && asked.get(id) != Some(kept))
+        });
         self.reported = Some(self.offered.clone());
         self.offered.clone()
     }
@@ -214,10 +228,22 @@ impl ModelOptions {
     /// The report of what the agent changed by itself, if that is due. While a command is
     /// unanswered, its answer carries the change.
     pub(super) fn unsolicited_report(&mut self) -> Option<Vec<ReportedModelOption>> {
-        let is_due = self.reported.as_ref().is_some_and(|it| *it != self.offered)
-            && !self.awaits_model()
-            && !self.awaits_option();
-        is_due.then(|| self.report())
+        let last = self
+            .reported
+            .as_ref()
+            .filter(|last| **last != self.offered)?;
+        if self.awaits_model_or_effort() || self.awaits_option() {
+            return None;
+        }
+        // The Thread takes over a speed that the agent turned off, which nobody chose then.
+        for speed in self.offered.iter().filter(|it| it.option.is_speed()) {
+            let id = &speed.option.id;
+            let is_new = find(last, id).is_some_and(|it| it.value != speed.value);
+            if is_new && speed.value == speed.option.standard() {
+                self.asked.remove(id);
+            }
+        }
+        Some(self.report())
     }
 
     /// The report that answers a change of the option `id`. One that changes other options only
