@@ -885,16 +885,8 @@ impl App {
     /// closes it first.
     pub(super) fn popup_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
-            Action::SelectNext => {
-                if !self.view().is_new_thread_picker_waiting() {
-                    self.move_in_popup(1);
-                }
-            }
-            Action::SelectPrevious => {
-                if !self.view().is_new_thread_picker_waiting() {
-                    self.move_in_popup(-1);
-                }
-            }
+            Action::SelectNext => self.move_in_popup(1),
+            Action::SelectPrevious => self.move_in_popup(-1),
             Action::Open => return self.choose_selected(),
             Action::Close if matches!(self.popup, Some(Popup::ThreadOptions(_))) => {
                 self.leave_thread_options();
@@ -1163,6 +1155,7 @@ impl App {
 
     /// Moves a popup's selection or a form's cursor, or scrolls the help, by this many lines.
     pub(super) fn move_in_popup(&mut self, by: isize) {
+        let waiting_new_thread = self.view().is_new_thread_picker_waiting();
         let moved = |at: usize, last: usize| at.saturating_add_signed(by).min(last);
         match &self.popup {
             Some(Popup::Help { of, scroll }) => {
@@ -1175,6 +1168,9 @@ impl App {
                 query,
                 selected,
             }) => {
+                if *kind == PickerKind::NewThread && waiting_new_thread {
+                    return;
+                }
                 let mut choices = self.view().choices(*kind, query);
                 let at = ViewState::chosen(&choices, selected.as_ref());
                 let to = moved(at, choices.len().saturating_sub(1));
@@ -1325,11 +1321,23 @@ impl App {
         {
             return Vec::new();
         }
-        if let Choice::NewThreadDirectory(path) = choice {
-            return self.start_project_op(PendingProjectOp::Add { path });
-        }
-        if let Choice::NewThreadClone { source, .. } = choice {
-            return self.start_project_op(PendingProjectOp::Clone { source });
+        let project_op = match &choice {
+            Choice::NewThreadDirectory(path) => Some(PendingProjectOp::Add { path: path.clone() }),
+            Choice::NewThreadClone { source, .. } => Some(PendingProjectOp::Clone {
+                source: source.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(op) = project_op {
+            if let Some(Popup::Picker {
+                kind: PickerKind::NewThread,
+                selected,
+                ..
+            }) = &mut self.popup
+            {
+                *selected = Some(choice);
+            }
+            return self.start_project_op(op);
         }
         self.close_popup();
         match choice {

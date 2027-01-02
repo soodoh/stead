@@ -184,6 +184,32 @@ impl NewThreadPickerState {
         self.error.as_deref().map(|error| (one_line(error), true))
     }
 
+    fn is_waiting(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    fn take_answer(
+        &mut self,
+        request_id: RequestId,
+        in_new_thread_picker: bool,
+    ) -> Option<(PendingProjectOp, bool)> {
+        let op = self.pending_ops.remove(&request_id)?;
+        let is_attached =
+            in_new_thread_picker && self.wait == Some(PickerWait::InFlight(request_id));
+        if is_attached {
+            self.wait = None;
+        }
+        Some((op, is_attached))
+    }
+
+    fn set_error(&mut self, message: String) {
+        self.error = Some(message);
+    }
+
+    fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     fn detach(&mut self) {
         self.wait = None;
         self.error = None;
@@ -307,7 +333,7 @@ impl ViewState<'_> {
 
     /// Whether the open New thread picker is waiting on a `project_add` or `project_clone`.
     pub(crate) fn is_new_thread_picker_waiting(&self) -> bool {
-        self.new_thread.picker.wait.is_some()
+        self.new_thread.picker.is_waiting()
     }
 
     /// Status banner text for the New thread picker (`(text, is_warning)`).
@@ -459,7 +485,11 @@ impl App {
             environment_id,
             project_id: project_id.to_owned(),
         });
-        self.await_new_thread(path)
+        let effects = self.await_new_thread(path);
+        // If creating the Draft fails, stay on this Project's Needs you instead of returning to
+        // the previous Project's View.
+        self.left_for_new_thread = Some(View::NeedsYou);
+        effects
     }
 
     /// Sends `project_add` or `project_clone` from the New thread picker and waits inside the
@@ -474,7 +504,7 @@ impl App {
 
     /// Clears the last refusal/failure message shown in the New thread picker.
     pub(super) fn clear_new_thread_picker_error(&mut self) {
-        self.new_thread.picker.error = None;
+        self.new_thread.picker.clear_error();
     }
 
     /// Detaches any waiting request from the closed New thread picker while letting in-flight
@@ -696,24 +726,19 @@ impl App {
         request_id: RequestId,
         outcome: Outcome,
     ) -> Option<Vec<Effect>> {
-        let op = self.new_thread.picker.pending_ops.remove(&request_id)?;
-        let is_attached = self.new_thread.picker.wait == Some(PickerWait::InFlight(request_id))
-            && matches!(
-                self.popup,
-                Some(Popup::Picker {
-                    kind: PickerKind::NewThread,
-                    ..
-                })
-            );
-        if is_attached {
-            self.new_thread.picker.wait = None;
-        }
+        let in_picker = matches!(
+            self.popup,
+            Some(Popup::Picker {
+                kind: PickerKind::NewThread,
+                ..
+            })
+        );
+        let (op, is_attached) = self.new_thread.picker.take_answer(request_id, in_picker)?;
         match outcome {
             Outcome::Result(
                 ResponseBody::ProjectAdded { project } | ResponseBody::ProjectCloned { project },
             ) => {
                 let project_id = project.id.as_str().to_owned();
-                let project_path = project.path.clone();
                 let label = project
                     .title
                     .as_deref()
@@ -721,20 +746,16 @@ impl App {
                     .map_or_else(|| dir_label(&project.path), str::to_owned);
                 self.index.upsert_project(&project);
                 self.changed = true;
-                if is_attached && let Some(environment_id) = self.environment_id {
+                if is_attached && self.environment_id.is_some() {
                     self.close_popup();
-                    self.project = Some(ProjectKey::One {
-                        environment_id,
-                        project_id,
-                    });
-                    return Some(self.await_new_thread(project_path));
+                    return Some(self.new_thread_in_project(&project_id));
                 }
                 self.inform(format!("{} Project {label}", op.done_verb()));
                 Some(Vec::new())
             }
             Outcome::Error(error) => {
                 if is_attached {
-                    self.new_thread.picker.error = Some(error.message);
+                    self.new_thread.picker.set_error(error.message);
                     self.changed = true;
                 } else {
                     self.fail(error.message);

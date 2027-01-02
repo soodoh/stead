@@ -1851,3 +1851,196 @@ fn new_thread_picker_matches_clone_responses_by_request_id_out_of_order() {
         Effect::Request(RequestBody::ThreadCreate { cwd, .. }) if cwd == "/clones/second"
     )));
 }
+
+#[test]
+fn new_thread_picker_failed_create_lands_in_chosen_project_needs_you() {
+    let steady = a_picker_steady();
+    let added = a_project_record("new-repo", "/work/new-repo", Some("New Repo"));
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ProjectAdd { path, .. } if path == "/work/new-repo" => {
+            Some(Outcome::Result(ResponseBody::ProjectAdded {
+                project: added.clone(),
+            }))
+        }
+        RequestBody::ThreadCreate { .. } => Some(Outcome::Error(RequestError {
+            code: ErrorCode::InvalidCwd,
+            message: "directory not found".to_owned(),
+            details: None,
+        })),
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+    assert_open(&driver, "Stead / Newest stead");
+
+    // Picking a `[missing]` Project whose `ThreadCreate` fails lands in that Project's Needs you
+    // instead of restoring the previous Project's Thread under the new Project pill.
+    driver.key(alt('n'));
+    press(&mut driver, "old-api");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_),
+                ..
+            }
+        ) && !common::is_view_response(event)
+    });
+    assert_shows(&driver, "Old-API ▾");
+    assert_open(&driver, "Old-API / Needs you");
+    assert!(bottom_bar(&driver).contains("directory not found"));
+
+    // Same invariant when `ThreadCreate` fails after `project_add` succeeds.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "all");
+    driver.key(KeyCode::Enter);
+    prefixed(&mut driver, 'w');
+    press(&mut driver, "newest stead");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Stead / Newest stead");
+
+    driver.key(alt('n'));
+    press(&mut driver, "/work/new-repo");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectAdded { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_),
+                ..
+            }
+        ) && !common::is_view_response(event)
+    });
+    assert_shows(&driver, "New Repo ▾");
+    assert_open(&driver, "New Repo / Needs you");
+    assert!(bottom_bar(&driver).contains("directory not found"));
+}
+
+#[test]
+fn new_thread_picker_waiting_pins_clicked_row_and_ignores_mouse_wheel() {
+    let steady = a_picker_steady();
+    add_project(&steady, "slash-stead", "soodoh/stead", false);
+    steady.append_thread_log(&ThreadId::new("draft-click"), []);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+    let (clone_tx, clone_rx) = std::sync::mpsc::channel::<()>();
+    let clone_rx = std::sync::Mutex::new(clone_rx);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ProjectClone { source, .. } if source == "soodoh/stead" => {
+            let _ = started_tx.send(source.clone());
+            let _ = clone_rx.lock().unwrap().recv();
+            Some(Outcome::Result(ResponseBody::ProjectCloned {
+                project: a_project_record("cloned-stead", "/clones/stead", Some("Cloned Stead")),
+            }))
+        }
+        RequestBody::ThreadCreate { cwd, .. } => {
+            let thread = fake_steady::a_thread("draft-click", cwd, None, ThreadState::Idle);
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(thread),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+
+    let assert_clone_row_selected = |driver: &Driver| {
+        let picker = new_thread_picker_text(driver);
+        let rows: Vec<&str> = picker.lines().skip(4).collect();
+        assert!(
+            rows.iter().any(|l| l.contains("│› Clone stead")),
+            "{picker}"
+        );
+        assert!(
+            rows.iter().any(|l| l.contains("│  soodoh/stead")),
+            "{picker}"
+        );
+        assert!(
+            !rows.iter().any(|l| l.contains("│› soodoh/stead")),
+            "{picker}"
+        );
+    };
+
+    driver.key(alt('n'));
+    press(&mut driver, "soodoh/stead");
+    let before = new_thread_picker_text(&driver);
+    let before_rows: Vec<&str> = before.lines().skip(3).collect();
+    assert!(
+        before_rows.iter().any(|l| l.contains("│› soodoh/stead")),
+        "{before}"
+    );
+    assert!(
+        before_rows.iter().any(|l| l.contains("│  Clone stead")),
+        "{before}"
+    );
+
+    // Clicking row 1 (`Clone stead`) pins the highlight onto row 1 while waiting.
+    click_on(&mut driver, "Clone stead");
+    assert_eq!(
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "soodoh/stead"
+    );
+    let waiting = new_thread_picker_text(&driver);
+    assert!(waiting.contains("Cloning soodoh/stead…"), "{waiting}");
+    assert_clone_row_selected(&driver);
+
+    // Scrolling the mouse wheel up/down or clicking row 0 must not move selection or start work.
+    let (column, row) = place_of(&driver, "Clone stead");
+    for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+        driver.mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_clone_row_selected(&driver);
+    }
+    // Click row 0's path to target the Project row rather than the query line.
+    click_on(&mut driver, "/work/slash-stead");
+    assert_clone_row_selected(&driver);
+
+    clone_tx.send(()).unwrap();
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectCloned { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        asked(&steady),
+        [
+            RequestBody::ProjectClone {
+                source: "soodoh/stead".to_owned(),
+                destination: None,
+                title: None,
+            },
+            RequestBody::ThreadCreate {
+                cwd: "/clones/stead".to_owned(),
+                title: None,
+                options: None,
+                workspace: None,
+            },
+        ]
+    );
+}
