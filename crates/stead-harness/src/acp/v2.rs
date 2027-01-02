@@ -40,9 +40,9 @@ pub(super) fn initialize() -> Outgoing {
         .session(acp::ClientSessionCapabilities::new().rewind(rewinds));
     let request = acp::InitializeRequest::new(ProtocolVersion::V2, info).capabilities(capabilities);
     let mut offer = Outgoing::new(METHODS.initialize, request);
-    let mut v1 = v1::initialize(true).params;
+    let mut v1_params = v1::initialize(true).params;
     for field in ["clientCapabilities", "clientInfo"] {
-        offer.params[field] = v1[field].take();
+        offer.params[field] = v1_params[field].take();
     }
     offer
 }
