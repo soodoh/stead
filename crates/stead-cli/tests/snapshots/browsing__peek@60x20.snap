@@ -3,7 +3,6 @@ source: crates/stead-cli/tests/browsing.rs
 ---
 " ≡  stead / Fix the build                       i   >_   ± "
 "────────────────────────────────────────────────────────────"
-"┃                                                     ╰────╯"
 "┃                                                           "
 "█⠋ Look around  Writing its reply                           "
 "█  │ … 1 earlier line                                       "
@@ -15,6 +14,7 @@ source: crates/stead-cli/tests/browsing.rs
 "█  │ Line four                                              "
 "┃                                                           "
 "┃⠋ Working                                                  "
+" ● 1 agent running                           C-Space g lists"
 "── ⚠ full access ───────────────────────────────────────────"
 " ›                                                          "
 "   claude                                                  "

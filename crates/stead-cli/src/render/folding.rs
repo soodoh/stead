@@ -185,6 +185,8 @@ pub(super) enum BlockKind {
     },
     /// A tool call, which is `live` while it runs or shows as if it did.
     Call { live: bool, open: bool },
+    /// A message from Stead, on a line that opens to its text.
+    SteadMessage { open: bool },
     /// A Subagent, in a box or on a line, which may show the last of what it did under that.
     Subagent { boxed: bool, open: bool, peek: bool },
     /// How long the agent worked, and what it did, which opens unless there is nothing in it.
@@ -201,6 +203,7 @@ impl Block {
         match &self.kind {
             BlockKind::Plain => None,
             BlockKind::Thought { open, .. }
+            | BlockKind::SteadMessage { open }
             | BlockKind::Calls { open, .. }
             | BlockKind::Call { open, .. }
             | BlockKind::Subagent { open, .. } => Some(*open),
@@ -518,6 +521,10 @@ impl<'a> Builder<'a> {
             self.layout.unfinished_turns.push(id);
         }
         let over = turn.finished.is_some() && !is_held;
+        // Where no message started it, a line says what did.
+        if has_other_cause(&self.items[first]) {
+            self.push(Level::Item, first, &Within::default(), BlockKind::Plain);
+        }
         // Without the item that started it, such as before the tail window, how long it took isn't
         // known.
         let is_start = matches!(self.items[first].kind, ItemKind::TurnStarted { .. });
@@ -543,7 +550,7 @@ impl<'a> Builder<'a> {
             };
             self.stretch(&stretch, over);
             if let Some(message) = to_message {
-                self.push(Level::Item, message, &Within::default(), BlockKind::Plain);
+                self.message(message, &Within::default());
                 rest = to.map_or(rest, |to| to + 1);
             }
             steer = to_message;
@@ -740,6 +747,7 @@ impl<'a> Builder<'a> {
             match &item.kind {
                 ItemKind::ToolCall { .. } => self.calls(run, within),
                 ItemKind::Reasoning { .. } => self.thought(at, within),
+                ItemKind::UserMessage { .. } => self.message(at, within),
                 ItemKind::SubagentStarted { subagent_id, .. } => {
                     self.subagent(at, subagent_id, within, false);
                 }
@@ -752,6 +760,19 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// Adds a message: the user's as it is, and Stead's on a line that opens.
+    fn message(&mut self, at: usize, within: &Within) {
+        let kind = match &self.items[at].kind {
+            ItemKind::UserMessage {
+                sender: Some(_), ..
+            } => BlockKind::SteadMessage {
+                open: self.is_open(at, false),
+            },
+            _ => BlockKind::Plain,
+        };
+        self.push(Level::Item, at, within, kind);
     }
 
     fn thought(&mut self, at: usize, within: &Within) {
@@ -888,6 +909,14 @@ fn shows(item: &Item) -> bool {
         ItemKind::TodoList { todos } => !todos.is_empty(),
         _ => true,
     }
+}
+
+/// Whether `item` starts a Turn of the Thread's own that no message started.
+pub(super) fn has_other_cause(item: &Item) -> bool {
+    let ItemKind::TurnStarted { cause } = &item.kind else {
+        return false;
+    };
+    item.scope.is_none() && !cause.is_message()
 }
 
 /// Whether nothing hides an item: something the user is asked, and errors.

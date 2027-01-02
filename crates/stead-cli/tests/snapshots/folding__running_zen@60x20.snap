@@ -12,11 +12,10 @@ source: crates/stead-cli/tests/folding.rs
                 ╭──────────────────────────────────────────╮
                 │ The archive test fails now and then. Fix │
                 │ it.                                      │
-                ╰──────────────────────────────────────────╯
+ ● 2 agents running                          C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›
 ~~~ next page ~~~
-                │ The archive test fails now and then. Fix │
                 │ it.                                      │
                 ╰──────────────────────────────────────────╯
 
@@ -28,5 +27,6 @@ source: crates/stead-cli/tests/folding.rs
                ╰───────────────────────────────────────────╯
 
  ⠋ Thinking · 9m 00s
+ ● 2 agents running                          C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›

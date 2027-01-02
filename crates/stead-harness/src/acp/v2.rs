@@ -12,6 +12,7 @@ use super::cursors::{CursorPatch, Entity, Place, Uses};
 use super::modes::ConfigChange;
 use super::subagents::{Activity, SubagentPatch};
 use super::usage::TokenUsage;
+use super::v1;
 use super::wire::{
     self, Agent, Background, Change, ConfigOptions, OpenInstructions, Opened, Outgoing, Patch,
     Permission, PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
@@ -28,6 +29,8 @@ use crate::model_option::ModelOptionValue;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
+/// The offer of v2, which only a generic agent gets. It also holds what a v1 agent reads, since
+/// one may accept the offer by answering with v1 and is then not sent `initialize` again.
 pub(super) fn initialize() -> Outgoing {
     let info = acp::Implementation::new("stead", env!("CARGO_PKG_VERSION")).title("Stead");
     let forms = acp::ElicitationFormCapabilities::new();
@@ -36,7 +39,12 @@ pub(super) fn initialize() -> Outgoing {
         .elicitation(acp::ElicitationCapabilities::new().form(forms))
         .session(acp::ClientSessionCapabilities::new().rewind(rewinds));
     let request = acp::InitializeRequest::new(ProtocolVersion::V2, info).capabilities(capabilities);
-    Outgoing::new(METHODS.initialize, request)
+    let mut offer = Outgoing::new(METHODS.initialize, request);
+    let mut v1_params = v1::initialize(true).params;
+    for field in ["clientCapabilities", "clientInfo"] {
+        offer.params[field] = v1_params[field].take();
+    }
+    offer
 }
 
 /// Returns `None` for an agent without sessions.
