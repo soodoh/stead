@@ -79,7 +79,8 @@ use runner::{
 /// How long an ephemeral Terminal may stay without any attached View before Steady ends it.
 pub const EPHEMERAL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Initial backoff before retrying a failed database write of a program's exit or a lost holder.
+/// Initial backoff before retrying a failed database write of a program's exit or a lost holder,
+/// or a failed stop of a holder that no Terminal uses.
 const END_RETRY_INITIAL: Duration = Duration::from_millis(50);
 
 /// Maximum backoff between those retries.
@@ -946,12 +947,17 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
         end_holders(inner, abandoned);
     });
     loop {
-        let wait = next_retry_wait(
-            &pending_losses,
-            &pending_removals,
-            &pending_stops,
-            Instant::now(),
-        );
+        // Nothing is retried once Steady is stopping, so a due retry mustn't keep this spinning.
+        let wait = if inner.stopping.load(Ordering::Relaxed) {
+            None
+        } else {
+            next_retry_wait(
+                &pending_losses,
+                &pending_removals,
+                &pending_stops,
+                Instant::now(),
+            )
+        };
         let event = match wait {
             Some(wait) => match inbox.recv_timeout(wait) {
                 Ok(event) => Some(event),
