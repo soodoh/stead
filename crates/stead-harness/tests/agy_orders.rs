@@ -1535,8 +1535,9 @@ enum Part {
     Flush(Actor),
 }
 
-/// The history that `parts` make, which must run into no known defect.
-fn history_of(parts: &[Part]) -> Vec<Step> {
+/// The history that `parts` make, or `None` if a step can't come there or if it runs into a known
+/// defect.
+fn history_of(parts: &[Part]) -> Option<Vec<Step>> {
     let mut world = World::default();
     for step in FIRST_PROMPT {
         world.step(step);
@@ -1544,7 +1545,12 @@ fn history_of(parts: &[Part]) -> Vec<Step> {
     let mut history = Vec::new();
     for part in parts {
         match *part {
+            // A poll right after another reads nothing.
+            One(Poll) if world.is_polled => {}
             One(step) => {
+                if !world.allows(step) {
+                    return None;
+                }
                 world.step(step);
                 history.push(step);
             }
@@ -1556,8 +1562,70 @@ fn history_of(parts: &[Part]) -> Vec<Step> {
             }
         }
     }
-    assert!(world.defects.is_empty(), "{:?}: {history:?}", world.defects);
-    history
+    world.defects.is_empty().then_some(history)
+}
+
+/// `parts` with `Deep` in the place of `Nested`, which starts it and is messaged by `Child` whenever
+/// it has to work again.
+fn one_level_down(parts: &[Part]) -> Vec<Part> {
+    let mut deeper = Vec::new();
+    let mut is_nested_stopped = false;
+    for part in parts {
+        match *part {
+            Flush(Nested) => deeper.extend([Flush(Nested), Flush(Deep)]),
+            One(Do(Start(Nested))) => {
+                deeper.extend([One(Do(Start(Nested))), One(Do(Start(Deep)))]);
+                is_nested_stopped = false;
+            }
+            One(Do(Message(Child, Nested))) => {
+                if is_nested_stopped {
+                    deeper.push(One(Do(Message(Child, Nested))));
+                }
+                deeper.push(One(Do(Message(Nested, Deep))));
+                is_nested_stopped = false;
+            }
+            One(Do(Answer(Nested))) => deeper.push(One(Do(Answer(Deep)))),
+            One(Do(Message(Parent, Nested))) => deeper.push(One(Do(Message(Parent, Deep)))),
+            part => {
+                is_nested_stopped |= matches!(part, One(Do(Message(Parent, Child))));
+                deeper.push(part);
+            }
+        }
+    }
+    deeper
+}
+
+/// Plays each of `cases` that [`history_of`] accepts, and the same [`one_level_down`], and returns
+/// how many it played.
+fn play_cases(cases: &[Vec<Part>]) -> usize {
+    let histories: Vec<Vec<Step>> = cases
+        .iter()
+        .flat_map(|parts| [history_of(parts), history_of(&one_level_down(parts))])
+        .flatten()
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let failed = std::thread::scope(|scope| {
+        let workers: Vec<_> = histories
+            .chunks(histories.len().div_ceil(threads))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter(|history| try_play(history).is_err())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    if let Some(shortest) = failed.iter().min_by_key(|history| history.len()) {
+        println!("{} fail, and this is the shortest:", failed.len());
+        play(shortest);
+    }
+    histories.len()
 }
 
 /// Plays `history` like [`play`], and returns how often Steady was told that `who` stopped.
@@ -7552,6 +7620,139 @@ const RESUME_CHILD: [Part; 4] = [
     One(Live),
 ];
 
+/// What Stead has read of `Nested`, working or idle, before the first stop of a case.
+fn openings() -> Vec<Vec<Part>> {
+    let start_child = &IDLE_NESTED[..4];
+    let start_nested = [One(Do(Start(Nested))), Flush(Child), Flush(Nested)];
+    let (start, answer) = (One(Do(Start(Nested))), One(Do(Answer(Nested))));
+    let child_read = [One(Do(Start(Child))), One(Live), Flush(Parent), One(Poll)];
+    vec![
+        IDLE_NESTED.to_vec(),
+        [start_child, &start_nested, &[One(Poll), answer]].concat(),
+        vec![One(Do(Start(Child))), One(Live), start, answer],
+        [&child_read[..], &[start, answer]].concat(),
+        [start_child, &start_nested, &[One(Poll)]].concat(),
+        [&child_read[..], &[start]].concat(),
+        vec![One(Do(Start(Child))), One(Live), start],
+    ]
+}
+
+/// Each way to read `Child`, `Nested` and `Parent` around a last live `stop`.
+fn readings(stop: Action) -> [Vec<Part>; 3] {
+    let stop = [One(Do(stop)), One(Live)];
+    let subagents = [Flush(Child), Flush(Nested), One(Poll)];
+    let parent = [Flush(Parent), One(Poll)];
+    [
+        [&stop[..], &subagents, &parent].concat(),
+        [&subagents[..], &stop, &parent].concat(),
+        [
+            &stop[..],
+            &[Flush(Child), One(Poll), Flush(Parent), One(Poll)],
+            &[Flush(Nested), One(Poll)],
+        ]
+        .concat(),
+    ]
+}
+
+#[test]
+fn runs_before_and_after_an_interrupt_are_told_from_every_opening() {
+    // A run of `Nested` from before `Interrupt 1`, whoever began it, and one from after it, before
+    // another stop. What Stead has read by the first of them varies.
+    let messages = [
+        vec![One(Do(Message(Child, Nested)))],
+        vec![
+            One(Do(Message(Child, Nested))),
+            One(Do(Answer(Nested))),
+            One(Do(Message(Child, Nested))),
+        ],
+        vec![One(Do(Message(Parent, Nested))), One(Live)],
+        vec![One(Do(Message(Parent, Nested))), One(LeaveOut)],
+    ];
+    let endings = [
+        vec![],
+        vec![One(Do(Answer(Nested)))],
+        vec![One(Do(Answer(Nested))), One(Do(Message(Child, Nested)))],
+        vec![
+            One(Do(Answer(Nested))),
+            One(Do(Message(Parent, Nested))),
+            One(Live),
+        ],
+    ];
+    let mut cases = Vec::new();
+    for opening in openings() {
+        for message in &messages {
+            for interrupt in [Live, LeaveOut] {
+                for ending in &endings {
+                    for stop in [KillAll(Parent), Interrupt] {
+                        for reading in readings(stop) {
+                            cases.push(
+                                [
+                                    &opening[..],
+                                    message,
+                                    &[One(Do(Interrupt)), One(interrupt)],
+                                    &RESUME_CHILD,
+                                    &[One(Do(Message(Child, Nested)))],
+                                    ending,
+                                    &reading,
+                                ]
+                                .concat(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(play_cases(&cases) > 1000);
+}
+
+#[test]
+fn root_messages_between_two_interrupts_are_told_from_every_opening() {
+    // `Interrupt 1` cuts `Nested` off, so the root message of the next Turn starts nothing until
+    // `Child` messages it, or starts it, after one of the two interrupts.
+    let mut cases = Vec::new();
+    for opening in openings() {
+        for first in [Live, LeaveOut] {
+            for second in [Live, LeaveOut] {
+                for root_message in [Live, LeaveOut] {
+                    let interrupt = [One(Do(Interrupt)), One(first)];
+                    let message = [One(Do(Message(Parent, Nested))), One(root_message)];
+                    for reading in readings(KillAll(Parent)) {
+                        // Before `Child` is messaged.
+                        cases.push(
+                            [
+                                &opening[..],
+                                &interrupt,
+                                &[One(Do(Prompt)), One(Live)],
+                                &message,
+                                &[One(Do(Interrupt)), One(second)],
+                                &RESUME_CHILD,
+                                &[One(Do(Message(Child, Nested))), One(Do(Answer(Nested)))],
+                                &reading,
+                            ]
+                            .concat(),
+                        );
+                        // After `Nested` worked again and answered.
+                        cases.push(
+                            [
+                                &opening[..],
+                                &interrupt,
+                                &[One(Do(Prompt)), One(Live)],
+                                &[One(Do(Message(Parent, Child))), One(second)],
+                                &[One(Do(Message(Child, Nested))), One(Do(Answer(Nested)))],
+                                &message,
+                                &reading,
+                            ]
+                            .concat(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(play_cases(&cases) > 300);
+}
+
 #[test]
 fn pre_stop_starter_sends_of_two_epochs_in_one_poll_report_each_stopped_run() {
     // One poll reads a message to `Nested` from before `Interrupt 1` and one from after it, while
@@ -7583,7 +7784,7 @@ fn pre_stop_starter_sends_of_two_epochs_in_one_poll_report_each_stopped_run() {
                     Flush(Parent),
                     One(Poll),
                 ]);
-                let stops = play_and_count_stops(&history_of(&parts), Nested);
+                let stops = play_and_count_stops(&history_of(&parts).unwrap(), Nested);
                 let expected = if answers { 1 } else { 2 };
                 assert_eq!(
                     stops, expected,
@@ -7630,7 +7831,7 @@ fn root_message_before_an_already_read_later_epoch_start_or_send_is_stopped_once
                                 parts.extend(stop);
                             }
                             parts.extend([Flush(Parent), One(Poll)]);
-                            let stops = play_and_count_stops(&history_of(&parts), Nested);
+                            let stops = play_and_count_stops(&history_of(&parts).unwrap(), Nested);
                             if !answers {
                                 assert_eq!(
                                     stops, 2,
@@ -7897,7 +8098,7 @@ fn pre_stop_child_start_or_send_after_an_earlier_interrupt_accepts_root_messages
                 Flush(Parent),
                 One(Poll),
             ]);
-            play(&history_of(&parts));
+            play(&history_of(&parts).unwrap());
         }
     }
     // Three levels down, with `Child`'s own message to `Nested` still unread in the first poll.
@@ -7923,7 +8124,7 @@ fn pre_stop_child_start_or_send_after_an_earlier_interrupt_accepts_root_messages
                 parts.push(One(Poll));
             }
             parts.extend([Flush(Parent), One(Poll)]);
-            play(&history_of(&parts));
+            play(&history_of(&parts).unwrap());
         }
     }
     play(&[
@@ -8317,6 +8518,86 @@ fn later_epoch_runs_read_across_polls_keep_earlier_stops() {
         Write(Parent),
         Write(Parent),
         Write(Parent),
+        Poll,
+    ]);
+
+    // The answer that woke `Child` is read before the message that `Nested` already got, so it
+    // isn't held back behind `Child`'s own answer.
+    play(&[
+        Poll,
+        Do(Start(Child)),
+        Poll,
+        Live,
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Poll,
+        Do(Start(Nested)),
+        Poll,
+        Write(Parent),
+        Do(Answer(Nested)),
+        Poll,
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Nested),
+        Write(Nested),
+        Do(Answer(Child)),
+        Write(Child),
+        Do(KillAll(Parent)),
+        Live,
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Do(Prompt),
+        Write(Parent),
+        Live,
+        Do(Message(Parent, Nested)),
+        Live,
+        Poll,
+        Write(Parent),
+        Poll,
+        Do(Message(Parent, Nested)),
+        Write(Child),
+        Poll,
+    ]);
+
+    // `Deep` stays stopped once when `Child` works again, though its own starter doesn't.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Do(Message(Parent, Deep)),
+        LeaveOut,
+        Do(Interrupt),
+        Live,
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Poll,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Poll,
+        Do(Interrupt),
+        Live,
         Poll,
     ]);
 
