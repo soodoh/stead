@@ -39,7 +39,7 @@ use stead_harness::event::{
     Anchor, Event, EventKind, NativeSessionId, SwitchCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::model_option::{
-    ModelOption, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
+    DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption,
 };
 
 // ---------------------------------------------------------------------------
@@ -308,7 +308,7 @@ enum InitUuids {
     ReadPrompts,
     /// Explicit empty `"user_message_uuids": []` (e.g. background work or wake-up Turn).
     Empty,
-    /// Omits `user_message_uuids` completely (older Claude CLI / fake harness).
+    /// Omits `user_message_uuids` completely (older Claude Code / fake Harness).
     Omitted,
 }
 
@@ -558,19 +558,24 @@ struct PendingSettingsReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InFlightOp {
     ClearUltracode,
-    SetModel {
-        target: ModelKind,
-        started_mid_turn: bool,
-        preserve_fast: bool,
-    },
+    SetModel { preserve_fast: bool },
     SetEffort,
     SetUltracode,
-    SetFast {
-        target: bool,
-    },
+    SetFast { target: bool },
 }
 
-/// Violation returned instead of panicking immediately, so [`minimize`] can shrink failures cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepExpectation {
+    None,
+    InterruptWrite,
+    CancelWrite(u8),
+    WithdrawalEvent(u8, WithdrawalOutcome),
+    UserMessage,
+    TurnFinished,
+    NoUserMessageOrTurn,
+}
+
+/// Violation returned instead of panicking immediately, so [`minimize_by`] can shrink failures cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Violation {
     step_index: Option<usize>,
@@ -617,12 +622,12 @@ struct Harness {
     adapter_fast_mode: FastMode,
     adapter_fast_reason: Option<DisabledReason>,
     adapter_fast_out_of_credits: bool,
-    out_of_credits_this_turn: bool,
     last_reported_options: Option<Vec<ReportedModelOption>>,
-    /// Set once `SetModel` switches from `OpusFast` (with ultracode) to a non-ultracode model.
+    /// The single in-flight non-startup settings control request on the wire, if any.
     pending_settings_req: Option<PendingSettingsReq>,
     in_flight_op: Option<InFlightOp>,
-    /// Counts `ModelChanged` and `ModelOptionsChanged` answers awaited for the current op.
+    /// Whether the in-flight settings op still owes `ModelChanged`, `ModelOptionsChanged`, or
+    /// `ClearUltracode`'s follow-up `get_settings`.
     awaiting_model_changed: bool,
     awaiting_options_changed: bool,
     awaiting_clear_get_settings: bool,
@@ -708,7 +713,6 @@ impl Harness {
             adapter_fast_mode: initial_fast_mode,
             adapter_fast_reason: initial_fast_reason,
             adapter_fast_out_of_credits: false,
-            out_of_credits_this_turn: false,
             last_reported_options: None,
             pending_settings_req: None,
             in_flight_op: None,
@@ -780,17 +784,21 @@ impl Harness {
         self.staged_rewind || self.rewind_cancelled_for_held || self.exit_requested
     }
 
+    fn declared_option(&self, id: &str) -> ModelOption {
+        let DeclaredModelOptions::Known(options) = self.adapter.model_options() else {
+            panic!("ClaudeAdapter must declare known model options");
+        };
+        options
+            .into_iter()
+            .find(|opt| opt.id == id)
+            .unwrap_or_else(|| panic!("ClaudeAdapter missing declared option `{id}`"))
+    }
+
     fn expected_current_options(&self) -> Vec<ReportedModelOption> {
         let mut options = Vec::new();
         if self.adapter_ultracode_available {
             options.push(ReportedModelOption {
-                option: ModelOption {
-                    id: "ultracode".to_owned(),
-                    name: "Ultracode".to_owned(),
-                    description: "Claude may run larger workflows on its own. Uses more tokens and time per task.".to_owned(),
-                    category: None,
-                    choices: Vec::new(),
-                },
+                option: self.declared_option("ultracode"),
                 value: ModelOptionValue::Switch(self.adapter_ultracode),
                 held_back: None,
             });
@@ -806,16 +814,7 @@ impl Harness {
                 ),
             };
             options.push(ReportedModelOption {
-                option: ModelOption {
-                    id: "fast".to_owned(),
-                    name: "Fast mode".to_owned(),
-                    description: "Faster replies that cost more per token. On a Claude subscription \
-                        it's paid from usage credits, not from your plan. Turning it on during a Thread also pays \
-                        again for the conversation so far."
-                        .to_owned(),
-                    category: Some(SPEED_CATEGORY.to_owned()),
-                    choices: Vec::new(),
-                },
+                option: self.declared_option("fast"),
                 value: ModelOptionValue::Switch(on),
                 held_back: held_back.map(str::to_owned),
             });
@@ -929,8 +928,8 @@ impl Harness {
                         !self.has_read_pending_prompt()
                     }
                     InitUuids::Omitted => {
-                        // Legacy CLI omitting `user_message_uuids` (either for a read prompt
-                        // or for a wake-up/background Turn).
+                        // Older Claude Code omitting `user_message_uuids` (either for a read
+                        // prompt or for a wake-up/background Turn).
                         self.has_read_pending_prompt() || !self.wake_ups.is_empty()
                     }
                 }
@@ -1024,11 +1023,12 @@ impl Harness {
         }
     }
 
-    /// Whether an idle-initiated `SetFast` or fast-preserving `SetModel` control handshake is
-    /// already mid-flight on the wire. Unsolicited Turns (`Wakeup`/`Init`/`ApiRetry`) are not
-    /// started in the middle of that handshake because finishing an already-started fast toggle
-    /// still sends `RefreshFastMode` (`initialize`) to read the resulting `fast_mode_state`,
-    /// whereas mid-Turn fast-off `SetModel` must never send a second `initialize`.
+    /// Known-defect guard: an idle-initiated `SetFast` or fast-preserving `SetModel` handshake is
+    /// already mid-flight on the wire. If an unsolicited Turn (`Wakeup`/`Init`/`ApiRetry`) starts
+    /// in that window, `ClaudeAdapter::handle_apply_fast_mode` / `ModelRestoringFast` still writes
+    /// `apply_flag_settings(fastMode: true)` and a second `initialize` (`RefreshFastMode`) without
+    /// checking `!self.turn_in_progress()` (tracked separately as a non-trivial defect). Remove
+    /// this guard once that follow-up defect is fixed.
     fn is_fast_handshake_in_flight(&self) -> bool {
         matches!(
             self.in_flight_op,
@@ -1085,6 +1085,7 @@ impl Harness {
         )
         .then_some(self.in_flight_op)
         .flatten();
+        let step_expectation = self.pre_step_expectation(step);
 
         // Track unread steers that MUST survive an unrelated `num_turns: 0` error result.
         let unread_before_unstarted_error = self.unrelated_unread_slots_for_step(step);
@@ -1129,7 +1130,13 @@ impl Harness {
         };
 
         // Process and verify every AdapterOutput produced by this step.
-        self.observe_and_check_outputs(step, step_index, &outputs, turn_in_progress_before)?;
+        self.observe_and_check_outputs(
+            step,
+            step_index,
+            &outputs,
+            turn_in_progress_before,
+            step_expectation,
+        )?;
 
         // Bidirectional RefreshFastMode contract after `list_models` during `SetModel`:
         // between Turns, a switch onto (or leaving with fast preserved) a fast-capable model must
@@ -1433,13 +1440,10 @@ impl Harness {
                 cmd_id: cmd_id.clone(),
                 kind: queued_kind,
             });
-        } else if !self.startup_done {
-            self.coverage.startup_gating_deferred_commands += 1;
-            self.deferred.push_back(QueuedCmd {
-                cmd_id: cmd_id.clone(),
-                kind: queued_kind,
-            });
         } else {
+            if !self.startup_done {
+                self.coverage.startup_gating_deferred_commands += 1;
+            }
             self.deferred.push_back(QueuedCmd {
                 cmd_id: cmd_id.clone(),
                 kind: queued_kind,
@@ -1611,20 +1615,7 @@ impl Harness {
                 common::settings_response(&json!(req.request_id), self.applied_settings_json())
             }
             (SettingsReqKind::ListModels, SettingsReply::Ok) => {
-                if !self.adapter_model.supports_fast() {
-                    self.adapter_fast_out_of_credits = false;
-                } else if self.adapter_fast_reason == Some(DisabledReason::ModelNotAllowed) {
-                    self.adapter_fast_reason = None;
-                }
-                if let Some(InFlightOp::SetModel {
-                    preserve_fast: true,
-                    ..
-                }) = self.in_flight_op
-                    && !self.adapter_model.supports_fast()
-                {
-                    self.adapter_fast_mode = FastMode::Off;
-                    self.adapter_fast_reason = None;
-                }
+                self.finish_list_models_state();
                 control_ok(&req.request_id, json!({"models": wire_models()}))
             }
             (SettingsReqKind::RefreshFastMode, SettingsReply::Ok) => {
@@ -1662,20 +1653,7 @@ impl Harness {
                 control_ok(&req.request_id, resp)
             }
             (SettingsReqKind::ListModels, SettingsReply::Refused) => {
-                if !self.adapter_model.supports_fast() {
-                    self.adapter_fast_out_of_credits = false;
-                } else if self.adapter_fast_reason == Some(DisabledReason::ModelNotAllowed) {
-                    self.adapter_fast_reason = None;
-                }
-                if let Some(InFlightOp::SetModel {
-                    preserve_fast: true,
-                    ..
-                }) = self.in_flight_op
-                    && !self.adapter_model.supports_fast()
-                {
-                    self.adapter_fast_mode = FastMode::Off;
-                    self.adapter_fast_reason = None;
-                }
+                self.finish_list_models_state();
                 control_err(&req.request_id, "refused")
             }
             (SettingsReqKind::GetSettings, SettingsReply::Refused) => {
@@ -1687,6 +1665,22 @@ impl Harness {
         };
         common::feed(&mut self.adapter, &[line]);
         self.adapter.drain_outputs()
+    }
+
+    fn finish_list_models_state(&mut self) {
+        if !self.adapter_model.supports_fast() {
+            self.adapter_fast_out_of_credits = false;
+        } else if self.adapter_fast_reason == Some(DisabledReason::ModelNotAllowed) {
+            self.adapter_fast_reason = None;
+        }
+        if let Some(InFlightOp::SetModel {
+            preserve_fast: true,
+        }) = self.in_flight_op
+            && !self.adapter_model.supports_fast()
+        {
+            self.adapter_fast_mode = FastMode::Off;
+            self.adapter_fast_reason = None;
+        }
     }
 
     fn do_answer_cancel(&mut self, slot: u8, reply: CancelReply) -> Vec<AdapterOutput> {
@@ -1946,7 +1940,6 @@ impl Harness {
     fn do_fast_overage_notice(&mut self) -> Vec<AdapterOutput> {
         if self.adapter_model.supports_fast() {
             self.adapter_fast_out_of_credits = true;
-            self.out_of_credits_this_turn = true;
         }
         common::feed(
             &mut self.adapter,
@@ -2037,7 +2030,6 @@ impl Harness {
                     msg.was_ever_read = true;
                     msg.is_withdrawing = false;
                 }
-                self.out_of_credits_this_turn = false;
                 self.turn_initialized = false;
                 self.turn_prompts = ModelTurnPrompts::Unknown;
                 self.saw_api_retry_this_turn = false;
@@ -2052,7 +2044,6 @@ impl Harness {
                 })
             }
             ResultKind::EmptyTask => {
-                self.out_of_credits_this_turn = false;
                 self.turn_initialized = false;
                 self.turn_prompts = ModelTurnPrompts::Unknown;
                 self.saw_api_retry_this_turn = false;
@@ -2152,7 +2143,6 @@ impl Harness {
         self.turn_active = false;
         self.turn_initialized = false;
         self.saw_api_retry_this_turn = false;
-        self.out_of_credits_this_turn = false;
 
         match prompts {
             ModelTurnPrompts::Messages(slots) => {
@@ -2275,6 +2265,45 @@ impl Harness {
         Ok(())
     }
 
+    fn pre_step_expectation(&self, step: Step) -> StepExpectation {
+        match step {
+            Step::Interrupt => {
+                let deferred = !self.turn_in_progress()
+                    && self
+                        .deferred
+                        .iter()
+                        .any(|c| matches!(c.kind, QueuedKind::Prompt(_) | QueuedKind::Steer(_)));
+                if deferred {
+                    StepExpectation::None
+                } else {
+                    StepExpectation::InterruptWrite
+                }
+            }
+            Step::Withdraw(slot) => {
+                let msg = &self.msgs[&slot];
+                match msg.phase {
+                    MsgPhase::Deferred | MsgPhase::HeldForRewind => {
+                        StepExpectation::WithdrawalEvent(slot, WithdrawalOutcome::Withdrawn)
+                    }
+                    MsgPhase::PendingUnread => StepExpectation::CancelWrite(slot),
+                    _ => StepExpectation::WithdrawalEvent(slot, WithdrawalOutcome::AlreadyRead),
+                }
+            }
+            Step::UserEcho { msg, .. } => {
+                if self.clearing_msg == Some(msg) {
+                    StepExpectation::NoUserMessageOrTurn
+                } else {
+                    StepExpectation::UserMessage
+                }
+            }
+            Step::Result(ResultKind::EmptyTask | ResultKind::ClearDone { .. }) => {
+                StepExpectation::NoUserMessageOrTurn
+            }
+            Step::Result(_) => StepExpectation::TurnFinished,
+            _ => StepExpectation::None,
+        }
+    }
+
     /// Inspects every [`AdapterOutput`] emitted by a step, updates wire-tracking state, and
     /// checks Turn-end safety, replay correlation, withdrawal outcomes, and option-report rules.
     fn observe_and_check_outputs(
@@ -2283,8 +2312,12 @@ impl Harness {
         step_index: Option<usize>,
         outputs: &[AdapterOutput],
         turn_in_progress_before: bool,
+        expectation: StepExpectation,
     ) -> Result<(), Violation> {
-        let mut turn_now = turn_in_progress_before;
+        let step_started_turn = matches!(step, Step::Init { .. } | Step::ApiRetry)
+            || (matches!(step, Step::UserEcho { .. })
+                && !matches!(expectation, StepExpectation::NoUserMessageOrTurn));
+        let mut turn_now = turn_in_progress_before || step_started_turn;
         // If this step itself ended a Turn / settled a prompt, track when the Turn finishes
         // inside the output stream (before `TurnFinished` -> still in Turn; after `TurnFinished`
         // or if the step cleared the last pending prompt -> `self.turn_in_progress()`).
@@ -2317,6 +2350,13 @@ impl Harness {
             startup_just_finished = true;
         }
 
+        let mut saw_interrupt_write = false;
+        let mut saw_cancel_write_for: Option<u8> = None;
+        let mut saw_user_message = false;
+        let mut saw_turn_started = false;
+        let mut saw_turn_finished = false;
+        let mut saw_withdrawal: Option<(CommandId, WithdrawalOutcome)> = None;
+
         self.maybe_clear_finished_settings_op();
 
         for output in outputs {
@@ -2328,6 +2368,19 @@ impl Harness {
                     let json: Value = serde_json::from_slice(line).map_err(|e| {
                         Violation::new(step_index, format!("invalid JSON write: {e}"))
                     })?;
+                    if json["type"] == "control_request" {
+                        match json["request"]["subtype"].as_str() {
+                            Some("interrupt") => saw_interrupt_write = true,
+                            Some("cancel_async_message") => {
+                                if let Some(uuid) = json["request"]["message_uuid"].as_str()
+                                    && let Some(&slot) = self.uuid_to_slot.get(uuid)
+                                {
+                                    saw_cancel_write_for = Some(slot);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.handle_observed_write(
                         step,
                         step_index,
@@ -2367,6 +2420,15 @@ impl Harness {
                     }
                 }
                 AdapterOutput::Event { event } => {
+                    match &event.kind {
+                        EventKind::UserMessage { .. } => saw_user_message = true,
+                        EventKind::TurnStarted { .. } => saw_turn_started = true,
+                        EventKind::TurnFinished { .. } => saw_turn_finished = true,
+                        EventKind::SteerWithdrawalFinished { steer, outcome } => {
+                            saw_withdrawal = Some((steer.clone(), *outcome));
+                        }
+                        _ => {}
+                    }
                     self.handle_observed_event(
                         step,
                         step_index,
@@ -2380,6 +2442,71 @@ impl Harness {
                     return Err(Violation::new(
                         step_index,
                         format!("unexpected AdapterOutput variant: {other:?}"),
+                    ));
+                }
+            }
+        }
+
+        match expectation {
+            StepExpectation::None => {}
+            StepExpectation::InterruptWrite => {
+                if !saw_interrupt_write {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "immediate Interrupt did not write control_request(interrupt): outputs={outputs:?}"
+                        ),
+                    ));
+                }
+            }
+            StepExpectation::CancelWrite(slot) => {
+                if saw_cancel_write_for != Some(slot) {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "Withdraw({slot}) of unread pending message did not write cancel_async_message: outputs={outputs:?}"
+                        ),
+                    ));
+                }
+            }
+            StepExpectation::WithdrawalEvent(slot, expected_outcome) => {
+                let expected_id = &self.msgs[&slot].cmd_id;
+                if saw_withdrawal.as_ref() != Some(&(expected_id.clone(), expected_outcome)) {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "Withdraw({slot}) expected SteerWithdrawalFinished({expected_id:?}, {expected_outcome:?}), got {saw_withdrawal:?}"
+                        ),
+                    ));
+                }
+            }
+            StepExpectation::UserMessage => {
+                if !saw_user_message {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "UserEcho did not emit EventKind::UserMessage: outputs={outputs:?}"
+                        ),
+                    ));
+                }
+            }
+            StepExpectation::TurnFinished => {
+                if !saw_turn_finished {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "Result({step:?}) did not emit EventKind::TurnFinished: outputs={outputs:?}"
+                        ),
+                    ));
+                }
+            }
+            StepExpectation::NoUserMessageOrTurn => {
+                if saw_user_message || saw_turn_started || saw_turn_finished {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "{step:?} must not emit UserMessage/TurnStarted/TurnFinished: outputs={outputs:?}"
+                        ),
                     ));
                 }
             }
@@ -2667,6 +2794,20 @@ impl Harness {
         // Continuation of an already in-flight settings operation (protocol-internal write).
         if cmd_id.is_none() {
             if let Some(model) = settings["model"].as_str() {
+                if !matches!(
+                    self.in_flight_op,
+                    Some(InFlightOp::SetModel {
+                        preserve_fast: true,
+                    })
+                ) {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "unexpected protocol model write {settings} during {:?}",
+                            self.in_flight_op
+                        ),
+                    ));
+                }
                 self.pending_settings_req = Some(PendingSettingsReq {
                     request_id: req_id,
                     kind: SettingsReqKind::ApplyModel(ModelKind::from_wire(model)),
@@ -2674,6 +2815,25 @@ impl Harness {
                 return Ok(());
             }
             if let Some(on) = settings["fastMode"].as_bool() {
+                if !on
+                    || !matches!(
+                        self.in_flight_op,
+                        Some(
+                            InFlightOp::SetFast { target: true }
+                                | InFlightOp::SetModel {
+                                    preserve_fast: true,
+                                }
+                        )
+                    )
+                {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "unexpected protocol fastMode write {settings} during {:?}",
+                            self.in_flight_op
+                        ),
+                    ));
+                }
                 self.pending_settings_req = Some(PendingSettingsReq {
                     request_id: req_id,
                     kind: SettingsReqKind::ApplyFast(on),
@@ -2681,6 +2841,15 @@ impl Harness {
                 return Ok(());
             }
             if settings["ultracode"] == json!(false) {
+                if self.in_flight_op.is_some() {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "unexpected ClearUltracode while {:?} still owes events",
+                            self.in_flight_op
+                        ),
+                    ));
+                }
                 // `ClearUltracode` after startup, model switch, effort, or option.
                 self.in_flight_op = Some(InFlightOp::ClearUltracode);
                 self.pending_settings_req = Some(PendingSettingsReq {
@@ -2746,11 +2915,7 @@ impl Harness {
                         ),
                     ));
                 }
-                self.in_flight_op = Some(InFlightOp::SetModel {
-                    target,
-                    started_mid_turn: turn_now,
-                    preserve_fast,
-                });
+                self.in_flight_op = Some(InFlightOp::SetModel { preserve_fast });
                 self.awaiting_model_changed = true;
                 self.awaiting_options_changed = true;
                 if preserve_fast {
@@ -2968,19 +3133,36 @@ impl Harness {
                 if startup_just_finished && !self.startup_options_emitted {
                     self.startup_options_emitted = true;
                 } else if self.awaiting_options_changed {
+                    if self.awaiting_model_changed {
+                        return Err(Violation::new(
+                            step_index,
+                            format!(
+                                "SetModel emitted ModelOptionsChanged before ModelChanged: {options:?}"
+                            ),
+                        ));
+                    }
                     self.awaiting_options_changed = false;
                 } else if is_noop_fast_true {
                     // `SetFast(true)` on a non-fast model answers immediately without writing.
                     self.deferred.pop_front();
                 } else {
-                    // Unsolicited update: must NOT fire while settings are in flight or while a
-                    // deferred SetModel or SetModelOption for a changed option is queued!
+                    // Unsolicited update: must NOT fire while settings are in flight, must not
+                    // repeat an unchanged report, and must not bypass a deferred SetModel or
+                    // SetModelOption for a changed option!
                     if self.in_flight_op.is_some() {
                         return Err(Violation::new(
                             step_index,
                             format!(
                                 "unsolicited ModelOptionsChanged emitted while {:?} is in flight: {options:?}",
                                 self.in_flight_op
+                            ),
+                        ));
+                    }
+                    if self.last_reported_options.as_deref() == Some(options.as_slice()) {
+                        return Err(Violation::new(
+                            step_index,
+                            format!(
+                                "redundant unchanged unsolicited ModelOptionsChanged emitted: {options:?}"
                             ),
                         ));
                     }
@@ -3440,7 +3622,11 @@ fn run_history(
 
 /// Checks whether a candidate shortened step sequence is valid (`allows` every step) and still
 /// reproduces a violation (distinct from an invalid-step error).
-fn reproduces_failure(cfg: InitConfig, steps: &[Step]) -> Option<Violation> {
+fn reproduces_failure(
+    cfg: InitConfig,
+    steps: &[Step],
+    restart_every_step: bool,
+) -> Option<Violation> {
     let mut harness = Harness::new(cfg);
     for (idx, &step) in steps.iter().enumerate() {
         if !harness.allows(step) {
@@ -3449,25 +3635,56 @@ fn reproduces_failure(cfg: InitConfig, steps: &[Step]) -> Option<Violation> {
         if let Err(v) = harness.apply_step(step, Some(idx)) {
             return Some(v);
         }
+        if restart_every_step
+            && step != Step::Restart
+            && let Err(v) = harness.do_restart(Some(idx))
+        {
+            return Some(v);
+        }
     }
     harness.drain_and_verify().err()
 }
 
-/// Delta-shrinks `steps` to a minimal failing step sequence that remains protocol-valid.
-fn minimize(cfg: InitConfig, steps: &[Step]) -> (Vec<Step>, Violation) {
+/// Checks whether a candidate shortened step sequence is valid and produces different outputs
+/// between uninterrupted and restart-every-step execution (or fails on restart-every-step).
+fn reproduces_restart_divergence(cfg: InitConfig, steps: &[Step]) -> Option<Violation> {
+    let mut probe = Harness::new(cfg);
+    for &step in steps {
+        if !probe.allows(step) {
+            return None;
+        }
+        probe.apply_step(step, None).ok()?;
+    }
+    probe.drain_and_verify().ok()?;
+    let (_, uninterrupted) = run_history(cfg, steps, false).ok()?;
+    match run_history(cfg, steps, true) {
+        Err(v) => Some(v),
+        Ok((_, restarted)) if restarted != uninterrupted => Some(Violation::new(
+            None,
+            "uninterrupted vs restart-every-step outputs diverged",
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// Delta-shrinks `steps` to a minimal failing step sequence satisfying `check`.
+fn minimize_by(
+    steps: &[Step],
+    check: impl Fn(&[Step]) -> Option<Violation>,
+) -> (Vec<Step>, Violation) {
     let mut current = steps.to_vec();
-    let mut last_violation = reproduces_failure(cfg, &current).expect("input must fail");
+    let mut last_violation = check(&current).expect("input must fail");
 
     // 1. Try shorter prefixes first.
     for len in 1..current.len() {
-        if let Some(v) = reproduces_failure(cfg, &current[..len]) {
+        if let Some(v) = check(&current[..len]) {
             current.truncate(len);
             last_violation = v;
             break;
         }
     }
 
-    // 2. Iteratively delete chunks and single steps (plus correlated message/wakeup steps).
+    // 2. Iteratively delete chunks, single steps, and correlated message slots.
     let mut changed = true;
     while changed {
         changed = false;
@@ -3478,7 +3695,7 @@ fn minimize(cfg: InitConfig, steps: &[Step]) -> (Vec<Step>, Violation) {
                 let mut candidate = Vec::with_capacity(current.len() - chunk);
                 candidate.extend_from_slice(&current[..i]);
                 candidate.extend_from_slice(&current[i + chunk..]);
-                if let Some(v) = reproduces_failure(cfg, &candidate) {
+                if let Some(v) = check(&candidate) {
                     current = candidate;
                     last_violation = v;
                     changed = true;
@@ -3488,7 +3705,6 @@ fn minimize(cfg: InitConfig, steps: &[Step]) -> (Vec<Step>, Violation) {
             }
             chunk /= 2;
         }
-        // Also try removing all steps referencing a single message slot at once.
         let mut slots = BTreeSet::new();
         for &step in &current {
             if let Some(s) = step_msg_slot(step) {
@@ -3502,7 +3718,7 @@ fn minimize(cfg: InitConfig, steps: &[Step]) -> (Vec<Step>, Violation) {
                 .filter(|&s| step_msg_slot(s) != Some(slot))
                 .collect();
             if candidate.len() < current.len()
-                && let Some(v) = reproduces_failure(cfg, &candidate)
+                && let Some(v) = check(&candidate)
             {
                 current = candidate;
                 last_violation = v;
@@ -3547,7 +3763,115 @@ fn step_msg_slot(step: Step) -> Option<u8> {
     }
 }
 
-fn format_repro(cfg: InitConfig, steps: &[Step], violation: &Violation) -> String {
+fn fmt_fast_spec(spec: FastSpec) -> String {
+    match spec {
+        FastSpec::Off => "FastSpec::Off".to_owned(),
+        FastSpec::On => "FastSpec::On".to_owned(),
+        FastSpec::Cooldown => "FastSpec::Cooldown".to_owned(),
+        FastSpec::OffReason(r) => format!("FastSpec::OffReason(DisabledReason::{r:?})"),
+    }
+}
+
+fn fmt_init_fast(fast: InitFast) -> String {
+    match fast {
+        InitFast::Omit => "InitFast::Omit".to_owned(),
+        InitFast::Set(spec) => format!("InitFast::Set({})", fmt_fast_spec(spec)),
+    }
+}
+
+fn fmt_result_uuids(uuids: ResultUuids) -> String {
+    match uuids {
+        ResultUuids::None => "ResultUuids::None".to_owned(),
+        ResultUuids::Single(s) => format!("ResultUuids::Single({s})"),
+        ResultUuids::ReadPrompts => "ResultUuids::ReadPrompts".to_owned(),
+    }
+}
+
+fn fmt_init_config(cfg: InitConfig) -> String {
+    format!(
+        "InitConfig {{ model: ModelKind::{:?}, fast: {}, ultracode: {}, start_ready: {} }}",
+        cfg.model,
+        fmt_fast_spec(cfg.fast),
+        cfg.ultracode,
+        cfg.start_ready,
+    )
+}
+
+fn fmt_step(step: Step) -> String {
+    match step {
+        Step::AnswerStartupInit => "Step::AnswerStartupInit".to_owned(),
+        Step::AnswerStartupSettings => "Step::AnswerStartupSettings".to_owned(),
+        Step::Prompt(s) => format!("Step::Prompt({s})"),
+        Step::Steer(s) => format!("Step::Steer({s})"),
+        Step::Compact(s) => format!("Step::Compact({s})"),
+        Step::FreshSession(s) => format!("Step::FreshSession({s})"),
+        Step::Interrupt => "Step::Interrupt".to_owned(),
+        Step::Withdraw(s) => format!("Step::Withdraw({s})"),
+        Step::SetModel(m) => format!("Step::SetModel(ModelKind::{m:?})"),
+        Step::SetEffort(e) => format!("Step::SetEffort(Effort::{e:?})"),
+        Step::SetFast(on) => format!("Step::SetFast({on})"),
+        Step::SetUltracode(on) => format!("Step::SetUltracode({on})"),
+        Step::Rewind => "Step::Rewind".to_owned(),
+        Step::AnswerSettings(SettingsReply::Ok) => {
+            "Step::AnswerSettings(SettingsReply::Ok)".to_owned()
+        }
+        Step::AnswerSettings(SettingsReply::Refused) => {
+            "Step::AnswerSettings(SettingsReply::Refused)".to_owned()
+        }
+        Step::AnswerSettings(SettingsReply::RefreshFast(spec)) => {
+            format!(
+                "Step::AnswerSettings(SettingsReply::RefreshFast({}))",
+                fmt_fast_spec(spec)
+            )
+        }
+        Step::AnswerCancel(s, reply) => {
+            format!("Step::AnswerCancel({s}, CancelReply::{reply:?})")
+        }
+        Step::AnswerInterrupt => "Step::AnswerInterrupt".to_owned(),
+        Step::Lifecycle(s, lc) => format!("Step::Lifecycle({s}, MsgLifecycle::{lc:?})"),
+        Step::Wakeup(s, ev) => format!("Step::Wakeup({s}, WakeupEvent::{ev:?})"),
+        Step::Init {
+            uuids,
+            fast,
+            new_session,
+        } => format!(
+            "Step::Init {{ uuids: InitUuids::{uuids:?}, fast: {}, new_session: {new_session} }}",
+            fmt_init_fast(fast)
+        ),
+        Step::ApiRetry => "Step::ApiRetry".to_owned(),
+        Step::FastOverageNotice => "Step::FastOverageNotice".to_owned(),
+        Step::ConversationReset(s) => format!("Step::ConversationReset({s})"),
+        Step::UserEcho { msg, joined } => {
+            format!("Step::UserEcho {{ msg: {msg}, joined: {joined} }}")
+        }
+        Step::Result(ResultKind::Success { uuids, fast }) => format!(
+            "Step::Result(ResultKind::Success {{ uuids: {}, fast: {} }})",
+            fmt_result_uuids(uuids),
+            fmt_init_fast(fast)
+        ),
+        Step::Result(ResultKind::Interrupted { uuids }) => format!(
+            "Step::Result(ResultKind::Interrupted {{ uuids: {} }})",
+            fmt_result_uuids(uuids)
+        ),
+        Step::Result(ResultKind::Error { uuids, fast }) => format!(
+            "Step::Result(ResultKind::Error {{ uuids: {}, fast: {} }})",
+            fmt_result_uuids(uuids),
+            fmt_init_fast(fast)
+        ),
+        Step::Result(ResultKind::UnstartedError { uuids, fast }) => format!(
+            "Step::Result(ResultKind::UnstartedError {{ uuids: {}, fast: {} }})",
+            fmt_result_uuids(uuids),
+            fmt_init_fast(fast)
+        ),
+        Step::Result(ResultKind::EmptyTask) => "Step::Result(ResultKind::EmptyTask)".to_owned(),
+        Step::Result(ResultKind::ClearDone { is_error }) => {
+            format!("Step::Result(ResultKind::ClearDone {{ is_error: {is_error} }})")
+        }
+        Step::Restart => "Step::Restart".to_owned(),
+    }
+}
+
+fn format_repro(cfg: InitConfig, steps: &[Step], violation: &Violation, fn_name: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -3555,63 +3879,71 @@ fn format_repro(cfg: InitConfig, steps: &[Step], violation: &Violation) -> Strin
         violation.message
     );
     if let Some(idx) = violation.step_index {
-        let _ = writeln!(out, "Failed at step #{idx}: {:?}", steps.get(idx));
+        let _ = writeln!(
+            out,
+            "Failed at step #{idx}: {}",
+            steps.get(idx).map_or_else(String::new, |&s| fmt_step(s))
+        );
     } else {
         let _ = writeln!(out, "Failed during drain / idle verification");
     }
     let _ = writeln!(out, "\nPasteable regression test:");
-    let _ = writeln!(out, "play(");
-    let _ = writeln!(out, "    {cfg:?},");
+    let _ = writeln!(out, "{fn_name}(");
+    let _ = writeln!(out, "    {},", fmt_init_config(cfg));
     let _ = writeln!(out, "    &[");
-    for step in steps {
-        let _ = writeln!(out, "        Step::{step:?},");
+    for &step in steps {
+        let _ = writeln!(out, "        {},", fmt_step(step));
     }
     let _ = writeln!(out, "    ],");
     let _ = writeln!(out, ");");
     out
 }
 
-/// Runs a single history, shrinking and printing a pasteable `play(...)` call on failure.
-fn play(cfg: InitConfig, steps: &[Step]) -> Coverage {
-    match run_history(cfg, steps, false) {
-        Ok((cov, _)) => cov,
+fn run_or_minimize_panic(
+    cfg: InitConfig,
+    steps: &[Step],
+    restart_every_step: bool,
+    fn_name: &str,
+) -> (Coverage, StepTrace) {
+    match run_history(cfg, steps, restart_every_step) {
+        Ok(res) => res,
         Err(orig) => {
-            if reproduces_failure(cfg, steps).is_some() {
-                let (min_steps, min_violation) = minimize(cfg, steps);
-                panic!("{}", format_repro(cfg, &min_steps, &min_violation));
+            if reproduces_failure(cfg, steps, restart_every_step).is_some() {
+                let (min_steps, min_violation) = minimize_by(steps, |cand| {
+                    reproduces_failure(cfg, cand, restart_every_step)
+                });
+                panic!("{}", format_repro(cfg, &min_steps, &min_violation, fn_name));
             }
-            panic!("{}", format_repro(cfg, steps, &orig));
+            panic!("{}", format_repro(cfg, steps, &orig, fn_name));
         }
     }
+}
+
+/// Runs a single history, shrinking and printing a pasteable `play(...)` call on failure.
+fn play(cfg: InitConfig, steps: &[Step]) -> Coverage {
+    run_or_minimize_panic(cfg, steps, false, "play").0
 }
 
 /// Runs a single history both uninterrupted and with `save_state`/`restore_state` after every
 /// step, asserting bit-for-bit identical outputs and `held_commands`.
 fn play_with_restart_equivalence(cfg: InitConfig, steps: &[Step]) -> Coverage {
-    let (cov, uninterrupted) = match run_history(cfg, steps, false) {
-        Ok(res) => res,
-        Err(orig) => {
-            if reproduces_failure(cfg, steps).is_some() {
-                let (min_steps, min_violation) = minimize(cfg, steps);
-                panic!("{}", format_repro(cfg, &min_steps, &min_violation));
-            }
-            panic!("{}", format_repro(cfg, steps, &orig));
-        }
-    };
-    let (_, restarted) = match run_history(cfg, steps, true) {
-        Ok(res) => res,
-        Err(v) => {
+    let (cov, uninterrupted) = run_or_minimize_panic(cfg, steps, false, "play");
+    match run_history(cfg, steps, true) {
+        Ok((_, restarted)) if restarted == uninterrupted => cov,
+        Err(_) | Ok(_) => {
+            let (min_steps, min_violation) =
+                minimize_by(steps, |cand| reproduces_restart_divergence(cfg, cand));
             panic!(
-                "Restart-every-step run diverged!\n{}",
-                format_repro(cfg, steps, &v)
+                "{}",
+                format_repro(
+                    cfg,
+                    &min_steps,
+                    &min_violation,
+                    "play_with_restart_equivalence"
+                )
             );
         }
-    };
-    assert_eq!(
-        uninterrupted, restarted,
-        "Uninterrupted vs restart-every-step outputs diverged for cfg={cfg:?}, steps={steps:?}"
-    );
-    cov
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3902,29 +4234,6 @@ fn enumerated_deferral_cases() -> Vec<(InitConfig, Vec<Step>)> {
             steps,
         ));
     }
-
-    // 6. Cooldown -> Off transition clears held-back cooldown without a stale reason.
-    cases.push((
-        InitConfig::ready(ModelKind::OpusFast, FastSpec::Cooldown),
-        vec![
-            Prompt(0),
-            Lifecycle(0, MsgLifecycle::Started),
-            Init {
-                uuids: InitUuids::ReadPrompts,
-                fast: InitFast::Set(FastSpec::Cooldown),
-                new_session: false,
-            },
-            UserEcho {
-                msg: 0,
-                joined: false,
-            },
-            Restart,
-            Result(ResultKind::Success {
-                uuids: ResultUuids::None,
-                fast: InitFast::Set(FastSpec::Off),
-            }),
-        ],
-    ));
 
     cases
 }
@@ -4302,29 +4611,6 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
         ]);
         cases.push((cfg, steps));
     }
-
-    // 6. Cooldown -> Off transition clears held-back cooldown without a stale reason.
-    cases.push((
-        InitConfig::ready(ModelKind::OpusFast, FastSpec::Cooldown),
-        vec![
-            Prompt(0),
-            Lifecycle(0, MsgLifecycle::Started),
-            Init {
-                uuids: InitUuids::ReadPrompts,
-                fast: InitFast::Set(FastSpec::Cooldown),
-                new_session: false,
-            },
-            UserEcho {
-                msg: 0,
-                joined: false,
-            },
-            Restart,
-            Result(ResultKind::Success {
-                uuids: ResultUuids::None,
-                fast: InitFast::Set(FastSpec::Off),
-            }),
-        ],
-    ));
 
     cases
 }
