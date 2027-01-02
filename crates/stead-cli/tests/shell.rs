@@ -1450,13 +1450,22 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     let mut driver = open(&steady);
     driver.key(alt('5'));
     press(&mut driver, "Half a");
-    // Alphabetically: blog, then stead.
+    // Picker order: All Projects, blog, then stead.
+    driver.key(alt('L'));
+    assert_shows(&driver, "All Projects ▾");
+    assert!(bottom_bar(&driver).contains("Switched to All Projects"));
+    assert_eq!(
+        driver.app().remembered().last_project,
+        Some(ProjectKey::All)
+    );
     driver.key(alt('L'));
     assert_open(&driver, "blog / Post the news");
     assert!(bottom_bar(&driver).contains("Switched to blog"));
     assert_eq!(driver.app().remembered().last_project, Some(one("blog")));
-    // From the sidebar, back to the View last used there.
+    // From the sidebar, back through All Projects to the View last used in stead.
     focus_sidebar(&mut driver);
+    driver.key(alt('H'));
+    assert_shows(&driver, "All Projects ▾");
     driver.key(alt('H'));
     assert_open(&driver, "stead / Harden CI");
     assert_shows(&driver, "› Half a ");
@@ -1464,11 +1473,15 @@ fn the_project_keys_step_through_the_projects_from_any_region() {
     driver.key(KeyCode::Esc);
     driver.key(KeyCode::Esc);
     prefixed(&mut driver, ')');
+    assert_shows(&driver, "All Projects ▾");
+    prefixed(&mut driver, ')');
     assert_open(&driver, "blog / Post the news");
+    prefixed(&mut driver, '(');
+    assert_shows(&driver, "All Projects ▾");
     prefixed(&mut driver, '(');
     assert_open(&driver, "stead / Harden CI");
 
-    // Inactive Projects come after active ones (blog, stead, empty) and open a new Draft.
+    // Inactive Projects come after active ones (All Projects, blog, stead, empty) and open a new Draft.
     add_project(&steady, "empty");
     driver.wait_for(is_index_change);
     driver.key(alt('L'));
@@ -1484,9 +1497,12 @@ fn a_thread_created_after_a_switch_of_project_stays_in_its_own() {
     let mut driver = open(&steady);
     driver.key(alt('n'));
     driver.key(alt('L'));
+    assert_shows(&driver, "All Projects ▾");
+    driver.key(alt('L'));
     driver.wait_for(is_response);
     assert_open(&driver, "blog / Post the news");
     assert_hides(&driver, DRAFT);
+    driver.key(alt('H'));
     driver.key(alt('H'));
     assert!(row_of(&driver, "New thread").contains("New thread"));
 }

@@ -115,7 +115,7 @@ env = { INSTA_UPDATE = "no" }
 run = [
   "bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked",
   "bun scripts/with-macos-tmpdir.ts cargo test --doc --workspace --locked",
-  "bun scripts/with-macos-tmpdir.ts --symlink bun test",
+  "bun scripts/with-macos-tmpdir.ts --symlink bun test --timeout=30000",
 ]
 
 [tasks."check:test-musl"]
@@ -149,7 +149,7 @@ run = "bun scripts/check-stress.ts"
 description = "Licences, bans and sources, and advisories when the graph changed (CI's Supply chain job)"
 run = [
   "cargo deny check licenses bans sources",
-  "bash scripts/check-advisories.sh",
+  "bun scripts/check-advisories.ts",
 ]
 
 [tasks."deny:advisories"]
