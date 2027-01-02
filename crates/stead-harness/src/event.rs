@@ -798,7 +798,8 @@ pub enum EventKind {
     ///
     /// - the first one, before the first Turn, from a Harness whose adapter
     ///   [declares](crate::adapter::Adapter::model_options) a speed. From any Harness, it comes before
-    ///   the answer to the first `SetModel` or `SetEffort`;
+    ///   the answer to the first `SetModel` or `SetEffort`, unless the adapter learns only from such
+    ///   an answer that there are options: then it comes right after that `ModelChanged`;
     /// - from a Harness that has made one, another right after each `ModelChanged` that answers a
     ///   change of model (also when that was refused), and right after an unsolicited `ModelChanged`
     ///   (no `SetModel` or `SetEffort` unanswered) that names another model than the last

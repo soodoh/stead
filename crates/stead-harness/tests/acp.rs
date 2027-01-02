@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use stead_harness::acp::AcpAdapter;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
+use stead_harness::agy::AgyAdapter;
 use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
@@ -7668,4 +7669,152 @@ fn a_model_switch_is_told_when_the_last_change_of_an_option_needs_no_request() {
             "options deep=true",
         ]
     );
+}
+
+/// A model without speeds, then one with Codex's, which the agent remembers as `fast`.
+fn without_speed() -> Value {
+    json!([model_option_list("small")])
+}
+
+fn with_speed(current: &str) -> Value {
+    json!([model_option_list("big"), codex_speed(current)])
+}
+
+/// Answers the change of model, which brings the speed on, and then the set-back that Steady asks
+/// for. The message goes last.
+fn check_speed_is_set_back_first(adapter: &mut AcpAdapter, change: &Drained) {
+    assert_eq!(written_methods(change), ["model=\"big\""]);
+    let mut adapter_after = round_trip(adapter);
+    let answered = answer_options(&mut adapter_after, change, &with_speed("fast"));
+    assert!(answered.writes.is_empty(), "{:?}", answered.writes);
+    let set_back = take(&mut adapter_after, set_option("c-off", "fast-mode", "off"));
+    assert_eq!(written_methods(&set_back), ["fast-mode=\"off\""]);
+    let done = answer_options(&mut adapter_after, &set_back, &with_speed("off"));
+    assert_eq!(written_methods(&done), ["session/prompt"]);
+}
+
+#[test]
+fn an_opening_message_waits_for_a_model_that_brings_the_first_speed() {
+    let opening = vec![set_model("c-model", "big"), message_of("c-go")];
+    let (mut adapter, opened) = opened_with(&without_speed(), opening);
+    check_speed_is_set_back_first(&mut adapter, &opened);
+}
+
+#[test]
+fn a_message_waits_for_a_model_that_brings_the_first_speed_in_a_running_session() {
+    let (mut adapter, _) = opened_with(&without_speed(), Vec::new());
+    let change = take(&mut adapter, set_model("c-model", "big"));
+    assert!(take(&mut adapter, message_of("c-go")).writes.is_empty());
+    check_speed_is_set_back_first(&mut adapter, &change);
+}
+
+#[test]
+fn without_model_options_a_message_goes_right_after_the_answer_for_the_model() {
+    // Made, and refused.
+    for is_made in [true, false] {
+        let (mut adapter, _) = opened_with(&without_speed(), Vec::new());
+        let change = take(&mut adapter, set_model("c-model", "big"));
+        assert!(take(&mut adapter, message_of("c-go")).writes.is_empty());
+        let answered = if is_made {
+            let list = json!([model_option_list("big")]);
+            answer_options(&mut adapter, &change, &list)
+        } else {
+            refuse(&mut adapter, &change)
+        };
+        assert_eq!(written_methods(&answered), ["session/prompt"]);
+        assert_eq!(
+            reports(&answered.events),
+            Vec::<Vec<ReportedModelOption>>::new()
+        );
+    }
+
+    // An agent that offers no choice of models has nothing to answer.
+    let opening = vec![set_model("c-model", "big"), message_of("c-go")];
+    let (_, opened) = opened_with(&json!([]), opening);
+    assert_eq!(written_methods(&opened), ["session/prompt"]);
+}
+
+#[test]
+fn an_interrupt_takes_back_a_message_that_waits_for_the_model() {
+    let (mut adapter, _) = opened_with(&without_speed(), Vec::new());
+    let change = take(&mut adapter, set_model("c-model", "big"));
+    adapter.handle_command(message_of("c-go"));
+    let stopped = take(&mut adapter, Command::interrupt(CommandId::new("stop")));
+    assert_eq!(written_methods(&stopped), ["session/cancel"]);
+    assert_eq!(
+        stopped.events.last(),
+        Some(&turn_finished(TurnOutcome::Interrupted))
+    );
+    let answered = answer_options(&mut adapter, &change, &with_speed("off"));
+    assert!(answered.writes.is_empty(), "{:?}", answered.writes);
+}
+
+#[test]
+fn a_speed_that_was_kept_holds_nothing_when_an_effort_answer_names_another_model() {
+    let list = |model: &str, effort: &str| {
+        json!([
+            model_option_list(model),
+            effort_option_list(effort),
+            codex_speed("fast"),
+        ])
+    };
+    let (mut adapter, _) = opened_with(&list("big", "low"), Vec::new());
+    let set_back = take(&mut adapter, set_option("c-off", "fast-mode", "off"));
+    refuse(&mut adapter, &set_back);
+    let change = take(&mut adapter, set_effort("c-effort", "high"));
+    answer_options(&mut adapter, &change, &list("small", "high"));
+    let sent = take(&mut adapter, message_of("c-go"));
+    assert_eq!(written_methods(&sent), ["session/prompt"]);
+}
+
+#[test]
+fn a_refused_faster_speed_that_another_option_turns_on_holds_the_message() {
+    let list = |fast: &str, deep: bool| {
+        json!([
+            codex_speed(fast),
+            config_option("deep", Some("model_config"), &boolean(deep)),
+        ])
+    };
+    let opening = vec![
+        set_option("c-fast", "fast-mode", "fast"),
+        set_option("c-deep", "deep", "true"),
+        message_of("c-go"),
+    ];
+    let (mut adapter, opened) = opened_with(&list("off", false), opening);
+    let refused = refuse(&mut adapter, &opened);
+    assert_eq!(written_methods(&refused), ["deep=true"]);
+    let answered = answer_options(&mut adapter, &refused, &list("fast", true));
+    assert!(answered.writes.is_empty(), "{:?}", answered.writes);
+}
+
+#[test]
+fn an_agy_message_does_not_wait_for_the_model() {
+    let mut agy = AgyAdapter::new("/work", new_session()).unwrap();
+    let answer = |agy: &mut AgyAdapter, result: &Value| {
+        let written = agy
+            .drain_outputs()
+            .into_iter()
+            .find_map(|output| match output {
+                AdapterOutput::WriteBytes(write) => {
+                    serde_json::from_slice::<Value>(&write.bytes).ok()
+                }
+                _ => None,
+            });
+        let line = json!({"jsonrpc": "2.0", "id": written.unwrap()["id"], "result": result});
+        agy.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+    };
+    answer(&mut agy, &v1_agent());
+    let options = json!([{
+        "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": "small", "options": [{"value": "big", "name": "Big"}],
+    }]);
+    answer(
+        &mut agy,
+        &json!({"sessionId": "sess-1", "configOptions": options}),
+    );
+    agy.drain_outputs();
+
+    agy.handle_command(set_model("c-model", "big"));
+    agy.handle_command(message_of("c-go"));
+    assert!(agy.held_commands().is_empty());
 }

@@ -34,6 +34,9 @@
 //! [model options](crate::model_option). Their changes are sent one at a time, after those of the
 //! model and effort, and messages wait for the answers.
 //!
+//! A generic agent's messages also wait for the answer to a change of model, before it offered any
+//! option too, since the new model can bring a speed that the agent remembered.
+//!
 //! An agent can remember a faster speed and turn it on by itself. A message waits while a speed
 //! is other than standard that no command asked for, until Steady has asked for the one it wants.
 //! One that the agent stays at when asked for standard holds nothing.
@@ -1240,6 +1243,7 @@ impl AcpAdapter {
     }
 
     fn handle_option_answer(&mut self, option: String, result: Result<Value, Error>, raw: Value) {
+        let is_refused = result.is_err();
         match result {
             Ok(answer) => match self.protocol.options(&answer) {
                 Ok(options) => self.take_config(options, false),
@@ -1251,7 +1255,7 @@ impl AcpAdapter {
                 self.emit(Event::new(EventKind::ModelOptionRefused { option }));
             }
         }
-        self.options.answered();
+        self.options.answered(is_refused);
         let report = self.options.answer_report(&option);
         self.emit_options(report);
         self.report_config();
@@ -1303,12 +1307,22 @@ impl AcpAdapter {
         }
     }
 
+    /// Whether the agent is driven by the rules of generic ACP alone, and was from the start.
+    fn is_generic(&self) -> bool {
+        self.flavor == Flavor::Generic && !self.fell_back_from_agy
+    }
+
+    /// Whether a message has to wait for the model or its options to be settled.
+    fn holds_for_settings(&self) -> bool {
+        self.options.holds_messages(self.is_generic())
+    }
+
     /// Whether this adapter emits `EventKind::ModelsChanged` from live sessions.
     ///
     /// Generic ACP agents supply their model list only through open sessions; `agy` uses
     /// `agy models` (`ProbeKind::Models`) instead.
     fn reports_models(&self) -> bool {
-        self.flavor == Flavor::Generic && !self.fell_back_from_agy
+        self.is_generic()
     }
 
     /// Reports what is set now, if that changed, or if a command is owed an answer. If plan mode
@@ -1336,8 +1350,12 @@ impl AcpAdapter {
                 let before = self.config.reported_model().map(str::to_owned);
                 let change = self.config.model_changed();
                 self.emit(Event::new(change));
-                // Steady forgets which speeds it gave up on once it is told of another model.
-                if self.config.reported_model() != before.as_deref() {
+                // Steady forgets which speeds it gave up on once it is told of another model, and
+                // asks again with the next report. No report follows an effort that changes no
+                // option, so nothing would have it ask.
+                if self.config.reported_model() != before.as_deref()
+                    && (setting == Setting::Model || self.options.has_unreported_change())
+                {
                     self.options.model_switched();
                 }
                 if setting == Setting::Model {
@@ -1750,7 +1768,7 @@ impl AcpAdapter {
         let can_add = self.flavor == Flavor::Agy && !self.interrupted;
         rewinding
             || (self.protocol == Protocol::V1 && self.owes_answer() && !can_add)
-            || self.options.holds_messages()
+            || self.holds_for_settings()
     }
 
     /// Whether the agent has a prompt that it hasn't answered. A Turn that agy started by itself
@@ -1777,10 +1795,10 @@ impl AcpAdapter {
         self.take_command(command);
     }
 
-    /// Gives up the messages that wait for the model options, which the agent never had, because
-    /// the user stopped what they were to start.
-    fn drop_messages_held_for_options(&mut self) {
-        if !self.options.holds_messages() || self.turn_active || self.owes_answer() {
+    /// Gives up the messages that wait for the model or its options, which the agent never had,
+    /// because the user stopped what they were to start.
+    fn drop_messages_held_for_settings(&mut self) {
+        if !self.holds_for_settings() || self.turn_active || self.owes_answer() {
             return;
         }
         for command in std::mem::take(&mut self.waiting) {
@@ -1833,10 +1851,10 @@ impl AcpAdapter {
                 self.prompt(command_id, content);
             }
             // It leaves the messages that still wait: the agent has never had them, so they are no
-            // part of what is interrupted. Those held for the model options are the exception, as
-            // they would go out once these are set.
+            // part of what is interrupted. Those held for the model or its options are the
+            // exception, as they would go out once these are set.
             CommandBody::Interrupt => {
-                self.drop_messages_held_for_options();
+                self.drop_messages_held_for_settings();
                 self.interrupted = self.turn_active || !self.in_flight.is_empty();
                 self.cancel(command_id, &session_id);
                 self.withdraw_from(&None);

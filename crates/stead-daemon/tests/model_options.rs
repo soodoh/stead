@@ -1860,3 +1860,36 @@ fn a_chosen_option_that_an_acp_agent_does_not_offer_is_removed() {
     check_notices(&thread, &[&["`fast`"]]);
     assert_eq!(chosen(&thread.thread()), json!({}));
 }
+
+#[test]
+fn a_speed_that_the_first_model_with_one_brings_is_set_back_before_the_message() {
+    let home = Home::new();
+    // Only `big` has a speed, which the agent remembers as on.
+    let scenario =
+        acp_agent(Vec::new(), &["One", "Two"]).with_model_options("big", vec![fast().at(true)]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+
+    // The model is chosen at launch.
+    let mut chosen_first = on_profile("agent", []);
+    chosen_first.model = Some("big".to_owned());
+    let thread = new_thread(&home, chosen_first);
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    assert_eq!(acp_received(&home), [r#"model="big""#, "fast=false", "Go"]);
+    check_notices(&thread, &[&["`fast`", "at on", "back to off"]]);
+
+    // It is chosen while the process runs.
+    let sent = acp_received(&home).len();
+    let thread = new_thread(&home, on_profile("agent", []));
+    thread.send("First");
+    thread.wait_for_turns(1);
+    thread.set(on_model("big"));
+    thread.send("Back");
+    thread.wait_for_turns(2);
+    assert_eq!(
+        acp_received(&home)[sent..],
+        ["First", r#"model="big""#, "fast=false", "Back"]
+    );
+    check_notices(&thread, &[&["`fast`", "at on", "back to off"]]);
+}

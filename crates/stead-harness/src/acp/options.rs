@@ -170,7 +170,7 @@ impl ModelOptions {
 
     /// Records that the agent has answered the change it has, once what the answer lists is
     /// [taken](Self::take).
-    pub(super) fn answered(&mut self) {
+    pub(super) fn answered(&mut self, is_refused: bool) {
         let Some((id, value)) = self.sent.take() else {
             return;
         };
@@ -178,6 +178,10 @@ impl ModelOptions {
             return;
         };
         let standard = now.option.standard();
+        // The Thread goes back from a faster speed that was refused, so nobody has chosen it.
+        if is_refused && value != standard {
+            self.asked.remove(&id);
+        }
         if value == standard && now.value != standard {
             self.kept.insert(id, now.value.clone());
         }
@@ -196,10 +200,18 @@ impl ModelOptions {
     }
 
     /// Whether a message has to wait, because the options that it would run with aren't settled.
-    pub(super) fn holds_messages(&self) -> bool {
+    ///
+    /// A generic agent's new model can bring a speed that the agent remembered, even if it never
+    /// offered an option before, so such a message waits for the answer for every change of model.
+    pub(super) fn holds_messages(&self, is_generic: bool) -> bool {
         self.awaits_option()
-            || (self.is_reporting() && self.awaits_set_model())
+            || ((is_generic || self.is_reporting()) && self.awaits_set_model())
             || self.has_unasked_speed()
+    }
+
+    /// Whether what is offered isn't what was reported last.
+    pub(super) fn has_unreported_change(&self) -> bool {
+        self.reported.as_ref() != Some(&self.offered)
     }
 
     /// Records that another model is in force, whose speed Steady asks about again.
