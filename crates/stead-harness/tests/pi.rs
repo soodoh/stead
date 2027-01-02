@@ -193,6 +193,72 @@ fn headless_launch_passes_stead_instructions_and_keeps_profile_append_system_pro
 }
 
 #[test]
+fn headless_launch_passes_approve_or_no_approve_for_new_resumed_and_forked_sessions() {
+    let sessions = [
+        new_session(),
+        HeadlessSession::Resume {
+            session_id: NativeSessionId::new(SESSION),
+        },
+        HeadlessSession::Fork {
+            parent_session_id: NativeSessionId::new("parent"),
+            at: Some(Anchor::pi_entry_id("e5")),
+            session_id: Some(NativeSessionId::new(SESSION)),
+        },
+    ];
+
+    for session in sessions {
+        // Without a project_trust decision, neither flag is passed.
+        let undecided = PiAdapter::new(session.clone())
+            .headless_launch_spec(&request(session.clone()))
+            .unwrap();
+        assert!(
+            !undecided
+                .args
+                .iter()
+                .any(|arg| arg == "--approve" || arg == "--no-approve"),
+            "{session:?}: {:?}",
+            undecided.args
+        );
+
+        // Trusted passes --approve after profile extra_args so it overrides any profile flag.
+        let mut trusted_req = request(session.clone()).with_project_trust(true);
+        trusted_req.profile.extra_args = vec!["--no-approve".to_owned()];
+        let trusted = PiAdapter::new(session.clone())
+            .headless_launch_spec(&trusted_req)
+            .unwrap();
+        let profile_pos = trusted
+            .args
+            .iter()
+            .position(|arg| arg == "--no-approve")
+            .unwrap();
+        let approve_pos = trusted
+            .args
+            .iter()
+            .position(|arg| arg == "--approve")
+            .expect("expected --approve");
+        assert!(approve_pos > profile_pos, "{:?}", trusted.args);
+
+        // Untrusted passes --no-approve after profile extra_args so it overrides any profile flag.
+        let mut untrusted_req = request(session.clone()).with_project_trust(false);
+        untrusted_req.profile.extra_args = vec!["--approve".to_owned()];
+        let untrusted = PiAdapter::new(session.clone())
+            .headless_launch_spec(&untrusted_req)
+            .unwrap();
+        let profile_pos = untrusted
+            .args
+            .iter()
+            .position(|arg| arg == "--approve")
+            .unwrap();
+        let no_approve_pos = untrusted
+            .args
+            .iter()
+            .position(|arg| arg == "--no-approve")
+            .expect("expected --no-approve");
+        assert!(no_approve_pos > profile_pos, "{:?}", untrusted.args);
+    }
+}
+
+#[test]
 fn a_launch_needs_steadys_state_directory_and_the_adapters_own_session() {
     let adapter = PiAdapter::new(new_session());
     let mut no_state_dir = request(new_session());

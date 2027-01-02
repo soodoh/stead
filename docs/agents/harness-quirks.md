@@ -232,6 +232,7 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Compaction:** an `abort` cancels a compaction, and `compaction_end` still comes. **[docs]** 1.10.0
 - **Fast mode:** `before_provider_request` doesn't run for compaction or branch summaries. **[docs]** 1.11.0
 - **Fast mode:** pi's cost ignores Anthropic's `usage.speed`. **[docs]** 1.11.0
+- **Project trust:** pi gates `.pi/settings.json`, `.pi/mcp.json`, `.pi/extensions`, `.pi/skills`, `.pi/prompts`, `.pi/themes`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` directly in `cwd` (not a bare `.pi/` directory or ancestor `.pi/`), and `.agents/skills` in `cwd` or any ancestor other than the user's `~/.agents/skills`. Decisions live in `<agentDir>/trust.json` (UTF-8 JSON object mapping canonical directory paths to `true | false | null`, where nearest ancestor wins and `null` falls through; leading BOM stripped). In `--mode rpc`, `hasUI` is false so pi cannot prompt and silently skips project resources when undecided. `--approve` (`-a`) and `--no-approve` (`-na`) override extensions, `trust.json`, and `defaultProjectTrust`; flags are parsed left-to-right so the last one wins. **[docs]** 1.10.0 and 1.11.0 (`docs/security.md`, `dist/core/trust-manager.js`, `dist/core/project-trust.js`, `dist/cli/args.js`, `dist/main.js`)
 
 ## Copilot
 

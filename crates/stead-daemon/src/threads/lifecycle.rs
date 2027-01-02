@@ -540,8 +540,11 @@ fn archive_thread(
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     if needs_stop(session.as_ref(), &mapping) {
         stop::end_all(tx, thread_id, profiles, now)?;
-    } else if thread_queue::has_messages(tx, thread_id)? {
-        queue::hold(tx, thread_id, now)?;
+    } else {
+        crate::project_trust::cancel_thread(tx, thread_id, now)?;
+        if thread_queue::has_messages(tx, thread_id)? {
+            queue::hold(tx, thread_id, now)?;
+        }
     }
     // After `end_all`, so what `end_never_sent` put back is dropped too, but for the notes.
     db_stead_messages::clear_waiting(tx, thread_id)?;

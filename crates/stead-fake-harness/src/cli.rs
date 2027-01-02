@@ -491,6 +491,8 @@ fn is_known_harness_bool_flag(arg: &str) -> bool {
             | "--no-prompt-templates"
             | "--no-context-files"
             | "--stead-fast"
+            | "--approve"
+            | "--no-approve"
             | "-c"
             | "--continue"
     )
@@ -597,5 +599,14 @@ mod tests {
     #[test]
     fn rejects_fork_session_without_resume() {
         assert!(CliOptions::parse(["--fork-session"]).is_err());
+    }
+
+    #[test]
+    fn accepts_pi_project_trust_flags() {
+        let approve = CliOptions::parse(["--mode", "rpc", "--approve"]).expect("parse --approve");
+        assert!(approve.raw_args.iter().any(|arg| arg == "--approve"));
+        let no_approve =
+            CliOptions::parse(["--mode", "rpc", "--no-approve"]).expect("parse --no-approve");
+        assert!(no_approve.raw_args.iter().any(|arg| arg == "--no-approve"));
     }
 }

@@ -1829,6 +1829,41 @@ remote_url?: string | null, };
 export type ProjectId = string;
 
 /**
+ * Effective and stored pi project-trust state for one Project.
+ */
+export type ProjectTrust = { 
+/**
+ * The Project's id.
+ */
+project_id: ProjectId, 
+/**
+ * Effective decision (`stored`, falling back to `pi_trust_file`), or `None` when undecided.
+ */
+decision?: ProjectTrustDecision | null, 
+/**
+ * Where `decision` came from, when decided.
+ */
+source?: ProjectTrustSource | null, 
+/**
+ * Decision saved in Stead for this Project, if any.
+ */
+stored?: ProjectTrustDecision | null, 
+/**
+ * Decision found in pi's `trust.json` across enabled pi profiles for the Project root, if any.
+ */
+pi_trust_file?: ProjectTrustDecision | null, };
+
+/**
+ * Whether the owner trusts project-level pi files in a Project.
+ */
+export type ProjectTrustDecision = "trusted" | "untrusted";
+
+/**
+ * Where a Project's effective pi trust decision came from.
+ */
+export type ProjectTrustSource = "stead" | "pi_trust_file";
+
+/**
  * The answer to one [`QuestionPrompt`]. One with no choices and no text skips the prompt.
  */
 export type PromptAnswer = { 
@@ -2776,7 +2811,19 @@ project_id: ProjectId,
 /**
  * Explicit confirmation that the Project's Threads should be permanently deleted.
  */
-confirm: boolean, } | { "type": "view_activity", 
+confirm: boolean, } | { "type": "project_trust", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, } | { "type": "project_set_trust", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, 
+/**
+ * The new decision to store in Stead, or `None` to clear Stead's stored answer.
+ */
+decision?: ProjectTrustDecision | null, } | { "type": "view_activity", 
 /**
  * What the View shows.
  */
@@ -3096,7 +3143,15 @@ project: Project, } | { "type": "project_removed" } | { "type": "project_deleted
 /**
  * How many Threads were permanently deleted along with the Project.
  */
-deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "usage_report", 
+deleted_threads: number, } | { "type": "project_trust", 
+/**
+ * The Project's effective and stored pi project-trust state.
+ */
+trust: ProjectTrust, } | { "type": "project_trust_set", 
+/**
+ * The Project's effective and stored pi project-trust state after the change.
+ */
+trust: ProjectTrust, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "usage_report", 
 /**
  * The aggregated Cost & tokens report for this Environment.
  */

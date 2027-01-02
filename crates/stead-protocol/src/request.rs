@@ -22,7 +22,7 @@ use crate::harness::{HarnessInfo, ModelInfo, ModelListError};
 use crate::layout::ThreadLayout;
 use crate::migration::MigrationReport;
 use crate::pairing::{Device, OutstandingPairingCode, PairingCode, PairingCodeRef, PairingLink};
-use crate::project::{Project, ProjectId};
+use crate::project::{Project, ProjectId, ProjectTrust, ProjectTrustDecision};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::{TerminalId, TerminalOpen, TerminalPalette, TerminalSize};
@@ -925,6 +925,24 @@ pub enum RequestBody {
         /// Explicit confirmation that the Project's Threads should be permanently deleted.
         confirm: bool,
     },
+    /// Asks for a Project's pi project-trust decision (both Stead's stored answer and any saved
+    /// decision in pi's `trust.json` covering the Project root). Steady answers
+    /// [`ResponseBody::ProjectTrust`].
+    ProjectTrust {
+        /// The Project.
+        project_id: ProjectId,
+    },
+    /// Sets or clears Stead's stored pi project-trust decision for a Project. Passing `None`
+    /// clears Stead's override so any saved decision in pi's `trust.json` applies again. A change
+    /// applies from the next pi launch, and a decision settles any open project-trust question on
+    /// the Project. Steady answers [`ResponseBody::ProjectTrustSet`].
+    ProjectSetTrust {
+        /// The Project.
+        project_id: ProjectId,
+        /// The new decision to store in Stead, or `None` to clear Stead's stored answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<ProjectTrustDecision>,
+    },
     /// Tells Steady what a View of the client shows, and when the user last did something. Steady
     /// answers [`ResponseBody::ViewActivityNoted`].
     ///
@@ -1070,6 +1088,7 @@ impl RequestBody {
             | Self::DevicesList
             | Self::ProjectList
             | Self::ProjectResolve { .. }
+            | Self::ProjectTrust { .. }
             | Self::ViewActivity { .. }
             | Self::ViewClose { .. }
             | Self::UsageReport(_)
@@ -1128,6 +1147,7 @@ impl RequestBody {
             | Self::ProjectMove { .. }
             | Self::ProjectRemove { .. }
             | Self::ProjectDelete { .. }
+            | Self::ProjectSetTrust { .. }
             | Self::TerminalOpen(_)
             | Self::TerminalClose { .. }
             | Self::TerminalRestart { .. }
@@ -1900,6 +1920,16 @@ pub enum ResponseBody {
     ProjectDeleted {
         /// How many Threads were permanently deleted along with the Project.
         deleted_threads: u64,
+    },
+    /// The answer to [`RequestBody::ProjectTrust`].
+    ProjectTrust {
+        /// The Project's effective and stored pi project-trust state.
+        trust: ProjectTrust,
+    },
+    /// The answer to [`RequestBody::ProjectSetTrust`].
+    ProjectTrustSet {
+        /// The Project's effective and stored pi project-trust state after the change.
+        trust: ProjectTrust,
     },
     /// The answer to [`RequestBody::ViewActivity`].
     ViewActivityNoted,
