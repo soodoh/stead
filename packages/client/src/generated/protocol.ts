@@ -2349,6 +2349,16 @@ query: string,
  * Maximum number of matches to return. Defaults to [`DEFAULT_FILE_SEARCH_LIMIT`] and is
  * capped at [`MAX_FILE_SEARCH_LIMIT`].
  */
+limit?: number | null, } | { "type": "directory_suggest", 
+/**
+ * Matched against each repository's path, ignoring case. Without it, every repository
+ * matches.
+ */
+query?: string | null, 
+/**
+ * Maximum number of directories to return. Defaults to
+ * [`DEFAULT_DIRECTORY_SUGGEST_LIMIT`] and is capped at [`MAX_DIRECTORY_SUGGEST_LIMIT`].
+ */
 limit?: number | null, } | { "type": "thread_send", 
 /**
  * The Thread.
@@ -2967,7 +2977,11 @@ matches: Array<FileSearchMatch>,
 /**
  * Whether more matching files exist past the requested limit or scan cap.
  */
-truncated?: boolean | null, } | { "type": "thread_sent", 
+truncated?: boolean | null, } | { "type": "directory_suggestions", 
+/**
+ * Canonical paths of the repositories, best match first and otherwise in zoxide's order.
+ */
+directories: Array<string>, } | { "type": "thread_sent", 
 /**
  * The message's `user_message` item. One that is `queued` is in the Thread's
  * [queue](crate::thread::ThreadQueue) under this id, and gets the item once it is sent.

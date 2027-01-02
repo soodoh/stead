@@ -88,6 +88,9 @@ show_palette = true
 [usage]
 show = "left"
 
+[new_thread]
+zoxide = true
+
 [terminal]
 panel = "bottom"
 edge = "tab"
@@ -361,6 +364,7 @@ fn the_schema_has_every_section_and_its_defaults() {
     assert_eq!(default("diff")["collapse"], json!(["*.lock"]));
     assert_eq!(default("sidebar")["show_palette"], true);
     assert_eq!(default("usage"), &json!({ "show": "left" }));
+    assert_eq!(default("new_thread"), &json!({ "zoxide": true }));
     assert_eq!(default("terminal")["raise_command"], json!([]));
     assert_eq!(default("tabs"), &json!({ "icons": {} }));
     assert_eq!(default("harness")["claude"]["color"], "#d97757");
