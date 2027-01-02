@@ -1924,6 +1924,13 @@ impl App {
             self.new_thread_model_list_answered(request_id, profile, outcome);
             return Vec::new();
         }
+        if matches!(
+            body,
+            RequestBody::ProjectAdd { .. } | RequestBody::ProjectClone { .. }
+        ) && let Some(effects) = self.new_thread_project_answered(request_id, outcome.clone())
+        {
+            return effects;
+        }
         match (body, outcome) {
             (
                 RequestBody::AttachmentPath { .. },

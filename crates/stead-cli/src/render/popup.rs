@@ -94,7 +94,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                     Some(env) => format!("Threads ({env})"),
                     None => "Threads".to_owned(),
                 },
-                PickerKind::Projects | PickerKind::NewThreadProjects => "Projects".to_owned(),
+                PickerKind::Projects => "Projects".to_owned(),
+                PickerKind::NewThread => "New thread".to_owned(),
                 PickerKind::Environments => "Environment".to_owned(),
                 PickerKind::Workspaces => "Workspace".to_owned(),
                 PickerKind::Models => {
@@ -120,6 +121,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                 "Enter picks · type any model · Esc closes"
             } else if *kind == PickerKind::Workspaces {
                 "Enter chooses · Esc closes"
+            } else if *kind == PickerKind::NewThread {
+                if view.is_new_thread_picker_waiting() {
+                    "Esc closes (continues)"
+                } else {
+                    "Enter starts · path or URL · Esc closes"
+                }
             } else if picker.is_search {
                 "Enter opens · Tab filters · Esc closes"
             } else {
@@ -136,14 +143,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             ])];
             if picker.is_search {
                 lines.push(filter_bar(view, query, inner.width).line);
-            } else if let Some((status, is_warning)) = &picker.model_status {
-                let text = truncate(status, usize::from(inner.width).saturating_sub(2));
-                let line = Line::from(format!(" {text}"));
-                lines.push(if *is_warning {
-                    line.yellow()
-                } else {
-                    line.dim()
-                });
+            } else if !picker.status_lines.is_empty() {
+                lines.extend(picker.status_lines);
             }
             lines.push(Line::default());
             if picker.choices.is_empty() {
@@ -678,8 +679,8 @@ struct Picker {
     header_lines: usize,
     /// Height in lines of one item (2 for Thread search hits, 1 otherwise).
     item_height: usize,
-    /// Optional status banner above model choices (`(text, is_warning)`).
-    model_status: Option<(String, bool)>,
+    /// Optional status banner lines above choices (Models or New thread picker).
+    status_lines: Vec<Line<'static>>,
     /// The selected one.
     at: usize,
     /// The first one that shows.
@@ -701,16 +702,10 @@ impl Picker {
         let is_search = view.command_palette.is_thread_search(kind, query);
         let choices = view.choices(kind, query);
         let at = ViewState::chosen(&choices, selected);
-        let model_status = (kind == PickerKind::Models)
-            .then(|| model_status(view))
-            .flatten();
-        let header_lines = if is_search || model_status.is_some() {
-            3
-        } else {
-            2
-        };
-        let item_height = if is_search { 2 } else { 1 };
         let inner_width = area.width.min(WIDTH).saturating_sub(2);
+        let banner_lines = picker_status_lines(view, kind, inner_width);
+        let header_lines = 1 + usize::from(is_search) + banner_lines.len() + 1;
+        let item_height = if is_search { 2 } else { 1 };
         let empty_lines = if choices.is_empty() {
             status_lines(view, kind, is_search, query, inner_width)
         } else {
@@ -736,7 +731,7 @@ impl Picker {
             is_search,
             header_lines,
             item_height,
-            model_status,
+            status_lines: banner_lines,
             at,
             first,
             visible_items,
@@ -947,6 +942,40 @@ fn filter_bar(view: &ViewState<'_>, query: &str, width: u16) -> FilterBar {
     }
 }
 
+fn picker_status_lines(view: &ViewState<'_>, kind: PickerKind, width: u16) -> Vec<Line<'static>> {
+    match kind {
+        PickerKind::Models => model_status(view)
+            .map(|(status, is_warning)| {
+                let text = truncate(&status, usize::from(width).saturating_sub(2));
+                let line = Line::from(format!(" {text}"));
+                vec![if is_warning {
+                    line.yellow()
+                } else {
+                    line.dim()
+                }]
+            })
+            .unwrap_or_default(),
+        PickerKind::NewThread => view
+            .new_thread_picker_status()
+            .map(|(status, is_warning)| {
+                let room = usize::from(width).saturating_sub(2).max(1);
+                wrap(&status, room)
+                    .into_iter()
+                    .map(|row| {
+                        let line = Line::from(format!(" {row}"));
+                        if is_warning {
+                            line.yellow()
+                        } else {
+                            line.dim()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 fn model_status(view: &ViewState<'_>) -> Option<(String, bool)> {
     let profile = view
         .open_thread_record()
@@ -976,6 +1005,12 @@ fn status_lines(
             "No Harness profiles available".to_owned()
         } else {
             "No matching profiles".to_owned()
+        }
+    } else if kind == PickerKind::NewThread {
+        if query.trim().is_empty() {
+            "No Projects yet — type a folder path or repo URL".to_owned()
+        } else {
+            "No match".to_owned()
         }
     } else if is_search {
         search_status(view, query)
@@ -1199,35 +1234,29 @@ fn row(
         );
         return if is_selected { line.reversed() } else { line };
     }
-    if let Choice::Project(id) = choice {
-        let active = view
-            .index
-            .has_active_threads(id, &view.loaded.config.sidebar);
-        let missing = view.index.is_project_missing(id);
-        let path = view.index.project_path(id).unwrap_or_default();
-        let right = truncate(&one_line(&path), usize::from(width) / 2);
-        let right = Span::raw(format!(" {right} ")).dim();
+    if let Choice::Project(id) | Choice::NewThreadProject(id) = choice {
+        return project_row(view, id, is_selected, width);
+    }
+    if let Choice::NewThreadDirectory(path) = choice {
         let mark_span = mark(is_selected);
-        let badge = missing.then_some(" [missing]");
-        let badge_width = badge.map_or(0, str::len);
-        let name_room =
-            usize::from(width).saturating_sub(right.width() + mark_span.width() + badge_width);
-        let name = truncate(&one_line(&view.index.project_name(id)), name_room);
-        let name_style = if active {
-            Style::new()
-        } else {
-            Style::new().dim()
-        };
-        let mut left = vec![mark_span, Span::styled(name, name_style)];
-        if let Some(badge) = badge {
-            let badge_style = if active {
-                Style::new().yellow()
-            } else {
-                Style::new().yellow().dim()
-            };
-            left.push(Span::styled(badge, badge_style));
-        }
-        let line = spread(left, vec![right], width);
+        let label = format!("Add {}", one_line(&crate::app::dir_label(path)));
+        let label_room = usize::from(width).saturating_sub(mark_span.width()) / 2;
+        let left = truncate(&label, label_room.max(4));
+        let right_room = usize::from(width).saturating_sub(mark_span.width() + left.width() + 2);
+        let right = truncate_start(&one_line(path), right_room);
+        let right = Span::raw(format!(" {right} ")).dim();
+        let line = spread(vec![mark_span, left.into()], vec![right], width);
+        return if is_selected { line.reversed() } else { line };
+    }
+    if let Choice::NewThreadClone { source, repo_name } = choice {
+        let mark_span = mark(is_selected);
+        let label = format!("Clone {}", one_line(repo_name));
+        let label_room = usize::from(width).saturating_sub(mark_span.width()) / 2;
+        let left = truncate(&label, label_room.max(6));
+        let right_room = usize::from(width).saturating_sub(mark_span.width() + left.width() + 2);
+        let right = truncate(&one_line(source), right_room);
+        let right = Span::raw(format!(" {right} ")).dim();
+        let line = spread(vec![mark_span, left.into()], vec![right], width);
         return if is_selected { line.reversed() } else { line };
     }
     let (name, right) = match choice {
@@ -1251,10 +1280,6 @@ fn row(
         Choice::AllProjects => (
             crate::app::pages::projects::ALL_PROJECTS_NAME.to_owned(),
             "every project".to_owned(),
-        ),
-        Choice::NewThreadProject(id) => (
-            view.index.project_name(id),
-            view.index.project_path(id).unwrap_or_default(),
         ),
         Choice::Environment(env) => {
             let right = if env == view.environment {
@@ -1358,9 +1383,12 @@ fn row(
             let right = if view.is_ssh { "copy path" } else { "open" };
             (label, right.to_owned())
         }
-        Choice::SearchHit(_) | Choice::File(_) | Choice::Project(_) => {
-            (String::new(), String::new())
-        }
+        Choice::SearchHit(_)
+        | Choice::File(_)
+        | Choice::Project(_)
+        | Choice::NewThreadProject(_)
+        | Choice::NewThreadDirectory(_)
+        | Choice::NewThreadClone { .. } => (String::new(), String::new()),
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);
     let right = Span::raw(format!(" {right} ")).dim();
@@ -1369,6 +1397,38 @@ fn row(
         vec![right],
         width,
     );
+    if is_selected { line.reversed() } else { line }
+}
+
+fn project_row(view: &ViewState<'_>, id: &str, is_selected: bool, width: u16) -> Line<'static> {
+    let active = view
+        .index
+        .has_active_threads(id, &view.loaded.config.sidebar);
+    let missing = view.index.is_project_missing(id);
+    let path = view.index.project_path(id).unwrap_or_default();
+    let right = truncate(&one_line(&path), usize::from(width) / 2);
+    let right = Span::raw(format!(" {right} ")).dim();
+    let mark_span = mark(is_selected);
+    let badge = missing.then_some(" [missing]");
+    let badge_width = badge.map_or(0, str::len);
+    let name_room =
+        usize::from(width).saturating_sub(right.width() + mark_span.width() + badge_width);
+    let name = truncate(&one_line(&view.index.project_name(id)), name_room);
+    let name_style = if active {
+        Style::new()
+    } else {
+        Style::new().dim()
+    };
+    let mut left = vec![mark_span, Span::styled(name, name_style)];
+    if let Some(badge) = badge {
+        let badge_style = if active {
+            Style::new().yellow()
+        } else {
+            Style::new().yellow().dim()
+        };
+        left.push(Span::styled(badge, badge_style));
+    }
+    let line = spread(left, vec![right], width);
     if is_selected { line.reversed() } else { line }
 }
 
